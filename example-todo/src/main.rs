@@ -6,6 +6,7 @@
 //! todo --mysql mysql://user:password@127.0.0.1:3306/todo?allow_public_key_retrieval=true
 //! todo --port 9090
 //! todo --otel http://localhost:4000        # traces to an OTLP/HTTP collector, such as Spider Sense
+//! todo --workers 4               # threads that run handlers; 32 by default
 //! ```
 //!
 //! Without `--otel`, OpenTelemetry's environment variables decide: `OTEL_EXPORTER_OTLP_ENDPOINT` turns tracing on,
@@ -16,6 +17,7 @@ mod routes;
 mod todo;
 
 use kera_otlp::Endpoint;
+use keratine::ServerConfig;
 use keratine_db::{Database, DbError};
 use keratine_mysql::MySqlOptions;
 use keratine_otel::{Otel, OtelConfig};
@@ -28,10 +30,11 @@ struct Settings {
     sqlite_path: String,
     mysql_url: Option<String>,
     otel_url: Option<String>,
+    workers: Option<usize>,
 }
 
 fn read_settings() -> Result<Settings, String> {
-    let mut settings = Settings { port: 8080, sqlite_path: "todo.db".to_string(), mysql_url: None, otel_url: None };
+    let mut settings = Settings { port: 8080, sqlite_path: "todo.db".to_string(), mysql_url: None, otel_url: None, workers: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -41,6 +44,9 @@ fn read_settings() -> Result<Settings, String> {
             ("--db", Some(path)) => settings.sqlite_path = path,
             ("--mysql", Some(url)) => settings.mysql_url = Some(url),
             ("--otel", Some(url)) => settings.otel_url = Some(url),
+            ("--workers", Some(count)) => {
+                settings.workers = Some(count.parse().ok().filter(|&count| count > 0).ok_or(format!("not a count: {}", count))?)
+            }
             (other, _) => return Err(format!("unknown or incomplete option: {}", other)),
         }
         i += 2;
@@ -93,6 +99,9 @@ fn main() {
     app.log_requests();
     if let Some(otel) = &otel {
         app.observe(otel.clone());
+    }
+    if let Some(workers) = settings.workers {
+        app.config(ServerConfig { workers, ..ServerConfig::default() });
     }
     match app.start(settings.port) {
         Ok(server) => {

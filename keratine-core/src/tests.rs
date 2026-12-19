@@ -262,6 +262,24 @@ fn serves_over_the_network() {
     let extended = exchange(port, "POST /todos HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6;a=b\r\n{\"titl\r\n9\r\ne\":\"cut\"}\r\n0\r\nX-Sum: 1\r\n\r\n");
     assert!(extended.starts_with("HTTP/1.1 201 Created\r\n"), "{}", extended);
 
+    // `Expect: 100-continue` gets its interim answer before the body is sent.
+    let mut asking = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    asking.write_all(b"POST /todos HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 13\r\nConnection: close\r\n\r\n").unwrap();
+    let mut interim = [0u8; 25];
+    asking.read_exact(&mut interim).unwrap();
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    asking.write_all(b"{\"title\":\"c\"}").unwrap();
+    let mut out = Vec::new();
+    asking.read_to_end(&mut out).unwrap();
+    let continued = String::from_utf8_lossy(&out).to_string();
+    assert!(continued.starts_with("HTTP/1.1 201 Created\r\n"), "{}", continued);
+
+    // A body larger than one read, and a response larger than a socket's buffer.
+    let title = "t".repeat(300_000);
+    let json = format!("{{\"title\":\"{}\"}}", title);
+    let large = exchange(port, &format!("POST /todos HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", json.len(), json));
+    assert!(large.starts_with("HTTP/1.1 201 Created\r\n") && large.ends_with(&json), "{}", &large[..large.len().min(200)]);
+
     for refused in [
         // a folded line
         "GET /hello/a HTTP/1.1\r\nHost: x\r\nX-A: a\r\n b\r\n\r\n",
@@ -336,5 +354,81 @@ fn a_slow_client_cannot_keep_a_worker() {
     assert!(next.contains("Hello, b"), "{}", next);
 
     assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+    server.stop();
+}
+
+/// How many descriptors this process may have open, as `ulimit -n` sets it.
+fn open_files_limit() -> u64 {
+    const RLIMIT_NOFILE: u32 = 7;
+    let mut limits = [0u8; 16];
+    if std::os::linux::prlimit64(0, RLIMIT_NOFILE, 0, &mut limits) != 0 {
+        return 0;
+    }
+    let mut current = [0u8; 8];
+    current.copy_from_slice(&limits[..8]);
+    u64::from_le_bytes(current)
+}
+
+#[test]
+fn waiting_clients_hold_no_worker() {
+    // Each client is two descriptors here, its own socket and the server's, so a thousand of them need more than the
+    // 1024 that some shells allow; this test can only read the limit, not raise it.
+    let limit = open_files_limit();
+    assert!(limit >= 2200, "this test opens 2000 sockets; raise the limit with `ulimit -n 4096` (it is {})", limit);
+
+    let mut app = hello_app();
+    app.config(ServerConfig { workers: 4, ..ServerConfig::default() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let port = server.port();
+
+    // Kept-alive connections that have had their answer and stay open: the old server gave each a worker.
+    let mut waiting = Vec::new();
+    for _ in 0..8 {
+        let mut kept = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        kept.write_all(b"GET /hello/k HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let mut reply = [0u8; 512];
+        let count = kept.read(&mut reply).unwrap();
+        assert!(reply[..count].starts_with(b"HTTP/1.1 200 OK\r\n"));
+        waiting.push(kept);
+    }
+    // A thousand clients that connect and send nothing, and some that stop halfway through a head or a body.
+    for _ in 0..1000 {
+        waiting.push(TcpStream::connect(("127.0.0.1", port)).unwrap());
+    }
+    for _ in 0..8 {
+        let mut half = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        half.write_all(b"GET /hello/h HTTP/1.1\r\nHost: x\r\n").unwrap();
+        waiting.push(half);
+        let mut part = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        part.write_all(b"POST /todos HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n{\"ti").unwrap();
+        waiting.push(part);
+    }
+
+    // With four workers, the old server served none of these until head_timeout (10 seconds) freed a worker.
+    let started = Instant::now();
+    for index in 0..50 {
+        let reply = exchange(port, &format!("GET /hello/{} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", index));
+        assert!(reply.starts_with("HTTP/1.1 200 OK\r\n") && reply.ends_with(&format!("Hello, {}", index)), "{}", reply);
+    }
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(2), "50 requests took {:?}", elapsed);
+
+    // The waiting clients are all still connected: none was closed to make room.
+    for stream in &waiting {
+        stream.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+        let mut byte = [0u8; 1];
+        let mut reader: &TcpStream = stream;
+        let result = reader.read(&mut byte);
+        assert!(result.is_err(), "a waiting client was answered or closed: {:?}", result);
+    }
+    // And a kept-alive one is still served on its connection.
+    let mut kept = &waiting[0];
+    kept.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    kept.write_all(b"GET /hello/again HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    let mut out = Vec::new();
+    let _ = kept.read_to_end(&mut out);
+    let reply = String::from_utf8_lossy(&out).to_string();
+    assert!(reply.ends_with("Hello, again"), "{}", reply);
+
     server.stop();
 }

@@ -23,6 +23,7 @@ mod headers;
 mod method;
 mod observe;
 mod percent;
+mod poll;
 mod request;
 mod response;
 mod router;
