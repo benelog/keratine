@@ -92,4 +92,14 @@ bazel test //...                          # build, prove and test
 bazel run //example-todo:todo             # the example, on http://localhost:8080
 ```
 
+The first build also proves Rattle's standard library, which took 10 minutes on 8 cores.
+
+## Status
+
+Every crate builds, and every test passes, with the compiler bootstrapped from Rattle's main branch on 19 December 2026.
+Every library crate is proved memory safe, and so is the MySQL live check, as an executable with a verdict.
+`keratine-sqlite`'s tests and `example-todo` link C, so they are built with `proved = False` until the C functions' contracts are written as axioms.
+No crate has a functional contract yet.
+The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, and the example serves its API on SQLite and on MySQL.
+
 `notes/decisions.md` explains each piece and what was rejected.

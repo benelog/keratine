@@ -12,8 +12,7 @@ bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_shell", version = "0.8.0")
 
 # A program that calls C is linked with Rust's toolchain, and rules_rust reads only the root module's settings.
-# This is the toolchain that Rattle's own MODULE.bazel names.
-# The compiler that antt's rust-toolchain.toml names.
+# This is the toolchain that Rattle's own MODULE.bazel names, the one antt's rust-toolchain.toml names.
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 rust.toolchain(
     edition = "2024",
@@ -41,6 +40,8 @@ rust.toolchain(
         "2026-08-15/rustfmt-nightly-x86_64-unknown-linux-gnu.tar.gz": "1a8b006754f0966fe3c7a7173f5a2ba599bf2886f3cf9110a4faf2c74302aa9f",
     },
     urls = ["https://static.rust-lang.org/dist/{}.tar.gz"],
+    versions = ["nightly/2026-08-15"],
+)
 use_repo(rust, "rust_toolchains")
 
 register_toolchains("@rust_toolchains//:all")

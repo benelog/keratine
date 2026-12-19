@@ -15,6 +15,8 @@ When a rule here and Rattle's own docs disagree, the docs win: they change with 
 ## Before anything else
 
 - **The compiler is built from source.** There are no releases. `cd rattle/rattle && ./bootstrap.sh` takes hours and leaves `build/rattle`. Check for that file before starting another build.
+  On 8 cores with 32 GiB it took 6½ hours, 4¼ of them in stage 1. `build/stage2/rattle` appears about an hour before the end and already compiles at full speed, so `--unproved` checks can start with it; proving with it is slow, and Bazel redoes every proof once `build/rattle` changes.
+- **A self-built compiler has no proof results to take,** so the first proved build in a project proves the standard library itself, about 5 minutes on 12 cores. Bazel keeps it after that.
 - **Rattle runs on x86-64 Linux with AVX2 only,** and builds only x86-64 Linux executables. Use WSL2 on Windows and a Linux VM on macOS.
 - **Look before you call.** The library has the common methods of Rust's std, but not all the rare ones. Before relying on a method, find it: `grep -rn "fn name" rattle/library --include=*.rt`. Rust's std code lives under `rattle/library/third_party/rust/`, Rattle's own under `rattle/library/{core,alloc,std}/src`.
 
@@ -46,7 +48,7 @@ common --override_module=rattle=/path/to/rattle/rattle
 Copy `.bazelversion` from `rattle/tests/outside/`.
 
 If any crate calls C, the program is linked with Rust's toolchain, and `rules_rust` reads only the root module's settings.
-So copy the `rules_rust` dependency, the `rust.toolchain(...)` block, `use_repo` and `register_toolchains` from `rattle/MODULE.bazel` into yours, and add `build --@rules_rust//rust/toolchain/channel=nightly` to `.bazelrc`.
+So copy the `rules_rust` dependency, the `rust.toolchain(...)` block, `use_repo` and `register_toolchains` from `rattle/MODULE.bazel` into yours (the whole block, through `versions = [...]` and its closing parenthesis; drop `dev_dependency = True` from `register_toolchains`), and add `build --@rules_rust//rust/toolchain/channel=nightly` to `.bazelrc`.
 
 A crate is a Bazel package with `src/lib.rs` (or `.rt`) or `src/main.rs`:
 
@@ -159,6 +161,10 @@ rattle/rattle/build/rattle build --unproved --crate-name app --output build/app 
     $(for c in core os access heap global alloc std; do echo $c=bazel-bin/library/$c/$c.rti; done) \
     app=src/main.rs,core,std
 ```
+
+Each `NAME=ROOT,DEP,...` lists the crate's direct dependencies, `core` and `std` included, and a crate comes after those it uses.
+Name every crate under the program in one command; it compiles them all in a second or two.
+A program that calls C stops at `needs an --image`, so to check crates that use C, build a program that doesn't, or use Bazel.
 
 An unproved build gives no guarantee, even for safe code.
 Get the code compiling and its tests passing unproved, then build it proved, and fix what the prover refuses.

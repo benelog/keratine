@@ -10,7 +10,7 @@ rattle_library(
 )
 
 rattle_test(
-    name = "keratine_test",
+    name = "keratine_core_test",
     size = "small",
     crate = ":keratine",
 )
