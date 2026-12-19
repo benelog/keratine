@@ -6,11 +6,15 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.keratine.crate.given use
     percent-percent_decode-given, percent-percent_encode-given, wire-chunk_size-given, wire-find_break-given,
     wire-head_bytes-given, wire-impl-Inbox-skip_blank_lines-given, wire-impl-Inbox-take_head-given, wire-is_clean-given,
-    wire-trailer_end-given
+    wire-trailer_end-given, head-any_named-given, head-decimal-given, head-expects_continue-given, head-find_byte-given,
+    head-find_coding-given, head-find_length-given, head-has_token-given, head-is_token-given, head-is_unfolded-given,
+    head-lists_token-given, head-parse_fields-given, head-same_name-given, head-trim-given
 from Rattle.keratine.crate.proofs.Percent use after
 from Rattle.keratine.specs.Percent use decode, encode
 from Rattle.keratine.specs.Wire use Clear, Lines, clean, crlfs, hex_from, slice
 from RattleGenerated.Prelude use Some, length, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.keratine.specs.Head use AllFields, OneLength, all_tchar, any_named, decimal_from, is_some, same_name, transfer_encoding, unfolded
+from RattleGenerated.Prelude use false
 from native.List use drop, get_elem?, take
 
 abbrev pub percent-percent_encode {𝓁} : percent-percent_encode-given {𝓁, _}
@@ -71,4 +75,91 @@ abbrev pub wire-trailer_end {𝓁} : wire-trailer_end-given {𝓁, _}
 wire-trailer_end = record {
   line = λ now. (now.from ≤ now.start) × (now.start ≤ length now.bytes.now) × Lines (slice now.bytes.now now.from now.start);
   line-measure = λ now. length now.bytes - now.start;
+}
+
+-- ---- head
+
+abbrev pub head-find_byte {𝓁} : head-find_byte-given {𝓁, _}
+head-find_byte = record {
+  loop-i = λ now. now.from ≤ now.i;
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub head-is_unfolded {𝓁} : head-is_unfolded-given {𝓁, _}
+head-is_unfolded = record {
+  loop-i = λ now. (now.i ≤ length now.raw.now) × (unfolded now.raw.now ≡ unfolded (drop now.i now.raw.now));
+  loop-i-measure = λ now. length now.raw - now.i;
+}
+
+abbrev pub head-same_name {𝓁} : head-same_name-given {𝓁, _}
+head-same_name = record {
+  loop-i = λ now.
+      (length now.name.now ≡ length now.lower.now) × (now.i ≤ length now.name.now)
+      × (same_name now.name.now now.lower.now ≡ same_name (drop now.i now.name.now) (drop now.i now.lower.now));
+  loop-i-measure = λ now. length now.name - now.i;
+}
+
+abbrev pub head-decimal {𝓁} : head-decimal-given {𝓁, _}
+head-decimal = record {
+  loop-i = λ now.
+      (now.i ≤ length now.digits.now)
+      × (decimal_from 0 now.digits.now ≡ decimal_from now.value (drop now.i now.digits.now));
+  loop-i-measure = λ now. length now.digits - now.i;
+}
+
+abbrev pub head-trim {𝓁} : head-trim-given {𝓁, _}
+head-trim = record {
+  loop-start = λ now. now.start ≤ length now.bytes.now;
+  loop-start-measure = λ now. length now.bytes - now.start;
+  loop-end = λ now. (now.start ≤ now.end) × (now.end ≤ length now.bytes.now);
+  loop-end-measure = λ now. now.end;
+}
+
+abbrev pub head-is_token {𝓁} : head-is_token-given {𝓁, _}
+head-is_token = record {
+  loop-byte = λ now. all_tchar now.args.bytes.now ≡ all_tchar now.byte-iterator;
+}
+
+abbrev pub head-has_token {𝓁} : head-has_token-given {𝓁, _}
+head-has_token = record {
+  item = λ now. now.start ≤ length now.list.now + 1;
+  item-measure = λ now. length now.list + 1 - now.start;
+}
+
+abbrev pub head-parse_fields {𝓁} : head-parse_fields-given {𝓁, _}
+head-parse_fields = record {
+  field = λ now. AllFields now.fields;
+  field-measure = λ now. length now.raw - now.start;
+}
+
+abbrev pub head-find_length {𝓁} : head-find_length-given {𝓁, _}
+head-find_length = record {
+  loop-i = λ now. (now.i ≤ length now.fields.now) × OneLength (take now.i now.fields.now) now.length;
+  loop-i-measure = λ now. length now.fields - now.i;
+}
+
+abbrev pub head-find_coding {𝓁} : head-find_coding-given {𝓁, _}
+head-find_coding = record {
+  loop-i = λ now.
+      (now.i ≤ length now.fields.now)
+      × (any_named (take now.i now.fields.now) transfer_encoding ≡ is_some now.coding);
+  loop-i-measure = λ now. length now.fields - now.i;
+}
+
+abbrev pub head-any_named {𝓁} : head-any_named-given {𝓁, _}
+head-any_named = record {
+  loop-i = λ now. (now.i ≤ length now.fields.now) × (any_named (take now.i now.fields.now) now.name.now ≡ false);
+  loop-i-measure = λ now. length now.fields - now.i;
+}
+
+abbrev pub head-lists_token {𝓁} : head-lists_token-given {𝓁, _}
+head-lists_token = record {
+  loop-i = λ now. now.i ≤ length now.fields.now;
+  loop-i-measure = λ now. length now.fields - now.i;
+}
+
+abbrev pub head-expects_continue {𝓁} : head-expects_continue-given {𝓁, _}
+head-expects_continue = record {
+  loop-i = λ now. now.i ≤ length now.fields.now;
+  loop-i-measure = λ now. length now.fields - now.i;
 }

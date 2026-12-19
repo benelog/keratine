@@ -61,6 +61,47 @@ Only a server that doesn't spend a thread on a waiting connection ends that, whi
 
 The parser refuses anything that two HTTP implementations could read two ways, since that is how requests are smuggled past a proxy: `Content-Length` with `Transfer-Encoding`, conflicting lengths, whitespace before a header's colon, folded lines, and a missing `Host` in HTTP/1.1.
 
+## What is proved about HTTP
+
+Everything that looks at a request's bytes or writes a response's head is plain Rattle with contracts, in `keratine-core/src/wire.rt`, `head.rt` and `percent.rt`, and the build proves each contract against the definitions in `keratine-core/specs/`.
+`server.rs` stays in the dialect and only moves bytes between the socket and those functions.
+Every function there is `#[total]`: it ends and never panics, whatever the bytes, so no request can abort the server through the parser.
+
+What each contract says, in the words of `specs/`:
+
+- **A head is framed at its first empty line.**
+  `Inbox::take_head` returns `Some(head)` only if the bytes it held were `head` followed by what it keeps, and `head` ends in CR LF CR LF with no CR LF CR LF earlier (`IsHead`).
+  It returns `None` only if there is no CR LF CR LF in what it holds, and then it keeps everything.
+  The search starts where the last one stopped, which the ghost invariant `Clear` makes sound, so a head that arrives a byte at a time is still searched in linear time.
+- **A body takes exactly its bytes.**
+  `Inbox::take` returns exactly `count` bytes from the front, or nothing.
+- **A chunked body is the chunks' data.**
+  Each `Data` step took a size line, the data and a CR LF, and nothing else, and the body grew by exactly that data (`ChunkLine`).
+  The size line has one to fifteen hexadecimal digits whose value is the data's length, then nothing or an extension after `;`, and no CR, LF or NUL but its CR LF.
+  The `Last` step took a size line of 0 and a trailer section: lines with no CR, LF or NUL, then an empty line (`Section`).
+  Every other step took nothing, and the body never grows past its limit.
+- **An accepted head has no ambiguity.**
+  If `parse_head` accepts a head, no LF in it is followed by a space or a tab (`unfolded`), the method is a token, the target starts with `/`, every field's name is a token and its value has no CR, LF or NUL (`AllFields`).
+  Every `Content-Length` field gives the same decimal length, and that is the length that `parse_head` returns (`OneLength`); there is no length unless there is such a field.
+  No accepted head has both `Content-Length` and `Transfer-Encoding` (`lengths_and_codings`), a chunked one has no length, and an HTTP/1.1 one has a `Host`.
+- **No value can add a header to a response.**
+  `head_bytes` writes a status line and fields as lines that are not empty and have no CR, LF or NUL, each ended by CR LF, and then an empty line (`Section`).
+  A line that has one is left out, so a header value taken from a request can't end its line early, add a header, or end the head and start a body.
+- **Percent decoding undoes percent encoding.**
+  `percent_encode` and `percent_decode` each return what their twin in `specs/Percent.antt` gives, and `round_trip`'s contract is that decoding what `percent_encode` wrote gives back the text, with or without `+` as a space.
+
+What these claims assume:
+
+- They are about the bytes that the functions are given.
+  That `server.rs` passes them what the socket delivered, in order, and serves the request that `parse_head` returned, is plain dialect code that a reader checks; Rattle proves it memory safe, not that it does this.
+- `parse_head` doesn't claim that it accepts every valid head, only what an accepted one is like; tests check that it accepts the usual ones.
+  Nor does it claim anything of `Connection` or `Expect`, which only decide whether to keep the connection open or to send `100 Continue`.
+- The strings turn into Rust `String`s in `server.rs`, which refuses a name, a value or a target that isn't UTF-8.
+- Rattle's own trust base applies: its prover, AnTT, the backend and the library's contracts, as `rattle/docs/THREAT_MODEL.md` describes.
+
+Rejected: proving the request parser equal to a twin of the whole grammar, as `zlib` does for DEFLATE.
+The claims above are the ones that stop smuggling and injection, and each is short enough to read in one place; a twin of RFC 9112 would be longer than the parser, and a reader would have to trust it instead.
+
 ## TLS: the primitives first, then `kera-tls`
 
 A TLS 1.3 client, for MySQL on an untrusted network and for outgoing HTTPS.

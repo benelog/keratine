@@ -1,7 +1,7 @@
 //! The HTTP/1.1 server: a fixed set of worker threads, each accepting a connection and serving its requests in turn.
 //!
-//! The parser refuses what two servers could read two ways, since that is how requests are smuggled past a proxy:
-//! a `Content-Length` with `Transfer-Encoding`, conflicting lengths, a header name with spaces, and folded lines.
+//! Everything that looks at the bytes is in `wire.rt` and `head.rt`, whose contracts the build proves; this module only
+//! reads and writes the socket.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -11,6 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::date::http_date_now;
+use crate::head::{self, Refusal};
 use crate::wire::{self, Chunk, Inbox};
 use crate::{App, Method, Request, Response, Status};
 
@@ -243,117 +244,35 @@ fn is_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
-fn has_token(value: &str, token: &str) -> bool {
-    value.split(',').any(|part| part.trim().eq_ignore_ascii_case(token))
-}
-
 fn parse_head(raw: &[u8]) -> Result<Head, Failure> {
     let bad = Failure::Answer(Status::BAD_REQUEST);
-    let text = match std::str::from_utf8(raw) {
-        Ok(text) => text,
-        Err(_) => return Err(bad),
+    let parsed = match head::parse_head(raw) {
+        Ok(parsed) => parsed,
+        Err(Refusal::BadRequest) => return Err(bad),
+        Err(Refusal::NotImplemented) => return Err(Failure::Answer(Status::NOT_IMPLEMENTED)),
+        Err(Refusal::VersionNotSupported) => return Err(Failure::Answer(Status::HTTP_VERSION_NOT_SUPPORTED)),
     };
-    let mut lines = text.split("\r\n");
-    let request_line = match lines.next() {
-        Some(line) => line,
-        None => return Err(bad),
-    };
-    let parts: Vec<&str> = request_line.split(' ').collect();
-    if parts.len() != 3 {
-        return Err(bad);
-    }
-    let is_http10 = match parts[2] {
-        "HTTP/1.1" => false,
-        "HTTP/1.0" => true,
-        other if other.starts_with("HTTP/") => return Err(Failure::Answer(Status::HTTP_VERSION_NOT_SUPPORTED)),
-        _ => return Err(bad),
-    };
-    let method = match Method::parse(parts[0]) {
+    let method = match std::str::from_utf8(&parsed.method).ok().and_then(Method::parse) {
         Some(method) => method,
         None => return Err(Failure::Answer(Status::NOT_IMPLEMENTED)),
     };
-    let target = origin_form(parts[1]).ok_or(Failure::Answer(Status::BAD_REQUEST))?;
-
-    let mut headers: Vec<(String, String)> = Vec::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with(' ') || line.starts_with('\t') {
-            return Err(Failure::Answer(Status::BAD_REQUEST));
-        }
-        let colon = match line.find(':') {
-            Some(colon) => colon,
-            None => return Err(Failure::Answer(Status::BAD_REQUEST)),
-        };
-        let name = &line[..colon];
-        if name.is_empty() || !name.bytes().all(is_token_byte) {
-            return Err(Failure::Answer(Status::BAD_REQUEST));
-        }
-        let value = line[colon + 1..].trim_matches(|c| c == ' ' || c == '\t');
-        headers.push((name.to_string(), value.to_string()));
+    // The parser has checked the bytes; a request's text has to be UTF-8 as well.
+    let Ok(target) = String::from_utf8(parsed.target) else { return Err(bad) };
+    let mut headers = Vec::with_capacity(parsed.fields.len());
+    for field in parsed.fields {
+        let (Ok(name), Ok(value)) = (String::from_utf8(field.name), String::from_utf8(field.value)) else { return Err(bad) };
+        headers.push((name, value));
     }
-
-    let mut content_length: Option<usize> = None;
-    let mut transfer_encoding: Option<String> = None;
-    let mut connection = String::new();
-    let mut has_host = false;
-    let mut expects_continue = false;
-    for (name, value) in &headers {
-        if name.eq_ignore_ascii_case("Content-Length") {
-            if value.is_empty() || value.len() > 18 || !value.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(Failure::Answer(Status::BAD_REQUEST));
-            }
-            let length = match value.parse::<usize>() {
-                Ok(length) => length,
-                Err(_) => return Err(Failure::Answer(Status::BAD_REQUEST)),
-            };
-            if content_length.is_some() && content_length != Some(length) {
-                return Err(Failure::Answer(Status::BAD_REQUEST));
-            }
-            content_length = Some(length);
-        } else if name.eq_ignore_ascii_case("Transfer-Encoding") {
-            if transfer_encoding.is_some() {
-                return Err(Failure::Answer(Status::BAD_REQUEST));
-            }
-            transfer_encoding = Some(value.clone());
-        } else if name.eq_ignore_ascii_case("Connection") {
-            connection.push_str(value);
-            connection.push(',');
-        } else if name.eq_ignore_ascii_case("Host") {
-            has_host = true;
-        } else if name.eq_ignore_ascii_case("Expect") {
-            expects_continue = value.eq_ignore_ascii_case("100-continue");
-        }
-    }
-    if !is_http10 && !has_host {
-        return Err(Failure::Answer(Status::BAD_REQUEST));
-    }
-    let is_chunked = match &transfer_encoding {
-        None => false,
-        Some(_) if content_length.is_some() || is_http10 => return Err(Failure::Answer(Status::BAD_REQUEST)),
-        Some(coding) if coding.eq_ignore_ascii_case("chunked") => true,
-        Some(_) => return Err(Failure::Answer(Status::NOT_IMPLEMENTED)),
-    };
-    let keep_alive = if is_http10 { has_token(&connection, "keep-alive") } else { !has_token(&connection, "close") };
-    Ok(Head { method, target, is_http10, headers, keep_alive, content_length, is_chunked, expects_continue })
-}
-
-/// The path and query of a request target: an origin form as it is, and an absolute form without its scheme and host.
-fn origin_form(target: &str) -> Option<String> {
-    if target.starts_with('/') {
-        return Some(target.to_string());
-    }
-    for scheme in ["http://", "https://"] {
-        if target.len() > scheme.len() && target[..scheme.len()].eq_ignore_ascii_case(scheme) {
-            let rest = &target[scheme.len()..];
-            return match rest.find('/') {
-                Some(at) => Some(rest[at..].to_string()),
-                None => Some("/".to_string()),
-            };
-        }
-    }
-    None
+    Ok(Head {
+        method,
+        target,
+        is_http10: parsed.is_http10,
+        headers,
+        keep_alive: parsed.keep_alive,
+        content_length: parsed.content_length,
+        is_chunked: parsed.is_chunked,
+        expects_continue: parsed.expects_continue,
+    })
 }
 
 fn read_body(stream: &mut TcpStream, inbox: &mut Inbox, head: &Head, limit: usize, deadline: Instant) -> Result<Vec<u8>, Failure> {

@@ -3,6 +3,7 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Percent
 pub mod Wire
+pub mod Head
 
 use Rattle.keratine.crate.needs as needs
 from Rattle.core.specs.Lemmas.Auto use auto
@@ -10,10 +11,16 @@ from Rattle.keratine.crate.proofs.Percent use
     ascii-encode, ascii-utf8, bytes-of, round-trip,
     after, after-prepend, decode-escape, fails, hex_value-small, keeps, ok-complete, ok-decoded, step-bad, step-cut,
     step-end, step-escape, step-plain
-from Rattle.keratine.specs.Percent use decode, encode, hex_value, plain, prepend, unescape
+from Rattle.keratine.specs.Percent use decode, encode, hex_value, plain, prepend, unescape, within
 from Rattle.keratine.specs.Wire use ChunkLine, EndAt, Lines, SizeText, clean, hex_from, slice
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_take
-from RattleGenerated.Prelude use [], ◌∷◌, None, Some, eqb, false, length, true, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, inl, inr
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop, at_take, take_next
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
+from Rattle.keratine.crate.proofs.Head use
+    all-snoc, any-at, any-snoc, blank-end, blank-next, decimal-end, decimal-step, lengths-snoc, lengths-unnamed,
+    same_name-end, same_name-lengths, same_name-step, unfolded-end, unfolded-step
+from Rattle.keratine.specs.Head use LengthsAre, OneLength, any_named, is_some, transfer_encoding, content_length, decimal, decimal_from, same_name, starts_blank, unfolded
+from Rattle.core.specs.Text.Char use to_ascii_lowercase
+from RattleGenerated.Prelude use [], ◌∷◌, ◌&&◌, ◌||◌, None, Some, eqb, false, leb, length, not, true, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌
 from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
 from Rattle.keratine.crate.proofs.Wire use
@@ -385,3 +392,219 @@ wire-impl-Inbox-take_chunk-returns-clause-took known _ =
     , subst (λ s. ChunkLine (take s bytes) (length chunk)) (sym known.start.is) (chunk-line bytes end (length chunk) cr lf is_clean size_text)
     , equal_appends known.extend_from_slice.ensures.value ∙ ap (λ added. known.args.body.old ++ added) known.index.ensures.value
     )
+
+-- ---- head: names
+
+pub head-same_name-returns-then-len-len {𝓁} : needs.head-same_name-returns-then-len-len-goal {𝓁}
+head-same_name-returns-then-len-len known =
+    sym (same_name-lengths known.args.name.now known.args.lower.now
+      (λ same. known.if-len-len.is (known.len.ensures.value ∙ same ∙ sym known.len-2.ensures.value)))
+
+pub head-same_name-returns-then-to_ascii_lowercase-lower {𝓁}
+    : needs.head-same_name-returns-then-to_ascii_lowercase-lower-goal {𝓁}
+head-same_name-returns-then-to_ascii_lowercase-lower known =
+    let name = known.args.name.now in
+    let lower = known.args.lower.now in
+    let i = known.loop-i.i in
+    let step = same_name-step name lower i known.element-name.value known.element-lower.value known.element-name.is known.element-lower.is in
+    let differ : eqb (to_ascii_lowercase known.element-name.value) known.element-lower.value ≡ false =
+        grind (known.to_ascii_lowercase.ensures.value, known.if-to_ascii_lowercase-lower.is) in
+    sym (known.loop-i.invariant.2 ∙ step ∙ rw differ refl)
+
+pub head-same_name-loop-i-preserved {𝓁} : needs.head-same_name-loop-i-preserved-goal {𝓁}
+head-same_name-loop-i-preserved known =
+    let name = known.args.name.now in
+    let lower = known.args.lower.now in
+    let i = known.loop-i.i in
+    let step = same_name-step name lower i known.element-name.value known.element-lower.value known.element-name.is known.element-lower.is in
+    let same : eqb (to_ascii_lowercase known.element-name.value) known.element-lower.value ≡ true =
+        grind (known.to_ascii_lowercase.ensures.value, known.if-to_ascii_lowercase-lower.is) in
+    rw known.i.is
+      ( known.loop-i.invariant.0
+      , omega only (known.loop-i-test.is, known.len-3.ensures.value)
+      , known.loop-i.invariant.2 ∙ step ∙ rw same refl
+      )
+
+-- ---- head: folding
+
+pub head-is_unfolded-returns-then-raw-eq9 {𝓁} : needs.head-is_unfolded-returns-then-raw-eq9-goal {𝓁}
+head-is_unfolded-returns-then-raw-eq9 known =
+    let raw = known.args.raw.now in
+    let i = known.loop-i.i in
+    let next = known.element-raw-2.value in
+    let blank : (eqb next 0x20 || eqb next 0x09) ≡ true =
+        elim known.after-if-raw-eq32.branch [
+          | inl way ↦ grind (way.if-raw-eq32.is)
+          | inr way ↦ grind (way.if-raw-eq9.is)
+        ] in
+    let starts : starts_blank (drop (i + 1) raw) ≡ true = blank-next raw (i + 1) next known.element-raw-2.is ∙ blank in
+    let line_feed : eqb known.element-raw.value 0x0a ≡ true = grind (known.if-raw-eq10.is) in
+    sym (known.loop-i.invariant.1 ∙ unfolded-step raw i known.element-raw.value known.element-raw.is ∙ rw (line_feed, starts) refl)
+
+pub head-is_unfolded-loop-i-preserved {𝓁} : needs.head-is_unfolded-loop-i-preserved-goal {𝓁}
+head-is_unfolded-loop-i-preserved known =
+    let raw = known.args.raw.now in
+    let i = known.loop-i.i in
+    let x = known.element-raw.value in
+    let fine : not (eqb x 0x0a && starts_blank (drop (i + 1) raw)) ≡ true =
+        elim known.not-then-raw-eq10.branch [
+          | inl way ↦ grind (way.if-raw-eq10.is)
+          | inr (inl way) ↦
+              grind (blank-end raw (i + 1) (omega only (way.if-i-len.is, way.len-then-raw-eq10.ensures.value)))
+          | inr (inr way) ↦
+              grind (blank-next raw (i + 1) way.element-raw-2.value way.element-raw-2.is, way.if-raw-eq32.is, way.if-raw-eq9.is)
+        ] in
+    rw known.i.is
+      ( omega only (known.loop-i-test.is, known.len.ensures.value)
+      , known.loop-i.invariant.1 ∙ unfolded-step raw i x known.element-raw.is ∙ rw fine refl
+      )
+
+-- ---- head: decimal digits
+
+pub head-decimal-loop-i-preserved {𝓁} : needs.head-decimal-loop-i-preserved-goal {𝓁}
+head-decimal-loop-i-preserved known =
+    let digits = known.args.digits.now in
+    let digit = known.element-digits.value in
+    let is_digit : within 0x30 0x39 digit ≡ true = grind (known.if-digit-lt48.is, known.if-digit-gt57.is) in
+    rw (known.i.is, known.value.is)
+      ( omega only (known.loop-i-test.is, known.len-2.ensures.value)
+      , known.loop-i.invariant.1 ∙ decimal-step known.loop-i.value digits known.loop-i.i digit known.element-digits.is is_digit
+      )
+
+pub head-decimal-returns {𝓁} : needs.head-decimal-returns-goal {𝓁}
+head-decimal-returns known n found =
+    let digits = known.args.digits.now in
+    let same : known.loop-i.value ≡ n = grind_qf (found) in
+    let ranged : (leb 1 (length digits) && leb (length digits) 18) ≡ true =
+        grind (known.is_empty.ensures.value, known.if-is_empty.is, known.len.ensures.value, known.if-len-gt18.is) in
+    let pick : decimal digits ≡ decimal_from 0 digits = rw ranged refl in
+    pick ∙ known.loop-i.invariant.1
+      ∙ decimal-end known.loop-i.value digits known.loop-i.i (omega only (known.loop-i-test.is, known.len-2.ensures.value))
+      ∙ ap Some same
+
+-- ---- head: targets
+
+pub head-origin_form-returns {𝓁} : needs.head-origin_form-returns-goal {𝓁}
+head-origin_form-returns known path found =
+    elim known.match-find_byte.branch [
+      | inl way ↦
+          let target = known.args.target.now in
+          let at = way.in-Some.field-0 in
+          let spot = known.find_byte.ensures.value at way.in-Some.is in
+          let copy : way.to_vec-in-Some.result ≡ way.index.result.now =
+              equal_clones way.index.result.now way.to_vec-in-Some.result way.to_vec-in-Some.ensures.value in
+          let same : way.to_vec-in-Some.result ≡ path = grind_qf (found, way.value-is) in
+          rw (← same, copy, way.index.ensures.value) (at_drop target at ∙ spot.2)
+      | inr way ↦
+          let same : way.borrow-push.new ≡ path = grind_qf (found, way.value-is) in
+          rw (← same, way.push.ensures.value, way.new-root.ensures.value) refl
+    ]
+
+-- ---- head: lists of fields
+
+pub head-any_named-returns-then-same_name {𝓁} : needs.head-any_named-returns-then-same_name-goal {𝓁}
+head-any_named-returns-then-same_name known =
+    let field = known.element-fields.value in
+    let named : same_name field.name known.args.name.now ≡ true =
+        rw (← known.deref.ensures.value) (sym known.same_name.ensures.value ∙ known.if-same_name.is) in
+    sym (any-at known.args.fields.now known.loop-i.i field known.args.name.now known.element-fields.is named)
+
+pub head-any_named-loop-i-preserved {𝓁} : needs.head-any_named-loop-i-preserved-goal {𝓁}
+head-any_named-loop-i-preserved known =
+    let fields = known.args.fields.now in
+    let name = known.args.name.now in
+    let i = known.loop-i.i in
+    let field = known.element-fields.value in
+    let unnamed : same_name field.name name ≡ false =
+        rw (← known.deref.ensures.value) (sym known.same_name.ensures.value ∙ known.if-same_name.is) in
+    rw known.i.is
+      ( omega only (known.loop-i-test.is, known.len.ensures.value)
+      , ap (λ xs. any_named xs name) (take_next fields i known.element-fields.is)
+          ∙ any-snoc (take i fields) field name ∙ rw (known.loop-i.invariant.1, unnamed) refl
+      )
+
+pub head-any_named-returns {𝓁} : needs.head-any_named-returns-goal {𝓁}
+head-any_named-returns known =
+    let fields = known.args.fields.now in
+    let whole : take known.loop-i.i fields ≡ fields =
+        take_of_length-le fields (omega only (known.loop-i-test.is, known.len.ensures.value)) in
+    sym (ap (λ xs. any_named xs known.args.name.now) (sym whole) ∙ known.loop-i.invariant.1)
+
+pub head-parse_fields-field-preserved {𝓁} : needs.head-parse_fields-field-preserved-goal {𝓁}
+head-parse_fields-field-preserved known =
+    let field = known.in-Some-parse_field.field-0 in
+    rw known.push.ensures.value
+      (all-snoc known.field.fields field known.field.invariant
+        (known.parse_field-field.ensures.value field known.in-Some-parse_field.is))
+
+pub head-find_length-loop-i-preserved {𝓁} : needs.head-find_length-loop-i-preserved-goal {𝓁}
+head-find_length-loop-i-preserved known =
+    let fields = known.args.fields.now in
+    let i = known.loop-i.i in
+    let field = known.element-fields.value in
+    let front = take i fields in
+    let kept = known.loop-i.invariant.1 in
+    let grow : take (i + 1) fields ≡ front ++ [ field ] = take_next fields i known.element-fields.is in
+    let next : OneLength (front ++ [ field ]) known.if-same_name.length =
+        elim known.if-same_name.branch [
+          | inl way ↦
+              let n = way.in-Some.field-0 in
+              let named : same_name field.name content_length ≡ true =
+                  rw (← known.deref.ensures.value) (sym known.same_name.ensures.value ∙ way.if-same_name.is) in
+              let read : decimal field.value ≡ Some n =
+                  rw (← way.deref-then-same_name.ensures.value) (way.decimal-found.ensures.value n way.in-Some.is) in
+              let before : LengthsAre front (Some n) =
+                  elim way.after-match-length.branch [
+                    | inl earlier ↦
+                        rw (← ap Some earlier.if-earlier-found.is, ← earlier.in-Some-length.is) kept.0
+                    | inr none ↦ lengths-unnamed front (Some n) (kept.1 ∙ ap is_some none.in-None-length.is)
+                  ] in
+              rw way.length-is
+                ( lengths-snoc front field (Some n) before (λ _. read)
+                , any-snoc front field content_length ∙ grind_qf (named)
+                )
+          | inr way ↦
+              let unnamed : same_name field.name content_length ≡ false =
+                  rw (← known.deref.ensures.value) (sym known.same_name.ensures.value ∙ way.if-same_name.is) in
+              rw way.length-is
+                ( lengths-snoc front field known.loop-i.length kept.0 (λ named. absurd (grind_qf (named, unnamed)))
+                , any-snoc front field content_length ∙ rw (kept.1, unnamed) (grind_qf)
+                )
+        ] in
+    rw known.i.is (omega only (known.loop-i-test.is, known.len.ensures.value), rw grow next)
+
+pub head-find_length-returns {𝓁} : needs.head-find_length-returns-goal {𝓁}
+head-find_length-returns known length found =
+    let fields = known.args.fields.now in
+    let same : known.loop-i.length ≡ length = grind_qf (found) in
+    let whole : take known.loop-i.i fields ≡ fields =
+        take_of_length-le fields (omega only (known.loop-i-test.is, known.len.ensures.value)) in
+    rw (← same, ← whole) known.loop-i.invariant.1
+
+pub head-find_coding-loop-i-preserved {𝓁} : needs.head-find_coding-loop-i-preserved-goal {𝓁}
+head-find_coding-loop-i-preserved known =
+    let fields = known.args.fields.now in
+    let i = known.loop-i.i in
+    let field = known.element-fields.value in
+    let front = take i fields in
+    let grow : take (i + 1) fields ≡ front ++ [ field ] = take_next fields i known.element-fields.is in
+    let next : any_named (front ++ [ field ]) transfer_encoding ≡ is_some known.if-same_name.coding =
+        elim known.if-same_name.branch [
+          | inl way ↦
+              let named : same_name field.name transfer_encoding ≡ true =
+                  rw (← known.deref.ensures.value) (sym known.same_name.ensures.value ∙ way.if-same_name.is) in
+              rw way.coding-is (any-snoc front field transfer_encoding ∙ grind_qf (named))
+          | inr way ↦
+              let unnamed : same_name field.name transfer_encoding ≡ false =
+                  rw (← known.deref.ensures.value) (sym known.same_name.ensures.value ∙ way.if-same_name.is) in
+              rw way.coding-is (any-snoc front field transfer_encoding ∙ rw (known.loop-i.invariant.1, unnamed) (grind_qf))
+        ] in
+    rw known.i.is (omega only (known.loop-i-test.is, known.len.ensures.value), rw grow next)
+
+pub head-find_coding-returns {𝓁} : needs.head-find_coding-returns-goal {𝓁}
+head-find_coding-returns known coding found =
+    let fields = known.args.fields.now in
+    let same : known.loop-i.coding ≡ coding = grind_qf (found) in
+    let whole : take known.loop-i.i fields ≡ fields =
+        take_of_length-le fields (omega only (known.loop-i-test.is, known.len.ensures.value)) in
+    rw (← same, ← whole) known.loop-i.invariant.1

@@ -1,0 +1,97 @@
+-- A request's head (RFC 9112): what the contract of `parse_head` in `src/head.rt` says of what it accepts.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, List, [], cond, eqb, false, leb, length, not, true, ℕ, ⊤,
+    ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌++◌, ◌||◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌
+from Rattle.core.specs.Text.Char use to_ascii_lowercase
+from Rattle.keratine.specs.Percent use within
+from Rattle.keratine.specs.Wire use clean
+from Rattle.keratine.types use head-Field
+from native.List use get_elem?
+
+-- ---- Folding
+
+abbrev pub starts_blank : List ℕ → Bool
+starts_blank [] = false
+starts_blank (byte ∷ rest) = eqb byte 0x20 || eqb byte 0x09
+
+-- No LF is followed by a space or a tab, which would fold a line onto the one before.
+abbrev pub unfolded : List ℕ → Bool
+unfolded [] = true
+unfolded (byte ∷ rest) = not (eqb byte 0x0a && starts_blank rest) && unfolded rest
+
+-- ---- Tokens and names
+
+-- A byte of a token (RFC 9110, 5.6.2).
+abbrev pub tchar : ℕ → Bool
+tchar byte =
+    within 0x30 0x39 byte || within 0x41 0x5a byte || within 0x61 0x7a byte
+      || eqb byte 0x21 || eqb byte 0x23 || eqb byte 0x24 || eqb byte 0x25 || eqb byte 0x26 || eqb byte 0x27
+      || eqb byte 0x2a || eqb byte 0x2b || eqb byte 0x2d || eqb byte 0x2e || eqb byte 0x5e || eqb byte 0x5f
+      || eqb byte 0x60 || eqb byte 0x7c || eqb byte 0x7e
+
+abbrev pub all_tchar : List ℕ → Bool
+all_tchar [] = true
+all_tchar (byte ∷ rest) = tchar byte && all_tchar rest
+
+abbrev pub is_token : List ℕ → Bool
+is_token [] = false
+is_token (byte ∷ rest) = tchar byte && all_tchar rest
+
+-- Whether a name is `name` in any case, where `name` is lowercase.
+abbrev pub same_name : List ℕ → List ℕ → Bool
+same_name [] [] = true
+same_name (byte ∷ rest) (other ∷ others) = eqb (to_ascii_lowercase byte) other && same_name rest others
+same_name _ _ = false
+
+abbrev pub content_length : List ℕ
+content_length = [ 0x63, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74, 0x2d, 0x6c, 0x65, 0x6e, 0x67, 0x74, 0x68 ]
+
+abbrev pub transfer_encoding : List ℕ
+transfer_encoding = [ 0x74, 0x72, 0x61, 0x6e, 0x73, 0x66, 0x65, 0x72, 0x2d, 0x65, 0x6e, 0x63, 0x6f, 0x64, 0x69, 0x6e, 0x67 ]
+
+abbrev pub host : List ℕ
+host = [ 0x68, 0x6f, 0x73, 0x74 ]
+
+-- ---- Fields
+
+-- A name that is a token, and a value with no CR, LF or NUL.
+abbrev pub IsField : head-Field → Type 0
+IsField field = (is_token field.name ≡ true) × (clean field.value ≡ true)
+
+abbrev pub AllFields : List head-Field → Type 0
+AllFields [] = ⊤
+AllFields (field ∷ rest) = IsField field × AllFields rest
+
+abbrev pub any_named : List head-Field → List ℕ → Bool
+any_named [] name = false
+any_named (field ∷ rest) name = same_name field.name name || any_named rest name
+
+-- Both framings, `Content-Length` and `Transfer-Encoding`.
+abbrev pub lengths_and_codings : List head-Field → Bool
+lengths_and_codings fields = any_named fields content_length && any_named fields transfer_encoding
+
+-- ---- Lengths
+
+-- The number that decimal digits spell, read from the left onto `acc`, or `None` if one isn't a digit.
+abbrev pub decimal_from : ℕ → List ℕ → Option ℕ
+decimal_from acc [] = Some acc
+decimal_from acc (digit ∷ rest) = cond (within 0x30 0x39 digit) (decimal_from (acc * 10 + (digit - 0x30)) rest) None
+
+-- One to eighteen digits.
+abbrev pub decimal : List ℕ → Option ℕ
+decimal digits = cond (leb 1 (length digits) && leb (length digits) 18) (decimal_from 0 digits) None
+
+abbrev pub is_some {ℓ} : {A : Type ℓ} → Option A → Bool
+is_some None = false
+is_some (Some _) = true
+
+-- Every `Content-Length` field says `length`.
+abbrev pub LengthsAre : List head-Field → Option ℕ → Type 0
+LengthsAre [] length = ⊤
+LengthsAre (field ∷ rest) length = (same_name field.name content_length ≡ true → decimal field.value ≡ length) × LengthsAre rest length
+
+-- Every `Content-Length` field says the same length, which is `length`, and there is a length if there is such a field.
+abbrev pub OneLength : List head-Field → Option ℕ → Type 0
+OneLength fields length = LengthsAre fields length × (any_named fields content_length ≡ is_some length)

@@ -1,0 +1,412 @@
+//! A request's head (RFC 9112, 2 to 6), parsed from the bytes that `Inbox::take_head` took.
+//!
+//! The parser refuses what two HTTP implementations could read two ways, since that is how requests are smuggled past
+//! a proxy, and `parse_head`'s contract states what an accepted head can't have: a folded line, a header name that
+//! isn't a token, a value with a CR, an LF or a NUL, `Content-Length` with `Transfer-Encoding`, two different lengths,
+//! a target that isn't a path, or, in HTTP/1.1, no `Host`.
+
+use crate::wire::{find_break, is_clean};
+
+ghost { use Rattle.keratine.specs.Head as spec };
+ghost { use Rattle.keratine.specs.Wire as wire };
+ghost { from native.List use get_elem? };
+
+/// A header field as it came: its name, and its value without the spaces around it.
+#[derive(Drop)]
+pub struct Field {
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+/// What `parse_head` found.
+#[derive(Drop)]
+pub struct Head {
+    pub method: Vec<u8>,
+    /// The path and query, which start with `/`.
+    pub target: Vec<u8>,
+    pub is_http10: bool,
+    pub fields: Vec<Field>,
+    pub content_length: Option<usize>,
+    pub is_chunked: bool,
+    pub keep_alive: bool,
+    pub expects_continue: bool,
+}
+
+/// Why a head was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    BadRequest,
+    NotImplemented,
+    VersionNotSupported,
+}
+
+#[derive(Drop)]
+struct RequestLine {
+    method: Vec<u8>,
+    target: Vec<u8>,
+    is_http10: bool,
+}
+
+const CONTENT_LENGTH: &[u8] = b"content-length";
+const TRANSFER_ENCODING: &[u8] = b"transfer-encoding";
+const HOST: &[u8] = b"host";
+const CONNECTION: &[u8] = b"connection";
+const EXPECT: &[u8] = b"expect";
+
+/// Parses a head: the request line, the header fields, and the empty line that ends them.
+#[total]
+pub fn parse_head(raw: &[u8]) -> Result<Head, Refusal>
+    ensures unfolded { (head : _) → result ≡ Ok head → spec.unfolded raw.now ≡ true }
+    ensures method { (head : _) → result ≡ Ok head → spec.is_token head.method ≡ true }
+    ensures target { (head : _) → result ≡ Ok head → get_elem? head.target 0 ≡ Some 0x2f }
+    ensures fields { (head : _) → result ≡ Ok head → spec.AllFields head.fields }
+    ensures one_length { (head : _) → result ≡ Ok head → spec.OneLength head.fields head.content_length }
+    ensures one_framing { (head : _) → result ≡ Ok head → spec.lengths_and_codings head.fields ≡ false }
+    ensures chunked { (head : _) → result ≡ Ok head → head.is_chunked ≡ true → head.content_length ≡ None }
+    ensures host { (head : _) → result ≡ Ok head → head.is_http10 ≡ false → spec.any_named head.fields spec.host ≡ true }
+{
+    if !is_unfolded(raw) {
+        return Err(Refusal::BadRequest);
+    }
+    let Some(end) = line_end(raw, 0) else { return Err(Refusal::BadRequest) };
+    let RequestLine { method, target, is_http10 } = parse_request_line(&raw[..end])?;
+    let fields = parse_fields(raw, end + 2)?;
+    let content_length = find_length(&fields)?;
+    let coding = find_coding(&fields)?;
+    if !is_http10 && !any_named(&fields, HOST) {
+        return Err(Refusal::BadRequest);
+    }
+    let is_chunked = match coding {
+        None => false,
+        Some(_) if content_length.is_some() || is_http10 => return Err(Refusal::BadRequest),
+        Some(true) => true,
+        Some(false) => return Err(Refusal::NotImplemented),
+    };
+    let keep_alive = if is_http10 { lists_token(&fields, CONNECTION, b"keep-alive") } else { !lists_token(&fields, CONNECTION, b"close") };
+    let expects_continue = expects_continue(&fields);
+    Ok(Head { method, target, is_http10, fields, content_length, is_chunked, keep_alive, expects_continue })
+}
+
+/// The header fields from `start`, through the empty line that ends them.
+#[total]
+fn parse_fields(raw: &[u8], start: usize) -> Result<Vec<Field>, Refusal>
+    ensures { (fields : _) → result ≡ Ok fields → spec.AllFields fields }
+{
+    let mut fields: Vec<Field> = Vec::new();
+    let mut start = start;
+    'field: loop {
+        let Some(end) = line_end(raw, start) else { return Err(Refusal::BadRequest) };
+        if end == start {
+            return Ok(fields);
+        }
+        let Some(field) = parse_field(&raw[start..end]) else { return Err(Refusal::BadRequest) };
+        fields.push(field);
+        start = end + 2;
+    }
+}
+
+/// The length that the `Content-Length` fields give, if they give one, and refuses lengths that differ.
+#[total]
+fn find_length(fields: &[Field]) -> Result<Option<usize>, Refusal>
+    ensures { (length : _) → result ≡ Ok length → spec.OneLength fields.now length }
+{
+    let mut length: Option<usize> = None;
+    let mut i = 0;
+    while i < fields.len() {
+        if same_name(&fields[i].name, CONTENT_LENGTH) {
+            let Some(found) = decimal(&fields[i].value) else { return Err(Refusal::BadRequest) };
+            if let Some(earlier) = length {
+                if earlier != found {
+                    return Err(Refusal::BadRequest);
+                }
+            }
+            length = Some(found);
+        }
+        i += 1;
+    }
+    Ok(length)
+}
+
+/// Whether the `Transfer-Encoding` field asks for chunked, or `None` if there is none; two such fields are refused.
+#[total]
+fn find_coding(fields: &[Field]) -> Result<Option<bool>, Refusal>
+    ensures { (coding : _) → result ≡ Ok coding → spec.any_named fields.now spec.transfer_encoding ≡ spec.is_some coding }
+{
+    let mut coding: Option<bool> = None;
+    let mut i = 0;
+    while i < fields.len() {
+        if same_name(&fields[i].name, TRANSFER_ENCODING) {
+            if coding.is_some() {
+                return Err(Refusal::BadRequest);
+            }
+            coding = Some(same_name(&fields[i].value, b"chunked"));
+        }
+        i += 1;
+    }
+    Ok(coding)
+}
+
+/// Whether a field is called `name`, in any case.
+#[total]
+fn any_named(fields: &[Field], name: &[u8]) -> bool
+    ensures { result ≡ spec.any_named fields.now name.now }
+{
+    let mut i = 0;
+    while i < fields.len() {
+        if same_name(&fields[i].name, name) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether a field called `name` lists `token`.
+#[total]
+fn lists_token(fields: &[Field], name: &[u8], token: &[u8]) -> bool {
+    let mut i = 0;
+    while i < fields.len() {
+        if same_name(&fields[i].name, name) && has_token(&fields[i].value, token) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether the last `Expect` field is `100-continue`.
+#[total]
+fn expects_continue(fields: &[Field]) -> bool {
+    let mut expects = false;
+    let mut i = 0;
+    while i < fields.len() {
+        if same_name(&fields[i].name, EXPECT) {
+            expects = same_name(&fields[i].value, b"100-continue");
+        }
+        i += 1;
+    }
+    expects
+}
+
+/// Whether no line starts with a space or a tab, which would fold it onto the line before (RFC 9112, 5.2).
+#[total]
+fn is_unfolded(raw: &[u8]) -> bool
+    ensures { result ≡ spec.unfolded raw.now }
+{
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\n' && i + 1 < raw.len() && (raw[i + 1] == b' ' || raw[i + 1] == b'\t') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Where the line that starts at `from` ends, if a CR LF ends it and it has no other CR or LF.
+#[total]
+fn line_end(raw: &[u8], from: usize) -> Option<usize>
+    ensures { (end : ℕ) → result ≡ Some end → (from ≤ end) × (end + 2 ≤ length raw.now) }
+{
+    let end = find_break(raw, from)?;
+    if end + 1 < raw.len() && raw[end] == b'\r' && raw[end + 1] == b'\n' {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+/// The method, the target and the version, with one space between each.
+#[total]
+fn parse_request_line(line: &[u8]) -> Result<RequestLine, Refusal>
+    ensures { (parsed : _) → result ≡ Ok parsed → (spec.is_token parsed.method ≡ true) × (get_elem? parsed.target 0 ≡ Some 0x2f) }
+{
+    let Some(first) = find_byte(line, b' ', 0) else { return Err(Refusal::BadRequest) };
+    let Some(second) = find_byte(line, b' ', first + 1) else { return Err(Refusal::BadRequest) };
+    let method = &line[..first];
+    let target = &line[first + 1..second];
+    let version = &line[second + 1..];
+    if find_byte(version, b' ', 0).is_some() {
+        return Err(Refusal::BadRequest);
+    }
+    let is_http10 = if version == b"HTTP/1.1" {
+        false
+    } else if version == b"HTTP/1.0" {
+        true
+    } else if version.len() >= 5 && &version[..5] == b"HTTP/" {
+        return Err(Refusal::VersionNotSupported);
+    } else {
+        return Err(Refusal::BadRequest);
+    };
+    if !is_token(method) {
+        return Err(Refusal::BadRequest);
+    }
+    let Some(target) = origin_form(target) else { return Err(Refusal::BadRequest) };
+    Ok(RequestLine { method: method.to_vec(), target, is_http10 })
+}
+
+/// The path and query of a request target: an origin form as it is, and an absolute form without its scheme and host.
+#[total]
+fn origin_form(target: &[u8]) -> Option<Vec<u8>>
+    ensures { (path : List ℕ) → result ≡ Some path → get_elem? path 0 ≡ Some 0x2f }
+{
+    if target.len() > 0 && target[0] == b'/' {
+        return Some(target.to_vec());
+    }
+    let skip = if starts_with_name(target, b"http://") {
+        7
+    } else if starts_with_name(target, b"https://") {
+        8
+    } else {
+        return None;
+    };
+    if target.len() <= skip {
+        return None;
+    }
+    match find_byte(target, b'/', skip) {
+        Some(at) => Some(target[at..].to_vec()),
+        None => {
+            let mut root = Vec::new();
+            root.push(b'/');
+            Some(root)
+        }
+    }
+}
+
+/// A header field line: a token, a colon, and a value without CR, LF or NUL, with the spaces around it dropped.
+#[total]
+fn parse_field(line: &[u8]) -> Option<Field>
+    ensures { (field : _) → result ≡ Some field → spec.IsField field }
+{
+    let colon = find_byte(line, b':', 0)?;
+    let name = &line[..colon];
+    if !is_token(name) {
+        return None;
+    }
+    let value = trim(&line[colon + 1..]);
+    if !is_clean(value) {
+        return None;
+    }
+    Some(Field { name: name.to_vec(), value: value.to_vec() })
+}
+
+/// Where `byte` first is, from `from`.
+#[total]
+fn find_byte(bytes: &[u8], byte: u8, from: usize) -> Option<usize>
+    ensures { (at : ℕ) → result ≡ Some at → (from ≤ at) × (at < length bytes.now) × (get_elem? bytes.now at ≡ Some byte) }
+{
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == byte {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `bytes` without the spaces and tabs at either end.
+#[total]
+fn trim(bytes: &[u8]) -> &[u8] {
+    let mut start = 0;
+    while start < bytes.len() && (bytes[start] == b' ' || bytes[start] == b'\t') {
+        start += 1;
+    }
+    let mut end = bytes.len();
+    while end > start && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t') {
+        end -= 1;
+    }
+    &bytes[start..end]
+}
+
+/// Whether `bytes` is a token (RFC 9110, 5.6.2): one or more letters, digits or ``!#$%&'*+-.^_`|~``.
+#[total]
+fn is_token(bytes: &[u8]) -> bool
+    ensures { result ≡ spec.is_token bytes.now }
+{
+    if bytes.is_empty() {
+        return false;
+    }
+    for &byte in bytes {
+        if !is_token_byte(byte) {
+            return false;
+        }
+    }
+    true
+}
+
+#[total]
+fn is_token_byte(byte: u8) -> bool
+    ensures { result ≡ spec.tchar byte }
+{
+    byte.is_ascii_alphanumeric()
+        || byte == b'!' || byte == b'#' || byte == b'$' || byte == b'%' || byte == b'&' || byte == b'\''
+        || byte == b'*' || byte == b'+' || byte == b'-' || byte == b'.' || byte == b'^' || byte == b'_'
+        || byte == b'`' || byte == b'|' || byte == b'~'
+}
+
+/// Whether `name` is `lower` in any case. `lower` is lowercase.
+#[total]
+fn same_name(name: &[u8], lower: &[u8]) -> bool
+    ensures { result ≡ spec.same_name name.now lower.now }
+{
+    if name.len() != lower.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < name.len() {
+        if name[i].to_ascii_lowercase() != lower[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `text` starts with `lower` in any case.
+#[total]
+fn starts_with_name(text: &[u8], lower: &[u8]) -> bool {
+    text.len() >= lower.len() && same_name(&text[..lower.len()], lower)
+}
+
+/// The number that one to eighteen decimal digits spell.
+#[total]
+fn decimal(digits: &[u8]) -> Option<usize>
+    ensures { (n : ℕ) → result ≡ Some n → spec.decimal digits.now ≡ Some n }
+{
+    if digits.is_empty() || digits.len() > 18 {
+        return None;
+    }
+    let mut value: usize = 0;
+    let mut i = 0;
+    while i < digits.len() {
+        let digit = digits[i];
+        if digit < b'0' || digit > b'9' {
+            return None;
+        }
+        // Eighteen digits stay below 10^18, so this never refuses what the length allows.
+        if value >= 1_000_000_000_000_000_000 {
+            return None;
+        }
+        value = value * 10 + (digit - b'0') as usize;
+        i += 1;
+    }
+    Some(value)
+}
+
+/// Whether a comma-separated list has `lower` as one of its items, in any case.
+#[total]
+fn has_token(list: &[u8], lower: &[u8]) -> bool {
+    let mut start = 0;
+    'item: while start <= list.len() {
+        let end = match find_byte(list, b',', start) {
+            Some(at) => at,
+            None => list.len(),
+        };
+        if same_name(trim(&list[start..end]), lower) {
+            return true;
+        }
+        start = end + 1;
+    }
+    false
+}

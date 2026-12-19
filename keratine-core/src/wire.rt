@@ -196,7 +196,7 @@ enum Found {
 
 /// Where the first CR or LF from `from` is.
 #[total]
-fn find_break(bytes: &[u8], from: usize) -> Option<usize>
+pub(crate) fn find_break(bytes: &[u8], from: usize) -> Option<usize>
     ensures { (at : ℕ) → result ≡ Some at → (from ≤ at) × (at < length bytes.now) × spec.IsBreak bytes.now at }
 {
     let mut i = from;
@@ -211,7 +211,7 @@ fn find_break(bytes: &[u8], from: usize) -> Option<usize>
 
 /// Whether `text` has no CR, LF or NUL.
 #[total]
-fn is_clean(text: &[u8]) -> bool
+pub(crate) fn is_clean(text: &[u8]) -> bool
     ensures { result ≡ spec.clean text.now }
 {
     for &byte in text {

@@ -1,0 +1,89 @@
+-- Facts about the specs of `specs/Head.antt`, for the proofs of `src/head.rt`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, List, [], cond, eqb, false, length, not, true, ℕ, refl, ⊤,
+    ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌++◌, ◌||◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, inl, inr
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.core.specs.Text.Char use to_ascii_lowercase
+from Rattle.keratine.specs.Head use
+    AllFields, IsField, LengthsAre, any_named, content_length, decimal, decimal_from, same_name, starts_blank, unfolded
+from Rattle.keratine.specs.Percent use within
+from Rattle.keratine.types use head-Field
+from native.List use drop, drop_of_length-le, get_elem?
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- Names
+
+pub same_name-lengths : (name lower : List ℕ) → length name ≢ length lower → same_name name lower ≡ false
+same_name-lengths [] [] differ = absurd (differ refl)
+same_name-lengths [] (other ∷ others) _ = refl
+same_name-lengths (byte ∷ rest) [] _ = refl
+same_name-lengths (byte ∷ rest) (other ∷ others) differ =
+    let shorter : length rest ≢ length others = λ same. differ (grind (same)) in
+    grind_qf (same_name-lengths rest others shorter)
+
+pub same_name-step : (name lower : List ℕ) (i x y : ℕ) → get_elem? name i ≡ Some x → get_elem? lower i ≡ Some y
+    → same_name (drop i name) (drop i lower) ≡ (eqb (to_ascii_lowercase x) y && same_name (drop (i + 1) name) (drop (i + 1) lower))
+same_name-step name lower i x y at_name at_lower = rw (drop_next name i at_name, drop_next lower i at_lower) refl
+
+pub same_name-end : (name lower : List ℕ) (i : ℕ) → length name ≤ i → length lower ≤ i
+    → same_name (drop i name) (drop i lower) ≡ true
+same_name-end name lower i name_done lower_done =
+    rw (drop_of_length-le name name_done, drop_of_length-le lower lower_done) refl
+
+-- ---- Folding
+
+pub unfolded-step : (raw : List ℕ) (i x : ℕ) → get_elem? raw i ≡ Some x
+    → unfolded (drop i raw) ≡ (not (eqb x 0x0a && starts_blank (drop (i + 1) raw)) && unfolded (drop (i + 1) raw))
+unfolded-step raw i x found = rw (drop_next raw i found) refl
+
+pub blank-next : (raw : List ℕ) (j y : ℕ) → get_elem? raw j ≡ Some y → starts_blank (drop j raw) ≡ (eqb y 0x20 || eqb y 0x09)
+blank-next raw j y found = rw (drop_next raw j found) refl
+
+pub blank-end : (raw : List ℕ) (j : ℕ) → length raw ≤ j → starts_blank (drop j raw) ≡ false
+blank-end raw j done = rw (drop_of_length-le raw done) refl
+
+pub unfolded-end : (raw : List ℕ) (i : ℕ) → length raw ≤ i → unfolded (drop i raw) ≡ true
+unfolded-end raw i done = rw (drop_of_length-le raw done) refl
+
+-- ---- Decimal digits
+
+pub decimal-step : (acc : ℕ) (digits : List ℕ) (i digit : ℕ) → get_elem? digits i ≡ Some digit → within 0x30 0x39 digit ≡ true
+    → decimal_from acc (drop i digits) ≡ decimal_from (acc * 10 + (digit - 0x30)) (drop (i + 1) digits)
+decimal-step acc digits i digit found is_digit = ap (decimal_from acc) (drop_next digits i found) ∙ rw is_digit refl
+
+pub decimal-end : (acc : ℕ) (digits : List ℕ) (i : ℕ) → length digits ≤ i → decimal_from acc (drop i digits) ≡ Some acc
+decimal-end acc digits i done = rw (drop_of_length-le digits done) refl
+
+-- ---- Lists of fields
+
+pub any-snoc : (fields : List head-Field) (field : head-Field) (name : List ℕ)
+    → any_named (fields ++ [ field ]) name ≡ (any_named fields name || same_name field.name name)
+any-snoc [] field name = grind_qf
+any-snoc (first ∷ rest) field name = grind_qf (any-snoc rest field name)
+
+pub all-snoc : (fields : List head-Field) (field : head-Field) → AllFields fields → IsField field → AllFields (fields ++ [ field ])
+all-snoc [] field _ is_field = (is_field, tt)
+all-snoc (first ∷ rest) field all is_field = (all.0, all-snoc rest field all.1 is_field)
+
+pub lengths-snoc : (fields : List head-Field) (field : head-Field) (length : Option ℕ)
+    → LengthsAre fields length → (same_name field.name content_length ≡ true → decimal field.value ≡ length)
+    → LengthsAre (fields ++ [ field ]) length
+lengths-snoc [] field length _ last = (last, tt)
+lengths-snoc (first ∷ rest) field length all last = (all.0, lengths-snoc rest field length all.1 last)
+
+-- With no `Content-Length` field, every length is what they all say.
+pub lengths-unnamed : (fields : List head-Field) (length : Option ℕ)
+    → any_named fields content_length ≡ false → LengthsAre fields length
+lengths-unnamed [] length _ = tt
+lengths-unnamed (first ∷ rest) length none =
+    let this : same_name first.name content_length ≡ false = grind_qf (none) in
+    let others : any_named rest content_length ≡ false = grind_qf (none) in
+    (λ named. absurd (grind_qf (named, this)), lengths-unnamed rest length others)
+
+pub any-at : (fields : List head-Field) (i : ℕ) (field : head-Field) (name : List ℕ)
+    → get_elem? fields i ≡ Some field → same_name field.name name ≡ true → any_named fields name ≡ true
+any-at [] i field name found _ = absurd (grind_qf (found))
+any-at (first ∷ rest) zero field name found named = grind_qf (found, named)
+any-at (first ∷ rest) (suc i) field name found named = grind_qf (any-at rest i field name found named)

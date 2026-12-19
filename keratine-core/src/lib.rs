@@ -17,6 +17,7 @@
 mod app;
 mod date;
 mod error;
+mod head;
 mod headers;
 mod method;
 mod percent;

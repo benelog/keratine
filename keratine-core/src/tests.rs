@@ -196,7 +196,38 @@ fn serves_over_the_network() {
     let old = exchange(port, "GET /hello/a HTTP/1.0\r\n\r\n");
     assert!(old.starts_with("HTTP/1.1 200 OK\r\n") && old.contains("Connection: close"), "{}", old);
 
+    // Empty lines before a request are skipped, and an absolute-form target is read as its path.
+    let blank = exchange(port, "\r\n\r\nGET http://x/hello/c HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    assert!(blank.starts_with("HTTP/1.1 200 OK\r\n") && blank.ends_with("Hello, c"), "{}", blank);
+
+    // Chunk extensions and trailer fields are read and dropped.
+    let extended = exchange(port, "POST /todos HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6;a=b\r\n{\"titl\r\n9\r\ne\":\"cut\"}\r\n0\r\nX-Sum: 1\r\n\r\n");
+    assert!(extended.starts_with("HTTP/1.1 201 Created\r\n"), "{}", extended);
+
+    for refused in [
+        // a folded line
+        "GET /hello/a HTTP/1.1\r\nHost: x\r\nX-A: a\r\n b\r\n\r\n",
+        // a space before the colon
+        "GET /hello/a HTTP/1.1\r\nHost : x\r\n\r\n",
+        // two different lengths
+        "POST /todos HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd",
+        // a bare LF inside a chunk's size line, which another reader could take for its end
+        "POST /todos HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3;a\nb\r\nabc\r\n0\r\n\r\n",
+        // a target that is no path
+        "GET hello HTTP/1.1\r\nHost: x\r\n\r\n",
+    ] {
+        let reply = exchange(port, refused);
+        assert!(reply.starts_with("HTTP/1.1 400 "), "{:?}: {}", refused, reply);
+    }
+
     server.stop();
+}
+
+#[test]
+fn a_header_value_cannot_add_a_header() {
+    let lines = vec![b"HTTP/1.1 200 OK".to_vec(), b"X-A: a\r\nX-Injected: 1".to_vec(), b"X-B: b\x00".to_vec(), Vec::new(), b"X-C: c".to_vec()];
+    let head = crate::wire::head_bytes(&lines);
+    assert_eq!(String::from_utf8(head).unwrap(), "HTTP/1.1 200 OK\r\nX-C: c\r\n\r\n");
 }
 
 #[test]
