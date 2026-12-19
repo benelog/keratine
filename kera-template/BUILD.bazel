@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# What compiled templates call at run time: Html, escaping and Render. It needs nothing but std.
+# The compiler that turns templates into Rust is //kera-template/compiler, and templates.bzl runs it.
+rattle_library(
+    name = "kera_template",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "kera_template_test",
+    size = "small",
+    crate = ":kera_template",
+)

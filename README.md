@@ -24,7 +24,7 @@ A rattlesnake's rattle is made of keratin, segment by segment.
 * **Traced with OpenTelemetry, if asked.**
   `keratine-otel` turns each request and each SQL statement into OpenTelemetry spans and sends them over OTLP/HTTP, so any collector, or [Spider Sense](https://spider-sense.benelog.net) on a developer's machine, shows what was slow and which request ran which queries.
 * **Standalone pieces.**
-  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH and ECDSA P-256 and P-384 (`kera-ecc`), X.509 certificates (`kera-x509`) and a TLS 1.3 client (`kera-tls`) depend on nothing but std and each other, so any Rattle program can take them alone.
+  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH and ECDSA P-256 and P-384 (`kera-ecc`), X.509 certificates (`kera-x509`), a TLS 1.3 client (`kera-tls`) and templates compiled to Rust (`kera-template`) depend on nothing but std and each other, so any Rattle program can take them alone.
 
 ## Modules
 
@@ -45,7 +45,8 @@ A rattlesnake's rattle is made of keratin, segment by segment.
 | `kera-x509` | `kera_x509` | X.509 certificates: DER parsing, chains to trust anchors from a PEM bundle, validity and host names |
 | `kera-tls` | `kera_tls` | A TLS 1.3 client over any `Read + Write` |
 | `kera-otlp` | `kera_otlp` | OpenTelemetry spans, W3C trace context, and an exporter over OTLP/HTTP in JSON |
-| `example-todo` | | A todo list with a JSON API, on SQLite or MySQL |
+| `kera-template` | `kera_template` | HTML and text templates, compiled at build time into typed Rust functions |
+| `example-todo` | | A todo list with a JSON API and a page from a template, on SQLite or MySQL |
 
 ## Requirements
 
@@ -113,6 +114,7 @@ The first build proves Rattle's standard library and the crates it uses, which t
 | JSON, hashes, RSA, ciphers or X25519 and P-256 alone | `@keratine//kera-json:kera_json`, `@keratine//kera-sha:kera_sha`, `@keratine//kera-rsa:kera_rsa`, `@keratine//kera-aead:kera_aead`, `@keratine//kera-ecc:kera_ecc` |
 | Certificates, or a TLS 1.3 client | `@keratine//kera-x509:kera_x509`, `@keratine//kera-tls:kera_tls` |
 | Tracing with OpenTelemetry | `@keratine//keratine-otel:keratine_otel`, `@keratine//kera-otlp:kera_otlp` |
+| Templates | `@keratine//kera-template:kera_template`, and see "Templates" below |
 
 The SQLite driver links SQLite's C library, so a program that uses it takes three more steps:
 
@@ -151,6 +153,38 @@ db.execute_batch("CREATE TABLE IF NOT EXISTS todo (id INTEGER PRIMARY KEY, title
 db.execute("INSERT INTO todo (title) VALUES (?)", params!["write the manual"])?;
 let titles = db.query_map("SELECT title FROM todo ORDER BY id", params![], |row| row.get::<String>("title"))?;
 ```
+
+## Templates
+
+A template is a file in `templates/` with typed parameters, and the build turns it into a Rust function:
+
+```html
+@import crate::todo::Todo
+@param todos: &[Todo]
+
+<ul>
+  @for(todo in todos)
+  <li@if(todo.done) class="done"@endif>${todo.title}</li>
+  @endfor
+</ul>
+```
+
+```starlark
+load("@keratine//kera-template:templates.bzl", "template_sources")
+
+template_sources(name = "app_src", templates = glob(["templates/*.html"]))
+
+rattle_binary(
+    name = "app",
+    srcs = [":app_src"],
+    root = "app_src/main.rs",
+    deps = ["@keratine//kera-template:kera_template", ...],
+)
+```
+
+With `mod templates;` in `src/main.rs`, a handler calls `templates::index(&todos)`, which returns `Html` with every value escaped.
+A misspelt field is a compile error, and a `.txt` template prints values without escaping.
+`notes/decisions.md` has the whole syntax, under "Templates".
 
 ## Tracing
 
@@ -206,7 +240,7 @@ Every crate builds, and every test passes, with the compiler bootstrapped from R
 
 | What | Verdict |
 |---|---|
-| `kera-json`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-x509`, `kera-tls`, `kera-otlp`, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-sqlite`, `keratine-otel`, `keratine-test` | Proved memory safe, every module, with their tests |
+| `kera-json`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-x509`, `kera-tls`, `kera-otlp`, `kera-template` and its compiler, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-sqlite`, `keratine-otel`, `keratine-test` | Proved memory safe, every module, with their tests |
 | `keratine-mysql`'s, `kera-tls`'s and `keratine-client`'s `live_check` | Executables with an unconditional verdict |
 | `example-todo`, and `keratine-sqlite`'s tests | An executable with a verdict that assumes `keratine_sqlite`'s C functions as axioms |
 

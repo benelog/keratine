@@ -2,8 +2,9 @@ use keratine::{App, Json};
 use keratine_sqlite::SqliteOptions;
 use keratine_test::TestClient;
 
+use crate::repository::{Schema, TodoRepository};
 use crate::routes;
-use crate::todo::{Schema, TodoRepository};
+use crate::todo::now_millis;
 
 fn app() -> App {
     let repository = TodoRepository::create(SqliteOptions::memory().pool(1), Schema::Sqlite).unwrap();
@@ -16,8 +17,12 @@ fn creates_lists_updates_and_deletes() {
     let mut client = TestClient::new(&app);
     client.get("/api/todos").assert_status(200).assert_contains("[]");
 
+    let before = now_millis();
     let created = client.post_json("/api/todos", &Json::object().with("title", "  write the manual  "));
+    let after = now_millis();
     created.assert_status(201).assert_header("Location", "/api/todos/1");
+    let created_at = created.json().i64_field("createdAt").unwrap();
+    assert!(before <= created_at && created_at <= after);
     assert_eq!(created.json().str_field("title").unwrap(), "write the manual");
     assert_eq!(created.json().bool_field("done").unwrap(), false);
 
@@ -53,4 +58,17 @@ fn serves_the_page_with_safe_headers() {
     let app = app();
     let mut client = TestClient::new(&app);
     client.get("/").assert_status(200).assert_contains("<title>Todo").assert_header("X-Content-Type-Options", "nosniff");
+}
+
+#[test]
+fn renders_the_list_on_the_server_with_titles_escaped() {
+    let app = app();
+    let mut client = TestClient::new(&app);
+    client.get("/").assert_contains(r#"<li class="empty">Nothing to do.</li>"#);
+
+    client.post_json("/api/todos", &Json::object().with("title", "<script>alert(1)</script>"));
+    client.patch_json("/api/todos/1", &Json::object().with("done", true));
+    let page = client.get("/");
+    page.assert_contains(r#"<li class="done"><input type="checkbox" aria-label="Done" checked><span>&lt;script&gt;alert(1)&lt;/script&gt;</span>"#);
+    assert!(!page.text().contains("Nothing to do.</li>"));
 }

@@ -1,0 +1,25 @@
+@import crate::Item
+@import kera_template::Html
+@param customer: &str
+@param items: &[Item]
+@param note: Option<Html>
+
+<h1>Order for ${customer}</h1>
+@if(items.is_empty())
+<p>Nothing yet.</p>
+@elseif(items.len() == 1)
+<p>One item.</p>
+@else
+<p>${items.len()} items.</p>
+@endif
+<ul>
+  @for(item in items)
+  <li title="${item.name}"@if(item.count > 9) class="bulk"@endif>${item.count} × ${item.name}</li>
+  @endfor
+</ul>
+${note}
+<script>
+@raw
+const total = `${count} items`;
+@endraw
+</script>

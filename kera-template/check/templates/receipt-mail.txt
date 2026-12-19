@@ -1,0 +1,8 @@
+@import crate::Item
+@param customer: &str
+@param items: &[Item]
+
+Dear ${customer},
+@for(item in items)
+- ${item.name}: ${item.count} at ${format!("{}.{:02}", item.cents / 100, item.cents % 100)}
+@endfor

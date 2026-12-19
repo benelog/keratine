@@ -12,8 +12,9 @@
 //! Without `--otel`, OpenTelemetry's environment variables decide: `OTEL_EXPORTER_OTLP_ENDPOINT` turns tracing on,
 //! and `OTEL_SERVICE_NAME` renames the service from `todo`.
 
-mod page;
+mod repository;
 mod routes;
+mod templates;
 mod todo;
 
 use kera_otlp::Endpoint;
@@ -23,7 +24,7 @@ use keratine_mysql::MySqlOptions;
 use keratine_otel::{Otel, OtelConfig};
 use keratine_sqlite::SqliteOptions;
 
-use todo::{Schema, TodoRepository};
+use repository::{Schema, TodoRepository};
 
 struct Settings {
     port: u16,

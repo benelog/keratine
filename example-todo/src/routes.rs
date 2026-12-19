@@ -1,7 +1,8 @@
 use keratine::{App, HttpError, Request, Response, Status};
 
-use crate::page;
-use crate::todo::{TodoInput, TodoRepository};
+use crate::repository::TodoRepository;
+use crate::templates;
+use crate::todo::{now_millis, TodoInput};
 
 const MAX_TITLE: usize = 200;
 
@@ -23,7 +24,8 @@ fn not_found(id: i64) -> HttpError {
 /// The whole app: every route and filter, in one place, as plain closures over the repository.
 pub fn build(todos: TodoRepository) -> App {
     let mut app = App::new();
-    app.get("/", |_: &Request| Ok(Response::html(page::INDEX)));
+    let page = todos.clone();
+    app.get("/", move |_: &Request| Ok(Response::html(templates::index(&page.list(None)?))));
     app.get("/health", |_: &Request| Ok(Response::text("ok")));
 
     app.path("/api/todos", |api| {
@@ -42,7 +44,7 @@ pub fn build(todos: TodoRepository) -> App {
         api.post("/", move |req: &Request| {
             let input: TodoInput = req.body_as()?;
             let title = checked_title(input.title.as_deref().unwrap_or(""))?;
-            let todo = add.add(&title)?;
+            let todo = add.add(&title, now_millis())?;
             Ok(Response::json(&todo).with_status(Status::CREATED).with_header("Location", &format!("/api/todos/{}", todo.id)))
         });
 

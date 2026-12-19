@@ -1,6 +1,7 @@
-//! The one page: plain HTML and a little JavaScript that calls the JSON API.
+@import crate::todo::Todo
+@param todos: &[Todo]
 
-pub const INDEX: &str = r#"<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -37,9 +38,17 @@ pub const INDEX: &str = r#"<!DOCTYPE html>
     <button type="submit">Add</button>
   </form>
   <div class="error" id="error" role="alert"></div>
-  <ul id="list"></ul>
+  <ul id="list">
+    @for(todo in todos)
+    <li@if(todo.done) class="done"@endif><input type="checkbox" aria-label="Done"@if(todo.done) checked@endif><span>${todo.title}</span><button>Delete</button></li>
+    @endfor
+    @if(todos.is_empty())
+    <li class="empty">Nothing to do.</li>
+    @endif
+  </ul>
 </main>
 <script>
+@raw
 const list = document.getElementById('list');
 const error = document.getElementById('error');
 
@@ -104,7 +113,7 @@ document.getElementById('add').onsubmit = (event) => {
 };
 
 run(async () => {});
+@endraw
 </script>
 </body>
 </html>
-"#;

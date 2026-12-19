@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+# Turns .html and .txt templates into one Rust module. //kera-template:templates.bzl runs it at build time.
+rattle_binary(
+    name = "kera_template_compiler",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "kera_template_compiler_test",
+    size = "small",
+    crate = ":kera_template_compiler",
+)

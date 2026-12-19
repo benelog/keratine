@@ -1,0 +1,24 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("//kera-template:templates.bzl", "template_sources")
+
+# Compiles templates/ with the compiler and runs them, so that the whole path from a template to its output is tested.
+template_sources(
+    name = "check_src",
+    templates = glob(["templates/*"]),
+)
+
+rattle_library(
+    name = "kera_template_check",
+    srcs = [":check_src"],
+    root = "check_src/lib.rs",
+    deps = [
+        "//kera-template:kera_template",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "kera_template_check_test",
+    size = "small",
+    crate = ":kera_template_check",
+)
