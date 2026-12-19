@@ -1,0 +1,775 @@
+//! RFC 8448's simple 1-RTT trace (section 3), replayed against the client, and hand-made servers for the cases that
+//! the trace doesn't cover.
+//!
+//! The trace's values are copied from the RFC's text as hexadecimal, each with the step and the label that the RFC
+//! gives it. Its server certificate is a self-signed RSA certificate for "rsa", valid from 2016 to 2026; the
+//! replay trusts it as its own anchor, at a time in 2018, without a host name.
+
+use std::io::{Read, Write};
+use std::sync::Arc;
+
+use kera_x509::{Certificate, TrustAnchors, X509Error};
+
+use crate::cipher::Protection;
+use crate::codec::Reader;
+use crate::error::*;
+use crate::handshake::ClientSecrets;
+use crate::schedule::{expand_label, finished_data, hkdf_label, Hash, Schedule};
+use crate::stream::connect_with;
+use crate::*;
+
+// client: create an ephemeral x25519 key pair: private key
+const CLIENT_PRIVATE_KEY: &str = "49af42ba7f7994852d713ef2784bcbcaa7911de26adc5642cb634540e7ea5005";
+
+// client: create an ephemeral x25519 key pair: public key
+const CLIENT_PUBLIC_KEY: &str = "99381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c";
+
+// client: construct a ClientHello handshake message: ClientHello
+const CLIENT_HELLO: &str = "\
+    010000c00303cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece700000613011303130201\
+    0000910000000b0009000006736572766572ff01000100000a00140012001d0017001800190100010101020103010400\
+    230000003300260024001d002099381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c002b00\
+    03020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00020101001c\
+    00024001";
+
+// client: send handshake record: complete record
+const CLIENT_HELLO_RECORD: &str = "\
+    16030100c4010000c00303cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece70000061301\
+    13031302010000910000000b0009000006736572766572ff01000100000a00140012001d001700180019010001010102\
+    0103010400230000003300260024001d002099381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529a\
+    af2c002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00\
+    020101001c00024001";
+
+// server: extract secret "early": secret
+const EARLY_SECRET: &str = "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a";
+
+// server: create an ephemeral x25519 key pair: public key
+const SERVER_PUBLIC_KEY: &str = "c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f";
+
+// server: construct a ServerHello handshake message: ServerHello
+const SERVER_HELLO: &str = "\
+    020000560303a6af06a4121860dc5e6e60249cd34c95930c8ac5cb1434dac155772ed3e2692800130100002e00330024\
+    001d0020c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f002b00020304";
+
+// server: derive secret for handshake "tls13 derived": expanded
+const DERIVED_FOR_HANDSHAKE: &str = "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba";
+
+// server: extract secret "handshake": IKM
+const SHARED_SECRET: &str = "8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d";
+
+// server: extract secret "handshake": secret
+const HANDSHAKE_SECRET: &str = "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac";
+
+// server: derive secret "tls13 c hs traffic": expanded
+const CLIENT_HANDSHAKE_SECRET: &str = "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21";
+
+// server: derive secret "tls13 s hs traffic": expanded
+const SERVER_HANDSHAKE_SECRET: &str = "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38";
+
+// server: extract secret "master": secret
+const MASTER_SECRET: &str = "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919";
+
+// server: send handshake record: complete record
+const SERVER_HELLO_RECORD: &str = "\
+    160303005a020000560303a6af06a4121860dc5e6e60249cd34c95930c8ac5cb1434dac155772ed3e269280013010000\
+    2e00330024001d0020c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f002b00020304";
+
+// server: derive write traffic keys for handshake data: key expanded
+const SERVER_HANDSHAKE_KEY: &str = "3fce516009c21727d0f2e4e86ee403bc";
+
+// server: derive write traffic keys for handshake data: iv expanded
+const SERVER_HANDSHAKE_IV: &str = "5d313eb2671276ee13000b30";
+
+// server: calculate finished "tls13 finished": finished
+const SERVER_FINISHED_VERIFY_DATA: &str = "9b9b141d906337fbd2cbdce71df4deda4ab42c309572cb7fffee5454b78f0718";
+
+// server: send handshake record: payload
+const SERVER_FLIGHT: &str = "\
+    080000240022000a00140012001d00170018001901000101010201030104001c00024001000000000b0001b9000001b5\
+    0001b0308201ac30820115a003020102020102300d06092a864886f70d01010b0500300e310c300a0603550403130372\
+    7361301e170d3136303733303031323335395a170d3236303733303031323335395a300e310c300a0603550403130372\
+    736130819f300d06092a864886f70d010101050003818d0030818902818100b4bb498f8279303d980836399b36c6988c\
+    0c68de55e1bdb826d3901a2461eafd2de49a91d015abbc9a95137ace6c1af19eaa6af98c7ced43120998e187a80ee0cc\
+    b0524b1b018c3e0b63264d449a6d38e22a5fda430846748030530ef0461c8ca9d9efbfae8ea6d1d03e2bd193eff0ab9a\
+    8002c47428a6d35a8d88d79f7f1e3f0203010001a31a301830090603551d1304023000300b0603551d0f0404030205a0\
+    300d06092a864886f70d01010b05000381810085aad2a0e5b9276b908c65f73a7267170618a54c5f8a7b337d2df7a594\
+    365417f2eae8f8a58c8f8172f9319cf36b7fd6c55b80f21a03015156726096fd335e5e67f2dbf102702e608ccae6bec1\
+    fc63a42a99be5c3eb7107c3c54e9b9eb2bd5203b1c3b84e0a8b2f759409ba3eac9d91d402dcc0cc8f8961229ac9187b4\
+    2b4de100000f000084080400805a747c5d88fa9bd2e55ab085a61015b7211f824cd484145ab3ff52f1fda8477b0b7abc\
+    90db78e2d33a5c141a078653fa6bef780c5ea248eeaaa785c4f394cab6d30bbe8d4859ee511f602957b15411ac027671\
+    459e46445c9ea58c181e818e95b8c3fb0bf3278409d3be152a3da5043e063dda65cdf5aea20d53dfacd42f74f3140000\
+    209b9b141d906337fbd2cbdce71df4deda4ab42c309572cb7fffee5454b78f0718";
+
+// server: send handshake record: complete record
+const SERVER_FLIGHT_RECORD: &str = "\
+    17030302a2d1ff334a56f5bff6594a07cc87b580233f500f45e489e7f33af35edf7869fcf40aa40aa2b8ea73f848a7ca\
+    07612ef9f945cb960b4068905123ea78b111b429ba9191cd05d2a389280f526134aadc7fc78c4b729df828b5ecf7b13b\
+    d9aefb0e57f271585b8ea9bb355c7c79020716cfb9b1183ef3ab20e37d57a6b9d7477609aee6e122a4cf51427325250c\
+    7d0e509289444c9b3a648f1d71035d2ed65b0e3cdd0cbae8bf2d0b227812cbb360987255cc744110c453baa4fcd61092\
+    8d809810e4b7ed1a8fd991f06aa6248204797e36a6a73b70a2559c09ead686945ba246ab66e5edd8044b4c6de3fcf2a8\
+    9441ac66272fd8fb330ef8190579b3684596c960bd596eea520a56a8d650f563aad27409960dca63d3e688611ea5e22f\
+    4415cf9538d51a200c27034272968a264ed6540c84838d89f72c24461aad6d26f59ecaba9acbbb317b66d902f4f292a3\
+    6ac1b639c637ce343117b659622245317b49eeda0c6258f100d7d961ffb138647e92ea330faeea6dfa31c7a84dc3bd7e\
+    1b7a6c7178af36879018e3f252107f243d243dc7339d5684c8b0378bf30244da8c87c843f5e56eb4c5e8280a2b48052c\
+    f93b16499a66db7cca71e4599426f7d461e66f99882bd89fc50800becca62d6c74116dbd2972fda1fa80f85df881edbe\
+    5a37668936b335583b599186dc5c6918a396fa48a181d6b6fa4f9d62d513afbb992f2b992f67f8afe67f76913fa388cb\
+    5630c8ca01e0c65d11c66a1e2ac4c85977b7c7a6999bbf10dc35ae69f5515614636c0b9b68c19ed2e31c0b3b66763038\
+    ebba42f3b38edc0399f3a9f23faa63978c317fc9fa66a73f60f0504de93b5b845e275592c12335ee340bbc4fddd50278\
+    4016e4b3be7ef04dda49f4b440a30cb5d2af939828fd4ae3794e44f94df5a631ede42c1719bfdabf0253fe5175be898e\
+    750edc53370d2b";
+
+// server: derive secret "tls13 c ap traffic": expanded
+const CLIENT_APPLICATION_SECRET: &str = "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5";
+
+// server: derive secret "tls13 s ap traffic": expanded
+const SERVER_APPLICATION_SECRET: &str = "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643";
+
+// server: derive write traffic keys for application data: key expanded
+const SERVER_APPLICATION_KEY: &str = "9f02283b6c9c07efc26bb9f2ac92e356";
+
+// server: derive write traffic keys for application data: iv expanded
+const SERVER_APPLICATION_IV: &str = "cf782b88dd83549aadf1e984";
+
+// server: derive read traffic keys for handshake data: key expanded
+const CLIENT_HANDSHAKE_KEY: &str = "dbfaa693d1762c5b666af5d950258d01";
+
+// server: derive read traffic keys for handshake data: iv expanded
+const CLIENT_HANDSHAKE_IV: &str = "5bd3c71b836e0b76bb73265f";
+
+// client: calculate finished "tls13 finished": finished
+const CLIENT_FINISHED_VERIFY_DATA: &str = "a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61";
+
+// client: send handshake record: complete record
+const CLIENT_FINISHED_RECORD: &str = "\
+    170303003575ec4dc238cce60b298044a71e219c56cc77b0517fe9b93c7a4bfc44d87f38f80338ac98fc46deb384bd1c\
+    aeacab6867d726c40546";
+
+// client: derive write traffic keys for application data: key expanded
+const CLIENT_APPLICATION_KEY: &str = "17422dda596ed5d9acd890e3c63f5051";
+
+// client: derive write traffic keys for application data: iv expanded
+const CLIENT_APPLICATION_IV: &str = "5b78923dee08579033e523d9";
+
+// server: send handshake record: complete record
+const NEW_SESSION_TICKET_RECORD: &str = "\
+    17030300de3a6b8f90414a97d6959c3487680de5134a2b240e6cffac116e95d41d6af8f6b580dcf3d11d63c758db289a\
+    015940252f55713e061dc13e078891a38efbcf5753ad8ef170ad3c7353d16d9da773b9ca7f2b9fa1b6c0d4a3d03f75e0\
+    9c30ba1e62972ac46f75f7b981be63439b2999ce13064615139891d5e4c5b406f16e3fc181a77ca475840025db2f0a77\
+    f81b5ab05b94c01346755f69232c86519d86cbeeac87aac347d143f9605d64f650db4d023e70e952ca49fe5137121c74\
+    bc2697687e248746d6df353005f3bce18696129c8153556b3b6c6779b37bf15985684f";
+
+// client: send application_data record: payload
+const CLIENT_DATA: &str = "\
+    000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f\
+    3031";
+
+// client: send application_data record: complete record
+const CLIENT_DATA_RECORD: &str = "\
+    1703030043a23f7054b62c94d0affafe8228ba55cbefacea42f914aa66bcab3f2b9819a8a5b46b395bd54a9a20441e2b\
+    62974e1f5a6292a2977014bd1e3deae63aeebb21694915e4";
+
+// server: send application_data record: payload
+const SERVER_DATA: &str = "\
+    000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f\
+    3031";
+
+// server: send application_data record: complete record
+const SERVER_DATA_RECORD: &str = "\
+    17030300432e937e11ef4ac740e538ad36005fc4a46932fc3225d05f82aa1b36e30efaf97d90e6dffc602dcb501a59a8\
+    fcc49c4bf2e5f0a21c0047c2abf332540dd032e167c2955d";
+
+// client: send alert record: complete record
+const CLIENT_ALERT_RECORD: &str = "1703030013c9872760655666b74d7ff1153efd6db6d0b0e3";
+
+// server: send alert record: complete record
+const SERVER_ALERT_RECORD: &str = "1703030013b58fd67166ebf599d24720cfbe7efa7a8864a9";
+
+
+// RFC 8448, section 5: the client offers X25519, the server asks by HelloRetryRequest (with a cookie) for P-256.
+
+// client: create an ephemeral x25519 key pair: private key
+const RETRY_CLIENT_X25519_KEY: &str = "0ed02f8e8117efc75ca7ac32aa7e34eda64cdc0ddad154a5e85289f959f63204";
+
+// client: construct a ClientHello handshake message: ClientHello
+const RETRY_FIRST_HELLO: &str = "\
+    010000b00303b0b1c5a5aa37c5919f2ed1d5c6fff7fcb7849716945a2b8cee9258a346677b6f00000613011303130201\
+    0000810000000b0009000006736572766572ff01000100000a00080006001d00170018003300260024001d0020e8e8e3\
+    f3b93a25ed97a14a7dcacb8a272c6288e585c6484d05262fcad062ad1f002b0003020304000d0020001e040305030603\
+    020308040805080604010501060102010402050206020202002d00020101001c00024001";
+
+// client: send handshake record: complete record
+const RETRY_FIRST_HELLO_RECORD: &str = "\
+    16030100b4010000b00303b0b1c5a5aa37c5919f2ed1d5c6fff7fcb7849716945a2b8cee9258a346677b6f0000061301\
+    13031302010000810000000b0009000006736572766572ff01000100000a00080006001d00170018003300260024001d\
+    0020e8e8e3f3b93a25ed97a14a7dcacb8a272c6288e585c6484d05262fcad062ad1f002b0003020304000d0020001e04\
+    0305030603020308040805080604010501060102010402050206020202002d00020101001c00024001";
+
+// server: send handshake record: complete record
+const RETRY_REQUEST_RECORD: &str = "\
+    16030300b0020000ac0303cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c0013010000\
+    84003300020017002c0074007271dcd04bb88bc3189119398a00000000eefafc76c146b823b096f8aacad365dd003095\
+    3f4edf625636e5f21bb2e23fcc654b1b5b40318d10d137abcbb87574e36e8a1f025f7dfa5d6e50781b5eda4aa15b0c8b\
+    e778257d16aa3030e9e7841dd9e4c0342267e8ca0caf571fb2b7cff0f934b0002b00020304";
+
+// client: create an ephemeral P-256 key pair: private key
+const RETRY_CLIENT_P256_KEY: &str = "ab5473467e19346ceb0a0414e41da21d4d2445bc3025afe97c4e8dc8d513da39";
+
+// client: construct a ClientHello handshake message: ClientHello
+const RETRY_SECOND_HELLO: &str = "\
+    010001fc0303b0b1c5a5aa37c5919f2ed1d5c6fff7fcb7849716945a2b8cee9258a346677b6f00000613011303130201\
+    0001cd0000000b0009000006736572766572ff01000100000a00080006001d001700180033004700450017004104a6da\
+    7392ec591e17abfd535964b99894d13befb221b3def2ebe3830eac8f0151812677c4d6d2237e85cf01d6910cfb83954e\
+    76ba7352830534159897e8065780002b0003020304000d0020001e040305030603020308040805080604010501060102\
+    010402050206020202002c0074007271dcd04bb88bc3189119398a00000000eefafc76c146b823b096f8aacad365dd00\
+    30953f4edf625636e5f21bb2e23fcc654b1b5b40318d10d137abcbb87574e36e8a1f025f7dfa5d6e50781b5eda4aa15b\
+    0c8be778257d16aa3030e9e7841dd9e4c0342267e8ca0caf571fb2b7cff0f934b0002d00020101001c00024001001500\
+    af0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
+    000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
+    000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
+    0000000000000000000000000000000000000000000000000000000000000000";
+
+// client: send handshake record: complete record
+const RETRY_SECOND_HELLO_RECORD: &str = "\
+    1603030200010001fc0303b0b1c5a5aa37c5919f2ed1d5c6fff7fcb7849716945a2b8cee9258a346677b6f0000061301\
+    13031302010001cd0000000b0009000006736572766572ff01000100000a00080006001d001700180033004700450017\
+    004104a6da7392ec591e17abfd535964b99894d13befb221b3def2ebe3830eac8f0151812677c4d6d2237e85cf01d691\
+    0cfb83954e76ba7352830534159897e8065780002b0003020304000d0020001e04030503060302030804080508060401\
+    0501060102010402050206020202002c0074007271dcd04bb88bc3189119398a00000000eefafc76c146b823b096f8aa\
+    cad365dd0030953f4edf625636e5f21bb2e23fcc654b1b5b40318d10d137abcbb87574e36e8a1f025f7dfa5d6e50781b\
+    5eda4aa15b0c8be778257d16aa3030e9e7841dd9e4c0342267e8ca0caf571fb2b7cff0f934b0002d00020101001c0002\
+    4001001500af000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
+    000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
+    000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
+    00000000000000000000000000000000000000000000000000000000000000000000000000";
+
+// server: extract secret "handshake": IKM
+const RETRY_SHARED_SECRET: &str = "c142ce13ca11b5c2233652e63ad3d97844f1621fbfb9de69d547dc8fedeabeb4";
+
+// server: send handshake record: complete record
+const RETRY_SERVER_HELLO_RECORD: &str = "\
+    160303007b020000770303bb341d847fd789c47c387172dc0c9bf147fccacb5043d86ca4c598d3ff571b980013010000\
+    4f003300450017004104583e054b7a66672ae020ad9d2686fcc85b5ad41a134a0f03ee72b893052bd85b4c8de6776f5b\
+    04ac07d83540eab3e3d9c547bc6528c4317d294686093a6cad7d002b00020304";
+
+// server: send handshake record: complete record
+const RETRY_SERVER_FLIGHT_RECORD: &str = "\
+    170303029699bee20baf5b7fc727bfab6223928a381e6d0cf9c4da653f9d2a7b23f7de11cce842d5cf75631763450ffb\
+    8b0cc1d238e658af7a12adc86243114ab14a1da2fae42621ce483fb6242eabfaad52566b02b31d2eddedefeb80e66a99\
+    00d5f973b40c4fdf74719ecf1b68d7f9c3b6ceb903ca13dd1bb8f8187ae33417e1d152522c5822a1a03ad52c838c5595\
+    3d610222874cce8e1790b229a2aa0b53c8d377ee720182951dc6181dc5d90bd1f0105ed1e84aa5f75957c6661897079e\
+    5ea5007449e3197bdc7c9beeedddeafdd844afa5c315ecfe65e576afe909812880620ec7048b42d7f5c78d76f299d6d8\
+    2534bdd8f512febc0ed3814aca470cd8000d3e1cb9962b052fbb950df683a52c2ba77ed3713b122937a6e5170964e2ab\
+    7969dcd980b3db9b458da7603124d6dc005e4d6e04b4d0c4baf3275db827dbba0a6db09672171fc057b3851d7e026841\
+    e2978fbd2346bbefdd0376bb1108fe9acc92189f5650aa5e85d8e8c7b67ac510dba003d3d7e16350bb66d45013efd44c\
+    9b607c0d318c4c7d1a1f5cbc57e20611804e3787d7b4a4b5f08ed8fd70bdaeade02260b12ab842ef690b4a3ee7911e84\
+    1b374ecd5ebbbc2a54d047b600336dd7d0c88b4bc10e58ee6cb656de7247fa20d8e91deb84628608cf80615b62e96c14\
+    91c7ac3755eb6901405d3474fe1ac79d106a0cee56c2577fc88480f96cb6b8c681b7b68b53c146093908f350888175bd\
+    fb0b1e31ad61e30ba0adfe6d223aa03c0783b5001a57587c328a9afcfcfb978d1cd4328f7d9d60530e630befd96c0c81\
+    6ee20b0100768ae2a6df51fc68f172740a79af11398ee3be1252491fa9c693479e877f94ab7c5f8cad480203e6ab7b87\
+    dd71e8a0729113df17f5eee86ce108d1d72007ec1cd13c85a6c149621e77b7d78d805a30f0be030c315e54";
+
+// client: send handshake record: complete record
+const RETRY_CLIENT_FINISHED_RECORD: &str = "\
+    1703030035d74f1923c662fd34137c6f502f3dd2b93d951d1b3bc97e42afe23c31abea92fe91b474999e85e3b791ce25\
+    2fe8c3e9f939a4120cb2";
+
+// client: send alert record: complete record
+const RETRY_CLIENT_ALERT_RECORD: &str = "17030300132ea6cdf749196023e2b3a49491695536426047";
+
+// server: send alert record: complete record
+const RETRY_SERVER_ALERT_RECORD: &str = "1703030013519fc5075cb0884349759ff9ef6f011bb4c6f2";
+
+const JAN_2018: i64 = 1514764800;
+
+fn from_hex(text: &str) -> Vec<u8> {
+    let digits = text.as_bytes();
+    let mut bytes = Vec::new();
+    let mut i = 0;
+    while i + 1 < digits.len() {
+        bytes.push(nibble(digits[i]) * 16 + nibble(digits[i + 1]));
+        i += 2;
+    }
+    bytes
+}
+
+fn nibble(digit: u8) -> u8 {
+    if digit <= b'9' { digit - b'0' } else { digit - b'a' + 10 }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    find(haystack, needle).is_some()
+}
+
+fn array(text: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&from_hex(text));
+    out
+}
+
+/// A server that has said everything already: reads come from `input`, and writes are kept in `output`.
+struct Script {
+    input: Vec<u8>,
+    at: usize,
+    output: Vec<u8>,
+}
+
+impl Script {
+    fn new(parts: &[&[u8]]) -> Script {
+        let mut input = Vec::new();
+        for part in parts {
+            input.extend_from_slice(part);
+        }
+        Script { input, at: 0, output: Vec::new() }
+    }
+}
+
+impl Read for Script {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = buffer.len().min(self.input.len() - self.at);
+        buffer[..count].copy_from_slice(&self.input[self.at..self.at + count]);
+        self.at += count;
+        Ok(count)
+    }
+}
+
+impl Write for Script {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.output.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The RFC's server certificate, from its Certificate message.
+fn rfc_certificate() -> Certificate {
+    let flight = from_hex(SERVER_FLIGHT);
+    // EncryptedExtensions is 40 bytes; Certificate follows, with an empty context and a three-byte list length.
+    let certificate = &flight[40..];
+    let mut reader = Reader::new(&certificate[4..]);
+    reader.vec8().unwrap();
+    let mut list = Reader::new(reader.vec24().unwrap());
+    Certificate::from_der(list.vec24().unwrap()).unwrap()
+}
+
+fn rfc_config() -> TlsConfig {
+    let mut anchors = TrustAnchors::new();
+    anchors.add(rfc_certificate());
+    TlsConfig::new("server", Arc::new(anchors)).verify_host_name(false).time(JAN_2018)
+}
+
+fn rfc_secrets() -> ClientSecrets {
+    let hello = from_hex(CLIENT_HELLO);
+    let mut random = [0u8; 32];
+    random.copy_from_slice(&hello[6..38]);
+    ClientSecrets {
+        random,
+        session_id: Vec::new(),
+        key_share_secret: array(CLIENT_PRIVATE_KEY),
+        p256_secret: array(RETRY_CLIENT_P256_KEY),
+        hellos: vec![hello],
+    }
+}
+
+#[test]
+fn hkdf_labels_match_rfc8448() {
+    // "derive write traffic keys for handshake data": key info and iv info.
+    assert_eq!(hkdf_label(b"key", &[], 16), from_hex("001009746c733133206b657900"));
+    assert_eq!(hkdf_label(b"iv", &[], 12), from_hex("000c08746c73313320697600"));
+}
+
+#[test]
+fn p256_ecdh_matches_rfc8448() {
+    let server_share = from_hex(RETRY_SERVER_HELLO_RECORD);
+    // The ServerHello's key_share: 0033 0045 0017 0041 and the 65-byte point, at the end before supported_versions.
+    let at = find(&server_share, &[0x00, 0x17, 0x00, 0x41]).unwrap();
+    let peer = kera_ecc::P256PublicKey::from_sec1(&server_share[at + 4..at + 4 + 65]).unwrap();
+    let shared = kera_ecc::p256_shared_secret(&array(RETRY_CLIENT_P256_KEY), &peer).unwrap();
+    assert_eq!(shared.to_vec(), from_hex(RETRY_SHARED_SECRET));
+}
+
+#[test]
+fn x25519_matches_rfc8448() {
+    assert_eq!(kera_ecc::x25519_public_key(&array(CLIENT_PRIVATE_KEY)).to_vec(), from_hex(CLIENT_PUBLIC_KEY));
+    let shared = kera_ecc::x25519_shared_secret(&array(CLIENT_PRIVATE_KEY), &array(SERVER_PUBLIC_KEY)).unwrap();
+    assert_eq!(shared.to_vec(), from_hex(SHARED_SECRET));
+}
+
+#[test]
+fn key_schedule_matches_rfc8448() {
+    let hash = Hash::Sha256;
+    assert_eq!(hash.extract(&[], &[0u8; 32]), from_hex(EARLY_SECRET));
+    let mut transcript = from_hex(CLIENT_HELLO);
+    transcript.extend_from_slice(&from_hex(SERVER_HELLO));
+    let schedule = Schedule::handshake(hash, &from_hex(SHARED_SECRET), &hash.digest(&transcript)).unwrap();
+    assert_eq!(schedule.handshake_secret, from_hex(HANDSHAKE_SECRET));
+    assert_eq!(schedule.client_handshake, from_hex(CLIENT_HANDSHAKE_SECRET));
+    assert_eq!(schedule.server_handshake, from_hex(SERVER_HANDSHAKE_SECRET));
+    let master = schedule.master().unwrap();
+    assert_eq!(master, from_hex(MASTER_SECRET));
+
+    // The server's Finished covers ClientHello..CertificateVerify; the flight ends with Finished's 36 bytes.
+    let flight = from_hex(SERVER_FLIGHT);
+    let mut before_finished = transcript.clone();
+    before_finished.extend_from_slice(&flight[..flight.len() - 36]);
+    let server_finished = finished_data(hash, &schedule.server_handshake, &hash.digest(&before_finished)).unwrap();
+    assert_eq!(server_finished, from_hex(SERVER_FINISHED_VERIFY_DATA));
+
+    transcript.extend_from_slice(&flight);
+    let through_finished = hash.digest(&transcript);
+    let client_finished = finished_data(hash, &schedule.client_handshake, &through_finished).unwrap();
+    assert_eq!(client_finished, from_hex(CLIENT_FINISHED_VERIFY_DATA));
+    let client_application = crate::schedule::derive_secret(hash, &master, b"c ap traffic", &through_finished).unwrap();
+    let server_application = crate::schedule::derive_secret(hash, &master, b"s ap traffic", &through_finished).unwrap();
+    assert_eq!(client_application, from_hex(CLIENT_APPLICATION_SECRET));
+    assert_eq!(server_application, from_hex(SERVER_APPLICATION_SECRET));
+}
+
+#[test]
+fn traffic_keys_match_rfc8448() {
+    let hash = Hash::Sha256;
+    for (secret, key, iv) in [
+        (SERVER_HANDSHAKE_SECRET, SERVER_HANDSHAKE_KEY, SERVER_HANDSHAKE_IV),
+        (CLIENT_HANDSHAKE_SECRET, CLIENT_HANDSHAKE_KEY, CLIENT_HANDSHAKE_IV),
+        (SERVER_APPLICATION_SECRET, SERVER_APPLICATION_KEY, SERVER_APPLICATION_IV),
+        (CLIENT_APPLICATION_SECRET, CLIENT_APPLICATION_KEY, CLIENT_APPLICATION_IV),
+    ] {
+        assert_eq!(expand_label(hash, &from_hex(secret), b"key", &[], 16).unwrap(), from_hex(key));
+        assert_eq!(expand_label(hash, &from_hex(secret), b"iv", &[], 12).unwrap(), from_hex(iv));
+    }
+}
+
+#[test]
+fn record_protection_matches_rfc8448() {
+    let suite = CipherSuite::Aes128GcmSha256;
+    let record = from_hex(SERVER_FLIGHT_RECORD);
+    let mut server = Protection::new(suite, &from_hex(SERVER_HANDSHAKE_SECRET)).unwrap();
+    let (content_type, content) = server.open(&record[..5], &record[5..]).unwrap();
+    assert_eq!(content_type, 22);
+    assert_eq!(content, from_hex(SERVER_FLIGHT));
+
+    let mut client = Protection::new(suite, &from_hex(CLIENT_HANDSHAKE_SECRET)).unwrap();
+    let mut finished = vec![20u8, 0, 0, 32];
+    finished.extend_from_slice(&from_hex(CLIENT_FINISHED_VERIFY_DATA));
+    assert_eq!(client.seal(22, &finished).unwrap(), from_hex(CLIENT_FINISHED_RECORD));
+
+    let mut client = Protection::new(suite, &from_hex(CLIENT_APPLICATION_SECRET)).unwrap();
+    assert_eq!(client.seal(23, &from_hex(CLIENT_DATA)).unwrap(), from_hex(CLIENT_DATA_RECORD));
+    assert_eq!(client.seal(21, &[1, 0]).unwrap(), from_hex(CLIENT_ALERT_RECORD));
+
+    // The server's NewSessionTicket comes first under its application key, then its data, then its alert.
+    let mut server = Protection::new(suite, &from_hex(SERVER_APPLICATION_SECRET)).unwrap();
+    let ticket = from_hex(NEW_SESSION_TICKET_RECORD);
+    assert_eq!(server.open(&ticket[..5], &ticket[5..]).unwrap().0, 22);
+    let data = from_hex(SERVER_DATA_RECORD);
+    assert_eq!(server.open(&data[..5], &data[5..]).unwrap(), (23, from_hex(SERVER_DATA)));
+    let alert = from_hex(SERVER_ALERT_RECORD);
+    assert_eq!(server.open(&alert[..5], &alert[5..]).unwrap(), (21, vec![1, 0]));
+}
+
+fn rfc_server() -> Script {
+    Script::new(&[
+        &from_hex(SERVER_HELLO_RECORD),
+        &from_hex(SERVER_FLIGHT_RECORD),
+        &from_hex(NEW_SESSION_TICKET_RECORD),
+        &from_hex(SERVER_DATA_RECORD),
+        &from_hex(SERVER_ALERT_RECORD),
+    ])
+}
+
+#[test]
+fn replays_the_rfc8448_handshake() {
+    let mut tls = connect_with(rfc_server(), &rfc_config(), &rfc_secrets()).unwrap();
+    assert_eq!(tls.cipher_suite(), CipherSuite::Aes128GcmSha256);
+    assert_eq!(tls.peer_certificates().len(), 1);
+    let mut sent = from_hex(CLIENT_HELLO_RECORD);
+    sent.extend_from_slice(&from_hex(CLIENT_FINISHED_RECORD));
+    assert_eq!(tls.get_ref().output, sent);
+
+    tls.write_all(&from_hex(CLIENT_DATA)).unwrap();
+    sent.extend_from_slice(&from_hex(CLIENT_DATA_RECORD));
+    assert_eq!(tls.get_ref().output, sent);
+
+    // The ticket is skipped; then the server's 50 bytes, then its close_notify.
+    let mut received = Vec::new();
+    tls.read_to_end(&mut received).unwrap();
+    assert_eq!(received, from_hex(SERVER_DATA));
+
+    tls.close().unwrap();
+    sent.extend_from_slice(&from_hex(CLIENT_ALERT_RECORD));
+    assert_eq!(tls.get_ref().output, sent);
+    assert!(tls.write_all(b"more").is_err());
+}
+
+#[test]
+fn verifies_the_trace_with_the_chain_check_off() {
+    let config = TlsConfig::new("server", Arc::new(TrustAnchors::new())).insecure_skip_verification();
+    connect_with(rfc_server(), &config, &rfc_secrets()).unwrap();
+}
+
+/// The client's records after its ClientHello, opened with the RFC's client handshake key: what it sent on failure.
+fn alerts_sent(output: &[u8]) -> Vec<Vec<u8>> {
+    let rest = &output[from_hex(CLIENT_HELLO_RECORD).len()..];
+    let mut protection = Protection::new(CipherSuite::Aes128GcmSha256, &from_hex(CLIENT_HANDSHAKE_SECRET)).unwrap();
+    let mut alerts = Vec::new();
+    let mut at = 0;
+    while at + 5 <= rest.len() {
+        let length = (rest[at + 3] as usize) << 8 | rest[at + 4] as usize;
+        let (content_type, content) = protection.open(&rest[at..at + 5], &rest[at + 5..at + 5 + length]).unwrap();
+        assert_eq!(content_type, 21);
+        alerts.push(content);
+        at += 5 + length;
+    }
+    alerts
+}
+
+fn expect_failure(server: Script, config: &TlsConfig) -> (TlsError, Vec<Vec<u8>>) {
+    let mut server = server;
+    let secrets = rfc_secrets();
+    // Run the handshake on a borrowed script so that what the client sent can be read after.
+    let error = match connect_with(&mut server, config, &secrets) {
+        Ok(_) => panic!("the handshake should fail"),
+        Err(error) => error,
+    };
+    (error, alerts_sent(&server.output))
+}
+
+#[test]
+fn refuses_a_server_that_the_anchors_do_not_trust() {
+    let config = TlsConfig::new("server", Arc::new(TrustAnchors::new())).verify_host_name(false).time(JAN_2018);
+    let (error, alerts) = expect_failure(rfc_server(), &config);
+    assert_eq!(error, TlsError::Certificate(X509Error::UnknownIssuer));
+    assert_eq!(alerts, vec![vec![2, UNKNOWN_CA]]);
+}
+
+#[test]
+fn refuses_an_expired_server_certificate() {
+    let config = rfc_config().time(1798761600);
+    let (error, alerts) = expect_failure(rfc_server(), &config);
+    assert_eq!(error, TlsError::Certificate(X509Error::Expired));
+    assert_eq!(alerts, vec![vec![2, CERTIFICATE_EXPIRED]]);
+}
+
+#[test]
+fn refuses_a_certificate_for_another_host() {
+    let config = rfc_config().verify_host_name(true);
+    let (error, alerts) = expect_failure(rfc_server(), &config);
+    assert_eq!(error, TlsError::Certificate(X509Error::NameMismatch));
+    assert_eq!(alerts, vec![vec![2, CERTIFICATE_UNKNOWN]]);
+}
+
+#[test]
+fn refuses_a_changed_record() {
+    let mut flight = from_hex(SERVER_FLIGHT_RECORD);
+    let last = flight.len() - 1;
+    flight[last] ^= 1;
+    let server = Script::new(&[&from_hex(SERVER_HELLO_RECORD), &flight]);
+    let (error, alerts) = expect_failure(server, &rfc_config());
+    assert_eq!(error.alert(), Some(BAD_RECORD_MAC));
+    assert_eq!(alerts, vec![vec![2, BAD_RECORD_MAC]]);
+}
+
+#[test]
+fn refuses_a_wrong_finished() {
+    // Reseal the server's flight with one byte of its Finished changed.
+    let suite = CipherSuite::Aes128GcmSha256;
+    let mut flight = from_hex(SERVER_FLIGHT);
+    let last = flight.len() - 1;
+    flight[last] ^= 1;
+    let mut server_keys = Protection::new(suite, &from_hex(SERVER_HANDSHAKE_SECRET)).unwrap();
+    let record = server_keys.seal(22, &flight).unwrap();
+    let server = Script::new(&[&from_hex(SERVER_HELLO_RECORD), &record]);
+    let (error, alerts) = expect_failure(server, &rfc_config());
+    assert_eq!(error.alert(), Some(DECRYPT_ERROR));
+    assert_eq!(alerts, vec![vec![2, DECRYPT_ERROR]]);
+}
+
+#[test]
+fn refuses_a_forged_certificate_verify() {
+    // Change a byte of CertificateVerify's signature, which starts after EncryptedExtensions (40 bytes),
+    // Certificate (445) and CertificateVerify's header, scheme and length (8).
+    let suite = CipherSuite::Aes128GcmSha256;
+    let mut flight = from_hex(SERVER_FLIGHT);
+    flight[40 + 445 + 8 + 10] ^= 1;
+    let mut server_keys = Protection::new(suite, &from_hex(SERVER_HANDSHAKE_SECRET)).unwrap();
+    let record = server_keys.seal(22, &flight).unwrap();
+    let server = Script::new(&[&from_hex(SERVER_HELLO_RECORD), &record]);
+    let (error, alerts) = expect_failure(server, &rfc_config().insecure_skip_verification());
+    assert_eq!(error.alert(), Some(DECRYPT_ERROR));
+    assert_eq!(alerts, vec![vec![2, DECRYPT_ERROR]]);
+}
+
+#[test]
+fn reads_handshake_messages_split_across_records() {
+    // The server's flight in four records, one per message, and a middlebox ChangeCipherSpec first.
+    let suite = CipherSuite::Aes128GcmSha256;
+    let flight = from_hex(SERVER_FLIGHT);
+    let mut server_keys = Protection::new(suite, &from_hex(SERVER_HANDSHAKE_SECRET)).unwrap();
+    let mut records = vec![0x14u8, 0x03, 0x03, 0x00, 0x01, 0x01];
+    for (start, end) in [(0, 40), (40, 300), (300, 485), (485, 621), (621, flight.len())] {
+        records.extend_from_slice(&server_keys.seal(22, &flight[start..end]).unwrap());
+    }
+    let server = Script::new(&[&from_hex(SERVER_HELLO_RECORD), &records]);
+    connect_with(server, &rfc_config(), &rfc_secrets()).unwrap();
+}
+
+/// A ServerHello or HelloRetryRequest record for the RFC's ClientHello, with these extensions.
+fn server_hello_record(random: &[u8], session_id: &[u8], extensions: &[u8]) -> Vec<u8> {
+    let mut body = vec![0x03, 0x03];
+    body.extend_from_slice(random);
+    body.push(session_id.len() as u8);
+    body.extend_from_slice(session_id);
+    body.extend_from_slice(&[0x13, 0x01, 0x00]);
+    body.extend_from_slice(&[(extensions.len() >> 8) as u8, extensions.len() as u8]);
+    body.extend_from_slice(extensions);
+    let mut message = vec![2, 0, (body.len() >> 8) as u8, body.len() as u8];
+    message.extend_from_slice(&body);
+    let mut record = vec![22, 3, 3, (message.len() >> 8) as u8, message.len() as u8];
+    record.extend_from_slice(&message);
+    record
+}
+
+const RETRY_RANDOM: &str = "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c";
+
+fn plaintext_alert(output: &[u8]) -> Vec<u8> {
+    output[output.len() - 7..].to_vec()
+}
+
+#[test]
+fn refuses_a_server_without_tls13() {
+    let server = Script::new(&[&server_hello_record(&[7u8; 32], &[], &[])]);
+    let mut server = server;
+    let error = connect_with(&mut server, &rfc_config(), &rfc_secrets()).err().unwrap();
+    assert_eq!(error.alert(), Some(PROTOCOL_VERSION));
+    assert_eq!(plaintext_alert(&server.output), vec![21, 3, 3, 0, 2, 2, PROTOCOL_VERSION]);
+}
+
+#[test]
+fn refuses_a_retry_for_a_group_not_offered_or_already_shared() {
+    // supported_versions TLS 1.3, and key_share asking for secp384r1, then for X25519, whose share was sent.
+    for extensions in ["002b00020304003300020018", "002b0002030400330002001d"] {
+        let mut server = Script::new(&[&server_hello_record(&from_hex(RETRY_RANDOM), &[], &from_hex(extensions))]);
+        let mut secrets = rfc_secrets();
+        secrets.hellos = Vec::new();
+        let error = connect_with(&mut server, &rfc_config(), &secrets).err().unwrap();
+        assert_eq!(error.alert(), Some(ILLEGAL_PARAMETER));
+        assert_eq!(plaintext_alert(&server.output), vec![21, 3, 3, 0, 2, 2, ILLEGAL_PARAMETER]);
+    }
+}
+
+#[test]
+fn replays_the_rfc8448_retry_handshake() {
+    let mut secrets = rfc_secrets();
+    secrets.key_share_secret = array(RETRY_CLIENT_X25519_KEY);
+    secrets.hellos = vec![from_hex(RETRY_FIRST_HELLO), from_hex(RETRY_SECOND_HELLO)];
+    let server = Script::new(&[
+        &from_hex(RETRY_REQUEST_RECORD),
+        &from_hex(RETRY_SERVER_HELLO_RECORD),
+        &from_hex(RETRY_SERVER_FLIGHT_RECORD),
+        &from_hex(RETRY_SERVER_ALERT_RECORD),
+    ]);
+    let mut tls = connect_with(server, &rfc_config(), &secrets).unwrap();
+    let mut sent = from_hex(RETRY_FIRST_HELLO_RECORD);
+    sent.extend_from_slice(&from_hex(RETRY_SECOND_HELLO_RECORD));
+    sent.extend_from_slice(&from_hex(RETRY_CLIENT_FINISHED_RECORD));
+    assert_eq!(tls.get_ref().output, sent);
+    let mut received = Vec::new();
+    tls.read_to_end(&mut received).unwrap();
+    assert!(received.is_empty());
+    tls.close().unwrap();
+    sent.extend_from_slice(&from_hex(RETRY_CLIENT_ALERT_RECORD));
+    assert_eq!(tls.get_ref().output, sent);
+}
+
+#[test]
+fn builds_the_second_hello_with_a_p256_share() {
+    // The RFC's HelloRetryRequest, for a ClientHello built here with no session id: the second ClientHello carries
+    // the P-256 share of the RFC's scalar and the server's cookie.
+    let mut secrets = rfc_secrets();
+    secrets.key_share_secret = array(RETRY_CLIENT_X25519_KEY);
+    secrets.hellos = Vec::new();
+    let mut server = Script::new(&[&from_hex(RETRY_REQUEST_RECORD)]);
+    assert!(connect_with(&mut server, &rfc_config(), &secrets).is_err());
+    let output = &server.output;
+    let first_length = (output[3] as usize) << 8 | output[4] as usize;
+    let second = &output[5 + first_length + 5..];
+    let share = kera_ecc::p256_public_key(&array(RETRY_CLIENT_P256_KEY)).unwrap();
+    let mut entry = vec![0x00u8, 0x17, 0x00, 0x41];
+    entry.extend_from_slice(&share);
+    assert!(contains(second, &entry));
+    let request = from_hex(RETRY_REQUEST_RECORD);
+    let cookie_at = find(&request, &[0x00, 0x2c]).unwrap();
+    let cookie_length = (request[cookie_at + 2] as usize) << 8 | request[cookie_at + 3] as usize;
+    assert!(contains(second, &request[cookie_at..cookie_at + 4 + cookie_length]));
+    assert!(!contains(second, &kera_ecc::x25519_public_key(&array(RETRY_CLIENT_X25519_KEY))));
+}
+
+#[test]
+fn answers_a_retry_with_a_cookie() {
+    // supported_versions TLS 1.3 and a cookie "kera"; then the server says nothing more.
+    let extensions = from_hex("002b00020304002c000600046b657261");
+    let mut secrets = rfc_secrets();
+    secrets.hellos = Vec::new();
+    secrets.session_id = vec![9u8; 32];
+    let record = server_hello_record(&from_hex(RETRY_RANDOM), &[9u8; 32], &extensions);
+    let mut server = Script::new(&[&record]);
+    let error = connect_with(&mut server, &rfc_config(), &secrets).err().unwrap();
+    assert!(matches!(error, TlsError::Io(_)));
+    // ClientHello, ChangeCipherSpec, then a second ClientHello with the cookie and the same key share.
+    let output = &server.output;
+    let first_length = (output[3] as usize) << 8 | output[4] as usize;
+    let first = &output[5..5 + first_length];
+    let after_first = &output[5 + first_length..];
+    assert_eq!(after_first[..6].to_vec(), vec![20u8, 3, 3, 0, 1, 1]);
+    let second = &after_first[6 + 5..];
+    assert_eq!(after_first[6], 22);
+    assert!(contains(second, &from_hex("002c000600046b657261")));
+    assert!(!contains(first, &from_hex("002c0006")));
+    // The same random and key share in both.
+    assert_eq!(&first[6..38], &second[6..38]);
+    let share = kera_ecc::x25519_public_key(&array(CLIENT_PRIVATE_KEY));
+    assert!(contains(second, &share));
+}
+
+#[test]
+fn refuses_an_oversized_record() {
+    let mut server = Script::new(&[&[22, 3, 3, 0x40, 0x01]]);
+    let error = connect_with(&mut server, &rfc_config(), &rfc_secrets()).err().unwrap();
+    assert_eq!(error.alert(), Some(RECORD_OVERFLOW));
+}
+
+#[test]
+fn reports_an_alert_from_the_server() {
+    let mut server = Script::new(&[&[21, 3, 3, 0, 2, 2, HANDSHAKE_FAILURE]]);
+    let error = connect_with(&mut server, &rfc_config(), &rfc_secrets()).err().unwrap();
+    assert_eq!(error, TlsError::AlertReceived(HANDSHAKE_FAILURE));
+}
+
+#[test]
+fn builds_a_client_hello() {
+    let config = TlsConfig::new("www.example.com.", Arc::new(TrustAnchors::new()));
+    let mut secrets = rfc_secrets();
+    secrets.hellos = Vec::new();
+    secrets.session_id = vec![5u8; 32];
+    let mut server = Script::new(&[]);
+    assert!(connect_with(&mut server, &config, &secrets).is_err());
+    let hello = &server.output[5..];
+    assert_eq!(server.output[..3].to_vec(), vec![22u8, 3, 1]);
+    assert_eq!(hello[0], 1);
+    // server_name with "www.example.com", without the trailing dot.
+    assert!(contains(hello, b"\x00\x0fwww.example.com\x00"));
+    // Suites: ChaCha20-Poly1305, AES-128-GCM, AES-256-GCM.
+    assert!(contains(hello, &[0, 6, 0x13, 0x03, 0x13, 0x01, 0x13, 0x02]));
+
+    // No server_name for an address.
+    let config = TlsConfig::new("127.0.0.1", Arc::new(TrustAnchors::new()));
+    let mut server = Script::new(&[]);
+    assert!(connect_with(&mut server, &config, &secrets).is_err());
+    assert!(!contains(&server.output, b"127.0.0.1"));
+}

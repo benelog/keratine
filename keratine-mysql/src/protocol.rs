@@ -8,6 +8,7 @@ pub(crate) const CLIENT_LONG_PASSWORD: u32 = 0x1;
 pub(crate) const CLIENT_LONG_FLAG: u32 = 0x4;
 pub(crate) const CLIENT_CONNECT_WITH_DB: u32 = 0x8;
 pub(crate) const CLIENT_PROTOCOL_41: u32 = 0x200;
+pub(crate) const CLIENT_SSL: u32 = 0x800;
 pub(crate) const CLIENT_TRANSACTIONS: u32 = 0x2000;
 pub(crate) const CLIENT_SECURE_CONNECTION: u32 = 0x8000;
 pub(crate) const CLIENT_MULTI_RESULTS: u32 = 0x2_0000;

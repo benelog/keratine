@@ -3,6 +3,7 @@
 use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
 
+use kera_tls::{TlsConfig, TlsStream};
 use keratine_db::DbError;
 
 const MAX_PAYLOAD: usize = 0xff_ffff;
@@ -11,17 +12,28 @@ pub(crate) fn broken(message: &str) -> DbError {
     DbError::connection(message)
 }
 
-/// The two directions of one TCP connection, and the sequence number that both sides count.
+/// What packets travel on: the socket, read through a buffer, or TLS over it.
+enum Transport {
+    Plain { reader: BufReader<TcpStream>, writer: TcpStream },
+    Tls(Box<TlsStream<TcpStream>>),
+    /// Only while the socket moves from plain to TLS, or after that failed.
+    Gone,
+}
+
+fn lost(error: std::io::Error) -> DbError {
+    broken(&format!("lost the MySQL connection: {}", error))
+}
+
+/// One connection's transport, and the sequence number that both sides count.
 pub(crate) struct Channel {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
+    transport: Transport,
     sequence: u8,
 }
 
 impl Channel {
     pub(crate) fn new(stream: TcpStream) -> Result<Channel, DbError> {
         let reading = stream.try_clone().map_err(|e| broken(&format!("cannot clone the socket: {}", e)))?;
-        Ok(Channel { reader: BufReader::new(reading), writer: stream, sequence: 0 })
+        Ok(Channel { transport: Transport::Plain { reader: BufReader::new(reading), writer: stream }, sequence: 0 })
     }
 
     /// Starts a new command, whose first packet has sequence 0.
@@ -29,11 +41,33 @@ impl Channel {
         self.sequence = 0;
     }
 
+    fn read_exact(&mut self, buffer: &mut [u8]) -> Result<(), DbError> {
+        match &mut self.transport {
+            Transport::Plain { reader, .. } => reader.read_exact(buffer).map_err(lost),
+            Transport::Tls(tls) => tls.read_exact(buffer).map_err(lost),
+            Transport::Gone => Err(broken("the MySQL connection failed during the TLS handshake")),
+        }
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), DbError> {
+        match &mut self.transport {
+            Transport::Plain { writer, .. } => {
+                writer.write_all(bytes).map_err(lost)?;
+                writer.flush().map_err(lost)
+            }
+            Transport::Tls(tls) => {
+                tls.write_all(bytes).map_err(lost)?;
+                tls.flush().map_err(lost)
+            }
+            Transport::Gone => Err(broken("the MySQL connection failed during the TLS handshake")),
+        }
+    }
+
     pub(crate) fn read_packet(&mut self) -> Result<Vec<u8>, DbError> {
         let mut payload = Vec::new();
         loop {
             let mut header = [0u8; 4];
-            self.reader.read_exact(&mut header).map_err(|e| broken(&format!("lost the MySQL connection: {}", e)))?;
+            self.read_exact(&mut header)?;
             let length = header[0] as usize | (header[1] as usize) << 8 | (header[2] as usize) << 16;
             if header[3] != self.sequence {
                 return Err(broken("MySQL packets arrived out of order"));
@@ -41,7 +75,7 @@ impl Channel {
             self.sequence = self.sequence.wrapping_add(1);
             let start = payload.len();
             payload.resize(start + length, 0);
-            self.reader.read_exact(&mut payload[start..]).map_err(|e| broken(&format!("lost the MySQL connection: {}", e)))?;
+            self.read_exact(&mut payload[start..])?;
             if length < MAX_PAYLOAD {
                 return Ok(payload);
             }
@@ -65,12 +99,43 @@ impl Channel {
                 break;
             }
         }
-        self.writer.write_all(&out).map_err(|e| broken(&format!("lost the MySQL connection: {}", e)))?;
-        self.writer.flush().map_err(|e| broken(&format!("lost the MySQL connection: {}", e)))
+        self.write_all(&out)
     }
 
-    pub(crate) fn socket(&self) -> &TcpStream {
-        &self.writer
+    /// Runs a TLS handshake on the socket, after SSLRequest; every packet after it goes over TLS.
+    pub(crate) fn start_tls(&mut self, config: &TlsConfig) -> Result<(), DbError> {
+        let socket = match std::mem::replace(&mut self.transport, Transport::Gone) {
+            Transport::Plain { reader, writer } => {
+                // The server says nothing between its greeting and the TLS handshake, so nothing can be buffered.
+                if !reader.buffer().is_empty() {
+                    return Err(broken("the MySQL server sent data before the TLS handshake"));
+                }
+                writer
+            }
+            other => {
+                self.transport = other;
+                return Err(broken("the MySQL connection already uses TLS"));
+            }
+        };
+        let tls = kera_tls::connect(socket, config).map_err(|e| broken(&format!("the TLS handshake with the MySQL server failed: {}", e)))?;
+        self.transport = Transport::Tls(Box::new(tls));
+        Ok(())
+    }
+
+    /// The suite that TLS uses, if it does.
+    pub(crate) fn tls_cipher_suite(&self) -> Option<&'static str> {
+        match &self.transport {
+            Transport::Tls(tls) => Some(tls.cipher_suite().name()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_read_timeout(&self, timeout: Option<std::time::Duration>) {
+        let _ = match &self.transport {
+            Transport::Plain { writer, .. } => writer.set_read_timeout(timeout),
+            Transport::Tls(tls) => tls.get_ref().set_read_timeout(timeout),
+            Transport::Gone => Ok(()),
+        };
     }
 }
 

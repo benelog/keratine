@@ -10,6 +10,10 @@ fn check(url: &str, key: Option<&str>) -> Result<(), DbError> {
         options = options.server_public_key(pem);
     }
     let db = options.pool(4);
+    // What the server says of this session's TLS: empty values for a plain connection.
+    for row in db.query("SHOW SESSION STATUS WHERE Variable_name IN ('Ssl_version', 'Ssl_cipher')", params![])? {
+        println!("{} = {:?}", row.get::<String>("Variable_name")?, row.get::<String>("Value")?);
+    }
     db.execute_batch(
         "DROP TABLE IF EXISTS keratine_check;
          CREATE TABLE keratine_check (

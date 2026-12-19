@@ -18,9 +18,9 @@ A rattlesnake's rattle is made of keratin, segment by segment.
 * **Failures are values.**
   A panic in Rattle aborts the process, so every method that reads request input returns a `Result`, and `?` turns any error into an error response.
 * **A database layer of its own.**
-  SQLite comes linked from source, and the MySQL driver speaks MySQL's protocol in Rattle, with no C client library.
+  SQLite comes linked from source, and the MySQL driver speaks MySQL's protocol in Rattle, with no C client library, over TLS 1.3 if asked.
 * **Standalone pieces.**
-  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), and X25519 and ECDSA P-256 (`kera-ecc`) depend on nothing but std and each other, so any Rattle program can take them alone.
+  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH and ECDSA P-256 (`kera-ecc`), X.509 certificates (`kera-x509`) and a TLS 1.3 client (`kera-tls`) depend on nothing but std and each other, so any Rattle program can take them alone.
 
 ## Modules
 
@@ -35,7 +35,9 @@ A rattlesnake's rattle is made of keratin, segment by segment.
 | `kera-sha` | `kera_sha` | SHA-1, SHA-256, SHA-384 and SHA-512, HMAC-SHA-256 and HMAC-SHA-384, and HKDF |
 | `kera-rsa` | `kera_rsa` | RSA public keys (PEM, DER), OAEP encryption, and PSS and PKCS #1 v1.5 signature verification |
 | `kera-aead` | `kera_aead` | AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 |
-| `kera-ecc` | `kera_ecc` | X25519 key exchange and ECDSA P-256 signature verification |
+| `kera-ecc` | `kera_ecc` | X25519 and P-256 ECDH key exchange, and ECDSA P-256 signature verification |
+| `kera-x509` | `kera_x509` | X.509 certificates: DER parsing, chains to trust anchors from a PEM bundle, validity and host names |
+| `kera-tls` | `kera_tls` | A TLS 1.3 client over any `Read + Write` |
 | `example-todo` | | A todo list with a JSON API, on SQLite or MySQL |
 
 ## Requirements
@@ -101,6 +103,7 @@ The first build proves Rattle's standard library and the crates it uses, which t
 | Databases, and the MySQL driver | `@keratine//keratine-db:keratine_db`, `@keratine//keratine-mysql:keratine_mysql` |
 | The SQLite driver | `@keratine//keratine-sqlite:keratine_sqlite`, and see below |
 | JSON, hashes, RSA, ciphers or X25519 and P-256 alone | `@keratine//kera-json:kera_json`, `@keratine//kera-sha:kera_sha`, `@keratine//kera-rsa:kera_rsa`, `@keratine//kera-aead:kera_aead`, `@keratine//kera-ecc:kera_ecc` |
+| Certificates, or a TLS 1.3 client | `@keratine//kera-x509:kera_x509`, `@keratine//kera-tls:kera_tls` |
 
 The SQLite driver links SQLite's C library, so a program that uses it takes three more steps:
 
@@ -133,6 +136,7 @@ use keratine_sqlite::SqliteOptions;
 
 let db = SqliteOptions::file("todo.db").pool(10);
 // or: let db = MySqlOptions::from_url("mysql://user:password@127.0.0.1:3306/todo")?.pool(10);
+// over TLS 1.3: "mysql://user:password@db.example.com:3306/todo?tls=required"
 
 db.execute_batch("CREATE TABLE IF NOT EXISTS todo (id INTEGER PRIMARY KEY, title TEXT NOT NULL)")?;
 db.execute("INSERT INTO todo (title) VALUES (?)", params!["write the manual"])?;
@@ -160,8 +164,8 @@ Every crate builds, and every test passes, with the compiler bootstrapped from R
 
 | What | Verdict |
 |---|---|
-| `kera-json`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `keratine-core`, `keratine-db`, `keratine-mysql`, `keratine-sqlite`, `keratine-test` | Proved memory safe, every module, with their tests |
-| `keratine-mysql`'s `live_check` | An executable with an unconditional verdict |
+| `kera-json`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-x509`, `kera-tls`, `keratine-core`, `keratine-db`, `keratine-mysql`, `keratine-sqlite`, `keratine-test` | Proved memory safe, every module, with their tests |
+| `keratine-mysql`'s and `kera-tls`'s `live_check` | Executables with an unconditional verdict |
 | `example-todo`, and `keratine-sqlite`'s tests | An executable with a verdict that assumes `keratine_sqlite`'s C functions as axioms |
 
 No module is left out of a proof with `unproved`.
@@ -175,6 +179,8 @@ The verdict also trusts SQLite and the shim in `keratine-sqlite/c/`, the backend
 `keratine-core`'s HTTP framing, head parser, response heads and percent-encoding are plain Rattle with functional contracts, which the build proves.
 "What is proved about HTTP" in `notes/decisions.md` lists each claim and what it assumes.
 The rest of Keratine is proved memory safe, with no functional contract.
-The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, and the example serves its API on SQLite and on MySQL.
+The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, in plain TCP and over TLS 1.3, also with `require_secure_transport=ON`, and the example serves its API on SQLite and on MySQL.
+`kera-tls` replays RFC 8448's 1-RTT and HelloRetryRequest traces byte for byte, and its live check fetches `https://www.google.com/` with each of its three suites.
+It can't yet verify chains that need a P-384 key, which many public sites have, such as `github.com` and `example.com`.
 
 `notes/decisions.md` explains each piece and what was rejected.

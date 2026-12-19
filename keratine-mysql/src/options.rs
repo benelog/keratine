@@ -4,6 +4,18 @@ use keratine_db::{Connect, Connection, Database, DbError, PoolConfig};
 
 use crate::MySqlConnection;
 
+/// Whether a connection uses TLS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsMode {
+    /// Never: the connection is plain TCP. The default, as before TLS existed here.
+    Off,
+    /// If the server offers it, with the same checks as `Required`; a plain connection if it doesn't.
+    /// Whoever sits on the network can strip the offer, so this guards only against those who only listen.
+    Preferred,
+    /// Always: a server that doesn't offer TLS is refused.
+    Required,
+}
+
 /// Where a MySQL server is and how to log in.
 #[derive(Clone)]
 pub struct MySqlOptions {
@@ -16,12 +28,19 @@ pub struct MySqlOptions {
     pub(crate) read_timeout: Option<Duration>,
     pub(crate) server_public_key: Option<String>,
     pub(crate) allow_public_key_retrieval: bool,
+    pub(crate) tls: TlsMode,
+    pub(crate) tls_ca: Option<String>,
+    pub(crate) tls_verify_host: bool,
 }
 
 // The password stays out of logs.
 impl std::fmt::Debug for MySqlOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "MySqlOptions {{ host: {:?}, port: {}, user: {:?}, database: {:?} }}", self.host, self.port, self.user, self.database)
+        write!(
+            f,
+            "MySqlOptions {{ host: {:?}, port: {}, user: {:?}, database: {:?}, tls: {:?} }}",
+            self.host, self.port, self.user, self.database, self.tls
+        )
     }
 }
 
@@ -37,11 +56,21 @@ impl MySqlOptions {
             read_timeout: None,
             server_public_key: None,
             allow_public_key_retrieval: false,
+            tls: TlsMode::Off,
+            tls_ca: None,
+            tls_verify_host: true,
         }
     }
 
     /// Reads `mysql://user:password@host:port/database`. The port defaults to 3306, and the user and password may be
-    /// percent-encoded. `?allow_public_key_retrieval=true` sets that option.
+    /// percent-encoded. These options may follow a `?`, joined by `&`:
+    ///
+    /// - `allow_public_key_retrieval=true`;
+    /// - `tls=off`, `tls=preferred` or `tls=required`;
+    /// - `tls_ca=PATH`, a PEM file of the certificates to trust, percent-encoded; the system's bundle by default;
+    /// - `tls_verify_host=false`, to check the server's chain but not that its certificate names the host.
+    ///
+    /// Other options are ignored.
     pub fn from_url(url: &str) -> Result<MySqlOptions, DbError> {
         let bad = || DbError::connection("a MySQL URL looks like mysql://user:password@host:3306/database");
         let rest = url.strip_prefix("mysql://").ok_or_else(bad)?;
@@ -71,8 +100,23 @@ impl MySqlOptions {
         let mut options = MySqlOptions::new(host, port, &user, &password);
         options.database = database.filter(|name| !name.is_empty());
         for pair in query.split('&') {
-            if pair == "allow_public_key_retrieval=true" {
-                options.allow_public_key_retrieval = true;
+            let (key, value) = match pair.split_once('=') {
+                Some((key, value)) => (key, value),
+                None => continue,
+            };
+            match key {
+                "allow_public_key_retrieval" => options.allow_public_key_retrieval = flag(key, value)?,
+                "tls" => {
+                    options.tls = match value {
+                        "off" => TlsMode::Off,
+                        "preferred" => TlsMode::Preferred,
+                        "required" => TlsMode::Required,
+                        _ => return Err(DbError::connection("tls in a MySQL URL is off, preferred or required")),
+                    }
+                }
+                "tls_ca" => options.tls_ca = Some(decode(value)?),
+                "tls_verify_host" => options.tls_verify_host = flag(key, value)?,
+                _ => {}
             }
         }
         Ok(options)
@@ -107,6 +151,26 @@ impl MySqlOptions {
         self
     }
 
+    /// Whether to use TLS; `TlsMode::Off` by default.
+    pub fn tls(mut self, mode: TlsMode) -> MySqlOptions {
+        self.tls = mode;
+        self
+    }
+
+    /// A PEM file of the certificates that the server's chain has to lead to, such as the `ca.pem` that MySQL makes
+    /// for itself. Without one, the system's bundle (`kera_x509::SYSTEM_BUNDLE`) is used.
+    pub fn tls_ca_file(mut self, path: &str) -> MySqlOptions {
+        self.tls_ca = Some(path.to_string());
+        self
+    }
+
+    /// Whether the server's certificate has to name the host; on by default. MySQL's own generated certificates
+    /// name no host, so a server that uses them needs this off, and then any certificate from the CA is accepted.
+    pub fn tls_verify_host(mut self, verifies: bool) -> MySqlOptions {
+        self.tls_verify_host = verifies;
+        self
+    }
+
     pub fn open(&self) -> Result<MySqlConnection, DbError> {
         MySqlConnection::open(self)
     }
@@ -119,6 +183,14 @@ impl MySqlOptions {
 impl Connect for MySqlOptions {
     fn connect(&self) -> Result<Box<dyn Connection>, DbError> {
         Ok(Box::new(self.open()?))
+    }
+}
+
+fn flag(key: &str, value: &str) -> Result<bool, DbError> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(DbError::connection(&format!("{} in a MySQL URL is true or false", key))),
     }
 }
 

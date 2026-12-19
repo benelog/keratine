@@ -218,6 +218,13 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **Dialect code proved without help; contracts on loops did not.**
   Every `while` and `for` in a contracted function needs an invariant in `proofs/Invariants.antt`, and every `while` or `loop` in total code a measure, before the tactic even tries the other goals: until then the error says `has goals that proofs/ doesn't answer`.
 
+### Dialect code
+
+- **Elided lifetimes follow Rust's rules, not a guess.**
+  `fn body_of(message: &[u8], expected: u8, name: &'static str) -> Result<&[u8], TlsError>` was refused with `error: a lifetime has to be written here`, since two inputs are references; `fn body_of<'m>(message: &'m [u8], …) -> Result<&'m [u8], TlsError>` fixed it.
+- **Large dialect crates proved unchanged.**
+  `kera-tls` and `kera-x509`, about 4,000 lines, compiled with that one error and proved with no change; `proved = False` on the rules during the first runs gave a loop of seconds, and the proved run took about 4 minutes once std was proved.
+
 ### Writing specs and proofs
 
 - **A `from` line goes above everything in an `.antt` file.**
