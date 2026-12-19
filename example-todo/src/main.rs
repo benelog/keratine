@@ -7,16 +7,21 @@
 //! todo --port 9090
 //! todo --otel http://localhost:4000        # traces to an OTLP/HTTP collector, such as Spider Sense
 //! todo --workers 4               # threads that run handlers; 32 by default
+//! todo --log /var/log/todo.log   # the rolling log file; logs/todo.log by default
+//! TODO_LOG=debug,keratine=warn todo        # log levels, info by default
 //! ```
 //!
 //! Without `--otel`, OpenTelemetry's environment variables decide: `OTEL_EXPORTER_OTLP_ENDPOINT` turns tracing on,
 //! and `OTEL_SERVICE_NAME` renames the service from `todo`.
+//!
+//! It logs to standard error and to a file that rolls each day and at 10 MiB, keeping 30 archives.
 
 mod repository;
 mod routes;
 mod templates;
 mod todo;
 
+use kera_log::{error, info, Console, Logger, Pattern, RollingFile};
 use kera_otlp::Endpoint;
 use keratine::ServerConfig;
 use keratine_db::{Database, DbError};
@@ -32,10 +37,11 @@ struct Settings {
     mysql_url: Option<String>,
     otel_url: Option<String>,
     workers: Option<usize>,
+    log_path: String,
 }
 
 fn read_settings() -> Result<Settings, String> {
-    let mut settings = Settings { port: 8080, sqlite_path: "todo.db".to_string(), mysql_url: None, otel_url: None, workers: None };
+    let mut settings = Settings { port: 8080, sqlite_path: "todo.db".to_string(), mysql_url: None, otel_url: None, workers: None, log_path: "logs/todo.log".to_string() };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -45,6 +51,7 @@ fn read_settings() -> Result<Settings, String> {
             ("--db", Some(path)) => settings.sqlite_path = path,
             ("--mysql", Some(url)) => settings.mysql_url = Some(url),
             ("--otel", Some(url)) => settings.otel_url = Some(url),
+            ("--log", Some(path)) => settings.log_path = path,
             ("--workers", Some(count)) => {
                 settings.workers = Some(count.parse().ok().filter(|&count| count > 0).ok_or(format!("not a count: {}", count))?)
             }
@@ -70,6 +77,22 @@ fn start_tracing(settings: &Settings) -> Result<Option<Otel>, String> {
     }
 }
 
+/// The logger, as a `logback.xml` would set it up: the console, and a file that rolls each day and at 10 MiB.
+fn build_logger(settings: &Settings) -> Result<Logger, String> {
+    let levels = std::env::var("TODO_LOG").unwrap_or_else(|_| "info".to_string());
+    Ok(Logger::builder()
+        .spec(&levels)?
+        .appender(Console::new())
+        .appender(
+            RollingFile::new(&settings.log_path)
+                .daily()
+                .max_size(10 << 20)
+                .keep(30)
+                .pattern(Pattern::parse("%d %-5level [%thread] %logger{36} - %msg%n")?),
+        )
+        .build())
+}
+
 fn main() {
     let settings = match read_settings() {
         Ok(settings) => settings,
@@ -78,10 +101,18 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let root = match build_logger(&settings) {
+        Ok(root) => root,
+        Err(message) => {
+            eprintln!("cannot log: {}", message);
+            std::process::exit(2);
+        }
+    };
+    let log = root.named("todo");
     let otel = match start_tracing(&settings) {
         Ok(otel) => otel,
         Err(message) => {
-            eprintln!("cannot trace: {}", message);
+            error!(log, "cannot trace: {}", message);
             std::process::exit(2);
         }
     };
@@ -92,11 +123,12 @@ fn main() {
     let repository = match opened.and_then(|(db, schema)| TodoRepository::create(db, schema)) {
         Ok(repository) => repository,
         Err(error) => {
-            eprintln!("cannot open the database: {}", error);
+            error!(log, "cannot open the database: {}", error);
             std::process::exit(1);
         }
     };
     let mut app = routes::build(repository);
+    app.logger(root.clone());
     app.log_requests();
     if let Some(otel) = &otel {
         app.observe(otel.clone());
@@ -106,11 +138,11 @@ fn main() {
     }
     match app.start(settings.port) {
         Ok(server) => {
-            eprintln!("Todo: http://localhost:{}", server.port());
+            info!(log, "Todo: http://localhost:{}", server.port());
             server.join();
         }
         Err(error) => {
-            eprintln!("cannot listen on port {}: {}", settings.port, error);
+            error!(log, "cannot listen on port {}: {}", settings.port, error);
             std::process::exit(1);
         }
     }

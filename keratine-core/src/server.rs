@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use kera_log::error;
+
 use crate::date::http_date_now;
 use crate::head::{self, Refusal};
 use crate::poll::{Interest, Poll, Signal};
@@ -145,14 +147,29 @@ pub(crate) fn start(app: App, address: &str) -> io::Result<Server> {
         stopping: AtomicBool::new(false),
         parked: Mutex::new(Parked { slots: Vec::new(), free: Vec::new(), earliest: None }),
     });
-    let mut threads = Vec::with_capacity(count + 1);
-    let poller = shared.clone();
-    threads.push(thread::spawn(move || poll_loop(&poller)));
-    for _ in 0..count {
-        let mine = shared.clone();
-        threads.push(thread::spawn(move || work(&mine)));
+    let mut server = Server { address: local, shared, threads: Vec::with_capacity(count + 1) };
+    // Named, so that a log's `%thread` tells the poller from the workers.
+    let poller = server.shared.clone();
+    let mut spawned = thread::Builder::new().name("keratine-poller".to_string()).spawn(move || poll_loop(&poller));
+    for i in 0..count {
+        match spawned {
+            Ok(thread) => server.threads.push(thread),
+            Err(_) => break,
+        }
+        let mine = server.shared.clone();
+        spawned = thread::Builder::new().name(format!("keratine-worker-{}", i + 1)).spawn(move || work(&mine));
     }
-    Ok(Server { address: local, shared, threads })
+    match spawned {
+        Ok(thread) => {
+            server.threads.push(thread);
+            Ok(server)
+        }
+        Err(error) => {
+            // Linux refused a thread: the ones already running are stopped, so that none is left behind.
+            server.stop();
+            Err(error)
+        }
+    }
 }
 
 impl Server {
@@ -196,7 +213,7 @@ fn poll_loop(shared: &Shared) {
             wait = wait.min(resume.saturating_duration_since(now));
         }
         if let Err(error) = shared.accepting.wait(&mut tokens, wait, false) {
-            eprintln!("keratine: epoll_wait failed: {}", error);
+            error!(shared.app.logs().server, "keratine: epoll_wait failed: {}", error);
             thread::sleep(Duration::from_millis(50));
             continue;
         }
@@ -241,7 +258,7 @@ fn accept_some(shared: &Shared, config: &ServerConfig) -> bool {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => {
-                eprintln!("keratine: accept failed: {}", error);
+                error!(shared.app.logs().server, "keratine: accept failed: {}", error);
                 return false;
             }
         }
@@ -381,7 +398,7 @@ fn work(shared: &Shared) {
     while !shared.stopping.load(Ordering::SeqCst) {
         // The stop signal wakes every worker, so the timeout only guards against a lost wakeup.
         if let Err(error) = shared.waiting.wait(&mut tokens, Duration::from_secs(10), true) {
-            eprintln!("keratine: epoll_wait failed: {}", error);
+            error!(shared.app.logs().server, "keratine: epoll_wait failed: {}", error);
             thread::sleep(Duration::from_millis(50));
             continue;
         }

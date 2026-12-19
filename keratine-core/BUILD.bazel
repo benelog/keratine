@@ -5,6 +5,7 @@ rattle_library(
     name = "keratine",
     deps = [
         "//kera-json:kera_json",
+        "//kera-log:kera_log",
         "@rattle//library/std",
     ],
 )

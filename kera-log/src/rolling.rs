@@ -1,0 +1,268 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::sync::Mutex;
+
+use crate::appender::Appender;
+use crate::clock::millis_of;
+use crate::date::{day_of, iso_day};
+use crate::logger::Record;
+use crate::pattern::Pattern;
+
+/// Writes records to a file and rolls it, as Logback's `SizeAndTimeBasedRollingPolicy` does: at a size, at the change
+/// of day (UTC), or both.
+///
+/// The active file keeps its path, such as `logs/todo.log`, and a rolled one is renamed to `logs/todo.2026-12-20.0.log`:
+/// the day its records began and an index that counts up within that day. With `keep` or `keep_days`, the oldest
+/// archives are deleted after each roll and when the file is first opened, those of an earlier run included.
+///
+/// Days come from the records' own times, so a test clock rolls the file. A file left by an earlier run counts as
+/// begun on the day it was last changed. The file's directory is made if it is missing.
+pub struct RollingFile {
+    path: String,
+    directory: String,
+    stem: String,
+    extension: String,
+    max_size: Option<u64>,
+    daily: bool,
+    keep: Option<usize>,
+    keep_days: Option<u64>,
+    pattern: Pattern,
+    state: Mutex<State>,
+}
+
+struct State {
+    file: Option<File>,
+    size: u64,
+    day: u64,
+}
+
+/// An archive's name, read back: its day as `2026-12-20` and its index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Archive {
+    name: String,
+    day: String,
+    index: u64,
+}
+
+impl RollingFile {
+    /// A file at `path` that never rolls until `max_size` or `daily` says when, laid out as
+    /// `%d %-5level [%thread] %logger - %msg%n`.
+    pub fn new(path: &str) -> RollingFile {
+        let (directory, file_name) = match path.rfind('/') {
+            Some(slash) => (path[..slash].to_string(), &path[slash + 1..]),
+            None => (String::new(), path),
+        };
+        let (stem, extension) = match file_name.rfind('.') {
+            Some(dot) if dot > 0 => (file_name[..dot].to_string(), file_name[dot..].to_string()),
+            _ => (file_name.to_string(), String::new()),
+        };
+        RollingFile {
+            path: path.to_string(),
+            directory,
+            stem,
+            extension,
+            max_size: None,
+            daily: false,
+            keep: None,
+            keep_days: None,
+            pattern: Pattern::default_file(),
+            state: Mutex::new(State { file: None, size: 0, day: 0 }),
+        }
+    }
+
+    /// Rolls before a record that would take the file past `bytes`. A record longer than that still goes in, alone.
+    pub fn max_size(mut self, bytes: u64) -> RollingFile {
+        self.max_size = Some(bytes);
+        self
+    }
+
+    /// Rolls at the first record of a new day, in UTC.
+    pub fn daily(mut self) -> RollingFile {
+        self.daily = true;
+        self
+    }
+
+    /// Keeps at most `archives` rolled files, deleting the oldest.
+    pub fn keep(mut self, archives: usize) -> RollingFile {
+        self.keep = Some(archives);
+        self
+    }
+
+    /// Deletes rolled files whose day is `days` or more days before the current record's.
+    pub fn keep_days(mut self, days: u64) -> RollingFile {
+        self.keep_days = Some(days);
+        self
+    }
+
+    pub fn pattern(mut self, pattern: Pattern) -> RollingFile {
+        self.pattern = pattern;
+        self
+    }
+
+    /// The names of the rolled files in the directory, oldest first.
+    pub fn archives(&self) -> Result<Vec<String>, String> {
+        Ok(self.list_archives()?.into_iter().map(|archive| archive.name).collect())
+    }
+
+    fn directory_or_here(&self) -> &str {
+        if self.directory.is_empty() {
+            "."
+        } else {
+            &self.directory
+        }
+    }
+
+    fn list_archives(&self) -> Result<Vec<Archive>, String> {
+        let entries = fs::read_dir(self.directory_or_here()).map_err(|error| format!("cannot list {}: {}", self.directory_or_here(), error))?;
+        let mut archives = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => continue,
+            };
+            let name = match entry.file_name().into_string() {
+                Ok(name) => name,
+                Err(_) => continue,
+            };
+            if let Some(archive) = self.read_archive_name(&name) {
+                archives.push(archive);
+            }
+        }
+        archives.sort_by(|a, b| (a.day.as_str(), a.index).cmp(&(b.day.as_str(), b.index)));
+        Ok(archives)
+    }
+
+    /// `todo.2026-12-20.3.log` as day `2026-12-20` and index 3, if the name is one of this file's archives.
+    fn read_archive_name(&self, name: &str) -> Option<Archive> {
+        let middle = name.strip_prefix(self.stem.as_str())?.strip_prefix('.')?.strip_suffix(self.extension.as_str())?;
+        let (day, index) = middle.split_once('.')?;
+        let is_day = day.len() == 10
+            && day.char_indices().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() });
+        if !is_day || index.is_empty() || !index.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        Some(Archive { name: name.to_string(), day: day.to_string(), index: index.parse().ok()? })
+    }
+
+    fn archive_path(&self, name: &str) -> String {
+        if self.directory.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}/{}", self.directory, name)
+        }
+    }
+
+    /// Opens the active file for appending, and reads how long it is and the day it began.
+    fn open(&self, state: &mut State, today: u64) -> Result<(), String> {
+        if !self.directory.is_empty() {
+            fs::create_dir_all(&self.directory).map_err(|error| format!("cannot make {}: {}", self.directory, error))?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|error| format!("cannot open {}: {}", self.path, error))?;
+        let metadata = file.metadata().map_err(|error| format!("cannot read {}: {}", self.path, error))?;
+        state.size = metadata.len();
+        state.day = today;
+        if state.size > 0 {
+            if let Ok(modified) = metadata.modified() {
+                if let Ok(elapsed) = modified.duration_since(std::time::UNIX_EPOCH) {
+                    state.day = day_of(millis_of(elapsed.as_secs(), elapsed.subsec_nanos()));
+                }
+            }
+        }
+        state.file = Some(file);
+        Ok(())
+    }
+
+    /// Renames the active file to the next archive of its day and opens a new one.
+    fn roll(&self, state: &mut State, today: u64) -> Result<(), String> {
+        state.file = None;
+        let day = iso_day(state.day);
+        let mut next = 0;
+        for archive in self.list_archives()? {
+            if archive.day == day && archive.index >= next {
+                next = archive.index + 1;
+            }
+        }
+        let name = format!("{}.{}.{}{}", self.stem, day, next, self.extension);
+        fs::rename(&self.path, &self.archive_path(&name)).map_err(|error| format!("cannot roll {} to {}: {}", self.path, name, error))?;
+        self.open(state, today)?;
+        state.day = today;
+        self.delete_old(today)
+    }
+
+    /// Deletes the archives that `keep` and `keep_days` leave out.
+    fn delete_old(&self, today: u64) -> Result<(), String> {
+        if self.keep.is_none() && self.keep_days.is_none() {
+            return Ok(());
+        }
+        let archives = self.list_archives()?;
+        let mut doomed = vec![false; archives.len()];
+        if let Some(keep) = self.keep {
+            let excess = archives.len().saturating_sub(keep);
+            for slot in doomed.iter_mut().take(excess) {
+                *slot = true;
+            }
+        }
+        if let Some(days) = self.keep_days {
+            let oldest_kept = iso_day(today.saturating_sub(days.saturating_sub(1)));
+            for (i, archive) in archives.iter().enumerate() {
+                if archive.day < oldest_kept {
+                    doomed[i] = true;
+                }
+            }
+        }
+        for (archive, doomed) in archives.iter().zip(doomed) {
+            if doomed {
+                let path = self.archive_path(&archive.name);
+                fs::remove_file(&path).map_err(|error| format!("cannot delete {}: {}", path, error))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&self, state: &mut State, line: &str, today: u64) -> Result<(), String> {
+        if state.file.is_none() {
+            self.open(state, today)?;
+            self.delete_old(today)?;
+        }
+        let new_day = self.daily && state.day != today;
+        let too_big = match self.max_size {
+            Some(max) => state.size > 0 && state.size.saturating_add(line.len() as u64) > max,
+            None => false,
+        };
+        if new_day || too_big {
+            self.roll(state, today)?;
+        }
+        let file = match state.file.as_mut() {
+            Some(file) => file,
+            None => return Err(format!("{} is not open", self.path)),
+        };
+        file.write_all(line.as_bytes()).map_err(|error| format!("cannot write {}: {}", self.path, error))?;
+        state.size = state.size.saturating_add(line.len() as u64);
+        Ok(())
+    }
+}
+
+impl Appender for RollingFile {
+    fn name(&self) -> String {
+        self.path.clone()
+    }
+
+    fn append(&self, record: &Record<'_>) -> Result<(), String> {
+        let line = self.pattern.to_line(record);
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(_) => return Err("its lock is poisoned".to_string()),
+        };
+        let today = day_of(record.time_millis);
+        let written = self.write(&mut state, &line, today);
+        if written.is_err() {
+            // Opened again at the next record, so that a directory made again or a disk with room works again.
+            state.file = None;
+        }
+        written
+    }
+}

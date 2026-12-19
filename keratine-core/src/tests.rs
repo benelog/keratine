@@ -491,3 +491,80 @@ fn observers_see_what_the_server_refuses() {
     .collect();
     assert_eq!(seen, expected);
 }
+
+// ---- Logging
+
+/// Keeps each record as `%level %logger - %msg`, or as its pattern says.
+#[derive(Clone)]
+struct Captured {
+    pattern: kera_log::Pattern,
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl Captured {
+    fn new(pattern: &str) -> Captured {
+        Captured { pattern: kera_log::Pattern::parse(pattern).unwrap(), lines: Arc::new(Mutex::new(Vec::new())) }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.lines.lock().unwrap().clone()
+    }
+}
+
+impl kera_log::Appender for Captured {
+    fn name(&self) -> String {
+        "captured".to_string()
+    }
+
+    fn append(&self, record: &kera_log::Record<'_>) -> Result<(), String> {
+        self.lines.lock().unwrap().push(self.pattern.to_line(record));
+        Ok(())
+    }
+}
+
+#[test]
+fn keratine_logs_through_the_application_logger() {
+    use kera_log::Logger;
+    let memory = Captured::new("%-5level %logger %msg");
+    let mut app = hello_app();
+    app.logger(Logger::builder().appender(memory.clone()).build());
+    app.log_requests();
+    get(&app, "/boom");
+    let lines = memory.lines();
+    assert_eq!(lines.len(), 2, "{:?}", lines);
+    assert_eq!(lines[0], "ERROR keratine.app keratine: GET /boom failed with 500: secret detail");
+    assert!(lines[1].starts_with("INFO  keratine.requests GET /boom 500 "), "{}", lines[1]);
+}
+
+#[test]
+fn levels_quiet_keratine_by_name() {
+    use kera_log::Logger;
+    let memory = Captured::new("%level %logger - %msg");
+    let mut app = hello_app();
+    app.logger(Logger::builder().spec("info,keratine.requests=warn").unwrap().appender(memory.clone()).build());
+    app.log_requests();
+    get(&app, "/hello/x");
+    get(&app, "/boom");
+    assert_eq!(memory.lines(), vec!["ERROR keratine.app - keratine: GET /boom failed with 500: secret detail"]);
+}
+
+#[test]
+fn the_server_names_its_threads() {
+    use kera_log::{info, Logger};
+    let memory = Captured::new("%thread");
+    let log = Logger::builder().appender(memory.clone()).build();
+    let mut app = App::new();
+    app.get("/", move |_: &Request| {
+        info!(log, "handled");
+        Ok(Response::text("ok"))
+    });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+    stream.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    server.stop();
+    let lines = memory.lines();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].starts_with("keratine-worker-"), "{}", lines[0]);
+}

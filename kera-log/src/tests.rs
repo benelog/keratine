@@ -1,0 +1,491 @@
+use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::{
+    debug, error, info, log, trace, warn, Appender, Context, Level, Levels, Logger, ManualClock, Pattern, Record, RollingFile,
+};
+
+/// Keeps each record's line, for tests: it never lets one go, so nothing else should use it.
+#[derive(Clone)]
+struct Memory {
+    pattern: Pattern,
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl Memory {
+    fn new() -> Memory {
+        Memory { pattern: Pattern::short(), lines: Arc::new(Mutex::new(Vec::new())) }
+    }
+
+    fn pattern(self, pattern: Pattern) -> Memory {
+        Memory { pattern, lines: self.lines }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.lines.lock().unwrap().clone()
+    }
+}
+
+impl Appender for Memory {
+    fn name(&self) -> String {
+        "memory".to_string()
+    }
+
+    fn append(&self, record: &Record<'_>) -> Result<(), String> {
+        self.lines.lock().unwrap().push(self.pattern.to_line(record));
+        Ok(())
+    }
+}
+
+/// 2026-12-20 00:00:00 UTC.
+const DEC_20: u64 = 1_797_724_800_000;
+const HOUR: u64 = 3_600_000;
+const DAY: u64 = 24 * HOUR;
+
+fn record<'a>(message: &'a str, fields: &'a [(String, String)]) -> Record<'a> {
+    Record {
+        time_millis: DEC_20 + 13 * HOUR + 4 * 60_000 + 5_000 + 67,
+        level: Level::Warn,
+        logger: "todo.repository.sql",
+        thread: "worker-3",
+        message,
+        fields,
+    }
+}
+
+fn render(pattern: &str) -> String {
+    let fields = vec![("trace_id".to_string(), "4bf9".to_string()), ("user".to_string(), "kim".to_string())];
+    Pattern::parse(pattern).unwrap().to_line(&record("added 7", &fields))
+}
+
+/// A directory of its own for one test, empty. Each test runs in its own process, so the name is enough.
+fn scratch(name: &str) -> String {
+    let base = std::env::var("TEST_TMPDIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
+    let directory = format!("{}/kera-log-{}-{}", base, name, std::process::id());
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(&directory).unwrap();
+    directory
+}
+
+fn read(path: &str) -> String {
+    fs::read_to_string(path).unwrap()
+}
+
+// ---- Levels and the hierarchy
+
+#[test]
+fn a_threshold_takes_its_level_and_above() {
+    assert!(Level::Info.takes(Level::Info));
+    assert!(Level::Info.takes(Level::Error));
+    assert!(!Level::Info.takes(Level::Debug));
+    assert!(Level::Trace.takes(Level::Trace));
+    assert!(!Level::Off.takes(Level::Error));
+    assert!(!Level::Trace.takes(Level::Off));
+}
+
+#[test]
+fn levels_parse_in_any_case() {
+    assert_eq!(Level::parse("debug"), Some(Level::Debug));
+    assert_eq!(Level::parse(" WARNING "), Some(Level::Warn));
+    assert_eq!(Level::parse("Off"), Some(Level::Off));
+    assert_eq!(Level::parse("verbose"), None);
+}
+
+#[test]
+fn the_longest_ancestor_wins() {
+    let levels = Levels::parse("warn,todo=info,todo.repository=debug,keratine=error").unwrap();
+    assert_eq!(levels.of(""), Level::Warn);
+    assert_eq!(levels.of("todo"), Level::Info);
+    assert_eq!(levels.of("todo.routes"), Level::Info);
+    assert_eq!(levels.of("todo.repository"), Level::Debug);
+    assert_eq!(levels.of("todo.repository.sql"), Level::Debug);
+    assert_eq!(levels.of("todos"), Level::Warn);
+    assert_eq!(levels.of("keratine.server"), Level::Error);
+    assert_eq!(levels.of("other"), Level::Warn);
+}
+
+#[test]
+fn a_spec_without_a_root_keeps_info_and_later_items_win() {
+    let levels = Levels::parse(" todo = debug , , todo=trace").unwrap();
+    assert_eq!(levels.root(), Level::Info);
+    assert_eq!(levels.of("todo.x"), Level::Trace);
+}
+
+#[test]
+fn a_bad_spec_says_why() {
+    assert_eq!(Levels::parse("info,todo=loud").unwrap_err(), "not a level: \"loud\"");
+    assert_eq!(Levels::parse("chatty").unwrap_err(), "not a level: \"chatty\"");
+    assert!(Levels::parse("=debug").is_err());
+}
+
+#[test]
+fn named_loggers_take_their_levels_and_share_appenders() {
+    let memory = Memory::new();
+    let root = Logger::builder().spec("warn,todo.repository=debug").unwrap().appender(memory.clone()).build();
+    let repository = root.named("todo.repository");
+    let routes = root.named("todo.routes");
+    assert_eq!(root.level(), Level::Warn);
+    assert_eq!(repository.level(), Level::Debug);
+    assert_eq!(repository.name(), "todo.repository");
+
+    debug!(repository, "added {}", 7);
+    trace!(repository, "not shown");
+    info!(routes, "not shown");
+    warn!(routes, "slow: {}ms", 120);
+    error!(root, "failed");
+    assert_eq!(
+        memory.lines(),
+        vec!["DEBUG todo.repository - added 7", "WARN todo.routes - slow: 120ms", "ERROR ROOT - failed"]
+    );
+}
+
+#[test]
+fn level_of_on_the_builder_sets_one_name() {
+    let memory = Memory::new();
+    let root = Logger::builder().level(Level::Error).level_of("todo", Level::Trace).appender(memory.clone()).build();
+    trace!(root.named("todo.x"), "yes");
+    info!(root.named("other"), "no");
+    assert_eq!(memory.lines(), vec!["TRACE todo.x - yes"]);
+}
+
+/// Formats its message only when asked to, and counts how often.
+struct Counted(Arc<AtomicBool>);
+
+impl std::fmt::Display for Counted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.store(true, Ordering::Release);
+        f.write_str("counted")
+    }
+}
+
+#[test]
+fn a_record_that_is_off_is_not_formatted() {
+    let formatted = Arc::new(AtomicBool::new(false));
+    let log = Logger::builder().level(Level::Info).appender(Memory::new()).build();
+    debug!(log, "{}", Counted(formatted.clone()));
+    assert!(!formatted.load(Ordering::Acquire));
+    info!(log, "{}", Counted(formatted.clone()));
+    assert!(formatted.load(Ordering::Acquire));
+}
+
+#[test]
+fn log_takes_a_level_as_a_value() {
+    let memory = Memory::new();
+    let log = Logger::builder().appender(memory.clone()).build();
+    let level = Level::Warn;
+    log!(log, level, "{}-{}", 1, 2);
+    log!(log, Level::Off, "never");
+    assert_eq!(memory.lines(), vec!["WARN ROOT - 1-2"]);
+}
+
+#[test]
+fn an_off_logger_takes_nothing() {
+    let log = Logger::off();
+    assert!(!log.enabled(Level::Error));
+    error!(log, "nowhere");
+}
+
+#[test]
+fn loggers_go_to_other_threads() {
+    let memory = Memory::new();
+    let log = Logger::builder().appender(memory.clone()).build();
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let log = log.named("worker");
+        handles.push(std::thread::spawn(move || info!(log, "from {}", i)));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let mut lines = memory.lines();
+    lines.sort();
+    assert_eq!(lines, vec!["INFO worker - from 0", "INFO worker - from 1", "INFO worker - from 2", "INFO worker - from 3"]);
+}
+
+// ---- Patterns
+
+#[test]
+fn each_conversion_word_prints_its_part() {
+    assert_eq!(render("%d"), "2026-12-20 13:04:05,067");
+    assert_eq!(render("%date{yyyy-MM-dd'T'HH:mm:ss.SSSXXX}"), "2026-12-20T13:04:05.067Z");
+    assert_eq!(render("%d{ISO8601}"), "2026-12-20 13:04:05,067");
+    assert_eq!(render("%d{yy/M/d H:m:s}"), "26/12/20 13:4:5");
+    assert_eq!(render("%level %le %p"), "WARN WARN WARN");
+    assert_eq!(render("%logger %lo %c"), "todo.repository.sql todo.repository.sql todo.repository.sql");
+    assert_eq!(render("%thread %t"), "worker-3 worker-3");
+    assert_eq!(render("%msg %message %m"), "added 7 added 7 added 7");
+    assert_eq!(render("%X{trace_id} %mdc{user} [%X{missing}]"), "4bf9 kim []");
+    assert_eq!(render("%X"), "trace_id=4bf9, user=kim");
+    assert_eq!(render("a%n%msg"), "a\nadded 7");
+    assert_eq!(Pattern::parse("a%nb").unwrap_err(), "unknown conversion word: %nb");
+    assert_eq!(render("100%% %msg"), "100% added 7");
+}
+
+#[test]
+fn widths_pad_and_cut() {
+    assert_eq!(render("[%-5level]"), "[WARN ]");
+    assert_eq!(render("[%5level]"), "[ WARN]");
+    assert_eq!(render("[%.3thread]"), "[r-3]");
+    assert_eq!(render("[%.-3thread]"), "[wor]");
+    assert_eq!(render("[%-10.12logger]"), "[pository.sql]");
+    assert_eq!(render("[%3level]"), "[WARN]");
+}
+
+#[test]
+fn a_logger_length_shortens_packages_from_the_left() {
+    assert_eq!(render("%logger{0}"), "sql");
+    assert_eq!(render("%logger{19}"), "todo.repository.sql");
+    assert_eq!(render("%logger{18}"), "t.repository.sql");
+    assert_eq!(render("%c{10}"), "t.r.sql");
+    assert_eq!(render("%c{1}"), "t.r.sql");
+}
+
+#[test]
+fn the_root_prints_as_root() {
+    let line = Pattern::parse("%logger").unwrap().to_line(&Record {
+        time_millis: 0,
+        level: Level::Info,
+        logger: "",
+        thread: "main",
+        message: "",
+        fields: &[],
+    });
+    assert_eq!(line, "ROOT");
+}
+
+#[test]
+fn a_bad_pattern_says_why() {
+    assert_eq!(Pattern::parse("%nope").unwrap_err(), "unknown conversion word: %nope");
+    assert!(Pattern::parse("%d{yyyy").is_err());
+    assert!(Pattern::parse("%d{yyyy-QQ}").is_err());
+    assert!(Pattern::parse("%logger{x}").is_err());
+    assert!(Pattern::parse("100%").is_err());
+}
+
+#[test]
+fn the_console_default_is_the_message_alone() {
+    assert_eq!(Pattern::message_only().to_line(&record("added 7", &[])), "added 7\n");
+}
+
+// ---- Contexts
+
+struct Trace;
+
+impl Context for Trace {
+    fn add_fields(&self, fields: &mut Vec<(String, String)>) {
+        fields.push(("trace_id".to_string(), "abc".to_string()));
+    }
+}
+
+#[test]
+fn contexts_add_fields_to_every_record() {
+    let memory = Memory::new().pattern(Pattern::parse("%msg trace=%X{trace_id}").unwrap());
+    let log = Logger::builder().context(Trace).appender(memory.clone()).build();
+    info!(log, "hello");
+    assert_eq!(memory.lines(), vec!["hello trace=abc"]);
+}
+
+#[test]
+fn the_clock_times_records() {
+    let clock = ManualClock::new(DEC_20 + 1);
+    let memory = Memory::new().pattern(Pattern::parse("%d{HH:mm:ss.SSS} %msg").unwrap());
+    let log = Logger::builder().clock(clock.clone()).appender(memory.clone()).build();
+    info!(log, "one");
+    clock.advance(HOUR + 2);
+    info!(log, "two");
+    assert_eq!(memory.lines(), vec!["00:00:00.001 one", "01:00:00.003 two"]);
+}
+
+#[test]
+fn a_thread_without_a_name_prints_its_number() {
+    let memory = Memory::new().pattern(Pattern::parse("%thread").unwrap());
+    let log = Logger::builder().appender(memory.clone()).build();
+    info!(log, "x");
+    let lines = memory.lines();
+    assert!(lines[0].starts_with("thread-") || lines[0] == "main", "{}", lines[0]);
+}
+
+// ---- Failing appenders
+
+/// Fails while `broken` is set.
+struct Flaky {
+    broken: Arc<AtomicBool>,
+    memory: Memory,
+}
+
+impl Appender for Flaky {
+    fn name(&self) -> String {
+        "flaky".to_string()
+    }
+
+    fn append(&self, record: &Record<'_>) -> Result<(), String> {
+        if self.broken.load(Ordering::Acquire) {
+            return Err("disk full".to_string());
+        }
+        self.memory.append(record)
+    }
+}
+
+#[test]
+fn a_failing_appender_drops_records_and_spares_the_others() {
+    let broken = Arc::new(AtomicBool::new(true));
+    let flaky = Memory::new();
+    let other = Memory::new();
+    let log = Logger::builder()
+        .appender(Flaky { broken: broken.clone(), memory: flaky.clone() })
+        .appender(other.clone())
+        .build();
+    info!(log, "one");
+    info!(log, "two");
+    broken.store(false, Ordering::Release);
+    info!(log, "three");
+    broken.store(true, Ordering::Release);
+    info!(log, "four");
+    assert_eq!(flaky.lines(), vec!["INFO ROOT - three"]);
+    assert_eq!(other.lines().len(), 4);
+}
+
+#[test]
+fn a_file_that_cannot_be_opened_works_once_it_can() {
+    let directory = scratch("blocked");
+    let path = format!("{}/logs/app.log", directory);
+    // A file stands where the directory should be made, so the log file can't be opened and the record is dropped.
+    fs::write(format!("{}/logs", directory), "in the way").unwrap();
+    let log = Logger::builder()
+        .clock(ManualClock::new(DEC_20))
+        .appender(RollingFile::new(&path).pattern(Pattern::parse("%msg%n").unwrap()))
+        .build();
+    info!(log, "one");
+    info!(log, "two");
+    fs::remove_file(format!("{}/logs", directory)).unwrap();
+    info!(log, "three");
+    assert_eq!(read(&path), "three\n");
+}
+
+// ---- Rolling files
+
+fn file_logger(clock: &ManualClock, file: RollingFile) -> Logger {
+    Logger::builder().clock(clock.clone()).appender(file.pattern(Pattern::parse("%msg%n").unwrap())).build()
+}
+
+fn names(file: &RollingFile) -> Vec<String> {
+    file.archives().unwrap()
+}
+
+#[test]
+fn a_file_rolls_at_its_size() {
+    let directory = scratch("size");
+    let path = format!("{}/app.log", directory);
+    let clock = ManualClock::new(DEC_20);
+    let log = file_logger(&clock, RollingFile::new(&path).max_size(10));
+    info!(log, "aaaa");
+    info!(log, "bbbb");
+    info!(log, "cccc");
+    info!(log, "a line longer than ten");
+    assert_eq!(read(&path), "a line longer than ten\n");
+    assert_eq!(read(&format!("{}/app.2026-12-20.0.log", directory)), "aaaa\nbbbb\n");
+    assert_eq!(read(&format!("{}/app.2026-12-20.1.log", directory)), "cccc\n");
+    assert_eq!(names(&RollingFile::new(&path)), vec!["app.2026-12-20.0.log", "app.2026-12-20.1.log"]);
+}
+
+#[test]
+fn a_file_rolls_at_the_change_of_day() {
+    let directory = scratch("day");
+    let path = format!("{}/app.log", directory);
+    let clock = ManualClock::new(DEC_20 + 23 * HOUR);
+    let log = file_logger(&clock, RollingFile::new(&path).daily());
+    info!(log, "late");
+    clock.advance(2 * HOUR);
+    info!(log, "early");
+    info!(log, "same day");
+    clock.advance(DAY);
+    info!(log, "next");
+    assert_eq!(read(&format!("{}/app.2026-12-20.0.log", directory)), "late\n");
+    assert_eq!(read(&format!("{}/app.2026-12-21.0.log", directory)), "early\nsame day\n");
+    assert_eq!(read(&path), "next\n");
+}
+
+#[test]
+fn size_and_day_together_count_within_a_day() {
+    let directory = scratch("both");
+    let path = format!("{}/app.log", directory);
+    let clock = ManualClock::new(DEC_20);
+    let log = file_logger(&clock, RollingFile::new(&path).daily().max_size(6));
+    info!(log, "one");
+    info!(log, "two");
+    info!(log, "six");
+    clock.advance(DAY);
+    info!(log, "new");
+    let file = RollingFile::new(&path);
+    assert_eq!(names(&file), vec!["app.2026-12-20.0.log", "app.2026-12-20.1.log", "app.2026-12-20.2.log"]);
+    assert_eq!(read(&path), "new\n");
+}
+
+#[test]
+fn keep_deletes_the_oldest_archives_also_from_an_earlier_run() {
+    let directory = scratch("keep");
+    let path = format!("{}/app.log", directory);
+    for name in ["app.2026-12-01.0.log", "app.2026-12-19.0.log", "app.2026-12-19.10.log", "app.2026-12-19.2.log", "other.2026-12-01.0.log", "app.log.bak"] {
+        fs::write(format!("{}/{}", directory, name), "old\n").unwrap();
+    }
+    let clock = ManualClock::new(DEC_20);
+    let log = file_logger(&clock, RollingFile::new(&path).max_size(4).keep(3));
+    info!(log, "a");
+    let file = RollingFile::new(&path);
+    // The first record opened the file and trimmed what an earlier run left.
+    assert_eq!(names(&file), vec!["app.2026-12-19.0.log", "app.2026-12-19.2.log", "app.2026-12-19.10.log"]);
+    info!(log, "b");
+    info!(log, "c");
+    assert_eq!(names(&file), vec!["app.2026-12-19.2.log", "app.2026-12-19.10.log", "app.2026-12-20.0.log"]);
+    assert!(fs::metadata(format!("{}/other.2026-12-01.0.log", directory)).is_ok());
+    assert!(fs::metadata(format!("{}/app.log.bak", directory)).is_ok());
+}
+
+#[test]
+fn keep_days_deletes_archives_by_their_day() {
+    let directory = scratch("days");
+    let path = format!("{}/app.log", directory);
+    for name in ["app.2026-12-17.0.log", "app.2026-12-18.0.log", "app.2026-12-19.0.log"] {
+        fs::write(format!("{}/{}", directory, name), "old\n").unwrap();
+    }
+    let clock = ManualClock::new(DEC_20);
+    let log = file_logger(&clock, RollingFile::new(&path).daily().keep_days(2));
+    info!(log, "today");
+    clock.advance(DAY);
+    info!(log, "tomorrow");
+    // On the 21st, two days are the 20th and the 21st.
+    assert_eq!(names(&RollingFile::new(&path)), vec!["app.2026-12-20.0.log"]);
+}
+
+#[test]
+fn a_file_without_an_extension_rolls_too() {
+    let directory = scratch("bare");
+    let path = format!("{}/app", directory);
+    let clock = ManualClock::new(DEC_20);
+    let log = file_logger(&clock, RollingFile::new(&path).max_size(2));
+    info!(log, "x");
+    info!(log, "y");
+    assert_eq!(names(&RollingFile::new(&path)), vec!["app.2026-12-20.0"]);
+}
+
+#[test]
+fn a_file_appends_to_what_an_earlier_run_wrote() {
+    let directory = scratch("append");
+    let path = format!("{}/app.log", directory);
+    fs::write(&path, "before\n").unwrap();
+    let clock = ManualClock::new(DEC_20);
+    let log = file_logger(&clock, RollingFile::new(&path).max_size(100));
+    info!(log, "after");
+    assert_eq!(read(&path), "before\nafter\n");
+}
+
+#[test]
+fn the_file_default_pattern_has_time_level_thread_and_logger() {
+    let directory = scratch("default");
+    let path = format!("{}/app.log", directory);
+    let log = Logger::builder().clock(ManualClock::new(DEC_20 + 5)).appender(RollingFile::new(&path)).build();
+    let named = log.named("todo");
+    std::thread::Builder::new().name("worker-1".to_string()).spawn(move || info!(named, "hi")).unwrap().join().unwrap();
+    assert_eq!(read(&path), "2026-12-20 00:00:00,005 INFO  [worker-1] todo - hi\n");
+}

@@ -21,6 +21,7 @@ rattle_binary(
     test_deps = ["//keratine-test:keratine_test"],
     deps = [
         "//kera-json:kera_json",
+        "//kera-log:kera_log",
         "//kera-otlp:kera_otlp",
         "//kera-template:kera_template",
         "//keratine-core:keratine",

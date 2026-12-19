@@ -2,6 +2,7 @@ use std::io;
 use std::time::Instant;
 
 use kera_json::Json;
+use kera_log::{error, info, Level, Logger};
 
 use crate::observe::{Outcome, Refused, RequestObserver};
 use crate::router::{split_path, Lookup, PathPattern, Router};
@@ -41,6 +42,27 @@ pub struct App {
     prefix: String,
     config: ServerConfig,
     log_requests: bool,
+    logs: Logs,
+}
+
+/// The loggers that Keratine's own messages go to, all named from the application's logger.
+pub(crate) struct Logs {
+    /// `keratine.app`: a 5xx's message.
+    pub(crate) app: Logger,
+    /// `keratine.requests`: each request, with `log_requests`.
+    pub(crate) requests: Logger,
+    /// `keratine.server`: what the server can't do, such as accept a connection.
+    pub(crate) server: Logger,
+}
+
+impl Logs {
+    fn of(logger: &Logger) -> Logs {
+        Logs {
+            app: logger.named("keratine.app"),
+            requests: logger.named("keratine.requests"),
+            server: logger.named("keratine.server"),
+        }
+    }
 }
 
 impl App {
@@ -54,6 +76,7 @@ impl App {
             prefix: String::new(),
             config: ServerConfig::default(),
             log_requests: false,
+            logs: Logs::of(&Logger::console(Level::Info)),
         }
     }
 
@@ -167,10 +190,21 @@ impl App {
         self
     }
 
-    /// Logs each request's method, path, status and time to standard error.
+    /// Logs each request's method, path, status and time, at `INFO` to `keratine.requests`.
     pub fn log_requests(&mut self) -> &mut App {
         self.log_requests = true;
         self
+    }
+
+    /// The logger that Keratine's own messages go to, under `keratine.app`, `keratine.requests` and
+    /// `keratine.server`. Without one, they go to standard error at `INFO` and above, as `%msg%n`.
+    pub fn logger(&mut self, logger: Logger) -> &mut App {
+        self.logs = Logs::of(&logger);
+        self
+    }
+
+    pub(crate) fn logs(&self) -> &Logs {
+        &self.logs
     }
 
     pub fn config(&mut self, config: ServerConfig) -> &mut App {
@@ -203,7 +237,7 @@ impl App {
         }
         if self.log_requests {
             let micros = elapsed.as_micros();
-            eprintln!("{} {} {} {}.{:03}ms", request.method(), request.path(), response.status().code(), micros / 1000, micros % 1000);
+            info!(self.logs.requests, "{} {} {} {}.{:03}ms", request.method(), request.path(), response.status().code(), micros / 1000, micros % 1000);
         }
         response
     }
@@ -272,7 +306,7 @@ impl App {
     fn error_response(&self, request: &Request, error: &HttpError) -> Response {
         let status = error.status();
         if status.is_server_error() {
-            eprintln!("keratine: {} {} failed with {}: {}", request.method(), request.path(), status.code(), error.message());
+            error!(self.logs.app, "keratine: {} {} failed with {}: {}", request.method(), request.path(), status.code(), error.message());
         }
         if let Some(page) = &self.error_page {
             return page(request, error);

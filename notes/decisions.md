@@ -172,8 +172,44 @@ A scratch program that ran one `SELECT` 20 times a request was named by `finding
   Sums and histograms are cumulative from the start of the process, so a batch that is lost loses no count, and they go every 5 seconds from a thread of their own to `/v1/metrics` beside `/v1/traces`, or where `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` says.
   On 20 December 2026, six requests at once over a pool of two, with Spider Sense standalone reading, were named by `findings` as `pool-exhausted`, with 2 of 2 connections used and 4 callers waiting.
 
-Not yet: logs.
-Keratine has no log facade to hook, only `eprintln!`.
+Not yet: logs to the collector.
+`kera-log` ("Logging") gives Keratine a logger to hook, and sending its records as OTLP log records with the request's trace id is #20.
+
+## Logging: `kera-log`, a logger passed as a value
+
+Keratine and its applications wrote with `eprintln!`: no level, no logger name, no file and no rotation.
+`kera-log` is the logging crate, std alone, with what Logback gives a JVM application as the bar.
+
+- **A logger is a value, not a global.**
+  The application builds it in `main` and passes it on, as it does a `Database`, and `App::logger` takes it for Keratine's own messages.
+  Three shapes were weighed on 20 December 2026 (#20): a value, macros over a global logger installed once, as Rust's `log` crate does, and Keratine's own messages alone.
+  A global was rejected because AGENTS.md wants no global state and no lookup at run time, and because a test that wants a logger of its own would share one with every other test in the process; a value costs a parameter, and a test builds one with an appender that keeps its lines.
+- **Levels are read once per named logger.**
+  `log.named("todo.repository")` takes the level of the longest name that is the logger's own or an ancestor's, as Logback's `<logger name=...>` does, so `enabled` is one comparison and a record that is off is never formatted: the macros check it before `format!`.
+  Levels are fixed when the logger is built; changing them at run time, as Logback's JMX does, is not offered, since it would need a lock or an atomic per logger for a feature that a development server rarely needs.
+  The spec string, such as `info,todo.repository=debug`, is RUST_LOG's form; the application decides where it comes from, and `example-todo` reads `TODO_LOG`.
+- **Appenders are the root's.**
+  Every logger writes to every appender of the logger it was named from; Logback's per-logger appenders and additivity were left out, as a small application has one console and one file.
+- **A failing appender never panics.**
+  A panic aborts the process, so an appender returns its failure, and the logger says it once on standard error, drops records while it lasts, and says when the appender works again.
+  `RollingFile` closes its file after a failure and opens it again at the next record, so a directory made again or a disk with room works again; a file deleted while open is still written, unseen, as Logback's is, until the next roll.
+- **Rolling is by size, by day, or both, in UTC.**
+  Rattle's std has no calendar or time zone, so days are UTC, computed from the records' own times with the same calendar arithmetic as `keratine-core`'s `Date` header, copied since a `kera-*` crate depends on no `keratine-*` one.
+  An archive is named by the day its records began and an index within that day, as `todo.2026-12-20.0.log`, and the next index is read from the directory, so archives of an earlier run are counted and, with `keep` or `keep_days`, deleted with the rest.
+  A file left by an earlier run counts as begun on the day it was last changed, so a daily file rolls at the first record of a later day even across a restart.
+  Rolling happens on the thread that logs, under the appender's lock; an asynchronous appender and compressed archives are out of scope.
+- **Patterns are Logback's, parsed once.**
+  `Pattern::parse` refuses an unknown conversion word, so a typo shows at startup and not as a blank column.
+  `%d` takes Logback's letters (`yyyy`, `MM`, `dd`, `HH`, `mm`, `ss`, `SSS`, quoted text and `X` for the zone, always `Z`), and `%logger{n}` shortens names as Logback does.
+- **The console's default prints what Keratine printed before.**
+  `Logger::console` writes `%msg%n`, and Keratine's messages keep their text, `keratine:` included, so an application that sets no logger sees the same lines; a file pattern with `%logger` shows the name beside it.
+- **The server names its threads.**
+  `keratine-poller` and `keratine-worker-N`, through the dialect's `thread::Builder`, so `%thread` tells them apart; a thread with no name prints as `thread-N` from its id.
+  If Linux refuses one of them, the threads already started are stopped and `start` returns the error, where `thread::spawn` would have panicked.
+- **No appender keeps records in memory.**
+  One would grow without bound in a server, so the crates' tests each define their own, and only `Console` and `RollingFile` are public.
+- **Context fields are a trait.**
+  A `Context` adds key-values to every record, which `%X{key}` prints; `keratine-otel` is meant to be one, adding the trace and span ids that it keeps in a thread-local (#20).
 
 ## What is proved about HTTP
 

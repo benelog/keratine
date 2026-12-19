@@ -38,6 +38,7 @@ A rattlesnake's rattle is made of keratin, segment by segment.
 | `keratine-client` | `keratine_client` | An HTTP/1.1 client over TCP and over TLS 1.3, with a proved response parser |
 | `keratine-otel` | `keratine_otel` | OpenTelemetry traces of requests and their SQL statements |
 | `kera-json` | `kera_json` | JSON values, parsing and writing |
+| `kera-log` | `kera_log` | Logging: levels, named loggers, appenders, rolling files and patterns, with a logger passed as a value |
 | `kera-sha` | `kera_sha` | SHA-1, SHA-256, SHA-384 and SHA-512, HMAC-SHA-256 and HMAC-SHA-384, and HKDF |
 | `kera-rsa` | `kera_rsa` | RSA public keys (PEM, DER), OAEP encryption, and PSS and PKCS #1 v1.5 signature verification |
 | `kera-aead` | `kera_aead` | AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 |
@@ -220,6 +221,37 @@ java -jar spider-sense.jar                                  # UI and OTLP/HTTP o
 bazel run //example-todo:todo -- --otel http://localhost:4000
 ```
 
+## Logging
+
+A logger is a value that the application builds in `main` and passes on, as it does a `Database`; there is no global one.
+`kera-log` gives what a small `logback.xml` gives a JVM application: levels per logger name, a console, a file that rolls, and Logback's patterns.
+
+```rust
+use kera_log::{info, Console, Logger, Pattern, RollingFile};
+
+let log = Logger::builder()
+    .spec("info,todo.repository=debug,keratine=warn")?         // <root level="info"/>, <logger name=... level=.../>
+    .appender(Console::new())                                    // %msg%n on standard error
+    .appender(
+        RollingFile::new("logs/todo.log")                        // rolls to logs/todo.2026-12-20.0.log, .1.log, ...
+            .daily()                                             // at the change of day, in UTC
+            .max_size(10 << 20)                                  // and at 10 MiB
+            .keep(30)                                            // deleting the oldest archives past 30
+            .pattern(Pattern::parse("%d %-5level [%thread] %logger{36} - %msg%n")?),
+    )
+    .build();
+app.logger(log.clone());                                         // Keratine's own, under keratine.*
+
+let repository_log = log.named("todo.repository");
+info!(repository_log, "added {}", id);                           // formats nothing when INFO is off
+```
+
+Keratine's own messages go to `keratine.app` (a 5xx's message), `keratine.requests` (each request, with `log_requests`) and `keratine.server` (an `accept` or `epoll` failure).
+Without `App::logger`, they go to standard error at `INFO`, as `%msg%n`, which prints what Keratine printed before it had a logger.
+The patterns know `%d{...}`, `%level`, `%logger{n}`, `%thread`, `%msg`, `%X{key}`, `%n` and `%%`, with widths such as `%-5level`; a `Context` adds the fields that `%X` prints.
+A failing appender, such as a file on a full disk, never panics: it says so once on standard error and drops records until it works again.
+`example-todo` reads its levels from `TODO_LOG` and writes to the console and to `logs/todo.log`.
+
 ## Working on Keratine
 
 Clone this repository, and tell Bazel where Rattle's checkout is in `user.bazelrc` at its root, which git ignores:
@@ -241,7 +273,7 @@ Every crate builds, and every test passes, with the compiler bootstrapped from R
 
 | What | Verdict |
 |---|---|
-| `kera-json`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-x509`, `kera-tls`, `kera-wipe`, `kera-otlp`, `kera-template` and its compiler, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-sqlite`, `keratine-otel`, `keratine-test` | Proved memory safe, every module, with their tests |
+| `kera-json`, `kera-log`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-x509`, `kera-tls`, `kera-wipe`, `kera-otlp`, `kera-template` and its compiler, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-sqlite`, `keratine-otel`, `keratine-test` | Proved memory safe, every module, with their tests |
 | `keratine-mysql`'s, `kera-tls`'s and `keratine-client`'s `live_check` | Executables with an unconditional verdict |
 | `example-todo`, and `keratine-sqlite`'s tests | An executable with a verdict that assumes `keratine_sqlite`'s C functions as axioms |
 
