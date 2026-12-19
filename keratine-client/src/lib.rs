@@ -1,0 +1,33 @@
+//! An HTTP/1.1 client over TCP, and over TLS 1.3 with `kera-tls` for `https`.
+//!
+//! ```ignore
+//! let client = Client::with_system_anchors()?;
+//! let response = client.get("https://www.google.com/")?;
+//! let created = client.send(&Request::post("http://127.0.0.1:8080/todos")?.header("Content-Type", "application/json").text("{}"))?;
+//! ```
+//!
+//! Each request has a connection of its own, which sends `Connection: close` and is closed after the response.
+//! A response's head is parsed by `parse_response_head`, and its body framed by `keratine::wire`'s `Inbox`, which are
+//! plain Rattle with contracts that the build proves, since a response comes from the network: the same proofs that
+//! keep the server's request parser from being read two ways keep a response from being read two ways.
+//!
+//! A body is read by its `Content-Length`, as chunks, or until the connection closes. Over TLS, an end without
+//! close_notify is not a clean end, so a body that only the end frames is reported as `ClientError::BodyCut` then,
+//! as is any body that ends before its length or its last chunk.
+//!
+//! The crate is separate from `keratine-core`, so that a server doesn't take TLS with it.
+
+#![targets("x86_64-linux")]
+
+mod client;
+mod error;
+mod response_head;
+mod url;
+
+pub use client::{Client, ClientConfig, Request, Response};
+pub use error::{ClientError, Phase};
+pub use response_head::{framing, parse_response_head, Framing, HeadError, ResponseHead};
+pub use url::Url;
+
+#[cfg(test)]
+mod tests;

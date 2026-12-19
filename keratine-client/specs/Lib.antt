@@ -1,0 +1,8 @@
+-- What the contracts of `src/response_head.rt` say beyond `keratine-core/specs/`.
+
+from RattleGenerated.Prelude use Bool, eqb, ltb, ℕ, ◌||◌
+
+-- A response with no body whatever its fields say (RFC 9112, 6.3): one that answers HEAD, or whose status is 1xx,
+-- 204 or 304.
+abbrev pub bodiless : ℕ → Bool → Bool
+bodiless status answers_head = answers_head || ltb status 200 || eqb status 204 || eqb status 304

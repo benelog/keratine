@@ -1,0 +1,31 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+# An HTTP/1.1 client over TCP and over kera-tls, with a proved response parser.
+# It is a crate of its own, so that keratine-core and the server don't take TLS.
+rattle_library(
+    name = "keratine_client",
+    deps = [
+        "//kera-tls:kera_tls",
+        "//kera-x509:kera_x509",
+        "//keratine-core:keratine",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "keratine_client_test",
+    size = "small",
+    crate = ":keratine_client",
+)
+
+# Fetches pages over HTTP and over HTTPS with the system's CA bundle and prints what came:
+# `bazel run //keratine-client:live_check -- http://example.com/ https://www.google.com/`.
+rattle_binary(
+    name = "live_check",
+    root = "live/main.rs",
+    srcs = ["live/main.rs"],
+    deps = [
+        ":keratine_client",
+        "@rattle//library/std",
+    ],
+)

@@ -205,3 +205,58 @@ Section 3, the simple 1-RTT handshake, is checked step by step (HKDF labels, X25
 Section 5, the HelloRetryRequest to P-256, is replayed whole in the same way.
 Hand-made servers cover the rest: a changed record, a wrong Finished, a forged CertificateVerify, an untrusted, expired or misnamed certificate, a server without TLS 1.3, a retry for a group not offered, a retry with only a cookie, an oversized record, an alert from the server, and messages split across records after a ChangeCipherSpec; each checks the alert that the client sends.
 `bazel run //kera-tls:live_check -- www.google.com 443` fetches a page with the system's bundle, and so do runs that offer each suite alone.
+
+## An HTTP client: `keratine-client`
+
+`keratine-client` sends HTTP/1.1 requests over TCP, and over `kera-tls` for `https`, and reads whole responses.
+It is a crate of its own beside `keratine-core`, so that the server doesn't take TLS, and it depends on `keratine-core` for the framing and the field parsing that are already proved there.
+Each request has a connection of its own: the client sends `Connection: close`, reads one response, and closes; a pool of kept-alive connections is a later step.
+
+### Sharing the proved framing
+
+The response's bytes come from the network, so they get the same treatment as a request's.
+`keratine-core`'s `wire` and `head` modules became public, and the functions that `head.rt` used privately to read header fields (`parse_fields`, `find_length`, `find_coding`, `line_end`, `is_unfolded`, `is_token` and a few more) became `pub`, with their contracts unchanged.
+The client frames a response's head with `Inbox::take_head`, a `Content-Length` body with `Inbox::take`, and a chunked one with `Inbox::take_chunk`, and it writes its request's head with `head_bytes`, so every claim of "What is proved about HTTP" about those functions holds for the client too.
+Moving `wire.rt` and the field functions into a crate of their own, which both `keratine-core` and the client would take, was rejected for now: `server.rs` uses them, and a move while the server is being rewritten for readiness I/O would collide with that work.
+The cost is that the client takes `keratine-core` and `kera-json` with it; once the server settles, the bytes-only modules can move into a `kera-http1` crate with no change to their contracts.
+
+### What is proved about a response
+
+`keratine-client/src/response_head.rt` is plain Rattle, `#[total]`, and the build proves its contracts against `keratine-core/specs/` and `keratine-client/specs/`.
+If `parse_response_head` accepts a head:
+
+- no LF in it is followed by a space or a tab (`unfolded`);
+- the status is from 100 to 599, and the reason phrase has no CR, LF or NUL;
+- every field's name is a token and its value has no CR, LF or NUL (`AllFields`);
+- every `Content-Length` field gives the same decimal length, and that is the head's length; there is none unless there is such a field (`OneLength`);
+- it doesn't have both `Content-Length` and `Transfer-Encoding` (`lengths_and_codings`), a chunked head has no length, and it is chunked exactly when it has `Transfer-Encoding`, since any coding but `chunked` is refused.
+
+`framing` then gives the body's framing, by RFC 9112 (6.3): none for a response to HEAD or with a status of 1xx, 204 or 304 (`bodiless`); a length only when that is the head's `Content-Length`; chunked only for a chunked head; and until the connection closes only for a head with neither.
+RFC 9112 lets a client take `Transfer-Encoding` over `Content-Length` when both come; the client refuses such a response instead, as the server refuses such a request, since the two framings disagree on where the next message starts.
+The same assumptions apply as for the request parser: the claims are about the bytes that the functions are given, and that `client.rs` passes them what the socket delivered is dialect code that its tests check.
+Like `parse_head`'s, these contracts proved from their callees' contracts, with no answer in `proofs/`.
+Planting four bugs at once made the build refuse the clauses they guard, and no others: dropping the reason's check (`parse_status_line`'s), the refusal of a length with a coding (`one_framing` and `chunked`), widening the status range to 699 (`status_code`'s), and leaving 304 out of `framing`'s test (`bodiless`).
+
+### Ends, timeouts and cut bodies
+
+A body is framed by its length, by chunks, or by the end of the connection.
+A TLS stream that ends without close_notify is an `UnexpectedEof` error in `kera-tls`, and `www.google.com` closes that way after `Connection: close`, so the client never reads past a body that its length or its last chunk frames; it closes the connection once the body is whole.
+A body that ends before its length or its last chunk is `ClientError::BodyCut`, with the bytes that came and the length that was expected, and so is a body that only the end frames when the end over TLS had no close_notify, since anyone on the path can end a TCP stream.
+Over plain TCP the end of the stream is the end of such a body, as RFC 9112 says.
+
+`kera-tls` reports a timeout and an end without close_notify alike, as `UnexpectedEof`, so the client wraps the TCP stream in a `Socket` that remembers which happened, and asks it when a read fails.
+The timeouts are those of the server: `connect_timeout` (10 seconds) for connecting, to the host's addresses in turn, and for the TLS handshake, `head_timeout` (30 seconds) for the whole head after the request is sent, and `body_timeout` (60 seconds) for the whole body, each a deadline that every read's timeout is cut to, not a timeout per read.
+`write_timeout` (30 seconds) bounds each write, and name lookup has no timeout of its own, since std's `to_socket_addrs` takes none.
+
+A request's method has to be a token, its header names tokens and its values free of CR, LF and NUL, or it is refused before anything is sent; `Content-Length`, `Transfer-Encoding` and `Connection` are the client's own.
+A URL with user information is refused rather than sent in the clear, and so is one with a byte that isn't visible ASCII, which the caller percent-encodes.
+Interim 1xx responses are read and skipped, and 101 is refused, since the client never asks to switch protocols.
+
+Rejected, for the first version: redirects, cookies, compression, proxies, and kept-alive connections, each of which a caller can add above `send` or which needs a pool; and reading `Transfer-Encoding` codings other than `chunked`, which the client doesn't ask for.
+
+The tests run each against a server on an ephemeral port of the loopback, in the test's own process: a body by `Content-Length` arriving in two writes, a chunked body split inside a size line and inside its data, with an extension and a trailer, a body until the end of an HTTP/1.0 response, no body after 204 or for HEAD, interim 100 and 103 heads, a length body and a chunked body cut short, a connection closed before or inside a head, the head and the body timing out, a closed port, and the bytes of a POST request.
+A scripted source stands in for a TLS stream that ends without close_notify: a body that only the end frames is then `BodyCut`, while a body framed by its length or its chunks is whole and no error, as `www.google.com` needs.
+Thirteen heads are refused, among them `Content-Length` with `Transfer-Encoding`, two lengths, a folded line, a NUL in the reason, statuses 099, 600 and 2000, HTTP/2 and a bare LF.
+
+`bazel run //keratine-client:live_check` fetched `http://example.com/` (200, a chunked body of 577 bytes) and `https://www.google.com/` (200, a chunked body of 91,064 bytes) on 20 December 2026, and `http://www.google.com/robots.txt`, `https://www.google.com/robots.txt`, `http://neverssl.com/` and `https://www.google.com/favicon.ico`, each framed by `Content-Length`.
+`https://github.com/` and `https://example.com/` fail in the handshake, since their chains need P-384, which `kera-tls` can't verify yet.

@@ -2,6 +2,7 @@
 //!
 //! `server.rs` reads and writes the socket, and everything that looks at the bytes is here, with a contract that the
 //! build proves against `specs/Wire.antt`. Every function is total, so no input can panic the server here.
+//! `keratine-client` frames responses with the same `Inbox`, `take_head`, `take` and `take_chunk`.
 
 use core::marker::Model;
 use core::mem;
@@ -196,7 +197,7 @@ enum Found {
 
 /// Where the first CR or LF from `from` is.
 #[total]
-pub(crate) fn find_break(bytes: &[u8], from: usize) -> Option<usize>
+pub fn find_break(bytes: &[u8], from: usize) -> Option<usize>
     ensures { (at : ℕ) → result ≡ Some at → (from ≤ at) × (at < length bytes.now) × spec.IsBreak bytes.now at }
 {
     let mut i = from;
@@ -211,7 +212,7 @@ pub(crate) fn find_break(bytes: &[u8], from: usize) -> Option<usize>
 
 /// Whether `text` has no CR, LF or NUL.
 #[total]
-pub(crate) fn is_clean(text: &[u8]) -> bool
+pub fn is_clean(text: &[u8]) -> bool
     ensures { result ≡ spec.clean text.now }
 {
     for &byte in text {
