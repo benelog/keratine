@@ -1,16 +1,24 @@
-//! SHA-1, SHA-256 and HMAC-SHA-256.
+//! SHA-1, SHA-256, SHA-384 and SHA-512, HMAC with SHA-256 and SHA-384, and HKDF (RFC 5869) with either.
 //!
 //! The crate depends on nothing but std. SHA-1 is here for protocols that still name it, such as MySQL's
 //! `mysql_native_password` and RSA-OAEP's default mask; it is broken for collision resistance, so new designs use SHA-256.
+//! SHA-384 and HKDF are what TLS 1.3's key schedule needs.
+//!
+//! The hashes have no branch and no memory index that depends on the data, so HMAC and HKDF over a secret key run in
+//! time that depends only on the lengths. That is how the code is written, and nothing proves it.
 
 mod blocks;
+mod hkdf;
 mod hmac;
 mod sha1;
 mod sha256;
+mod sha512;
 
-pub use hmac::{hmac_sha256, HmacSha256};
+pub use hkdf::{hkdf_sha256_expand, hkdf_sha256_extract, hkdf_sha384_expand, hkdf_sha384_extract, HkdfError};
+pub use hmac::{hmac_sha256, hmac_sha384, HmacSha256, HmacSha384};
 pub use sha1::Sha1;
 pub use sha256::Sha256;
+pub use sha512::{Sha384, Sha512};
 
 /// The SHA-1 digest of `data`.
 pub fn sha1(data: &[u8]) -> [u8; 20] {
@@ -22,6 +30,20 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
 /// The SHA-256 digest of `data`.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finish()
+}
+
+/// The SHA-384 digest of `data`.
+pub fn sha384(data: &[u8]) -> [u8; 48] {
+    let mut hasher = Sha384::new();
+    hasher.update(data);
+    hasher.finish()
+}
+
+/// The SHA-512 digest of `data`.
+pub fn sha512(data: &[u8]) -> [u8; 64] {
+    let mut hasher = Sha512::new();
     hasher.update(data);
     hasher.finish()
 }
@@ -38,60 +60,4 @@ pub fn to_hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sha256_of_known_inputs() {
-        assert_eq!(to_hex(&sha256(b"")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-        assert_eq!(to_hex(&sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-        assert_eq!(
-            to_hex(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
-    }
-
-    #[test]
-    fn sha256_in_pieces_matches_whole() {
-        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
-        let mut hasher = Sha256::new();
-        for piece in data.chunks(37) {
-            hasher.update(piece);
-        }
-        assert_eq!(hasher.finish(), sha256(&data));
-    }
-
-    #[test]
-    fn sha256_of_a_million_a() {
-        let mut hasher = Sha256::new();
-        let block = [b'a'; 1000];
-        for _ in 0..1000 {
-            hasher.update(&block);
-        }
-        assert_eq!(to_hex(&hasher.finish()), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
-    }
-
-    #[test]
-    fn sha1_of_known_inputs() {
-        assert_eq!(to_hex(&sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
-        assert_eq!(to_hex(&sha1(b"abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
-        assert_eq!(
-            to_hex(&sha1(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
-            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
-        );
-    }
-
-    #[test]
-    fn hmac_sha256_rfc4231() {
-        assert_eq!(
-            to_hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
-        // Test case 6: a key longer than the block is hashed first.
-        let key = [0xaa; 131];
-        assert_eq!(
-            to_hex(&hmac_sha256(&key, b"Test Using Larger Than Block-Size Key - Hash Key First")),
-            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
-        );
-    }
-}
+mod tests;
