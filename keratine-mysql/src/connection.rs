@@ -1,12 +1,14 @@
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 
+use kera_tls::TlsConfig;
+use kera_x509::TrustAnchors;
 use keratine_db::{Connection, DbError, Executed, Row, Value};
 
 use crate::auth::{self, CACHING_SHA2};
 use crate::packet::{broken, put_lenenc_bytes, Channel, Reader};
 use crate::protocol::*;
-use crate::MySqlOptions;
+use crate::{MySqlOptions, TlsMode};
 
 /// One connection to a MySQL server.
 pub struct MySqlConnection {
@@ -105,7 +107,23 @@ impl MySqlConnection {
         if options.database.is_some() {
             wanted |= CLIENT_CONNECT_WITH_DB;
         }
+        let use_tls = match options.tls {
+            TlsMode::Off => false,
+            TlsMode::Preferred => handshake.capabilities & CLIENT_SSL != 0,
+            TlsMode::Required => {
+                if handshake.capabilities & CLIENT_SSL == 0 {
+                    return Err(DbError::connection("TLS is required, and the MySQL server doesn't offer it"));
+                }
+                true
+            }
+        };
+        if use_tls {
+            wanted |= CLIENT_SSL;
+        }
         let capabilities = wanted & handshake.capabilities;
+        if use_tls {
+            start_tls(&mut channel, options, capabilities)?;
+        }
 
         let answer = auth::scramble_for(&handshake.plugin, &options.password, &handshake.scramble)?;
         let mut response = Vec::with_capacity(128);
@@ -132,14 +150,19 @@ impl MySqlConnection {
             response.push(0);
         }
         channel.write_packet(&response)?;
-        authenticate(&mut channel, options, handshake.plugin, handshake.scramble)?;
+        authenticate(&mut channel, options, handshake.plugin, handshake.scramble, use_tls)?;
 
-        let _ = channel.socket().set_read_timeout(options.read_timeout);
+        channel.set_read_timeout(options.read_timeout);
         Ok(MySqlConnection { channel, capabilities, server_version: handshake.server_version })
     }
 
     pub fn server_version(&self) -> &str {
         &self.server_version
+    }
+
+    /// The TLS cipher suite of the connection, or `None` if it is plain TCP.
+    pub fn tls_cipher_suite(&self) -> Option<&'static str> {
+        self.channel.tls_cipher_suite()
     }
 
     fn deprecates_eof(&self) -> bool {
@@ -310,7 +333,28 @@ fn status_of(reply: &Reply) -> u16 {
 }
 
 /// An authentication exchange, after the handshake response: switches of plugin, and the steps of caching_sha2.
-fn authenticate(channel: &mut Channel, options: &MySqlOptions, first_plugin: String, first_scramble: Vec<u8>) -> Result<(), DbError> {
+/// Sends SSLRequest, the first 32 bytes of the handshake response with CLIENT_SSL, and runs TLS on the socket.
+fn start_tls(channel: &mut Channel, options: &MySqlOptions, capabilities: u32) -> Result<(), DbError> {
+    let mut request = Vec::with_capacity(32);
+    request.extend_from_slice(&capabilities.to_le_bytes());
+    request.extend_from_slice(&0x0100_0000u32.to_le_bytes());
+    request.push(UTF8MB4);
+    request.extend_from_slice(&[0u8; 23]);
+    channel.write_packet(&request)?;
+
+    let anchors = match &options.tls_ca {
+        Some(path) => TrustAnchors::from_pem_file(path),
+        None => TrustAnchors::system(),
+    };
+    let anchors = anchors.map_err(|e| DbError::connection(&format!("cannot read the certificates to trust: {}", e)))?;
+    if anchors.is_empty() {
+        return Err(DbError::connection("no certificate to trust was read"));
+    }
+    let config = TlsConfig::new(&options.host, Arc::new(anchors)).verify_host_name(options.tls_verify_host);
+    channel.start_tls(&config)
+}
+
+fn authenticate(channel: &mut Channel, options: &MySqlOptions, first_plugin: String, first_scramble: Vec<u8>, is_tls: bool) -> Result<(), DbError> {
     let mut plugin = first_plugin;
     let mut scramble = first_scramble;
     loop {
@@ -335,7 +379,12 @@ fn authenticate(channel: &mut Channel, options: &MySqlOptions, first_plugin: Str
                 }
                 if data == [4] {
                     // Full authentication: the server needs the password itself.
-                    if let Some(pem) = &options.server_public_key {
+                    if is_tls {
+                        // Inside TLS it goes as it is, NUL-terminated, as MySQL's own client sends it.
+                        let mut password = options.password.as_bytes().to_vec();
+                        password.push(0);
+                        channel.write_packet(&password)?;
+                    } else if let Some(pem) = &options.server_public_key {
                         channel.write_packet(&auth::encrypted_password(&options.password, &scramble, pem)?)?;
                     } else if options.allow_public_key_retrieval {
                         channel.write_packet(&[2])?;

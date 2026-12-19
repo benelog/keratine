@@ -6,11 +6,15 @@
 //! - authentication by `caching_sha2_password` (MySQL 8's default) and `mysql_native_password`;
 //! - statements without parameters over the text protocol, and with parameters as server-side prepared statements,
 //!   so a parameter never becomes part of the SQL text;
-//! - scripts of several statements in `execute_batch`, which turns multi-statements on for that call alone.
+//! - scripts of several statements in `execute_batch`, which turns multi-statements on for that call alone;
+//! - TLS 1.3 by `kera_tls`, if `tls` asks for it: after the server's greeting the driver sends SSLRequest, runs the
+//!   TLS handshake on the socket, checks the server's certificate against `tls_ca` (or the system's bundle) and,
+//!   unless `tls_verify_host` is off, its host name, and logs in over TLS.
 //!
-//! There is no TLS yet. Without it, `caching_sha2_password` sends the password encrypted to the server's RSA key on a
-//! connection's first login after a server restart, which needs that key: give it with `server_public_key`, or let
-//! the driver ask the server with `allow_public_key_retrieval`, which trusts whoever answers on the network.
+//! `caching_sha2_password` needs the password itself on a connection's first login after a server restart. Over TLS
+//! it is sent as it is, inside the encrypted connection. Without TLS it is encrypted to the server's RSA key, which
+//! needs that key: give it with `server_public_key`, or let the driver ask the server with
+//! `allow_public_key_retrieval`, which trusts whoever answers on the network.
 
 mod auth;
 mod connection;
@@ -19,7 +23,7 @@ mod packet;
 mod protocol;
 
 pub use connection::MySqlConnection;
-pub use options::MySqlOptions;
+pub use options::{MySqlOptions, TlsMode};
 
 #[cfg(test)]
 mod tests;

@@ -12,7 +12,9 @@ It prints `all checks passed`, or the error and exits with 1.
 bazel run //keratine-mysql:live_check -- URL [server-key.pem]
 ```
 
-These runs cover each authentication path, and all passed on 19 December 2026.
+It also prints the session's `Ssl_version` and `Ssl_cipher`, which are empty on a plain connection.
+
+These runs cover each authentication path, and all passed on 19 December 2026; the runs over TLS passed on 20 December 2026.
 
 ### MySQL 8.4, `caching_sha2_password`
 
@@ -33,6 +35,42 @@ URL=mysql://kera:kerapw@127.0.0.1:3307/keratine
 | Wrong password | `live_check mysql://kera:wrong@127.0.0.1:3307/keratine` | refused, code 1045 |
 
 `FLUSH PRIVILEGES` empties the server's cache of passwords, so the next login takes the full path.
+
+### MySQL 8.4 over TLS 1.3
+
+The same container makes its own CA and server certificate at its first start, in `/var/lib/mysql`.
+The server's certificate has the common name `MySQL_Server_8.4.11_Auto_Generated_Server_Certificate` and no subjectAltName, so it names no host, and these runs check the chain against the container's CA with `tls_verify_host=false`.
+MySQL 8.4 takes P-256 and not X25519 for the key exchange, so each of these connections also goes through a HelloRetryRequest.
+
+```sh
+docker exec keratine-mysql cat /var/lib/mysql/ca.pem > ca.pem
+TLS="$URL?tls=required&tls_ca=$PWD/ca.pem&tls_verify_host=false"
+```
+
+| Path | Commands | Result |
+|---|---|---|
+| Full authentication, password sent inside TLS | `flush; live_check "$TLS"` | passes, `Ssl_version = "TLSv1.3"`, `Ssl_cipher = "TLS_CHACHA20_POLY1305_SHA256"` |
+| Fast path, password cached | `live_check "$TLS"` right after | passes, over TLS 1.3 |
+| `tls=preferred` | `live_check "$URL?tls=preferred&tls_ca=$PWD/ca.pem&tls_verify_host=false"` | passes, over TLS 1.3 |
+| Host name checked | `live_check "$URL?tls=required&tls_ca=$PWD/ca.pem"` | refused: the certificate does not name the host |
+| System bundle | `live_check "$URL?tls=required&tls_verify_host=false"` | refused: no path leads to a trusted certificate |
+| Wrong password | `live_check "mysql://kera:wrong@127.0.0.1:3307/keratine?tls=required&tls_ca=$PWD/ca.pem&tls_verify_host=false"` | refused, code 1045 |
+
+Then with the server refusing plain connections, which proves that the passing runs use TLS:
+
+```sh
+docker exec keratine-mysql mysql -uroot -prootpw -e "SET GLOBAL require_secure_transport=ON"
+```
+
+| Path | Commands | Result |
+|---|---|---|
+| Plain | `live_check "$URL?allow_public_key_retrieval=true"` | refused, code 3159: insecure transport is prohibited |
+| Full authentication over TLS | `flush; live_check "$TLS"` | passes, over TLS 1.3 |
+| Fast path over TLS | `live_check "$TLS"` | passes, over TLS 1.3 |
+
+```sh
+docker exec keratine-mysql mysql -uroot -prootpw -e "SET GLOBAL require_secure_transport=OFF"
+```
 
 ### MySQL 8.4, `mysql_native_password`
 

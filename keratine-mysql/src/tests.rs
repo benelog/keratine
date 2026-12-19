@@ -4,7 +4,7 @@ use crate::auth::{caching_sha2_password, native_password};
 use crate::connection::{binary_row, text_row};
 use crate::packet::{put_lenenc, Reader};
 use crate::protocol::{parse_column, parse_err, Column, BINARY_CHARSET, TYPE_DATETIME, TYPE_LONGLONG, TYPE_NEWDECIMAL, TYPE_TINY, TYPE_VAR_STRING, UNSIGNED_FLAG};
-use crate::MySqlOptions;
+use crate::{MySqlOptions, TlsMode};
 
 fn hex(bytes: &[u8]) -> String {
     kera_sha::to_hex(bytes)
@@ -121,4 +121,19 @@ fn reads_urls() {
     assert_eq!(short.password, "");
     assert!(MySqlOptions::from_url("postgres://x@y").is_err());
     assert!(!format!("{:?}", options).contains("p@ss"));
+}
+
+#[test]
+fn reads_tls_options_from_urls() {
+    let plain = MySqlOptions::from_url("mysql://app@db.local/todo").unwrap();
+    assert_eq!(plain.tls, TlsMode::Off);
+    assert_eq!(plain.tls_ca, None);
+    assert!(plain.tls_verify_host);
+    let options = MySqlOptions::from_url("mysql://app@db.local/todo?tls=required&tls_ca=%2Fetc%2Fmysql%2Fca.pem&tls_verify_host=false").unwrap();
+    assert_eq!(options.tls, TlsMode::Required);
+    assert_eq!(options.tls_ca, Some("/etc/mysql/ca.pem".to_string()));
+    assert!(!options.tls_verify_host);
+    assert_eq!(MySqlOptions::from_url("mysql://app@db.local?tls=preferred").unwrap().tls, TlsMode::Preferred);
+    assert!(MySqlOptions::from_url("mysql://app@db.local?tls=yes").is_err());
+    assert!(MySqlOptions::from_url("mysql://app@db.local?tls_verify_host=no").is_err());
 }
