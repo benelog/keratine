@@ -5,12 +5,14 @@
 //! todo --db /tmp/other.db      # SQLite, in another file
 //! todo --mysql mysql://user:password@127.0.0.1:3306/todo?allow_public_key_retrieval=true
 //! todo --port 9090
+//! todo --workers 4               # threads that run handlers; 32 by default
 //! ```
 
 mod page;
 mod routes;
 mod todo;
 
+use keratine::ServerConfig;
 use keratine_db::{Database, DbError};
 use keratine_mysql::MySqlOptions;
 use keratine_sqlite::SqliteOptions;
@@ -21,10 +23,11 @@ struct Settings {
     port: u16,
     sqlite_path: String,
     mysql_url: Option<String>,
+    workers: Option<usize>,
 }
 
 fn read_settings() -> Result<Settings, String> {
-    let mut settings = Settings { port: 8080, sqlite_path: "todo.db".to_string(), mysql_url: None };
+    let mut settings = Settings { port: 8080, sqlite_path: "todo.db".to_string(), mysql_url: None, workers: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -33,6 +36,9 @@ fn read_settings() -> Result<Settings, String> {
             ("--port", Some(port)) => settings.port = port.parse().map_err(|_| format!("not a port: {}", port))?,
             ("--db", Some(path)) => settings.sqlite_path = path,
             ("--mysql", Some(url)) => settings.mysql_url = Some(url),
+            ("--workers", Some(count)) => {
+                settings.workers = Some(count.parse().ok().filter(|&count| count > 0).ok_or(format!("not a count: {}", count))?)
+            }
             (other, _) => return Err(format!("unknown or incomplete option: {}", other)),
         }
         i += 2;
@@ -64,6 +70,9 @@ fn main() {
     };
     let mut app = routes::build(repository);
     app.log_requests();
+    if let Some(workers) = settings.workers {
+        app.config(ServerConfig { workers, ..ServerConfig::default() });
+    }
     match app.start(settings.port) {
         Ok(server) => {
             eprintln!("Todo: http://localhost:{}", server.port());
