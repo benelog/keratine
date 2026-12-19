@@ -1,28 +1,27 @@
-//! The HTTP/1.1 server: one thread waits on every connection at once, and a fixed set of worker threads runs the
-//! handlers.
+//! The HTTP/1.1 server: a fixed set of worker threads that wait on every connection at once, and a poller thread that
+//! accepts connections and closes those whose time is up.
 //!
 //! A connection that waits for bytes (a new one, a kept-alive one between requests, or one whose head or body is still
-//! arriving) is parked in a table, its socket watched by `epoll` for one event at a time. The poller thread reads it
-//! when bytes come, and closes it when its deadline passes. Once a whole request has arrived, the poller hands the
-//! connection to a worker, which runs the app, writes the response, and then closes the connection or parks it again,
-//! arming its event itself. So a connection holds a thread only while its request is handled and its answer written.
+//! arriving) is parked in a table, its socket in an `epoll` set that reports it once and then not until it is armed
+//! again. The workers all wait on that set. The one that gets a connection's event reads what has come; if that makes
+//! a whole request, it runs the app and writes the response, and either way it then closes the connection or parks it
+//! again. So a connection holds a thread only while its bytes are read, its request handled and its answer written.
 //!
 //! Everything that looks at the bytes is in `wire.rt` and `head.rt`, whose contracts the build proves; this module only
 //! reads and writes the socket.
 
-use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::mem;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::date::http_date_now;
 use crate::head::{self, Refusal};
-use crate::poll::{Interest, Poll};
+use crate::poll::{Interest, Poll, Signal};
 use crate::wire::{self, Chunk, Inbox};
 use crate::{App, Method, Request, Response, Status};
 
@@ -60,24 +59,30 @@ impl Default for ServerConfig {
     }
 }
 
-/// The listener's token; a connection's is its slot's generation and index, which never reach this.
+/// The tokens of the listener and of the signal to stop; a connection's is its slot's generation and index, which
+/// never reach these.
 const LISTENER: u64 = u64::MAX;
-/// The most connections that one turn of the poller accepts, and the most reads it makes of one connection.
+const STOP: u64 = u64::MAX - 1;
+/// The most connections that one turn of the poller accepts, and the most reads a worker makes of one connection
+/// before it serves or parks it.
 const ACCEPTS_PER_TURN: usize = 64;
 const READS_PER_TURN: usize = 8;
 /// How long the poller stops accepting after accept fails, as it does when the process is out of descriptors.
 const ACCEPT_PAUSE_MILLIS: u64 = 50;
-/// The longest the poller sleeps without looking at the clock and at `stopping`.
-const LONGEST_WAIT_MILLIS: u64 = 1000;
+/// The longest the poller sleeps without looking at the clock. A worker that parks a connection doesn't wake the
+/// poller, so a deadline earlier than the poller knew of is kept late by up to this.
+const LONGEST_WAIT_MILLIS: u64 = 250;
 
 struct Shared {
     app: App,
     listener: TcpListener,
-    poll: Poll,
+    /// The listener, for the poller.
+    accepting: Poll,
+    /// The parked connections and the signal to stop, for the workers.
+    waiting: Poll,
+    stop: Signal,
     stopping: AtomicBool,
     parked: Mutex<Parked>,
-    queue: Mutex<Queue>,
-    ready: Condvar,
 }
 
 /// The connections that wait for bytes, each in a slot whose index and generation make its `epoll` token.
@@ -91,18 +96,6 @@ struct Parked {
 struct Slot {
     generation: u32,
     conn: Option<Conn>,
-}
-
-/// Requests that have arrived whole, for the workers.
-struct Queue {
-    jobs: VecDeque<Job>,
-    closed: bool,
-}
-
-struct Job {
-    conn: Conn,
-    head: Head,
-    body: Vec<u8>,
 }
 
 struct Conn {
@@ -133,17 +126,22 @@ pub(crate) fn start(app: App, address: &str) -> io::Result<Server> {
     let listener = TcpListener::bind(address)?;
     let local = listener.local_addr()?;
     listener.set_nonblocking(true)?;
-    let poll = Poll::new()?;
-    poll.add(listener.as_raw_fd(), Interest::Always, LISTENER)?;
+    let accepting = Poll::new()?;
+    accepting.add(listener.as_raw_fd(), Interest::Always, LISTENER)?;
+    let waiting = Poll::new()?;
+    let stop = Signal::new()?;
+    // Once raised, it stays readable, so every worker wakes for it.
+    waiting.add(stop.fd(), Interest::Always, STOP)?;
+    accepting.add(stop.fd(), Interest::Always, STOP)?;
     let count = app.server_config().workers.max(1);
     let shared = Arc::new(Shared {
         app,
         listener,
-        poll,
+        accepting,
+        waiting,
+        stop,
         stopping: AtomicBool::new(false),
         parked: Mutex::new(Parked { slots: Vec::new(), free: Vec::new(), earliest: None }),
-        queue: Mutex::new(Queue { jobs: VecDeque::new(), closed: false }),
-        ready: Condvar::new(),
     });
     let mut threads = Vec::with_capacity(count + 1);
     let poller = shared.clone();
@@ -171,16 +169,11 @@ impl Server {
         }
     }
 
-    /// Stops accepting, closes the connections that wait for a request, lets each request that has arrived finish,
-    /// and waits for the threads.
+    /// Stops accepting, closes the connections that wait for a request, lets each request being handled finish, and
+    /// waits for the threads.
     pub fn stop(self) {
         self.shared.stopping.store(true, Ordering::SeqCst);
-        // The poller looks at `stopping` at least once a second; a connection wakes it now.
-        let mut wake = self.address;
-        if wake.ip().is_unspecified() {
-            wake = SocketAddr::from(([127, 0, 0, 1], wake.port()));
-        }
-        let _ = TcpStream::connect(wake);
+        self.shared.stop.raise();
         self.join();
     }
 }
@@ -200,32 +193,26 @@ fn poll_loop(shared: &Shared) {
         if let Some(resume) = resume_accepting {
             wait = wait.min(resume.saturating_duration_since(now));
         }
-        if let Err(error) = shared.poll.wait(&mut tokens, wait) {
+        if let Err(error) = shared.accepting.wait(&mut tokens, wait, false) {
             eprintln!("keratine: epoll_wait failed: {}", error);
             thread::sleep(Duration::from_millis(50));
             continue;
         }
-        for &token in &tokens {
-            if token == LISTENER {
-                if !accept_some(shared, config) {
-                    let _ = shared.poll.change(shared.listener.as_raw_fd(), Interest::Paused, LISTENER);
-                    resume_accepting = Some(Instant::now() + Duration::from_millis(ACCEPT_PAUSE_MILLIS));
-                }
-            } else if let Some(conn) = unpark(shared, token) {
-                read_and_advance(shared, config, conn);
-            }
+        if tokens.contains(&LISTENER) && !accept_some(shared, config) {
+            let _ = shared.accepting.change(shared.listener.as_raw_fd(), Interest::Paused, LISTENER);
+            resume_accepting = Some(Instant::now() + Duration::from_millis(ACCEPT_PAUSE_MILLIS));
         }
         let now = Instant::now();
         if resume_accepting.is_some_and(|resume| resume <= now) {
             resume_accepting = None;
-            let _ = shared.poll.change(shared.listener.as_raw_fd(), Interest::Always, LISTENER);
+            let _ = shared.accepting.change(shared.listener.as_raw_fd(), Interest::Always, LISTENER);
         }
         let due = shared.parked.lock().unwrap().earliest.is_some_and(|earliest| earliest <= now);
         if due {
             expire(shared, now);
         }
     }
-    // Closing: the parked connections are dropped, which closes them, and the workers finish what is queued.
+    // Closing: the parked connections are dropped, which closes them.
     let waiting = {
         let mut parked = shared.parked.lock().unwrap();
         parked.free.clear();
@@ -233,9 +220,6 @@ fn poll_loop(shared: &Shared) {
         mem::take(&mut parked.slots)
     };
     drop(waiting);
-    let mut queue = shared.queue.lock().unwrap();
-    queue.closed = true;
-    shared.ready.notify_all();
 }
 
 /// Accepts the connections that are waiting, up to a turn's worth; `false` if accept failed and should rest.
@@ -285,11 +269,11 @@ fn park(shared: &Shared, mut conn: Conn) {
     };
     let token = (u64::from(generation) << 32) | index as u64;
     let fd = conn.stream.as_raw_fd();
-    // The event is armed with the lock held, so the poller can't take the connection before it is in its slot.
+    // The event is armed with the lock held, so no worker can take the connection before it is in its slot.
     let armed = if conn.is_watched {
-        shared.poll.change(fd, Interest::Once, token)
+        shared.waiting.change(fd, Interest::Once, token)
     } else {
-        shared.poll.add(fd, Interest::Once, token)
+        shared.waiting.add(fd, Interest::Once, token)
     };
     if armed.is_err() {
         parked.free.push(index);
@@ -350,7 +334,7 @@ fn expire(shared: &Shared, now: Instant) {
     }
 }
 
-/// Reads what has come on a connection whose event fired, and parks it again, queues its request, or closes it.
+/// Reads what has come on a connection whose event fired, and serves its request, parks it again, or closes it.
 fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
     let mut chunk = [0u8; 8192];
     let mut has_ended = false;
@@ -374,7 +358,7 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
         }
     }
     match advance(&mut conn, config) {
-        Step::Ready(head, body) => queue(shared, Job { conn, head, body }),
+        Step::Ready(head, body) => serve(shared, conn, head, body),
         // A peer that has gone can't finish its request; it is closed without a word.
         Step::Wait if has_ended => {}
         Step::Wait => park(shared, conn),
@@ -382,41 +366,33 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
     }
 }
 
-fn queue(shared: &Shared, job: Job) {
-    let mut queue = shared.queue.lock().unwrap();
-    if queue.closed {
-        return;
-    }
-    queue.jobs.push_back(job);
-    shared.ready.notify_one();
-}
-
 // ---- The workers
 
 fn work(shared: &Shared) {
-    while let Some(job) = next_job(shared) {
-        serve(shared, job);
-    }
-}
-
-fn next_job(shared: &Shared) -> Option<Job> {
-    let mut queue = shared.queue.lock().unwrap();
-    loop {
-        if let Some(job) = queue.jobs.pop_front() {
-            return Some(job);
+    let config = shared.app.server_config();
+    let mut tokens = Vec::new();
+    while !shared.stopping.load(Ordering::SeqCst) {
+        // The stop signal wakes every worker, so the timeout only guards against a lost wakeup.
+        if let Err(error) = shared.waiting.wait(&mut tokens, Duration::from_secs(10), true) {
+            eprintln!("keratine: epoll_wait failed: {}", error);
+            thread::sleep(Duration::from_millis(50));
+            continue;
         }
-        if queue.closed {
-            return None;
+        for &token in &tokens {
+            if token == STOP {
+                return;
+            }
+            if let Some(conn) = unpark(shared, token) {
+                read_and_advance(shared, config, conn);
+            }
         }
-        queue = shared.ready.wait(queue).unwrap();
     }
 }
 
 /// Serves a request that has arrived, and any whole one that the client sent after it, then parks the connection
 /// or closes it.
-fn serve(shared: &Shared, job: Job) {
+fn serve(shared: &Shared, mut conn: Conn, mut head: Head, mut body: Vec<u8>) {
     let config = shared.app.server_config();
-    let Job { mut conn, mut head, mut body } = job;
     loop {
         let keep_alive = head.keep_alive && !shared.stopping.load(Ordering::SeqCst);
         let mut request = Request::new(head.method, &head.target).with_body(body);
@@ -580,7 +556,8 @@ fn parse_head(raw: &[u8]) -> Result<Head, Failure> {
 // ---- Responses
 
 /// Writes a response. The socket doesn't block, so a response that doesn't fit in its buffer at once is finished
-/// in blocking mode, within `write_timeout`, if `may_wait`; the poller, which must never wait, passes `false`.
+/// in blocking mode, within `write_timeout`, if `may_wait`. A refusal passes `false`: it is a few bytes, and the
+/// poller, which sends a 408, must never wait.
 fn write_response(
     stream: &mut TcpStream,
     mut response: Response,

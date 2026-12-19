@@ -1,4 +1,5 @@
-//! Readiness of sockets, through Linux's `epoll`, made with the system calls in Rattle's `std::os::linux`.
+//! Readiness of sockets, through Linux's `epoll`, and an `eventfd` to wake its waiters, made with the system calls in
+//! Rattle's `std::os::linux`.
 //!
 //! Each descriptor is watched for reading only, and reports a 64-bit token that the caller chose.
 //! Nothing here owns a watched descriptor: closing one takes it out of the set, as Linux does.
@@ -86,25 +87,66 @@ impl Poll {
         answer(linux::epoll_ctl_mod(self.descriptor, 3, descriptor(fd)?, Some(&bytes[..]))).map(|_| ())
     }
 
-    /// Waits up to `timeout` for descriptors that can be read, and puts their tokens in `tokens`.
+    /// Waits up to `timeout` for descriptors that can be read, and puts their tokens in `tokens`: up to 256 of
+    /// them, or one if `just_one`, which leaves the rest to other threads that wait on the same set.
     /// An interrupted wait gives no tokens.
-    pub(crate) fn wait(&self, tokens: &mut Vec<u64>, timeout: Duration) -> io::Result<()> {
+    pub(crate) fn wait(&self, tokens: &mut Vec<u64>, timeout: Duration, just_one: bool) -> io::Result<()> {
         tokens.clear();
         // Rounded up, so that a deadline is never woken for a little early, over and over.
         let millis = timeout.as_micros().saturating_add(999) / 1000;
         let millis = u32::try_from(millis).unwrap_or(u32::MAX).min(i32::MAX as u32);
+        if just_one {
+            let mut buffer = [0u8; 12];
+            let made = linux::epoll_wait(self.descriptor, &mut buffer, 1, millis);
+            return collect(made, &buffer, tokens);
+        }
         let mut buffer = [0u8; 3072];
         let made = linux::epoll_wait(self.descriptor, &mut buffer, 256, millis);
-        if made == INTERRUPTED {
-            return Ok(());
-        }
-        let count = answer(made)?.min(256);
-        for index in 0..count {
-            let start = index * 12 + 4;
-            let mut token = [0u8; 8];
-            token.copy_from_slice(&buffer[start..start + 8]);
-            tokens.push(u64::from_le_bytes(token));
-        }
-        Ok(())
+        collect(made, &buffer, tokens)
+    }
+}
+
+/// The tokens of the events that `epoll_wait` answered `made` for.
+fn collect(made: isize, buffer: &[u8], tokens: &mut Vec<u64>) -> io::Result<()> {
+    if made == INTERRUPTED {
+        return Ok(());
+    }
+    let count = answer(made)?;
+    for index in 0..count {
+        let start = index * 12 + 4;
+        let Some(bytes) = buffer.get(start..start + 8) else { break };
+        let mut token = [0u8; 8];
+        token.copy_from_slice(bytes);
+        tokens.push(u64::from_le_bytes(token));
+    }
+    Ok(())
+}
+
+/// An `eventfd` that, once raised, stays readable: every thread that waits on a set with it in wakes.
+pub(crate) struct Signal {
+    descriptor: u32,
+    _owned: OwnedFd,
+}
+
+impl Signal {
+    pub(crate) fn new() -> io::Result<Signal> {
+        const EFD_CLOEXEC: u32 = 0x80000;
+        const EFD_NONBLOCK: u32 = 0x800;
+        let made = answer(linux::eventfd2(0, EFD_CLOEXEC | EFD_NONBLOCK))?;
+        let descriptor = u32::try_from(made).ok().filter(|&fd| fd <= i32::MAX as u32);
+        let Some(descriptor) = descriptor else {
+            return Err(io::Error::new(io::ErrorKind::Other, "eventfd gave no descriptor"));
+        };
+        // As in `Poll::new`, the descriptor is new and this is its only owner.
+        let owned = unsafe { OwnedFd::from_raw_fd(descriptor as RawFd) };
+        Ok(Signal { descriptor, _owned: owned })
+    }
+
+    pub(crate) fn fd(&self) -> RawFd {
+        self.descriptor as RawFd
+    }
+
+    pub(crate) fn raise(&self) {
+        let _ = linux::write(self.descriptor, &1u64.to_le_bytes());
     }
 }
