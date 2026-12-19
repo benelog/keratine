@@ -138,7 +138,7 @@ unsafe extern "C" {
 - **Prefer integer handles and copy-out functions.** Have C return a handle as `uintptr_t` and copy text into a `&mut [u8]` that Rattle passes, returning the full length so that a call with an empty buffer measures. Then the Rattle side has no raw pointer, no `unsafe` block, and a struct that owns the handle can close it in `Drop`.
 - **`safe fn` is a promise** that any arguments are fine. Make it true by construction, for example by keeping each handle inside one struct that is its only owner.
 - **Bazel:** put the C code in a `cc_library`, and name it in `cc_deps` of the crate that has the `extern` block **and** of every binary and `rattle_test` above it. An empty `cc_deps = []` is enough for libc alone.
-- **A binary that calls C** needs either `axioms = ["my_crate"]` (its verdict then assumes those contracts) or `proved = False`. A `rattle_test` passes its other arguments to the binary that runs the tests, so over such a crate it needs the same `cc_deps`, and `axioms` or `proved = False`.
+- **A binary that calls C** needs either `axioms = ["my_crate"]` (its verdict then assumes those contracts) or `proved = False`. A `rattle_test` passes its other arguments to the binary that runs the tests, so over such a crate it needs the same `cc_deps`, and `axioms` or `proved = False`. The test harness is a crate of its own, so a `rattle_test` over a binary that has `cc_deps` also names the binary's crate in `axioms` (see the lessons below).
 - **Foreign code gets `foreign_stack` bytes of stack, 100 KiB by default.** Raise it on the binary (`foreign_stack = 1048576`) for a C library that recurses or keeps large locals.
 - **No unwinding through Rattle frames,** no `longjmp` past them, and no calls from signal handlers. Callbacks from C have more rules: `rattle/compiler/backend/abi/ffi/README.md`.
 
@@ -184,6 +184,71 @@ Say so wherever the crate claims to be proved.
 - Each test runs in its own process, so one that panics fails alone.
 - `assert!` and `assert_eq!` print their message only in an unconfined crate, which a crate with a `.rs` root is.
 - A crate's tests are proved with it: a test with undefined behaviour fails the build, not the run.
+
+## Lessons from Keratine's builds
+
+Each of these came up while building and proving Keratine with the compiler bootstrapped on 19 December 2026, and each was checked against that compiler.
+The first builds refused nothing in the dialect code: every lesson about the prover below came from `.rt` code with contracts.
+
+### Bazel
+
+- **A test over a binary that links C names the binary's crate in `axioms`.**
+  `axioms = ["keratine_sqlite"]` on the `rattle_test` of `example-todo` failed analysis with `the crate `todo` adds foreign code to this program, so `axioms` needs a path in it`.
+  The harness is a crate of its own, and `todo` brings C through its `cc_deps`, so the test lists both: `axioms = ["keratine_sqlite", "todo"]`.
+  The binary itself needs only `["keratine_sqlite"]`, since a binary's own crate is always allowed.
+- **`axioms` with no contracts states that every argument is safe.**
+  The verdict prints each foreign function as an axiom with no `requires`, which says it is safe at any arguments; for C that takes a handle, that holds only of the handles the Rattle side made, so write down what makes it true (see `notes/decisions.md`).
+- **Another module takes a Rattle crate by its label.**
+  A scratch module with `bazel_dep(name = "keratine")` and `local_path_override` built `@keratine//keratine-core:keratine` proved, and ran; its root `.bazelrc` still had to point at Rattle with `--override_module`, since only the root module may.
+  One that used `keratine-sqlite` also needed the `rules_rust` block in its own `MODULE.bazel`, `build --@rules_rust//rust/toolchain/channel=nightly`, and `cc_deps` and `axioms` on its binary.
+  Its first build proved std again, in its own output base, and took 16 minutes on 8 cores.
+- **Keep `.claude/` and other checkouts out of `//...`.**
+  With git worktrees under `.claude/worktrees/`, `bazel test //...` stopped with `error loading package '.claude/worktrees/.../external/rules_shell+/tests/runfiles'`.
+  A `.bazelignore` with the line `.claude` fixes it.
+- **Don't start a build while files are being written.**
+  A build picked up a `mod` whose file didn't exist yet and stopped with `can't read kera-sha/src/hkdf.rt: No such file or directory`.
+
+### A `.rt` module in a `.rs` crate
+
+- **It works as the docs say:** `mod wire;` in `lib.rs` with `src/wire.rt`, `specs/` and `proofs/` at the crate's root, and `bazel run //pkg:crate.dev` as the loop.
+  Proofs name the module's functions with its prefix, as `wire-impl-Inbox-take_head-returns-clause-waits`, and the goal's type is `needs.NAME-goal` after `use Rattle.CRATE.crate.needs as needs`.
+- **`#![targets("x86_64-linux")]` is accepted in a `.rs` crate root** and removes the 32-bit goals that otherwise come with every `usize` sum (`a usize may have 32 bits here`).
+- **Keep `requires` off what dialect code calls.**
+  Dialect code has to prove a callee's `requires` too, so give the API that `.rs` code uses no `requires`, and check at run time instead; keep functions with `requires` private to the `.rt` module.
+- **Dialect code proved without help; contracts on loops did not.**
+  Every `while` and `for` in a contracted function needs an invariant in `proofs/Invariants.antt`, and every `while` or `loop` in total code a measure, before the tactic even tries the other goals: until then the error says `has goals that proofs/ doesn't answer`.
+
+### Writing specs and proofs
+
+- **A `from` line goes above everything in an `.antt` file.**
+  One placed lower was refused with `a `from` line stands at the top of its file, above every declaration, fixity line and block`.
+- **`data` is a reserved word in AnTT**, so a clause binder can't be called that: `` `data` is a reserved word and cannot name a binder ``.
+- **Write the parentheses around `++` and `∷`.**
+  `a ++ b ++ c` in a contract was read as `(a ++ b) ++ c`, and `line ++ 13 ∷ 10 ∷ rest` didn't group as intended; the refusals read `as printed, the two types differ only where one has ...`.
+  Writing `line ++ ([ 13, 10 ] ++ rest)` in specs, and matching the grouping that the goal prints in proofs, ended it.
+- **`rw` rewrites the goal, never a fact.**
+  To turn a fact `p : f a ≡ x` into one about `b`, use `ap`, `subst (λ v. …) e p`, or `∙`; `rw e p` reports `no occurrence of the path's left endpoint in the goal`.
+- **A struct's written invariant is a record named by its ghost fields.**
+  With `ghost clear: { … }`, a method's fact `invariant_of-self` has the field `.clear`, and its goal `invariant_of-self` is answered by `record { clear = … }`; using the fact whole was refused as `wire-Inbox-invariant-Inbox-as-written` against `Clear`.
+- **`Vec::extend_from_slice` and `to_vec` speak of clones.**
+  Their contracts say `Appends T-Clone.is_clone …` and `AreClones …`; for bytes, `equal_appends` turns the first into `++` and `equal_clones` the second into `≡` (`equal_copies` is for `or_itself Equal` and was refused).
+- **Slicing gives the library's own forms.**
+  `&s[a..b]` is `drop a (take b s)`, `&s[..b]` is `take b s` and `&s[a..]` is `drop a s`; a spec that defines its slices the same way saves a lemma for each.
+- **Byte-string constants show up as their own names.**
+  `const NAME: &[u8] = b"…"` appears in facts as `head-NAME-value` and computes to its bytes, but a literal such as `b"/"` inside a function body appeared as `(&head-origin_form-string-2).now`; where a contract needed its value, pushing the bytes one at a time made the proof easy.
+- **A spec that the code's library call already defines should use it.**
+  `u8::to_ascii_lowercase` ensures `specs.char.to_ascii_lowercase`, so defining the spec's lowercasing as `Rattle.core.specs.Text.Char.to_ascii_lowercase` made the two agree by definition.
+- **Plant a bug before trusting a proof that came easily.**
+  Most of `parse_head`'s contract proved with no answer at all, from its callees' contracts; removing its `Host` check, and then its framing check, made the build refuse exactly the clauses they guard.
+
+### Constant time in the dialect
+
+- **An overflow check is a branch on its operands.**
+  Every checked `+` or `*` compiles to a test and a jump to `core::panicking::failed_operator_at`, so on secrets use `wrapping_add` and `wrapping_mul`, which compile to no check and no call.
+- **A checked `u128` multiplication is a call**, to `core::ops::mul::impl-Mul-for-u128::mul`; `wrapping_mul` on `u128` is inlined.
+- **Constant arithmetic inside a function isn't folded.**
+  `4 * (MASK_51 - 18)` in a loop body compiled to a run-time `mul` and an overflow branch; put such values in a `const`.
+- Rattle doesn't prove timing, so check the inner loops' machine code (`objdump`) and say in the crate's docs that constant time is tested, not proved.
 
 ## Before you call it done
 

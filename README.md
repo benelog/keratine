@@ -3,18 +3,18 @@
 Thin layers, proven strong.
 
 Keratine is a web framework written in [Rattle](https://github.com/anthropics/rattle), the Rust-like language whose compiler proves memory safety, and functional contracts where they are written.
-Its design follows [Spider Silk](https://github.com/benelog/spider-silk): a handler is a plain function, nothing is scanned or reflected over, and the call stack from the socket to a handler is short enough to read.
+A handler is a plain function that the code registers, and the call stack from the socket to a handler is short enough to read.
 
-The name follows Spider Silk's too.
-A rattlesnake's rattle is made of keratin, segment by segment, as silk is what a spider makes.
+A rattlesnake's rattle is made of keratin, segment by segment.
 
 ## Why Keratine
 
 * **Proven memory safe.**
   Every crate is checked by Rattle's prover, so a request can't make the server read or write memory it shouldn't, even through the HTTP parser or the MySQL protocol reader.
-* **No hidden control flow.**
-  A handler is `Fn(&Request) -> Result<Response, HttpError>`, registered as a closure or a function name.
-  There is no annotation scanning, no reflection and no lookup by name at run time.
+* **A proved HTTP parser.**
+  The code that frames requests, parses their heads and writes response heads has contracts that the build proves: no request can panic it, a head ends at its first empty line, an accepted head can't be read two ways, and no header value can add a header to a response.
+* **Plain functions.**
+  A handler is `Fn(&Request) -> Result<Response, HttpError>`, registered as a closure or a function name, and what runs is what the code registers.
 * **Failures are values.**
   A panic in Rattle aborts the process, so every method that reads request input returns a `Result`, and `?` turns any error into an error response.
 * **A database layer of its own.**
@@ -50,11 +50,63 @@ git clone git@github.com:anthropics/rattle.git
 cd rattle/rattle && ./bootstrap.sh
 ```
 
-Then tell Bazel where the checkout is, in `user.bazelrc` at the root of this repository:
+## Using Keratine in your project
+
+Rattle has no package registry: a program is a Bazel module, and it takes Keratine as another Bazel module.
+
+`MODULE.bazel` in your project names both, and says where Keratine is:
+
+```starlark
+module(name = "myapp")
+
+bazel_dep(name = "rattle")
+bazel_dep(name = "keratine")
+
+git_override(
+    module_name = "keratine",
+    remote = "https://github.com/benelog/keratine.git",
+    commit = "...",  # a commit of main
+)
+# or, for a checkout on your machine:
+# local_path_override(module_name = "keratine", path = "/path/to/keratine")
+```
+
+`.bazelrc` says where Rattle's checkout is, since only the root module can point at it, and `.bazelversion` is a copy of Keratine's:
 
 ```
 common --override_module=rattle=/path/to/rattle/rattle
 ```
+
+`BUILD.bazel` lists the crates that a program uses, each by its label in Keratine, with `@rattle//library/std` always among them:
+
+```starlark
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "app",
+    deps = [
+        "@keratine//keratine-core:keratine",
+        "@rattle//library/std",
+    ],
+)
+```
+
+With `src/main.rs` as in the next section, `bazel run //:app` builds the program, proves it, and serves.
+The first build proves Rattle's standard library and the crates it uses, which took a quarter of an hour on 8 cores; later builds reuse that.
+
+| To use | Add to `deps` |
+|---|---|
+| The web framework | `@keratine//keratine-core:keratine` |
+| The test client, in `test_deps` | `@keratine//keratine-test:keratine_test` |
+| Databases, and the MySQL driver | `@keratine//keratine-db:keratine_db`, `@keratine//keratine-mysql:keratine_mysql` |
+| The SQLite driver | `@keratine//keratine-sqlite:keratine_sqlite`, and see below |
+| JSON, hashes, RSA, ciphers or X25519 and P-256 alone | `@keratine//kera-json:kera_json`, `@keratine//kera-sha:kera_sha`, `@keratine//kera-rsa:kera_rsa`, `@keratine//kera-aead:kera_aead`, `@keratine//kera-ecc:kera_ecc` |
+
+The SQLite driver links SQLite's C library, so a program that uses it takes three more steps:
+
+- In `BUILD.bazel`, `cc_deps = ["@keratine//keratine-sqlite:sqlite_shim"]` and `axioms = ["keratine_sqlite"]` on the binary, so that its verdict states that it assumes the driver's C functions.
+- In `MODULE.bazel`, a copy of the `rules_rust` dependency and of the `rust.toolchain(...)` block, through `register_toolchains`, from Keratine's `MODULE.bazel`, since C is linked with Rust's toolchain and that reads only the root module's settings.
+- In `.bazelrc`, `build --@rules_rust//rust/toolchain/channel=nightly`.
 
 ## Hello, world
 
@@ -87,7 +139,13 @@ db.execute("INSERT INTO todo (title) VALUES (?)", params!["write the manual"])?;
 let titles = db.query_map("SELECT title FROM todo ORDER BY id", params![], |row| row.get::<String>("title"))?;
 ```
 
-## Building and testing
+## Working on Keratine
+
+Clone this repository, and tell Bazel where Rattle's checkout is in `user.bazelrc` at its root, which git ignores:
+
+```
+common --override_module=rattle=/path/to/rattle/rattle
+```
 
 ```sh
 bazel test //...                          # build, prove and test
@@ -114,7 +172,9 @@ The prover doesn't check that; the code does, by construction, and a reader can 
 `ffi` is private to `keratine-sqlite`, each handle is owned by one `SqliteConnection` or `Statement` that closes it in `Drop`, and every method that uses one takes `&mut self`.
 The verdict also trusts SQLite and the shim in `keratine-sqlite/c/`, the backend, the link and libc, and `bazel build //example-todo:todo` writes the full list to `bazel-bin/example-todo/todo.verdict.axioms`.
 
-No crate has a functional contract yet.
+`keratine-core`'s HTTP framing, head parser, response heads and percent-encoding are plain Rattle with functional contracts, which the build proves.
+"What is proved about HTTP" in `notes/decisions.md` lists each claim and what it assumes.
+The rest of Keratine is proved memory safe, with no functional contract.
 The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, and the example serves its API on SQLite and on MySQL.
 
 `notes/decisions.md` explains each piece and what was rejected.
