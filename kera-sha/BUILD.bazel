@@ -1,6 +1,6 @@
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
-# SHA-1, SHA-256 and HMAC-SHA-256. It needs nothing but std, so any Rattle program can take it alone.
+# SHA-1, SHA-256, SHA-384 and SHA-512, HMAC and HKDF. It needs nothing but std, so any Rattle program can take it alone.
 rattle_library(
     name = "kera_sha",
     deps = ["@rattle//library/std"],

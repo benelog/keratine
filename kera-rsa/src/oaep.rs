@@ -26,16 +26,21 @@ impl OaepHash {
     }
 }
 
-/// MGF1 (RFC 8017, B.2.1): hashes of the seed and a counter, joined and cut to `length`.
+/// MGF1 (RFC 8017, B.2.1) with OAEP's hash.
 pub(crate) fn mgf1(hash: OaepHash, seed: &[u8], length: usize) -> Vec<u8> {
-    let mut mask = Vec::with_capacity(length + hash.length());
+    mgf1_with(|data| hash.digest(data), seed, length)
+}
+
+/// MGF1 (RFC 8017, B.2.1): hashes of the seed and a counter, joined and cut to `length`.
+pub(crate) fn mgf1_with<F: Fn(&[u8]) -> Vec<u8>>(digest: F, seed: &[u8], length: usize) -> Vec<u8> {
+    let mut mask = Vec::with_capacity(length + 64);
     let mut counter: u32 = 0;
     let mut input = seed.to_vec();
     while mask.len() < length {
         input.truncate(seed.len());
         input.extend_from_slice(&counter.to_be_bytes());
-        mask.extend_from_slice(&hash.digest(&input));
-        counter += 1;
+        mask.extend_from_slice(&digest(&input));
+        counter = counter.wrapping_add(1);
     }
     mask.truncate(length);
     mask

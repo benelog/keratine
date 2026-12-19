@@ -61,9 +61,43 @@ Only a server that doesn't spend a thread on a waiting connection ends that, whi
 
 The parser refuses anything that two HTTP implementations could read two ways, since that is how requests are smuggled past a proxy: `Content-Length` with `Transfer-Encoding`, conflicting lengths, whitespace before a header's colon, folded lines, and a missing `Host` in HTTP/1.1.
 
-## TLS, planned as `kera-tls` and the crates below it
+## TLS: the primitives first, then `kera-tls`
 
 A TLS 1.3 client, for MySQL on an untrusted network and for outgoing HTTPS.
-Its primitives are crates of their own, so that a program takes only what it needs: AEAD ciphers in `kera-aead`, X25519 and ECDSA P-256 in `kera-ecc`, certificates in `kera-x509`, HKDF in `kera-sha`, and signature verification in `kera-rsa`.
+Its primitives are crates of their own, so that a program takes only what it needs, and issue #8 has the plan.
+The first phase, the primitives, exists:
+
+- `kera-sha` has SHA-384 and SHA-512 (one compression function), HMAC-SHA-384, and HKDF-Extract and HKDF-Expand over SHA-256 and SHA-384.
+- `kera-aead` has AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305, each a key type with `seal` and `open`.
+- `kera-ecc` has X25519 and ECDSA P-256 verification.
+- `kera-rsa` verifies RSASSA-PSS and RSASSA-PKCS1-v1_5 signatures with SHA-256 and SHA-384.
+
+Still to come are `kera-x509` for certificates and `kera-tls` for the handshake, the key schedule and the record layer.
+HKDF-Expand-Label belongs to `kera-tls`, since its label format is TLS's own.
+
+Each crate is tested against the vectors of its specification (FIPS 180-4 and 197, the GCM specification, RFC 4231, 5869, 7748 and 8439) and against Wycheproof cases copied into the tests as hexadecimal constants, with the file and the tcId, since a test can't fetch them and Rattle has no `include_bytes!`.
+Every crate is proved memory safe, with no module left out.
+
+`seal` returns a `Result`, where the plan had a plain `Vec`, because a plaintext longer than one nonce may cover would wrap the block counter, and a panic would abort the process.
+`open` checks the tag before it decrypts, and returns no plaintext when the tag is wrong.
+
 The ciphers and X25519 handle secrets, so they have to run in constant time, which Rattle can't prove; that is a tested goal, not a claim.
-Issue #8 has the plan.
+AES uses no table: its S-box is the inverse in GF(2^8), computed as x^254 by multiplications that pick their terms with masks, on eight bytes packed in a `u64`, then the affine map.
+GHASH multiplies with masks over the 128 bits, Poly1305 uses fixed 26-bit limbs and picks its last reduction by a mask, X25519 is a Montgomery ladder with swaps by masks over 51-bit limbs, and tags are compared by OR-ing the XOR of every byte.
+Rust's dialect checks every `+` and `*` for overflow, and each check is a conditional jump on the operands, which here are secret.
+Such a jump never fires, but it is still a branch on a secret, so the limb arithmetic of Poly1305 and of X25519's field uses `wrapping_*`, with comments that bound each sum.
+The check was by reading the disassembly of the test harnesses that `bazel test` builds, function by function, with `nm` for the addresses and `objdump -d` for the code.
+In `aes::multiply`, `aes::sub_bytes8`, `gcm::multiply`, `poly1305::block`, `chacha20::quarter_round`, `field25519`'s operations, `conditional_swap` and the ladder, the only conditional jumps left are the stack check, loop counters, and bounds and index arithmetic over public counts.
+The u128 product, `core::ops::mul::impl-Mul-for-u128::mul`, does all three of its partial products whatever the values, and `wrapping_mul` on `u128` compiles inline with no check.
+That holds for this compiler and these builds; another optimizer could change it, so the check has to be repeated when the compiler changes.
+A test of timing was left out, since on a shared machine it would fail at random or prove nothing.
+
+Rejected: bitsliced AES, which is faster but whose S-box circuit of more than a hundred gates is hard to check by eye; tables, which leak through the cache.
+The price is speed: in the test harness, AES-128-GCM seals about 1.7 MB a second, ChaCha20-Poly1305 about 44.
+If AES's speed matters to MySQL over TLS, a bitsliced AES and a GHASH by constant-time multiplication of 64-bit halves are the next step, or Rattle's `asm fn` with AES-NI and PCLMULQDQ.
+`TLS_CHACHA20_POLY1305_SHA256` is the faster suite until then.
+
+ECDSA verification and the RSA signatures work on public values only, the key, the hash and the signature, so they branch freely.
+ECDSA reads uncompressed SEC1 points, checks that they lie on the curve, and reads DER signatures strictly: shortest lengths, positive minimal integers, nothing left over.
+PKCS #1 v1.5 builds the one encoding a message has and compares it whole, so it refuses a DigestInfo without its NULL, which Wycheproof calls acceptable.
+PSS takes the salt as long as the hash, as TLS 1.3 requires.
