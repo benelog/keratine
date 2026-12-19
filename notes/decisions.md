@@ -253,6 +253,52 @@ What these claims assume:
 Rejected: reading a packet with `read_exact` on the socket and the framing beside the IO, as before, which left the length, the sequence number and the continuation to dialect code that no contract stated.
 A take that returns nothing until a whole packet has arrived lets the framing be a pure function of the bytes; `packet.rs` reads at least 16 KiB at a time, and more when more is waiting, so a packet of many frames isn't taken apart again for every read.
 
+## What is proved about JSON
+
+`Request::body_json` hands any client's bytes to `kera-json`, so its parser is held to what the HTTP parser is.
+`kera-json/src/parse.rt` and `write.rt` are plain Rattle, and the build proves their contracts against the twins in `kera-json/specs/Parse.antt` and `Write.antt`.
+`value.rs`, which has `Json::parse`, `to_compact`, `to_pretty`, the accessors and the `Clone`, `PartialEq` and `Debug` impls, stays in the dialect and calls them, with no `requires` for it to meet.
+
+What the contracts say:
+
+- **The parser ends and never panics.**
+  Every function in `parse.rt` is `#[total]`, whatever the bytes.
+  Arrays and objects nest at most 128 levels: `array` and `object` fail at depth 128, and `value`'s contract is stated against the twin `value (128 - depth)`, whose argument is how many more levels it allows, so the bound is part of what is proved, not a comment.
+- **What an accepted text is.**
+  `parse` returns `Ok(json)` exactly when the twin `parse` gives `json`, and an error exactly when it gives nothing.
+  The twin is RFC 8259's grammar written as functions on bytes: whitespace is space, tab, CR and LF; one value, then nothing but whitespace to the end of the text; `true`, `false` and `null`; strings whose control characters are escaped, whose escapes are the RFC's, whose `\u` escapes pair surrogates and refuse a lone one, and whose decoded bytes are UTF-8; numbers with an optional minus, an integer part with no leading zero, and an optional fraction and exponent; arrays and objects with commas between their items.
+  An object keeps its fields in order, duplicate names included.
+- **What `write` writes.**
+  `write` appends what its twin gives: compact, or each item on a line of its own indented two spaces a level.
+  A string escapes `"`, `\`, the control characters, and U+2028 and U+2029, which end a line in JavaScript.
+- **Writing and parsing back gives the value.**
+  `text`, which `to_compact` and `to_pretty` call, has the contract `reads_back`: if the value is `Readable 128`, the twin `parse` of the text is the value.
+  `Readable` asks for at most 128 levels of arrays and objects, strings and names that are UTF-8, integers that fit in an `i64`, and no floats.
+  Every Rust `String` is UTF-8 and every `i64` fits, but the twin's values are unbounded lists and integers, so the contract states those as premises instead of reading them from the code's range facts.
+  A build with the writer's `\n` escape changed to `\r`, in the code and its twin alike, fails this proof, so it is not vacuous; changing the depth check from `>=` to `>`, or accepting text after the value, fails the parser's.
+
+What is claimed about numbers, whose text and `f64` don't map one to one:
+
+- A numeral with no fraction and no exponent is an `Int` if its value fits in an `i64`, from -9223372036854775808 to 9223372036854775807 (`integer` and `signed` in `specs/Parse.antt`).
+- Any other numeral, one with a fraction or an exponent or one too large for an `i64`, is a `Float` whose value is `float_of binary64` of the numeral: Rattle's spec of `str::parse::<f64>`, the nearest `f64` with ties to even.
+  So `1.0` is a float and `1` an integer, many numerals give the same float, and one too large for an `f64`, such as `1e400`, gives an infinity.
+- An `Int` is written in decimal, so it reads back as the same `Int`; that is in `reads_back`.
+- A finite `Float` is written as the shortest digits that read back as it, which is what `f64`'s `Display` gives (`float_digits` in Rattle's specs, with no exponent), followed by `.0` if they have no point, so that it reads back as a float and not as an integer.
+  NaN and the infinities have no JSON text and are written as `null`, as JavaScript does, so they read back as `Null`.
+- What is not proved is that a finite float reads back as itself.
+  The writer's half and the parser's half are each proved against their twins, so the gap is a statement about Rattle's specs alone: that `float_of binary64` of `float_text x` is `x`.
+  Rattle proves `reads_back` for `Display`'s digits themselves; what is missing is that the twin's grammar accepts those digits, which needs the shape of `float_digits`, and that `.0` leaves `float_of`'s rounding unchanged, which needs `round` to depend only on the ratio it is given.
+  `Readable` leaves floats out instead of assuming either.
+
+What these claims assume:
+
+- `reads_back` is about the twin's values, which the code's `Json` values are; that `PartialEq` on `Json` is that equality is dialect code that a reader checks.
+- The error that `parse` returns names a `Problem` and a byte position, and the contracts say nothing of which one.
+- Rattle's own trust base applies, as for HTTP.
+
+Rejected: a parser written against a twin of RFC 8259's ABNF instead of these functions.
+The functions are the grammar, a short read each, and stating the parser against them kept the proofs to one lemma for each branch of the code.
+
 ## TLS: the primitives, then `kera-x509` and `kera-tls`
 
 A TLS 1.3 client, for MySQL on an untrusted network and for outgoing HTTPS.
