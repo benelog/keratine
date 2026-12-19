@@ -1,4 +1,4 @@
-use crate::{url, HandlerResult, Method, Request};
+use crate::{percent, HandlerResult, Method, Request};
 
 pub(crate) type Handler = Box<dyn Fn(&Request) -> HandlerResult + Send + Sync>;
 
@@ -46,11 +46,11 @@ impl PathPattern {
                         return None;
                     }
                     let rest = segments[i..].join("/");
-                    params.push(("*".to_string(), url::percent_decode(&rest, false)?));
+                    params.push(("*".to_string(), percent::percent_decode(&rest, false)?));
                     return Some(params);
                 }
                 Part::Literal(text) => {
-                    if i >= segments.len() || url::percent_decode(segments[i], false)? != *text {
+                    if i >= segments.len() || percent::percent_decode(segments[i], false)? != *text {
                         return None;
                     }
                 }
@@ -58,7 +58,7 @@ impl PathPattern {
                     if i >= segments.len() || segments[i].is_empty() {
                         return None;
                     }
-                    params.push((name.clone(), url::percent_decode(segments[i], false)?));
+                    params.push((name.clone(), percent::percent_decode(segments[i], false)?));
                 }
             }
         }

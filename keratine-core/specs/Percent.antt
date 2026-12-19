@@ -1,0 +1,55 @@
+-- Percent-encoding (RFC 3986, 2.1): what `src/percent.rt` computes, as functions on lists of bytes.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, List, [], cond, eqb, false, leb, ltb, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌++◌, ◌||◌, ◌∷◌
+
+abbrev pub within : ℕ → ℕ → ℕ → Bool
+within low high byte = leb low byte && leb byte high
+
+-- A letter, a digit, or one of `-._~`.
+abbrev pub unreserved : ℕ → Bool
+unreserved byte =
+    within 0x30 0x39 byte || within 0x41 0x5a byte || within 0x61 0x7a byte
+      || eqb byte 0x2d || eqb byte 0x2e || eqb byte 0x5f || eqb byte 0x7e
+
+-- The uppercase digit for a value below 16.
+abbrev pub hex_digit : ℕ → ℕ
+hex_digit value = cond (ltb value 10) (0x30 + value) (0x41 + value - 10)
+
+abbrev pub escape : ℕ → List ℕ
+escape byte = [ 0x25, hex_digit (byte / 16), hex_digit (byte % 16) ]
+
+abbrev pub encode : List ℕ → List ℕ
+encode [] = []
+encode (byte ∷ rest) = cond (unreserved byte) [ byte ] (escape byte) ++ encode rest
+
+-- The value of a digit, in either case.
+abbrev pub hex_value : ℕ → Option ℕ
+hex_value digit =
+    cond (within 0x30 0x39 digit) (Some (digit - 0x30))
+      (cond (within 0x61 0x66 digit) (Some (digit - 0x61 + 10))
+        (cond (within 0x41 0x46 digit) (Some (digit - 0x41 + 10)) None))
+
+abbrev pub prepend : ℕ → Option (List ℕ) → Option (List ℕ)
+prepend byte None = None
+prepend byte (Some rest) = Some (byte ∷ rest)
+
+-- What a byte that is no escape stands for.
+abbrev pub plain : Bool → ℕ → ℕ
+plain plus byte = cond (plus && eqb byte 0x2b) 0x20 byte
+
+-- The byte that two digits spell, then the rest.
+abbrev pub unescape : Option ℕ → Option ℕ → Option (List ℕ) → Option (List ℕ)
+unescape (Some high) (Some low) rest = prepend (high * 16 + low) rest
+unescape _ _ rest = None
+
+abbrev pub decode : Bool → List ℕ → Option (List ℕ)
+decode plus [] = Some []
+decode plus (byte ∷ []) = cond (eqb byte 0x25) None (Some [ plain plus byte ])
+decode plus (byte ∷ high ∷ []) = cond (eqb byte 0x25) None (prepend (plain plus byte) (decode plus (high ∷ [])))
+decode plus (byte ∷ high ∷ low ∷ rest) =
+    cond (eqb byte 0x25)
+      (unescape (hex_value high) (hex_value low) (decode plus rest))
+      (prepend (plain plus byte) (decode plus (high ∷ low ∷ rest)))

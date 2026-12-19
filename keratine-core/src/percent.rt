@@ -1,0 +1,98 @@
+//! Percent-encoding (RFC 3986, 2.1).
+//!
+//! Each function returns what its twin in `specs/Percent.antt` gives, and `round_trip` states, as a contract that the
+//! build proves, that decoding what `percent_encode` wrote gives back the text.
+
+ghost { use Rattle.keratine.specs.Percent as twin };
+ghost { from Rattle.core.specs.Text.Utf8 use IsUtf8 };
+
+/// Decodes `%XX` escapes, and `+` as a space if `plus_is_space` (as in a query or a form).
+/// Returns `None` for a bad escape or a result that isn't UTF-8.
+#[total]
+pub fn percent_decode(text: &str, plus_is_space: bool) -> Option<String>
+    ensures decoded { (s : List ℕ) → result ≡ Some s → twin.decode plus_is_space text.now ≡ Some s }
+    ensures complete { (s : List ℕ) → twin.decode plus_is_space text.now ≡ Some s → IsUtf8 s → result ≡ Some s }
+{
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let high = hex_value(bytes[i + 1]);
+            let low = hex_value(bytes[i + 2]);
+            let (Some(high), Some(low)) = (high, low) else { return None };
+            out.push(high * 16 + low);
+            i += 3;
+        } else if byte == b'+' && plus_is_space {
+            out.push(b' ');
+            i += 1;
+        } else {
+            out.push(byte);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+#[total]
+fn hex_value(digit: u8) -> Option<u8>
+    ensures { result ≡ twin.hex_value digit }
+{
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        b'A'..=b'F' => Some(digit - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Escapes every byte but the unreserved ones of RFC 3986, so the result fits in a path segment or a query value.
+#[total]
+pub fn percent_encode(text: &str) -> String
+    ensures { result ≡ twin.encode text.now }
+{
+    let mut out: Vec<u8> = Vec::with_capacity(text.len());
+    for &byte in text.as_bytes() {
+        if is_unreserved(byte) {
+            out.push(byte);
+        } else {
+            out.push(b'%');
+            out.push(hex_digit(byte / 16));
+            out.push(hex_digit(byte % 16));
+        }
+    }
+    match String::from_utf8(out) {
+        Ok(encoded) => encoded,
+        // What it wrote is ASCII, so this can't happen.
+        Err(_) => String::new(),
+    }
+}
+
+#[total]
+fn is_unreserved(byte: u8) -> bool
+    ensures { result ≡ twin.unreserved byte }
+{
+    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.' || byte == b'_' || byte == b'~'
+}
+
+#[total]
+fn hex_digit(value: u8) -> u8
+    requires { value < 16 }
+    ensures { result ≡ twin.hex_digit value }
+{
+    if value < 10 { b'0' + value } else { b'A' + value - 10 }
+}
+
+/// Decoding what `percent_encode` wrote gives back the text, without `+` as a space and with it.
+#[total]
+pub(crate) fn round_trip(text: &str, plus_is_space: bool) -> Option<String>
+    ensures { result ≡ Some text.now }
+{
+    // Its contract says what the proof needs of `text`: that it is UTF-8, and made of bytes.
+    let _bytes = text.as_bytes();
+    percent_decode(&percent_encode(text), plus_is_space)
+}

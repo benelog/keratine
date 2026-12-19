@@ -1,0 +1,23 @@
+-- What each loop keeps.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.keratine.crate.given use percent-percent_decode-given, percent-percent_encode-given
+from Rattle.keratine.crate.proofs.Percent use after
+from Rattle.keratine.specs.Percent use decode, encode
+from RattleGenerated.Prelude use length, ◌++◌, ◌-◌, ◌≡◌, ◌≤◌
+from native.List use drop
+
+abbrev pub percent-percent_encode {𝓁} : percent-percent_encode-given {𝓁, _}
+percent-percent_encode = record {
+  loop-byte = λ now. now.out ++ encode now.byte-iterator ≡ encode now.args.text.now;
+}
+
+abbrev pub percent-percent_decode {𝓁} : percent-percent_decode-given {𝓁, _}
+percent-percent_decode = record {
+  loop-i = λ now.
+      (now.i ≤ length now.bytes.now)
+      × (decode now.plus_is_space now.bytes.now ≡ after now.out (decode now.plus_is_space (drop now.i now.bytes.now)));
+  loop-i-measure = λ now. length now.bytes - now.i;
+}

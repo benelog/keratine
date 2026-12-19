@@ -1,6 +1,6 @@
 use kera_json::{FromJson, Json};
 
-use crate::{url, Headers, HttpError, Method, Status};
+use crate::{percent, url, Headers, HttpError, Method, Status};
 
 /// An HTTP request, with its body read in full.
 #[derive(Debug, Clone)]
@@ -22,7 +22,7 @@ impl Request {
             Some(at) => (&target[..at], &target[at + 1..]),
             None => (target, ""),
         };
-        let path = match url::percent_decode(raw_path, false) {
+        let path = match percent::percent_decode(raw_path, false) {
             Some(path) => path,
             None => raw_path.to_string(),
         };
@@ -62,9 +62,9 @@ impl Request {
             if i > 0 {
                 body.push('&');
             }
-            body.push_str(&url::percent_encode(key));
+            body.push_str(&percent::percent_encode(key));
             body.push('=');
-            body.push_str(&url::percent_encode(value));
+            body.push_str(&percent::percent_encode(value));
         }
         self.headers.set("Content-Type", "application/x-www-form-urlencoded");
         self.body = body.into_bytes();

@@ -1,0 +1,188 @@
+-- Facts about the twins of `specs/Percent.antt`: how `decode` steps, that it undoes `encode`, and that `encode`
+-- writes ASCII, which is UTF-8.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, None, Ok, Option, Result, Some, List, [], cond, eqb, false, leb, ltb, true, ℕ, refl,
+    length, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌++◌, ◌||◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌, ◌⊎◌, inl, inr
+from Rattle.core.specs.Text.Utf8 use AreScalars, IsUtf8, encode_all
+from Rattle.keratine.specs.Percent use decode, encode, escape, hex_digit, hex_value, plain, prepend, unescape, unreserved
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from native.List use drop, drop_of_length-le, get_elem?, length-drop
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- Stepping through `decode`
+
+-- `out`, then what `decode` gives for the rest: the loop's view of its result.
+abbrev pub after : List ℕ → Option (List ℕ) → Option (List ℕ)
+after out None = None
+after out (Some rest) = Some (out ++ rest)
+
+pub decode-plain : (plus : Bool) (byte : ℕ) (rest : List ℕ)
+    → eqb byte 0x25 ≡ false → decode plus (byte ∷ rest) ≡ prepend (plain plus byte) (decode plus rest)
+decode-plain plus byte [] not_escape = grind_qf (not_escape)
+decode-plain plus byte (high ∷ []) not_escape = grind_qf (not_escape)
+decode-plain plus byte (high ∷ low ∷ rest) not_escape = grind_qf (not_escape)
+
+pub decode-escape : (plus : Bool) (high low : ℕ) (rest : List ℕ)
+    → decode plus (0x25 ∷ high ∷ low ∷ rest) ≡ unescape (hex_value high) (hex_value low) (decode plus rest)
+decode-escape plus high low rest = refl
+
+pub decode-cut : (plus : Bool) (rest : List ℕ) → length rest < 2 → decode plus (0x25 ∷ rest) ≡ None
+decode-cut plus [] _ = refl
+decode-cut plus (high ∷ []) _ = refl
+decode-cut plus (high ∷ low ∷ rest) short = absurd (omega only (short))
+
+pub after-prepend : (out : List ℕ) (byte : ℕ) (rest : Option (List ℕ))
+    → after out (prepend byte rest) ≡ after (out ++ [ byte ]) rest
+after-prepend out byte None = refl
+after-prepend out byte (Some rest) = ap Some (sym (append_assoc out [ byte ] rest))
+
+pub after-unescape-none : (out : List ℕ) (high : Option ℕ) (rest : Option (List ℕ))
+    → after out (unescape high None rest) ≡ None
+after-unescape-none out None rest = refl
+after-unescape-none out (Some high) rest = refl
+
+pub after-unescape-high : (out : List ℕ) (low : Option ℕ) (rest : Option (List ℕ))
+    → after out (unescape None low rest) ≡ None
+after-unescape-high out low rest = refl
+
+-- ---- The same, at an index of the input, as the loop sees it
+
+pub step-plain : (plus : Bool) (bytes : List ℕ) (i byte : ℕ) → get_elem? bytes i ≡ Some byte → eqb byte 0x25 ≡ false
+    → decode plus (drop i bytes) ≡ prepend (plain plus byte) (decode plus (drop (i + 1) bytes))
+step-plain plus bytes i byte found not_escape =
+    ap (decode plus) (drop_next bytes i found) ∙ decode-plain plus byte (drop (i + 1) bytes) not_escape
+
+pub step-escape : (plus : Bool) (bytes : List ℕ) (i high low : ℕ)
+    → get_elem? bytes i ≡ Some 0x25 → get_elem? bytes (i + 1) ≡ Some high → get_elem? bytes (i + 2) ≡ Some low
+    → decode plus (drop i bytes) ≡ unescape (hex_value high) (hex_value low) (decode plus (drop (i + 3) bytes))
+step-escape plus bytes i high low at_percent at_high at_low =
+    let first : drop i bytes ≡ 0x25 ∷ drop (i + 1) bytes = drop_next bytes i at_percent in
+    let second : drop (i + 1) bytes ≡ high ∷ drop (i + 1 + 1) bytes = drop_next bytes (i + 1) at_high in
+    let third : drop (i + 2) bytes ≡ low ∷ drop (i + 2 + 1) bytes = drop_next bytes (i + 2) at_low in
+    let two : i + 1 + 1 ≡ i + 2 = omega in
+    let three : i + 2 + 1 ≡ i + 3 = omega in
+    let whole : drop i bytes ≡ 0x25 ∷ high ∷ low ∷ drop (i + 3) bytes =
+        first ∙ ap (λ rest. 0x25 ∷ rest) (second ∙ ap (λ n. high ∷ drop n bytes) two ∙ ap (λ rest. high ∷ rest) (third ∙ ap (λ n. low ∷ drop n bytes) three)) in
+    ap (decode plus) whole ∙ decode-escape plus high low (drop (i + 3) bytes)
+
+pub step-cut : (plus : Bool) (bytes : List ℕ) (i : ℕ)
+    → get_elem? bytes i ≡ Some 0x25 → length bytes ≤ i + 2 → decode plus (drop i bytes) ≡ None
+step-cut plus bytes i at_percent short =
+    let short_rest : length (drop (i + 1) bytes) < 2 = rw (length-drop (i + 1) bytes) (omega only (short)) in
+    ap (decode plus) (drop_next bytes i at_percent) ∙ decode-cut plus (drop (i + 1) bytes) short_rest
+
+pub step-end : (plus : Bool) (bytes out : List ℕ) (i : ℕ) → length bytes ≤ i → after out (decode plus (drop i bytes)) ≡ Some out
+step-end plus bytes out i ended = rw (drop_of_length-le bytes ended, append-nil out) refl
+
+pub unescape-low : (high : Option ℕ) (rest : Option (List ℕ)) → unescape high None rest ≡ None
+unescape-low None rest = refl
+unescape-low (Some high) rest = refl
+
+pub step-bad : (plus : Bool) (bytes : List ℕ) (i high low : ℕ)
+    → get_elem? bytes i ≡ Some 0x25 → get_elem? bytes (i + 1) ≡ Some high → get_elem? bytes (i + 2) ≡ Some low
+    → (hex_value high ≡ None) ⊎ (hex_value low ≡ None)
+    → decode plus (drop i bytes) ≡ None
+step-bad plus bytes i high low at_percent at_high at_low bad =
+    step-escape plus bytes i high low at_percent at_high at_low
+      ∙ elim bad [
+          | inl no_high ↦ rw no_high refl
+          | inr no_low ↦ rw no_low (unescape-low (hex_value high) (decode plus (drop (i + 3) bytes)))
+        ]
+
+-- What the loop keeps, after a step that adds one byte.
+pub keeps : (plus : Bool) (bytes out new : List ℕ) (i next byte : ℕ)
+    → decode plus bytes ≡ after out (decode plus (drop i bytes))
+    → decode plus (drop i bytes) ≡ prepend byte (decode plus (drop next bytes))
+    → new ≡ out ++ [ byte ]
+    → decode plus bytes ≡ after new (decode plus (drop next bytes))
+keeps plus bytes out new i next byte kept step pushed =
+    kept ∙ ap (after out) step ∙ after-prepend out byte (decode plus (drop next bytes))
+      ∙ ap (λ o. after o (decode plus (drop next bytes))) (sym pushed)
+
+-- A decoding that ends in `None` has no result to match.
+pub fails : (plus : Bool) (text bytes out : List ℕ) (i : ℕ) (s : List ℕ)
+    → bytes ≡ text → decode plus bytes ≡ after out (decode plus (drop i bytes)) → decode plus (drop i bytes) ≡ None
+    → decode plus text ≡ Some s → ⊥
+fails plus text bytes out i s same kept none found =
+    let gone : decode plus text ≡ None = ap (decode plus) (sym same) ∙ kept ∙ ap (after out) none in
+    grind_qf (gone, found)
+
+-- What `String::from_utf8(out).ok()` gives.
+pub ok-decoded : {E : Type 0} (r : Result (List ℕ) E) (out s : List ℕ)
+    → elim r [ Ok text ↦ IsUtf8 out × (text ≡ out) | Err _ ↦ ¬ (IsUtf8 out) ]
+    → elim r [ Ok value ↦ Some value | Err _ ↦ None ] ≡ Some s → s ≡ out
+ok-decoded (Ok text) out s utf8 found = grind_qf (found, utf8.1)
+ok-decoded (Err error) out s _ found = absurd (grind_qf (found))
+
+pub ok-complete : {E : Type 0} (r : Result (List ℕ) E) (out : List ℕ)
+    → elim r [ Ok text ↦ IsUtf8 out × (text ≡ out) | Err _ ↦ ¬ (IsUtf8 out) ]
+    → IsUtf8 out → elim r [ Ok value ↦ Some value | Err _ ↦ None ] ≡ Some out
+ok-complete (Ok text) out utf8 _ = ap Some utf8.1
+ok-complete (Err error) out bad utf8 = absurd (bad utf8)
+
+pub hex_value-small : (digit value : ℕ) → hex_value digit ≡ Some value → value < 16
+hex_value-small digit value found = grind (found)
+
+-- ---- Decoding undoes encoding
+
+pub hex_value-digit : (value : ℕ) → value < 16 → hex_value (hex_digit value) ≡ Some value
+hex_value-digit value small =
+    let cases : (value < 10) ⊎ (10 ≤ value) = omega in
+    elim cases [ inl low ↦ grind (low) | inr high ↦ grind (high, small) ]
+
+-- Every element is a byte.
+abbrev pub Bytes : List ℕ → Type 0
+Bytes [] = ⊤
+Bytes (byte ∷ rest) = (byte < 256) × Bytes rest
+
+pub bytes-of : (all : List ℕ) → ((i : ℕ) (x : ℕ) → get_elem? all i ≡ Some x → x < 256) → Bytes all
+bytes-of [] _ = tt
+bytes-of (byte ∷ rest) each = (each zero byte refl, bytes-of rest (λ i x found. each (suc i) x found))
+
+pub round-trip : (plus : Bool) (text : List ℕ) → Bytes text → decode plus (encode text) ≡ Some text
+round-trip plus [] _ = refl
+round-trip plus (byte ∷ rest) bytes =
+    let later : decode plus (encode rest) ≡ Some rest = round-trip plus rest bytes.1 in
+    elim (unreserved byte) as (λ kept. unreserved byte ≡ kept → decode plus (encode (byte ∷ rest)) ≡ Some (byte ∷ rest)) [
+      | true ↦ λ kept.
+          let not_escape : eqb byte 0x25 ≡ false = grind (kept) in
+          let as_is : plain plus byte ≡ byte = grind (kept) in
+          let shape : encode (byte ∷ rest) ≡ byte ∷ encode rest = grind (kept) in
+          ap (decode plus) shape ∙ decode-plain plus byte (encode rest) not_escape ∙ grind_qf (as_is, later)
+      | false ↦ λ kept.
+          let shape : encode (byte ∷ rest) ≡ 0x25 ∷ hex_digit (byte / 16) ∷ hex_digit (byte % 16) ∷ encode rest = grind (kept) in
+          let high : hex_value (hex_digit (byte / 16)) ≡ Some (byte / 16) = hex_value-digit (byte / 16) (omega only (bytes.0)) in
+          let low : hex_value (hex_digit (byte % 16)) ≡ Some (byte % 16) = hex_value-digit (byte % 16) omega in
+          let whole : byte / 16 * 16 + byte % 16 ≡ byte = omega in
+          ap (decode plus) shape ∙ decode-escape plus (hex_digit (byte / 16)) (hex_digit (byte % 16)) (encode rest) ∙ grind_qf (high, low, later, whole)
+    ] refl
+
+-- ---- What `encode` writes is ASCII
+
+abbrev pub Ascii : List ℕ → Type 0
+Ascii [] = ⊤
+Ascii (byte ∷ rest) = (byte < 128) × Ascii rest
+
+pub ascii-append : (front back : List ℕ) → Ascii front → Ascii back → Ascii (front ++ back)
+ascii-append [] back _ ascii = ascii
+ascii-append (byte ∷ rest) back ascii more = (ascii.0, ascii-append rest back ascii.1 more)
+
+pub ascii-encode : (text : List ℕ) → Bytes text → Ascii (encode text)
+ascii-encode [] _ = tt
+ascii-encode (byte ∷ rest) bytes =
+    let this : Ascii (cond (unreserved byte) [ byte ] (escape byte)) = grind (bytes.0) in
+    ascii-append (cond (unreserved byte) [ byte ] (escape byte)) (encode rest) this (ascii-encode rest bytes.1)
+
+pub ascii-encode_all : (text : List ℕ) → Ascii text → encode_all text ≡ text
+ascii-encode_all [] _ = refl
+ascii-encode_all (byte ∷ rest) ascii = grind (ascii.0, ascii-encode_all rest ascii.1)
+
+pub ascii-scalars : (text : List ℕ) → Ascii text → AreScalars text
+ascii-scalars [] _ = tt
+ascii-scalars (byte ∷ rest) ascii = (inl (omega only (ascii.0)), ascii-scalars rest ascii.1)
+
+pub ascii-utf8 : (text : List ℕ) → Ascii text → IsUtf8 text
+ascii-utf8 text ascii = (text, ascii-scalars text ascii, sym (ascii-encode_all text ascii))

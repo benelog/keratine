@@ -1,0 +1,143 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Percent
+
+use Rattle.keratine.crate.needs as needs
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.keratine.crate.proofs.Percent use
+    ascii-encode, ascii-utf8, bytes-of, round-trip,
+    after, after-prepend, decode-escape, fails, hex_value-small, keeps, ok-complete, ok-decoded, step-bad, step-cut,
+    step-end, step-escape, step-plain
+from Rattle.keratine.specs.Percent use decode, encode, hex_value, plain, prepend, unescape
+from RattleGenerated.Prelude use None, Some, eqb, false, length, true, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, inl, inr
+from std.Path use ap, refl, sym, ◌∙◌
+from native.List use drop, get_elem?
+from std.List use append-nil, append_assoc
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc, after-prepend, decode-escape, hex_value-small)
+
+-- ---- percent_decode
+
+pub percent-percent_decode-returns-then-i-len-clause-complete {𝓁}
+    : needs.percent-percent_decode-returns-then-i-len-clause-complete-goal {𝓁}
+percent-percent_decode-returns-then-i-len-clause-complete known s found _ =
+    let bytes = known.as_bytes-bytes.result.now in
+    let at : get_elem? bytes known.loop-i.i ≡ Some 0x25 = known.element-bytes.is ∙ ap Some known.if-byte-eq37.is in
+    let short : length bytes ≤ known.loop-i.i + 2 = omega only (known.len-then-byte-eq37.ensures.value, known.if-i-len.is) in
+    absurd (fails known.args.plus_is_space known.args.text.now bytes known.loop-i.out known.loop-i.i s
+      known.as_bytes-bytes.ensures.same known.loop-i.invariant.1
+      (step-cut known.args.plus_is_space bytes known.loop-i.i at short) found)
+
+pub percent-percent_decode-returns-else-clause-complete {𝓁} : needs.percent-percent_decode-returns-else-clause-complete-goal {𝓁}
+percent-percent_decode-returns-else-clause-complete known s found _ =
+    let bytes = known.as_bytes-bytes.result.now in
+    let at : get_elem? bytes known.loop-i.i ≡ Some 0x25 = known.element-bytes.is ∙ ap Some known.if-byte-eq37.is in
+    let bad : (hex_value known.element-bytes-2.value ≡ None) ⊎ (hex_value known.element-bytes-3.value ≡ None) =
+        elim known.not-in-Some.branch [
+          | inl way ↦ inl (sym known.hex_value-high.ensures.value ∙ way.in-None.is)
+          | inr way ↦ inr (sym known.hex_value-low.ensures.value ∙ way.in-None-2.is)
+        ] in
+    absurd (fails known.args.plus_is_space known.args.text.now bytes known.loop-i.out known.loop-i.i s
+      known.as_bytes-bytes.ensures.same known.loop-i.invariant.1
+      (step-bad known.args.plus_is_space bytes known.loop-i.i known.element-bytes-2.value known.element-bytes-3.value
+        at known.element-bytes-2.is known.element-bytes-3.is bad)
+      found)
+
+pub percent-percent_decode-loop-i-preserved {𝓁} : needs.percent-percent_decode-loop-i-preserved-goal {𝓁}
+percent-percent_decode-loop-i-preserved known =
+    let plus = known.args.plus_is_space in
+    let bytes = known.as_bytes-bytes.result.now in
+    let i = known.loop-i.i in
+    let out = known.loop-i.out in
+    let byte = known.element-bytes.value in
+    let kept = known.loop-i.invariant.1 in
+    elim known.if-byte-eq37.branch [
+      | inl way ↦
+          let at : get_elem? bytes i ≡ Some 0x25 = known.element-bytes.is ∙ ap Some way.if-byte-eq37.is in
+          let high : hex_value way.element-bytes-2.value ≡ Some way.in-Some.field-0 =
+              sym way.hex_value-high.ensures.value ∙ way.in-Some.is in
+          let low : hex_value way.element-bytes-3.value ≡ Some way.in-Some-2.field-0 =
+              sym way.hex_value-low.ensures.value ∙ way.in-Some-2.is in
+          let value = way.in-Some.field-0 * 16 + way.in-Some-2.field-0 in
+          let step : decode plus (drop i bytes) ≡ prepend value (decode plus (drop (i + 3) bytes)) =
+              step-escape plus bytes i way.element-bytes-2.value way.element-bytes-3.value at way.element-bytes-2.is
+                way.element-bytes-3.is
+                ∙ rw (high, low) refl in
+          let next = keeps plus bytes out way.borrow-push.new i (i + 3) value kept step way.push.ensures.value in
+          ( omega only (way.len-then-byte-eq37.ensures.value, way.if-i-len.is, way.i.is, way.i-is)
+          , rw (way.out-is, way.i-is, way.i.is) next )
+      | inr way ↦
+          let not_escape : eqb byte 0x25 ≡ false = grind (way.if-byte-eq37.is) in
+          let step = step-plain plus bytes i byte known.element-bytes.is not_escape in
+          let bound : i + 1 ≤ length bytes = omega only (known.len-2.ensures.value, known.loop-i-test.is) in
+          elim way.after-if-byte-eq43.branch [
+            | inl inner ↦
+                let space : plain plus byte ≡ 32 = grind (inner.if-byte-eq43.is, inner.if-plus_is_space.is) in
+                let next = keeps plus bytes out inner.borrow-push-then-plus_is_space.new i (i + 1) 32 kept
+                    (step ∙ ap (λ b. prepend b (decode plus (drop (i + 1) bytes))) space) inner.push-then-plus_is_space.ensures.value in
+                ( rw (way.i-is, inner.i-is, inner.i.is) bound
+                , rw (way.out-is, inner.out-is, way.i-is, inner.i-is, inner.i.is) next )
+            | inr inner ↦
+                let as_is : plain plus byte ≡ byte =
+                    elim inner.not-then-byte-eq43.branch [
+                      | inl other ↦ grind (other.if-byte-eq43.is)
+                      | inr other ↦ grind (other.if-plus_is_space.is)
+                    ] in
+                let next = keeps plus bytes out inner.borrow-push-else-byte-eq43.new i (i + 1) byte kept
+                    (step ∙ ap (λ b. prepend b (decode plus (drop (i + 1) bytes))) as_is) inner.push-else-byte-eq43.ensures.value in
+                ( rw (way.i-is, inner.i-is, inner.i.is) bound
+                , rw (way.out-is, inner.out-is, way.i-is, inner.i-is, inner.i.is) next )
+          ]
+    ]
+
+pub percent-percent_decode-returns-clause-decoded {𝓁} : needs.percent-percent_decode-returns-clause-decoded-goal {𝓁}
+percent-percent_decode-returns-clause-decoded known s found =
+    let plus = known.args.plus_is_space in
+    let bytes = known.as_bytes-bytes.result.now in
+    let ended : length bytes ≤ known.loop-i.i = omega only (known.len-2.ensures.value, known.loop-i-test.is) in
+    let whole : decode plus bytes ≡ Some known.loop-i.out =
+        known.loop-i.invariant.1 ∙ step-end plus bytes known.loop-i.out known.loop-i.i ended in
+    let same : s ≡ known.loop-i.out =
+        ok-decoded known.from_utf8.result known.loop-i.out s known.from_utf8.ensures.value (sym known.ok.ensures.value ∙ found) in
+    ap (decode plus) (sym known.as_bytes-bytes.ensures.same) ∙ whole ∙ ap Some (sym same)
+
+pub percent-percent_decode-returns-clause-complete {𝓁} : needs.percent-percent_decode-returns-clause-complete-goal {𝓁}
+percent-percent_decode-returns-clause-complete known s found utf8 =
+    let plus = known.args.plus_is_space in
+    let bytes = known.as_bytes-bytes.result.now in
+    let ended : length bytes ≤ known.loop-i.i = omega only (known.len-2.ensures.value, known.loop-i-test.is) in
+    let whole : decode plus known.args.text.now ≡ Some known.loop-i.out =
+        ap (decode plus) (sym known.as_bytes-bytes.ensures.same) ∙ known.loop-i.invariant.1
+          ∙ step-end plus bytes known.loop-i.out known.loop-i.i ended in
+    let same : s ≡ known.loop-i.out = grind_qf (whole, found) in
+    known.ok.ensures.value
+      ∙ ok-complete known.from_utf8.result known.loop-i.out known.from_utf8.ensures.value (rw (← same) utf8)
+      ∙ ap Some (sym same)
+
+-- ---- percent_encode
+
+pub percent-percent_encode-returns {𝓁} : needs.percent-percent_encode-returns-goal {𝓁}
+percent-percent_encode-returns known =
+    let text = known.args.text.now in
+    let out = known.loop-byte.out in
+    let done : out ≡ encode text = grind (known.loop-byte.invariant, known.next.ensures.value, known.in-None.is, append-nil) in
+    elim known.match-from_utf8.branch [
+      | inl way ↦ grind_qf (way.value-2-is, way.in-Ok.is, known.from_utf8.ensures.value, done)
+      | inr way ↦
+          let bytes = bytes-of text (λ i x found. known.as_bytes.range-items i x (rw known.as_bytes.ensures.same found)) in
+          let utf8 = ascii-utf8 out (rw done (ascii-encode text bytes)) in
+          absurd (grind_qf (way.in-Err.is, known.from_utf8.ensures.value, utf8))
+    ]
+
+-- ---- round_trip
+
+pub percent-round_trip-returns {𝓁} : needs.percent-round_trip-returns-goal {𝓁}
+percent-round_trip-returns known =
+    let text = known.args.text.now in
+    let plus = known.args.plus_is_space in
+    let same : known.as_bytes-_bytes.result.now ≡ text = known.as_bytes-_bytes.ensures.same in
+    let bytes = bytes-of text (λ i x found. known.as_bytes-_bytes.range-items i x (rw same found)) in
+    let encoded : known.deref.result.now ≡ encode text = known.deref.ensures.value ∙ known.percent_encode.ensures.value in
+    let back : decode plus known.deref.result.now ≡ Some text = ap (decode plus) encoded ∙ round-trip plus text bytes in
+    known.percent_decode.ensures.complete text back known.as_bytes-_bytes.ensures.is_utf8

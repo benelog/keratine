@@ -12,11 +12,14 @@
 //! A panic in Rattle aborts the whole process, since nothing unwinds. So every method that can fail on a request's
 //! input returns a `Result` instead of panicking, and a handler passes failures on with `?`.
 
+#![targets("x86_64-linux")]
+
 mod app;
 mod date;
 mod error;
 mod headers;
 mod method;
+mod percent;
 mod request;
 mod response;
 mod router;
@@ -33,7 +36,8 @@ pub use request::Request;
 pub use response::{Cookie, Response, SameSite};
 pub use server::{Server, ServerConfig};
 pub use status::Status;
-pub use url::{percent_decode, percent_encode, parse_query};
+pub use percent::{percent_decode, percent_encode};
+pub use url::parse_query;
 
 #[cfg(test)]
 mod tests;
