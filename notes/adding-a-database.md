@@ -216,4 +216,4 @@ Move it to `.rt` once the driver works, and read Rattle's own skill before writi
 - `README.md`: the module table, "Using Keratine in your project", "A database", and the Status table, with what was proved and which live runs passed.
 - `AGENTS.md`: the line under "Design Principles" that names the drivers, and the `live_check` command under "Building".
 - `notes/decisions.md`: the road taken in "First decision", and anything that differs from the three drivers.
-- `example-todo/src/todo.rs`: the table's definition for the new database, and `example-todo/BUILD.bazel` and `src/main.rs`: the driver in `Drivers`.
+- `example-todo/src/repository.rs`: the table's definition for the new database, and `example-todo/BUILD.bazel` and `src/main.rs`: the driver in `Drivers`.
