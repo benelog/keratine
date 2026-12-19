@@ -50,8 +50,9 @@ A kept-alive connection holds its worker until it idles out, so `workers` bounds
 
 The parser refuses anything that two HTTP implementations could read two ways, since that is how requests are smuggled past a proxy: `Content-Length` with `Transfer-Encoding`, conflicting lengths, whitespace before a header's colon, folded lines, and a missing `Host` in HTTP/1.1.
 
-## TLS, planned as `kera-tls`
+## TLS, planned as `kera-tls` and the crates below it
 
-A TLS 1.3 client, for MySQL on an untrusted network and for outgoing HTTPS, in its own crate.
-It needs X25519, AES-128-GCM or ChaCha20-Poly1305, HKDF over the SHA-256 in `kera-sha`, and certificate chain validation with RSA-PSS and ECDSA P-256 signatures.
-It is the largest piece by far, so it waits until everything else works.
+A TLS 1.3 client, for MySQL on an untrusted network and for outgoing HTTPS.
+Its primitives are crates of their own, so that a program takes only what it needs: AEAD ciphers in `kera-aead`, X25519 and ECDSA P-256 in `kera-ecc`, certificates in `kera-x509`, HKDF in `kera-sha`, and signature verification in `kera-rsa`.
+The ciphers and X25519 handle secrets, so they have to run in constant time, which Rattle can't prove; that is a tested goal, not a claim.
+Issue #8 has the plan.
