@@ -3,7 +3,7 @@
 use kera_aead::{Aes128Gcm, Aes256Gcm, ChaCha20Poly1305};
 
 use crate::error::{TlsError, BAD_RECORD_MAC};
-use crate::schedule::{expand_label, Hash};
+use crate::schedule::{expand_label, Hash, Secret};
 
 /// The TLS 1.3 cipher suites that this client offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,20 +77,27 @@ pub(crate) struct Protection {
     sequence: u64,
 }
 
+/// The AEAD wipes its own key; the IV goes with it.
+impl Drop for Protection {
+    fn drop(&mut self) {
+        kera_wipe::wipe(&mut self.iv);
+    }
+}
+
 impl Protection {
     /// The key and IV that a traffic secret gives (RFC 8446, 7.3).
     pub(crate) fn new(suite: CipherSuite, secret: &[u8]) -> Result<Protection, TlsError> {
         let hash = suite.hash();
-        let key = expand_label(hash, secret, b"key", &[], suite.key_length())?;
-        let iv_bytes = expand_label(hash, secret, b"iv", &[], 12)?;
+        let key = Secret::new(expand_label(hash, secret, b"key", &[], suite.key_length())?);
+        let iv_bytes = Secret::new(expand_label(hash, secret, b"iv", &[], 12)?);
         let bad_key = |_| TlsError::internal("a traffic key has the wrong length");
         let aead = match suite {
-            CipherSuite::Aes128GcmSha256 => Aead::Aes128(Aes128Gcm::from_slice(&key).map_err(bad_key)?),
-            CipherSuite::Aes256GcmSha384 => Aead::Aes256(Aes256Gcm::from_slice(&key).map_err(bad_key)?),
-            CipherSuite::ChaCha20Poly1305Sha256 => Aead::ChaCha(ChaCha20Poly1305::from_slice(&key).map_err(bad_key)?),
+            CipherSuite::Aes128GcmSha256 => Aead::Aes128(Aes128Gcm::from_slice(key.bytes()).map_err(bad_key)?),
+            CipherSuite::Aes256GcmSha384 => Aead::Aes256(Aes256Gcm::from_slice(key.bytes()).map_err(bad_key)?),
+            CipherSuite::ChaCha20Poly1305Sha256 => Aead::ChaCha(ChaCha20Poly1305::from_slice(key.bytes()).map_err(bad_key)?),
         };
         let mut iv = [0u8; 12];
-        iv.copy_from_slice(&iv_bytes);
+        iv.copy_from_slice(iv_bytes.bytes());
         Ok(Protection { aead, iv, sequence: 0 })
     }
 

@@ -272,6 +272,24 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **Constant arithmetic inside a function isn't folded.**
   `4 * (MASK_51 - 18)` in a loop body compiled to a run-time `mul` and an overflow branch; put such values in a `const`.
 - Rattle doesn't prove timing, so check the inner loops' machine code (`objdump`) and say in the crate's docs that constant time is tested, not proved.
+  `tools/constant-time.sh` lists the jumps, calls and indices of every function that touches a secret; `tools/README.md` says how to read it.
+- **A wipe needs `kera-wipe`.**
+  A loop of zero stores before a value dies is a dead store that an optimizer may drop; `kera_wipe::wipe` stores in a function that is never inlined, and its call stays.
+
+### An `asm fn`
+
+These came from a wipe written as an `asm fn`, which proved and worked, and was then given up for the first reason below.
+
+- **A proved program with foreign code can't have one.**
+  `example-todo`, which links SQLite, failed its verdict with "a proved program with foreign code can't have `kera_wipe::wipe`, since it is an `asm fn`", so a library that a C-linking program may use can't use an `asm fn` anywhere.
+- **`tests/programs/assembly` is the template.**
+  The wipe copied its proof of a loop over a slice (`Progress`, a lemma that calls itself on a smaller count, `fills`, `tabulated`) and changed only what the loop stores.
+- **The proof `NAME-asm-by_hand` takes one more argument than the parameters and their `AreValid`,** for the `requires`, even when there is none: `wipe-asm-by_hand _ bytes _ _ = …`.
+- **A proof for every element size meets products that `omega` can't see into.**
+  It takes `bytes size * i` for a number of its own, so hand it `mul_comm`, `mul-le-mul_left` and `mul-suc` of `native.Nat` as facts, or call `grind` with them, which tries each `Size`; `bytes size / bytes size ≡ 1` is a lemma by cases on `Size`.
+- **A `×` of several facts projects flat:** in `a × b × c × d`, `c` is `.2`.
+- **The reference is ordinary code,** and its loop needs an invariant and a measure in `proofs/Invariants.antt`; the code's proof doesn't help it.
+- In the binary, the function calls `NAME::asm-code`, which is the machine code as written.
 
 ## Before you call it done
 

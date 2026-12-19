@@ -37,11 +37,14 @@ pub fn hkdf_sha256_expand(prk: &[u8], info: &[u8], length: usize) -> Result<Vec<
         mac.update(&previous);
         mac.update(info);
         mac.update(&[counter]);
-        let block = mac.finish();
+        let mut block = mac.finish();
         out.extend_from_slice(&block);
+        kera_wipe::wipe(&mut previous);
         previous = block.to_vec();
+        kera_wipe::wipe(&mut block);
         counter = counter.wrapping_add(1);
     }
+    kera_wipe::wipe(&mut previous);
     out.truncate(length);
     Ok(out)
 }
@@ -66,11 +69,14 @@ pub fn hkdf_sha384_expand(prk: &[u8], info: &[u8], length: usize) -> Result<Vec<
         mac.update(&previous);
         mac.update(info);
         mac.update(&[counter]);
-        let block = mac.finish();
+        let mut block = mac.finish();
         out.extend_from_slice(&block);
+        kera_wipe::wipe(&mut previous);
         previous = block.to_vec();
+        kera_wipe::wipe(&mut block);
         counter = counter.wrapping_add(1);
     }
+    kera_wipe::wipe(&mut previous);
     out.truncate(length);
     Ok(out)
 }

@@ -5,8 +5,12 @@
 //! SHA-384 and HKDF are what TLS 1.3's key schedule needs.
 //!
 //! The hashes have no branch and no memory index that depends on the data, so HMAC and HKDF over a secret key run in
-//! time that depends only on the lengths. That is how the code is written, and the disassembly of the compression
-//! functions shows conditional jumps only on loop counters and indices; nothing proves it.
+//! time that depends only on the lengths. That is how the code is written, and the disassembly of the hashes, HMAC
+//! and HKDF shows conditional jumps only on loop counters, public indices and lengths; nothing proves it, and
+//! `tools/constant-time.sh` lists what to read again after a compiler change.
+//!
+//! A hasher's state and block buffer, HMAC's pads and HKDF's intermediate blocks are wiped with `kera_wipe` when they
+//! are dropped, since after an HMAC key's pad the state is as good as the key.
 
 mod blocks;
 mod hkdf;

@@ -2,7 +2,8 @@
 //!
 //! The S-box is computed, not looked up: the inverse in GF(2^8) is x^254, found by multiplications that use masks
 //! in place of branches, on eight bytes at a time packed into a `u64`, then the affine map. So no branch and no
-//! memory index depends on the key or the data. It is slower than tables, and that is the price.
+//! memory index depends on the key or the data. It is slow, so it serves only the key expansion and the tests, as the
+//! reference for `bitsliced`, which encrypts GCM's blocks.
 
 /// The low seven bits of each byte of a `u64`.
 const LOW_SEVEN: u64 = 0x7f7f_7f7f_7f7f_7f7f;
@@ -113,6 +114,15 @@ pub(crate) struct Aes {
     rounds: usize,
 }
 
+/// The round keys give the key back, so they are wiped when the key goes.
+impl Drop for Aes {
+    fn drop(&mut self) {
+        for key in self.round_keys.iter_mut() {
+            kera_wipe::wipe(key);
+        }
+    }
+}
+
 impl Aes {
     pub(crate) fn new_128(key: &[u8; 16]) -> Aes {
         Aes::expand(key, 4, 10)
@@ -149,7 +159,18 @@ impl Aes {
                 round_keys[round][4 * word..4 * word + 4].copy_from_slice(&w[4 * round + word]);
             }
         }
+        for word in w.iter_mut() {
+            kera_wipe::wipe(word);
+        }
         Aes { round_keys, rounds }
+    }
+
+    pub(crate) fn rounds(&self) -> usize {
+        self.rounds
+    }
+
+    pub(crate) fn round_key(&self, round: usize) -> &[u8; 16] {
+        &self.round_keys[round]
     }
 
     pub(crate) fn encrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
