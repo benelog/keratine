@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use kera_json::Json;
 
-use crate::observe::{Outcome, RequestObserver};
+use crate::observe::{Outcome, Refused, RequestObserver};
 use crate::router::{split_path, Lookup, PathPattern, Router};
 use crate::server::{self, Server, ServerConfig};
 use crate::{HttpError, Method, Request, Response, Status};
@@ -206,6 +206,13 @@ impl App {
             eprintln!("{} {} {} {}.{:03}ms", request.method(), request.path(), response.status().code(), micros / 1000, micros % 1000);
         }
         response
+    }
+
+    /// Tells the observers of a request that the server refused before it reached `handle`.
+    pub(crate) fn report_refused(&self, refused: &Refused<'_>) {
+        for observer in &self.observers {
+            observer.refused(refused);
+        }
     }
 
     fn dispatch(&self, request: &mut Request) -> Dispatched<'_> {

@@ -150,6 +150,10 @@ Each offers an observer trait instead, `RequestObserver` with `App::observe` and
   Ids are hex, as OTLP's JSON form says, and 64-bit numbers are strings, as protobuf's JSON mapping says.
 - **Ids come from SplitMix64.**
   A trace id names a trace and guards nothing, so it needs to be unlikely to collide, not unpredictable; one seed from `/dev/urandom` and an atomic counter make ids without a system call or a lock.
+- **A refused request is observed too.**
+  A request that the server answers before it is whole, a 400, 408, 413, 431 or 501, never reaches `App::handle`, so the server tells the observers itself, through `RequestObserver::refused`, before it sends the error.
+  It carries the method and target when the head was read, and `keratine-otel` makes it a server span of its own trace, named `HTTP` with the method `_OTHER` when the head couldn't be read.
+  A connection that closes between requests, or idles out, is not a request and is not reported.
 - **Sampling follows the caller.**
   A request whose `traceparent` says unsampled sends nothing, and every other request is traced, which is right for development; a ratio sampler can come when a production deployment needs one.
 - **Configuration is OpenTelemetry's.**
@@ -164,7 +168,6 @@ A scratch program that ran one `SELECT` 20 times a request was named by `finding
 
 Not yet: metrics and logs.
 A request count and a latency histogram can be made from the spans by the viewer, and Keratine has no log facade to hook, only `eprintln!`.
-Requests that the server refuses before they are whole, a 400 or a 408, reach no observer, since `App::handle` never sees them.
 
 ## What is proved about HTTP
 

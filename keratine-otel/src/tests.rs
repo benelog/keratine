@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kera_otlp::{ExporterConfig, Sink};
-use keratine::{App, HttpError, Json, Method, Request, Response};
+use keratine::{App, HttpError, Json, Method, Refused, Request, RequestObserver, Response, Status};
 use keratine_db::{params, Connect, Connection, Database, DbError, DbTarget, ErrorKind, Executed, PoolConfig, Row, Value};
 
 use crate::sql::summarize;
@@ -229,4 +229,32 @@ fn summarizes_statements() {
         assert_eq!(got_table.as_deref(), table, "{}", sql);
     }
     assert_eq!(summarize("SELECT * FROM (SELECT 1)").1, None);
+}
+
+#[test]
+fn a_refused_request_is_a_span_of_its_own() {
+    let (_app, otel, keeper) = setup();
+    let elapsed = Duration::from_millis(3);
+    otel.refused(&Refused { status: Status::PAYLOAD_TOO_LARGE, method: Some(Method::Post), target: Some("/orders?draft=1"), peer: "127.0.0.1:5000", elapsed });
+    otel.refused(&Refused { status: Status::NOT_IMPLEMENTED, method: None, target: None, peer: "[::1]:5000", elapsed });
+    let spans = spans(&otel, &keeper);
+    assert_eq!(spans.len(), 2);
+    let large = &spans[0];
+    assert_eq!(large.str_field("name").unwrap(), "POST");
+    assert_eq!(large.i64_field("kind").unwrap(), 2);
+    assert_eq!(text(large, "http.request.method"), "POST");
+    assert_eq!(text(large, "url.path"), "/orders");
+    assert_eq!(text(large, "url.query"), "draft=1");
+    assert_eq!(text(large, "http.response.status_code"), "413");
+    assert_eq!(text(large, "client.address"), "127.0.0.1");
+    assert!(large.get("status").is_none());
+    let start: u64 = large.str_field("startTimeUnixNano").unwrap().parse().unwrap();
+    let end: u64 = large.str_field("endTimeUnixNano").unwrap().parse().unwrap();
+    assert_eq!(end - start, 3_000_000);
+    let unknown = &spans[1];
+    assert_eq!(unknown.str_field("name").unwrap(), "HTTP");
+    assert_eq!(text(unknown, "http.request.method"), "_OTHER");
+    assert_eq!(text(unknown, "client.address"), "::1");
+    assert_eq!(text(unknown, "error.type"), "501");
+    assert_eq!(unknown.get("status").unwrap().i64_field("code").unwrap(), 2);
 }

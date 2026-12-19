@@ -38,7 +38,7 @@ pub use error::HttpError;
 pub use headers::Headers;
 pub use kera_json::{FromJson, Json, JsonError, ToJson};
 pub use method::Method;
-pub use observe::{Outcome, RequestObserver};
+pub use observe::{Outcome, Refused, RequestObserver};
 pub use request::Request;
 pub use response::{Cookie, Response, SameSite};
 pub use server::{Server, ServerConfig};

@@ -23,7 +23,7 @@ use crate::date::http_date_now;
 use crate::head::{self, Refusal};
 use crate::poll::{Interest, Poll, Signal};
 use crate::wire::{self, Chunk, Inbox};
-use crate::{App, Method, Request, Response, Status};
+use crate::{App, Method, Refused, Request, Response, Status};
 
 /// Limits and sizes for the server.
 #[derive(Clone, Debug)]
@@ -105,6 +105,8 @@ struct Conn {
     phase: Phase,
     /// When the head or the body now arriving has to be in.
     deadline: Instant,
+    /// When the server began to wait for the request now arriving, for observers of one that it refuses.
+    started: Instant,
     /// Whether its socket is in the `epoll` set yet.
     is_watched: bool,
 }
@@ -233,7 +235,8 @@ fn accept_some(shared: &Shared, config: &ServerConfig) -> bool {
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_write_timeout(Some(config.write_timeout));
                 let deadline = Instant::now() + config.head_timeout;
-                park(shared, Conn { stream, peer, inbox: Inbox::new(), phase: Phase::Head, deadline, is_watched: false });
+                let started = Instant::now();
+                park(shared, Conn { stream, peer, inbox: Inbox::new(), phase: Phase::Head, deadline, started, is_watched: false });
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -329,7 +332,11 @@ fn expire(shared: &Shared, now: Instant) {
     for mut conn in late {
         let has_begun = matches!(conn.phase, Phase::Body(..)) || conn.inbox.len() > 0;
         if has_begun {
-            refuse(&mut conn.stream, Failure::TimedOut);
+            let asked = match &conn.phase {
+                Phase::Body(head, _) => Some(Asked::of(head)),
+                Phase::Head => None,
+            };
+            refuse(shared, &mut conn, Failure::TimedOut, asked);
         }
     }
 }
@@ -362,7 +369,7 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
         // A peer that has gone can't finish its request; it is closed without a word.
         Step::Wait if has_ended => {}
         Step::Wait => park(shared, conn),
-        Step::Refuse(failure) => refuse(&mut conn.stream, failure),
+        Step::Refuse(failure, asked) => refuse(shared, &mut conn, failure, asked),
     }
 }
 
@@ -407,14 +414,15 @@ fn serve(shared: &Shared, mut conn: Conn, mut head: Head, mut body: Vec<u8>) {
             return;
         }
         let wait = if conn.inbox.len() == 0 { config.idle_timeout + config.head_timeout } else { config.head_timeout };
-        conn.deadline = Instant::now() + wait;
+        conn.started = Instant::now();
+        conn.deadline = conn.started + wait;
         match advance(&mut conn, config) {
             Step::Ready(next_head, next_body) => {
                 head = next_head;
                 body = next_body;
             }
             Step::Wait => return park(shared, conn),
-            Step::Refuse(failure) => return refuse(&mut conn.stream, failure),
+            Step::Refuse(failure, asked) => return refuse(shared, &mut conn, failure, asked),
         }
     }
 }
@@ -435,7 +443,20 @@ enum Step {
     Ready(Head, Vec<u8>),
     /// More bytes are needed.
     Wait,
-    Refuse(Failure),
+    /// A request that can't be served, with what it asked for if its head was read.
+    Refuse(Failure, Option<Asked>),
+}
+
+/// The method and target of a request that is refused after its head was read.
+struct Asked {
+    method: Method,
+    target: String,
+}
+
+impl Asked {
+    fn of(head: &Head) -> Asked {
+        Asked { method: head.method, target: head.target.clone() }
+    }
 }
 
 struct Head {
@@ -455,20 +476,20 @@ fn advance(conn: &mut Conn, config: &ServerConfig) -> Step {
         conn.inbox.skip_blank_lines();
         let Some(raw_head) = conn.inbox.take_head() else {
             if conn.inbox.len() > config.max_head_bytes {
-                return Step::Refuse(Failure::Answer(Status::REQUEST_HEADER_FIELDS_TOO_LARGE));
+                return Step::Refuse(Failure::Answer(Status::REQUEST_HEADER_FIELDS_TOO_LARGE), None);
             }
             return Step::Wait;
         };
         let head = match parse_head(&raw_head) {
             Ok(head) => head,
-            Err(failure) => return Step::Refuse(failure),
+            Err(failure) => return Step::Refuse(failure, None),
         };
         if !head.is_chunked && head.content_length.unwrap_or(0) > config.max_body_bytes {
-            return Step::Refuse(Failure::Answer(Status::PAYLOAD_TOO_LARGE));
+            return Step::Refuse(Failure::Answer(Status::PAYLOAD_TOO_LARGE), Some(Asked::of(&head)));
         }
         let has_body = head.is_chunked || head.content_length.unwrap_or(0) > 0;
         if has_body && head.expects_continue && conn.inbox.len() == 0 && !send_continue(&mut conn.stream) {
-            return Step::Refuse(Failure::Closed);
+            return Step::Refuse(Failure::Closed, None);
         }
         conn.deadline = Instant::now() + config.body_timeout;
         conn.phase = Phase::Body(head, Vec::new());
@@ -479,8 +500,8 @@ fn advance(conn: &mut Conn, config: &ServerConfig) -> Step {
             match conn.inbox.take_chunk(&mut body, config.max_body_bytes) {
                 Chunk::Data => {}
                 Chunk::Last => return Step::Ready(head, body),
-                Chunk::Bad => return Step::Refuse(Failure::Answer(Status::BAD_REQUEST)),
-                Chunk::TooLarge => return Step::Refuse(Failure::Answer(Status::PAYLOAD_TOO_LARGE)),
+                Chunk::Bad => return Step::Refuse(Failure::Answer(Status::BAD_REQUEST), Some(Asked::of(&head))),
+                Chunk::TooLarge => return Step::Refuse(Failure::Answer(Status::PAYLOAD_TOO_LARGE), Some(Asked::of(&head))),
                 Chunk::More => break,
             }
         }
@@ -504,18 +525,27 @@ fn send_continue(stream: &mut TcpStream) -> bool {
     }
 }
 
-/// Answers a request that can't be served, without waiting for the client, and closes the connection.
-fn refuse(stream: &mut TcpStream, failure: Failure) {
+/// Answers a request that can't be served, without waiting for the client, and closes the connection. The app's
+/// observers hear of it first, so that what the client sees next is already observed.
+fn refuse(shared: &Shared, conn: &mut Conn, failure: Failure, asked: Option<Asked>) {
     let status = match failure {
         Failure::Answer(status) => Some(status),
         Failure::TimedOut => Some(Status::REQUEST_TIMEOUT),
         Failure::Closed => None,
     };
     if let Some(status) = status {
+        let peer = conn.peer.to_string();
+        shared.app.report_refused(&Refused {
+            status,
+            method: asked.as_ref().map(|asked: &Asked| asked.method),
+            target: asked.as_ref().map(|asked: &Asked| asked.target.as_str()),
+            peer: &peer,
+            elapsed: conn.started.elapsed(),
+        });
         let response = Response::text(status.reason()).with_status(status);
-        let _ = write_response(stream, response, false, false, false, false);
+        let _ = write_response(&mut conn.stream, response, false, false, false, false);
     }
-    let _ = stream.shutdown(Shutdown::Both);
+    let _ = conn.stream.shutdown(Shutdown::Both);
 }
 
 fn is_token_byte(byte: u8) -> bool {

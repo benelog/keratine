@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::{HttpError, Request, Response};
+use crate::{HttpError, Method, Request, Response, Status};
 
 /// What a `RequestObserver` learns of a request once its response is final.
 pub struct Outcome<'a> {
@@ -15,12 +15,29 @@ pub struct Outcome<'a> {
     pub elapsed: Duration,
 }
 
+/// A request that the server answered with an error before it was whole, so that `App::handle` never ran: a head it
+/// couldn't parse (400), a head or a body too large (431, 413), a method it doesn't know (501), or a client too slow
+/// to send it all (408).
+pub struct Refused<'a> {
+    /// The status that the server answered with.
+    pub status: Status,
+    /// The request's method and target, as it sent them, if its head was read; `None` if the head was what failed.
+    pub method: Option<Method>,
+    pub target: Option<&'a str>,
+    /// The peer's address, as `Request::remote_addr` gives it.
+    pub peer: &'a str,
+    /// The time from when the server began to wait for the request's head, which on a kept-alive connection
+    /// includes the wait for the client to start it.
+    pub elapsed: Duration,
+}
+
 /// Sees each request that `App::handle` runs, as a tracer or a metrics counter does, without changing it.
 ///
 /// Both calls come on the thread that runs the request, and nothing else runs on that thread between them, so an
 /// observer may keep what it needs for the request in a thread-local: the handler and the database calls it makes
 /// run there too.
-/// A request that the server refuses before it is whole, with a 400 or a 408, reaches no observer.
+/// A request that the server refuses before it is whole comes to `refused` instead, once, before the error is sent.
+/// A connection that closes between requests, or idles out, is no request, and comes to no observer.
 ///
 /// An observer must not panic: a panic aborts the server, with every request in flight.
 pub trait RequestObserver: Send + Sync {
@@ -29,4 +46,7 @@ pub trait RequestObserver: Send + Sync {
 
     /// Called after the `after` filters.
     fn finished(&self, request: &Request, outcome: &Outcome<'_>);
+
+    /// Called for a request that the server refused before it was whole; `started` and `finished` are not.
+    fn refused(&self, _refused: &Refused<'_>) {}
 }

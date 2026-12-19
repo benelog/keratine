@@ -140,6 +140,15 @@ impl RequestObserver for Watcher {
         };
         self.seen.lock().unwrap().push(format!("finished {} {} {}", outcome.response.status().code(), route, error));
     }
+
+    fn refused(&self, refused: &Refused<'_>) {
+        let method = match refused.method {
+            Some(method) => method.as_str().to_string(),
+            None => "-".to_string(),
+        };
+        let peer_is_local = refused.peer.starts_with("127.0.0.1:");
+        self.seen.lock().unwrap().push(format!("refused {} {} {} {}", refused.status.code(), method, refused.target.unwrap_or("-"), peer_is_local));
+    }
 }
 
 #[test]
@@ -431,4 +440,50 @@ fn waiting_clients_hold_no_worker() {
     assert!(reply.ends_with("Hello, again"), "{}", reply);
 
     server.stop();
+}
+
+#[test]
+fn observers_see_what_the_server_refuses() {
+    let watcher = Watcher { seen: Arc::new(Mutex::new(Vec::new())) };
+    let mut app = hello_app();
+    let quick = Duration::from_millis(300);
+    app.config(ServerConfig {
+        workers: 2,
+        max_head_bytes: 512,
+        max_body_bytes: 16,
+        head_timeout: quick,
+        body_timeout: quick,
+        idle_timeout: quick,
+        ..ServerConfig::default()
+    });
+    app.observe(watcher.clone());
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let port = server.port();
+
+    assert!(exchange(port, "nonsense\r\n\r\n").starts_with("HTTP/1.1 400 "));
+    // A head past the limit that hasn't ended yet.
+    let long = format!("GET /hello/a HTTP/1.1\r\nHost: x\r\nX-Long: {}", "a".repeat(1000));
+    let answer = exchange(port, &long);
+    assert!(answer.starts_with("HTTP/1.1 431 "), "{}", answer);
+    let large = "POST /todos?draft=1 HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n";
+    assert!(exchange(port, large).starts_with("HTTP/1.1 413 "));
+    assert!(exchange(port, "GET /hello/a HTTP/1.1\r\nHost: x\r\n").starts_with("HTTP/1.1 408 "));
+    // A kept-alive connection that goes quiet after a request is no refusal.
+    let served = exchange(port, "GET /hello/a HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(served.starts_with("HTTP/1.1 200 "));
+    server.stop();
+
+    let seen = watcher.seen.lock().unwrap().clone();
+    let expected: Vec<String> = [
+        "refused 400 - - true",
+        "refused 431 - - true",
+        "refused 413 POST /todos?draft=1 true",
+        "refused 408 - - true",
+        "started GET /hello/a",
+        "finished 200 /hello/{name} -",
+    ]
+    .iter()
+    .map(|line: &&str| line.to_string())
+    .collect();
+    assert_eq!(seen, expected);
 }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kera_otlp::{now_nanos, Endpoint, Exporter, ExporterConfig, HttpSink, IdSource, Resource, Scope, Sink, Span, SpanContext, SpanId, SpanKind};
-use keratine::{Outcome, Request, RequestObserver};
+use keratine::{Outcome, Refused, Request, RequestObserver};
 use keratine_db::{StatementEvent, StatementKind, StatementObserver};
 
 use crate::sql::summarize;
@@ -209,6 +209,39 @@ impl RequestObserver for Otel {
                 None => status.reason().to_string(),
             };
             span.fail("HttpError", &message);
+        }
+        self.export(span);
+    }
+
+    /// A request that the server refused before it was whole is a trace of its own: its `traceparent`, if it had
+    /// one, was never read. It is named after its method, or `HTTP` if its head couldn't be read, and its method is
+    /// `_OTHER` then, as the conventions say of a method that isn't known.
+    fn refused(&self, refused: &Refused<'_>) {
+        let end = now_nanos();
+        let start = end.saturating_sub(nanos(refused.elapsed));
+        let context = SpanContext { trace_id: self.inner.ids.trace_id(), span_id: self.inner.ids.span_id(), sampled: true };
+        let (name, method) = match refused.method {
+            Some(method) => (method.as_str(), method.as_str()),
+            None => ("HTTP", "_OTHER"),
+        };
+        let mut span = Span::new(context, None, name, SpanKind::Server, start, end);
+        span.set("http.request.method", method).set("url.scheme", "http");
+        if let Some(target) = refused.target {
+            let (path, query) = match target.split_once('?') {
+                Some((path, query)) => (path, query),
+                None => (target, ""),
+            };
+            span.set("url.path", path);
+            if !query.is_empty() {
+                span.set("url.query", query);
+            }
+        }
+        span.set("http.response.status_code", refused.status.code());
+        span.set("client.address", peer_address(refused.peer));
+        if refused.status.is_server_error() {
+            let code = refused.status.code().to_string();
+            span.set("error.type", code.as_str());
+            span.fail("HttpError", refused.status.reason());
         }
         self.export(span);
     }
