@@ -175,6 +175,8 @@ if let Some(otel) = &otel {
 The spans follow OpenTelemetry's semantic conventions for HTTP servers and databases, carry the SQL with its `?` placeholders but never the parameters, and leave on a thread of their own in batches, as OTLP/HTTP in JSON.
 A request with a `traceparent` header joins its caller's trace, and `Otel::traceparent()` gives the header for a call that the handler makes.
 
+An `https://` endpoint is reached over TLS 1.3 with `kera-tls`, trusting the system's bundle, or the PEM file that `OTEL_EXPORTER_OTLP_CERTIFICATE` names.
+
 To see them on a developer's machine, run [Spider Sense](https://spider-sense.benelog.net) standalone, which is a collector and a UI in one jar, and point the example at it:
 
 ```sh

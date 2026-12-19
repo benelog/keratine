@@ -26,12 +26,14 @@ pub struct OtelConfig {
     /// `service.name`, which a viewer groups spans by.
     pub service_name: String,
     pub endpoint: Endpoint,
+    /// For an `https://` endpoint, the PEM file of the certificates to trust in place of the system's bundle.
+    pub ca_file: Option<String>,
     pub exporter: ExporterConfig,
 }
 
 impl OtelConfig {
     pub fn new(service_name: &str, endpoint: Endpoint) -> OtelConfig {
-        OtelConfig { service_name: service_name.to_string(), endpoint, exporter: ExporterConfig::default() }
+        OtelConfig { service_name: service_name.to_string(), endpoint, ca_file: None, exporter: ExporterConfig::default() }
     }
 }
 
@@ -55,7 +57,10 @@ const VERSION: &str = "0.1.0";
 impl Otel {
     /// Sends to the OTLP/HTTP endpoint in `config`.
     pub fn start(config: OtelConfig) -> Otel {
-        let sink = HttpSink::new(config.endpoint.clone());
+        let mut sink = HttpSink::new(config.endpoint.clone());
+        if let Some(path) = &config.ca_file {
+            sink = sink.ca_file(path);
+        }
         Otel::with_sink(&config.service_name, sink, config.exporter)
     }
 
@@ -69,7 +74,8 @@ impl Otel {
     ///
     /// `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or else `OTEL_EXPORTER_OTLP_ENDPOINT` with `/v1/traces` added, says where
     /// to send them; with neither, or with `OTEL_SDK_DISABLED=true`, this is `Ok(None)`. `OTEL_SERVICE_NAME` names the
-    /// service, and `default_service` is the name without it.
+    /// service, and `default_service` is the name without it. For an `https://` endpoint,
+    /// `OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE` or `OTEL_EXPORTER_OTLP_CERTIFICATE` names the certificates to trust.
     pub fn config_from_env(default_service: &str) -> Result<Option<OtelConfig>, String> {
         let read = |name: &str| -> Option<String> {
             match std::env::var(name) {
@@ -86,7 +92,9 @@ impl Otel {
             (None, None) => return Ok(None),
         };
         let service = read("OTEL_SERVICE_NAME").unwrap_or_else(|| default_service.to_string());
-        Ok(Some(OtelConfig::new(&service, endpoint)))
+        let mut config = OtelConfig::new(&service, endpoint);
+        config.ca_file = read("OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE").or_else(|| read("OTEL_EXPORTER_OTLP_CERTIFICATE"));
+        Ok(Some(config))
     }
 
     /// `start` over `config_from_env`.
