@@ -1,0 +1,219 @@
+# Adding a database
+
+This note is for whoever adds a fourth database to Keratine, such as Oracle, SQL Server or DB2.
+It says what a driver is, what each method has to do so that an application moves to the new database by changing its URL alone, and what the SQLite, MySQL and PostgreSQL drivers already decided, so that a new one doesn't decide it again differently.
+Oracle is the running example, since it is the database most often asked for and differs from the other three in the most places.
+
+`notes/decisions.md` has the reasons behind the three drivers; this note is the checklist that follows from them.
+
+## What a driver is
+
+A driver is a crate of its own, `keratine-<database>`, whose crate name is `keratine_<database>`, as `keratine-oracle` and `keratine_oracle`.
+It depends on `keratine-db` and on `kera-*` crates, never on `keratine-core`, and nothing in `keratine-db` knows it exists.
+It implements three traits of `keratine_db`:
+
+| Trait | What implements it | What it does |
+|---|---|---|
+| `Connection` | `OracleConnection` | Runs statements on one open connection |
+| `Connect` | `OracleOptions` | Opens connections for a pool, and names what they are to |
+| `Driver` | `OracleDriver` | Reads a URL of its schemes into an `OracleOptions` |
+
+An application then adds it beside the others, and changes nothing else:
+
+```rust
+let drivers = Drivers::new().with(SqliteDriver).with(MySqlDriver).with(PostgresDriver).with(OracleDriver);
+let db = drivers.open(&url, PoolConfig::default())?;   // oracle://user:password@db.local:1521/FREEPDB1
+```
+
+The crate's layout follows `keratine-postgres`:
+
+```text
+keratine-oracle/
+  BUILD.bazel        rattle_library, rattle_test, and rattle_binary for live_check
+  README.md          the live runs that passed, with the commands that start each server
+  live/main.rs       live_check: the driver against a real server
+  src/lib.rs         what it supports, in the crate's doc comment
+  src/options.rs     OracleOptions, from_url, Connect, and OracleDriver
+  src/connection.rs  OracleConnection and its Connection impl
+  src/sql.rs         placeholders, and the other text the driver reads or writes
+  src/tests.rs       unit tests
+```
+
+## First decision: the protocol in Rattle, or a C library
+
+The three drivers took two roads, and `notes/decisions.md` ("SQLite through C, MySQL in Rattle", "PostgreSQL in Rattle") explains each.
+
+- **The protocol in Rattle,** as MySQL and PostgreSQL: the code that reads what the server sends is inside what Rattle proves, the binary needs no foreign code, and its verdict assumes nothing.
+  This is the default, and a protocol whose client side is small and documented should take it.
+- **A C library through a shim,** as SQLite: only when there is no protocol, or writing it is out of proportion.
+  A new dependency on C needs its reason in `notes/decisions.md`, and every program that links the driver names it in `axioms` and its C library in `cc_deps`, as `example-todo` does for SQLite.
+
+For Oracle the choice is hard either way:
+
+- Oracle's wire protocol (TNS, with TTC on top) is not publicly specified.
+  Open-source clients that speak it without Oracle's libraries exist, and are the reference for one in Rattle: python-oracledb's thin mode, node-oracledb's thin mode, and go-ora.
+  Their login alone (O5LOGON, with the verifier types of 11g and 12c, which use PBKDF2 that `kera-sha` already has) is more work than MySQL's whole driver, and a server's upgrade can change what it sends.
+- ODPI-C, Oracle's open-source C layer, would make the Rattle side as thin as SQLite's, but it loads Oracle Instant Client at run time, a closed binary that can't be built from source as SQLite's amalgamation is.
+  The verdict would then assume all of Instant Client, and every machine that runs the program needs it installed.
+
+Write down which was chosen and why in `notes/decisions.md` before the code, as "SQLite through C, MySQL in Rattle" does.
+If it is C, keep to the shim's rules in `AGENTS.md`: handles as integers, text as slices, no raw pointer on the Rattle side, and one module (`ffi.rs`) that holds every foreign function.
+
+## The contract of each method
+
+Each rule below is what the three drivers already do; a driver that breaks one makes an application's code depend on the database again.
+
+### Placeholders: `?` everywhere
+
+The application writes `?` for every parameter on every database.
+A database that numbers or names its parameters gets them rewritten by the driver: PostgreSQL's driver writes `$1`, `$2`, … (`keratine-postgres/src/sql.rs`), and Oracle's would write `:1`, `:2`, ….
+The rewriting skips whatever the database's lexer would: for Oracle, strings in `'…'` with `''` inside, the alternative quoting `q'[…]'` (and its other delimiters), identifiers in `"…"`, and comments `--` and `/* … */`.
+`??` stands for a `?` that stays, as in PostgreSQL's driver and in JDBC.
+If the SQL has no `?`, it goes as it is, so SQL written in the database's own style still works, and the server counts its parameters.
+
+### Statements: one per call, and no value in SQL text
+
+- `execute` and `query` run exactly one statement, and a second one in the same text is refused, by the server or by the driver.
+  This is what makes SQL built by concatenation unable to stack a second statement.
+- A parameter is never written into SQL text: it is bound, as MySQL's prepared statements and PostgreSQL's Bind do.
+  MySQL's `rewrite_batched_statements` keeps that rule, and the feature of Connector/J that breaks it (joining UPDATEs with `;`) was left out for that reason.
+- `execute_batch` runs a script of several statements with no parameters, as a schema file is.
+  Oracle runs one statement per call, so its driver splits the script itself, outside strings and comments; a PL/SQL block (`BEGIN … END;`, `CREATE PROCEDURE …`) holds `;` inside it, so take the SQL*Plus convention of a line with `/` alone to end one, and say so in the driver's docs.
+- Each connection keeps its prepared statements by their SQL text, up to `statement_cache` (64 by default), in a `HashMap` with a `RandomState`, since the SQL text may come from input.
+  On a kept statement that the server has lost, prepare again and run once more, but only where the failure changed nothing.
+  Oracle's own statement cache (OCI's, or the cursor ids that TTC reuses) plays this part.
+
+### Values
+
+`keratine_db::Value` has five variants, and every driver maps its types onto them the same way, so that `row.get::<T>` reads the same column the same way everywhere:
+
+| Database type | `Value` | Why |
+|---|---|---|
+| Integers | `Int` | |
+| Floating point | `Float` | |
+| A boolean | `Int` 1 or 0 | SQLite and MySQL keep one so, and `row.get::<bool>` reads it |
+| NUMERIC, DECIMAL, dates, times, intervals, UUIDs, JSON | `Text` | No precision is lost to a float or a time zone |
+| Bytes (BLOB, bytea, RAW) | `Blob` | |
+| Text (CHAR, VARCHAR, CLOB) | `Text` | |
+| NULL | `Null` | |
+
+For Oracle:
+
+- `NUMBER` with a scale of 0 and a value that fits an `i64` becomes `Int`, and any other `NUMBER` becomes `Text`, as MySQL's BIGINT UNSIGNED above `i64::MAX` does; `BINARY_FLOAT` and `BINARY_DOUBLE` become `Float`.
+- `DATE` (which has a time), `TIMESTAMP` and its zoned forms become `Text`, in a form such as `2026-03-09 14:05:06.123456` that the other drivers give, whatever the session's `NLS_DATE_FORMAT` says.
+- `BOOLEAN` (23ai and later) becomes `Int` 1 or 0, and a parameter `Int` 1 or 0 has to bind to a `NUMBER(1)` column as well as to a `BOOLEAN` one.
+- `CLOB` and `NCLOB` become `Text` and `BLOB` becomes `Blob`, read whole; a LOB that a driver streams is a feature for later, not a different type.
+- Oracle stores an empty string as NULL. The driver can't hide that, so say it in the crate's docs, since `params![""]` reads back as `None`.
+
+Parameters go the other way: an `Int` has to bind where the column is a number, a boolean or text, as PostgreSQL's driver gets by sending every parameter as text with no type and letting the server infer it.
+
+### Errors
+
+Every failure is a `DbError` whose `ErrorKind` the application can act on:
+
+| `ErrorKind` | SQLite | MySQL | PostgreSQL | Oracle |
+|---|---|---|---|---|
+| `UniqueViolation` | 2067, 1555 | 1062, 1586 | SQLSTATE 23505 | ORA-00001 |
+| `ForeignKeyViolation` | 787 | 1216, 1217, 1451, 1452 | 23503 | ORA-02291, ORA-02292 |
+| `Connection` | can't open, I/O | 1045 (login), 2006, 2013 (lost) and others | class 08, 28, 57P, FATAL | ORA-01017 (login), ORA-03113, ORA-03114, ORA-12xxx |
+| `Statement` | the rest | the rest | the rest | the rest |
+
+Use `DbError::from_database(kind, code, sql_state, message)` for a database with numeric codes, as Oracle's `ORA-` numbers are, and `DbError::with_sql_state` for one with SQLSTATE alone, as PostgreSQL.
+A `Connection` error marks the pooled connection broken, and the pool closes it instead of handing it out again, so a failure that leaves the connection out of step with the server has to be a `Connection` error.
+A method that reads input from the server returns `Err` on anything malformed: a panic aborts the whole process (`AGENTS.md`).
+
+### The new row's key: `insert`
+
+`insert(sql, params, key)` returns the key that the database generated, so the same code gets the new row's id everywhere.
+SQLite and MySQL report it with every INSERT, and the trait's default takes it from `Executed::last_insert_id`.
+PostgreSQL has nothing of the kind, so its driver appends `RETURNING key`.
+Oracle neither; its driver appends `RETURNING key INTO :n` with an output bind, which is how Oracle's JDBC driver returns generated keys.
+`key` is the column's name as the application wrote it; write a plain name unquoted, so that the database folds its case as it folded the table's (Oracle folds to upper case).
+
+### Transactions
+
+`Database::transaction` runs `BEGIN`, then `COMMIT` or `ROLLBACK`, through `execute_batch`.
+That suits SQLite, MySQL and PostgreSQL, but Oracle starts a transaction by itself with the first change, and `BEGIN` alone is the start of a PL/SQL block there.
+So the Oracle driver has to take those three words in `execute_batch`: `BEGIN` does nothing on the server, and `COMMIT` and `ROLLBACK` run as they are, or as the protocol's own calls.
+A cleaner way, which the next driver that needs it should add to `keratine-db` rather than work around, is three methods on `Connection`, `begin`, `commit` and `rollback`, whose defaults run those statements and which `Database::transaction` calls; observers should still see `BEGIN`, `COMMIT` and `ROLLBACK` as statements, as `keratine-db`'s tests expect.
+Outside `transaction`, every statement commits by itself on every database, which for Oracle means the driver commits after each statement (OCI's `OCI_COMMIT_ON_SUCCESS`, or TTC's auto-commit flag).
+
+### Large results: `query_each` and `Fetch`
+
+`query_each(sql, params, fetch, each)` hands each row to a callback and keeps none.
+`Fetch::Stream` has the server send the whole result and the driver read it a row at a time; `Fetch::Cursor(n)` asks for `n` rows at a time; `Fetch::Configured` is `Cursor(n)` if the URL has `fetch_size=n`, and `Stream` without it.
+An error from the callback stops the reading, and the driver reads and drops what the server still sends, or closes the cursor, so the connection stays in step; check that with a callback that stops after 250 rows, as both live checks do.
+Oracle fetches in arrays anyway (the prefetch and array size of OCI, or the row count of a TTC fetch), so `Cursor(n)` is that size, and `Stream` a size the driver picks, such as 100.
+The trait's default reads every row first, so a driver can start without it and the application's code still runs.
+
+### Batches: `execute_many`
+
+`execute_many(sql, batch)` runs one statement for each list of parameters and returns the rows changed in all.
+Each driver uses what its protocol has to save round trips:
+
+- MySQL rewrites an INSERT into statements of many rows with `rewrite_batched_statements=true`, and runs others a row at a time.
+- PostgreSQL pipelines Bind and Execute under one Sync, a thousand rows for each round trip, and rewrites INSERTs too with `rewrite_batched_inserts=true`.
+- Oracle has array DML: one execution binds an array for each parameter (OCI's iterations, TTC's bind arrays), which is the fastest of all and needs no rewriting.
+
+Say in the docs whether a batch that fails part way keeps the rows before the error: PostgreSQL's doesn't outside a transaction, MySQL's and SQLite's do, and Oracle's array DML keeps them unless the driver rolls back, so an application that needs all or nothing runs the batch in `transaction`.
+
+### The rest of `Connection` and `Connect`
+
+- `is_alive` is the cheapest round trip that runs nothing: MySQL's COM_PING, PostgreSQL's Sync alone, Oracle's ping (OCI's `OCIPing`, or the TTC ping).
+- `Connect::target` names the database as OpenTelemetry's semantic conventions do, with `system` as their `db.system.name` (`oracle.db` for Oracle), `namespace` as the database or service name, and the host and port; never the password.
+  `keratine-otel` needs no change for a new database.
+- `Connect::connection_limit` caps the pool when more connections make no sense, as SQLite's in-memory database caps it at one; a server database leaves it `None`.
+
+### URLs and options
+
+- The URL is `scheme://user:password@host:port/database?option=value&…`, and `keratine_db::DbUrl::parse` takes it apart, with percent-decoding and IPv6 hosts in brackets.
+  Oracle's would be `oracle://user:password@host:1521/service_name`.
+- Options are in snake_case, as the other drivers' are, and keep the names they already have where they mean the same: `statement_cache`, `fetch_size`, and TLS options in the database's own words where it has them (`sslmode` for PostgreSQL); an unknown option is ignored, and a bad value is an error.
+- TLS is off by default, as MySQL's is, and every mode that uses it checks the server's chain with `kera-x509` and, unless it is turned off, the host name; there is no mode that encrypts without checking (see "MySQL details" in `notes/decisions.md`).
+  `kera-tls` speaks TLS 1.3 only, which Oracle's TCPS supports from 23ai; Oracle's own network encryption (not TLS) would be a new piece of work.
+- The `Debug` of the options leaves out the password.
+- A password goes in clear only over TLS; a login that proves the password without sending it, as SCRAM does, is preferred, and one that is broken, as md5 is in PostgreSQL, is refused.
+
+### Text that reaches the protocol
+
+Anything that the protocol reads as a C string, such as SQL, a statement's name or a login parameter, is checked for a NUL first, since the rest would otherwise be read as the message's next fields (`keratine-postgres/src/message.rs`).
+A length that the server sends is bounded before it sizes anything, and a count that it sends doesn't size a vector before the items arrive.
+
+## What the application still writes per database
+
+Keratine doesn't rewrite SQL that the databases spell differently, and an application branches on `db.target().system` for it, as `example-todo` does for its one table:
+
+```rust
+match db.target().system.as_str() {
+    "mysql" => "… id BIGINT AUTO_INCREMENT PRIMARY KEY …",
+    "postgresql" => "… id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY …",
+    "oracle.db" => "… id NUMBER(19) GENERATED ALWAYS AS IDENTITY PRIMARY KEY …",
+    _ => "… id INTEGER PRIMARY KEY AUTOINCREMENT …",
+}
+```
+
+For Oracle, also: `CREATE TABLE IF NOT EXISTS` only from 23ai, `FETCH FIRST n ROWS ONLY` in place of `LIMIT n`, no `BOOLEAN` before 23ai, and the empty string that is NULL.
+
+## Tests and checks
+
+- **Unit tests** in `src/tests.rs`, which need no server: placeholder rewriting with every kind of quote and comment, values from each type, the error mapping, the URL and its options, messages built byte for byte, and the parser on cut and malformed input.
+  `keratine-postgres/src/tests.rs` is the model.
+- **A live check**, `live/main.rs`, run with `bazel run //keratine-oracle:live_check -- URL`: every kind of value written and read back, a unique violation, a rollback, the statement cache counted by the server's own statistics, `insert`, `query_each` streamed and with a fetch size, a callback that stops early, and `execute_many` with a batch that fails part way.
+  `keratine-postgres/live/main.rs` and `keratine-mysql/live/main.rs` are the models; record each run that passed, with the commands that start the server, in the crate's `README.md`, as `keratine-mysql/README.md` does.
+  For Oracle, `docker run -d -p 127.0.0.1:1521:1521 -e ORACLE_PASSWORD=… gvenzl/oracle-free` starts a server.
+- **The example on the new database:** `bazel run //example-todo:todo -- --db oracle://…`, after adding the table's definition for it.
+- **`bazel test //...`** passes, which also proves the new crate memory safe.
+  For a fast loop before that, `rattle build --unproved` compiles a program in seconds (`skills/rattle-coding/SKILL.md`, "The build loop").
+
+## Proofs
+
+The driver starts in Rattle's Rust dialect, as `.rs` files, and Rattle proves it memory safe with no contracts.
+The reader of what the server sends is where contracts pay, as MySQL's `frame.rt`, `fields.rt`, `rows.rt` and `replies.rt` show: that it takes exactly one message, never reads past it, and refuses what is malformed.
+Move it to `.rt` once the driver works, and read Rattle's own skill before writing a contract.
+
+## Where else to write it down
+
+- `README.md`: the module table, "Using Keratine in your project", "A database", and the Status table, with what was proved and which live runs passed.
+- `AGENTS.md`: the line under "Design Principles" that names the drivers, and the `live_check` command under "Building".
+- `notes/decisions.md`: the road taken in "First decision", and anything that differs from the three drivers.
+- `example-todo/src/todo.rs`: the table's definition for the new database, and `example-todo/BUILD.bazel` and `src/main.rs`: the driver in `Drivers`.
