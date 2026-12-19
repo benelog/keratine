@@ -38,7 +38,11 @@ Wrapping libmysqlclient was rejected: it brings OpenSSL, zlib and zstd, a CMake 
 ## MySQL details
 
 - Parameters always go through server-side prepared statements, so a parameter never becomes SQL text.
-  The statement is closed after each use; a per-connection cache is a later optimization.
+  Each connection keeps the statements it prepared, by their SQL text, so a statement used again skips COM_STMT_PREPARE and its round trip.
+  It keeps at most `statement_cache` of them (64 by default), and no more than the server's `max_prepared_stmt_count`, which it reads when it connects; the one used longest ago is closed to make room, and all are closed when the connection is dropped.
+  The map's hasher has a random key, since an application may build SQL from input and a fixed seed would let a client fill one bucket.
+  If the server says a kept statement is gone (error 1243, or 1615 to prepare again), the driver prepares it again and retries, which is safe because the execution failed; if the server is full (1461), it closes every statement it keeps and tries once more.
+  `statement_cache=0` closes each statement after its one use, as the driver did before.
 - Multi-statements are off for the connection, and `execute_batch` turns them on for its one call with `COM_SET_OPTION`.
   Stacked queries are then impossible in `query` and `execute`, even with SQL built by concatenation.
 - `caching_sha2_password`'s full authentication needs TLS or the server's RSA key.

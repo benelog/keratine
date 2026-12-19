@@ -5,7 +5,8 @@
 //!
 //! - authentication by `caching_sha2_password` (MySQL 8's default) and `mysql_native_password`;
 //! - statements without parameters over the text protocol, and with parameters as server-side prepared statements,
-//!   so a parameter never becomes part of the SQL text;
+//!   so a parameter never becomes part of the SQL text; each connection keeps up to `statement_cache` of them
+//!   prepared, by their SQL text, for their next use;
 //! - scripts of several statements in `execute_batch`, which turns multi-statements on for that call alone;
 //! - TLS 1.3 by `kera_tls`, if `tls` asks for it: after the server's greeting the driver sends SSLRequest, runs the
 //!   TLS handshake on the socket, checks the server's certificate against `tls_ca` (or the system's bundle) and,
@@ -35,5 +36,7 @@ mod rows;
 pub use connection::MySqlConnection;
 pub use options::{MySqlOptions, TlsMode};
 
+#[cfg(test)]
+mod fake;
 #[cfg(test)]
 mod tests;

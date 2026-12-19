@@ -1,4 +1,6 @@
-use keratine_db::Value;
+use std::net::TcpListener;
+
+use keratine_db::{Connection, Value};
 
 use crate::auth::{caching_sha2_password, native_password};
 use crate::connection::{binary_values, text_values};
@@ -7,6 +9,7 @@ use crate::frame::{self, Inbox, OutOfOrder};
 use crate::protocol::{parse_err, BINARY_CHARSET, TYPE_DATETIME, TYPE_LONGLONG, TYPE_NEWDECIMAL, TYPE_TIME, TYPE_TINY, TYPE_VAR_STRING, UNSIGNED_FLAG};
 use crate::replies::{parse_column, Column};
 use crate::rows::{binary_row, text_row};
+use crate::fake::{self, Script};
 use crate::{MySqlOptions, TlsMode};
 
 fn hex(bytes: &[u8]) -> String {
@@ -211,6 +214,9 @@ fn reads_urls() {
     assert_eq!(options.password, "p@ss");
     assert_eq!(options.database, Some("todo".to_string()));
     assert!(options.allow_public_key_retrieval);
+    assert_eq!(options.statement_cache, 64);
+    assert_eq!(MySqlOptions::from_url("mysql://app@db.local?statement_cache=0").unwrap().statement_cache, 0);
+    assert!(MySqlOptions::from_url("mysql://app@db.local?statement_cache=many").is_err());
     let short = MySqlOptions::from_url("mysql://root@localhost").unwrap();
     assert_eq!(short.port, 3306);
     assert_eq!(short.password, "");
@@ -231,4 +237,69 @@ fn reads_tls_options_from_urls() {
     assert_eq!(MySqlOptions::from_url("mysql://app@db.local?tls=preferred").unwrap().tls, TlsMode::Preferred);
     assert!(MySqlOptions::from_url("mysql://app@db.local?tls=yes").is_err());
     assert!(MySqlOptions::from_url("mysql://app@db.local?tls_verify_host=no").is_err());
+}
+
+const UPDATE: &str = "UPDATE t SET a = ? WHERE b = ?";
+const DELETE: &str = "DELETE FROM t WHERE b = ?";
+
+fn fake_server(script: Script) -> (MySqlOptions, std::thread::JoinHandle<fake::Seen>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (MySqlOptions::new("127.0.0.1", port, "app", ""), fake::serve(listener, script))
+}
+
+#[test]
+fn prepares_a_statement_used_twice_once() {
+    let (options, server) = fake_server(Script { max_statements: 16382, forgets: false });
+    let mut connection = options.open().unwrap();
+    connection.execute(UPDATE, &[Value::Int(1), Value::Int(2)]).unwrap();
+    connection.execute(UPDATE, &[Value::Int(3), Value::Int(4)]).unwrap();
+    assert_eq!(connection.cached_statements(), 1);
+    drop(connection);
+    let seen = server.join().unwrap();
+    assert_eq!(seen.prepares, vec![UPDATE.to_string()]);
+    assert_eq!(seen.executes, 2);
+    // Closing the connection closes the statement that it kept.
+    assert_eq!(seen.closes, 1);
+}
+
+#[test]
+fn without_a_cache_each_use_prepares() {
+    let (options, server) = fake_server(Script { max_statements: 16382, forgets: false });
+    let mut connection = options.statement_cache(0).open().unwrap();
+    connection.execute(UPDATE, &[Value::Int(1), Value::Int(2)]).unwrap();
+    connection.execute(UPDATE, &[Value::Int(3), Value::Int(4)]).unwrap();
+    drop(connection);
+    let seen = server.join().unwrap();
+    assert_eq!(seen.prepares.len(), 2);
+    assert_eq!(seen.closes, 2);
+}
+
+#[test]
+fn evicts_the_statement_used_longest_ago() {
+    // The server allows one statement, below the 8 asked for, so the cache holds one.
+    let (options, server) = fake_server(Script { max_statements: 1, forgets: false });
+    let mut connection = options.statement_cache(8).open().unwrap();
+    connection.execute(UPDATE, &[Value::Int(1), Value::Int(2)]).unwrap();
+    connection.execute(DELETE, &[Value::Int(1)]).unwrap();
+    connection.execute(UPDATE, &[Value::Int(1), Value::Int(2)]).unwrap();
+    assert_eq!(connection.cached_statements(), 1);
+    drop(connection);
+    let seen = server.join().unwrap();
+    assert_eq!(seen.prepares, vec![UPDATE.to_string(), DELETE.to_string(), UPDATE.to_string()]);
+    // Two closed on eviction, one when the connection closed.
+    assert_eq!(seen.closes, 3);
+}
+
+#[test]
+fn prepares_again_when_the_server_forgot() {
+    let (options, server) = fake_server(Script { max_statements: 16382, forgets: true });
+    let mut connection = options.open().unwrap();
+    connection.execute(UPDATE, &[Value::Int(1), Value::Int(2)]).unwrap();
+    // The server answers this execution with error 1243, and the driver prepares the statement again.
+    connection.execute(UPDATE, &[Value::Int(3), Value::Int(4)]).unwrap();
+    drop(connection);
+    let seen = server.join().unwrap();
+    assert_eq!(seen.prepares.len(), 2);
+    assert_eq!(seen.executes, 3);
 }

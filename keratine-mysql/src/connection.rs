@@ -1,3 +1,5 @@
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 
@@ -18,7 +20,15 @@ pub struct MySqlConnection {
     channel: Channel,
     capabilities: u32,
     server_version: String,
+    statements: Statements,
 }
+
+/// ER_UNKNOWN_STMT_HANDLER: the server no longer has a statement that the cache holds.
+const UNKNOWN_STATEMENT: i64 = 1243;
+/// ER_NEED_REPREPARE: a statement has to be prepared again, as after its tables changed in some ways.
+const NEED_REPREPARE: i64 = 1615;
+/// ER_MAX_PREPARED_STMT_COUNT_REACHED: the server holds as many statements as `max_prepared_stmt_count` allows.
+const TOO_MANY_STATEMENTS: i64 = 1461;
 
 /// What one command returned: a count, or rows.
 enum Reply {
@@ -26,9 +36,63 @@ enum Reply {
     Rows(Arc<Vec<String>>, Vec<Vec<Value>>, u16),
 }
 
+#[derive(Clone, Copy)]
 struct Prepared {
     id: u32,
     parameters: usize,
+}
+
+/// The statements that a connection keeps prepared, by their SQL text, so that a statement used again skips
+/// COM_STMT_PREPARE. At most `capacity` are kept, and the one used longest ago is closed to make room.
+/// The SQL text may come from input, so the map's hasher has a random key.
+struct Statements {
+    by_sql: HashMap<String, Kept, RandomState>,
+    capacity: usize,
+    clock: u64,
+}
+
+struct Kept {
+    prepared: Prepared,
+    used: u64,
+}
+
+impl Statements {
+    fn new(capacity: usize) -> Statements {
+        Statements { by_sql: HashMap::with_hasher(RandomState::new()), capacity, clock: 0 }
+    }
+
+    fn get(&mut self, sql: &str) -> Option<Prepared> {
+        self.clock += 1;
+        let clock = self.clock;
+        let kept = self.by_sql.get_mut(sql)?;
+        kept.used = clock;
+        Some(kept.prepared)
+    }
+
+    /// Keeps `prepared` for `sql`, and returns the statement that it pushed out, which the server should close.
+    fn keep(&mut self, sql: &str, prepared: Prepared) -> Option<Prepared> {
+        let mut evicted = None;
+        if self.by_sql.len() >= self.capacity {
+            let oldest = self.by_sql.iter().min_by_key(|(_, kept)| kept.used).map(|(sql, _)| sql.clone());
+            if let Some(oldest) = oldest {
+                evicted = self.by_sql.remove(&oldest).map(|kept| kept.prepared);
+            }
+        }
+        self.clock += 1;
+        self.by_sql.insert(sql.to_string(), Kept { prepared, used: self.clock });
+        evicted
+    }
+
+    fn forget(&mut self, sql: &str) {
+        self.by_sql.remove(sql);
+    }
+
+    /// Empties the cache, and returns the statements that the server should close.
+    fn drain(&mut self) -> Vec<Prepared> {
+        let all = self.by_sql.values().map(|kept| kept.prepared).collect();
+        self.by_sql.clear();
+        all
+    }
 }
 
 struct Handshake {
@@ -137,7 +201,29 @@ impl MySqlConnection {
         authenticate(&mut channel, options, handshake.plugin, handshake.scramble, use_tls)?;
 
         channel.set_read_timeout(options.read_timeout);
-        Ok(MySqlConnection { channel, capabilities, server_version: handshake.server_version })
+        let mut connection =
+            MySqlConnection { channel, capabilities, server_version: handshake.server_version, statements: Statements::new(0) };
+        if options.statement_cache > 0 {
+            // The server holds at most max_prepared_stmt_count statements for all its connections.
+            let most = connection.max_prepared_statements()?;
+            connection.statements = Statements::new(options.statement_cache.min(most));
+        }
+        Ok(connection)
+    }
+
+    /// The server's max_prepared_stmt_count.
+    fn max_prepared_statements(&mut self) -> Result<usize, DbError> {
+        if let Reply::Rows(_, rows, _) = self.run("SELECT @@max_prepared_stmt_count", &[])? {
+            if let Some(Value::Int(most)) = rows.first().and_then(|row| row.first()) {
+                return Ok((*most).max(0) as usize);
+            }
+        }
+        Err(broken("the server didn't say its max_prepared_stmt_count"))
+    }
+
+    /// How many statements this connection keeps prepared now; at most `statement_cache`.
+    pub fn cached_statements(&self) -> usize {
+        self.statements.by_sql.len()
     }
 
     pub fn server_version(&self) -> &str {
@@ -242,18 +328,57 @@ impl MySqlConnection {
         self.send_command(COM_STMT_CLOSE, &id.to_le_bytes())
     }
 
-    /// Runs `sql`: over the text protocol with no parameters, and as a prepared statement with some.
+    /// Runs `sql`: over the text protocol with no parameters, and as a prepared statement with some, which it keeps
+    /// prepared for the next use if the cache has room.
     fn run(&mut self, sql: &str, params: &[Value]) -> Result<Reply, DbError> {
         if params.is_empty() {
             self.send_command(COM_QUERY, sql.as_bytes())?;
             return self.read_replies(false);
         }
-        let prepared = self.prepare(sql)?;
-        let outcome = self.execute_prepared(&prepared, params);
-        let closed = self.close_statement(prepared.id);
-        let reply = outcome?;
-        closed?;
-        Ok(reply)
+        if self.statements.capacity == 0 {
+            let prepared = self.prepare(sql)?;
+            let outcome = self.execute_prepared(&prepared, params);
+            let closed = self.close_statement(prepared.id);
+            let reply = outcome?;
+            closed?;
+            return Ok(reply);
+        }
+        if let Some(prepared) = self.statements.get(sql) {
+            match self.execute_prepared(&prepared, params) {
+                // The server has dropped the statement: prepare it again, which an execution that failed allows.
+                Err(error) if matches!(error.code(), Some(UNKNOWN_STATEMENT) | Some(NEED_REPREPARE)) => {
+                    self.statements.forget(sql);
+                    let _ = self.close_statement(prepared.id);
+                }
+                outcome => return outcome,
+            }
+        }
+        let prepared = self.prepare_kept(sql)?;
+        self.execute_prepared(&prepared, params)
+    }
+
+    /// Prepares `sql` and keeps it, closing the statement that it pushes out of the cache.
+    fn prepare_kept(&mut self, sql: &str) -> Result<Prepared, DbError> {
+        let prepared = match self.prepare(sql) {
+            // The server is full: give back every statement this connection keeps, and try once more.
+            Err(error) if error.code() == Some(TOO_MANY_STATEMENTS) => {
+                self.close_all()?;
+                self.prepare(sql)?
+            }
+            outcome => outcome?,
+        };
+        if let Some(evicted) = self.statements.keep(sql, prepared) {
+            self.close_statement(evicted.id)?;
+        }
+        Ok(prepared)
+    }
+
+    /// Closes every statement that the cache keeps; COM_STMT_CLOSE has no reply.
+    fn close_all(&mut self) -> Result<(), DbError> {
+        for prepared in self.statements.drain() {
+            self.close_statement(prepared.id)?;
+        }
+        Ok(())
     }
 
     fn execute_prepared(&mut self, prepared: &Prepared, params: &[Value]) -> Result<Reply, DbError> {
@@ -563,6 +688,7 @@ impl Connection for MySqlConnection {
 
 impl Drop for MySqlConnection {
     fn drop(&mut self) {
+        let _ = self.close_all();
         let _ = self.send_command(COM_QUIT, &[]);
     }
 }
