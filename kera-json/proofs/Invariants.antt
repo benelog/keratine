@@ -1,0 +1,120 @@
+-- What each loop keeps, and what makes each recursion end.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kera_json.crate.given as given
+from Rattle.kera_json.crate.given use
+    parse-skip_whitespace-given, parse-digits-given, parse-literal-given
+from Rattle.kera_json.specs.Parse use array, body, digits_len, is_prefix, members, nested, object, prepend, skip_space, value
+from Rattle.kera_json.specs.Parse use items as twin_items
+from Rattle.kera_json.specs.Json use size
+from Rattle.kera_json.types use json-Json as Json
+from Rattle.kera_json.specs.Write use deeper, escape_all, has_point, written_fields, written_items
+from Rattle.core.specs.Text.Utf8 use AreScalars, encode_all
+from RattleGenerated.Prelude use List, ◌++◌, ◌∷◌, drop, take, length, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌≤◌, ◌<◌, ◌≡◌
+
+abbrev pub parse-skip_whitespace {𝓁} : parse-skip_whitespace-given {𝓁, _}
+parse-skip_whitespace = record {
+  loop-i = λ now.
+      (now.at ≤ now.i) × (now.i ≤ length now.bytes.now)
+      × (skip_space (drop now.at now.bytes.now) ≡ skip_space (drop now.i now.bytes.now));
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub parse-digits {𝓁} : parse-digits-given {𝓁, _}
+parse-digits = record {
+  loop-i = λ now.
+      (now.at ≤ now.i) × (now.i ≤ length now.bytes.now)
+      × (digits_len (drop now.at now.bytes.now) ≡ now.i - now.at + digits_len (drop now.i now.bytes.now));
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub parse-literal {𝓁} : parse-literal-given {𝓁, _}
+parse-literal = record {
+  loop-i = λ now.
+      (now.i ≤ length now.word.now) × (now.at + length now.word.now ≤ length now.bytes.now)
+      × (is_prefix now.word.now (drop now.at now.bytes.now)
+          ≡ is_prefix (drop now.i now.word.now) (drop (now.at + now.i) now.bytes.now));
+  loop-i-measure = λ now. length now.word - now.i;
+}
+
+-- ---- Recursion
+
+abbrev pub json-Json-impl-Drop-drop-size : Json → ℕ
+json-Json-impl-Drop-drop-size = size
+
+-- Each array or object takes a level of `depth`, and `depth` stops at 128.
+abbrev pub parse-value-size {𝓁} : given.parse-value-size-type {𝓁}
+parse-value-size bytes at depth = 2 * (128 - depth) + 1
+
+abbrev pub parse-array-size {𝓁} : given.parse-array-size-type {𝓁}
+parse-array-size bytes at depth = 2 * (128 - depth)
+
+abbrev pub parse-object-size {𝓁} : given.parse-object-size-type {𝓁}
+parse-object-size bytes at depth = 2 * (128 - depth)
+
+-- ---- string
+
+abbrev pub parse-string {𝓁} : given.parse-string-given {𝓁, _}
+parse-string = record {
+  chunks = λ now.
+      (now.at + 1 ≤ now.i) × (now.i ≤ length now.bytes.now)
+      × (body (drop (now.at + 1) now.bytes.now) ≡ prepend now.out (body (drop now.i now.bytes.now)));
+  chunks-measure = λ now. length now.bytes - now.i;
+  loop-i = λ now.
+      (now.start ≤ now.i) × (now.i ≤ length now.bytes.now)
+      × (body (drop now.start now.bytes.now)
+          ≡ prepend (drop now.start (take now.i now.bytes.now)) (body (drop now.i now.bytes.now)));
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+-- ---- array and object
+-- `fuel` only has to stay above the bytes that are left, and each item takes one.
+
+abbrev pub parse-array {𝓁} : given.parse-array-given {𝓁, _}
+parse-array = record {
+  items = λ now.
+      (now.at + 1 ≤ now.i) × (now.i ≤ length now.bytes.now)
+      × ((fuel : ℕ) × (length now.bytes.now - now.i < fuel)
+          × (array (nested (128 - now.depth)) (drop (now.at + 1) now.bytes.now)
+              ≡ twin_items (value (128 - (now.depth + 1))) fuel (drop now.i now.bytes.now) now.items));
+  items-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub parse-object {𝓁} : given.parse-object-given {𝓁, _}
+parse-object = record {
+  fields = λ now.
+      (now.at + 1 ≤ now.i) × (now.i ≤ length now.bytes.now)
+      × ((fuel : ℕ) × (length now.bytes.now - now.i < fuel)
+          × (object (nested (128 - now.depth)) (drop (now.at + 1) now.bytes.now)
+              ≡ members (value (128 - (now.depth + 1))) fuel (drop now.i now.bytes.now) now.fields));
+  fields-measure = λ now. length now.bytes - now.i;
+}
+
+-- ---- write
+
+abbrev pub write-has_point {𝓁} : given.write-has_point-given {𝓁, _}
+write-has_point = record {
+  loop-i = λ now. (now.i ≤ length now.bytes.now) × (has_point now.bytes.now ≡ has_point (drop now.i now.bytes.now));
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+-- The characters written so far, and the bytes of the text still to come.
+abbrev pub write-write_string {𝓁} : given.write-write_string-given {𝓁, _}
+write-write_string = record {
+  characters = λ now.
+      (done : List ℕ) × AreScalars done × (now.text.now ≡ encode_all done ++ now.characters-iterator)
+      × (now.out.old ≡ now.args.out.old ++ (34 ∷ escape_all done));
+}
+
+-- The items or fields before `i` are written, after the `[` or `{`.
+abbrev pub write-write {𝓁} : given.write-write-given {𝓁, _}
+write-write = record {
+  loop-i = λ now.
+      (now.inner ≡ deeper now.pretty now.prefix.now) × (now.i ≤ length now.items.now)
+      × (now.out.old ≡ now.args.out.old ++ (91 ∷ written_items now.pretty now.inner (take now.i now.items.now)));
+  loop-i-in-Object = λ now.
+      (now.inner ≡ deeper now.pretty now.prefix.now) × (now.i ≤ length now.fields.now)
+      × (now.out.old ≡ now.args.out.old ++ (123 ∷ written_fields now.pretty now.inner (take now.i now.fields.now)));
+}

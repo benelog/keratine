@@ -1,0 +1,214 @@
+//! Writing JSON text.
+//!
+//! `write` appends what its twin in `specs/Write.antt` gives, and `round_trip` states, as a contract that the build
+//! proves, that parsing what `write` wrote gives back the value.
+
+use crate::Json;
+
+ghost { use Rattle.kera_json.specs.Write as twin };
+ghost { use Rattle.kera_json.specs.Parse as reading };
+
+const NULL: &str = "null";
+const TRUE: &str = "true";
+const FALSE: &str = "false";
+
+/// One level of indentation.
+const INDENT: &str = "  ";
+
+/// `value` as JSON text, compact or indented by two spaces a level.
+///
+/// Parsing the text gives `value` back, if `value` is one that the text can say: at most 128 levels of arrays and
+/// objects, strings that are UTF-8, integers that fit in an `i64`, and no floats. `notes/decisions.md` says why
+/// floats are left out.
+pub(crate) fn text(value: &Json, pretty: bool) -> String
+    ensures { result ≡ twin.write pretty [] value.now }
+    ensures reads_back { twin.Readable 128 value.now → reading.parse result ≡ Some value.now }
+{
+    let mut out = String::new();
+    write(value, &mut out, pretty, "");
+    out
+}
+
+/// Appends `value` as JSON text, compact or with each item on a line of its own, indented by `prefix` and
+/// two more spaces a level.
+pub(crate) fn write(value: &Json, out: &mut String, pretty: bool, prefix: &str)
+    ensures { out.new ≡ out.old ++ twin.write pretty prefix.now value.now }
+{
+    match value {
+        Json::Null => out.push_str(NULL),
+        Json::Bool(flag) => {
+            if *flag {
+                out.push_str(TRUE)
+            } else {
+                out.push_str(FALSE)
+            }
+        }
+        Json::Int(number) => out.push_str(&number.to_string()),
+        Json::Float(number) => write_float(*number, out),
+        Json::Str(text) => write_string(text, out),
+        Json::Array(items) => {
+            if items.is_empty() {
+                out.push('[');
+                out.push(']');
+                return;
+            }
+            let inner = deeper(pretty, prefix);
+            out.push('[');
+            let mut i = 0;
+            while i < items.len() {
+                if i > 0 {
+                    out.push(',');
+                }
+                new_line(out, pretty, &inner);
+                write(&items[i], out, pretty, &inner);
+                i += 1;
+            }
+            new_line(out, pretty, prefix);
+            out.push(']');
+        }
+        Json::Object(fields) => {
+            if fields.is_empty() {
+                out.push('{');
+                out.push('}');
+                return;
+            }
+            let inner = deeper(pretty, prefix);
+            out.push('{');
+            let mut i = 0;
+            while i < fields.len() {
+                if i > 0 {
+                    out.push(',');
+                }
+                new_line(out, pretty, &inner);
+                write_string(&fields[i].0, out);
+                out.push(':');
+                if pretty {
+                    out.push(' ');
+                }
+                write(&fields[i].1, out, pretty, &inner);
+                i += 1;
+            }
+            new_line(out, pretty, prefix);
+            out.push('}');
+        }
+    }
+}
+
+/// The indentation one level in.
+#[total]
+fn deeper(pretty: bool, prefix: &str) -> String
+    ensures { result ≡ twin.deeper pretty prefix.now }
+{
+    let mut inner = String::new();
+    if pretty {
+        inner.push_str(prefix);
+        inner.push_str(INDENT);
+    }
+    inner
+}
+
+#[total]
+fn new_line(out: &mut String, pretty: bool, prefix: &str)
+    ensures { out.new ≡ out.old ++ twin.new_line pretty prefix.now }
+{
+    if pretty {
+        out.push('\n');
+        out.push_str(prefix);
+    }
+}
+
+/// A finite float keeps a '.', so that it reads back as a float. JSON has no NaN or infinity, so those become `null`,
+/// as in JavaScript.
+fn write_float(number: f64, out: &mut String)
+    ensures { out.new ≡ out.old ++ twin.float_text number }
+{
+    if !number.is_finite() {
+        out.push_str(NULL);
+        return;
+    }
+    let text = number.to_string();
+    out.push_str(&text);
+    if !has_point(text.as_bytes()) {
+        out.push('.');
+        out.push('0');
+    }
+}
+
+#[total]
+fn has_point(bytes: &[u8]) -> bool
+    ensures { result ≡ twin.has_point bytes.now }
+{
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'.' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// A string, in quotes, with its quotes, backslashes and control characters escaped.
+pub(crate) fn write_string(text: &str, out: &mut String)
+    ensures { out.new ≡ out.old ++ twin.quote text.now }
+{
+    out.push('"');
+    'characters: for ch in text.chars() {
+        write_char(ch, out);
+    }
+    out.push('"');
+}
+
+#[total]
+fn write_char(ch: char, out: &mut String)
+    ensures { out.new ≡ out.old ++ twin.escape ch }
+{
+    if ch == '"' {
+        out.push('\\');
+        out.push('"');
+    } else if ch == '\\' {
+        out.push('\\');
+        out.push('\\');
+    } else if ch == '\n' {
+        out.push('\\');
+        out.push('n');
+    } else if ch == '\r' {
+        out.push('\\');
+        out.push('r');
+    } else if ch == '\t' {
+        out.push('\\');
+        out.push('t');
+    } else if ch == '\u{08}' {
+        out.push('\\');
+        out.push('b');
+    } else if ch == '\u{0c}' {
+        out.push('\\');
+        out.push('f');
+    } else if ch == '\u{2028}' || ch == '\u{2029}' {
+        // Valid JSON, but a JavaScript string literal ends a line there, so a page that inlines JSON breaks.
+        out.push('\\');
+        out.push('u');
+        out.push('2');
+        out.push('0');
+        out.push('2');
+        out.push(if ch == '\u{2028}' { '8' } else { '9' });
+    } else if (ch as u32) < 0x20 {
+        let code = ch as u32;
+        out.push('\\');
+        out.push('u');
+        out.push('0');
+        out.push('0');
+        out.push(hex_digit(code / 16));
+        out.push(hex_digit(code % 16));
+    } else {
+        out.push(ch);
+    }
+}
+
+#[total]
+fn hex_digit(value: u32) -> char
+    requires { value < 16 }
+    ensures { result ≡ twin.hex_digit value }
+{
+    if value < 10 { (b'0' + value as u8) as char } else { (b'a' + (value - 10) as u8) as char }
+}

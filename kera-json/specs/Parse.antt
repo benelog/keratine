@@ -1,0 +1,331 @@
+-- What `src/parse.rt` reads: its grammar, as functions on lists of bytes.
+--
+-- Each function takes the bytes from where the parser stands and gives what it read and the bytes after it, or `None`
+-- if the text is not JSON there. It follows RFC 8259's grammar, with three limits of the parser's own: arrays and
+-- objects nest at most 128 deep, a string has to decode to UTF-8, and a number is an `Int` if it has neither a
+-- fraction nor an exponent and fits in an `i64`, and the nearest `f64` otherwise.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, None, Ok, Option, Result, Some, List, [], cond, eqb, false, leb, ltb, not, true, ℕ, ℤ, pos,
+    length, drop, take, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌++◌, ◌||◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌
+from RattleIntegers.Integer use negsuc
+from Rattle.core.specs.Numbers.Decimal use AreDigits, value_after
+from Rattle.core.specs.Numbers.FloatText use float_of
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.core.specs.Text.Utf8 use encode
+from RattleIeee.Float use binary64
+from Rattle.kera_json.types use json-Json as Json, Null, Array, Object, Int, Float, Str
+from Rattle.kera_json.types use json-Json-list-back as as_items, json-Json-Object-pair-list-back as as_fields
+from Rattle.kera_json.types use Bool as Boolean
+
+-- ---- Bytes
+
+abbrev pub starts : ℕ → List ℕ → Bool
+starts byte [] = false
+starts byte (first ∷ _) = eqb first byte
+
+abbrev pub ended : List ℕ → Bool
+ended [] = true
+ended (_ ∷ _) = false
+
+-- A space, a line feed, a carriage return or a tab.
+abbrev pub is_space : ℕ → Bool
+is_space byte = eqb byte 32 || eqb byte 10 || eqb byte 13 || eqb byte 9
+
+abbrev pub skip_space : List ℕ → List ℕ
+skip_space [] = []
+skip_space (byte ∷ rest) = cond (is_space byte) (skip_space rest) (byte ∷ rest)
+
+abbrev pub is_digit : ℕ → Bool
+is_digit byte = leb 48 byte && leb byte 57
+
+-- How many digits the text begins with.
+abbrev pub digits_len : List ℕ → ℕ
+digits_len [] = 0
+digits_len (byte ∷ rest) = cond (is_digit byte) (1 + digits_len rest) 0
+
+abbrev pub is_prefix : List ℕ → List ℕ → Bool
+is_prefix [] _ = true
+is_prefix (w ∷ ws) [] = false
+is_prefix (w ∷ ws) (b ∷ bs) = eqb w b && is_prefix ws bs
+
+-- ---- What a function of the parser gives
+
+-- The value it read, and the bytes after it.
+abbrev pub outcome : {A E : Type 0} → List ℕ → Result (A × ℕ) E → Option (A × List ℕ)
+outcome bytes (Ok read) = Some (read.0, drop read.1 bytes)
+outcome bytes (Err _) = None
+
+-- It stopped within the text, and not before where it started.
+abbrev pub Within : {A E : Type 0} → List ℕ → ℕ → Result (A × ℕ) E → Type 0
+Within bytes at (Ok read) = (at ≤ read.1) × (read.1 ≤ length bytes)
+Within bytes at (Err _) = Unit {0}
+
+abbrev pub accepted : {E : Type 0} → Result Json E → Option Json
+accepted (Ok json) = Some json
+accepted (Err _) = None
+
+-- ---- Strings
+
+-- A byte that stands for itself: not a quote, a backslash or a control character.
+abbrev pub is_plain : ℕ → Bool
+is_plain byte = not (eqb byte 34) && not (eqb byte 92) && leb 32 byte
+
+-- What a one-letter escape stands for.
+abbrev pub unescape : ℕ → Option ℕ
+unescape byte =
+    cond (eqb byte 34) (Some 34) (cond (eqb byte 92) (Some 92) (cond (eqb byte 47) (Some 47)
+      (cond (eqb byte 98) (Some 8) (cond (eqb byte 102) (Some 12) (cond (eqb byte 110) (Some 10)
+        (cond (eqb byte 114) (Some 13) (cond (eqb byte 116) (Some 9) None)))))))
+
+abbrev pub hex_value : ℕ → Option ℕ
+hex_value digit =
+    cond (leb 48 digit && leb digit 57) (Some (digit - 48))
+      (cond (leb 97 digit && leb digit 102) (Some (digit - 97 + 10))
+        (cond (leb 65 digit && leb digit 70) (Some (digit - 65 + 10)) None))
+
+abbrev pub hex_of : Option ℕ → Option ℕ → Option ℕ → Option ℕ → Option ℕ
+hex_of (Some a) (Some b) (Some c) (Some d) = Some (((a * 16 + b) * 16 + c) * 16 + d)
+hex_of _ _ _ _ = None
+
+-- The value of four hexadecimal digits.
+abbrev pub hex4 : List ℕ → Option ℕ
+hex4 (a ∷ b ∷ c ∷ d ∷ _) = hex_of (hex_value a) (hex_value b) (hex_value c) (hex_value d)
+hex4 _ = None
+
+abbrev pub is_high : ℕ → Bool
+is_high code = leb 0xd800 code && ltb code 0xdc00
+
+abbrev pub is_low : ℕ → Bool
+is_low code = leb 0xdc00 code && ltb code 0xe000
+
+-- The character that a surrogate pair stands for.
+abbrev pub pair : ℕ → ℕ → ℕ
+pair high low = 0x10000 + (high - 0xd800) * 0x400 + (low - 0xdc00)
+
+abbrev pub utf8 : ℕ → List ℕ
+utf8 = encode
+
+abbrev pub prepend : List ℕ → Option (List ℕ × List ℕ) → Option (List ℕ × List ℕ)
+prepend front None = None
+prepend front (Some read) = Some (front ++ read.0, read.1)
+
+-- A string's bytes after its opening quote: what they decode to, and the bytes after the closing quote.
+abbrev mutual
+  pub body : List ℕ → Option (List ℕ × List ℕ)
+  body [] = None
+  body (byte ∷ rest) =
+      cond (eqb byte 34) (Some ([], rest))
+        (cond (eqb byte 92) (escaped rest) (cond (is_plain byte) (prepend [ byte ] (body rest)) None))
+
+  -- After a backslash.
+  pub escaped : List ℕ → Option (List ℕ × List ℕ)
+  escaped [] = None
+  escaped (letter ∷ rest) =
+      cond (eqb letter 117) (unicode rest)
+        (elim (unescape letter) [ Some byte ↦ prepend [ byte ] (body rest) | None ↦ None ])
+
+  -- After `\u`.
+  pub unicode : List ℕ → Option (List ℕ × List ℕ)
+  unicode (a ∷ b ∷ c ∷ d ∷ rest) = elim (hex4 (a ∷ b ∷ c ∷ d ∷ rest)) [
+    | None ↦ None
+    | Some code ↦
+        cond (is_high code) (low_half code rest) (cond (is_low code) None (prepend (utf8 code) (body rest)))
+  ]
+  unicode _ = None
+
+  -- After the first half of a surrogate pair, which has to be followed by `\u` and the second.
+  pub low_half : ℕ → List ℕ → Option (List ℕ × List ℕ)
+  low_half high (s ∷ u ∷ a ∷ b ∷ c ∷ d ∷ rest) =
+      cond (eqb s 92 && eqb u 117)
+        (elim (hex4 (a ∷ b ∷ c ∷ d ∷ rest)) [
+          | None ↦ None
+          | Some low ↦ cond (is_low low) (prepend (utf8 (pair high low)) (body rest)) None
+        ])
+        None
+  low_half _ _ = None
+
+-- The decoded bytes have to be UTF-8.
+abbrev pub checked : Option (List ℕ × List ℕ) → Option (List ℕ × List ℕ)
+checked None = None
+checked (Some read) = cond (is_utf8 read.0) (Some read) None
+
+abbrev pub string : List ℕ → Option (List ℕ × List ℕ)
+string text = checked (body text)
+
+-- What `escape` did: it appended what the escape stands for, or the escape is wrong.
+abbrev pub Escapes : {E : Type 0} → (text bytes old new : List ℕ) → Result ℕ E → Type 0
+Escapes text bytes old new (Ok end) =
+    (decoded : List ℕ) × (new ≡ old ++ decoded) × (escaped text ≡ prepend decoded (body (drop end bytes)))
+Escapes text bytes old new (Err _) = escaped text ≡ None
+
+-- ---- Numbers
+
+abbrev pub most_i64 : ℕ
+most_i64 = 9223372036854775807
+
+abbrev pub most_u64 : ℕ
+most_u64 = 18446744073709551615
+
+-- What `integer` is given: one or more digits.
+abbrev pub IsNumeral : List ℕ → Type 0
+IsNumeral digits = (ended digits ≡ false) × AreDigits digits
+
+-- The number that the digits spell, with a sign, if it fits in an `i64`.
+abbrev pub signed : Bool → ℕ → Option ℤ
+signed false n = cond (leb n most_i64) (Some (pos n)) None
+signed true zero = Some (pos 0)
+signed true (suc n) = cond (leb n most_i64) (Some (negsuc n)) None
+
+abbrev pub integer : List ℕ → Bool → Option ℤ
+integer digits negative = cond (leb (value_after 0 digits) most_u64) (signed negative (value_after 0 digits)) None
+
+-- How long the integer part is: a 0, or digits that don't start with 0.
+abbrev pub whole_len : List ℕ → Option ℕ
+whole_len [] = None
+whole_len (byte ∷ rest) = cond (eqb byte 48) (Some 1) (cond (is_digit byte) (Some (digits_len (byte ∷ rest))) None)
+
+-- How long the fraction is: nothing, or a point and one or more digits.
+abbrev pub fraction_len : List ℕ → Option ℕ
+fraction_len text =
+    cond (starts 46 text) (cond (eqb (digits_len (drop 1 text)) 0) None (Some (1 + digits_len (drop 1 text))))
+      (Some 0)
+
+-- How long the exponent is: nothing, or an `e` or `E`, perhaps a sign, and one or more digits.
+abbrev pub exponent_len : List ℕ → Option ℕ
+exponent_len text =
+    let sign : ℕ = cond (starts 43 (drop 1 text) || starts 45 (drop 1 text)) 1 0 in
+    cond (starts 101 text || starts 69 text)
+      (cond (eqb (digits_len (drop (1 + sign) text)) 0) None (Some (1 + sign + digits_len (drop (1 + sign) text))))
+      (Some 0)
+
+abbrev pub as_float : Option RattleIeee.Float.Float → Option Json
+as_float (Some x) = Some (Float x)
+as_float None = None
+
+-- The nearest `f64` to a numeral, which has to be UTF-8 to be read as text (it always is: its bytes are ASCII).
+abbrev pub float_value : List ℕ → Option Json
+float_value numeral = cond (is_utf8 numeral) (as_float (float_of binary64 numeral)) None
+
+-- A numeral's value. `whole` is its integer part, if it has nothing more.
+abbrev pub numeral_value : (negative : Bool) (whole : Option (List ℕ)) (numeral : List ℕ) → Option Json
+numeral_value negative (Some digits) numeral = elim (integer digits negative) [
+  | Some n ↦ Some (Int n)
+  | None ↦ float_value numeral
+]
+numeral_value negative None numeral = float_value numeral
+
+abbrev pub read_number : (text : List ℕ) (negative : Bool) (sign whole fraction exponent : ℕ) → Option (Json × List ℕ)
+read_number text negative sign whole fraction exponent =
+    let len = sign + whole + fraction + exponent in
+    let digits = cond (eqb (fraction + exponent) 0) (Some (take whole (drop sign text))) None in
+    elim (numeral_value negative digits (take len text)) [
+      | Some json ↦ Some (json, drop len text)
+      | None ↦ None
+    ]
+
+-- A number: perhaps a minus, the integer part, perhaps a fraction, perhaps an exponent.
+abbrev pub number_exponent : (text : List ℕ) (sign whole fraction : ℕ) → Option (Json × List ℕ)
+number_exponent text sign whole fraction = elim (exponent_len (drop (sign + whole + fraction) text)) [
+  | None ↦ None
+  | Some exponent ↦ read_number text (starts 45 text) sign whole fraction exponent
+]
+
+abbrev pub number_fraction : (text : List ℕ) (sign whole : ℕ) → Option (Json × List ℕ)
+number_fraction text sign whole = elim (fraction_len (drop (sign + whole) text)) [
+  | None ↦ None
+  | Some fraction ↦ number_exponent text sign whole fraction
+]
+
+abbrev pub number_parts : (text : List ℕ) (sign : ℕ) → Option (Json × List ℕ)
+number_parts text sign = elim (whole_len (drop sign text)) [
+  | None ↦ None
+  | Some whole ↦ number_fraction text sign whole
+]
+
+abbrev pub number : List ℕ → Option (Json × List ℕ)
+number text = number_parts text (cond (starts 45 text) 1 0)
+
+-- ---- Values
+
+-- `true`, `false` or `null`.
+abbrev pub word : List ℕ → Json → List ℕ → Option (Json × List ℕ)
+word letters json text = cond (is_prefix letters text) (Some (json, drop (length letters) text)) None
+
+abbrev pub as_str : Option (List ℕ × List ℕ) → Option (Json × List ℕ)
+as_str None = None
+as_str (Some read) = Some (Str read.0, read.1)
+
+-- A reader of the values inside an array or an object, or `None` where no more may nest.
+abbrev pub Reader : Type 0
+Reader = List ℕ → Option (Json × List ℕ)
+
+-- The items of an array, after its `[` and the first item's whitespace. `fuel` only has to be more than the bytes.
+abbrev pub items : Reader → (fuel : ℕ) → List ℕ → List Json → Option (Json × List ℕ)
+items element zero _ _ = None
+items element (suc fuel) text done = elim (element (skip_space text)) [
+  | None ↦ None
+  | Some read ↦
+      let after = skip_space read.1 in
+      cond (starts 44 after) (items element fuel (drop 1 after) (done ++ [ read.0 ]))
+        (cond (starts 93 after) (Some (Array (as_items (done ++ [ read.0 ])), drop 1 after)) None)
+]
+
+abbrev pub array : Option Reader → List ℕ → Option (Json × List ℕ)
+array None _ = None
+array (Some element) text =
+    let inside = skip_space text in
+    cond (starts 93 inside) (Some (Array (as_items []), drop 1 inside)) (items element (suc (length inside)) inside [])
+
+-- The fields of an object, after its `{` and the first field's whitespace.
+abbrev pub members : Reader → (fuel : ℕ) → List ℕ → List (List ℕ × Json) → Option (Json × List ℕ)
+members element zero _ _ = None
+members element (suc fuel) text done =
+    let name = skip_space text in
+    cond (starts 34 name) (elim (string (drop 1 name)) [
+      | None ↦ None
+      | Some key ↦
+          let colon = skip_space key.1 in
+          cond (starts 58 colon) (elim (element (skip_space (drop 1 colon))) [
+            | None ↦ None
+            | Some read ↦
+                let after = skip_space read.1 in
+                cond (starts 44 after) (members element fuel (drop 1 after) (done ++ [ (key.0, read.0) ]))
+                  (cond (starts 125 after) (Some (Object (as_fields (done ++ [ (key.0, read.0) ])), drop 1 after)) None)
+          ]) None
+    ]) None
+
+abbrev pub object : Option Reader → List ℕ → Option (Json × List ℕ)
+object None _ = None
+object (Some element) text =
+    let inside = skip_space text in
+    cond (starts 125 inside) (Some (Object (as_fields []), drop 1 inside)) (members element (suc (length inside)) inside [])
+
+-- A value, whose arrays and objects read theirs with `inner`.
+abbrev pub node : Option Reader → List ℕ → Option (Json × List ℕ)
+node inner [] = None
+node inner (byte ∷ rest) =
+    cond (eqb byte 123) (object inner rest)
+      (cond (eqb byte 91) (array inner rest)
+        (cond (eqb byte 34) (as_str (string rest))
+          (cond (eqb byte 116) (word [ 116, 114, 117, 101 ] (Boolean true) (byte ∷ rest))
+            (cond (eqb byte 102) (word [ 102, 97, 108, 115, 101 ] (Boolean false) (byte ∷ rest))
+              (cond (eqb byte 110) (word [ 110, 117, 108, 108 ] Null (byte ∷ rest))
+                (cond (eqb byte 45 || is_digit byte) (number (byte ∷ rest)) None))))))
+
+-- A value with `room` more levels of arrays and objects allowed around what it holds.
+abbrev pub value : ℕ → List ℕ → Option (Json × List ℕ)
+value zero = node None
+value (suc room) = node (Some (value room))
+
+abbrev pub nested : ℕ → Option Reader
+nested zero = None
+nested (suc room) = Some (value room)
+
+-- A whole text: one value of at most 128 levels, with nothing but whitespace around it.
+abbrev pub parse : List ℕ → Option Json
+parse text = elim (value 128 (skip_space text)) [
+  | None ↦ None
+  | Some read ↦ cond (ended (skip_space read.1)) (Some read.0) None
+]

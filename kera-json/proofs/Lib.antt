@@ -1,0 +1,14 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kera_json.crate.needs as needs
+from Rattle.core.specs.Lemmas.Auto use auto
+from std.List use append-nil, append_assoc
+
+pub mod Json
+pub mod Steps
+pub mod Parse
+pub mod Write
+pub mod RoundTrip
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc)

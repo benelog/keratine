@@ -1,0 +1,24 @@
+-- The size of a value, which its derived drop and the writer's recursion fall by.
+
+from RattleGenerated.Prelude use ℕ, ◌+◌
+from Rattle.kera_json.types use
+    json-Json as Json, Array, Object, json-Json-list, json-Json-list-nil, json-Json-list-cons, json-Json-Object-pair,
+    json-Json-Object-pair-make, json-Json-Object-pair-list, json-Json-Object-pair-list-nil,
+    json-Json-Object-pair-list-cons
+
+abbrev mutual
+  pub size : Json → ℕ
+  size (Array items) = 1 + items_size items
+  size (Object fields) = 1 + fields_size fields
+  size _ = 1
+
+  pub items_size : json-Json-list → ℕ
+  items_size json-Json-list-nil = 0
+  items_size (json-Json-list-cons item rest) = size item + items_size rest
+
+  pub field_size : json-Json-Object-pair → ℕ
+  field_size (json-Json-Object-pair-make _ item) = size item
+
+  pub fields_size : json-Json-Object-pair-list → ℕ
+  fields_size json-Json-Object-pair-list-nil = 0
+  fields_size (json-Json-Object-pair-list-cons field rest) = field_size field + fields_size rest

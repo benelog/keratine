@@ -1,25 +1,14 @@
 use std::fmt;
 
-use crate::{parse, write, JsonError};
-
-/// A JSON value. An object keeps its fields in order, as a list of pairs.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Json {
-    Null,
-    Bool(bool),
-    /// A number written without a fraction or an exponent that fits in an `i64`.
-    Int(i64),
-    /// Any other number.
-    Float(f64),
-    Str(String),
-    Array(Vec<Json>),
-    Object(Vec<(String, Json)>),
-}
+use crate::{parse, write, Json, JsonError};
 
 impl Json {
     /// Parses one JSON value, with nothing but whitespace around it.
     pub fn parse(text: &str) -> Result<Json, JsonError> {
-        parse::parse(text)
+        match parse::parse(text) {
+            Ok(json) => Ok(json),
+            Err(failure) => Err(JsonError::at(failure.problem.message(), failure.at)),
+        }
     }
 
     /// An empty object, to fill with `with`.
@@ -212,16 +201,57 @@ impl Json {
 
     /// Compact JSON text. `to_string()` gives the same.
     pub fn to_compact(&self) -> String {
-        let mut out = String::new();
-        write::write(self, &mut out, None, 0);
-        out
+        write::text(self, false)
     }
 
     /// JSON text indented by two spaces a level.
     pub fn to_pretty(&self) -> String {
-        let mut out = String::new();
-        write::write(self, &mut out, Some(2), 0);
-        out
+        write::text(self, true)
+    }
+}
+
+// `json.rt` derives only `Drop`, which has to be total. These are what a derive would write, in the dialect.
+
+impl Clone for Json {
+    fn clone(&self) -> Json {
+        match self {
+            Json::Null => Json::Null,
+            Json::Bool(value) => Json::Bool(*value),
+            Json::Int(value) => Json::Int(*value),
+            Json::Float(value) => Json::Float(*value),
+            Json::Str(value) => Json::Str(value.clone()),
+            Json::Array(items) => Json::Array(items.clone()),
+            Json::Object(fields) => Json::Object(fields.clone()),
+        }
+    }
+}
+
+impl PartialEq for Json {
+    fn eq(&self, other: &Json) -> bool {
+        match (self, other) {
+            (Json::Null, Json::Null) => true,
+            (Json::Bool(a), Json::Bool(b)) => a == b,
+            (Json::Int(a), Json::Int(b)) => a == b,
+            (Json::Float(a), Json::Float(b)) => a == b,
+            (Json::Str(a), Json::Str(b)) => a == b,
+            (Json::Array(a), Json::Array(b)) => a == b,
+            (Json::Object(a), Json::Object(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Debug for Json {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Json::Null => write!(f, "Null"),
+            Json::Bool(value) => write!(f, "Bool({:?})", value),
+            Json::Int(value) => write!(f, "Int({:?})", value),
+            Json::Float(value) => write!(f, "Float({:?})", value),
+            Json::Str(value) => write!(f, "Str({:?})", value),
+            Json::Array(items) => write!(f, "Array({:?})", items),
+            Json::Object(fields) => write!(f, "Object({:?})", fields),
+        }
     }
 }
 

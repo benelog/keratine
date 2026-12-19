@@ -1,0 +1,139 @@
+-- What `src/write.rt` writes, as functions to lists of bytes.
+
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, ltb, true, ℕ, ℤ, pos, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌++◌, ◌||◌, ◌∷◌, ◌≤◌
+from Prim.Native.Nat use suc, zero
+from RattleIntegers.Integer use negsuc
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.core.specs.Numbers.Decimal use of_integer
+from Rattle.core.specs.Numbers.FloatDigits use text as float_digits
+from Rattle.core.specs.Numbers.F64 use to_bits
+from Rattle.core.specs.Numbers.F64.Plain use is_finite
+from Rattle.core.specs.Text.Characters use characters_of
+from Rattle.core.specs.Text.Utf8 use encode
+from RattleIeee.Float use Float, binary64
+from Rattle.kera_json.types use json-Json as Json, Null, Array, Object, Int, Str
+from Rattle.kera_json.types use Bool as Boolean, Float as Number
+from Rattle.kera_json.types use
+    json-Json-list, json-Json-list-nil, json-Json-list-cons, json-Json-Object-pair, json-Json-Object-pair-make,
+    json-Json-Object-pair-list, json-Json-Object-pair-list-nil, json-Json-Object-pair-list-cons
+from Rattle.kera_json.types use json-Json-list-back as as_items, json-Json-Object-pair-list-back as as_fields
+
+abbrev pub null : List ℕ
+null = [ 110, 117, 108, 108 ]
+
+abbrev pub has_point : List ℕ → Bool
+has_point [] = false
+has_point (byte ∷ rest) = eqb byte 46 || has_point rest
+
+-- The shortest digits that read back as the float, and `.0` if they have no point. `null` if it isn't finite.
+abbrev pub float_text : Float → List ℕ
+float_text x =
+    let digits = float_digits binary64 (to_bits x) in
+    cond (is_finite x) (digits ++ cond (has_point digits) [] [ 46, 48 ]) null
+
+abbrev pub hex_digit : ℕ → ℕ
+hex_digit value = cond (ltb value 10) (48 + value) (97 + (value - 10))
+
+-- How a character is written inside a string.
+abbrev pub escape : ℕ → List ℕ
+escape c =
+    cond (eqb c 34) [ 92, 34 ] (cond (eqb c 92) [ 92, 92 ] (cond (eqb c 10) [ 92, 110 ]
+      (cond (eqb c 13) [ 92, 114 ] (cond (eqb c 9) [ 92, 116 ] (cond (eqb c 8) [ 92, 98 ]
+        (cond (eqb c 12) [ 92, 102 ] (cond (eqb c 0x2028) [ 92, 117, 50, 48, 50, 56 ]
+          (cond (eqb c 0x2029) [ 92, 117, 50, 48, 50, 57 ]
+            (cond (ltb c 32) [ 92, 117, 48, 48, hex_digit (c / 16), hex_digit (c % 16) ] (encode c))))))))))
+
+abbrev pub escape_all : List ℕ → List ℕ
+escape_all [] = []
+escape_all (c ∷ rest) = escape c ++ escape_all rest
+
+abbrev pub quote : List ℕ → List ℕ
+quote text = 34 ∷ (escape_all (characters_of text) ++ [ 34 ])
+
+abbrev pub deeper : Bool → List ℕ → List ℕ
+deeper pretty prefix = cond pretty (prefix ++ [ 32, 32 ]) []
+
+abbrev pub new_line : Bool → List ℕ → List ℕ
+new_line pretty prefix = cond pretty (10 ∷ prefix) []
+
+abbrev pub word_true : List ℕ
+word_true = [ 116, 114, 117, 101 ]
+
+abbrev pub word_false : List ℕ
+word_false = [ 102, 97, 108, 115, 101 ]
+
+-- A value, its items each on a line of their own if `pretty`, indented by `prefix` and two more spaces a level.
+abbrev mutual
+  pub write : Bool → List ℕ → Json → List ℕ
+  write pretty prefix Null = null
+  write pretty prefix (Boolean flag) = cond flag word_true word_false
+  write pretty prefix (Int n) = of_integer n
+  write pretty prefix (Number x) = float_text x
+  write pretty prefix (Str text) = quote text
+  write pretty prefix (Array json-Json-list-nil) = [ 91, 93 ]
+  write pretty prefix (Array (json-Json-list-cons first rest)) =
+      91 ∷ (new_line pretty (deeper pretty prefix) ++ (write pretty (deeper pretty prefix) first
+        ++ (later_items pretty (deeper pretty prefix) rest ++ (new_line pretty prefix ++ [ 93 ]))))
+  write pretty prefix (Object json-Json-Object-pair-list-nil) = [ 123, 125 ]
+  write pretty prefix (Object (json-Json-Object-pair-list-cons first rest)) =
+      123 ∷ (field pretty (deeper pretty prefix) first
+        ++ (later_fields pretty (deeper pretty prefix) rest ++ (new_line pretty prefix ++ [ 125 ])))
+
+  -- The items after the first, each after a comma.
+  pub later_items : Bool → List ℕ → json-Json-list → List ℕ
+  later_items pretty inner json-Json-list-nil = []
+  later_items pretty inner (json-Json-list-cons item rest) =
+      44 ∷ (new_line pretty inner ++ (write pretty inner item ++ later_items pretty inner rest))
+
+  pub field : Bool → List ℕ → json-Json-Object-pair → List ℕ
+  field pretty inner (json-Json-Object-pair-make key item) =
+      new_line pretty inner ++ (quote key ++ (58 ∷ (cond pretty [ 32 ] [] ++ write pretty inner item)))
+
+  pub later_fields : Bool → List ℕ → json-Json-Object-pair-list → List ℕ
+  later_fields pretty inner json-Json-Object-pair-list-nil = []
+  later_fields pretty inner (json-Json-Object-pair-list-cons first rest) =
+      44 ∷ (field pretty inner first ++ later_fields pretty inner rest)
+
+-- What `write`'s loop has written of an array's items, after the `[` and before the line that closes it.
+abbrev pub written_items : Bool → List ℕ → List Json → List ℕ
+written_items pretty inner [] = []
+written_items pretty inner (first ∷ rest) =
+    new_line pretty inner ++ (write pretty inner first ++ later_items pretty inner (as_items rest))
+
+-- The same for an object's fields.
+abbrev pub written_fields : Bool → List ℕ → List (List ℕ × Json) → List ℕ
+written_fields pretty inner [] = []
+written_fields pretty inner (first ∷ rest) =
+    field pretty inner (json-Json-Object-pair-make first.0 first.1) ++ later_fields pretty inner (as_fields rest)
+
+-- ---- What reads back
+
+-- An integer that fits in an `i64`.
+abbrev pub InI64 : ℤ → Type 0
+InI64 (pos n) = n ≤ 9223372036854775807
+InI64 (negsuc n) = n ≤ 9223372036854775807
+
+-- A value that parsing its text gives back: at most `room` levels of arrays and objects, integers that fit in an
+-- `i64`, strings that are UTF-8, and no floats, whose text is the shortest that reads back but whose reading the
+-- proofs don't cover.
+abbrev mutual
+  pub Readable : ℕ → Json → Type 0
+  Readable room Null = Unit {0}
+  Readable room (Boolean _) = Unit {0}
+  Readable room (Int n) = InI64 n
+  Readable room (Number _) = ⊥
+  Readable room (Str text) = IsUtf8 text
+  Readable zero (Array _) = ⊥
+  Readable (suc room) (Array items) = ItemsReadable room items
+  Readable zero (Object _) = ⊥
+  Readable (suc room) (Object fields) = FieldsReadable room fields
+
+  pub ItemsReadable : ℕ → json-Json-list → Type 0
+  ItemsReadable room json-Json-list-nil = Unit {0}
+  ItemsReadable room (json-Json-list-cons item rest) = Readable room item × ItemsReadable room rest
+
+  pub FieldsReadable : ℕ → json-Json-Object-pair-list → Type 0
+  FieldsReadable room json-Json-Object-pair-list-nil = Unit {0}
+  FieldsReadable room (json-Json-Object-pair-list-cons (json-Json-Object-pair-make key item) rest) =
+      IsUtf8 key × Readable room item × FieldsReadable room rest

@@ -1,0 +1,345 @@
+-- The writer's answers: where `has_point` stops, and the characters `write_string` has written.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Write ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kera_json.crate.needs as needs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, [], cond, false, true, ℕ, length, drop, eqb, inl, inr, ◌||◌, ◌+◌, ◌++◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌
+from native.List use drop_of_length-le, get_elem?, length-take, take
+from std.List use append-nil, append_assoc
+from std.Path use ap, refl, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from Rattle.core.specs.Lemmas.Text.Characters use characters_back
+from Rattle.core.specs.Text.Characters use characters_of
+from Rattle.core.specs.Text.Utf8 use AreScalars, IsScalar, encode, encode_all
+from Rattle.kera_json.specs.Write use
+    deeper, escape, escape_all, field, has_point, later_fields, later_items, new_line, quote, write, written_fields,
+    written_items
+from Rattle.kera_json.types use json-Json as Json, Array, Object
+from Rattle.kera_json.types use json-Json-Object-pair-make as pair
+from Rattle.kera_json.types use json-Json-list-back as as_items, json-Json-Object-pair-list-back as as_fields
+from Rattle.kera_json.crate.proofs.Steps use eq-false
+from Rattle.kera_json.crate.proofs.RoundTrip use reads-back
+from Rattle.kera_json.specs.Parse use parse
+
+pub has_point-step : (bytes : List ℕ) (i b : ℕ) → get_elem? bytes i ≡ Some b → (b ≡ 46 → ⊥)
+    → has_point (drop i bytes) ≡ has_point (drop (i + 1) bytes)
+has_point-step bytes i b found other = rw (drop_next bytes i found, eq-false b 46 other) refl
+
+pub has_point-yes : (bytes : List ℕ) (i : ℕ) → get_elem? bytes i ≡ Some 46 → has_point (drop i bytes) ≡ true
+has_point-yes bytes i found = rw (drop_next bytes i found) refl
+
+pub has_point-end : (bytes : List ℕ) (i : ℕ) → length bytes ≤ i → has_point (drop i bytes) ≡ false
+has_point-end bytes i ended = rw (drop_of_length-le bytes ended) refl
+
+pub scalars-snoc : (done : List ℕ) (c : ℕ) → AreScalars done → IsScalar c → AreScalars (done ++ [ c ])
+scalars-snoc [] c _ scalar = (scalar, tt)
+scalars-snoc (x ∷ rest) c all scalar = (all.0, scalars-snoc rest c all.1 scalar)
+
+pub encode_all-snoc : (done : List ℕ) (c : ℕ) → encode_all (done ++ [ c ]) ≡ encode_all done ++ encode c
+encode_all-snoc [] c = append-nil (encode c)
+encode_all-snoc (x ∷ rest) c =
+    ap (λ tail. encode x ++ tail) (encode_all-snoc rest c) ∙ sym (append_assoc (encode x) (encode_all rest) (encode c))
+
+pub escape_all-snoc : (done : List ℕ) (c : ℕ) → escape_all (done ++ [ c ]) ≡ escape_all done ++ escape c
+escape_all-snoc [] c = append-nil (escape c)
+escape_all-snoc (x ∷ rest) c =
+    ap (λ tail. escape x ++ tail) (escape_all-snoc rest c) ∙ sym (append_assoc (escape x) (escape_all rest) (escape c))
+
+pub write-has_point-returns-then-bytes-eq46 {𝓁} : needs.write-has_point-returns-then-bytes-eq46-goal {𝓁}
+write-has_point-returns-then-bytes-eq46 known =
+    sym (known.loop-i.invariant.1
+      ∙ has_point-yes known.args.bytes.now known.loop-i.i (known.element-bytes.is ∙ ap Some known.if-bytes-eq46.is))
+
+pub write-has_point-loop-i-preserved {𝓁} : needs.write-has_point-loop-i-preserved-goal {𝓁}
+write-has_point-loop-i-preserved known =
+    ( omega only (known.i.is, known.loop-i-test.is, known.len.ensures.value)
+    , known.loop-i.invariant.1
+        ∙ has_point-step known.args.bytes.now known.loop-i.i known.element-bytes.value known.element-bytes.is
+            known.if-bytes-eq46.is
+        ∙ ap (λ n. has_point (drop n known.args.bytes.now)) (sym known.i.is) )
+
+pub write-write_string-characters-init {𝓁} : needs.write-write_string-characters-init-goal {𝓁}
+write-write_string-characters-init known =
+    ([], tt, sym known.chars.ensures.same, known.push.ensures.value)
+
+pub write-write_string-characters-preserved {𝓁} : needs.write-write_string-characters-preserved-goal {𝓁}
+write-write_string-characters-preserved known =
+    let kept = known.characters.invariant in
+    let done = kept.0 in
+    let c = known.in-Some.field-0 in
+    let step = (rw known.in-Some.is at known.next.ensures.value).lower in
+    ( done ++ [ c ]
+    , scalars-snoc done c kept.1 step.0
+    , kept.2 ∙ ap (λ rest. encode_all done ++ rest) step.1
+        ∙ sym (append_assoc (encode_all done) (encode c) known.borrow-next.new)
+        ∙ ap (λ front. front ++ known.borrow-next.new) (sym (encode_all-snoc done c))
+    , known.write_char.ensures.value
+        ∙ ap (λ front. front ++ escape c) kept.3
+        ∙ append_assoc known.args.out.old (34 ∷ escape_all done) (escape c)
+        ∙ ap (λ tail. known.args.out.old ++ (34 ∷ tail)) (sym (escape_all-snoc done c)) )
+
+pub write-write_string-returns {𝓁} : needs.write-write_string-returns-goal {𝓁}
+write-write_string-returns known =
+    let kept = known.characters.invariant in
+    let done = kept.0 in
+    let ended = (rw known.in-None.is at known.next.ensures.value).lower in
+    let whole : known.args.text.now ≡ encode_all done =
+        kept.2 ∙ ap (λ rest. encode_all done ++ rest) ended.2 ∙ append-nil (encode_all done) in
+    let read : characters_of known.args.text.now ≡ done = ap characters_of whole ∙ characters_back done kept.1 in
+    known.push-2.ensures.value
+      ∙ ap (λ front. front ++ [ 34 ]) kept.3
+      ∙ append_assoc known.args.out.old (34 ∷ escape_all done) [ 34 ]
+      ∙ ap (λ cs. known.args.out.old ++ (34 ∷ (escape_all cs ++ [ 34 ]))) (sym read)
+
+-- ---- Lists the writer appends to
+
+pub take-all : {A : Type 0} (list : List A) (n : ℕ) → length list ≤ n → take n list ≡ list
+take-all [] zero _ = refl
+take-all [] (suc n) _ = refl
+take-all (x ∷ rest) zero longer = absurd (grind (longer))
+take-all (x ∷ rest) (suc n) longer = ap (λ tail. x ∷ tail) (take-all rest n (grind (longer)))
+
+pub some-same : {A : Type 0} (a b : A) → Some a ≡ Some b → a ≡ b
+some-same a b same = subst (λ o. elim o [ Some y ↦ a ≡ y | None ↦ ⊥ ]) same refl
+
+pub open-first : (a f : List ℕ) (o : ℕ) → (a ++ [ o ]) ++ f ≡ a ++ (o ∷ f)
+open-first a f o = append_assoc a [ o ] f
+
+pub open-next : (a w f : List ℕ) (o s : ℕ) → ((a ++ (o ∷ w)) ++ [ s ]) ++ f ≡ a ++ (o ∷ (w ++ (s ∷ f)))
+open-next a w f o s = append_assoc (a ++ (o ∷ w)) [ s ] f ∙ append_assoc a (o ∷ w) (s ∷ f)
+
+pub close-out : (a b c d : List ℕ) (o : ℕ) → ((a ++ (o ∷ b)) ++ c) ++ d ≡ a ++ (o ∷ (b ++ (c ++ d)))
+close-out a b c d o = append_assoc (a ++ (o ∷ b)) c d ∙ append_assoc a (o ∷ b) (c ++ d)
+
+pub field-out : (a nl q sp w : List ℕ)
+    → ((((a ++ nl) ++ q) ++ [ 58 ]) ++ sp) ++ w ≡ a ++ (nl ++ (q ++ (58 ∷ (sp ++ w))))
+field-out a nl q sp w =
+    append_assoc (((a ++ nl) ++ q) ++ [ 58 ]) sp w ∙ append_assoc ((a ++ nl) ++ q) [ 58 ] (sp ++ w)
+      ∙ append_assoc (a ++ nl) q (58 ∷ (sp ++ w)) ∙ append_assoc a nl (q ++ (58 ∷ (sp ++ w)))
+
+-- ---- What the loops have written
+
+pub later_items-snoc : (pretty : Bool) (inner : List ℕ) (rest : List Json) (x : Json)
+    → later_items pretty inner (as_items (rest ++ [ x ]))
+      ≡ later_items pretty inner (as_items rest) ++ (44 ∷ (new_line pretty inner ++ write pretty inner x))
+later_items-snoc pretty inner [] x =
+    ap (λ t. 44 ∷ (new_line pretty inner ++ t)) (append-nil (write pretty inner x))
+later_items-snoc pretty inner (y ∷ ys) x =
+    let tail = 44 ∷ (new_line pretty inner ++ write pretty inner x) in
+    ap (λ t. 44 ∷ (new_line pretty inner ++ (write pretty inner y ++ t))) (later_items-snoc pretty inner ys x)
+      ∙ ap (λ t. 44 ∷ (new_line pretty inner ++ t))
+          (sym (append_assoc (write pretty inner y) (later_items pretty inner (as_items ys)) tail))
+      ∙ ap (λ t. 44 ∷ t)
+          (sym (append_assoc (new_line pretty inner) (write pretty inner y ++ later_items pretty inner (as_items ys)) tail))
+
+pub written_items-one : (pretty : Bool) (inner : List ℕ) (x : Json)
+    → written_items pretty inner [ x ] ≡ new_line pretty inner ++ write pretty inner x
+written_items-one pretty inner x = ap (λ t. new_line pretty inner ++ t) (append-nil (write pretty inner x))
+
+pub written_items-snoc : (pretty : Bool) (inner : List ℕ) (done : List Json) (x : Json) → 0 < length done
+    → written_items pretty inner (done ++ [ x ])
+      ≡ written_items pretty inner done ++ (44 ∷ (new_line pretty inner ++ write pretty inner x))
+written_items-snoc pretty inner [] x some_ = absurd (grind (some_))
+written_items-snoc pretty inner (f ∷ rest) x _ =
+    let tail = 44 ∷ (new_line pretty inner ++ write pretty inner x) in
+    ap (λ t. new_line pretty inner ++ (write pretty inner f ++ t)) (later_items-snoc pretty inner rest x)
+      ∙ ap (λ t. new_line pretty inner ++ t)
+          (sym (append_assoc (write pretty inner f) (later_items pretty inner (as_items rest)) tail))
+      ∙ sym (append_assoc (new_line pretty inner) (write pretty inner f ++ later_items pretty inner (as_items rest)) tail)
+
+pub later_fields-snoc : (pretty : Bool) (inner : List ℕ) (rest : List (List ℕ × Json)) (x : List ℕ × Json)
+    → later_fields pretty inner (as_fields (rest ++ [ x ]))
+      ≡ later_fields pretty inner (as_fields rest) ++ (44 ∷ field pretty inner (pair x.0 x.1))
+later_fields-snoc pretty inner [] x = ap (λ t. 44 ∷ t) (append-nil (field pretty inner (pair x.0 x.1)))
+later_fields-snoc pretty inner (y ∷ ys) x =
+    ap (λ t. 44 ∷ (field pretty inner (pair y.0 y.1) ++ t)) (later_fields-snoc pretty inner ys x)
+      ∙ ap (λ t. 44 ∷ t)
+          (sym (append_assoc (field pretty inner (pair y.0 y.1)) (later_fields pretty inner (as_fields ys))
+            (44 ∷ field pretty inner (pair x.0 x.1))))
+
+pub written_fields-one : (pretty : Bool) (inner : List ℕ) (x : List ℕ × Json)
+    → written_fields pretty inner [ x ] ≡ field pretty inner (pair x.0 x.1)
+written_fields-one pretty inner x = append-nil (field pretty inner (pair x.0 x.1))
+
+pub written_fields-snoc : (pretty : Bool) (inner : List ℕ) (done : List (List ℕ × Json)) (x : List ℕ × Json)
+    → 0 < length done
+    → written_fields pretty inner (done ++ [ x ])
+      ≡ written_fields pretty inner done ++ (44 ∷ field pretty inner (pair x.0 x.1))
+written_fields-snoc pretty inner [] x some_ = absurd (grind (some_))
+written_fields-snoc pretty inner (f ∷ rest) x _ =
+    ap (λ t. field pretty inner (pair f.0 f.1) ++ t) (later_fields-snoc pretty inner rest x)
+      ∙ sym (append_assoc (field pretty inner (pair f.0 f.1)) (later_fields pretty inner (as_fields rest))
+          (44 ∷ field pretty inner (pair x.0 x.1)))
+
+pub array-text : (pretty : Bool) (prefix : List ℕ) (items : List Json) → 0 < length items
+    → write pretty prefix (Array (as_items items))
+      ≡ 91 ∷ (written_items pretty (deeper pretty prefix) items ++ (new_line pretty prefix ++ [ 93 ]))
+array-text pretty prefix [] some_ = absurd (grind (some_))
+array-text pretty prefix (f ∷ rest) _ =
+    let inner = deeper pretty prefix in
+    let t = new_line pretty prefix ++ [ 93 ] in
+    sym (ap (λ s. 91 ∷ s)
+      (append_assoc (new_line pretty inner) (write pretty inner f ++ later_items pretty inner (as_items rest)) t
+        ∙ ap (λ s. new_line pretty inner ++ s) (append_assoc (write pretty inner f) (later_items pretty inner (as_items rest)) t)))
+
+pub object-text : (pretty : Bool) (prefix : List ℕ) (fields : List (List ℕ × Json)) → 0 < length fields
+    → write pretty prefix (Object (as_fields fields))
+      ≡ 123 ∷ (written_fields pretty (deeper pretty prefix) fields ++ (new_line pretty prefix ++ [ 125 ]))
+object-text pretty prefix [] some_ = absurd (grind (some_))
+object-text pretty prefix (f ∷ rest) _ =
+    let inner = deeper pretty prefix in
+    sym (ap (λ s. 123 ∷ s)
+      (append_assoc (field pretty inner (pair f.0 f.1)) (later_fields pretty inner (as_fields rest))
+        (new_line pretty prefix ++ [ 125 ])))
+
+-- ---- write
+
+pub write-write-loop-i-preserved {𝓁} : needs.write-write-loop-i-preserved-goal {𝓁}
+write-write-loop-i-preserved known =
+    let kept = known.loop-i.invariant in
+    let pretty = known.args.pretty in
+    let items = known.in-Array.field-0 in
+    let inner = known.deeper-inner.result in
+    let i = known.loop-i.i in
+    let x = known.element-value.value in
+    let old = known.args.out.old in
+    let found : get_elem? items i ≡ Some x = rw known.deref-in-Array-2.ensures.value at known.element-value.is in
+    let taken : take (i + 1) items ≡ take i items ++ [ x ] = take_next items i found in
+    let line : known.borrow-new_line.new ≡ known.if-i-gt0.out ++ new_line pretty inner =
+        rw known.deref-in-Array.ensures.value at known.new_line.ensures.value in
+    let item : known.borrow-write.new ≡ known.borrow-new_line.new ++ write pretty inner x =
+        rw known.deref-in-Array-3.ensures.value at known.write.ensures.value in
+    let piece = new_line pretty inner ++ write pretty inner x in
+    let after : known.borrow-write.new ≡ known.if-i-gt0.out ++ piece =
+        item ∙ ap (λ o. o ++ write pretty inner x) line ∙ append_assoc known.if-i-gt0.out (new_line pretty inner) (write pretty inner x) in
+    ( kept.0
+    , omega only (known.i.is, known.loop-i-test.is, known.len.ensures.value)
+    , rw known.i.is (after ∙ elim known.if-i-gt0.branch [
+        | inl later ↦
+            let comma : known.if-i-gt0.out ≡ (old ++ (91 ∷ written_items pretty inner (take i items))) ++ [ 44 ] =
+                later.out-is ∙ later.push-then-i-gt0.ensures.value ∙ ap (λ o. o ++ [ 44 ]) kept.2 in
+            let some_ : 0 < length (take i items) = rw length-take (omega only (later.if-i-gt0.is, known.loop-i-test.is, known.len.ensures.value)) in
+            ap (λ o. o ++ piece) comma ∙ open-next old (written_items pretty inner (take i items)) piece 91 44
+              ∙ ap (λ w. old ++ (91 ∷ w))
+                  (sym (ap (written_items pretty inner) taken ∙ written_items-snoc pretty inner (take i items) x some_))
+        | inr first ↦
+            let zero_ : i ≡ 0 = omega only (first.if-i-gt0.is) in
+            let opened : known.if-i-gt0.out ≡ old ++ [ 91 ] = first.out-is ∙ kept.2 ∙ rw zero_ refl in
+            let one : take (i + 1) items ≡ [ x ] = taken ∙ rw zero_ refl in
+            ap (λ o. o ++ piece) opened ∙ open-first old piece 91
+              ∙ ap (λ w. old ++ (91 ∷ w))
+                  (sym (ap (written_items pretty inner) one ∙ written_items-one pretty inner x))
+      ]) )
+
+pub write-write-loop-i-in-Object-preserved {𝓁} : needs.write-write-loop-i-in-Object-preserved-goal {𝓁}
+write-write-loop-i-in-Object-preserved known =
+    let kept = known.loop-i-in-Object.invariant in
+    let pretty = known.args.pretty in
+    let fields = known.in-Object.field-0 in
+    let inner = known.deeper-inner-in-Object.result in
+    let i = known.loop-i-in-Object.i in
+    let x = known.element-value.value in
+    let old = known.args.out.old in
+    let found : get_elem? fields i ≡ Some x = rw known.deref-in-Object-2.ensures.value at known.element-value.is in
+    let found2 : get_elem? fields i ≡ Some known.element-value-2.value =
+        rw known.deref-in-Object-4.ensures.value at known.element-value-2.is in
+    let same : x ≡ known.element-value-2.value = some-same x known.element-value-2.value (sym found ∙ found2) in
+    let taken : take (i + 1) fields ≡ take i fields ++ [ x ] = take_next fields i found in
+    let nl = new_line pretty inner in
+    let q = quote x.0 in
+    let sp = cond pretty [ 32 ] [] in
+    let w = write pretty inner x.1 in
+    let a = known.if-i-gt0-in-Object.out in
+    let line : known.borrow-new_line-in-Object.new ≡ a ++ nl =
+        rw known.deref-in-Object.ensures.value at known.new_line-in-Object.ensures.value in
+    let quoted : known.borrow-write_string-in-Object.new ≡ known.borrow-new_line-in-Object.new ++ q =
+        rw known.deref-in-Object-3.ensures.value at known.write_string-in-Object.ensures.value in
+    let colon : known.borrow-push-in-Object-2.new ≡ known.borrow-write_string-in-Object.new ++ [ 58 ] =
+        known.push-in-Object-2.ensures.value in
+    let space : known.if-pretty.out ≡ known.borrow-push-in-Object-2.new ++ sp =
+        elim known.if-pretty.branch [
+          | inl yes_ ↦ yes_.out-is ∙ yes_.push-then-pretty.ensures.value ∙ rw yes_.if-pretty.is refl
+          | inr no_ ↦ no_.out-is ∙ sym (append-nil known.borrow-push-in-Object-2.new) ∙ rw no_.if-pretty.is refl
+        ] in
+    let valued : known.borrow-write-in-Object.new ≡ known.if-pretty.out ++ w =
+        rw (known.deref-in-Object-5.ensures.value, sym same) at known.write-in-Object.ensures.value in
+    let piece = field pretty inner (pair x.0 x.1) in
+    let after : known.borrow-write-in-Object.new ≡ a ++ piece =
+        valued ∙ ap (λ o. o ++ w) (space ∙ ap (λ o. o ++ sp) (colon ∙ ap (λ o. o ++ [ 58 ]) (quoted ∙ ap (λ o. o ++ q) line)))
+          ∙ field-out a nl q sp w in
+    ( kept.0
+    , omega only (known.i.is, known.loop-i-in-Object-test.is, known.len-in-Object.ensures.value)
+    , rw known.i.is (after ∙ elim known.if-i-gt0-in-Object.branch [
+        | inl later ↦
+            let comma : a ≡ (old ++ (123 ∷ written_fields pretty inner (take i fields))) ++ [ 44 ] =
+                later.out-is ∙ later.push-then-i-gt0-2.ensures.value ∙ ap (λ o. o ++ [ 44 ]) kept.2 in
+            let some_ : 0 < length (take i fields) =
+                rw length-take (omega only (later.if-i-gt0-in-Object.is, known.loop-i-in-Object-test.is, known.len-in-Object.ensures.value)) in
+            ap (λ o. o ++ piece) comma ∙ open-next old (written_fields pretty inner (take i fields)) piece 123 44
+              ∙ ap (λ f. old ++ (123 ∷ f))
+                  (sym (ap (written_fields pretty inner) taken ∙ written_fields-snoc pretty inner (take i fields) x some_))
+        | inr first ↦
+            let zero_ : i ≡ 0 = omega only (first.if-i-gt0-in-Object.is) in
+            let opened : a ≡ old ++ [ 123 ] = first.out-is ∙ kept.2 ∙ rw zero_ refl in
+            let one : take (i + 1) fields ≡ [ x ] = taken ∙ rw zero_ refl in
+            ap (λ o. o ++ piece) opened ∙ open-first old piece 123
+              ∙ ap (λ f. old ++ (123 ∷ f)) (sym (ap (written_fields pretty inner) one ∙ written_fields-one pretty inner x))
+      ]) )
+
+pub write-write-returns {𝓁} : needs.write-write-returns-goal {𝓁}
+write-write-returns known =
+    let pretty = known.args.pretty in
+    let prefix = known.args.prefix.now in
+    let old = known.args.out.old in
+    elim known.match-value.branch [
+      | inl way ↦ rw way.in-Null.is way.push_str.ensures.value
+      | inr (inl way) ↦
+          rw way.in-Bool.is (elim way.if-flag.branch [
+            | inl yes_ ↦ rw yes_.if-flag.is yes_.push_str-then-flag.ensures.value
+            | inr no_ ↦ rw no_.if-flag.is no_.push_str-else-flag.ensures.value
+          ])
+      | inr (inr (inl way)) ↦
+          rw way.in-Int.is (rw (way.deref.ensures.value, way.to_string.ensures.value) at way.push_str-in-Int.ensures.value)
+      | inr (inr (inr (inl way))) ↦ rw way.in-Float.is way.write_float.ensures.value
+      | inr (inr (inr (inr (inl way)))) ↦
+          rw way.in-Str.is (rw way.deref-in-Str.ensures.value at way.write_string.ensures.value)
+      | inr (inr (inr (inr (inr (inl way))))) ↦
+          let kept = way.loop-i.invariant in
+          let items = way.in-Array.field-0 in
+          let inner = way.deeper-inner.result in
+          let some_ : 0 < length items = grind (way.is_empty.ensures.value, way.if-is_empty.is) in
+          let all : take way.loop-i.i items ≡ items =
+              take-all items way.loop-i.i (omega only (way.loop-i-test.is, way.len.ensures.value)) in
+          let done_ : way.loop-i.out ≡ old ++ (91 ∷ written_items pretty inner items) = kept.2 ∙ rw all refl in
+          rw way.in-Array.is
+            (way.push-in-Array-2.ensures.value
+              ∙ ap (λ o. o ++ [ 93 ]) (way.new_line-in-Array.ensures.value ∙ ap (λ o. o ++ new_line pretty prefix) done_)
+              ∙ close-out old (written_items pretty inner items) (new_line pretty prefix) [ 93 ] 91
+              ∙ ap (λ t. old ++ t)
+                  (sym (array-text pretty prefix items some_
+                    ∙ rw way.deeper-inner.ensures.value refl)))
+      | inr (inr (inr (inr (inr (inr way))))) ↦
+          let kept = way.loop-i-in-Object.invariant in
+          let fields = way.in-Object.field-0 in
+          let inner = way.deeper-inner-in-Object.result in
+          let some_ : 0 < length fields = grind (way.is_empty-in-Object.ensures.value, way.if-is_empty-in-Object.is) in
+          let all : take way.loop-i-in-Object.i fields ≡ fields =
+              take-all fields way.loop-i-in-Object.i (omega only (way.loop-i-in-Object-test.is, way.len-in-Object.ensures.value)) in
+          let done_ : way.loop-i-in-Object.out ≡ old ++ (123 ∷ written_fields pretty inner fields) = kept.2 ∙ rw all refl in
+          rw way.in-Object.is
+            (way.push-in-Object-3.ensures.value
+              ∙ ap (λ o. o ++ [ 125 ]) (way.new_line-in-Object-2.ensures.value ∙ ap (λ o. o ++ new_line pretty prefix) done_)
+              ∙ close-out old (written_fields pretty inner fields) (new_line pretty prefix) [ 125 ] 123
+              ∙ ap (λ t. old ++ t)
+                  (sym (object-text pretty prefix fields some_
+                    ∙ rw way.deeper-inner-in-Object.ensures.value refl)))
+    ]
+
+pub write-text-returns-clause-reads_back {𝓁} : needs.write-text-returns-clause-reads_back-goal {𝓁}
+write-text-returns-clause-reads_back known readable =
+    let out : known.borrow-write.new ≡ write known.args.pretty [] known.args.value.now =
+        known.write.ensures.value ∙ rw known.new-out.ensures.value refl in
+    ap parse out ∙ reads-back known.args.pretty known.args.value.now readable
