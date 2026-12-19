@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use keratine_db::{Connect, Connection, Database, DbError, PoolConfig};
+use keratine_db::{Connect, Connection, Database, DbError, DbTarget, PoolConfig};
 
 use crate::MySqlConnection;
 
@@ -183,6 +183,10 @@ impl MySqlOptions {
 impl Connect for MySqlOptions {
     fn connect(&self) -> Result<Box<dyn Connection>, DbError> {
         Ok(Box::new(self.open()?))
+    }
+
+    fn target(&self) -> DbTarget {
+        DbTarget { system: "mysql".to_string(), namespace: self.database.clone(), host: Some(self.host.clone()), port: Some(self.port) }
     }
 }
 

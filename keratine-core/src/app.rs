@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use kera_json::Json;
 
+use crate::observe::{Outcome, RequestObserver};
 use crate::router::{split_path, Lookup, PathPattern, Router};
 use crate::server::{self, Server, ServerConfig};
 use crate::{HttpError, Method, Request, Response, Status};
@@ -14,6 +15,19 @@ type Before = Box<dyn Fn(&Request) -> Option<Response> + Send + Sync>;
 type After = Box<dyn Fn(&Request, Response) -> Response + Send + Sync>;
 type ErrorPage = Box<dyn Fn(&Request, &HttpError) -> Response + Send + Sync>;
 
+/// What `dispatch` decided: the response before the `after` filters, the route that ran, and the error it returned.
+struct Dispatched<'s> {
+    response: Response,
+    route: Option<&'s str>,
+    error: Option<HttpError>,
+}
+
+impl Dispatched<'_> {
+    fn answered(response: Response) -> Dispatched<'static> {
+        Dispatched { response, route: None, error: None }
+    }
+}
+
 /// The application: routes, filters and settings, built before it starts and fixed after.
 ///
 /// `handle` runs one request through it without a network, which is what the server and tests both call. Between
@@ -23,6 +37,7 @@ pub struct App {
     befores: Vec<(Option<PathPattern>, Before)>,
     afters: Vec<After>,
     error_page: Option<ErrorPage>,
+    observers: Vec<Box<dyn RequestObserver>>,
     prefix: String,
     config: ServerConfig,
     log_requests: bool,
@@ -35,6 +50,7 @@ impl App {
             befores: Vec::new(),
             afters: Vec::new(),
             error_page: None,
+            observers: Vec::new(),
             prefix: String::new(),
             config: ServerConfig::default(),
             log_requests: false,
@@ -144,6 +160,13 @@ impl App {
         self
     }
 
+    /// Adds an observer that sees each request start and finish, as a tracer does. Observers see a request in the
+    /// order they were added.
+    pub fn observe<O: RequestObserver + 'static>(&mut self, observer: O) -> &mut App {
+        self.observers.push(Box::new(observer));
+        self
+    }
+
     /// Logs each request's method, path, status and time to standard error.
     pub fn log_requests(&mut self) -> &mut App {
         self.log_requests = true;
@@ -163,18 +186,29 @@ impl App {
     pub fn handle(&self, request: Request) -> Response {
         let started = Instant::now();
         let mut request = request;
-        let mut response = self.dispatch(&mut request);
+        for observer in &self.observers {
+            observer.started(&request);
+        }
+        let Dispatched { response, route, error } = self.dispatch(&mut request);
+        let mut response = response;
         for after in &self.afters {
             response = after(&request, response);
         }
+        let elapsed = started.elapsed();
+        if !self.observers.is_empty() {
+            let outcome = Outcome { response: &response, route, error: error.as_ref(), elapsed };
+            for observer in &self.observers {
+                observer.finished(&request, &outcome);
+            }
+        }
         if self.log_requests {
-            let micros = started.elapsed().as_micros();
+            let micros = elapsed.as_micros();
             eprintln!("{} {} {} {}.{:03}ms", request.method(), request.path(), response.status().code(), micros / 1000, micros % 1000);
         }
         response
     }
 
-    fn dispatch(&self, request: &mut Request) -> Response {
+    fn dispatch(&self, request: &mut Request) -> Dispatched<'_> {
         if !self.befores.is_empty() {
             let segments = split_path(request.raw_path());
             for (pattern, filter) in &self.befores {
@@ -184,14 +218,14 @@ impl App {
                 };
                 if applies {
                     if let Some(response) = filter(request) {
-                        return response;
+                        return Dispatched::answered(response);
                     }
                 }
             }
         }
         let method = request.method();
         let found = match self.router.find(method, request.raw_path()) {
-            Lookup::Found(handler, params) => Some((handler, params)),
+            Lookup::Found(handler, params, route) => Some((handler, params, route)),
             Lookup::WrongMethod(allowed) => {
                 let mut names = String::new();
                 for (i, allowed_method) in allowed.iter().enumerate() {
@@ -201,24 +235,29 @@ impl App {
                     names.push_str(allowed_method.as_str());
                 }
                 if method == Method::Options {
-                    return Response::no_content().with_header("Allow", &names);
+                    return Dispatched::answered(Response::no_content().with_header("Allow", &names));
                 }
                 let error = HttpError::new(Status::METHOD_NOT_ALLOWED, &format!("{} is not allowed here", method));
-                return self.error_response(request, &error).with_header("Allow", &names);
+                let response = self.error_response(request, &error).with_header("Allow", &names);
+                return Dispatched { response, route: None, error: Some(error) };
             }
             Lookup::Missing => None,
         };
         match found {
-            Some((handler, params)) => {
+            Some((handler, params, route)) => {
                 request.set_path_params(params);
                 match handler(request) {
-                    Ok(response) => response,
-                    Err(error) => self.error_response(request, &error),
+                    Ok(response) => Dispatched { response, route: Some(route), error: None },
+                    Err(error) => {
+                        let response = self.error_response(request, &error);
+                        Dispatched { response, route: Some(route), error: Some(error) }
+                    }
                 }
             }
             None => {
                 let error = HttpError::not_found(&format!("no route for {}", request.path()));
-                self.error_response(request, &error)
+                let response = self.error_response(request, &error);
+                Dispatched { response, route: None, error: Some(error) }
             }
         }
     }

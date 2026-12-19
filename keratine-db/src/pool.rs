@@ -1,7 +1,7 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::{Connect, Connection, DbError, ErrorKind, Executed, Row, Value};
+use crate::{Connect, Connection, DbError, DbTarget, ErrorKind, Executed, Row, StatementEvent, StatementKind, StatementObserver, Value};
 
 /// How many connections a pool keeps, and how long a caller waits for one.
 #[derive(Clone, Debug)]
@@ -23,6 +23,7 @@ struct Idle {
 
 struct Pool {
     connector: Box<dyn Connect>,
+    target: DbTarget,
     config: PoolConfig,
     idle: Mutex<Idle>,
     returned: Condvar,
@@ -44,18 +45,37 @@ impl Pool {
 #[derive(Clone)]
 pub struct Database {
     pool: Arc<Pool>,
+    observer: Option<Arc<dyn StatementObserver>>,
 }
 
 impl Database {
     /// A pool that opens connections through `connector` as callers need them.
     pub fn new<C: Connect + 'static>(connector: C, config: PoolConfig) -> Database {
+        let target = connector.target();
         let pool = Pool {
             connector: Box::new(connector),
+            target,
             config,
             idle: Mutex::new(Idle { connections: Vec::new(), open: 0 }),
             returned: Condvar::new(),
         };
-        Database { pool: Arc::new(pool) }
+        Database { pool: Arc::new(pool), observer: None }
+    }
+
+    /// This pool with an observer that sees every statement run through it, and through its clones made after.
+    pub fn observed<O: StatementObserver + 'static>(mut self, observer: O) -> Database {
+        let observer: Arc<dyn StatementObserver> = Arc::new(observer);
+        self.observer = Some(observer);
+        self
+    }
+
+    /// What the pool's connections are to.
+    pub fn target(&self) -> &DbTarget {
+        &self.pool.target
+    }
+
+    fn pooled(&self, connection: Box<dyn Connection>) -> PooledConnection {
+        PooledConnection { connection: Some(connection), pool: self.pool.clone(), observer: self.observer.clone(), is_broken: false }
     }
 
     /// A connection for this thread alone, which goes back to the pool when dropped.
@@ -66,7 +86,7 @@ impl Database {
             if let Some(mut connection) = idle.connections.pop() {
                 drop(idle);
                 if connection.is_alive() {
-                    return Ok(PooledConnection { connection: Some(connection), pool: self.pool.clone(), is_broken: false });
+                    return Ok(self.pooled(connection));
                 }
                 self.pool.give_back(None);
                 idle = self.pool.idle.lock().unwrap();
@@ -76,7 +96,7 @@ impl Database {
                 idle.open += 1;
                 drop(idle);
                 return match self.pool.connector.connect() {
-                    Ok(connection) => Ok(PooledConnection { connection: Some(connection), pool: self.pool.clone(), is_broken: false }),
+                    Ok(connection) => Ok(self.pooled(connection)),
                     Err(error) => {
                         self.pool.give_back(None);
                         Err(error)
@@ -155,6 +175,7 @@ impl Database {
 pub struct PooledConnection {
     connection: Option<Box<dyn Connection>>,
     pool: Arc<Pool>,
+    observer: Option<Arc<dyn StatementObserver>>,
     is_broken: bool,
 }
 
@@ -175,13 +196,30 @@ impl PooledConnection {
         result
     }
 
+    /// Tells the observer, if there is one, about a statement that took `elapsed`.
+    fn report(&self, sql: &str, kind: StatementKind, rows: Option<u64>, error: Option<&DbError>, elapsed: Duration) {
+        if let Some(observer) = &self.observer {
+            observer.statement(&StatementEvent { target: &self.pool.target, sql, kind, rows, error, elapsed });
+        }
+    }
+
     pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Executed, DbError> {
+        let started = Instant::now();
         let result = self.inner().execute(sql, params);
+        match &result {
+            Ok(executed) => self.report(sql, StatementKind::Execute, Some(executed.rows_affected), None, started.elapsed()),
+            Err(error) => self.report(sql, StatementKind::Execute, None, Some(error), started.elapsed()),
+        }
         self.check(result)
     }
 
     pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
+        let started = Instant::now();
         let result = self.inner().query(sql, params);
+        match &result {
+            Ok(rows) => self.report(sql, StatementKind::Query, Some(rows.len() as u64), None, started.elapsed()),
+            Err(error) => self.report(sql, StatementKind::Query, None, Some(error), started.elapsed()),
+        }
         self.check(result)
     }
 
@@ -203,7 +241,12 @@ impl PooledConnection {
     }
 
     pub fn execute_batch(&mut self, sql: &str) -> Result<(), DbError> {
+        let started = Instant::now();
         let result = self.inner().execute_batch(sql);
+        match &result {
+            Ok(()) => self.report(sql, StatementKind::Batch, None, None, started.elapsed()),
+            Err(error) => self.report(sql, StatementKind::Batch, None, Some(error), started.elapsed()),
+        }
         self.check(result)
     }
 }
