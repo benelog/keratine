@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::time::{Duration, Instant};
 
 use crate::date::http_date;
 use crate::*;
@@ -195,5 +196,56 @@ fn serves_over_the_network() {
     let old = exchange(port, "GET /hello/a HTTP/1.0\r\n\r\n");
     assert!(old.starts_with("HTTP/1.1 200 OK\r\n") && old.contains("Connection: close"), "{}", old);
 
+    server.stop();
+}
+
+#[test]
+fn a_slow_client_cannot_keep_a_worker() {
+    let mut app = hello_app();
+    let quick = Duration::from_millis(300);
+    app.config(ServerConfig { workers: 1, head_timeout: quick, body_timeout: quick, idle_timeout: quick, ..ServerConfig::default() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let port = server.port();
+    let started = Instant::now();
+
+    // Half a head, then nothing: 408 once the head's time is up.
+    let stalled = exchange(port, "GET /hello/a HTTP/1.1\r\nHost: x\r\n");
+    assert!(stalled.starts_with("HTTP/1.1 408 "), "{}", stalled);
+
+    // A byte at a time, each well within any one read's patience, still runs out of time for the whole head.
+    // It stops sending as soon as an answer comes, so that the server's close doesn't reset the connection first.
+    let mut drip = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    drip.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    let mut sent = 0;
+    let mut out = Vec::new();
+    for byte in "GET /hello/a HTTP/1.1\r\nHost: x\r\n\r\n".bytes() {
+        let mut chunk = [0u8; 256];
+        if let Ok(count) = drip.read(&mut chunk) {
+            out.extend_from_slice(&chunk[..count]);
+            break;
+        }
+        drip.write_all(&[byte]).unwrap();
+        sent += 1;
+    }
+    drip.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let _ = drip.read_to_end(&mut out);
+    let reply = String::from_utf8_lossy(&out).to_string();
+    assert!(sent < 20 && reply.starts_with("HTTP/1.1 408 "), "sent {}: {}", sent, reply);
+
+    // A body that never arrives in full.
+    let body = exchange(port, "POST /todos HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n{\"ti");
+    assert!(body.starts_with("HTTP/1.1 408 "), "{}", body);
+
+    // A kept-alive connection that goes quiet is closed without a word, and the one worker serves the next client.
+    let mut idle = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    idle.write_all(b"GET /hello/a HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let mut out = Vec::new();
+    let _ = idle.read_to_end(&mut out);
+    let reply = String::from_utf8_lossy(&out).to_string();
+    assert!(reply.starts_with("HTTP/1.1 200 OK\r\n") && !reply.contains("408"), "{}", reply);
+    let next = exchange(port, "GET /hello/b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    assert!(next.contains("Hello, b"), "{}", next);
+
+    assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
     server.stop();
 }

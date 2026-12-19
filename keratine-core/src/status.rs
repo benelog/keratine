@@ -22,6 +22,7 @@ impl Status {
     pub const NOT_FOUND: Status = Status(404);
     pub const METHOD_NOT_ALLOWED: Status = Status(405);
     pub const NOT_ACCEPTABLE: Status = Status(406);
+    pub const REQUEST_TIMEOUT: Status = Status(408);
     pub const CONFLICT: Status = Status(409);
     pub const GONE: Status = Status(410);
     pub const LENGTH_REQUIRED: Status = Status(411);

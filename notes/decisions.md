@@ -48,6 +48,12 @@ A fixed set of worker threads each accepts a connection and serves its requests 
 That is the simplest model that the std of Rattle supports today: there is no `epoll` wrapper, and `async` I/O would need a runtime.
 A kept-alive connection holds its worker until it idles out, so `workers` bounds concurrent connections, not requests.
 
+So a client that stalls holds a worker too, and the timeouts bound the whole of each part, not each read.
+The first version had only a timeout per read, of 30 seconds: half a request held a worker for 30 seconds, and a byte every 29 seconds would have held it for days.
+Now the head has `head_timeout` (10 seconds) to arrive in all, the body `body_timeout` (60 seconds), and a request that runs out gets a 408.
+That still lets as many stalled clients as there are workers stop the server for `head_timeout`, which `notes/load.md` measured.
+Only a server that doesn't spend a thread on a waiting connection ends that, which needs readiness I/O that Rattle's std doesn't have yet; until then a proxy in front, which buffers whole requests, is the remedy.
+
 The parser refuses anything that two HTTP implementations could read two ways, since that is how requests are smuggled past a proxy: `Content-Length` with `Transfer-Encoding`, conflicting lengths, whitespace before a header's colon, folded lines, and a missing `Host` in HTTP/1.1.
 
 ## TLS, planned as `kera-tls` and the crates below it

@@ -1,10 +1,15 @@
 //! Runs the MySQL driver against a live server, given as a URL: creates a table, writes, reads and drops it.
+//! A second argument names a PEM file with the server's RSA key, for `server_public_key`.
 
 use keratine_db::{params, DbError, ErrorKind};
 use keratine_mysql::MySqlOptions;
 
-fn check(url: &str) -> Result<(), DbError> {
-    let db = MySqlOptions::from_url(url)?.pool(4);
+fn check(url: &str, key: Option<&str>) -> Result<(), DbError> {
+    let mut options = MySqlOptions::from_url(url)?;
+    if let Some(pem) = key {
+        options = options.server_public_key(pem);
+    }
+    let db = options.pool(4);
     db.execute_batch(
         "DROP TABLE IF EXISTS keratine_check;
          CREATE TABLE keratine_check (
@@ -65,14 +70,22 @@ fn check(url: &str) -> Result<(), DbError> {
 }
 
 fn main() {
-    let url = match std::env::args().nth(1) {
-        Some(url) => url,
-        None => {
-            eprintln!("usage: live_check mysql://user:password@host:port/database");
-            std::process::exit(2);
-        }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args.len() > 2 {
+        eprintln!("usage: live_check mysql://user:password@host:port/database [server-key.pem]");
+        std::process::exit(2);
+    }
+    let key = match args.get(1) {
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(pem) => Some(pem),
+            Err(error) => {
+                eprintln!("cannot read {}: {}", path, error);
+                std::process::exit(2);
+            }
+        },
+        None => None,
     };
-    if let Err(error) = check(&url) {
+    if let Err(error) = check(&args[0], key.as_deref()) {
         eprintln!("failed: {}", error);
         std::process::exit(1);
     }
