@@ -103,13 +103,18 @@ fn a_root_span_has_no_parent() {
 #[test]
 fn parses_endpoints() {
     let local = Endpoint::base("http://localhost:4318").unwrap();
-    assert_eq!(local, Endpoint { host: "localhost".to_string(), port: 4318, path: "/v1/traces".to_string() });
+    assert_eq!(local, Endpoint { tls: false, host: "localhost".to_string(), port: 4318, path: "/v1/traces".to_string() });
+    assert_eq!(local.url(), "http://localhost:4318/v1/traces");
+    let remote = Endpoint::base("https://collector.example.com/otlp").unwrap();
+    assert!(remote.tls);
+    assert_eq!(remote.url(), "https://collector.example.com:443/otlp/v1/traces");
+    assert_eq!(Endpoint::traces("https://[::1]:4318/v1/traces").unwrap().url(), "https://[::1]:4318/v1/traces");
     assert_eq!(Endpoint::base("http://collector/otlp/").unwrap().path, "/otlp/v1/traces");
     assert_eq!(Endpoint::base("http://collector").unwrap().port, 80);
     assert_eq!(Endpoint::traces("http://127.0.0.1:4000/v1/traces").unwrap().path, "/v1/traces");
     let v6 = Endpoint::base("http://[::1]:4000").unwrap();
     assert_eq!((v6.host.as_str(), v6.port), ("::1", 4000));
-    assert!(Endpoint::base("https://collector:4318").is_err());
+    assert!(Endpoint::base("ftp://collector:4318").is_err());
     assert!(Endpoint::base("http://:4318").is_err());
     assert!(Endpoint::base("http://collector:port").is_err());
     assert!(Endpoint::base("http://[::1:4000").is_err());
@@ -223,4 +228,29 @@ fn a_missing_collector_is_an_error_not_a_panic() {
     drop(listener);
     let mut sink = HttpSink::new(Endpoint::base(&format!("http://127.0.0.1:{}", port)).unwrap()).timeout(Duration::from_secs(1));
     assert!(sink.send("{}").is_err());
+}
+
+#[test]
+fn tls_to_a_server_that_is_not_tls_is_an_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let answered = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buffer = [0u8; 1024];
+        let _ = stream.read(&mut buffer);
+        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+    });
+    let endpoint = Endpoint::base(&format!("https://127.0.0.1:{}", port)).unwrap();
+    let mut sink = HttpSink::new(endpoint).timeout(Duration::from_secs(2));
+    let error = sink.send("{}").unwrap_err();
+    assert!(error.starts_with("TLS with 127.0.0.1 failed"), "{}", error);
+    answered.join().unwrap();
+}
+
+#[test]
+fn a_missing_ca_file_is_an_error_before_connecting() {
+    let endpoint = Endpoint::base("https://127.0.0.1:1").unwrap();
+    let mut sink = HttpSink::new(endpoint).ca_file("/nonexistent/ca.pem");
+    let error = sink.send("{}").unwrap_err();
+    assert!(error.starts_with("cannot read the certificates in /nonexistent/ca.pem"), "{}", error);
 }

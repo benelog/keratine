@@ -1,6 +1,10 @@
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
+
+use kera_tls::TlsConfig;
+use kera_x509::TrustAnchors;
 
 /// Where an exporter's batches go. `HttpSink` is the real one; a test keeps the bodies instead.
 pub trait Sink: Send {
@@ -11,9 +15,12 @@ pub trait Sink: Send {
     fn describe(&self) -> String;
 }
 
-/// An OTLP/HTTP endpoint without TLS, such as `http://localhost:4318`, which collectors listen on by default.
+/// An OTLP/HTTP endpoint, such as `http://localhost:4318`, which collectors listen on by default, or an `https://`
+/// one, which is reached over TLS 1.3.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoint {
+    /// Whether the URL was `https://`.
+    pub tls: bool,
     pub host: String,
     pub port: u16,
     /// The path that a batch of traces is posted to, `/v1/traces` under a base URL.
@@ -35,9 +42,13 @@ impl Endpoint {
     }
 
     fn parse(url: &str) -> Result<Endpoint, String> {
-        let rest = match url.trim().strip_prefix("http://") {
-            Some(rest) => rest,
-            None => return Err(format!("an OTLP endpoint is an http:// URL, not {}", url)),
+        let url = url.trim();
+        let (tls, rest) = if let Some(rest) = url.strip_prefix("https://") {
+            (true, rest)
+        } else if let Some(rest) = url.strip_prefix("http://") {
+            (false, rest)
+        } else {
+            return Err(format!("an OTLP endpoint is an http:// or https:// URL, not {}", url));
         };
         let (authority, path) = match rest.find('/') {
             Some(slash) => (&rest[..slash], &rest[slash..]),
@@ -56,12 +67,19 @@ impl Endpoint {
         };
         let port: u16 = match port_text {
             Some(text) => text.parse().map_err(|_| format!("not a port in {}: {}", url, text))?,
+            None if tls => 443,
             None => 80,
         };
         if host.is_empty() {
             return Err(format!("no host in {}", url));
         }
-        Ok(Endpoint { host: host.to_string(), port, path: path.to_string() })
+        Ok(Endpoint { tls, host: host.to_string(), port, path: path.to_string() })
+    }
+
+    /// The URL that batches are posted to.
+    pub fn url(&self) -> String {
+        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
+        format!("{}://{}:{}{}", if self.tls { "https" } else { "http" }, host, self.port, self.path)
     }
 }
 
@@ -69,14 +87,44 @@ impl Endpoint {
 ///
 /// One connection a batch costs a handshake every half second at most, which a local collector doesn't notice, and
 /// it leaves no idle connection for the collector to close under it.
+/// Over `https://`, the collector's certificate is checked against the system's bundle (`kera_x509::SYSTEM_BUNDLE`),
+/// or the PEM file that `ca_file` names, and against the endpoint's host.
 pub struct HttpSink {
     endpoint: Endpoint,
     timeout: Duration,
+    ca_file: Option<String>,
+    /// The certificates to trust, read at the first batch and kept once read.
+    anchors: Option<Arc<TrustAnchors>>,
 }
 
 impl HttpSink {
     pub fn new(endpoint: Endpoint) -> HttpSink {
-        HttpSink { endpoint, timeout: Duration::from_secs(5) }
+        HttpSink { endpoint, timeout: Duration::from_secs(5), ca_file: None, anchors: None }
+    }
+
+    /// The PEM file of the certificates that an `https://` collector's chain has to lead to, in place of the
+    /// system's bundle, as for a private CA.
+    pub fn ca_file(mut self, path: &str) -> HttpSink {
+        self.ca_file = Some(path.to_string());
+        self.anchors = None;
+        self
+    }
+
+    fn anchors(&mut self) -> Result<Arc<TrustAnchors>, String> {
+        if let Some(anchors) = &self.anchors {
+            return Ok(anchors.clone());
+        }
+        let path = match &self.ca_file {
+            Some(path) => path.clone(),
+            None => kera_x509::SYSTEM_BUNDLE.to_string(),
+        };
+        let anchors = TrustAnchors::from_pem_file(&path).map_err(|e| format!("cannot read the certificates in {}: {}", path, e))?;
+        if anchors.is_empty() {
+            return Err(format!("no certificate to trust in {}", path));
+        }
+        let anchors = Arc::new(anchors);
+        self.anchors = Some(anchors.clone());
+        Ok(anchors)
     }
 
     /// How long a connection, a write or a read may take before the batch is given up.
@@ -116,45 +164,62 @@ pub(crate) fn status_code(response: &[u8]) -> Option<u16> {
     code.parse().ok()
 }
 
+/// Posts `body` to `endpoint` over `stream`, and reads as far as the status line.
+fn exchange<S: Read + Write>(stream: &mut S, endpoint: &Endpoint, body: &str) -> Result<(), String> {
+    let host = if endpoint.host.contains(':') { format!("[{}]", endpoint.host) } else { endpoint.host.clone() };
+    let head = format!(
+        "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        endpoint.path,
+        host,
+        endpoint.port,
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+    stream.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+    // The status line is all that matters; the rest is read only so far as a short answer goes.
+    let mut response = vec![0u8; 512];
+    let mut filled = 0;
+    while filled < response.len() {
+        match stream.read(&mut response[filled..]) {
+            Ok(0) => break,
+            Ok(count) => {
+                filled += count;
+                if response[..filled].contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(error) => return Err(format!("no answer: {}", error)),
+        }
+    }
+    match status_code(&response[..filled]) {
+        Some(code) if (200..300).contains(&code) => Ok(()),
+        Some(code) => Err(format!("the collector answered {}", code)),
+        None => Err("the collector's answer is not HTTP".to_string()),
+    }
+}
+
 impl Sink for HttpSink {
     fn send(&mut self, body: &str) -> Result<(), String> {
+        // The certificates are read before connecting, so a missing bundle costs no connection.
+        let anchors = if self.endpoint.tls { Some(self.anchors()?) } else { None };
         let mut stream = self.connect()?;
         let _ = stream.set_nodelay(true);
         stream.set_read_timeout(Some(self.timeout)).map_err(|e| e.to_string())?;
         stream.set_write_timeout(Some(self.timeout)).map_err(|e| e.to_string())?;
-        let head = format!(
-            "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            self.endpoint.path,
-            self.endpoint.host,
-            self.endpoint.port,
-            body.len()
-        );
-        stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
-        stream.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
-        stream.flush().map_err(|e| e.to_string())?;
-        // The status line is all that matters; the rest is read only so far as a short answer goes.
-        let mut response = vec![0u8; 512];
-        let mut filled = 0;
-        while filled < response.len() {
-            match stream.read(&mut response[filled..]) {
-                Ok(0) => break,
-                Ok(count) => {
-                    filled += count;
-                    if response[..filled].contains(&b'\n') {
-                        break;
-                    }
-                }
-                Err(error) => return Err(format!("no answer: {}", error)),
+        match anchors {
+            None => exchange(&mut stream, &self.endpoint, body),
+            Some(anchors) => {
+                let config = TlsConfig::new(&self.endpoint.host, anchors);
+                let mut tls = kera_tls::connect(stream, &config).map_err(|e| format!("TLS with {} failed: {}", self.endpoint.host, e))?;
+                let outcome = exchange(&mut tls, &self.endpoint, body);
+                let _ = tls.close();
+                outcome
             }
-        }
-        match status_code(&response[..filled]) {
-            Some(code) if (200..300).contains(&code) => Ok(()),
-            Some(code) => Err(format!("the collector answered {}", code)),
-            None => Err("the collector's answer is not HTTP".to_string()),
         }
     }
 
     fn describe(&self) -> String {
-        format!("http://{}:{}{}", self.endpoint.host, self.endpoint.port, self.endpoint.path)
+        self.endpoint.url()
     }
 }
