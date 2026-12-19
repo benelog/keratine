@@ -764,8 +764,8 @@ fn builds_a_client_hello() {
     assert_eq!(hello[0], 1);
     // server_name with "www.example.com", without the trailing dot.
     assert!(contains(hello, b"\x00\x0fwww.example.com\x00"));
-    // Suites: ChaCha20-Poly1305, AES-128-GCM, AES-256-GCM.
-    assert!(contains(hello, &[0, 6, 0x13, 0x03, 0x13, 0x01, 0x13, 0x02]));
+    // Suites: AES-128-GCM, ChaCha20-Poly1305, AES-256-GCM.
+    assert!(contains(hello, &[0, 6, 0x13, 0x01, 0x13, 0x03, 0x13, 0x02]));
 
     // No server_name for an address.
     let config = TlsConfig::new("127.0.0.1", Arc::new(TrustAnchors::new()));

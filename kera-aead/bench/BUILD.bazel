@@ -1,0 +1,24 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Seals with each cipher in turn and prints its rate: `bazel run //kera-aead/bench -- [ROUNDS] [RECORD] [MEGABYTES]`.
+# It is built as the test harnesses are; `bench_o3` is the same with every optimization, as a release would be.
+rattle_binary(
+    name = "bench",
+    root = "main.rs",
+    srcs = ["main.rs"],
+    deps = [
+        "//kera-aead:kera_aead",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_binary(
+    name = "bench_o3",
+    o3 = True,
+    root = "main.rs",
+    srcs = ["main.rs"],
+    deps = [
+        "//kera-aead:kera_aead",
+        "@rattle//library/std",
+    ],
+)

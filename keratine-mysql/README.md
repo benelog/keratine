@@ -56,6 +56,9 @@ TLS="$URL?tls=required&tls_ca=$PWD/ca.pem&tls_verify_host=false"
 | System bundle | `live_check "$URL?tls=required&tls_verify_host=false"` | refused: no path leads to a trusted certificate |
 | Wrong password | `live_check "mysql://kera:wrong@127.0.0.1:3307/keratine?tls=required&tls_ca=$PWD/ca.pem&tls_verify_host=false"` | refused, code 1045 |
 
+The server takes the client's first suite, which was ChaCha20-Poly1305 in these runs.
+Since `kera-tls` offers AES-128-GCM first, the fast path over TLS passes with `Ssl_cipher = "TLS_AES_128_GCM_SHA256"` (20 December 2026).
+
 Then with the server refusing plain connections, which proves that the passing runs use TLS:
 
 ```sh

@@ -127,20 +127,36 @@ Every crate is proved memory safe, with no module left out.
 `open` checks the tag before it decrypts, and returns no plaintext when the tag is wrong.
 
 The ciphers and X25519 handle secrets, so they have to run in constant time, which Rattle can't prove; that is a tested goal, not a claim.
-AES uses no table: its S-box is the inverse in GF(2^8), computed as x^254 by multiplications that pick their terms with masks, on eight bytes packed in a `u64`, then the affine map.
-GHASH multiplies with masks over the 128 bits, Poly1305 uses fixed 26-bit limbs and picks its last reduction by a mask, X25519 is a Montgomery ladder with swaps by masks over 51-bit limbs, and tags are compared by OR-ing the XOR of every byte.
+AES uses no table: it is bitsliced, and its S-box is a circuit of logic gates on whole words, as "AES-GCM's speed" below says.
+GHASH multiplies 64-bit halves with integer multiplications whose carries can't reach the bits that are kept, Poly1305 uses fixed 26-bit limbs and picks its last reduction by a mask, X25519 is a Montgomery ladder with swaps by masks over 51-bit limbs, and tags are compared by OR-ing the XOR of every byte.
 Rust's dialect checks every `+` and `*` for overflow, and each check is a conditional jump on the operands, which here are secret.
 Such a jump never fires, but it is still a branch on a secret, so the limb arithmetic of Poly1305 and of X25519's field uses `wrapping_*`, with comments that bound each sum.
 The check was by reading the disassembly of the test harnesses that `bazel test` builds, function by function, with `nm` for the addresses and `objdump -d` for the code; `tools/constant-time.sh` now makes that listing, as "Constant time and wiping" below says.
-In `aes::multiply`, `aes::sub_bytes8`, `gcm::multiply`, `poly1305::block`, `chacha20::quarter_round`, `field25519`'s operations, `conditional_swap` and the ladder, the only conditional jumps left are the stack check, loop counters, and bounds and index arithmetic over public counts.
+In `poly1305::block`, `chacha20::quarter_round`, `field25519`'s operations, `conditional_swap` and the ladder, the only conditional jumps left are the stack check, loop counters, and bounds and index arithmetic over public counts.
 The u128 product, `core::ops::mul::impl-Mul-for-u128::mul`, does all three of its partial products whatever the values, and `wrapping_mul` on `u128` compiles inline with no check.
 That holds for this compiler and these builds; another optimizer could change it, so the check has to be repeated when the compiler changes.
 A test of timing was left out, since on a shared machine it would fail at random or prove nothing.
 
-Rejected: bitsliced AES, which is faster but whose S-box circuit of more than a hundred gates is hard to check by eye; tables, which leak through the cache.
-The price is speed: in the test harness, AES-128-GCM seals about 1.7 MB a second, ChaCha20-Poly1305 about 44.
-If AES's speed matters to MySQL over TLS, a bitsliced AES and a GHASH by constant-time multiplication of 64-bit halves are the next step, or Rattle's `asm fn` with AES-NI and PCLMULQDQ.
-`TLS_CHACHA20_POLY1305_SHA256` is the faster suite until then.
+#### AES-GCM's speed
+
+The first AES computed its S-box as x^254 in GF(2^8), eight bytes at a time, and GHASH multiplied bit by bit; in the test harness AES-128-GCM sealed about 1.7 MB a second against ChaCha20-Poly1305's 44, so `kera-tls` preferred ChaCha20.
+Now AES is bitsliced as BearSSL's `aes_ct64` is: four blocks spread over eight `u64`s so that word `i` holds bit `i` of every byte, the S-box as Boyar and Peralta's circuit of 113 XORs, ANDs and NOTs, and ShiftRows and MixColumns as shifts and rotations (`kera-aead/src/bitsliced.rs`).
+The key stream runs the same rounds on `Simd<u64, 4>`, sixteen blocks for the work of four, and interleaves the nonce once per message, so that only the counter is spread into each batch.
+GHASH is BearSSL's `ghash_ctmul64`: each operand split into four parts whose bits are four apart, so that an integer `imul` gives a carry-less product, Karatsuba's three products for each half of the 128-bit product, the high half from bit-reversed operands, and four blocks multiplied by H^4 to H and summed before one reduction.
+The byte-wise AES of the first version stays for the key expansion and as the tests' reference: the bitsliced rounds are checked against it on random blocks for both key sizes, the sixteen-block path against the four-block one across a wrap of the counter, and GHASH against the bit-by-bit product, besides every vector of the specifications and Wycheproof.
+
+Its constant time was checked as the rest was, with `tools/constant-time.sh` on the test harness and by hand on the O3 benchmark: `sub_bytes`, `sub_bytes_wide`, `mix_round`, `mix_round_wide`, `ortho`, `products` and `reduce` have no jump but the stack check and no indexed access, and the functions around them jump and index only on loop counters, lengths and the round number.
+
+`kera-aead/bench` measures it, as `notes/load.md` records: in a build like the test harness's AES-128-GCM seals about 1.45 times as fast as ChaCha20-Poly1305, and 25 to 38 times as fast as before; with `o3 = True` the two are even, within a few percent either way.
+Rattle's dev build compiles each small function as a call and keeps vectors in pairs of 128-bit registers, so ShiftRows and the rotations are written out in macros, which made the dev build about 40% faster.
+At O3 the rounds take a little under half the time, by the difference between AES-128 and AES-256, and GHASH most of the rest; its 96 multiplications a block bound it.
+
+Rejected:
+- `asm fn` with AES-NI and PCLMULQDQ, which would be fastest: Rattle's assembly logic has neither (its README says "There is no AES, SHA or ADX", and its mnemonics have no carry-less multiplication), and a program with foreign code can't have an `asm fn` anyway, as "Constant time and wiping" says.
+- AES with byte shuffles (`swizzle_dyn`, which can compile to `pshufb`), not tried: each table's constants would have to be derived and checked, and the bitsliced circuit, which the tests check against the byte-wise AES, already reached the goal.
+- The bitsliced rounds on `u64` alone: in a dev build they did about as well, 1.35 to 1.5 times ChaCha20-Poly1305, but at O3 only about 0.55 times, against even with the vectors.
+- Fixslicing (Adomnicai and Peyrin, 2020), which would drop ShiftRows from three rounds in four: about a tenth faster, for round keys and MixColumns in four variants that would need their own derivation and tests.
+- Tables, which leak through the cache.
 
 ECDSA verification and the RSA signatures work on public values only, the key, the hash and the signature, so they branch freely.
 ECDSA reads uncompressed SEC1 points, checks that they lie on the curve, and reads DER signatures strictly: shortest lengths, positive minimal integers, nothing left over.
@@ -210,7 +226,7 @@ They cover the good chains and each refusal: expired and not yet valid, wrong ho
 ### `kera-tls`
 
 `kera-tls` is a TLS 1.3 client over any `Read + Write`: `connect(stream, &config)` runs the handshake and gives a `TlsStream`, which reads and writes application data.
-It offers TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256 and TLS_AES_256_GCM_SHA384, in that order, since `kera-aead`'s ChaCha20 is much the faster; the groups X25519 and secp256r1, with a share for X25519 only; and the signature schemes ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256 and rsa_pss_rsae_sha384, plus rsa_pkcs1_sha256 and rsa_pkcs1_sha384, which RFC 8446 lets a client list for certificates and which CertificateVerify may not use.
+It offers TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256 and TLS_AES_256_GCM_SHA384, in that order, since RFC 8446 makes the first mandatory and `kera-aead` seals it at least as fast as ChaCha20 ("AES-GCM's speed"); the groups X25519 and secp256r1, with a share for X25519 only; and the signature schemes ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256 and rsa_pss_rsae_sha384, plus rsa_pkcs1_sha256 and rsa_pkcs1_sha384, which RFC 8446 lets a client list for certificates and which CertificateVerify may not use.
 It sends server_name for a DNS name and never for an address, and uses middlebox compatibility mode: a random 32-byte session id and a ChangeCipherSpec before its second flight.
 
 A HelloRetryRequest may ask for secp256r1's share, for a cookie, or both; one that asks for a group that wasn't offered, or for X25519 again, is refused with illegal_parameter.

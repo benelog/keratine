@@ -5,17 +5,19 @@
 //! must never use one twice under a key; TLS 1.3 builds them from a sequence number.
 //!
 //! These ciphers handle secrets, so they are written to run in constant time: no branch and no memory index depends
-//! on a key, a plaintext or a tag. AES computes its S-box in GF(2^8) with masks in place of tables, GHASH multiplies
-//! with masks, Poly1305 works in fixed limbs and picks its last reduction by a mask, and tags are compared by
-//! OR-ing the XOR of every byte. Constant time is a goal that is tested, not proved: Rattle proves memory safety, not
+//! on a key, a plaintext or a tag. AES is bitsliced, its S-box a circuit of logic gates on whole words, GHASH
+//! multiplies with integer multiplications whose carries never reach the bits that are kept, Poly1305 works in fixed
+//! limbs and picks its last reduction by a mask, and tags are compared by OR-ing the XOR of every byte. Constant time is a goal that is tested, not proved: Rattle proves memory safety, not
 //! timing, and its optimizer could bring back a branch. The tests check the results; the absence of secret-dependent
-//! branches was checked by reading the code and the disassembly of the inner functions, as `notes/decisions.md` says.
+//! branches was checked by reading the code and the disassembly of the inner functions, as `notes/decisions.md` says,
+//! and `tools/constant-time.sh` lists what to read again after a compiler change.
 //!
 //! A key's expanded form, GHASH's key and Poly1305's one-time key are wiped with `kera_wipe` when they are dropped.
 //!
 //! The crate depends on nothing but std and `kera_wipe`.
 
 mod aes;
+mod bitsliced;
 mod chacha20;
 mod chacha20poly1305;
 mod gcm;

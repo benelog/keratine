@@ -658,3 +658,150 @@ fn round_trips_across_block_boundaries() {
         assert_eq!(chacha.open(&[9; 12], b"aad", &sealed).unwrap(), plaintext);
     }
 }
+
+/// A pseudorandom sequence for the tests that compare two ways of computing one thing.
+struct Sequence(u64);
+
+impl Sequence {
+    fn next(&mut self) -> u64 {
+        // xorshift64*
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn block(&mut self) -> [u8; 16] {
+        let mut block = [0u8; 16];
+        block[..8].copy_from_slice(&self.next().to_le_bytes());
+        block[8..].copy_from_slice(&self.next().to_le_bytes());
+        block
+    }
+}
+
+#[test]
+fn bitsliced_aes_matches_the_byte_wise_one() {
+    let mut sequence = Sequence(0x0123_4567_89ab_cdef);
+    for round in 0..8 {
+        let aes = if round % 2 == 0 {
+            aes::Aes::new_128(&sequence.block())
+        } else {
+            let mut key = [0u8; 32];
+            key[..16].copy_from_slice(&sequence.block());
+            key[16..].copy_from_slice(&sequence.block());
+            aes::Aes::new_256(&key)
+        };
+        let bitsliced = bitsliced::Bitsliced::new(&aes);
+        let mut blocks = [sequence.block(), sequence.block(), sequence.block(), sequence.block()];
+        if round == 2 {
+            blocks = [[0; 16], [0xff; 16], [0; 16], [0x80; 16]];
+        }
+        let words = bitsliced.encrypt4(&blocks);
+        for i in 0..4 {
+            let mut got = [0u8; 16];
+            got[..8].copy_from_slice(&words[2 * i].to_le_bytes());
+            got[8..].copy_from_slice(&words[2 * i + 1].to_le_bytes());
+            assert_eq!(got, aes.encrypt_block(&blocks[i]));
+        }
+    }
+}
+
+#[test]
+fn sixteen_counter_blocks_at_once_match_four_at_a_time() {
+    let mut sequence = Sequence(0x0f1e_2d3c_4b5a_6978);
+    for round in 0..4 {
+        let aes = if round % 2 == 0 {
+            aes::Aes::new_128(&sequence.block())
+        } else {
+            let mut key = [0u8; 32];
+            key[..16].copy_from_slice(&sequence.block());
+            key[16..].copy_from_slice(&sequence.block());
+            aes::Aes::new_256(&key)
+        };
+        let bitsliced = bitsliced::Bitsliced::new(&aes);
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&sequence.block()[..12]);
+        let counters = bitsliced::Counters::new(&nonce);
+        // The last start wraps the 32-bit counter in the middle of a batch.
+        let first = [2u32, 0x1234_5678, 0xffff_fff8, 0xffff_fffe][round];
+        let wide = bitsliced.encrypt_counters16(&counters, first);
+        for lane in 0..4 {
+            assert_eq!(wide[lane], bitsliced.encrypt_counters(&counters, first.wrapping_add(4 * lane as u32)));
+        }
+        let mut block = [0u8; 16];
+        block[..12].copy_from_slice(&nonce);
+        block[12..].copy_from_slice(&first.to_be_bytes());
+        let expected = aes.encrypt_block(&block);
+        let mut got = [0u8; 16];
+        got[..8].copy_from_slice(&wide[0][0].to_le_bytes());
+        got[8..].copy_from_slice(&wide[0][1].to_le_bytes());
+        assert_eq!(got, expected);
+    }
+}
+
+/// GCM's multiplication bit by bit, as SP 800-38D's algorithm 1 gives it.
+fn multiply_bit_by_bit(x: u128, y: u128) -> u128 {
+    let mut product = 0u128;
+    let mut v = y;
+    for i in 0..128 {
+        if (x >> (127 - i)) & 1 == 1 {
+            product ^= v;
+        }
+        let low = v & 1;
+        v >>= 1;
+        if low == 1 {
+            v ^= 0xe1u128 << 120;
+        }
+    }
+    product
+}
+
+#[test]
+fn ghash_multiplication_matches_the_bit_by_bit_one() {
+    let mut sequence = Sequence(0xfedc_ba98_7654_3210);
+    let edges = [0u128, 1, 1 << 127, 1 << 64, (1 << 64) - 1, u128::MAX];
+    for &x in edges.iter() {
+        for &y in edges.iter() {
+            assert_eq!(gcm::HashKey::new(y).multiply(x), multiply_bit_by_bit(x, y));
+        }
+    }
+    for _ in 0..500 {
+        let x = u128::from_le_bytes(sequence.block());
+        let y = u128::from_le_bytes(sequence.block());
+        assert_eq!(gcm::HashKey::new(y).multiply(x), multiply_bit_by_bit(x, y));
+    }
+}
+
+#[test]
+fn ghash_of_four_blocks_at_once_is_four_steps() {
+    let mut sequence = Sequence(0x1357_9bdf_2468_ace0);
+    for _ in 0..50 {
+        let key = gcm::HashKey::new(u128::from_le_bytes(sequence.block()));
+        let hash = u128::from_le_bytes(sequence.block());
+        let blocks = [
+            u128::from_le_bytes(sequence.block()),
+            u128::from_le_bytes(sequence.block()),
+            u128::from_le_bytes(sequence.block()),
+            u128::from_le_bytes(sequence.block()),
+        ];
+        let mut stepped = hash;
+        for block in blocks {
+            stepped = key.multiply(stepped ^ block);
+        }
+        assert_eq!(key.multiply4(hash, blocks), stepped);
+    }
+}
+
+#[test]
+fn gcm_key_stream_is_counter_mode_across_batches() {
+    let key = [7u8; 16];
+    let nonce = [5u8; 12];
+    let aes = aes::Aes::new_128(&key);
+    let sealed = Aes128Gcm::new(&key).seal(&nonce, b"", &[0u8; 1000]).unwrap();
+    for (index, chunk) in sealed[..1000].chunks(16).enumerate() {
+        let mut counter = [0u8; 16];
+        counter[..12].copy_from_slice(&nonce);
+        counter[12..].copy_from_slice(&(index as u32 + 2).to_be_bytes());
+        assert_eq!(chunk, &aes.encrypt_block(&counter)[..chunk.len()]);
+    }
+}
