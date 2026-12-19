@@ -12,6 +12,9 @@ It prints `all checks passed`, or the error and exits with 1.
 bazel run //keratine-mysql:live_check -- URL [server-key.pem]
 ```
 
+Then it checks the options for large volumes on a table of 100,001 rows: `execute_many` a row at a time and with `rewrite_batched_statements`, which has to take 5 executions for 98,000 rows of three parameters, an upsert, and `query_each` streamed and from a cursor, counting the session's `Com_stmt_execute` and `Com_stmt_fetch`, and a callback that stops early.
+These passed against MySQL 8.4 and MariaDB 11 on 20 December 2026.
+
 It also prints the session's `Ssl_version` and `Ssl_cipher`, which are empty on a plain connection, and checks on one connection, by the session's `Com_stmt_prepare`, that a statement used twice is prepared once, and twice with `statement_cache=0`.
 
 These runs cover each authentication path, and all passed on 19 December 2026; the runs over TLS passed on 20 December 2026.

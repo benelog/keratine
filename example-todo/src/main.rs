@@ -3,13 +3,17 @@
 //! ```text
 //! todo                         # SQLite, in todo.db
 //! todo --db /tmp/other.db      # SQLite, in another file
-//! todo --mysql mysql://user:password@127.0.0.1:3306/todo?allow_public_key_retrieval=true
+//! todo --db mysql://user:password@127.0.0.1:3306/todo?allow_public_key_retrieval=true
+//! todo --db postgres://user:password@127.0.0.1:5432/todo
 //! todo --port 9090
 //! todo --otel http://localhost:4000        # traces to an OTLP/HTTP collector, such as Spider Sense
 //! todo --workers 4               # threads that run handlers; 32 by default
 //! todo --log /var/log/todo.log   # the rolling log file; logs/todo.log by default
 //! TODO_LOG=debug,keratine=warn todo        # log levels, info by default
 //! ```
+//!
+//! The database is a URL, from `--db` or else `DATABASE_URL`, and the code is the same for each: only the table's
+//! definition differs, and `repository.rs` picks it by the database the pool is connected to.
 //!
 //! Without `--otel`, OpenTelemetry's environment variables decide: `OTEL_EXPORTER_OTLP_ENDPOINT` turns tracing on,
 //! and `OTEL_SERVICE_NAME` renames the service from `todo`.
@@ -24,32 +28,37 @@ mod todo;
 use kera_log::{error, info, Console, Logger, Pattern, RollingFile};
 use kera_otlp::Endpoint;
 use keratine::ServerConfig;
-use keratine_db::{Database, DbError};
-use keratine_mysql::MySqlOptions;
+use keratine_db::{scheme_of, Database, DbError, Drivers, PoolConfig};
+use keratine_mysql::MySqlDriver;
 use keratine_otel::{Otel, OtelConfig};
-use keratine_sqlite::SqliteOptions;
+use keratine_postgres::PostgresDriver;
+use keratine_sqlite::SqliteDriver;
 
-use repository::{Schema, TodoRepository};
+use repository::TodoRepository;
 
 struct Settings {
     port: u16,
-    sqlite_path: String,
-    mysql_url: Option<String>,
+    db_url: String,
     otel_url: Option<String>,
     workers: Option<usize>,
     log_path: String,
 }
 
 fn read_settings() -> Result<Settings, String> {
-    let mut settings = Settings { port: 8080, sqlite_path: "todo.db".to_string(), mysql_url: None, otel_url: None, workers: None, log_path: "logs/todo.log".to_string() };
+    let mut settings = Settings {
+        port: 8080,
+        db_url: std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:todo.db".to_string()),
+        otel_url: None,
+        workers: None,
+        log_path: "logs/todo.log".to_string(),
+    };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
         let value = args.get(i + 1).cloned();
         match (args[i].as_str(), value) {
             ("--port", Some(port)) => settings.port = port.parse().map_err(|_| format!("not a port: {}", port))?,
-            ("--db", Some(path)) => settings.sqlite_path = path,
-            ("--mysql", Some(url)) => settings.mysql_url = Some(url),
+            ("--db", Some(url)) => settings.db_url = url,
             ("--otel", Some(url)) => settings.otel_url = Some(url),
             ("--log", Some(path)) => settings.log_path = path,
             ("--workers", Some(count)) => {
@@ -62,11 +71,14 @@ fn read_settings() -> Result<Settings, String> {
     Ok(settings)
 }
 
-fn open_database(settings: &Settings) -> Result<(Database, Schema), DbError> {
-    match &settings.mysql_url {
-        Some(url) => Ok((MySqlOptions::from_url(url)?.pool(10), Schema::MySql)),
-        None => Ok((SqliteOptions::file(&settings.sqlite_path).pool(10), Schema::Sqlite)),
-    }
+/// The pool over the database that the URL names; a bare path is an SQLite file.
+fn open_database(settings: &Settings) -> Result<Database, DbError> {
+    let drivers = Drivers::new().with(SqliteDriver).with(MySqlDriver).with(PostgresDriver);
+    let url = match scheme_of(&settings.db_url) {
+        Some(_) => settings.db_url.clone(),
+        None => format!("sqlite:{}", settings.db_url),
+    };
+    drivers.open(&url, PoolConfig::default())
 }
 
 /// Tracing, if `--otel` or the environment asks for it.
@@ -116,11 +128,11 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let opened = open_database(&settings).map(|(db, schema)| match &otel {
-        Some(otel) => (db.observed(otel.clone()), schema),
-        None => (db, schema),
+    let opened = open_database(&settings).map(|db| match &otel {
+        Some(otel) => db.observed(otel.clone()),
+        None => db,
     });
-    let repository = match opened.and_then(|(db, schema)| TodoRepository::create(db, schema)) {
+    let repository = match opened.and_then(TodoRepository::create) {
         Ok(repository) => repository,
         Err(error) => {
             error!(log, "cannot open the database: {}", error);

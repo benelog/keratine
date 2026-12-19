@@ -79,3 +79,45 @@ fn a_pool_over_a_file_shares_its_data() {
         let _ = std::fs::remove_file(format!("{}{}", path_text, suffix));
     }
 }
+
+#[test]
+fn urls_name_a_file_or_memory() {
+    use keratine_db::{Connect, DbTarget, Drivers, PoolConfig};
+
+    let target = |url: &str| SqliteOptions::from_url(url).unwrap().target().namespace.unwrap();
+    assert_eq!(target("sqlite:todo.db"), "todo.db");
+    assert_eq!(target("sqlite://todo.db"), "todo.db");
+    assert_eq!(target("sqlite:///var/db/to%20do.db"), "/var/db/to do.db");
+    assert_eq!(target("SQLite::memory:"), ":memory:");
+    assert!(SqliteOptions::from_url("sqlite:").is_err());
+    assert!(SqliteOptions::from_url("todo.db").is_err());
+
+    // Through the driver, an in-memory database gets one connection, whatever the pool asks for.
+    let db = Drivers::new().with(crate::SqliteDriver).open("sqlite::memory:", PoolConfig::default()).unwrap();
+    assert_eq!(db.target(), &DbTarget { namespace: Some(":memory:".to_string()), ..DbTarget::new("sqlite") });
+    assert_eq!(db.state().max, 1);
+    db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)").unwrap();
+    assert_eq!(db.insert("INSERT INTO t (name) VALUES (?)", params!["a"], "id").unwrap(), 1);
+    assert_eq!(db.insert("INSERT INTO t (name) VALUES (?)", params!["b"], "id").unwrap(), 2);
+}
+
+#[test]
+fn rows_are_handed_over_one_at_a_time() {
+    use keratine_db::Fetch;
+
+    let mut db = SqliteOptions::memory().open().unwrap();
+    db.execute_batch("CREATE TABLE n (v INTEGER)").unwrap();
+    let batch: Vec<Vec<Value>> = (1..=100i64).map(|v| vec![Value::Int(v)]).collect();
+    assert_eq!(db.execute_many("INSERT INTO n (v) VALUES (?)", &batch).unwrap(), 100);
+    let mut sum = 0i64;
+    let count = db
+        .query_each("SELECT v FROM n WHERE v > ?", params![50], Fetch::Configured, &mut |row| {
+            sum += row.get::<i64>("v")?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!((count, sum), (50, (51..=100).sum::<i64>()));
+    let stopped = db.query_each("SELECT v FROM n", params![], Fetch::Stream, &mut |_| Err(DbError::statement("stop"))).unwrap_err();
+    assert_eq!(stopped.message(), "stop");
+    assert_eq!(db.query("SELECT count(*) AS c FROM n", params![]).unwrap()[0].get::<i64>("c").unwrap(), 100);
+}

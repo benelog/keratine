@@ -303,3 +303,66 @@ fn prepares_again_when_the_server_forgot() {
     assert_eq!(seen.prepares.len(), 2);
     assert_eq!(seen.executes, 3);
 }
+
+#[test]
+fn the_driver_reads_mysql_and_mariadb_urls() {
+    use keratine_db::{Driver, Drivers, PoolConfig};
+
+    let driver = crate::MySqlDriver;
+    for url in ["mysql://kera:pw@db.local:3307/shop", "mariadb://kera:pw@db.local:3307/shop"] {
+        let target = driver.connector(url).unwrap().target();
+        assert_eq!((target.system.as_str(), target.host.as_deref(), target.port), ("mysql", Some("db.local"), Some(3307)));
+        assert_eq!(target.namespace.as_deref(), Some("shop"));
+    }
+    // Opening the pool connects to nothing until a statement runs.
+    let db = Drivers::new().with(driver).open("mysql://kera@127.0.0.1:1/x", PoolConfig::default()).unwrap();
+    assert_eq!(db.target().system, "mysql");
+    assert!(driver.connector("postgres://kera@h/db").is_err());
+}
+
+#[test]
+fn batched_inserts_are_rewritten_as_many_rows() {
+    use crate::batch::{row_insert, RowInsert};
+
+    let shape = row_insert("INSERT INTO t (a, b) VALUES (?, ?)").unwrap();
+    assert_eq!(shape, RowInsert { head: "INSERT INTO t (a, b) VALUES ", row: "(?, ?)", tail: "", params: 2 });
+    assert_eq!(shape.with_rows(3), "INSERT INTO t (a, b) VALUES (?, ?), (?, ?), (?, ?)");
+
+    let upsert = row_insert("insert into t (a, b) value (?, now()) on duplicate key update b = values(b)").unwrap();
+    assert_eq!((upsert.row, upsert.tail, upsert.params), ("(?, now())", " on duplicate key update b = values(b)", 1));
+    let quoted = row_insert("REPLACE INTO `va?ues` (a) /* VALUES ? */ VALUES ('it''s ?', \"\\\"?\", ?) -- ?\n").unwrap();
+    assert_eq!((quoted.head, quoted.params), ("REPLACE INTO `va?ues` (a) /* VALUES ? */ VALUES ", 1));
+
+    for refused in [
+        "UPDATE t SET a = ? WHERE id = ?",
+        "INSERT INTO t (a) SELECT a FROM u WHERE b = ?",
+        "INSERT INTO t SET a = ?",
+        "INSERT INTO t (a) VALUES (?), (?)",
+        "INSERT INTO t (a) VALUES (?) ON DUPLICATE KEY UPDATE a = ?",
+        "INSERT INTO t (a) VALUES (?) ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)",
+        "INSERT INTO t (a) VALUES (?); DELETE FROM t",
+        "INSERT INTO t (a) VALUES (?",
+        "",
+    ] {
+        assert_eq!(row_insert(refused), None, "{}", refused);
+    }
+}
+
+#[test]
+fn rewritten_batches_fit_the_packet_and_the_parameters() {
+    use crate::batch::{encoded_size, row_insert, MAX_PARAMETERS};
+
+    let shape = row_insert("INSERT INTO t (a, b) VALUES (?, ?)").unwrap();
+    let batch: Vec<Vec<Value>> = (0..100).map(|i| vec![Value::Int(i), Value::Text("x".repeat(100))]).collect();
+    let row = encoded_size(&batch[0]);
+    assert_eq!(row, 3 + 8 + 3 + 109);
+    // Everything fits a large packet; a packet for about ten rows takes ten at a time; one row goes even if too large.
+    assert_eq!(shape.chunk_end(&batch, 0, 64 << 20), 100);
+    assert_eq!(shape.chunk_end(&batch, 0, 1024 + 10 * row), 10);
+    assert_eq!(shape.chunk_end(&batch, 95, 1024 + 10 * row), 100);
+    assert_eq!(shape.chunk_end(&batch, 0, 10), 1);
+
+    let wide = row_insert("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").unwrap();
+    let many: Vec<Vec<Value>> = (0..10_000).map(|_| vec![Value::Null; 10]).collect();
+    assert_eq!(wide.chunk_end(&many, 0, 1 << 30), MAX_PARAMETERS / 10);
+}

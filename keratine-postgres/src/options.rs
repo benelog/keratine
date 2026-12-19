@@ -1,0 +1,230 @@
+use std::time::Duration;
+
+use keratine_db::{Connect, Connection, Database, DbError, DbTarget, DbUrl, Driver, PoolConfig};
+
+use crate::PostgresConnection;
+
+/// Whether a connection uses TLS, by the names of libpq's `sslmode`.
+///
+/// Every mode that uses TLS checks the server's certificate chain, against `sslrootcert` or the system's bundle, since
+/// a connection that encrypts to whoever answers protects nothing; unlike libpq's, `prefer` and `require` check the
+/// host name too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SslMode {
+    /// Plain TCP. The default, as for MySQL.
+    Disable,
+    /// TLS if the server agrees to it, plain TCP if it refuses. Whoever sits on the network can make it refuse.
+    Prefer,
+    /// TLS, with the chain and the host name checked.
+    Require,
+    /// TLS, with the chain checked but not the host name.
+    VerifyCa,
+    /// TLS, with the chain and the host name checked: the same as `Require` here.
+    VerifyFull,
+}
+
+/// Where a PostgreSQL server is and how to log in.
+#[derive(Clone)]
+pub struct PostgresOptions {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) user: String,
+    pub(crate) password: String,
+    pub(crate) database: Option<String>,
+    pub(crate) application_name: String,
+    pub(crate) connect_timeout: Duration,
+    pub(crate) read_timeout: Option<Duration>,
+    pub(crate) ssl_mode: SslMode,
+    pub(crate) ssl_root_cert: Option<String>,
+    pub(crate) statement_cache: usize,
+    pub(crate) fetch_size: Option<u32>,
+    pub(crate) rewrite_batched_inserts: bool,
+}
+
+// The password stays out of logs.
+impl std::fmt::Debug for PostgresOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "PostgresOptions {{ host: {:?}, port: {}, user: {:?}, database: {:?}, ssl_mode: {:?} }}",
+            self.host, self.port, self.user, self.database, self.ssl_mode
+        )
+    }
+}
+
+fn bad_option(key: &str, what: &str) -> DbError {
+    DbError::connection(&format!("{} in a PostgreSQL URL is {}", key, what))
+}
+
+impl PostgresOptions {
+    pub fn new(host: &str, port: u16, user: &str, password: &str) -> PostgresOptions {
+        PostgresOptions {
+            host: host.to_string(),
+            port,
+            user: user.to_string(),
+            password: password.to_string(),
+            database: None,
+            application_name: "keratine".to_string(),
+            connect_timeout: Duration::from_secs(10),
+            read_timeout: None,
+            ssl_mode: SslMode::Disable,
+            ssl_root_cert: None,
+            statement_cache: 64,
+            fetch_size: None,
+            rewrite_batched_inserts: false,
+        }
+    }
+
+    /// Reads `postgres://user:password@host:port/database` (or `postgresql://`). The port defaults to 5432, the
+    /// database to the user's name as the server has it, and the user and password may be percent-encoded. These
+    /// options may follow a `?`, joined by `&`:
+    ///
+    /// - `sslmode=disable`, `prefer`, `require`, `verify-ca` or `verify-full`;
+    /// - `sslrootcert=PATH`, a PEM file of the certificates to trust; the system's bundle by default;
+    /// - `application_name=NAME`, what the server shows in `pg_stat_activity`; `keratine` by default;
+    /// - `connect_timeout=SECONDS`, 10 by default;
+    /// - `statement_cache=N`, how many parsed statements each connection keeps (64 by default, 0 for none);
+    /// - `fetch_size=N`, how many rows `query_each` asks for at a time; without it, or with 0, the server sends the
+    ///   whole result, which the driver still reads a row at a time; it works outside a transaction too;
+    /// - `rewrite_batched_inserts=true`, to send an INSERT batch of `execute_many` as statements of many rows, as
+    ///   PostgreSQL's JDBC driver does with `reWriteBatchedInserts=true`.
+    ///
+    /// Other options are ignored.
+    pub fn from_url(url: &str) -> Result<PostgresOptions, DbError> {
+        let parts = DbUrl::parse(url)?;
+        if parts.scheme != "postgres" && parts.scheme != "postgresql" {
+            return Err(DbError::connection("a PostgreSQL URL looks like postgres://user:password@host:5432/database"));
+        }
+        if parts.user.is_empty() {
+            return Err(DbError::connection("a PostgreSQL URL names its user, as postgres://user:password@host/database"));
+        }
+        let mut options = PostgresOptions::new(&parts.host, parts.port.unwrap_or(5432), &parts.user, &parts.password);
+        options.database = parts.database.clone();
+        for (key, value) in &parts.options {
+            match key.as_str() {
+                "sslmode" => {
+                    options.ssl_mode = match value.as_str() {
+                        "disable" => SslMode::Disable,
+                        "prefer" => SslMode::Prefer,
+                        "require" => SslMode::Require,
+                        "verify-ca" => SslMode::VerifyCa,
+                        "verify-full" => SslMode::VerifyFull,
+                        _ => return Err(bad_option(key, "disable, prefer, require, verify-ca or verify-full")),
+                    }
+                }
+                "sslrootcert" => options.ssl_root_cert = Some(value.clone()),
+                "application_name" => options.application_name = value.clone(),
+                "connect_timeout" => {
+                    let seconds: u64 = value.parse().map_err(|_| bad_option(key, "a number of seconds"))?;
+                    options.connect_timeout = Duration::from_secs(seconds.max(1));
+                }
+                "statement_cache" => options.statement_cache = value.parse().map_err(|_| bad_option(key, "a count"))?,
+                "fetch_size" => options.fetch_size = Some(value.parse().map_err(|_| bad_option(key, "a count"))?),
+                "rewrite_batched_inserts" => {
+                    options.rewrite_batched_inserts = match value.as_str() {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(bad_option(key, "true or false")),
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(options)
+    }
+
+    /// The database to connect to; the user's name by default.
+    pub fn database(mut self, name: &str) -> PostgresOptions {
+        self.database = Some(name.to_string());
+        self
+    }
+
+    pub fn application_name(mut self, name: &str) -> PostgresOptions {
+        self.application_name = name.to_string();
+        self
+    }
+
+    pub fn connect_timeout(mut self, timeout: Duration) -> PostgresOptions {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// How long a read may wait for the server; none by default, since a query may run long.
+    pub fn read_timeout(mut self, timeout: Duration) -> PostgresOptions {
+        self.read_timeout = Some(timeout);
+        self
+    }
+
+    /// Whether to use TLS; `SslMode::Disable` by default.
+    pub fn ssl_mode(mut self, mode: SslMode) -> PostgresOptions {
+        self.ssl_mode = mode;
+        self
+    }
+
+    /// A PEM file of the certificates that the server's chain has to lead to. Without one, the system's bundle is used.
+    pub fn ssl_root_cert(mut self, path: &str) -> PostgresOptions {
+        self.ssl_root_cert = Some(path.to_string());
+        self
+    }
+
+    /// How many parsed statements each connection keeps for their next use, by their SQL text; 64 by default, and 0
+    /// parses each statement again for every use.
+    pub fn statement_cache(mut self, count: usize) -> PostgresOptions {
+        self.statement_cache = count;
+        self
+    }
+
+    /// How many rows `query_each` asks the server for at a time, so that the server stops between them and a slow
+    /// reader holds no more than that in the socket; 0, the default, has the server send the whole result at once.
+    pub fn fetch_size(mut self, rows: u32) -> PostgresOptions {
+        self.fetch_size = if rows == 0 { None } else { Some(rows) };
+        self
+    }
+
+    /// Whether `execute_many` sends an INSERT of one row as statements of up to 128 rows, `VALUES (…), (…)`, in sizes
+    /// that are powers of two, as PostgreSQL's JDBC driver does with `reWriteBatchedInserts=true`; off by default.
+    /// The batch already goes in a few round trips without it; with it, the server also runs fewer statements.
+    pub fn rewrite_batched_inserts(mut self, rewrites: bool) -> PostgresOptions {
+        self.rewrite_batched_inserts = rewrites;
+        self
+    }
+
+    pub fn open(&self) -> Result<PostgresConnection, DbError> {
+        PostgresConnection::open(self)
+    }
+
+    pub fn pool(self, max_connections: usize) -> Database {
+        Database::new(self, PoolConfig { max_connections, ..PoolConfig::default() })
+    }
+}
+
+impl Connect for PostgresOptions {
+    fn connect(&self) -> Result<Box<dyn Connection>, DbError> {
+        Ok(Box::new(self.open()?))
+    }
+
+    fn target(&self) -> DbTarget {
+        DbTarget {
+            system: "postgresql".to_string(),
+            namespace: Some(self.database.clone().unwrap_or_else(|| self.user.clone())),
+            host: Some(self.host.clone()),
+            port: Some(self.port),
+        }
+    }
+}
+
+static SCHEMES: [&str; 2] = ["postgres", "postgresql"];
+
+/// The driver for `postgres://` and `postgresql://` URLs, for `keratine_db::Drivers`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PostgresDriver;
+
+impl Driver for PostgresDriver {
+    fn schemes(&self) -> &'static [&'static str] {
+        &SCHEMES
+    }
+
+    fn connector(&self, url: &str) -> Result<Box<dyn Connect>, DbError> {
+        Ok(Box::new(PostgresOptions::from_url(url)?))
+    }
+}

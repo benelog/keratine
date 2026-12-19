@@ -1,7 +1,7 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::{Connect, Connection, DbError, DbTarget, ErrorKind, Executed, Row, StatementEvent, StatementKind, StatementObserver, Value};
+use crate::{Connect, Connection, DbError, DbTarget, ErrorKind, Executed, Fetch, Row, StatementEvent, StatementKind, StatementObserver, Value};
 
 /// How many connections a pool keeps, and how long a caller waits for one.
 #[derive(Clone, Debug)]
@@ -82,9 +82,14 @@ pub struct Database {
 }
 
 impl Database {
-    /// A pool that opens connections through `connector` as callers need them.
-    pub fn new<C: Connect + 'static>(connector: C, config: PoolConfig) -> Database {
+    /// A pool that opens connections through `connector` as callers need them, at most `config.max_connections`
+    /// and no more than the connector's `connection_limit`.
+    pub fn new<C: Connect + 'static>(connector: C, mut config: PoolConfig) -> Database {
         let target = connector.target();
+        if let Some(limit) = connector.connection_limit() {
+            config.max_connections = config.max_connections.min(limit);
+        }
+        config.max_connections = config.max_connections.max(1);
         let pool = Pool {
             connector: Box::new(connector),
             target,
@@ -183,6 +188,32 @@ impl Database {
         self.connection()?.execute_batch(sql)
     }
 
+    /// Runs one INSERT and returns the key that the database generated for the column `key`, on every database.
+    pub fn insert(&self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
+        self.connection()?.insert(sql, params, key)
+    }
+
+    /// Hands each row to `each` as it arrives, keeping none, as the connection's options say; returns the count.
+    pub fn query_each<F>(&self, sql: &str, params: &[Value], each: F) -> Result<u64, DbError>
+    where
+        F: FnMut(&Row) -> Result<(), DbError>,
+    {
+        self.connection()?.query_each_with(sql, params, Fetch::Configured, each)
+    }
+
+    /// `query_each`, with the way rows are fetched given for this statement.
+    pub fn query_each_with<F>(&self, sql: &str, params: &[Value], fetch: Fetch, each: F) -> Result<u64, DbError>
+    where
+        F: FnMut(&Row) -> Result<(), DbError>,
+    {
+        self.connection()?.query_each_with(sql, params, fetch, each)
+    }
+
+    /// Runs one statement for each list of parameters in `batch`; returns the rows changed in all.
+    pub fn execute_many(&self, sql: &str, batch: &[Vec<Value>]) -> Result<u64, DbError> {
+        self.connection()?.execute_many(sql, batch)
+    }
+
     /// Runs `work` in a transaction on one connection: COMMIT if it returns `Ok`, ROLLBACK if it returns `Err`.
     ///
     /// The error type is the caller's, so a handler can return its own errors from inside, as long as a `DbError`
@@ -270,6 +301,50 @@ impl PooledConnection {
         self.check(result)
     }
 
+    /// Runs one INSERT and returns the key that the database generated for the column `key`.
+    pub fn insert(&mut self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
+        let started = Instant::now();
+        let result = self.inner().insert(sql, params, key);
+        match &result {
+            Ok(_) => self.report(sql, StatementKind::Execute, Some(1), None, started.elapsed()),
+            Err(error) => self.report(sql, StatementKind::Execute, None, Some(error), started.elapsed()),
+        }
+        self.check(result)
+    }
+
+    /// Hands each row to `each` as it arrives, keeping none, as the connection's options say; returns the count.
+    pub fn query_each<F>(&mut self, sql: &str, params: &[Value], each: F) -> Result<u64, DbError>
+    where
+        F: FnMut(&Row) -> Result<(), DbError>,
+    {
+        self.query_each_with(sql, params, Fetch::Configured, each)
+    }
+
+    /// `query_each`, with the way rows are fetched given for this statement.
+    pub fn query_each_with<F>(&mut self, sql: &str, params: &[Value], fetch: Fetch, mut each: F) -> Result<u64, DbError>
+    where
+        F: FnMut(&Row) -> Result<(), DbError>,
+    {
+        let started = Instant::now();
+        let result = self.inner().query_each(sql, params, fetch, &mut each);
+        match &result {
+            Ok(rows) => self.report(sql, StatementKind::Query, Some(*rows), None, started.elapsed()),
+            Err(error) => self.report(sql, StatementKind::Query, None, Some(error), started.elapsed()),
+        }
+        self.check(result)
+    }
+
+    /// Runs one statement for each list of parameters in `batch`; returns the rows changed in all.
+    pub fn execute_many(&mut self, sql: &str, batch: &[Vec<Value>]) -> Result<u64, DbError> {
+        let started = Instant::now();
+        let result = self.inner().execute_many(sql, batch);
+        match &result {
+            Ok(rows) => self.report(sql, StatementKind::Execute, Some(*rows), None, started.elapsed()),
+            Err(error) => self.report(sql, StatementKind::Execute, None, Some(error), started.elapsed()),
+        }
+        self.check(result)
+    }
+
     pub fn query_one(&mut self, sql: &str, params: &[Value]) -> Result<Option<Row>, DbError> {
         let mut rows = self.query(sql, params)?;
         if rows.is_empty() { Ok(None) } else { Ok(Some(rows.swap_remove(0))) }
@@ -322,6 +397,32 @@ impl Transaction<'_> {
 
     pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
         self.connection.query(sql, params)
+    }
+
+    /// Runs one INSERT and returns the key that the database generated for the column `key`.
+    pub fn insert(&mut self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
+        self.connection.insert(sql, params, key)
+    }
+
+    /// Hands each row to `each` as it arrives, keeping none; returns the count.
+    pub fn query_each<F>(&mut self, sql: &str, params: &[Value], each: F) -> Result<u64, DbError>
+    where
+        F: FnMut(&Row) -> Result<(), DbError>,
+    {
+        self.connection.query_each(sql, params, each)
+    }
+
+    /// `query_each`, with the way rows are fetched given for this statement.
+    pub fn query_each_with<F>(&mut self, sql: &str, params: &[Value], fetch: Fetch, each: F) -> Result<u64, DbError>
+    where
+        F: FnMut(&Row) -> Result<(), DbError>,
+    {
+        self.connection.query_each_with(sql, params, fetch, each)
+    }
+
+    /// Runs one statement for each list of parameters in `batch`; returns the rows changed in all.
+    pub fn execute_many(&mut self, sql: &str, batch: &[Vec<Value>]) -> Result<u64, DbError> {
+        self.connection.execute_many(sql, batch)
     }
 
     pub fn query_one(&mut self, sql: &str, params: &[Value]) -> Result<Option<Row>, DbError> {

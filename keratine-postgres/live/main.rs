@@ -1,0 +1,195 @@
+//! Runs the PostgreSQL driver against a live server, given as a URL: creates a table, writes, reads and drops it,
+//! with the same SQL, `?` placeholders included, that the other drivers take.
+
+use std::time::Instant;
+
+use keratine_db::{params, Connection, Database, DbError, Drivers, ErrorKind, Fetch, PoolConfig, Value};
+use keratine_postgres::{PostgresDriver, PostgresOptions};
+
+/// How many times this session's connection parsed a statement that it named, as the server shows them.
+fn named_statements(connection: &mut keratine_postgres::PostgresConnection) -> Result<i64, DbError> {
+    let rows = connection.query("SELECT count(*) AS n FROM pg_prepared_statements WHERE name LIKE 'keratine_%'", &[])?;
+    rows.first().ok_or_else(|| DbError::statement("no count"))?.get::<i64>("n")
+}
+
+fn check(url: &str) -> Result<(), DbError> {
+    let options = PostgresOptions::from_url(url)?;
+    // On one connection, a statement used twice is parsed once and kept, and with no cache, kept never.
+    for (cache, expected) in [(64usize, 2i64), (0, 0)] {
+        let mut one = options.clone().statement_cache(cache).open()?;
+        for n in 0..2i64 {
+            let rows = one.query("SELECT ? + 1 AS n", params![n])?;
+            assert_eq!(rows[0].get::<i64>("n")?, n + 1);
+        }
+        // The count's own statement is kept too, when the cache is on.
+        let kept = named_statements(&mut one)?;
+        println!("statement_cache={}: {} statement(s) kept, server {}, TLS {:?}", cache, kept, one.server_version(), one.tls_cipher_suite());
+        assert_eq!(kept, expected);
+    }
+
+    // The URL alone picks the driver, as it would among SQLite and MySQL too.
+    let db = Drivers::new().with(PostgresDriver).open(url, PoolConfig { max_connections: 4, ..PoolConfig::default() })?;
+    println!("target {:?}", db.target());
+    db.execute_batch(
+        "DROP TABLE IF EXISTS keratine_check;
+         CREATE TABLE keratine_check (
+             id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+             name VARCHAR(100) NOT NULL UNIQUE,
+             done BOOLEAN NOT NULL DEFAULT FALSE,
+             score DOUBLE PRECISION,
+             amount NUMERIC(10, 2),
+             data BYTEA,
+             made TIMESTAMP(6),
+             small SMALLINT
+         )",
+    )?;
+    let first = db.insert(
+        "INSERT INTO keratine_check (name, done, score, amount, data, made, small) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        params!["한글 이름 'quoted' ?", true, 2.5, "12.34", vec![0u8, 255], "2026-03-09 14:05:06.123456", -3],
+        "id",
+    )?;
+    let second = db.insert("INSERT INTO keratine_check (name) VALUES (?);", params!["second"], "id")?;
+    println!("inserted ids {} and {}", first, second);
+    assert_eq!(second, first + 1);
+
+    let duplicate = db.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["second"]).unwrap_err();
+    assert_eq!(duplicate.kind(), ErrorKind::UniqueViolation);
+    println!("duplicate refused: {}", duplicate);
+
+    let rows = db.query("SELECT * FROM keratine_check WHERE id >= ? AND name <> '?' ORDER BY id", params![0])?;
+    for row in &rows {
+        let values: Vec<String> = row.values().iter().map(|value| format!("{:?}", value)).collect();
+        println!("{}", values.join(" | "));
+    }
+    let row = &rows[0];
+    assert_eq!(row.get::<String>("name")?, "한글 이름 'quoted' ?");
+    assert!(row.get::<bool>("done")?);
+    assert_eq!(row.get::<f64>("score")?, 2.5);
+    assert_eq!(row.get::<String>("amount")?, "12.34");
+    assert_eq!(row.get::<Vec<u8>>("data")?, vec![0u8, 255]);
+    assert_eq!(row.get::<String>("made")?, "2026-03-09 14:05:06.123456");
+    assert_eq!(row.get::<i64>("small")?, -3);
+    assert_eq!(rows[1].get::<Option<f64>>("score")?, None);
+    assert!(!rows[1].get::<bool>("done")?);
+
+    let changed = db.execute("UPDATE keratine_check SET done = ? WHERE done = ?", params![true, false])?;
+    assert_eq!(changed.rows_affected, 1);
+
+    // A failed transaction rolls back, and the connection serves the next statement.
+    let failed: Result<(), DbError> = db.transaction(|tx| {
+        tx.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["third"])?;
+        tx.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["second"])?;
+        Ok(())
+    });
+    assert!(failed.unwrap_err().is_unique_violation());
+    let count = db.query_one("SELECT count(*) AS n FROM keratine_check", params![])?.unwrap().get::<i64>("n")?;
+    assert_eq!(count, 2);
+
+    // Two statements in one call are refused outside execute_batch.
+    let stacked = db.execute("DELETE FROM keratine_check; DROP TABLE keratine_check", params![]).unwrap_err();
+    println!("stacked statements refused: {}", stacked);
+    assert_eq!(stacked.kind(), ErrorKind::Statement);
+    let missing = db.query("SELECT nothing FROM keratine_check", params![]).unwrap_err();
+    assert_eq!(missing.sql_state(), Some("42703"));
+    assert_eq!(db.query("SELECT ?::text AS t", params![Value::Null])?[0].get::<Option<String>>("t")?, None);
+
+    db.execute_batch("DROP TABLE keratine_check")?;
+    println!("pool {:?}", db.state());
+    large(&db, url)
+}
+
+/// Batches, and results read a row at a time, by streaming and with a fetch size.
+fn large(db: &Database, url: &str) -> Result<(), DbError> {
+    db.execute_batch("DROP TABLE IF EXISTS keratine_large; CREATE TABLE keratine_large (id BIGINT PRIMARY KEY, name TEXT NOT NULL, done BOOLEAN NOT NULL)")?;
+    let batch: Vec<Vec<Value>> = (1..=20_000i64).map(|i| vec![Value::Int(i), Value::from(format!("row {}", i)), Value::from(i % 2 == 0)]).collect();
+    let started = Instant::now();
+    let added = db.execute_many("INSERT INTO keratine_large (id, name, done) VALUES (?, ?, ?)", &batch)?;
+    println!("execute_many: {} rows in {:?}", added, started.elapsed());
+    assert_eq!(added, 20_000);
+    let started = Instant::now();
+    for params in &batch[..1000] {
+        db.execute("UPDATE keratine_large SET name = ? WHERE id = ?", &[params[1].clone(), params[0].clone()])?;
+    }
+    println!("one at a time: 1000 rows in {:?}", started.elapsed());
+    let updates: Vec<Vec<Value>> = (1..=1000i64).map(|i| vec![Value::from(format!("changed {}", i)), Value::Int(i)]).collect();
+    let started = Instant::now();
+    assert_eq!(db.execute_many("UPDATE keratine_large SET name = ? WHERE id = ?", &updates)?, 1000);
+    println!("execute_many: 1000 updates in {:?}", started.elapsed());
+
+    // A batch that fails part way changes nothing, outside a transaction too.
+    let mut failing: Vec<Vec<Value>> = (30_001..=30_100i64).map(|i| vec![Value::Int(i), Value::from("x"), Value::from(false)]).collect();
+    failing.push(vec![Value::Int(1), Value::from("duplicate"), Value::from(false)]);
+    let refused = db.execute_many("INSERT INTO keratine_large (id, name, done) VALUES (?, ?, ?)", &failing).unwrap_err();
+    assert!(refused.is_unique_violation());
+    let count = db.query_one("SELECT count(*) AS n FROM keratine_large", params![])?.unwrap().get::<i64>("n")?;
+    assert_eq!(count, 20_000);
+
+    // Rewritten into statements of many rows, in one transaction, with an upsert.
+    let rewriting = Drivers::new().with(PostgresDriver).open(&format!("{}?rewrite_batched_inserts=true", url), PoolConfig::default())?;
+    let more: Vec<Vec<Value>> = (40_001..=60_000i64).map(|i| vec![Value::Int(i), Value::from(format!("row {}", i)), Value::from(true)]).collect();
+    let started = Instant::now();
+    assert_eq!(rewriting.execute_many("INSERT INTO keratine_large (id, name, done) VALUES (?, ?, ?)", &more)?, 20_000);
+    println!("execute_many, rewritten: 20000 rows in {:?}", started.elapsed());
+    let upsert = "INSERT INTO keratine_large (id, name, done) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name";
+    assert_eq!(rewriting.execute_many(upsert, &[vec![Value::Int(1), Value::from("again"), Value::from(false)], vec![Value::Int(70_000), Value::from("new"), Value::from(false)]])?, 2);
+    let mut failing = more[..5].to_vec();
+    failing.insert(0, vec![Value::Int(80_000), Value::from("x"), Value::from(false)]);
+    assert!(rewriting.execute_many("INSERT INTO keratine_large (id, name, done) VALUES (?, ?, ?)", &failing).unwrap_err().is_unique_violation());
+    assert_eq!(rewriting.query_one("SELECT count(*) AS n FROM keratine_large", params![])?.unwrap().get::<i64>("n")?, 40_001);
+    rewriting.execute_batch("DELETE FROM keratine_large WHERE id > 20000")?;
+
+    let sql = "SELECT id, name, done FROM keratine_large WHERE id > ? ORDER BY id";
+    for fetch in [Fetch::Stream, Fetch::Cursor(1000), Fetch::Cursor(7)] {
+        let started = Instant::now();
+        let mut sum = 0i64;
+        let mut done = 0;
+        let rows = db.query_each_with(sql, params![0], fetch, |row| {
+            sum += row.get::<i64>("id")?;
+            if row.get::<bool>("done")? {
+                done += 1;
+            }
+            Ok(())
+        })?;
+        println!("query_each {:?}: {} rows in {:?}", fetch, rows, started.elapsed());
+        assert_eq!((rows, sum, done), (20_000, 20_000 * 20_001 / 2, 10_000));
+    }
+    // A callback that stops early leaves the connection in step, on one connection, with both ways of fetching.
+    let one = Drivers::new().with(PostgresDriver).open(url, PoolConfig { max_connections: 1, ..PoolConfig::default() })?;
+    for fetch in [Fetch::Stream, Fetch::Cursor(100)] {
+        let mut seen = 0;
+        let stopped = one
+            .query_each_with(sql, params![0], fetch, |_| {
+                seen += 1;
+                if seen == 250 { Err(DbError::statement("enough")) } else { Ok(()) }
+            })
+            .unwrap_err();
+        assert_eq!((stopped.message(), seen), ("enough", 250));
+        assert_eq!(one.query_one("SELECT 1 AS n", params![])?.unwrap().get::<i64>("n")?, 1);
+    }
+    // In a transaction, a fetch size works the same, and so does a batch.
+    let in_transaction = one.transaction(|tx| {
+        tx.execute_many("DELETE FROM keratine_large WHERE id = ?", &[vec![Value::Int(1)], vec![Value::Int(2)]])?;
+        tx.query_each_with("SELECT id FROM keratine_large", params![], Fetch::Cursor(500), |_| Ok(()))
+    })?;
+    assert_eq!(in_transaction, 19_998);
+    db.execute_batch("DROP TABLE keratine_large")?;
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let url = match args.first() {
+        Some(url) => url.clone(),
+        None => {
+            eprintln!("usage: live_check postgres://user:password@host:5432/database");
+            std::process::exit(2);
+        }
+    };
+    match check(&url) {
+        Ok(()) => println!("ok"),
+        Err(error) => {
+            eprintln!("failed: {}", error);
+            std::process::exit(1);
+        }
+    }
+}

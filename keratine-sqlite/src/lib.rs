@@ -9,7 +9,7 @@ mod ffi;
 use std::sync::Arc;
 use std::time::Duration;
 
-use keratine_db::{Connect, Connection, Database, DbError, DbTarget, ErrorKind, Executed, PoolConfig, Row, Value};
+use keratine_db::{percent_decode, Connect, Connection, Database, DbError, DbTarget, Driver, ErrorKind, Executed, Fetch, PoolConfig, Row, Value};
 
 const SQLITE_OK: i32 = 0;
 const SQLITE_ROW: i32 = 100;
@@ -74,10 +74,40 @@ impl SqliteOptions {
         Ok(connection)
     }
 
+    /// Reads `sqlite:PATH`, `sqlite://PATH` or `sqlite::memory:`. The path is relative to the working directory
+    /// unless it starts with `/`, as in `sqlite:///var/db/todo.db`, and may be percent-encoded.
+    pub fn from_url(url: &str) -> Result<SqliteOptions, DbError> {
+        let rest = match url.split_once(':') {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("sqlite") => rest,
+            _ => return Err(DbError::connection("an SQLite URL looks like sqlite:todo.db, sqlite:///var/db/todo.db or sqlite::memory:")),
+        };
+        let path = rest.strip_prefix("//").unwrap_or(rest);
+        if path.is_empty() {
+            return Err(DbError::connection("an SQLite URL names a file, as sqlite:todo.db, or sqlite::memory:"));
+        }
+        let path = percent_decode(path)?;
+        Ok(if path == ":memory:" { SqliteOptions::memory() } else { SqliteOptions::file(&path) })
+    }
+
     /// A pool over this database: one connection for `memory()`, and `max_connections` for a file.
     pub fn pool(self, max_connections: usize) -> Database {
-        let max = if self.path == ":memory:" { 1 } else { max_connections.max(1) };
-        Database::new(self, PoolConfig { max_connections: max, ..PoolConfig::default() })
+        Database::new(self, PoolConfig { max_connections, ..PoolConfig::default() })
+    }
+}
+
+static SCHEMES: [&str; 1] = ["sqlite"];
+
+/// The driver for `sqlite:` URLs, for `keratine_db::Drivers`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SqliteDriver;
+
+impl Driver for SqliteDriver {
+    fn schemes(&self) -> &'static [&'static str] {
+        &SCHEMES
+    }
+
+    fn connector(&self, url: &str) -> Result<Box<dyn Connect>, DbError> {
+        Ok(Box::new(SqliteOptions::from_url(url)?))
     }
 }
 
@@ -88,6 +118,11 @@ impl Connect for SqliteOptions {
 
     fn target(&self) -> DbTarget {
         DbTarget { namespace: Some(self.path.clone()), ..DbTarget::new("sqlite") }
+    }
+
+    /// A private in-memory database is one per connection, so a pool over it has one.
+    fn connection_limit(&self) -> Option<usize> {
+        if self.path == ":memory:" { Some(1) } else { None }
     }
 }
 
@@ -259,6 +294,24 @@ impl Connection for SqliteConnection {
                 values.push(self.column_value(&statement, column));
             }
             rows.push(Row::new(columns.clone(), values));
+        }
+        Ok(rows)
+    }
+
+    /// SQLite runs in the process, so every way of fetching is the same: a row is read from the statement when it is
+    /// handed over, and none are kept.
+    fn query_each(&mut self, sql: &str, params: &[Value], _fetch: Fetch, each: &mut dyn FnMut(&Row) -> Result<(), DbError>) -> Result<u64, DbError> {
+        let statement = self.prepare_one(sql, params)?;
+        let columns = Arc::new(self.column_names(&statement));
+        let count = columns.len() as i32;
+        let mut rows = 0u64;
+        while self.step(&statement)? {
+            let mut values = Vec::with_capacity(columns.len());
+            for column in 0..count {
+                values.push(self.column_value(&statement, column));
+            }
+            rows += 1;
+            each(&Row::new(columns.clone(), values))?;
         }
         Ok(rows)
     }

@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use kera_tls::TlsConfig;
 use kera_x509::TrustAnchors;
-use keratine_db::{Connection, DbError, Executed, Row, Value};
+use keratine_db::{Connection, DbError, Executed, Fetch, Row, Value};
 
 use crate::auth::{self, CACHING_SHA2};
+use crate::batch;
 use crate::fields::put_lenenc_bytes;
 use crate::packet::{broken, Channel};
 use crate::protocol::*;
@@ -21,6 +22,12 @@ pub struct MySqlConnection {
     capabilities: u32,
     server_version: String,
     statements: Statements,
+    /// How `query_each` reads rows when its caller leaves it to the options: a cursor if `fetch_size` is set.
+    fetch: Fetch,
+    /// Whether `execute_many` sends an INSERT's rows as one statement.
+    rewrites_batches: bool,
+    /// The server's max_allowed_packet, read the first time a batch is rewritten.
+    max_packet: Option<usize>,
 }
 
 /// ER_UNKNOWN_STMT_HANDLER: the server no longer has a statement that the cache holds.
@@ -30,10 +37,49 @@ const NEED_REPREPARE: i64 = 1615;
 /// ER_MAX_PREPARED_STMT_COUNT_REACHED: the server holds as many statements as `max_prepared_stmt_count` allows.
 const TOO_MANY_STATEMENTS: i64 = 1461;
 
-/// What one command returned: a count, or rows.
+/// What one command returned: a count, or the head of a result set, whose rows went to a `Sink`.
 enum Reply {
     Done(Done),
-    Rows(Arc<Vec<String>>, Vec<Vec<Value>>, u16),
+    Rows(ResultSet),
+}
+
+/// A result set's columns, and the status that ended its rows.
+struct ResultSet {
+    columns: Vec<Column>,
+    names: Arc<Vec<String>>,
+    status: u16,
+}
+
+/// Where the rows of a reply go as they are read.
+enum Sink<'a> {
+    /// Kept, for `query`.
+    Keep(Vec<Vec<Value>>),
+    /// Read and dropped, as the results after the first are.
+    Discard,
+    /// Handed to a callback one at a time and dropped, for `query_each`. After the callback's first error, the rest
+    /// are read and dropped, so that the connection stays in step with the server.
+    Each { each: &'a mut dyn FnMut(&Row) -> Result<(), DbError>, count: u64, failed: Option<DbError> },
+}
+
+impl Sink<'_> {
+    fn take(&mut self, names: &Arc<Vec<String>>, values: Vec<Value>) {
+        match self {
+            Sink::Keep(rows) => rows.push(values),
+            Sink::Discard => {}
+            Sink::Each { each, count, failed } => {
+                if failed.is_none() {
+                    *count += 1;
+                    if let Err(error) = each(&Row::new(names.clone(), values)) {
+                        *failed = Some(error);
+                    }
+                }
+            }
+        }
+    }
+
+    fn has_failed(&self) -> bool {
+        matches!(self, Sink::Each { failed: Some(_), .. })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -201,8 +247,18 @@ impl MySqlConnection {
         authenticate(&mut channel, options, handshake.plugin, handshake.scramble, use_tls)?;
 
         channel.set_read_timeout(options.read_timeout);
-        let mut connection =
-            MySqlConnection { channel, capabilities, server_version: handshake.server_version, statements: Statements::new(0) };
+        let mut connection = MySqlConnection {
+            channel,
+            capabilities,
+            server_version: handshake.server_version,
+            statements: Statements::new(0),
+            fetch: match options.fetch_size {
+                Some(rows) if rows > 0 => Fetch::Cursor(rows),
+                _ => Fetch::Stream,
+            },
+            rewrites_batches: options.rewrite_batched_statements,
+            max_packet: None,
+        };
         if options.statement_cache > 0 {
             // The server holds at most max_prepared_stmt_count statements for all its connections.
             let most = connection.max_prepared_statements()?;
@@ -213,12 +269,24 @@ impl MySqlConnection {
 
     /// The server's max_prepared_stmt_count.
     fn max_prepared_statements(&mut self) -> Result<usize, DbError> {
-        if let Reply::Rows(_, rows, _) = self.run("SELECT @@max_prepared_stmt_count", &[])? {
-            if let Some(Value::Int(most)) = rows.first().and_then(|row| row.first()) {
-                return Ok((*most).max(0) as usize);
+        match self.variable("max_prepared_stmt_count")? {
+            Some(most) => Ok(most.max(0) as usize),
+            None => Err(broken("the server didn't say its max_prepared_stmt_count")),
+        }
+    }
+
+    /// A numeric system variable of this session, such as `max_allowed_packet`.
+    fn variable(&mut self, name: &str) -> Result<Option<i64>, DbError> {
+        let mut sink = Sink::Keep(Vec::new());
+        self.run(&format!("SELECT @@{}", name), &[], &mut sink)?;
+        if let Sink::Keep(rows) = sink {
+            match rows.first().and_then(|row| row.first()) {
+                Some(Value::Int(value)) => return Ok(Some(*value)),
+                Some(Value::Text(text)) => return Ok(text.parse().ok()),
+                _ => {}
             }
         }
-        Err(broken("the server didn't say its max_prepared_stmt_count"))
+        Ok(None)
     }
 
     /// How many statements this connection keeps prepared now; at most `statement_cache`.
@@ -260,8 +328,8 @@ impl MySqlConnection {
         Ok(columns)
     }
 
-    /// Reads one reply to a query or an execution: an OK, an ERR, or a result set.
-    fn read_reply(&mut self, is_binary: bool) -> Result<Reply, DbError> {
+    /// Reads one reply to a query or an execution: an OK, an ERR, or a result set, whose rows go to `sink`.
+    fn read_reply(&mut self, is_binary: bool, sink: &mut Sink) -> Result<Reply, DbError> {
         let first = self.channel.read_packet()?;
         match first.first() {
             Some(&0x00) => return Ok(Reply::Done(replies::parse_ok(&first)?)),
@@ -281,28 +349,34 @@ impl MySqlConnection {
         let count = replies::parse_column_count(&first)?;
         let columns = self.read_columns(count as usize)?;
         let names = Arc::new(columns.iter().map(|c| String::from_utf8_lossy(&c.name).to_string()).collect::<Vec<String>>());
-        let kinds: Vec<u8> = columns.iter().map(|c| c.column_type).collect();
-        let mut rows = Vec::new();
+        let mut set = ResultSet { columns, names, status: 0 };
+        set.status = self.read_rows(is_binary, &set, sink)?;
+        Ok(Reply::Rows(set))
+    }
+
+    /// Reads rows up to the packet that ends them, giving each to `sink`, and returns that packet's status.
+    fn read_rows(&mut self, is_binary: bool, set: &ResultSet, sink: &mut Sink) -> Result<u16, DbError> {
+        let kinds: Vec<u8> = set.columns.iter().map(|c| c.column_type).collect();
         loop {
             let packet = self.channel.read_packet()?;
             match packet.first() {
                 Some(&0xfe) if packet.len() < 0xff_ffff => {
-                    let status = if self.deprecates_eof() { replies::parse_ok(&packet)?.status } else { replies::parse_eof_status(&packet)? };
-                    return Ok(Reply::Rows(names, rows, status));
+                    return if self.deprecates_eof() { Ok(replies::parse_ok(&packet)?.status) } else { Ok(replies::parse_eof_status(&packet)?) };
                 }
                 Some(&0xff) => return Err(parse_err(&packet)),
                 _ => {}
             }
-            rows.push(if is_binary { binary_values(&packet, &kinds, &columns)? } else { text_values(&packet, &columns)? });
+            let values = if is_binary { binary_values(&packet, &kinds, &set.columns)? } else { text_values(&packet, &set.columns)? };
+            sink.take(&set.names, values);
         }
     }
 
-    /// Reads replies until the server says that none follow, keeping the first.
-    fn read_replies(&mut self, is_binary: bool) -> Result<Reply, DbError> {
-        let first = self.read_reply(is_binary)?;
+    /// Reads replies until the server says that none follow, keeping the first; the rows of the others are dropped.
+    fn read_replies(&mut self, is_binary: bool, sink: &mut Sink) -> Result<Reply, DbError> {
+        let first = self.read_reply(is_binary, sink)?;
         let mut status = status_of(&first);
         while status & SERVER_MORE_RESULTS_EXIST != 0 {
-            status = status_of(&self.read_reply(is_binary)?);
+            status = status_of(&self.read_reply(is_binary, &mut Sink::Discard)?);
         }
         Ok(first)
     }
@@ -330,21 +404,21 @@ impl MySqlConnection {
 
     /// Runs `sql`: over the text protocol with no parameters, and as a prepared statement with some, which it keeps
     /// prepared for the next use if the cache has room.
-    fn run(&mut self, sql: &str, params: &[Value]) -> Result<Reply, DbError> {
+    fn run(&mut self, sql: &str, params: &[Value], sink: &mut Sink) -> Result<Reply, DbError> {
         if params.is_empty() {
             self.send_command(COM_QUERY, sql.as_bytes())?;
-            return self.read_replies(false);
+            return self.read_replies(false, sink);
         }
         if self.statements.capacity == 0 {
             let prepared = self.prepare(sql)?;
-            let outcome = self.execute_prepared(&prepared, params);
+            let outcome = self.execute_prepared(&prepared, params, NO_CURSOR, sink);
             let closed = self.close_statement(prepared.id);
             let reply = outcome?;
             closed?;
             return Ok(reply);
         }
         if let Some(prepared) = self.statements.get(sql) {
-            match self.execute_prepared(&prepared, params) {
+            match self.execute_prepared(&prepared, params, NO_CURSOR, sink) {
                 // The server has dropped the statement: prepare it again, which an execution that failed allows.
                 Err(error) if matches!(error.code(), Some(UNKNOWN_STATEMENT) | Some(NEED_REPREPARE)) => {
                     self.statements.forget(sql);
@@ -354,7 +428,57 @@ impl MySqlConnection {
             }
         }
         let prepared = self.prepare_kept(sql)?;
-        self.execute_prepared(&prepared, params)
+        self.execute_prepared(&prepared, params, NO_CURSOR, sink)
+    }
+
+    /// Runs `sql` as a prepared statement with a read-only cursor, and fetches its rows `rows_per_fetch` at a time
+    /// with COM_STMT_FETCH, giving each to `sink`. The statement is kept for its next use if the cache has room.
+    fn run_with_cursor(&mut self, sql: &str, params: &[Value], rows_per_fetch: u32, sink: &mut Sink) -> Result<(), DbError> {
+        if self.statements.capacity == 0 {
+            let prepared = self.prepare(sql)?;
+            let outcome = self.fetch_with_cursor(&prepared, params, rows_per_fetch, sink);
+            let closed = self.close_statement(prepared.id);
+            outcome?;
+            return closed;
+        }
+        if let Some(prepared) = self.statements.get(sql) {
+            match self.fetch_with_cursor(&prepared, params, rows_per_fetch, sink) {
+                Err(error) if matches!(error.code(), Some(UNKNOWN_STATEMENT) | Some(NEED_REPREPARE)) => {
+                    self.statements.forget(sql);
+                    let _ = self.close_statement(prepared.id);
+                }
+                outcome => return outcome,
+            }
+        }
+        let prepared = self.prepare_kept(sql)?;
+        self.fetch_with_cursor(&prepared, params, rows_per_fetch, sink)
+    }
+
+    fn fetch_with_cursor(&mut self, prepared: &Prepared, params: &[Value], rows_per_fetch: u32, sink: &mut Sink) -> Result<(), DbError> {
+        let set = match self.execute_prepared(prepared, params, CURSOR_TYPE_READ_ONLY, sink)? {
+            Reply::Rows(set) => set,
+            // A statement that returns no rows opens no cursor.
+            Reply::Done(_) => return Ok(()),
+        };
+        // A server that sent the rows at once, as it may for a statement it can't keep in a cursor, opened none.
+        let mut status = set.status;
+        while status & SERVER_STATUS_CURSOR_EXISTS != 0 && status & SERVER_STATUS_LAST_ROW_SENT == 0 {
+            if sink.has_failed() {
+                // The callback stopped: close the cursor, which COM_STMT_RESET does, and leave the rows unread.
+                self.send_command(COM_STMT_RESET, &prepared.id.to_le_bytes())?;
+                let reply = self.channel.read_packet()?;
+                if reply.first() == Some(&0xff) {
+                    return Err(parse_err(&reply));
+                }
+                return Ok(());
+            }
+            let mut payload = Vec::with_capacity(8);
+            payload.extend_from_slice(&prepared.id.to_le_bytes());
+            payload.extend_from_slice(&rows_per_fetch.max(1).to_le_bytes());
+            self.send_command(COM_STMT_FETCH, &payload)?;
+            status = self.read_rows(true, &set, sink)?;
+        }
+        Ok(())
     }
 
     /// Prepares `sql` and keeps it, closing the statement that it pushes out of the cache.
@@ -381,14 +505,24 @@ impl MySqlConnection {
         Ok(())
     }
 
-    fn execute_prepared(&mut self, prepared: &Prepared, params: &[Value]) -> Result<Reply, DbError> {
+    fn execute_prepared(&mut self, prepared: &Prepared, params: &[Value], cursor: u8, sink: &mut Sink) -> Result<Reply, DbError> {
         if prepared.parameters != params.len() {
             return Err(DbError::statement(&format!("the statement has {} parameters, but {} were given", prepared.parameters, params.len())));
         }
         let mut payload = Vec::with_capacity(64);
         payload.extend_from_slice(&prepared.id.to_le_bytes());
-        payload.push(0); // no cursor
+        payload.push(cursor);
         payload.extend_from_slice(&1u32.to_le_bytes()); // iteration count
+        // A statement with no parameters, which only a cursor runs this way, ends here.
+        if !params.is_empty() {
+            self.put_params(&mut payload, params);
+        }
+        self.send_command(COM_STMT_EXECUTE, &payload)?;
+        self.read_replies(true, sink)
+    }
+
+    /// The null bitmap, the types and the values of a COM_STMT_EXECUTE.
+    fn put_params(&self, payload: &mut Vec<u8>, params: &[Value]) {
         let mut nulls = vec![0u8; (params.len() + 7) / 8];
         for (i, param) in params.iter().enumerate() {
             if param.is_null() {
@@ -413,12 +547,10 @@ impl MySqlConnection {
                 Value::Null => {}
                 Value::Int(value) => payload.extend_from_slice(&value.to_le_bytes()),
                 Value::Float(value) => payload.extend_from_slice(&value.to_le_bytes()),
-                Value::Text(value) => put_lenenc_bytes(&mut payload, value.as_bytes()),
-                Value::Blob(value) => put_lenenc_bytes(&mut payload, value),
+                Value::Text(value) => put_lenenc_bytes(payload, value.as_bytes()),
+                Value::Blob(value) => put_lenenc_bytes(payload, value),
             }
         }
-        self.send_command(COM_STMT_EXECUTE, &payload)?;
-        self.read_replies(true)
     }
 
     /// Turns the server's multi-statement option on or off; its reply is an EOF or an OK.
@@ -436,7 +568,7 @@ impl MySqlConnection {
 fn status_of(reply: &Reply) -> u16 {
     match reply {
         Reply::Done(done) => done.status,
-        Reply::Rows(_, _, status) => *status,
+        Reply::Rows(set) => set.status,
     }
 }
 
@@ -643,34 +775,100 @@ pub(crate) fn binary_values(payload: &[u8], kinds: &[u8], columns: &[Column]) ->
     Ok(values)
 }
 
+impl MySqlConnection {
+    /// The server's max_allowed_packet, which bounds a rewritten batch's statements.
+    fn max_packet(&mut self) -> Result<usize, DbError> {
+        if let Some(size) = self.max_packet {
+            return Ok(size);
+        }
+        // 64 MiB is the default of MySQL 8; a server that doesn't say gets the 4 MiB of older ones.
+        let size = self.variable("max_allowed_packet")?.map_or(4 << 20, |size| size.max(1024) as usize);
+        self.max_packet = Some(size);
+        Ok(size)
+    }
+}
+
 impl Connection for MySqlConnection {
     fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Executed, DbError> {
-        match self.run(sql, params)? {
+        match self.run(sql, params, &mut Sink::Discard)? {
             Reply::Done(done) => Ok(Executed {
                 rows_affected: done.affected_rows,
                 last_insert_id: if done.last_insert_id > 0 { Some(done.last_insert_id as i64) } else { None },
             }),
-            Reply::Rows(_, _, _) => Ok(Executed { rows_affected: 0, last_insert_id: None }),
+            Reply::Rows(_) => Ok(Executed { rows_affected: 0, last_insert_id: None }),
         }
     }
 
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
-        match self.run(sql, params)? {
-            Reply::Done(_) => Ok(Vec::new()),
-            Reply::Rows(names, rows, _) => {
+        let mut sink = Sink::Keep(Vec::new());
+        let reply = self.run(sql, params, &mut sink)?;
+        match (reply, sink) {
+            (Reply::Rows(set), Sink::Keep(rows)) => {
                 let mut out = Vec::with_capacity(rows.len());
                 for values in rows {
-                    out.push(Row::new(names.clone(), values));
+                    out.push(Row::new(set.names.clone(), values));
                 }
                 Ok(out)
             }
+            _ => Ok(Vec::new()),
         }
+    }
+
+    /// `Fetch::Stream` reads the reply a row at a time, as Connector/J's streaming result set does; `Fetch::Cursor`
+    /// opens a read-only cursor and fetches its rows in groups with COM_STMT_FETCH, as `useCursorFetch` does, which
+    /// needs a prepared statement even without parameters.
+    fn query_each(&mut self, sql: &str, params: &[Value], fetch: Fetch, each: &mut dyn FnMut(&Row) -> Result<(), DbError>) -> Result<u64, DbError> {
+        let fetch = if fetch == Fetch::Configured { self.fetch } else { fetch };
+        let mut sink = Sink::Each { each, count: 0, failed: None };
+        match fetch {
+            Fetch::Cursor(rows) if rows > 0 => self.run_with_cursor(sql, params, rows, &mut sink)?,
+            _ => {
+                self.run(sql, params, &mut sink)?;
+            }
+        }
+        match sink {
+            Sink::Each { failed: Some(error), .. } => Err(error),
+            Sink::Each { count, .. } => Ok(count),
+            _ => Ok(0),
+        }
+    }
+
+    /// With `rewrite_batched_statements`, an INSERT or REPLACE of one row goes as statements of many rows, each as
+    /// large as max_allowed_packet allows; any other statement, and every batch without the option, runs a row at a
+    /// time on a prepared statement that is kept.
+    fn execute_many(&mut self, sql: &str, batch: &[Vec<Value>]) -> Result<u64, DbError> {
+        let shape = if self.rewrites_batches && batch.len() > 1 { batch::row_insert(sql) } else { None };
+        let shape = match shape {
+            Some(shape) if shape.params > 0 && batch.iter().all(|params| params.len() == shape.params) => shape,
+            _ => {
+                let mut total = 0u64;
+                for params in batch {
+                    total = total.saturating_add(self.execute(sql, params)?.rows_affected);
+                }
+                return Ok(total);
+            }
+        };
+        let max_packet = self.max_packet()?;
+        let mut total = 0u64;
+        let mut start = 0;
+        while start < batch.len() {
+            let end = shape.chunk_end(batch, start, max_packet);
+            let mut params = Vec::with_capacity((end - start) * shape.params);
+            for row in &batch[start..end] {
+                params.extend(row.iter().cloned());
+            }
+            if let Reply::Done(done) = self.run(&shape.with_rows(end - start), &params, &mut Sink::Discard)? {
+                total = total.saturating_add(done.affected_rows);
+            }
+            start = end;
+        }
+        Ok(total)
     }
 
     fn execute_batch(&mut self, sql: &str) -> Result<(), DbError> {
         self.set_multi_statements(true)?;
         self.send_command(COM_QUERY, sql.as_bytes())?;
-        let outcome = self.read_replies(false);
+        let outcome = self.read_replies(false, &mut Sink::Discard);
         self.set_multi_statements(false)?;
         outcome.map(|_| ())
     }

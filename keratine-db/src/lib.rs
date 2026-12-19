@@ -1,6 +1,8 @@
-//! Database access that every driver shares: values, rows, errors, the `Connection` trait, a pool and transactions.
+//! Database access that every driver shares: values, rows, errors, the `Connection` trait, a pool, transactions, and
+//! `Drivers`, which picks a driver by a URL's scheme.
 //!
-//! SQL is written by hand and sent as it is, with `?` placeholders for parameters. Rows come back as values that the
+//! SQL is written by hand, with `?` placeholders for parameters on every database; a driver whose database numbers
+//! them, as PostgreSQL's `$1` does, rewrites them. Rows come back as values that the
 //! caller reads by column name, so the mapping from a row to a type is ordinary code in the application:
 //!
 //! ```ignore
@@ -10,13 +12,15 @@
 //! ```
 
 mod connection;
+mod driver;
 mod error;
 mod observe;
 mod pool;
 mod row;
 mod value;
 
-pub use connection::{Connect, Connection, Executed};
+pub use connection::{Connect, Connection, Executed, Fetch};
+pub use driver::{percent_decode, scheme_of, DbUrl, Driver, Drivers};
 pub use error::{DbError, ErrorKind};
 pub use observe::{DbTarget, StatementEvent, StatementKind, StatementObserver};
 pub use pool::{Database, PoolConfig, PoolState, PoolView, PooledConnection, Transaction};

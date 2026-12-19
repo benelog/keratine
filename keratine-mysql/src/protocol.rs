@@ -19,6 +19,14 @@ pub(crate) const CLIENT_PLUGIN_AUTH_LENENC_DATA: u32 = 0x20_0000;
 pub(crate) const CLIENT_DEPRECATE_EOF: u32 = 0x100_0000;
 
 pub(crate) const SERVER_MORE_RESULTS_EXIST: u16 = 0x8;
+/// A COM_STMT_EXECUTE opened a cursor, whose rows COM_STMT_FETCH reads.
+pub(crate) const SERVER_STATUS_CURSOR_EXISTS: u16 = 0x40;
+/// A COM_STMT_FETCH read the cursor's last row.
+pub(crate) const SERVER_STATUS_LAST_ROW_SENT: u16 = 0x80;
+
+/// COM_STMT_EXECUTE's flags: no cursor, or a read-only one.
+pub(crate) const NO_CURSOR: u8 = 0x00;
+pub(crate) const CURSOR_TYPE_READ_ONLY: u8 = 0x01;
 
 pub(crate) const COM_QUIT: u8 = 0x01;
 pub(crate) const COM_QUERY: u8 = 0x03;
@@ -26,6 +34,8 @@ pub(crate) const COM_PING: u8 = 0x0e;
 pub(crate) const COM_STMT_PREPARE: u8 = 0x16;
 pub(crate) const COM_STMT_EXECUTE: u8 = 0x17;
 pub(crate) const COM_STMT_CLOSE: u8 = 0x19;
+pub(crate) const COM_STMT_RESET: u8 = 0x1a;
+pub(crate) const COM_STMT_FETCH: u8 = 0x1c;
 pub(crate) const COM_SET_OPTION: u8 = 0x1b;
 
 /// utf8mb4_general_ci, which MySQL and MariaDB both know.

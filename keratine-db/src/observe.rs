@@ -5,9 +5,9 @@ use crate::{DbError, PoolView};
 /// What a connector connects to, for logs and traces. It never holds a password.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DbTarget {
-    /// The database's kind as OpenTelemetry names it, such as `sqlite` or `mysql`.
+    /// The database's kind as OpenTelemetry names it, such as `sqlite`, `mysql` or `postgresql`.
     pub system: String,
-    /// The database's name: SQLite's file, or MySQL's schema.
+    /// The database's name: SQLite's file, MySQL's schema or PostgreSQL's database.
     pub namespace: Option<String>,
     /// The server's host and port, for a database behind a network.
     pub host: Option<String>,

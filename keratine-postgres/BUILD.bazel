@@ -1,0 +1,32 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+# A keratine_db driver that speaks PostgreSQL's frontend/backend protocol itself, over a TCP socket.
+rattle_library(
+    name = "keratine_postgres",
+    deps = [
+        "//kera-rsa:kera_rsa",
+        "//kera-sha:kera_sha",
+        "//kera-tls:kera_tls",
+        "//kera-x509:kera_x509",
+        "//keratine-db:keratine_db",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "keratine_postgres_test",
+    size = "small",
+    crate = ":keratine_postgres",
+)
+
+# Runs the driver against a live server: `bazel run //keratine-postgres:live_check -- postgres://user:password@127.0.0.1:5432/db`.
+rattle_binary(
+    name = "live_check",
+    root = "live/main.rs",
+    srcs = ["live/main.rs"],
+    deps = [
+        ":keratine_postgres",
+        "//keratine-db:keratine_db",
+        "@rattle//library/std",
+    ],
+)

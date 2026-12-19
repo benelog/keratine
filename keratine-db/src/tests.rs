@@ -188,3 +188,136 @@ fn the_pool_reports_its_state() {
     assert_eq!(view.state(), PoolState { idle: 2, ..empty });
     assert_eq!(view.target(), &DbTarget::new("other_sql"));
 }
+
+#[test]
+fn insert_takes_the_generated_key_from_execute() {
+    let (db, log, _) = database(1);
+    assert_eq!(db.insert("INSERT a", params![1], "id").unwrap(), 7);
+    let id = db.transaction(|tx| tx.insert("INSERT b", params![], "id")).unwrap();
+    assert_eq!(id, 7);
+    assert_eq!(*log.lock().unwrap(), vec!["INSERT a [1]", "BEGIN", "INSERT b", "COMMIT"]);
+}
+
+/// A driver whose connector records the URL it was given, under two schemes.
+struct Fake {
+    name: &'static str,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+static FAKE_SCHEMES: [&str; 2] = ["fake", "fakedb"];
+static OTHER_SCHEMES: [&str; 1] = ["other"];
+
+impl Driver for Fake {
+    fn schemes(&self) -> &'static [&'static str] {
+        if self.name == "fake" { &FAKE_SCHEMES } else { &OTHER_SCHEMES }
+    }
+
+    fn connector(&self, url: &str) -> Result<Box<dyn Connect>, DbError> {
+        self.log.lock().unwrap().push(format!("{} {}", self.name, url));
+        Ok(Box::new(Limited))
+    }
+}
+
+/// A connector that allows one connection, as SQLite's in-memory database does.
+struct Limited;
+
+impl Connect for Limited {
+    fn connect(&self) -> Result<Box<dyn Connection>, DbError> {
+        Ok(Box::new(Recording { log: Arc::new(Mutex::new(Vec::new())) }))
+    }
+
+    fn target(&self) -> DbTarget {
+        DbTarget::new("limited")
+    }
+
+    fn connection_limit(&self) -> Option<usize> {
+        Some(1)
+    }
+}
+
+#[test]
+fn drivers_are_chosen_by_the_urls_scheme() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let drivers = Drivers::new().with(Fake { name: "fake", log: log.clone() }).with(Fake { name: "other", log: log.clone() });
+    assert_eq!(drivers.schemes(), vec!["fake", "fakedb", "other"]);
+    let db = drivers.open("FakeDB://somewhere/db", PoolConfig::default()).unwrap();
+    assert_eq!(db.target(), &DbTarget::new("limited"));
+    // The connector's limit wins over the pool's own.
+    assert_eq!(db.state().max, 1);
+    drivers.connector("other:x").unwrap();
+    assert_eq!(*log.lock().unwrap(), vec!["fake FakeDB://somewhere/db", "other other:x"]);
+
+    let unknown = drivers.connector("oracle://db").err().unwrap();
+    assert_eq!(unknown.kind(), ErrorKind::Connection);
+    assert!(unknown.message().contains("no driver reads oracle: URLs"), "{}", unknown.message());
+    assert!(unknown.message().contains("fake:, fakedb:, other:"), "{}", unknown.message());
+    assert!(drivers.connector("todo.db").is_err());
+    assert!(Drivers::new().connector("fake://x").is_err());
+}
+
+#[test]
+fn schemes_follow_rfc_3986() {
+    assert_eq!(scheme_of("postgres://h/db"), Some("postgres"));
+    assert_eq!(scheme_of("sqlite::memory:"), Some("sqlite"));
+    assert_eq!(scheme_of("a+b-c.d:x"), Some("a+b-c.d"));
+    assert_eq!(scheme_of("/tmp/todo.db"), None);
+    assert_eq!(scheme_of("1db:x"), None);
+    assert_eq!(scheme_of(":x"), None);
+    assert_eq!(scheme_of("C:\\todo.db"), Some("C"));
+}
+
+#[test]
+fn urls_come_apart() {
+    let url = DbUrl::parse("postgres://kera:p%40ss%3Aword@db.local:5433/todo%20app?sslmode=require&application_name=a%26b&flag").unwrap();
+    assert_eq!(url.scheme, "postgres");
+    assert_eq!(url.user, "kera");
+    assert_eq!(url.password, "p@ss:word");
+    assert_eq!(url.host, "db.local");
+    assert_eq!(url.port, Some(5433));
+    assert_eq!(url.database, Some("todo app".to_string()));
+    assert_eq!(url.option("sslmode"), Some("require"));
+    assert_eq!(url.option("application_name"), Some("a&b"));
+    assert_eq!(url.option("flag"), Some(""));
+    assert_eq!(url.option("missing"), None);
+    assert!(!format!("{:?}", url).contains("p@ss"));
+
+    let bare = DbUrl::parse("mysql://localhost").unwrap();
+    assert_eq!((bare.user.as_str(), bare.port, bare.database), ("", None, None));
+    let ipv6 = DbUrl::parse("postgres://u@[::1]:6543/").unwrap();
+    assert_eq!((ipv6.host.as_str(), ipv6.port, ipv6.database), ("::1", Some(6543), None));
+    assert_eq!(DbUrl::parse("postgres://[fe80::1]").unwrap().host, "fe80::1");
+    // An @ in the password that wasn't escaped still splits at the last one.
+    assert_eq!(DbUrl::parse("mysql://u:a@b@h/d").unwrap().password, "a@b");
+
+    for bad in ["postgres:/h", "//h/db", "postgres://u@:5432/db", "postgres://h:99999/db", "postgres://[::1/db", "postgres://h/%zz"] {
+        assert_eq!(DbUrl::parse(bad).err().map(|e| e.kind()), Some(ErrorKind::Connection), "{}", bad);
+    }
+}
+
+#[test]
+fn rows_come_one_at_a_time_and_batches_add_up() {
+    let (db, log, _) = database(1);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let db = db.observed(Watcher { seen: seen.clone() });
+    let mut titles = Vec::new();
+    let count = db
+        .query_each("SELECT", params![], |row| {
+            titles.push(row.get::<String>("title")?);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!((count, titles), (2, vec!["first".to_string(), "second".to_string()]));
+    // An error from the callback stops the reading and comes back as it is.
+    let stopped = db.query_each_with("SELECT", params![], Fetch::Cursor(1), |_| Err(DbError::conversion("stop"))).unwrap_err();
+    assert_eq!(stopped.message(), "stop");
+
+    let batch = vec![vec![Value::Int(1)], vec![Value::Int(2)], vec![Value::Int(3)]];
+    assert_eq!(db.execute_many("INSERT x", &batch).unwrap(), 3);
+    let failed = db.transaction(|tx| tx.execute_many("INSERT duplicate", &batch)).unwrap_err();
+    assert!(failed.is_unique_violation());
+    assert_eq!(log.lock().unwrap()[..6].to_vec(), vec!["SELECT", "SELECT", "INSERT x [1]", "INSERT x [2]", "INSERT x [3]", "BEGIN"]);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen[0], "other_sql Query SELECT 2 -");
+    assert_eq!(seen[1], "other_sql Query SELECT - Conversion");
+    assert_eq!(seen[2], "other_sql Execute INSERT x 3 -");
+}

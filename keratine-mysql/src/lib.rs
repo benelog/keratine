@@ -8,6 +8,10 @@
 //!   so a parameter never becomes part of the SQL text; each connection keeps up to `statement_cache` of them
 //!   prepared, by their SQL text, for their next use;
 //! - scripts of several statements in `execute_batch`, which turns multi-statements on for that call alone;
+//! - large results in `query_each`, streamed a row at a time as Connector/J's `setFetchSize(Integer.MIN_VALUE)` does,
+//!   or, with `fetch_size`, fetched from a server-side cursor in groups, as `useCursorFetch` does;
+//! - batches in `execute_many`, whose INSERTs `rewrite_batched_statements` sends as statements of many rows, as
+//!   Connector/J's option of the same name does, but with the rows still parameters of a prepared statement;
 //! - TLS 1.3 by `kera_tls`, if `tls` asks for it: after the server's greeting the driver sends SSLRequest, runs the
 //!   TLS handshake on the socket, checks the server's certificate against `tls_ca` (or the system's bundle) and,
 //!   unless `tls_verify_host` is off, its host name, and logs in over TLS.
@@ -24,6 +28,7 @@
 #![targets("x86_64-linux")]
 
 mod auth;
+mod batch;
 mod connection;
 mod fields;
 mod frame;
@@ -34,7 +39,7 @@ mod replies;
 mod rows;
 
 pub use connection::MySqlConnection;
-pub use options::{MySqlOptions, TlsMode};
+pub use options::{MySqlDriver, MySqlOptions, TlsMode};
 
 #[cfg(test)]
 mod fake;

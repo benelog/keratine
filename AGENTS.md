@@ -26,7 +26,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
   `kera-json`, `kera-sha` and `kera-rsa` depend on nothing but Rattle's std (and each other), so a program that is not a Keratine one can take any of them.
   Code that is general, such as a hash or a cipher, goes into one of them or a new `kera-*` crate, not into a driver.
 - **A module names what it is tied to.**
-  `keratine-sqlite` and `keratine-mysql` implement `keratine_db::Connection`; the core of keratine-db knows no database.
+  `keratine-sqlite`, `keratine-mysql` and `keratine-postgres` implement `keratine_db::Connection` and `keratine_db::Driver`; the core of keratine-db knows no database.
 - **No reflection and no lookup by name at run time.**
   A handler is a closure or a function registered in code, and a type converts to JSON or from a row by code that it writes.
 - **Foreign code is the exception, and it is named.**
@@ -42,6 +42,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
   With `-- --otel http://localhost:4000` it sends traces to a Spider Sense started with `java -jar spider-sense.jar`.
 - `bazel run //keratine-mysql:live_check -- mysql://kera:kerapw@127.0.0.1:3307/keratine?allow_public_key_retrieval=true` checks the MySQL driver against a live server.
   `keratine-mysql/README.md` has the runs that cover each authentication path.
+- `bazel run //keratine-postgres:live_check -- postgres://kera:kerapw@127.0.0.1:5433/keratine` checks the PostgreSQL driver against a live server, such as `docker run -e POSTGRES_USER=kera -e POSTGRES_PASSWORD=kerapw -e POSTGRES_DB=keratine -p 127.0.0.1:5433:5432 postgres:17`.
 - `bazel run //kera-tls:live_check -- www.google.com 443` fetches a page over TLS 1.3 with the system's CA bundle.
 - `bazel run //keratine-client:live_check` fetches `http://example.com/` and `https://www.google.com/` with the HTTP client; other URLs can follow `--`.
 - `bazel run //kera-aead/bench:bench -- 5` measures how fast each AEAD seals, in turn; `notes/load.md` has the numbers.
@@ -52,3 +53,4 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
 - **Markdown is one sentence per line.**
   A line ends where a sentence ends, however long it runs, so a diff shows the sentence that changed.
 - `notes/decisions.md` keeps the reasoning behind each piece and what was rejected.
+- `notes/adding-a-database.md` is the checklist for a new database driver, such as Oracle.

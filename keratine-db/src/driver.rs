@@ -1,0 +1,220 @@
+use std::fmt;
+
+use crate::{Connect, Database, DbError, PoolConfig};
+
+/// What turns a database URL into a connector, as a JDBC driver does: `keratine_sqlite::SqliteDriver` for
+/// `sqlite:todo.db`, `keratine_mysql::MySqlDriver` for `mysql://…` and `keratine_postgres::PostgresDriver` for
+/// `postgres://…`.
+pub trait Driver: Send + Sync {
+    /// The schemes of the URLs it reads, such as `["postgres", "postgresql"]`.
+    fn schemes(&self) -> &'static [&'static str];
+
+    /// The connector for `url`, whose scheme is one of `schemes`; the URL's options are the driver's to read.
+    fn connector(&self, url: &str) -> Result<Box<dyn Connect>, DbError>;
+}
+
+/// The drivers that a program links, chosen among by a URL's scheme, so that moving to another database changes a
+/// URL in the configuration and not the code:
+///
+/// ```ignore
+/// let drivers = Drivers::new().with(SqliteDriver).with(MySqlDriver).with(PostgresDriver);
+/// let db = drivers.open(&url, PoolConfig::default())?;   // sqlite:todo.db, mysql://…, postgres://…
+/// ```
+///
+/// The program names every driver in code; the URL only picks one of those, as a path picks one of an app's routes.
+#[derive(Default)]
+pub struct Drivers {
+    drivers: Vec<Box<dyn Driver>>,
+}
+
+impl Drivers {
+    pub fn new() -> Drivers {
+        Drivers { drivers: Vec::new() }
+    }
+
+    /// These drivers and `driver`, which takes the schemes it names from any driver added before it.
+    pub fn with<D: Driver + 'static>(mut self, driver: D) -> Drivers {
+        self.drivers.push(Box::new(driver));
+        self
+    }
+
+    /// The schemes that some driver here reads, in the order the drivers were added.
+    pub fn schemes(&self) -> Vec<&'static str> {
+        let mut all = Vec::new();
+        for driver in &self.drivers {
+            for scheme in driver.schemes() {
+                all.push(*scheme);
+            }
+        }
+        all
+    }
+
+    fn driver_for(&self, scheme: &str) -> Option<&dyn Driver> {
+        let mut found: Option<&dyn Driver> = None;
+        for driver in &self.drivers {
+            if driver.schemes().iter().any(|name| name.eq_ignore_ascii_case(scheme)) {
+                found = Some(driver.as_ref());
+            }
+        }
+        found
+    }
+
+    /// The connector for `url`, from the driver of its scheme.
+    pub fn connector(&self, url: &str) -> Result<Box<dyn Connect>, DbError> {
+        let scheme = match scheme_of(url) {
+            Some(scheme) => scheme,
+            None => return Err(DbError::connection("a database URL starts with its scheme, such as sqlite:, mysql:// or postgres://")),
+        };
+        match self.driver_for(scheme) {
+            Some(driver) => driver.connector(url),
+            None => Err(DbError::connection(&format!(
+                "no driver reads {}: URLs; this program has drivers for {}",
+                scheme,
+                self.schemes().iter().map(|name| format!("{}:", name)).collect::<Vec<String>>().join(", ")
+            ))),
+        }
+    }
+
+    /// A pool over the database that `url` names.
+    pub fn open(&self, url: &str, config: PoolConfig) -> Result<Database, DbError> {
+        Ok(Database::new(self.connector(url)?, config))
+    }
+}
+
+/// The scheme of `url`: what comes before its first `:`, if that is a letter followed by letters, digits, `+`, `-`
+/// or `.`, as RFC 3986 has it.
+pub fn scheme_of(url: &str) -> Option<&str> {
+    let (scheme, _) = url.split_once(':')?;
+    let mut chars = scheme.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    if chars.all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.') {
+        Some(scheme)
+    } else {
+        None
+    }
+}
+
+/// A server's URL taken apart, for a driver to read: `scheme://user:password@host:port/database?key=value&…`.
+///
+/// The user, the password, the database and the options' values are percent-decoded. A host may be an IPv6 address
+/// in brackets, as `[::1]`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DbUrl {
+    pub scheme: String,
+    pub user: String,
+    pub password: String,
+    pub host: String,
+    pub port: Option<u16>,
+    pub database: Option<String>,
+    /// The options after `?`, in order.
+    pub options: Vec<(String, String)>,
+}
+
+// The password stays out of logs.
+impl fmt::Debug for DbUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "DbUrl {{ scheme: {:?}, user: {:?}, host: {:?}, port: {:?}, database: {:?}, options: {:?} }}",
+            self.scheme, self.user, self.host, self.port, self.database, self.options
+        )
+    }
+}
+
+impl DbUrl {
+    pub fn parse(url: &str) -> Result<DbUrl, DbError> {
+        let bad = |why: &str| DbError::connection(&format!("{}; a database URL looks like scheme://user:password@host:port/database", why));
+        let (scheme, rest) = match url.split_once("://") {
+            Some((scheme, rest)) if scheme_of(url) == Some(scheme) => (scheme, rest),
+            _ => return Err(bad("the URL has no scheme://")),
+        };
+        let (rest, query) = match rest.split_once('?') {
+            Some((rest, query)) => (rest, query),
+            None => (rest, ""),
+        };
+        let (credentials, location) = match rest.rfind('@') {
+            Some(at) => (&rest[..at], &rest[at + 1..]),
+            None => ("", rest),
+        };
+        let (user, password) = match credentials.split_once(':') {
+            Some((user, password)) => (percent_decode(user)?, percent_decode(password)?),
+            None => (percent_decode(credentials)?, String::new()),
+        };
+        let (address, database) = match location.split_once('/') {
+            Some((address, database)) => (address, Some(percent_decode(database)?).filter(|name| !name.is_empty())),
+            None => (location, None),
+        };
+        let (host, port) = if let Some(bracketed) = address.strip_prefix('[') {
+            match bracketed.split_once(']') {
+                Some((host, "")) => (host, None),
+                Some((host, port)) => match port.strip_prefix(':') {
+                    Some(port) => (host, Some(port)),
+                    None => return Err(bad("an IPv6 host is followed by its port after a colon")),
+                },
+                None => return Err(bad("an IPv6 host has no closing bracket")),
+            }
+        } else {
+            match address.rsplit_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (address, None),
+            }
+        };
+        let port = match port {
+            Some(port) => match port.parse::<u16>() {
+                Ok(port) => Some(port),
+                Err(_) => return Err(bad(&format!("the port '{}' is not a number up to 65535", port))),
+            },
+            None => None,
+        };
+        if host.is_empty() {
+            return Err(bad("the URL names no host"));
+        }
+        let mut options = Vec::new();
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            match pair.split_once('=') {
+                Some((key, value)) => options.push((key.to_string(), percent_decode(value)?)),
+                None => options.push((pair.to_string(), String::new())),
+            }
+        }
+        Ok(DbUrl { scheme: scheme.to_string(), user, password, host: host.to_string(), port, database, options })
+    }
+
+    /// The value of the option `key`, the last if it is given more than once.
+    pub fn option(&self, key: &str) -> Option<&str> {
+        let mut found = None;
+        for (name, value) in &self.options {
+            if name == key {
+                found = Some(value.as_str());
+            }
+        }
+        found
+    }
+}
+
+/// Decodes `%XX` escapes; the result has to be UTF-8.
+pub fn percent_decode(text: &str) -> Result<String, DbError> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let high = bytes.get(i + 1).and_then(|&b| (b as char).to_digit(16));
+            let low = bytes.get(i + 2).and_then(|&b| (b as char).to_digit(16));
+            match (high, low) {
+                (Some(high), Some(low)) => out.push((high * 16 + low) as u8),
+                _ => return Err(DbError::connection("bad percent escape in the database URL")),
+            }
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| DbError::connection("the database URL is not UTF-8"))
+}

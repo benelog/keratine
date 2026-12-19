@@ -20,7 +20,8 @@ A rattlesnake's rattle is made of keratin, segment by segment.
 * **Failures are values.**
   A panic in Rattle aborts the process, so every method that reads request input returns a `Result`, and `?` turns any error into an error response.
 * **A database layer of its own.**
-  SQLite comes linked from source, and the MySQL driver speaks MySQL's protocol in Rattle, with no C client library, over TLS 1.3 if asked.
+  SQLite comes linked from source, and the MySQL and PostgreSQL drivers speak their databases' protocols in Rattle, with no C client library, over TLS 1.3 if asked.
+  The application writes the same `?` placeholders for each, and a URL picks the database, as JDBC's does, so moving to another one changes configuration, not code.
 * **Traced with OpenTelemetry, if asked.**
   `keratine-otel` turns each request and each SQL statement into OpenTelemetry spans and sends them over OTLP/HTTP, so any collector, or [Spider Sense](https://spider-sense.benelog.net) on a developer's machine, shows what was slow and which request ran which queries.
 * **Standalone pieces.**
@@ -31,16 +32,17 @@ A rattlesnake's rattle is made of keratin, segment by segment.
 | Module | Crate | What it is |
 |---|---|---|
 | `keratine-core` | `keratine` | The HTTP/1.1 server, routing, requests, responses and filters |
-| `keratine-db` | `keratine_db` | Values, rows, the `Connection` trait, a connection pool and transactions |
+| `keratine-db` | `keratine_db` | Values, rows, the `Connection` trait, a connection pool, transactions, and `Drivers`, which picks a driver by a URL |
 | `keratine-sqlite` | `keratine_sqlite` | The SQLite driver, over SQLite's C library |
 | `keratine-mysql` | `keratine_mysql` | The MySQL driver, in Rattle |
+| `keratine-postgres` | `keratine_postgres` | The PostgreSQL driver, in Rattle |
 | `keratine-test` | `keratine_test` | A test client that calls an app without a network |
 | `keratine-client` | `keratine_client` | An HTTP/1.1 client over TCP and over TLS 1.3, with a proved response parser |
 | `keratine-otel` | `keratine_otel` | OpenTelemetry traces of requests and their SQL statements |
 | `kera-json` | `kera_json` | JSON values, parsing and writing |
 | `kera-log` | `kera_log` | Logging: levels, named loggers, appenders, rolling files and patterns, with a logger passed as a value |
-| `kera-sha` | `kera_sha` | SHA-1, SHA-256, SHA-384 and SHA-512, HMAC-SHA-256 and HMAC-SHA-384, and HKDF |
-| `kera-rsa` | `kera_rsa` | RSA public keys (PEM, DER), OAEP encryption, and PSS and PKCS #1 v1.5 signature verification |
+| `kera-sha` | `kera_sha` | SHA-1, SHA-256, SHA-384 and SHA-512, HMAC-SHA-256 and HMAC-SHA-384, HKDF, and PBKDF2-HMAC-SHA-256 |
+| `kera-rsa` | `kera_rsa` | RSA public keys (PEM, DER), OAEP encryption, PSS and PKCS #1 v1.5 signature verification, and base64 |
 | `kera-aead` | `kera_aead` | AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 |
 | `kera-ecc` | `kera_ecc` | X25519 and P-256 ECDH key exchange, and ECDSA P-256 and P-384 signature verification |
 | `kera-x509` | `kera_x509` | X.509 certificates: DER parsing, chains to trust anchors from a PEM bundle, validity and host names |
@@ -48,7 +50,7 @@ A rattlesnake's rattle is made of keratin, segment by segment.
 | `kera-otlp` | `kera_otlp` | OpenTelemetry spans, W3C trace context, and an exporter over OTLP/HTTP in JSON |
 | `kera-wipe` | `kera_wipe` | Overwrites secrets with zeros, in calls that the optimizer keeps |
 | `kera-template` | `kera_template` | HTML and text templates, compiled at build time into typed Rust functions |
-| `example-todo` | | A todo list with a JSON API and a page from a template, on SQLite or MySQL |
+| `example-todo` | | A todo list with a JSON API and a page from a template, on SQLite, MySQL or PostgreSQL by a URL |
 
 ## Requirements
 
@@ -111,7 +113,7 @@ The first build proves Rattle's standard library and the crates it uses, which t
 | The web framework | `@keratine//keratine-core:keratine` |
 | The test client, in `test_deps` | `@keratine//keratine-test:keratine_test` |
 | An HTTP client, for `http` and `https` | `@keratine//keratine-client:keratine_client` |
-| Databases, and the MySQL driver | `@keratine//keratine-db:keratine_db`, `@keratine//keratine-mysql:keratine_mysql` |
+| Databases, and the MySQL and PostgreSQL drivers | `@keratine//keratine-db:keratine_db`, `@keratine//keratine-mysql:keratine_mysql`, `@keratine//keratine-postgres:keratine_postgres` |
 | The SQLite driver | `@keratine//keratine-sqlite:keratine_sqlite`, and see below |
 | JSON, hashes, RSA, ciphers or X25519 and P-256 alone | `@keratine//kera-json:kera_json`, `@keratine//kera-sha:kera_sha`, `@keratine//kera-rsa:kera_rsa`, `@keratine//kera-aead:kera_aead`, `@keratine//kera-ecc:kera_ecc` |
 | Certificates, or a TLS 1.3 client | `@keratine//kera-x509:kera_x509`, `@keratine//kera-tls:kera_tls` |
@@ -143,18 +145,45 @@ Hello, keratine
 
 ## A database
 
+A program names the drivers it links, and a URL from its configuration picks one, as a JDBC URL does:
+
 ```rust
-use keratine_db::params;
-use keratine_sqlite::SqliteOptions;
+use keratine_db::{params, Drivers, PoolConfig};
+use keratine_mysql::MySqlDriver;
+use keratine_postgres::PostgresDriver;
+use keratine_sqlite::SqliteDriver;
 
-let db = SqliteOptions::file("todo.db").pool(10);
-// or: let db = MySqlOptions::from_url("mysql://user:password@127.0.0.1:3306/todo")?.pool(10);
-// over TLS 1.3: "mysql://user:password@db.example.com:3306/todo?tls=required"
+let drivers = Drivers::new().with(SqliteDriver).with(MySqlDriver).with(PostgresDriver);
+// sqlite:todo.db, sqlite::memory:, mysql://user:password@127.0.0.1:3306/todo or postgres://user:password@127.0.0.1:5432/todo,
+// and over TLS 1.3: mysql://…?tls=required or postgres://…?sslmode=verify-full
+let db = drivers.open(&url, PoolConfig::default())?;
 
-db.execute_batch("CREATE TABLE IF NOT EXISTS todo (id INTEGER PRIMARY KEY, title TEXT NOT NULL)")?;
-db.execute("INSERT INTO todo (title) VALUES (?)", params!["write the manual"])?;
+db.execute("UPDATE todo SET done = ? WHERE id = ?", params![true, 3])?;
+let id = db.insert("INSERT INTO todo (title) VALUES (?)", params!["write the manual"], "id")?;
 let titles = db.query_map("SELECT title FROM todo ORDER BY id", params![], |row| row.get::<String>("title"))?;
 ```
+
+The rest of the code is the same for every database:
+
+- Parameters are `?` everywhere; the PostgreSQL driver numbers them as `$1`, `$2`, … itself.
+- `insert` returns the key that the database generated, from SQLite's and MySQL's last insert id, and from PostgreSQL by `RETURNING`.
+- Values come back alike: integers as `Int`, a boolean as 1 or 0, which `row.get::<bool>` reads, and NUMERIC and dates as text.
+- `db.target().system` says which database it is (`sqlite`, `mysql` or `postgresql`), for the SQL that does differ, such as a table's definition.
+
+For batch jobs, a result larger than memory is read a row at a time, and many rows go in a few round trips:
+
+```rust
+// Streamed, or from a server-side cursor 1000 rows at a time with ?fetch_size=1000 in the URL.
+let count = db.query_each("SELECT id, title FROM todo WHERE done = ?", params![false], |row| {
+    export(row.get::<i64>("id")?, &row.get::<String>("title")?)
+})?;
+// One statement of many rows on MySQL with ?rewrite_batched_statements=true, and on PostgreSQL with
+// ?rewrite_batched_inserts=true; without it, PostgreSQL still sends a thousand rows for each round trip.
+let rows: Vec<Vec<Value>> = titles.iter().map(|title| vec![Value::from(title)]).collect();
+db.execute_many("INSERT INTO todo (title) VALUES (?)", &rows)?;
+```
+
+A driver can also be used alone, as `SqliteOptions::file("todo.db").pool(10)` or `PostgresOptions::from_url(&url)?.pool(10)`.
 
 ## Templates
 
@@ -263,6 +292,7 @@ common --override_module=rattle=/path/to/rattle/rattle
 ```sh
 bazel test //...                          # build, prove and test
 bazel run //example-todo:todo             # the example, on http://localhost:8080
+bazel run //example-todo:todo -- --db postgres://user:password@127.0.0.1:5432/todo   # the same, on PostgreSQL
 ```
 
 The first build also proves Rattle's standard library, which took 10 minutes on 8 cores.
@@ -273,8 +303,8 @@ Every crate builds, and every test passes, with the compiler bootstrapped from R
 
 | What | Verdict |
 |---|---|
-| `kera-json`, `kera-log`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-x509`, `kera-tls`, `kera-wipe`, `kera-otlp`, `kera-template` and its compiler, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-sqlite`, `keratine-otel`, `keratine-test` | Proved memory safe, every module, with their tests |
-| `keratine-mysql`'s, `kera-tls`'s and `keratine-client`'s `live_check` | Executables with an unconditional verdict |
+| `kera-json`, `kera-log`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-x509`, `kera-tls`, `kera-wipe`, `kera-otlp`, `kera-template` and its compiler, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-sqlite`, `keratine-otel`, `keratine-test` | Proved memory safe, every module, with their tests |
+| `keratine-mysql`'s, `keratine-postgres`'s, `kera-tls`'s and `keratine-client`'s `live_check` | Executables with an unconditional verdict |
 | `example-todo`, and `keratine-sqlite`'s tests | An executable with a verdict that assumes `keratine_sqlite`'s C functions as axioms |
 
 No module is left out of a proof with `unproved`.
@@ -294,7 +324,8 @@ So are the MySQL driver's packet framing, field reader and rows, and "What is pr
 `kera-json`'s parser and writer are plain Rattle too: the parser is total with its 128-level bound in the proof, it accepts exactly what a twin of RFC 8259's grammar accepts, and parsing what the writer wrote gives the value back, for every value without floats.
 "What is proved about JSON" in `notes/decisions.md` says what is claimed about numbers and why floats are left out of the round trip.
 The rest of Keratine is proved memory safe, with no functional contract.
-The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, in plain TCP and over TLS 1.3, also with `require_secure_transport=ON`, and against MariaDB 11, and the example serves its API on SQLite and on MySQL.
+The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, in plain TCP and over TLS 1.3, also with `require_secure_transport=ON`, and against MariaDB 11, and the example serves its API on SQLite, on MySQL and on PostgreSQL, with only its URL changed.
+The PostgreSQL driver passes its live check against PostgreSQL 17, with SCRAM-SHA-256, streamed and fetched results, and batches pipelined and rewritten; `keratine-postgres/README.md` lists the runs.
 `kera-tls` replays RFC 8448's 1-RTT and HelloRetryRequest traces byte for byte, and its live check fetches `https://www.google.com/` with each of its three suites.
 Its live check also passes against `github.com`, `example.com` and `www.rfc-editor.org`, whose chains need P-384 keys.
 `keratine-client`'s live check (`bazel run //keratine-client:live_check`) fetches `http://example.com/` and `https://www.google.com/`, both chunked, and pages framed by `Content-Length` over both.

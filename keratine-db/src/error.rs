@@ -36,6 +36,11 @@ impl DbError {
         DbError { kind, message: message.to_string(), code: Some(code), sql_state: sql_state.map(|s| s.to_string()) }
     }
 
+    /// A failure that the database reported by its SQLSTATE alone, as PostgreSQL does.
+    pub fn with_sql_state(kind: ErrorKind, sql_state: &str, message: &str) -> DbError {
+        DbError { kind, message: message.to_string(), code: None, sql_state: Some(sql_state.to_string()) }
+    }
+
     pub fn connection(message: &str) -> DbError {
         DbError::new(ErrorKind::Connection, message)
     }

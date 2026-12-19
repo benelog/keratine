@@ -2,12 +2,12 @@ use keratine::{App, Json};
 use keratine_sqlite::SqliteOptions;
 use keratine_test::TestClient;
 
-use crate::repository::{Schema, TodoRepository};
+use crate::repository::TodoRepository;
 use crate::routes;
 use crate::todo::now_millis;
 
 fn app() -> App {
-    let repository = TodoRepository::create(SqliteOptions::memory().pool(1), Schema::Sqlite).unwrap();
+    let repository = TodoRepository::create(SqliteOptions::memory().pool(1)).unwrap();
     routes::build(repository)
 }
 

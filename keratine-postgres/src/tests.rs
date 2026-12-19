@@ -1,0 +1,289 @@
+use keratine_db::{DbTarget, ErrorKind, Value};
+
+use crate::connection::{data_row, row_description, server_error};
+use crate::message::{float_text, Fields, Writer};
+use crate::scram::Scram;
+use crate::sql::{number_placeholders, returning_column, rows_of_tag, value_of, with_returning, BOOL, BYTEA, FLOAT8, INT4, INT8};
+use crate::{PostgresOptions, SslMode};
+use keratine_db::Connect;
+
+fn numbered(sql: &str) -> (String, usize) {
+    number_placeholders(sql)
+}
+
+#[test]
+fn placeholders_are_numbered_outside_quotes_and_comments() {
+    assert_eq!(numbered("SELECT * FROM t WHERE a = ? AND b > ?"), ("SELECT * FROM t WHERE a = $1 AND b > $2".to_string(), 2));
+    assert_eq!(numbered("SELECT '?', \"?\", ? -- ?\n, ?"), ("SELECT '?', \"?\", $1 -- ?\n, $2".to_string(), 2));
+    assert_eq!(numbered("SELECT 'it''s ?', ?"), ("SELECT 'it''s ?', $1".to_string(), 1));
+    assert_eq!(numbered("SELECT E'a\\'?', ?"), ("SELECT E'a\\'?', $1".to_string(), 1));
+    // Without E, a backslash is an ordinary character, so the string ends at the next quote.
+    assert_eq!(numbered("SELECT 'a\\', ?"), ("SELECT 'a\\', $1".to_string(), 1));
+    assert_eq!(numbered("SELECT /* ? /* ? */ ? */ ?"), ("SELECT /* ? /* ? */ ? */ $1".to_string(), 1));
+    assert_eq!(numbered("SELECT $$ ? $$, $tag$ ? $$ ? $tag$, ?"), ("SELECT $$ ? $$, $tag$ ? $$ ? $tag$, $1".to_string(), 1));
+    assert_eq!(numbered("SELECT data ?? 'key', ?"), ("SELECT data ? 'key', $1".to_string(), 1));
+    // PostgreSQL's own numbering passes through, with no `?` to count.
+    assert_eq!(numbered("SELECT $1, a$b FROM t"), ("SELECT $1, a$b FROM t".to_string(), 0));
+    assert_eq!(numbered("SELECT '한글 ?', ?"), ("SELECT '한글 ?', $1".to_string(), 1));
+    // Strings and comments left open run to the end.
+    assert_eq!(numbered("SELECT 'open ?"), ("SELECT 'open ?".to_string(), 0));
+    assert_eq!(numbered("SELECT ? /* open ?"), ("SELECT $1 /* open ?".to_string(), 1));
+}
+
+#[test]
+fn command_tags_count_rows() {
+    assert_eq!(rows_of_tag(b"INSERT 0 3"), 3);
+    assert_eq!(rows_of_tag(b"UPDATE 2"), 2);
+    assert_eq!(rows_of_tag(b"DELETE 0"), 0);
+    assert_eq!(rows_of_tag(b"SELECT 5"), 5);
+    assert_eq!(rows_of_tag(b"CREATE TABLE"), 0);
+    assert_eq!(rows_of_tag(b""), 0);
+}
+
+#[test]
+fn inserts_ask_for_their_key() {
+    assert_eq!(returning_column("id"), "id");
+    assert_eq!(returning_column("Todo Id"), "\"Todo Id\"");
+    assert_eq!(returning_column("a\"b"), "\"a\"\"b\"");
+    assert_eq!(with_returning("INSERT INTO t (a) VALUES (?) ; \n", "id"), "INSERT INTO t (a) VALUES (?) RETURNING id");
+}
+
+#[test]
+fn values_come_from_text_by_type() {
+    assert_eq!(value_of(b"42", INT4), Value::Int(42));
+    assert_eq!(value_of(b"-9223372036854775808", INT8), Value::Int(i64::MIN));
+    assert_eq!(value_of(b"t", BOOL), Value::Int(1));
+    assert_eq!(value_of(b"f", BOOL), Value::Int(0));
+    assert_eq!(value_of(b"2.5", FLOAT8), Value::Float(2.5));
+    assert_eq!(value_of(b"-Infinity", FLOAT8), Value::Float(f64::NEG_INFINITY));
+    assert!(matches!(value_of(b"NaN", FLOAT8), Value::Float(x) if x.is_nan()));
+    assert_eq!(value_of(b"\\x00ff10", BYTEA), Value::Blob(vec![0, 255, 16]));
+    assert_eq!(value_of(b"12.34", 1700), Value::Text("12.34".to_string()));
+    assert_eq!(value_of(b"2026-03-09 14:05:06", 1114), Value::Text("2026-03-09 14:05:06".to_string()));
+    assert_eq!(value_of(&[0xff, 0xfe], 25), Value::Blob(vec![0xff, 0xfe]));
+    assert_eq!(float_text(2.5), "2.5");
+    assert_eq!(float_text(f64::INFINITY), "Infinity");
+    assert_eq!(float_text(f64::NAN), "NaN");
+}
+
+fn messages(bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let length = i32::from_be_bytes([rest[1], rest[2], rest[3], rest[4]]) as usize;
+        out.push((rest[0], rest[5..1 + length].to_vec()));
+        rest = &rest[1 + length..];
+    }
+    out
+}
+
+#[test]
+fn a_round_is_parse_bind_describe_execute_sync() {
+    let mut out = Writer::new();
+    out.parse("keratine_1", "SELECT $1, $2, $3, $4").unwrap();
+    out.bind("keratine_1", &[Value::Int(7), Value::Null, Value::Text("é".to_string()), Value::Blob(vec![1, 2])]).unwrap();
+    out.describe_portal().unwrap();
+    out.execute(0).unwrap();
+    out.sync().unwrap();
+    let sent = messages(out.bytes());
+    let kinds: Vec<u8> = sent.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(kinds, b"PBDES".to_vec());
+    assert_eq!(sent[0].1, b"keratine_1\0SELECT $1, $2, $3, $4\0\0\0".to_vec());
+    let mut bind = Vec::new();
+    bind.extend_from_slice(b"\0keratine_1\0");
+    bind.extend_from_slice(&[0, 4, 0, 0, 0, 0, 0, 0, 0, 1]); // formats: text but the blob
+    bind.extend_from_slice(&[0, 4]);
+    bind.extend_from_slice(&[0, 0, 0, 1, b'7']);
+    bind.extend_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+    bind.extend_from_slice(&[0, 0, 0, 2, 0xc3, 0xa9]);
+    bind.extend_from_slice(&[0, 0, 0, 2, 1, 2]);
+    bind.extend_from_slice(&[0, 1, 0, 0]);
+    assert_eq!(sent[1].1, bind);
+    assert_eq!(sent[2].1, b"P\0".to_vec());
+    assert_eq!(sent[3].1, vec![0, 0, 0, 0, 0]);
+    assert!(sent[4].1.is_empty());
+}
+
+#[test]
+fn a_nul_never_reaches_a_c_string() {
+    let mut out = Writer::new();
+    let error = out.parse("", "SELECT 1\0; DROP TABLE t").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Statement);
+    assert!(Writer::new().query("a\0b").is_err());
+    assert!(Writer::new().startup(&[("user", "a\0database")]).is_err());
+}
+
+#[test]
+fn startup_names_the_protocol_and_parameters() {
+    let mut out = Writer::new();
+    out.startup(&[("user", "kera"), ("database", "db")]).unwrap();
+    let bytes = out.bytes();
+    assert_eq!(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize, bytes.len());
+    assert_eq!(&bytes[4..8], &196_608i32.to_be_bytes());
+    assert_eq!(&bytes[8..], b"user\0kera\0database\0db\0\0");
+}
+
+#[test]
+fn rows_are_read_against_their_description() {
+    let mut description = Vec::new();
+    description.extend_from_slice(&2i16.to_be_bytes());
+    for (name, oid) in [("id", 20i32), ("title", 25)] {
+        description.extend_from_slice(name.as_bytes());
+        description.push(0);
+        description.extend_from_slice(&[0, 0, 0, 0, 0, 1]);
+        description.extend_from_slice(&oid.to_be_bytes());
+        description.extend_from_slice(&[0, 8, 0xff, 0xff, 0xff, 0xff, 0, 0]);
+    }
+    let (names, types) = row_description(&description).unwrap();
+    assert_eq!(names, vec!["id".to_string(), "title".to_string()]);
+    assert_eq!(types, vec![20, 25]);
+
+    let mut row = Vec::new();
+    row.extend_from_slice(&2i16.to_be_bytes());
+    row.extend_from_slice(&[0, 0, 0, 2, b'1', b'2']);
+    row.extend_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+    assert_eq!(data_row(&row, &types).unwrap(), vec![Value::Int(12), Value::Null]);
+    // A length past the end, a count that differs and bytes left over are refused, not read.
+    let mut long = row.clone();
+    long[5] = 9;
+    assert_eq!(data_row(&long, &types).unwrap_err().kind(), ErrorKind::Connection);
+    assert!(data_row(&row, &[20]).is_err());
+    let mut extra = row.clone();
+    extra.push(0);
+    assert!(data_row(&extra, &types).is_err());
+    assert!(row_description(&description[..10]).is_err());
+}
+
+fn error_body(fields: &[(u8, &str)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (code, value) in fields {
+        body.push(*code);
+        body.extend_from_slice(value.as_bytes());
+        body.push(0);
+    }
+    body.push(0);
+    body
+}
+
+#[test]
+fn errors_take_their_kind_from_sqlstate() {
+    let unique = server_error(&error_body(&[
+        (b'S', "ERROR"),
+        (b'V', "ERROR"),
+        (b'C', "23505"),
+        (b'M', "duplicate key value violates unique constraint \"t_name_key\""),
+        (b'D', "Key (name)=(a) already exists."),
+    ]));
+    assert!(unique.is_unique_violation());
+    assert_eq!(unique.sql_state(), Some("23505"));
+    assert_eq!(unique.code(), None);
+    assert_eq!(unique.message(), "duplicate key value violates unique constraint \"t_name_key\"; Key (name)=(a) already exists.");
+    assert_eq!(server_error(&error_body(&[(b'C', "23503"), (b'M', "fk")])).kind(), ErrorKind::ForeignKeyViolation);
+    assert_eq!(server_error(&error_body(&[(b'C', "28P01"), (b'M', "password")])).kind(), ErrorKind::Connection);
+    assert_eq!(server_error(&error_body(&[(b'C', "57P01"), (b'M', "shutdown")])).kind(), ErrorKind::Connection);
+    assert_eq!(server_error(&error_body(&[(b'V', "FATAL"), (b'C', "XX000"), (b'M', "x")])).kind(), ErrorKind::Connection);
+    assert_eq!(server_error(&error_body(&[(b'C', "42P01"), (b'M', "no table")])).kind(), ErrorKind::Statement);
+    // A body cut short still gives an error, not a panic.
+    assert_eq!(server_error(b"CX").kind(), ErrorKind::Statement);
+}
+
+#[test]
+fn scram_matches_rfc_7677() {
+    let mut scram = Scram::new("user", "pencil", "rOprNGfwEbeRWgbNEkqO");
+    assert_eq!(scram.client_first(), "n,,n=user,r=rOprNGfwEbeRWgbNEkqO");
+    let server_first = b"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+    assert!(scram.verify(b"v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=").is_err());
+    assert_eq!(
+        scram.client_final(server_first).unwrap(),
+        "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+    );
+    assert!(scram.verify(b"v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=").is_ok());
+    assert!(scram.verify(b"v=7rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=").is_err());
+    assert!(scram.verify(b"e=invalid-proof").is_err());
+    assert!(scram.verify(b"v=").is_err());
+}
+
+#[test]
+fn scram_refuses_a_bad_server_first_message() {
+    for bad in [
+        &b"r=someoneelse,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"[..],
+        b"r=abc,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+        b"r=abcdef,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=0",
+        b"r=abcdef,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=99999999",
+        b"r=abcdef,s=W22ZaJ0SNY7soEsUEjb6gQ==",
+        b"m=ext,r=abcdef,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+        b"r=abcdef,s=!!!,i=4096",
+    ] {
+        assert!(Scram::new("", "pw", "abc").client_final(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+    }
+}
+
+#[test]
+fn urls_become_options() {
+    let options = PostgresOptions::from_url(
+        "postgres://kera:p%40ss@db.local:5433/todo?sslmode=verify-ca&sslrootcert=/etc/ca.pem&statement_cache=0&application_name=todo",
+    )
+    .unwrap();
+    assert_eq!((options.host.as_str(), options.port, options.user.as_str(), options.password.as_str()), ("db.local", 5433, "kera", "p@ss"));
+    assert_eq!(options.database, Some("todo".to_string()));
+    assert_eq!(options.ssl_mode, SslMode::VerifyCa);
+    assert_eq!(options.ssl_root_cert, Some("/etc/ca.pem".to_string()));
+    assert_eq!(options.statement_cache, 0);
+    assert_eq!(options.application_name, "todo");
+    assert!(!format!("{:?}", options).contains("p@ss"));
+    assert_eq!(
+        options.target(),
+        DbTarget { system: "postgresql".to_string(), namespace: Some("todo".to_string()), host: Some("db.local".to_string()), port: Some(5433) }
+    );
+
+    let bare = PostgresOptions::from_url("postgresql://kera@localhost").unwrap();
+    assert_eq!((bare.port, bare.ssl_mode, bare.database.clone()), (5432, SslMode::Disable, None));
+    assert_eq!(bare.target().namespace, Some("kera".to_string()));
+    for bad in ["mysql://kera@h/db", "postgres://h/db", "postgres://kera@h/db?sslmode=allow", "postgres://kera@h?statement_cache=x"] {
+        assert!(PostgresOptions::from_url(bad).is_err(), "{}", bad);
+    }
+}
+
+#[test]
+fn fields_never_read_past_the_body() {
+    let mut fields = Fields::new(&[0, 1, b'a', 0, b'b']);
+    assert_eq!(fields.i16().unwrap(), 1);
+    assert_eq!(fields.c_string().unwrap(), b"a");
+    assert!(fields.c_string().is_err());
+    assert!(fields.i32().is_err());
+    assert_eq!(fields.u8().unwrap(), b'b');
+    assert!(fields.u8().is_err());
+}
+
+#[test]
+fn batched_inserts_are_rewritten_in_powers_of_two() {
+    use crate::sql::{row_insert, rewritten_sizes, RowInsert};
+
+    let shape = row_insert("INSERT INTO t (a, b) VALUES (?, ?)").unwrap();
+    assert_eq!(shape, RowInsert { head: "INSERT INTO t (a, b) VALUES ", row: "(?, ?)", tail: "", params: 2 });
+    assert_eq!(number_placeholders(&shape.with_rows(2)).0, "INSERT INTO t (a, b) VALUES ($1, $2), ($3, $4)");
+    let upsert = row_insert("insert into t (a, b) values (?, now()) on conflict (a) do update set b = excluded.b").unwrap();
+    assert_eq!((upsert.row, upsert.params), ("(?, now())", 1));
+    assert_eq!(upsert.tail, " on conflict (a) do update set b = excluded.b");
+    let quoted = row_insert("INSERT INTO \"va?ues\" (a) /* VALUES ? */ VALUES ('it''s ?', $$?$$, ?) RETURNING id").unwrap();
+    assert_eq!((quoted.params, quoted.tail), (1, " RETURNING id"));
+    for refused in [
+        "UPDATE t SET a = ?",
+        "INSERT INTO t (a) SELECT a FROM u WHERE b = ?",
+        "INSERT INTO t DEFAULT VALUES",
+        "INSERT INTO t (a) VALUES (?), (?)",
+        "INSERT INTO t (a) VALUES (?) ON CONFLICT (a) DO UPDATE SET a = ?",
+        "INSERT INTO t (a) VALUES (?); DELETE FROM t",
+        "WITH x AS (SELECT 1) INSERT INTO t (a) VALUES (?)",
+        "",
+    ] {
+        assert_eq!(row_insert(refused), None, "{}", refused);
+    }
+
+    assert_eq!(rewritten_sizes(1000, 3, 128), vec![128, 128, 128, 128, 128, 128, 128, 64, 32, 8]);
+    assert_eq!(rewritten_sizes(5, 3, 128), vec![4, 1]);
+    // 32,767 parameters at most: 1000 a row leave 32 rows.
+    assert_eq!(rewritten_sizes(40, 1000, 128), vec![32, 8]);
+    assert_eq!(rewritten_sizes(3, 40_000, 128), vec![1, 1, 1]);
+    assert!(rewritten_sizes(0, 3, 128).is_empty());
+}

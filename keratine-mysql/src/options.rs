@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use keratine_db::{Connect, Connection, Database, DbError, DbTarget, PoolConfig};
+use keratine_db::{Connect, Connection, Database, DbError, DbTarget, Driver, PoolConfig};
 
 use crate::MySqlConnection;
 
@@ -32,6 +32,8 @@ pub struct MySqlOptions {
     pub(crate) tls_ca: Option<String>,
     pub(crate) tls_verify_host: bool,
     pub(crate) statement_cache: usize,
+    pub(crate) fetch_size: Option<u32>,
+    pub(crate) rewrite_batched_statements: bool,
 }
 
 // The password stays out of logs.
@@ -61,6 +63,8 @@ impl MySqlOptions {
             tls_ca: None,
             tls_verify_host: true,
             statement_cache: 64,
+            fetch_size: None,
+            rewrite_batched_statements: false,
         }
     }
 
@@ -71,7 +75,11 @@ impl MySqlOptions {
     /// - `tls=off`, `tls=preferred` or `tls=required`;
     /// - `tls_ca=PATH`, a PEM file of the certificates to trust, percent-encoded; the system's bundle by default;
     /// - `tls_verify_host=false`, to check the server's chain but not that its certificate names the host;
-    /// - `statement_cache=N`, how many prepared statements each connection keeps (64 by default, 0 for none).
+    /// - `statement_cache=N`, how many prepared statements each connection keeps (64 by default, 0 for none);
+    /// - `fetch_size=N`, how many rows `query_each` fetches at a time from a server-side cursor; without it, or with 0,
+    ///   it streams the whole result, as Connector/J's `useCursorFetch=true&defaultFetchSize=N` and
+    ///   `setFetchSize(Integer.MIN_VALUE)` do;
+    /// - `rewrite_batched_statements=true`, to send an INSERT batch of `execute_many` as statements of many rows.
     ///
     /// Other options are ignored.
     pub fn from_url(url: &str) -> Result<MySqlOptions, DbError> {
@@ -119,6 +127,10 @@ impl MySqlOptions {
                 }
                 "tls_ca" => options.tls_ca = Some(decode(value)?),
                 "tls_verify_host" => options.tls_verify_host = flag(key, value)?,
+                "fetch_size" => {
+                    options.fetch_size = Some(value.parse().map_err(|_| DbError::connection("fetch_size in a MySQL URL is a count"))?)
+                }
+                "rewrite_batched_statements" => options.rewrite_batched_statements = flag(key, value)?,
                 "statement_cache" => {
                     options.statement_cache =
                         value.parse().map_err(|_| DbError::connection("statement_cache in a MySQL URL is a count"))?
@@ -185,6 +197,21 @@ impl MySqlOptions {
         self
     }
 
+    /// How many rows `query_each` fetches at a time from a server-side cursor, which MySQL keeps in a temporary table;
+    /// 0, the default, streams the whole result instead, a row at a time, holding its locks until the last is read.
+    pub fn fetch_size(mut self, rows: u32) -> MySqlOptions {
+        self.fetch_size = if rows == 0 { None } else { Some(rows) };
+        self
+    }
+
+    /// Whether `execute_many` sends an INSERT or REPLACE of one row as statements of many rows, `VALUES (…), (…)`,
+    /// each as large as the server's max_allowed_packet takes; off by default. One statement of many rows takes
+    /// longer to run and to replicate than one row, and the server reports no id for each row.
+    pub fn rewrite_batched_statements(mut self, rewrites: bool) -> MySqlOptions {
+        self.rewrite_batched_statements = rewrites;
+        self
+    }
+
     pub fn open(&self) -> Result<MySqlConnection, DbError> {
         MySqlConnection::open(self)
     }
@@ -231,4 +258,24 @@ fn decode(text: &str) -> Result<String, DbError> {
         }
     }
     String::from_utf8(out).map_err(|_| DbError::connection("the MySQL URL is not UTF-8"))
+}
+
+static SCHEMES: [&str; 2] = ["mysql", "mariadb"];
+
+/// The driver for `mysql://` URLs, and `mariadb://` ones, for `keratine_db::Drivers`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MySqlDriver;
+
+impl Driver for MySqlDriver {
+    fn schemes(&self) -> &'static [&'static str] {
+        &SCHEMES
+    }
+
+    fn connector(&self, url: &str) -> Result<Box<dyn Connect>, DbError> {
+        let url = match url.strip_prefix("mariadb://") {
+            Some(rest) => format!("mysql://{}", rest),
+            None => url.to_string(),
+        };
+        Ok(Box::new(MySqlOptions::from_url(&url)?))
+    }
 }

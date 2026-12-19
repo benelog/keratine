@@ -8,7 +8,7 @@ template_sources(
     templates = glob(["templates/*.html"]),
 )
 
-# A todo list with a JSON API and one page, on SQLite by default or MySQL with --mysql URL.
+# A todo list with a JSON API and one page, on SQLite by default, or on MySQL or PostgreSQL with --db URL.
 # SQLite is C, so the program names the C library in cc_deps, and its verdict assumes the contracts of
 # keratine_sqlite's foreign functions.
 rattle_binary(
@@ -28,6 +28,7 @@ rattle_binary(
         "//keratine-db:keratine_db",
         "//keratine-mysql:keratine_mysql",
         "//keratine-otel:keratine_otel",
+        "//keratine-postgres:keratine_postgres",
         "//keratine-sqlite:keratine_sqlite",
         "@rattle//library/std",
     ],
