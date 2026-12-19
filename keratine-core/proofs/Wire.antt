@@ -1,0 +1,218 @@
+-- Facts about the specs of `specs/Wire.antt`, for the proofs of `src/wire.rt`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, List, [], cond, eqb, false, length, min, true, ℕ, refl, ⊤,
+    ◌*◌, ◌+◌, ◌-◌, ◌++◌, ◌&&◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, inl, inr
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop, at_front, at_take, drop_next, take_next
+from Rattle.keratine.specs.Percent use hex_value
+from Rattle.keratine.specs.Wire use ChunkLine, SizeText, hex_from, slice, Clear, EachLine, EndAt, IsHead, Lines, NoEnd, Section, clean, crlfs, joined
+from native.List use
+    drop, drop-append_of_le, drop_of_length-le, get_elem?, get_elem?-eq-none, length-append, length-drop,
+    length-take_of_le, take, take-append, take-append-drop, take-take, take_of_length-le
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- Indices
+
+pub below-of-some : (bytes : List ℕ) (i x : ℕ) → get_elem? bytes i ≡ Some x → i < length bytes
+below-of-some bytes i x found =
+    let cases : (i < length bytes) ⊎ (length bytes ≤ i) = omega in
+    elim cases [
+      | inl below ↦ below
+      | inr above ↦ absurd (grind_qf (found, get_elem?-eq-none bytes above))
+    ]
+
+-- ---- Finding the end of a head
+
+pub clear-append : (bytes more : List ℕ) (scanned : ℕ) → Clear bytes scanned → Clear (bytes ++ more) scanned
+clear-append bytes more scanned clear j below =
+    let kept = clear j below in
+    let longer : length bytes ≤ length (bytes ++ more) = rw (length-append bytes more) omega in
+    let same : (k : ℕ) → k < j + 4 → get_elem? (bytes ++ more) k ≡ get_elem? bytes k =
+        λ k small. at_front bytes more k (omega only (kept.0, small)) in
+    ( omega only (kept.0, longer)
+    , λ ends.
+        kept.1 (sym (same j omega) ∙ ends.0, sym (same (j + 1) omega) ∙ ends.1, sym (same (j + 2) omega) ∙ ends.2,
+          sym (same (j + 3) omega) ∙ ends.3)
+    )
+
+pub clear-none : (bytes : List ℕ) (i : ℕ) → Clear bytes i → length bytes < i + 4 → NoEnd bytes
+clear-none bytes i clear short j ends =
+    let cases : (j < i) ⊎ (i ≤ j) = omega in
+    elim cases [
+      | inl below ↦ (clear j below).1 ends
+      | inr above ↦ absurd (omega only (below-of-some bytes (j + 3) 10 ends.3, short, above))
+    ]
+
+pub head-of : (bytes : List ℕ) (i : ℕ) → Clear bytes i → EndAt bytes i → IsHead (take (i + 4) bytes)
+head-of bytes i clear ends =
+    let fits : i + 4 ≤ length bytes = omega only (below-of-some bytes (i + 3) 10 ends.3) in
+    let size : length (take (i + 4) bytes) ≡ i + 4 = length-take_of_le (i + 4) bytes fits in
+    let at : (k : ℕ) → k < i + 4 → get_elem? (take (i + 4) bytes) k ≡ get_elem? bytes k = at_take bytes (i + 4) in
+    let start : length (take (i + 4) bytes) - 4 ≡ i = omega only (size) in
+    ( omega only (size)
+    , rw start (at i omega ∙ ends.0, at (i + 1) omega ∙ ends.1, at (i + 2) omega ∙ ends.2, at (i + 3) omega ∙ ends.3)
+    , λ j below found.
+        let early : j < i = omega only (below, size) in
+        (clear j early).1
+          (sym (at j omega) ∙ found.0, sym (at (j + 1) omega) ∙ found.1, sym (at (j + 2) omega) ∙ found.2,
+           sym (at (j + 3) omega) ∙ found.3)
+    )
+
+-- ---- Empty lines before a request
+
+pub crlfs-next : (n : ℕ) → crlfs (suc n) ≡ crlfs n ++ [ 13, 10 ]
+crlfs-next zero = refl
+crlfs-next (suc n) = ap (λ rest. 13 ∷ 10 ∷ rest) (crlfs-next n)
+
+pub blank-step : (bytes : List ℕ) (count : ℕ) → take (2 * count) bytes ≡ crlfs count
+    → get_elem? bytes (2 * count) ≡ Some 13 → get_elem? bytes (2 * count + 1) ≡ Some 10
+    → take (2 * (count + 1)) bytes ≡ crlfs (count + 1)
+blank-step bytes count before cr lf =
+    let one : take (2 * count + 1) bytes ≡ take (2 * count) bytes ++ [ 13 ] = take_next bytes (2 * count) cr in
+    let two : take (2 * count + 1 + 1) bytes ≡ take (2 * count + 1) bytes ++ [ 10 ] = take_next bytes (2 * count + 1) lf in
+    let index : 2 * (count + 1) ≡ 2 * count + 1 + 1 = omega in
+    let next : count + 1 ≡ suc count = omega in
+    ap (λ n. take n bytes) index ∙ two ∙ ap (λ front. front ++ [ 10 ]) (one ∙ ap (λ front. front ++ [ 13 ]) before)
+      ∙ append_assoc (crlfs count) [ 13 ] [ 10 ] ∙ sym (crlfs-next count) ∙ ap crlfs (sym next)
+
+-- ---- Taking from the front
+
+pub take-front : (front rest : List ℕ) (count : ℕ) → length front ≡ count → take count (front ++ rest) ≡ front
+take-front front rest count size =
+    let none_left : count - length front ≡ 0 = omega only (size) in
+    take-append count front rest
+      ∙ ap (λ f. f ++ take (count - length front) rest) (take_of_length-le front (omega only (size)))
+      ∙ ap (λ n. front ++ take n rest) none_left ∙ append-nil front
+
+-- ---- Lines
+
+pub joined-snoc : (lines : List (List ℕ)) (line : List ℕ)
+    → joined (lines ++ [ line ]) ≡ joined lines ++ (line ++ [ 13, 10 ])
+joined-snoc [] line = refl
+joined-snoc (first ∷ rest) line =
+    ap (λ after. first ++ ([ 13, 10 ] ++ after)) (joined-snoc rest line)
+      ∙ sym (append_assoc first ([ 13, 10 ] ++ joined rest) (line ++ [ 13, 10 ]))
+
+pub each-snoc : (lines : List (List ℕ)) (line : List ℕ)
+    → EachLine lines → clean line ≡ true → 1 ≤ length line → EachLine (lines ++ [ line ])
+each-snoc [] line _ is_clean long = (is_clean, long, tt)
+each-snoc (first ∷ rest) line each is_clean long = (each.0, each.1, each-snoc rest line each.2 is_clean long)
+
+pub lines-append : (bytes line : List ℕ)
+    → Lines bytes → clean line ≡ true → 1 ≤ length line → Lines (bytes ++ (line ++ [ 13, 10 ]))
+lines-append bytes line lines is_clean long =
+    ( lines.0 ++ [ line ]
+    , ap (λ front. front ++ (line ++ [ 13, 10 ])) lines.1 ∙ sym (joined-snoc lines.0 line)
+    , each-snoc lines.0 line lines.2 is_clean long
+    )
+
+pub lines-add : (bytes line : List ℕ)
+    → Lines bytes → clean line ≡ true → 1 ≤ length line → Lines (((bytes ++ line) ++ [ 13 ]) ++ [ 10 ])
+lines-add bytes line lines is_clean long =
+    let flat : ((bytes ++ line) ++ [ 13 ]) ++ [ 10 ] ≡ bytes ++ (line ++ [ 13, 10 ]) =
+        append_assoc (bytes ++ line) [ 13 ] [ 10 ] ∙ append_assoc bytes line [ 13, 10 ] in
+    ( lines.0 ++ [ line ]
+    , flat ∙ ap (λ front. front ++ (line ++ [ 13, 10 ])) lines.1 ∙ sym (joined-snoc lines.0 line)
+    , each-snoc lines.0 line lines.2 is_clean long
+    )
+
+pub lines-none : Lines []
+lines-none = ([], refl, tt)
+
+pub section-of : (bytes : List ℕ) → Lines bytes → Section ((bytes ++ [ 13 ]) ++ [ 10 ])
+section-of bytes lines = (bytes, append_assoc bytes [ 13 ] [ 10 ], lines)
+
+-- ---- Chunk sizes
+
+pub hex-step : (acc : ℕ) (digits : List ℕ) (i digit value : ℕ)
+    → get_elem? digits i ≡ Some digit → hex_value digit ≡ Some value
+    → hex_from acc (drop i digits) ≡ hex_from (acc * 16 + value) (drop (i + 1) digits)
+hex-step acc digits i digit value found known_digit =
+    ap (hex_from acc) (drop_next digits i found) ∙ rw known_digit refl
+
+pub size-text : (text : List ℕ) (end size : ℕ)
+    → 1 ≤ end → end ≤ 15 → end ≤ length text
+    → (end ≡ length text) ⊎ (get_elem? text end ≡ Some 0x3b)
+    → hex_from 0 (take end text) ≡ Some size
+    → SizeText text size
+size-text text end size long short fits stop value =
+    ( take end text
+    , drop end text
+    , sym (take-append-drop end text)
+    , rw (length-take_of_le end text fits) long
+    , rw (length-take_of_le end text fits) short
+    , value
+    , elim stop [
+        | inl whole ↦ inl (drop_of_length-le text (omega only (whole)))
+        | inr semicolon ↦ inr (at_drop text end ∙ semicolon)
+      ]
+    )
+
+-- ---- Slices
+
+pub take-split : (bytes : List ℕ) (middle to : ℕ) → middle ≤ to → take to bytes ≡ take middle bytes ++ slice bytes middle to
+take-split bytes middle to high =
+    let smaller : min middle to ≡ middle = omega only (high) in
+    let front : take middle (take to bytes) ≡ take middle bytes =
+        take-take middle to bytes ∙ ap (λ n. take n bytes) smaller in
+    sym (take-append-drop middle (take to bytes)) ∙ ap (λ f. f ++ slice bytes middle to) front
+
+pub slice-split : (bytes : List ℕ) (from middle to : ℕ) → from ≤ middle → middle ≤ to → to ≤ length bytes
+    → slice bytes from to ≡ slice bytes from middle ++ slice bytes middle to
+slice-split bytes from middle to low high fits =
+    let size : from ≤ length (take middle bytes) = rw (length-take_of_le middle bytes (omega only (high, fits))) low in
+    ap (drop from) (take-split bytes middle to high) ∙ drop-append_of_le from (take middle bytes) (slice bytes middle to) size
+
+pub slice-crlf : (bytes : List ℕ) (at : ℕ) → get_elem? bytes at ≡ Some 13 → get_elem? bytes (at + 1) ≡ Some 10
+    → slice bytes at (at + 2) ≡ [ 13, 10 ]
+slice-crlf bytes at cr lf =
+    let one : take (at + 1) bytes ≡ take at bytes ++ [ 13 ] = take_next bytes at cr in
+    let two : take (at + 1 + 1) bytes ≡ take (at + 1) bytes ++ [ 10 ] = take_next bytes (at + 1) lf in
+    let index : at + 2 ≡ at + 1 + 1 = omega in
+    let fits : at + 1 < length bytes = below-of-some bytes (at + 1) 10 lf in
+    let size : at ≤ length (take at bytes) = rw (length-take_of_le at bytes (omega only (fits))) omega in
+    let whole : take (at + 2) bytes ≡ take at bytes ++ [ 13, 10 ] =
+        ap (λ n. take n bytes) index ∙ two ∙ ap (λ f. f ++ [ 10 ]) one ∙ append_assoc (take at bytes) [ 13 ] [ 10 ] in
+    ap (drop at) whole ∙ drop-append_of_le at (take at bytes) [ 13, 10 ] size
+      ∙ ap (λ f. f ++ [ 13, 10 ]) (drop_of_length-le (take at bytes) (rw (length-take_of_le at bytes (omega only (fits))) omega))
+
+pub length-slice : (bytes : List ℕ) (from to : ℕ) → to ≤ length bytes → length (slice bytes from to) ≡ to - from
+length-slice bytes from to fits = rw (length-drop from (take to bytes), length-take_of_le to bytes fits) refl
+
+-- A trailer section grows by a line, or ends at an empty one.
+pub trailer-line : (bytes : List ℕ) (from start end : ℕ) → from ≤ start → start < end
+    → get_elem? bytes end ≡ Some 13 → get_elem? bytes (end + 1) ≡ Some 10
+    → Lines (slice bytes from start) → clean (slice bytes start end) ≡ true
+    → Lines (slice bytes from (end + 2))
+trailer-line bytes from start end low before cr lf lines is_clean =
+    let fits : end + 1 < length bytes = below-of-some bytes (end + 1) 10 lf in
+    let parts : slice bytes from (end + 2) ≡ slice bytes from start ++ (slice bytes start end ++ [ 13, 10 ]) =
+        slice-split bytes from start (end + 2) low (omega only (before)) (omega only (fits))
+          ∙ ap (λ rest. slice bytes from start ++ rest)
+              (slice-split bytes start end (end + 2) (omega only (before)) omega (omega only (fits))
+                ∙ ap (λ tail. slice bytes start end ++ tail) (slice-crlf bytes end cr lf)) in
+    let long : 1 ≤ length (slice bytes start end) = rw (length-slice bytes start end (omega only (fits))) (omega only (before)) in
+    rw parts (lines-append (slice bytes from start) (slice bytes start end) lines is_clean long)
+
+pub trailer-end : (bytes : List ℕ) (from end : ℕ) → from ≤ end
+    → get_elem? bytes end ≡ Some 13 → get_elem? bytes (end + 1) ≡ Some 10
+    → Lines (slice bytes from end) → Section (slice bytes from (end + 2))
+trailer-end bytes from end low cr lf lines =
+    let fits : end + 1 < length bytes = below-of-some bytes (end + 1) 10 lf in
+    ( slice bytes from end
+    , slice-split bytes from end (end + 2) low omega (omega only (fits)) ∙ ap (λ tail. slice bytes from end ++ tail) (slice-crlf bytes end cr lf)
+    , lines
+    )
+
+-- ---- Chunks
+
+pub chunk-line : (bytes : List ℕ) (end size : ℕ) → get_elem? bytes end ≡ Some 13 → get_elem? bytes (end + 1) ≡ Some 10
+    → clean (take end bytes) ≡ true → SizeText (take end bytes) size → ChunkLine (take (end + 2) bytes) size
+chunk-line bytes end size cr lf is_clean text =
+    ( take end bytes
+    , take-split bytes end (end + 2) omega ∙ ap (λ tail. take end bytes ++ tail) (slice-crlf bytes end cr lf)
+    , is_clean
+    , text
+    )

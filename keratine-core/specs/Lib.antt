@@ -1,2 +1,3 @@
 -- The definitions that the contracts of `src/*.rt` use.
 pub mod Percent
+pub mod Wire

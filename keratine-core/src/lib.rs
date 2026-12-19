@@ -26,6 +26,7 @@ mod router;
 mod server;
 mod status;
 mod url;
+mod wire;
 
 pub use app::{App, HandlerResult};
 pub use error::HttpError;

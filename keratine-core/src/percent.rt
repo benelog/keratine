@@ -39,7 +39,7 @@ pub fn percent_decode(text: &str, plus_is_space: bool) -> Option<String>
 }
 
 #[total]
-fn hex_value(digit: u8) -> Option<u8>
+pub(crate) fn hex_value(digit: u8) -> Option<u8>
     ensures { result ≡ twin.hex_value digit }
 {
     match digit {

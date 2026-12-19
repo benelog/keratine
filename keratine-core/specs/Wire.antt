@@ -1,0 +1,84 @@
+-- HTTP/1.1's framing (RFC 9112), on lists of bytes: what the contracts of `src/wire.rt` say.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, List, [], cond, eqb, false, leb, length, ltb, not, true, ℕ, ⊤,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌++◌, ◌||◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.keratine.specs.Percent use hex_value
+from native.List use drop, get_elem?, take
+
+-- ---- The head of a request
+
+-- An empty line ends a head at `i`: CR LF CR LF.
+abbrev pub EndAt : List ℕ → ℕ → Type 0
+EndAt bytes i =
+    (get_elem? bytes i ≡ Some 13) × (get_elem? bytes (i + 1) ≡ Some 10)
+      × (get_elem? bytes (i + 2) ≡ Some 13) × (get_elem? bytes (i + 3) ≡ Some 10)
+
+-- No head ends at any of the first `scanned` offsets, and each has its four bytes, so more bytes can't change that.
+abbrev pub Clear : List ℕ → ℕ → Type 0
+Clear bytes scanned = (j : ℕ) → j < scanned → (j + 4 ≤ length bytes) × ¬ (EndAt bytes j)
+
+abbrev pub NoEnd : List ℕ → Type 0
+NoEnd bytes = (j : ℕ) → ¬ (EndAt bytes j)
+
+-- A request's head: its bytes through the first empty line, and no further.
+abbrev pub IsHead : List ℕ → Type 0
+IsHead head =
+    (4 ≤ length head) × EndAt head (length head - 4) × ((j : ℕ) → j < length head - 4 → ¬ (EndAt head j))
+
+-- The empty lines that a client may send before a request (RFC 9112, 2.2).
+abbrev pub crlfs : ℕ → List ℕ
+crlfs zero = []
+crlfs (suc n) = 13 ∷ 10 ∷ crlfs n
+
+-- ---- Lines
+
+-- Not a CR, an LF or a NUL.
+abbrev pub ordinary : ℕ → Bool
+ordinary byte = not (eqb byte 13 || eqb byte 10 || eqb byte 0)
+
+abbrev pub clean : List ℕ → Bool
+clean [] = true
+clean (byte ∷ rest) = ordinary byte && clean rest
+
+abbrev pub joined : List (List ℕ) → List ℕ
+joined [] = []
+joined (line ∷ rest) = line ++ ([ 13, 10 ] ++ joined rest)
+
+abbrev pub EachLine : List (List ℕ) → Type 0
+EachLine [] = ⊤
+EachLine (line ∷ rest) = (clean line ≡ true) × (1 ≤ length line) × EachLine rest
+
+-- Lines that each end in CR LF, and have no other CR or LF and no NUL, and aren't empty.
+abbrev pub Lines : List ℕ → Type 0
+Lines bytes = (lines : List (List ℕ)) × (bytes ≡ joined lines) × EachLine lines
+
+-- Such lines, then an empty line: the head of a response, or the trailer section of a chunked body.
+abbrev pub Section : List ℕ → Type 0
+Section bytes = (lines : List ℕ) × (bytes ≡ lines ++ [ 13, 10 ]) × Lines lines
+
+-- ---- Chunked bodies (RFC 9112, 7.1)
+
+-- The value of hexadecimal digits, read from the left onto `acc`, or `None` if one isn't a digit.
+abbrev pub hex_from : ℕ → List ℕ → Option ℕ
+hex_from acc [] = Some acc
+hex_from acc (digit ∷ rest) = elim (hex_value digit) [ None ↦ None | Some value ↦ hex_from (acc * 16 + value) rest ]
+
+-- A chunk's size line, without its CR LF: one to fifteen digits, then nothing or an extension after `;`.
+abbrev pub SizeText : List ℕ → ℕ → Type 0
+SizeText text size =
+    (digits extension : List ℕ) × (text ≡ digits ++ extension) × (1 ≤ length digits) × (length digits ≤ 15)
+      × (hex_from 0 digits ≡ Some size) × ((extension ≡ []) ⊎ (get_elem? extension 0 ≡ Some 0x3b))
+
+-- The size line with its CR LF, and nothing else that ends a line.
+abbrev pub ChunkLine : List ℕ → ℕ → Type 0
+ChunkLine line size = (text : List ℕ) × (line ≡ text ++ [ 13, 10 ]) × (clean text ≡ true) × SizeText text size
+
+-- A CR or an LF at `i`.
+abbrev pub IsBreak : List ℕ → ℕ → Type 0
+IsBreak bytes i = (get_elem? bytes i ≡ Some 13) ⊎ (get_elem? bytes i ≡ Some 10)
+
+-- The bytes from `start` to `end`, as `&bytes[start..end]` gives them.
+abbrev pub slice : List ℕ → ℕ → ℕ → List ℕ
+slice bytes start end = drop start (take end bytes)

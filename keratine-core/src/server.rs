@@ -11,6 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::date::http_date_now;
+use crate::wire::{self, Chunk, Inbox};
 use crate::{App, Method, Request, Response, Status};
 
 /// Limits and sizes for the server.
@@ -144,14 +145,14 @@ fn serve_connection(shared: &Shared, mut stream: TcpStream, peer: SocketAddr) {
     let config = shared.app.server_config();
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(config.write_timeout));
-    let mut buffer: Vec<u8> = Vec::new();
+    let mut inbox = Inbox::new();
     let mut is_first = true;
     loop {
-        let is_idle = !is_first && buffer.is_empty();
+        let is_idle = !is_first && inbox.len() == 0;
         let wait = if is_idle { config.idle_timeout + config.head_timeout } else { config.head_timeout };
         is_first = false;
 
-        let raw_head = match read_head(&mut stream, &mut buffer, config.max_head_bytes, Instant::now() + wait) {
+        let raw_head = match read_head(&mut stream, &mut inbox, config.max_head_bytes, Instant::now() + wait) {
             Ok(Some(raw_head)) => raw_head,
             Ok(None) => return,
             Err(failure) => return refuse(&mut stream, failure),
@@ -161,7 +162,7 @@ fn serve_connection(shared: &Shared, mut stream: TcpStream, peer: SocketAddr) {
             Err(failure) => return refuse(&mut stream, failure),
         };
         let deadline = Instant::now() + config.body_timeout;
-        let body = match read_body(&mut stream, &mut buffer, &head, config.max_body_bytes, deadline) {
+        let body = match read_body(&mut stream, &mut inbox, &head, config.max_body_bytes, deadline) {
             Ok(body) => body,
             Err(failure) => return refuse(&mut stream, failure),
         };
@@ -194,8 +195,8 @@ fn refuse(stream: &mut TcpStream, failure: Failure) {
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-/// Reads more bytes into `buffer`, waiting no later than `deadline`; `Closed` if the peer has gone.
-fn read_more(stream: &mut TcpStream, buffer: &mut Vec<u8>, deadline: Instant) -> Result<usize, Failure> {
+/// Reads more bytes into `inbox`, waiting no later than `deadline`; `Closed` if the peer has gone.
+fn read_more(stream: &mut TcpStream, inbox: &mut Inbox, deadline: Instant) -> Result<usize, Failure> {
     let mut chunk = [0u8; 8192];
     loop {
         let now = Instant::now();
@@ -209,7 +210,7 @@ fn read_more(stream: &mut TcpStream, buffer: &mut Vec<u8>, deadline: Instant) ->
         }
         match stream.read(&mut chunk) {
             Ok(count) => {
-                buffer.extend_from_slice(&chunk[..count]);
+                inbox.extend(&chunk[..count]);
                 return Ok(count);
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -219,40 +220,18 @@ fn read_more(stream: &mut TcpStream, buffer: &mut Vec<u8>, deadline: Instant) ->
     }
 }
 
-/// Takes the first `count` bytes out of `buffer`, keeping the rest, which may be the next request.
-fn take_front(buffer: &mut Vec<u8>, count: usize) -> Vec<u8> {
-    let rest = buffer.split_off(count);
-    std::mem::replace(buffer, rest)
-}
-
-fn find(buffer: &[u8], pattern: &[u8], from: usize) -> Option<usize> {
-    let mut i = from;
-    while i + pattern.len() <= buffer.len() {
-        if &buffer[i..i + pattern.len()] == pattern {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
 /// The request line and the header fields, through the blank line. `None` if the peer closed between requests.
-fn read_head(stream: &mut TcpStream, buffer: &mut Vec<u8>, limit: usize, deadline: Instant) -> Result<Option<Vec<u8>>, Failure> {
-    let mut searched = 0;
+fn read_head(stream: &mut TcpStream, inbox: &mut Inbox, limit: usize, deadline: Instant) -> Result<Option<Vec<u8>>, Failure> {
     loop {
-        // A client may send blank lines between requests (RFC 9112, 2.2).
-        while buffer.len() >= 2 && buffer[0] == b'\r' && buffer[1] == b'\n' {
-            take_front(buffer, 2);
+        inbox.skip_blank_lines();
+        if let Some(head) = inbox.take_head() {
+            return Ok(Some(head));
         }
-        if let Some(at) = find(buffer, b"\r\n\r\n", searched) {
-            return Ok(Some(take_front(buffer, at + 4)));
-        }
-        if buffer.len() > limit {
+        if inbox.len() > limit {
             return Err(Failure::Answer(Status::REQUEST_HEADER_FIELDS_TOO_LARGE));
         }
-        searched = if buffer.len() > 3 { buffer.len() - 3 } else { 0 };
-        match read_more(stream, buffer, deadline) {
-            Ok(0) | Err(Failure::TimedOut) if buffer.is_empty() => return Ok(None),
+        match read_more(stream, inbox, deadline) {
+            Ok(0) | Err(Failure::TimedOut) if inbox.len() == 0 => return Ok(None),
             Ok(0) => return Err(Failure::Closed),
             Ok(_) => {}
             Err(failure) => return Err(failure),
@@ -377,120 +356,78 @@ fn origin_form(target: &str) -> Option<String> {
     None
 }
 
-fn read_body(stream: &mut TcpStream, buffer: &mut Vec<u8>, head: &Head, limit: usize, deadline: Instant) -> Result<Vec<u8>, Failure> {
+fn read_body(stream: &mut TcpStream, inbox: &mut Inbox, head: &Head, limit: usize, deadline: Instant) -> Result<Vec<u8>, Failure> {
     let has_body = head.is_chunked || head.content_length.unwrap_or(0) > 0;
-    if has_body && head.expects_continue && buffer.is_empty() {
+    if has_body && head.expects_continue && inbox.len() == 0 {
         if stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
             return Err(Failure::Closed);
         }
     }
     if head.is_chunked {
-        return read_chunked(stream, buffer, limit, deadline);
+        return read_chunked(stream, inbox, limit, deadline);
     }
     let length = head.content_length.unwrap_or(0);
     if length > limit {
         return Err(Failure::Answer(Status::PAYLOAD_TOO_LARGE));
     }
-    fill(stream, buffer, length, deadline)?;
-    Ok(take_front(buffer, length))
-}
-
-fn fill(stream: &mut TcpStream, buffer: &mut Vec<u8>, needed: usize, deadline: Instant) -> Result<(), Failure> {
-    while buffer.len() < needed {
-        if read_more(stream, buffer, deadline)? == 0 {
-            return Err(Failure::Closed);
-        }
-    }
-    Ok(())
-}
-
-fn read_line(stream: &mut TcpStream, buffer: &mut Vec<u8>, deadline: Instant) -> Result<Vec<u8>, Failure> {
-    let mut searched = 0;
     loop {
-        if let Some(at) = find(buffer, b"\r\n", searched) {
-            let mut line = take_front(buffer, at + 2);
-            line.truncate(at);
-            return Ok(line);
+        if let Some(body) = inbox.take(length) {
+            return Ok(body);
         }
-        if buffer.len() > 4096 {
-            return Err(Failure::Answer(Status::BAD_REQUEST));
-        }
-        searched = if buffer.is_empty() { 0 } else { buffer.len() - 1 };
-        if read_more(stream, buffer, deadline)? == 0 {
+        if read_more(stream, inbox, deadline)? == 0 {
             return Err(Failure::Closed);
         }
     }
 }
 
 /// A chunked body (RFC 9112, 7.1). Chunk extensions and trailer fields are read and dropped.
-fn read_chunked(stream: &mut TcpStream, buffer: &mut Vec<u8>, limit: usize, deadline: Instant) -> Result<Vec<u8>, Failure> {
+fn read_chunked(stream: &mut TcpStream, inbox: &mut Inbox, limit: usize, deadline: Instant) -> Result<Vec<u8>, Failure> {
     let mut body = Vec::new();
     loop {
-        let line = read_line(stream, buffer, deadline)?;
-        let end = line.iter().position(|&b| b == b';').unwrap_or(line.len());
-        let digits = &line[..end];
-        if digits.is_empty() || digits.len() > 15 {
-            return Err(Failure::Answer(Status::BAD_REQUEST));
+        match inbox.take_chunk(&mut body, limit) {
+            Chunk::Data => {}
+            Chunk::Last => return Ok(body),
+            Chunk::Bad => return Err(Failure::Answer(Status::BAD_REQUEST)),
+            Chunk::TooLarge => return Err(Failure::Answer(Status::PAYLOAD_TOO_LARGE)),
+            Chunk::More => {
+                if read_more(stream, inbox, deadline)? == 0 {
+                    return Err(Failure::Closed);
+                }
+            }
         }
-        let mut size: usize = 0;
-        for &digit in digits {
-            let value = match digit {
-                b'0'..=b'9' => digit - b'0',
-                b'a'..=b'f' => digit - b'a' + 10,
-                b'A'..=b'F' => digit - b'A' + 10,
-                _ => return Err(Failure::Answer(Status::BAD_REQUEST)),
-            };
-            size = size * 16 + value as usize;
-        }
-        if size == 0 {
-            while !read_line(stream, buffer, deadline)?.is_empty() {}
-            return Ok(body);
-        }
-        if size > limit || body.len() > limit - size {
-            return Err(Failure::Answer(Status::PAYLOAD_TOO_LARGE));
-        }
-        fill(stream, buffer, size + 2, deadline)?;
-        let chunk = take_front(buffer, size + 2);
-        if chunk[size] != b'\r' || chunk[size + 1] != b'\n' {
-            return Err(Failure::Answer(Status::BAD_REQUEST));
-        }
-        body.extend_from_slice(&chunk[..size]);
     }
-}
-
-fn is_clean(text: &str) -> bool {
-    !text.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
 }
 
 fn write_response(stream: &mut TcpStream, mut response: Response, head_only: bool, keep_alive: bool, is_http10: bool) -> io::Result<()> {
     let status = response.status();
     let body = response.take_body();
-    let mut out: Vec<u8> = Vec::with_capacity(256 + body.len());
-    out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", status.code(), status.reason()).as_bytes());
+    let mut lines: Vec<Vec<u8>> = Vec::with_capacity(response.headers().iter().count() + 4);
+    lines.push(format!("HTTP/1.1 {} {}", status.code(), status.reason()).into_bytes());
     for (name, value) in response.headers().iter() {
         let is_ours = name.eq_ignore_ascii_case("Content-Length")
             || name.eq_ignore_ascii_case("Transfer-Encoding")
             || name.eq_ignore_ascii_case("Connection")
             || name.eq_ignore_ascii_case("Date");
-        // A line break in a field would let a value write headers of its own.
-        if is_ours || name.is_empty() || !name.bytes().all(is_token_byte) || !is_clean(value) {
+        if is_ours || name.is_empty() || !name.bytes().all(is_token_byte) {
             continue;
         }
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(value.as_bytes());
-        out.extend_from_slice(b"\r\n");
+        let mut line = Vec::with_capacity(name.len() + 2 + value.len());
+        line.extend_from_slice(name.as_bytes());
+        line.extend_from_slice(b": ");
+        line.extend_from_slice(value.as_bytes());
+        lines.push(line);
     }
-    out.extend_from_slice(format!("Date: {}\r\n", http_date_now()).as_bytes());
+    lines.push(format!("Date: {}", http_date_now()).into_bytes());
     if !status.forbids_body() {
-        out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+        lines.push(format!("Content-Length: {}", body.len()).into_bytes());
     }
     if !keep_alive {
-        out.extend_from_slice(b"Connection: close\r\n");
+        lines.push(b"Connection: close".to_vec());
     } else if is_http10 {
-        out.extend_from_slice(b"Connection: keep-alive\r\n");
+        lines.push(b"Connection: keep-alive".to_vec());
     }
-    out.extend_from_slice(b"\r\n");
+    // A line with a CR, an LF or a NUL in it is left out, so no value can add a header of its own.
+    let mut out = wire::head_bytes(&lines);
     if !head_only && !status.forbids_body() {
         out.extend_from_slice(&body);
     }

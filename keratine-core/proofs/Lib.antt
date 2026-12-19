@@ -2,6 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Percent
+pub mod Wire
 
 use Rattle.keratine.crate.needs as needs
 from Rattle.core.specs.Lemmas.Auto use auto
@@ -10,9 +11,16 @@ from Rattle.keratine.crate.proofs.Percent use
     after, after-prepend, decode-escape, fails, hex_value-small, keeps, ok-complete, ok-decoded, step-bad, step-cut,
     step-end, step-escape, step-plain
 from Rattle.keratine.specs.Percent use decode, encode, hex_value, plain, prepend, unescape
-from RattleGenerated.Prelude use None, Some, eqb, false, length, true, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, inl, inr
-from std.Path use ap, refl, sym, ◌∙◌
-from native.List use drop, get_elem?
+from Rattle.keratine.specs.Wire use ChunkLine, EndAt, Lines, SizeText, clean, hex_from, slice
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_take
+from RattleGenerated.Prelude use [], ◌∷◌, None, Some, eqb, false, length, true, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.keratine.crate.proofs.Wire use
+    blank-step, clear-append, clear-none, crlfs-next, head-of, hex-step, lines-add, lines-none, section-of, size-text,
+    chunk-line, length-slice, slice-crlf, slice-split, take-front, take-split, trailer-end, trailer-line
+from native.List use
+    drop, drop_of_length-le, get_elem?, length-take_of_le, take, take-append, take-append-drop, take_of_length-le
 from std.List use append-nil, append_assoc
 
 pub ruleset default_tactic = (auto, append-nil, append_assoc, after-prepend, decode-escape, hex_value-small)
@@ -141,3 +149,239 @@ percent-round_trip-returns known =
     let encoded : known.deref.result.now ≡ encode text = known.deref.ensures.value ∙ known.percent_encode.ensures.value in
     let back : decode plus known.deref.result.now ≡ Some text = ap (decode plus) encoded ∙ round-trip plus text bytes in
     known.percent_decode.ensures.complete text back known.as_bytes-_bytes.ensures.is_utf8
+
+-- ---- wire: Inbox
+
+pub wire-impl-Inbox-split_front-returns {𝓁} : needs.wire-impl-Inbox-split_front-returns-goal {𝓁}
+wire-impl-Inbox-split_front-returns known =
+    let bytes = known.fields_of-self.bytes in
+    let count = known.args.count in
+    let front : known.replace.result ≡ take count bytes =
+        known.replace.ensures.value ∙ known.split_off-rest.ensures.front in
+    let rest : known.args.self.new ≡ drop count bytes =
+        known.end-self ∙ known.replace.ensures.unnamed-2 ∙ known.split_off-rest.ensures.rest in
+    ( known.fields_of-self.is ∙ sym (take-append-drop count bytes) ∙ rw (front, rest) refl
+    , rw front (length-take_of_le count bytes (rw (← known.fields_of-self.is) known.requires))
+    )
+
+pub wire-impl-Inbox-drop_front-returns {𝓁} : needs.wire-impl-Inbox-drop_front-returns-goal {𝓁}
+wire-impl-Inbox-drop_front-returns known =
+    let taken = known.split_front.ensures.value in
+    let front : take known.args.count known.args.self.old ≡ known.split_front.result =
+        ap (take known.args.count) taken.0 ∙ take-front known.split_front.result known.args.self.new known.args.count taken.1 in
+    taken.0 ∙ ap (λ f. f ++ known.args.self.new) (sym front)
+
+pub wire-impl-Inbox-extend-invariant_of-self {𝓁} : needs.wire-impl-Inbox-extend-invariant_of-self-goal {𝓁}
+wire-impl-Inbox-extend-invariant_of-self known =
+    record {
+      clear =
+        rw (equal_appends known.extend_from_slice.ensures.value)
+          (clear-append known.fields_of-self.bytes known.args.more.now known.fields_of-self.scanned
+            known.invariant_of-self.clear)
+    }
+
+pub wire-impl-Inbox-skip_blank_lines-loop-count-preserved {𝓁}
+    : needs.wire-impl-Inbox-skip_blank_lines-loop-count-preserved-goal {𝓁}
+wire-impl-Inbox-skip_blank_lines-loop-count-preserved known =
+    let bytes = known.fields_of-self.bytes in
+    let count = known.loop-count.count in
+    let cr : get_elem? bytes (2 * count) ≡ Some 13 =
+        rw (← known.deref.ensures.value) (known.element-value.is ∙ ap Some known.if-deref-eq13.is) in
+    let lf : get_elem? bytes (2 * count + 1) ≡ Some 10 =
+        rw (← known.deref-then-deref-eq13.ensures.value) (known.element-value-2.is ∙ ap Some known.if-deref-eq10.is) in
+    ( rw known.count.is (omega only (known.if-count-len.is, known.len.ensures.value))
+    , rw known.count.is (blank-step bytes count known.loop-count.invariant.1 cr lf)
+    )
+
+pub wire-impl-Inbox-take_head-returns-then-deref-eq10-clause-taken {𝓁}
+    : needs.wire-impl-Inbox-take_head-returns-then-deref-eq10-clause-taken-goal {𝓁}
+wire-impl-Inbox-take_head-returns-then-deref-eq10-clause-taken known head found =
+    let bytes = known.fields_of-self.bytes in
+    let i = known.loop-i.i in
+    let taken = known.split_front.ensures.value in
+    let same : known.split_front.result ≡ head = grind_qf (found) in
+    let ends : EndAt bytes i =
+        ( rw (← known.deref.ensures.value) (known.element-value.is ∙ ap Some known.if-deref-eq13.is)
+        , rw (← known.deref-then-deref-eq13.ensures.value) (known.element-value-2.is ∙ ap Some known.if-deref-eq10.is)
+        , rw (← known.deref-then-deref-eq10.ensures.value)
+            (known.element-value-3.is ∙ ap Some known.if-deref-eq13-then-deref-eq10.is)
+        , rw (← known.deref-then-deref-eq13-2.ensures.value)
+            (known.element-value-4.is ∙ ap Some known.if-deref-eq10-then-deref-eq13.is)
+        ) in
+    let front : take (i + 4) bytes ≡ known.split_front.result =
+        ap (take (i + 4)) (sym known.fields_of-self.is ∙ taken.0)
+          ∙ take-front known.split_front.result known.args.self.new (i + 4) taken.1 in
+    ( rw (← same) taken.0
+    , rw (← same, ← front) (head-of bytes i known.loop-i.invariant ends)
+    )
+
+pub wire-impl-Inbox-take_head-returns-clause-waits {𝓁} : needs.wire-impl-Inbox-take_head-returns-clause-waits-goal {𝓁}
+wire-impl-Inbox-take_head-returns-clause-waits known _ =
+    let bytes = known.fields_of-self.bytes in
+    ( known.end-self ∙ sym known.fields_of-self.is
+    , rw known.fields_of-self.is
+        (clear-none bytes known.loop-i.i known.loop-i.invariant (omega only (known.loop-i-test.is, known.len.ensures.value)))
+    )
+
+-- ---- wire: writing a head
+
+pub wire-head_bytes-loop-line-preserved {𝓁} : needs.wire-head_bytes-loop-line-preserved-goal {𝓁}
+wire-head_bytes-loop-line-preserved known =
+    elim known.after-if-not-is_empty.branch [
+      | inl way ↦
+          let line = known.in-Some.field-0.now in
+          let is_clean : clean line ≡ true =
+              rw (← way.deref.ensures.value) (sym way.is_clean.ensures.value ∙ way.if-is_clean.is) in
+          let long : 1 ≤ length line = grind (way.if-not-is_empty.is, known.is_empty.ensures.value) in
+          let added = lines-add known.loop-line.out line known.loop-line.invariant is_clean long in
+          rw (way.out-is, way.push-then-is_clean.ensures.value, way.push.ensures.value,
+              equal_appends way.extend_from_slice.ensures.value, way.deref-then-is_clean.ensures.value)
+            added
+      | inr way ↦ rw way.out-is known.loop-line.invariant
+    ]
+
+-- ---- wire: chunk sizes
+
+pub wire-chunk_size-loop-i-preserved {𝓁} : needs.wire-chunk_size-loop-i-preserved-goal {𝓁}
+wire-chunk_size-loop-i-preserved known =
+    let text = known.args.text.now in
+    let end = known.loop-end.end in
+    let i = known.loop-i.i in
+    let kept = known.loop-i.invariant in
+    let found : get_elem? (take end text) i ≡ Some known.element-text.value =
+        at_take text end i known.loop-i-test.is ∙ known.element-text.is in
+    let digit : hex_value known.element-text.value ≡ Some known.in_ok-digit.field-0 =
+        sym known.hex_value-digit.ensures.value ∙ known.in_ok-digit.is in
+    ( rw known.i.is (omega only (known.loop-i-test.is))
+    , kept.1
+    , kept.2
+    , rw (known.size.is, known.i.is)
+        (kept.3 ∙ hex-step known.loop-i.size (take end text) i known.element-text.value known.in_ok-digit.field-0 found digit)
+    )
+
+pub wire-chunk_size-returns {𝓁} : needs.wire-chunk_size-returns-goal {𝓁}
+wire-chunk_size-returns known size found =
+    let text = known.args.text.now in
+    let end = known.loop-end.end in
+    let kept = known.loop-i.invariant in
+    let same : known.loop-i.size ≡ size = grind_qf (found) in
+    let rest_empty : drop known.loop-i.i (take end text) ≡ [] =
+        drop_of_length-le (take end text) (rw (length-take_of_le end text kept.1) (omega only (known.loop-i-test.is, kept.0))) in
+    let value : hex_from 0 (take end text) ≡ Some size =
+        kept.3 ∙ ap (hex_from known.loop-i.size) rest_empty ∙ ap Some same in
+    size-text text end size (omega only (known.if-end-eq0.is)) known.if-end-gt15.is kept.1 kept.2 value
+
+-- ---- wire: trailer sections
+
+pub wire-trailer_end-returns-then-end-start {𝓁} : needs.wire-trailer_end-returns-then-end-start-goal {𝓁}
+wire-trailer_end-returns-then-end-start known stop found =
+    let bytes = known.args.bytes.now in
+    let end = known.in-Some.field-0 in
+    let same : end + 2 ≡ stop = grind_qf (found) in
+    let kept = known.line.invariant in
+    let broke = known.find_break-end.ensures.value end (known.in-Some.is) in
+    let cr : get_elem? bytes end ≡ Some 13 = known.element-bytes.is ∙ ap Some known.if-bytes-ne13.is in
+    let lf : get_elem? bytes (end + 1) ≡ Some 10 = known.element-bytes-2.is ∙ ap Some known.if-bytes-ne10.is in
+    let lines : Lines (slice bytes known.args.from end) = rw known.if-end-start.is kept.2 in
+    rw (← same)
+      ( omega only (kept.0, known.if-end-start.is)
+      , omega only (known.if-end-len.is, known.len-2.ensures.value)
+      , trailer-end bytes known.args.from end (omega only (kept.0, known.if-end-start.is)) cr lf lines
+      )
+
+pub wire-trailer_end-line-preserved {𝓁} : needs.wire-trailer_end-line-preserved-goal {𝓁}
+wire-trailer_end-line-preserved known =
+    let bytes = known.args.bytes.now in
+    let end = known.in-Some.field-0 in
+    let start = known.line.start in
+    let kept = known.line.invariant in
+    let broke = known.find_break-end.ensures.value end (known.in-Some.is) in
+    let cr : get_elem? bytes end ≡ Some 13 = known.element-bytes.is ∙ ap Some known.if-bytes-ne13.is in
+    let lf : get_elem? bytes (end + 1) ≡ Some 10 = known.element-bytes-2.is ∙ ap Some known.if-bytes-ne10.is in
+    let is_clean : clean (slice bytes start end) ≡ true =
+        rw (← known.index.ensures.value) (sym known.is_clean.ensures.value ∙ known.if-not-is_clean.is) in
+    let before : start < end = omega only (broke.0, known.if-end-start.is) in
+    rw known.start.is
+      ( omega only (kept.0, broke.0)
+      , omega only (known.if-end-len.is, known.len-2.ensures.value)
+      , trailer-line bytes known.args.from start end kept.0 before cr lf kept.2 is_clean
+      )
+
+pub wire-trailer_end-line-init {𝓁} : needs.wire-trailer_end-line-init-goal {𝓁}
+wire-trailer_end-line-init known =
+    let bytes = known.args.bytes.now in
+    let from = known.args.from in
+    let none : slice bytes from from ≡ [] =
+        drop_of_length-le (take from bytes) (rw (length-take_of_le from bytes known.requires) omega) in
+    (omega, known.requires, rw none lines-none)
+
+-- ---- wire: chunks
+
+pub wire-impl-Inbox-take_chunk-returns-then-size-eq0-clause-last {𝓁}
+    : needs.wire-impl-Inbox-take_chunk-returns-then-size-eq0-clause-last-goal {𝓁}
+wire-impl-Inbox-take_chunk-returns-then-size-eq0-clause-last known found =
+    elim known.match-trailer_end.branch [
+      | inl way ↦
+          let bytes = known.as_slice-bytes.result.now in
+          let end = known.in-Some.field-0 in
+          let start = known.start.result in
+          let stop = way.in-At.field-0 in
+          let old : known.args.self.old ≡ bytes = known.fields_of-self.is ∙ sym known.as_slice-bytes.ensures.value in
+          let section = known.trailer_end.ensures.value stop way.in-At.is in
+          let cr : get_elem? bytes end ≡ Some 13 = known.element-bytes.is ∙ ap Some known.if-bytes-ne13.is in
+          let lf : get_elem? bytes (end + 1) ≡ Some 10 = known.element-bytes-2.is ∙ ap Some known.if-bytes-ne10.is in
+          let text : take end bytes ≡ known.index-text.result.now = sym known.index-text.ensures.value in
+          let is_clean : clean (take end bytes) ≡ true = rw text (sym known.is_clean.ensures.value ∙ known.if-not-is_clean.is) in
+          let read : SizeText (take end bytes) known.in-Some-chunk_size.field-0 =
+              rw text (known.chunk_size-size.ensures.value known.in-Some-chunk_size.field-0 known.in-Some-chunk_size.is) in
+          let size : SizeText (take end bytes) 0 = subst (λ n. SizeText (take end bytes) n) known.if-size-eq0.is read in
+          let taken : take stop bytes ≡ take start bytes ++ slice bytes start stop = take-split bytes start stop section.0 in
+          let whole : known.args.self.old ≡ (take start bytes ++ slice bytes start stop) ++ known.args.self.new =
+              way.drop_front.ensures.value ∙ ap (λ front. front ++ known.args.self.new) (ap (take stop) old ∙ taken) in
+          ( take start bytes
+          , slice bytes start stop
+          , whole
+          , rw known.start.is (chunk-line bytes end 0 cr lf is_clean size)
+          , section.2
+          , known.end-body
+          )
+      | inr (inl way) ↦ absurd (grind_qf (found, way.value-is))
+      | inr (inr way) ↦ absurd (grind_qf (found, way.value-is))
+    ]
+
+pub wire-impl-Inbox-take_chunk-returns-clause-took {𝓁} : needs.wire-impl-Inbox-take_chunk-returns-clause-took-goal {𝓁}
+wire-impl-Inbox-take_chunk-returns-clause-took known _ =
+    let bytes = known.as_slice-bytes.result.now in
+    let end = known.in-Some.field-0 in
+    let start = known.start.result in
+    let stop = known.stop.result in
+    let size = known.in-Some-chunk_size.field-0 in
+    let old : known.args.self.old ≡ bytes = known.fields_of-self.is ∙ sym known.as_slice-bytes.ensures.value in
+    let fits : stop + 2 ≤ length bytes =
+        omega only (known.stop.is, known.if-size-room.is, known.if-room-lt2.is, known.room.is, known.len-3.ensures.value,
+          known.start.is, known.if-end-len.is, known.len-2.ensures.value) in
+    let cr : get_elem? bytes end ≡ Some 13 = known.element-bytes.is ∙ ap Some known.if-bytes-ne13.is in
+    let lf : get_elem? bytes (end + 1) ≡ Some 10 = known.element-bytes-2.is ∙ ap Some known.if-bytes-ne10.is in
+    let cr2 : get_elem? bytes stop ≡ Some 13 = known.element-bytes-3.is ∙ ap Some known.if-bytes-ne13-2.is in
+    let lf2 : get_elem? bytes (stop + 1) ≡ Some 10 = known.element-bytes-4.is ∙ ap Some known.if-bytes-ne10-else-bytes-ne13.is in
+    let text : take end bytes ≡ known.index-text.result.now = sym known.index-text.ensures.value in
+    let is_clean : clean (take end bytes) ≡ true = rw text (sym known.is_clean.ensures.value ∙ known.if-not-is_clean.is) in
+    let chunk = slice bytes start stop in
+    let long : length chunk ≡ size = rw (length-slice bytes start stop (omega only (fits))) (omega only (known.stop.is)) in
+    let size_text : SizeText (take end bytes) (length chunk) =
+        rw (text, long) (known.chunk_size-size.ensures.value size known.in-Some-chunk_size.is) in
+    let taken : take (stop + 2) bytes ≡ take start bytes ++ (chunk ++ [ 13, 10 ]) =
+        take-split bytes start (stop + 2) (omega only (known.stop.is))
+          ∙ ap (λ rest. take start bytes ++ rest)
+              (slice-split bytes start stop (stop + 2) (omega only (known.stop.is)) omega fits
+                ∙ ap (λ tail. chunk ++ tail) (slice-crlf bytes stop cr2 lf2)) in
+    let whole : known.args.self.old ≡ ((take start bytes ++ chunk) ++ [ 13, 10 ]) ++ known.args.self.new =
+        known.drop_front-2.ensures.value
+          ∙ ap (λ front. front ++ known.args.self.new)
+              (ap (take (stop + 2)) old ∙ taken ∙ sym (append_assoc (take start bytes) chunk [ 13, 10 ])) in
+    ( take start bytes
+    , chunk
+    , whole
+    , subst (λ s. ChunkLine (take s bytes) (length chunk)) (sym known.start.is) (chunk-line bytes end (length chunk) cr lf is_clean size_text)
+    , equal_appends known.extend_from_slice.ensures.value ∙ ap (λ added. known.args.body.old ++ added) known.index.ensures.value
+    )

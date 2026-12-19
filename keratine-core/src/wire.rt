@@ -1,0 +1,295 @@
+//! The bytes of HTTP/1.1 (RFC 9112), with no IO: framing requests and chunked bodies, and writing a response's head.
+//!
+//! `server.rs` reads and writes the socket, and everything that looks at the bytes is here, with a contract that the
+//! build proves against `specs/Wire.antt`. Every function is total, so no input can panic the server here.
+
+use core::marker::Model;
+use core::mem;
+
+use crate::percent::hex_value;
+
+ghost { use Rattle.keratine.specs.Wire as spec };
+ghost { from native.List use drop, take };
+
+/// The longest line that a chunked body may have before its data, and the most bytes its trailer section may have.
+const MAX_CHUNK_LINE: usize = 4096;
+const MAX_TRAILERS: usize = 16384;
+
+/// Bytes read from a connection that no request has taken yet. Contracts see it as the list of those bytes.
+#[derive(Drop)]
+pub struct Inbox {
+    bytes: Vec<u8>,
+    /// How far the search for the end of a head has gone: none ends before, so bytes that arrive one at a time are each
+    /// looked at once.
+    scanned: usize,
+    ghost clear: { spec.Clear bytes scanned },
+}
+
+impl Model for Inbox {
+    ghost Value = { List ℕ };
+    ghost Inbox = { λ bytes scanned. bytes };
+}
+
+impl Inbox {
+    #[total]
+    pub fn new() -> Inbox
+        ensures { result ≡ [] }
+    {
+        Inbox { bytes: Vec::new(), scanned: 0 }
+    }
+
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.bytes.len()
+    }
+
+    #[total]
+    pub fn extend(&mut self, more: &[u8])
+        ensures { self.new ≡ self.old ++ more.now }
+    {
+        self.bytes.extend_from_slice(more);
+    }
+
+    /// Drops the empty lines that a client may send before a request (RFC 9112, 2.2), and says how many.
+    #[total]
+    pub fn skip_blank_lines(&mut self) -> usize
+        ensures { self.old ≡ spec.crlfs result ++ self.new }
+    {
+        let mut count = 0;
+        while 2 * count + 1 < self.bytes.len() && self.bytes[2 * count] == b'\r' && self.bytes[2 * count + 1] == b'\n' {
+            count += 1;
+        }
+        if count > 0 {
+            self.drop_front(2 * count);
+        }
+        count
+    }
+
+    /// Takes a request's head: its bytes through the first empty line, which the next part of the request follows.
+    #[total]
+    pub fn take_head(&mut self) -> Option<Vec<u8>>
+        ensures taken { (head : List ℕ) → result ≡ Some head → (self.old ≡ head ++ self.new) × spec.IsHead head }
+        ensures waits { result ≡ None → (self.new ≡ self.old) × spec.NoEnd self.old }
+    {
+        let mut i = self.scanned;
+        while i + 4 <= self.bytes.len() {
+            if self.bytes[i] == b'\r' && self.bytes[i + 1] == b'\n' && self.bytes[i + 2] == b'\r' && self.bytes[i + 3] == b'\n' {
+                return Some(self.split_front(i + 4));
+            }
+            i += 1;
+        }
+        self.scanned = i;
+        None
+    }
+
+    /// Takes the first `count` bytes, if there are that many.
+    #[total]
+    pub fn take(&mut self, count: usize) -> Option<Vec<u8>>
+        ensures taken { (front : List ℕ) → result ≡ Some front → (self.old ≡ front ++ self.new) × (length front ≡ count) }
+        ensures waits { result ≡ None → (self.new ≡ self.old) × (length self.old < count) }
+    {
+        if count > self.bytes.len() {
+            return None;
+        }
+        Some(self.split_front(count))
+    }
+
+    /// Takes one chunk of a chunked body (RFC 9112, 7.1) and adds its data to `body`, or takes nothing.
+    /// Its extensions and the trailer section are read and dropped.
+    #[total]
+    pub fn take_chunk(&mut self, body: &mut Vec<u8>, limit: usize) -> Chunk
+        ensures took {
+            result ≡ types.Data
+              → (line chunk : List ℕ) × (self.old ≡ line ++ chunk ++ [ 13, 10 ] ++ self.new)
+                  × spec.ChunkLine line (length chunk) × (body.new ≡ body.old ++ chunk)
+        }
+        ensures last {
+            result ≡ types.Last
+              → (line trailers : List ℕ) × (self.old ≡ line ++ trailers ++ self.new)
+                  × spec.ChunkLine line 0 × spec.Section trailers × (body.new ≡ body.old)
+        }
+        ensures held { result ≢ types.Data → result ≢ types.Last → (self.new ≡ self.old) × (body.new ≡ body.old) }
+        ensures bounded { length body.old ≤ limit → length body.new ≤ limit }
+    {
+        let bytes = self.bytes.as_slice();
+        let Some(end) = find_break(bytes, 0) else {
+            return if bytes.len() > MAX_CHUNK_LINE { Chunk::Bad } else { Chunk::More };
+        };
+        if end + 1 >= bytes.len() {
+            return Chunk::More;
+        }
+        let text = &bytes[..end];
+        if bytes[end] != b'\r' || bytes[end + 1] != b'\n' || !is_clean(text) {
+            return Chunk::Bad;
+        }
+        let Some(size) = chunk_size(text) else { return Chunk::Bad };
+        let start = end + 2;
+        if size == 0 {
+            return match trailer_end(bytes, start) {
+                Found::At(stop) => {
+                    self.drop_front(stop);
+                    Chunk::Last
+                }
+                Found::More => Chunk::More,
+                Found::Bad => Chunk::Bad,
+            };
+        }
+        if size > limit || body.len() > limit - size {
+            return Chunk::TooLarge;
+        }
+        let room = bytes.len() - start;
+        if size > room || room - size < 2 {
+            return Chunk::More;
+        }
+        let stop = start + size;
+        if bytes[stop] != b'\r' || bytes[stop + 1] != b'\n' {
+            return Chunk::Bad;
+        }
+        body.extend_from_slice(&bytes[start..stop]);
+        self.drop_front(stop + 2);
+        Chunk::Data
+    }
+
+    /// Takes the first `count` bytes, which there are.
+    #[total]
+    fn split_front(&mut self, count: usize) -> Vec<u8>
+        requires { count ≤ length self.old }
+        ensures { (self.old ≡ result ++ self.new) × (length result ≡ count) }
+    {
+        let rest = self.bytes.split_off(count);
+        self.scanned = 0;
+        mem::replace(&mut self.bytes, rest)
+    }
+
+    #[total]
+    fn drop_front(&mut self, count: usize)
+        requires { count ≤ length self.old }
+        ensures { self.old ≡ take count self.old ++ self.new }
+    {
+        let _ = self.split_front(count);
+    }
+}
+
+/// What `Inbox::take_chunk` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chunk {
+    /// It took a chunk and added its data to the body.
+    Data,
+    /// It took the last chunk and the trailer section: the body is whole.
+    Last,
+    /// The chunk hasn't all arrived. It took nothing.
+    More,
+    /// The bytes aren't a chunk. It took nothing.
+    Bad,
+    /// The chunk would take the body past its limit. It took nothing.
+    TooLarge,
+}
+
+/// Where a line ends, if it has.
+enum Found {
+    At(usize),
+    More,
+    Bad,
+}
+
+/// Where the first CR or LF from `from` is.
+#[total]
+fn find_break(bytes: &[u8], from: usize) -> Option<usize>
+    ensures { (at : ℕ) → result ≡ Some at → (from ≤ at) × (at < length bytes.now) × spec.IsBreak bytes.now at }
+{
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' || bytes[i] == b'\n' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether `text` has no CR, LF or NUL.
+#[total]
+fn is_clean(text: &[u8]) -> bool
+    ensures { result ≡ spec.clean text.now }
+{
+    for &byte in text {
+        if byte == b'\r' || byte == b'\n' || byte == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The size that a chunk's size line gives, without its CR LF.
+#[total]
+fn chunk_size(text: &[u8]) -> Option<usize>
+    ensures { (size : ℕ) → result ≡ Some size → spec.SizeText text.now size }
+{
+    let mut end = 0;
+    while end < text.len() && text[end] != b';' {
+        end += 1;
+    }
+    if end == 0 || end > 15 {
+        return None;
+    }
+    let mut size: usize = 0;
+    let mut i = 0;
+    while i < end {
+        let digit = hex_value(text[i])?;
+        // Fifteen digits make at most 2^60 - 1, so this never refuses a size that the line allows.
+        if size >= 1 << 60 {
+            return None;
+        }
+        size = size * 16 + digit as usize;
+        i += 1;
+    }
+    Some(size)
+}
+
+/// Where the trailer section that starts at `from` ends: after lines with no CR, LF or NUL, at an empty line.
+#[total]
+fn trailer_end(bytes: &[u8], from: usize) -> Found
+    requires { from ≤ length bytes.now }
+    ensures { (stop : ℕ) → result ≡ types.At stop → (from ≤ stop) × (stop ≤ length bytes.now) × spec.Section (spec.slice bytes.now from stop) }
+{
+    let mut start = from;
+    'line: loop {
+        let Some(end) = find_break(bytes, start) else {
+            return if bytes.len() - from > MAX_TRAILERS { Found::Bad } else { Found::More };
+        };
+        if end + 1 >= bytes.len() {
+            return Found::More;
+        }
+        if bytes[end] != b'\r' || bytes[end + 1] != b'\n' {
+            return Found::Bad;
+        }
+        if end == start {
+            return Found::At(end + 2);
+        }
+        if !is_clean(&bytes[start..end]) {
+            return Found::Bad;
+        }
+        start = end + 2;
+    }
+}
+
+/// A response's head: each of `lines` that has no CR, LF or NUL and isn't empty, with its CR LF, and then an empty
+/// line. A line that has one is left out, so no value can end a line early and add a header of its own.
+#[total]
+pub fn head_bytes(lines: &[Vec<u8>]) -> Vec<u8>
+    ensures { spec.Section result }
+{
+    let mut out: Vec<u8> = Vec::new();
+    for line in lines {
+        if !line.is_empty() && is_clean(line) {
+            out.extend_from_slice(line);
+            out.push(b'\r');
+            out.push(b'\n');
+        }
+    }
+    out.push(b'\r');
+    out.push(b'\n');
+    out
+}

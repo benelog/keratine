@@ -3,11 +3,15 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.keratine.crate.given use percent-percent_decode-given, percent-percent_encode-given
+from Rattle.keratine.crate.given use
+    percent-percent_decode-given, percent-percent_encode-given, wire-chunk_size-given, wire-find_break-given,
+    wire-head_bytes-given, wire-impl-Inbox-skip_blank_lines-given, wire-impl-Inbox-take_head-given, wire-is_clean-given,
+    wire-trailer_end-given
 from Rattle.keratine.crate.proofs.Percent use after
 from Rattle.keratine.specs.Percent use decode, encode
-from RattleGenerated.Prelude use length, ◌++◌, ◌-◌, ◌≡◌, ◌≤◌
-from native.List use drop
+from Rattle.keratine.specs.Wire use Clear, Lines, clean, crlfs, hex_from, slice
+from RattleGenerated.Prelude use Some, length, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use drop, get_elem?, take
 
 abbrev pub percent-percent_encode {𝓁} : percent-percent_encode-given {𝓁, _}
 percent-percent_encode = record {
@@ -20,4 +24,51 @@ percent-percent_decode = record {
       (now.i ≤ length now.bytes.now)
       × (decode now.plus_is_space now.bytes.now ≡ after now.out (decode now.plus_is_space (drop now.i now.bytes.now)));
   loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub wire-find_break {𝓁} : wire-find_break-given {𝓁, _}
+wire-find_break = record {
+  loop-i = λ now. now.from ≤ now.i;
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub wire-is_clean {𝓁} : wire-is_clean-given {𝓁, _}
+wire-is_clean = record {
+  loop-byte = λ now. clean now.args.text.now ≡ clean now.byte-iterator;
+}
+
+abbrev pub wire-head_bytes {𝓁} : wire-head_bytes-given {𝓁, _}
+wire-head_bytes = record {
+  loop-line = λ now. Lines now.out;
+}
+
+abbrev pub wire-impl-Inbox-skip_blank_lines {𝓁} : wire-impl-Inbox-skip_blank_lines-given {𝓁, _}
+wire-impl-Inbox-skip_blank_lines = record {
+  loop-count = λ now.
+      (2 * now.count ≤ length now.fields_of-self.bytes)
+      × (take (2 * now.count) now.fields_of-self.bytes ≡ crlfs now.count);
+  loop-count-measure = λ now. length now.fields_of-self.bytes - 2 * now.count;
+}
+
+abbrev pub wire-impl-Inbox-take_head {𝓁} : wire-impl-Inbox-take_head-given {𝓁, _}
+wire-impl-Inbox-take_head = record {
+  loop-i = λ now. Clear now.fields_of-self.bytes now.i;
+  loop-i-measure = λ now. length now.fields_of-self.bytes - now.i;
+}
+
+abbrev pub wire-chunk_size {𝓁} : wire-chunk_size-given {𝓁, _}
+wire-chunk_size = record {
+  loop-end = λ now. (now.end ≤ length now.text.now) × ((j : ℕ) → j < now.end → get_elem? now.text.now j ≢ Some 0x3b);
+  loop-end-measure = λ now. length now.text - now.end;
+  loop-i = λ now.
+      (now.i ≤ now.end) × (now.end ≤ length now.text.now)
+      × ((now.end ≡ length now.text.now) ⊎ (get_elem? now.text.now now.end ≡ Some 0x3b))
+      × (hex_from 0 (take now.end now.text.now) ≡ hex_from now.size (drop now.i (take now.end now.text.now)));
+  loop-i-measure = λ now. now.end - now.i;
+}
+
+abbrev pub wire-trailer_end {𝓁} : wire-trailer_end-given {𝓁, _}
+wire-trailer_end = record {
+  line = λ now. (now.from ≤ now.start) × (now.start ≤ length now.bytes.now) × Lines (slice now.bytes.now now.from now.start);
+  line-measure = λ now. length now.bytes - now.start;
 }
