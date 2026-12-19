@@ -9,7 +9,7 @@ mod ffi;
 use std::sync::Arc;
 use std::time::Duration;
 
-use keratine_db::{Connect, Connection, Database, DbError, ErrorKind, Executed, PoolConfig, Row, Value};
+use keratine_db::{Connect, Connection, Database, DbError, DbTarget, ErrorKind, Executed, PoolConfig, Row, Value};
 
 const SQLITE_OK: i32 = 0;
 const SQLITE_ROW: i32 = 100;
@@ -84,6 +84,10 @@ impl SqliteOptions {
 impl Connect for SqliteOptions {
     fn connect(&self) -> Result<Box<dyn Connection>, DbError> {
         Ok(Box::new(self.open()?))
+    }
+
+    fn target(&self) -> DbTarget {
+        DbTarget { namespace: Some(self.path.clone()), ..DbTarget::new("sqlite") }
     }
 }
 

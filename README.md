@@ -21,6 +21,8 @@ A rattlesnake's rattle is made of keratin, segment by segment.
   A panic in Rattle aborts the process, so every method that reads request input returns a `Result`, and `?` turns any error into an error response.
 * **A database layer of its own.**
   SQLite comes linked from source, and the MySQL driver speaks MySQL's protocol in Rattle, with no C client library, over TLS 1.3 if asked.
+* **Traced with OpenTelemetry, if asked.**
+  `keratine-otel` turns each request and each SQL statement into OpenTelemetry spans and sends them over OTLP/HTTP, so any collector, or [Spider Sense](https://spider-sense.benelog.net) on a developer's machine, shows what was slow and which request ran which queries.
 * **Standalone pieces.**
   JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH and ECDSA P-256 and P-384 (`kera-ecc`), X.509 certificates (`kera-x509`) and a TLS 1.3 client (`kera-tls`) depend on nothing but std and each other, so any Rattle program can take them alone.
 
@@ -34,6 +36,7 @@ A rattlesnake's rattle is made of keratin, segment by segment.
 | `keratine-mysql` | `keratine_mysql` | The MySQL driver, in Rattle |
 | `keratine-test` | `keratine_test` | A test client that calls an app without a network |
 | `keratine-client` | `keratine_client` | An HTTP/1.1 client over TCP and over TLS 1.3, with a proved response parser |
+| `keratine-otel` | `keratine_otel` | OpenTelemetry traces of requests and their SQL statements |
 | `kera-json` | `kera_json` | JSON values, parsing and writing |
 | `kera-sha` | `kera_sha` | SHA-1, SHA-256, SHA-384 and SHA-512, HMAC-SHA-256 and HMAC-SHA-384, and HKDF |
 | `kera-rsa` | `kera_rsa` | RSA public keys (PEM, DER), OAEP encryption, and PSS and PKCS #1 v1.5 signature verification |
@@ -41,6 +44,7 @@ A rattlesnake's rattle is made of keratin, segment by segment.
 | `kera-ecc` | `kera_ecc` | X25519 and P-256 ECDH key exchange, and ECDSA P-256 and P-384 signature verification |
 | `kera-x509` | `kera_x509` | X.509 certificates: DER parsing, chains to trust anchors from a PEM bundle, validity and host names |
 | `kera-tls` | `kera_tls` | A TLS 1.3 client over any `Read + Write` |
+| `kera-otlp` | `kera_otlp` | OpenTelemetry spans, W3C trace context, and an exporter over OTLP/HTTP in JSON |
 | `example-todo` | | A todo list with a JSON API, on SQLite or MySQL |
 
 ## Requirements
@@ -108,6 +112,7 @@ The first build proves Rattle's standard library and the crates it uses, which t
 | The SQLite driver | `@keratine//keratine-sqlite:keratine_sqlite`, and see below |
 | JSON, hashes, RSA, ciphers or X25519 and P-256 alone | `@keratine//kera-json:kera_json`, `@keratine//kera-sha:kera_sha`, `@keratine//kera-rsa:kera_rsa`, `@keratine//kera-aead:kera_aead`, `@keratine//kera-ecc:kera_ecc` |
 | Certificates, or a TLS 1.3 client | `@keratine//kera-x509:kera_x509`, `@keratine//kera-tls:kera_tls` |
+| Tracing with OpenTelemetry | `@keratine//keratine-otel:keratine_otel`, `@keratine//kera-otlp:kera_otlp` |
 
 The SQLite driver links SQLite's C library, so a program that uses it takes three more steps:
 
@@ -147,6 +152,36 @@ db.execute("INSERT INTO todo (title) VALUES (?)", params!["write the manual"])?;
 let titles = db.query_map("SELECT title FROM todo ORDER BY id", params![], |row| row.get::<String>("title"))?;
 ```
 
+## Tracing
+
+One `Otel` value observes both tiers: `App::observe` gives it every request, and `Database::observed` every statement.
+Each request becomes a server span named after its route, such as `GET /api/todos/{id}`, and each statement that the request runs becomes a client span under it, in the same trace.
+
+```rust
+use keratine_otel::Otel;
+
+// OTEL_EXPORTER_OTLP_ENDPOINT says where to send; without it, from_env is Ok(None) and nothing is traced.
+let otel = Otel::from_env("todo")?;
+let mut db = SqliteOptions::file("todo.db").pool(10);
+if let Some(otel) = &otel {
+    db = db.observed(otel.clone());
+}
+let mut app = routes::build(db);
+if let Some(otel) = &otel {
+    app.observe(otel.clone());
+}
+```
+
+The spans follow OpenTelemetry's semantic conventions for HTTP servers and databases, carry the SQL with its `?` placeholders but never the parameters, and leave on a thread of their own in batches, as OTLP/HTTP in JSON.
+A request with a `traceparent` header joins its caller's trace, and `Otel::traceparent()` gives the header for a call that the handler makes.
+
+To see them on a developer's machine, run [Spider Sense](https://spider-sense.benelog.net) standalone, which is a collector and a UI in one jar, and point the example at it:
+
+```sh
+java -jar spider-sense.jar                                  # UI and OTLP/HTTP on http://localhost:4000
+bazel run //example-todo:todo -- --otel http://localhost:4000
+```
+
 ## Working on Keratine
 
 Clone this repository, and tell Bazel where Rattle's checkout is in `user.bazelrc` at its root, which git ignores:
@@ -168,7 +203,7 @@ Every crate builds, and every test passes, with the compiler bootstrapped from R
 
 | What | Verdict |
 |---|---|
-| `kera-json`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-x509`, `kera-tls`, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-sqlite`, `keratine-test` | Proved memory safe, every module, with their tests |
+| `kera-json`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-x509`, `kera-tls`, `kera-otlp`, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-sqlite`, `keratine-otel`, `keratine-test` | Proved memory safe, every module, with their tests |
 | `keratine-mysql`'s, `kera-tls`'s and `keratine-client`'s `live_check` | Executables with an unconditional verdict |
 | `example-todo`, and `keratine-sqlite`'s tests | An executable with a verdict that assumes `keratine_sqlite`'s C functions as axioms |
 

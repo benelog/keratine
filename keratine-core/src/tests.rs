@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::date::http_date;
@@ -118,6 +119,63 @@ fn filters_run_around_handlers() {
     let allowed = app.handle(Request::new(Method::Get, "/todos/1").with_header("Authorization", "yes"));
     assert_eq!(allowed.body_text(), "todo 1");
     assert_eq!(get(&app, "/hello/a").status(), Status::OK);
+}
+
+/// Records what each request's observer saw, as `started METHOD PATH` and `finished STATUS ROUTE ERROR`.
+#[derive(Clone)]
+struct Watcher {
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl RequestObserver for Watcher {
+    fn started(&self, request: &Request) {
+        self.seen.lock().unwrap().push(format!("started {} {}", request.method(), request.path()));
+    }
+
+    fn finished(&self, _request: &Request, outcome: &Outcome<'_>) {
+        let route = outcome.route.unwrap_or("-");
+        let error = match outcome.error {
+            Some(error) => error.message().to_string(),
+            None => "-".to_string(),
+        };
+        self.seen.lock().unwrap().push(format!("finished {} {} {}", outcome.response.status().code(), route, error));
+    }
+}
+
+#[test]
+fn observers_see_the_route_and_the_error() {
+    let watcher = Watcher { seen: Arc::new(Mutex::new(Vec::new())) };
+    let mut app = hello_app();
+    app.path("/api", |api| {
+        api.get("/items/{id}", |req: &Request| Ok(Response::text(req.path_param("id")?.to_string())));
+    });
+    app.before_path("/private/*", |_: &Request| Some(Response::text("no").with_status(Status::FORBIDDEN)));
+    app.after(|_: &Request, response: Response| response.with_status(Status::ACCEPTED));
+    app.observe(watcher.clone());
+
+    get(&app, "/api/items/7");
+    get(&app, "/boom");
+    get(&app, "/nowhere");
+    get(&app, "/private/x");
+    app.handle(Request::new(Method::Delete, "/hello/x"));
+
+    let seen = watcher.seen.lock().unwrap().clone();
+    let expected: Vec<String> = [
+            "started GET /api/items/7",
+            "finished 202 /api/items/{id} -",
+            "started GET /boom",
+            "finished 202 /boom secret detail",
+            "started GET /nowhere",
+            "finished 202 - no route for /nowhere",
+            "started GET /private/x",
+            "finished 202 - -",
+            "started DELETE /hello/x",
+            "finished 202 - DELETE is not allowed here",
+    ]
+    .iter()
+    .map(|line: &&str| line.to_string())
+    .collect();
+    assert_eq!(seen, expected);
 }
 
 #[test]

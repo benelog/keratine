@@ -21,6 +21,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
 - **keratine-core covers the web tier only.**
   Routing, requests, responses, filters and the HTTP server are its territory.
   It never depends on keratine-db, and keratine-db never depends on it.
+  Each offers an observer trait instead, and `keratine-otel` is the one crate that knows both, to trace a request and its SQL as one trace.
 - **`kera-*` crates stand alone.**
   `kera-json`, `kera-sha` and `kera-rsa` depend on nothing but Rattle's std (and each other), so a program that is not a Keratine one can take any of them.
   Code that is general, such as a hash or a cipher, goes into one of them or a new `kera-*` crate, not into a driver.
@@ -38,6 +39,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
 
 - `bazel test //...` builds, proves and tests everything; the programs that link SQLite get a verdict that assumes its C functions.
 - `bazel run //example-todo:todo` serves the example on port 8080.
+  With `-- --otel http://localhost:4000` it sends traces to a Spider Sense started with `java -jar spider-sense.jar`.
 - `bazel run //keratine-mysql:live_check -- mysql://kera:kerapw@127.0.0.1:3307/keratine?allow_public_key_retrieval=true` checks the MySQL driver against a live server.
   `keratine-mysql/README.md` has the runs that cover each authentication path.
 - `bazel run //kera-tls:live_check -- www.google.com 443` fetches a page over TLS 1.3 with the system's CA bundle.

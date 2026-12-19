@@ -1,4 +1,4 @@
-use crate::{DbError, Row, Value};
+use crate::{DbError, DbTarget, Row, Value};
 
 /// What a statement that returns no rows did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,4 +28,9 @@ pub trait Connection: Send {
 /// Opens connections for a pool. A driver's options type implements it.
 pub trait Connect: Send + Sync {
     fn connect(&self) -> Result<Box<dyn Connection>, DbError>;
+
+    /// What the connections are to, for observers. A driver names its database; the default says only that it is SQL.
+    fn target(&self) -> DbTarget {
+        DbTarget::new("other_sql")
+    }
 }

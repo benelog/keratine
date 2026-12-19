@@ -1,1 +1,3 @@
 .claude
+# A convenience symlink left by Bazel under the checkout's old name, which //... would otherwise load.
+bazel-rattle-web

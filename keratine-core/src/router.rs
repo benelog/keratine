@@ -90,13 +90,16 @@ pub(crate) fn split_path(raw_path: &str) -> Vec<&str> {
 
 struct Route {
     method: Method,
+    /// The pattern as it was registered, such as `/api/todos/{id}`, for observers.
+    text: String,
     pattern: PathPattern,
     rank: Vec<u8>,
     handler: Handler,
 }
 
 pub(crate) enum Lookup<'a> {
-    Found(&'a Handler, Vec<(String, String)>),
+    /// The handler, the path's parameters, and the route's pattern.
+    Found(&'a Handler, Vec<(String, String)>, &'a str),
     /// The path matched, but under other methods.
     WrongMethod(Vec<Method>),
     Missing,
@@ -109,9 +112,10 @@ pub(crate) struct Router {
 
 impl Router {
     pub(crate) fn add(&mut self, method: Method, pattern: &str, handler: Handler) {
+        let text = pattern.to_string();
         let pattern = PathPattern::parse(pattern);
         let rank = pattern.rank();
-        self.routes.push(Route { method, pattern, rank, handler });
+        self.routes.push(Route { method, text, pattern, rank, handler });
     }
 
     /// The most specific route for the path and method; among equals, the first registered. HEAD falls back to GET.
@@ -144,7 +148,7 @@ impl Router {
             }
         }
         match best {
-            Some((route, params, _)) => Lookup::Found(&route.handler, params),
+            Some((route, params, _)) => Lookup::Found(&route.handler, params, &route.text),
             None if !allowed.is_empty() => {
                 if allowed.contains(&Method::Get) && !allowed.contains(&Method::Head) {
                     allowed.push(Method::Head);

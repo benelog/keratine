@@ -113,3 +113,49 @@ fn a_transaction_commits_or_rolls_back() {
     let log = log.lock().unwrap();
     assert_eq!(*log, vec!["BEGIN", "INSERT a", "COMMIT", "BEGIN", "INSERT b", "ROLLBACK"]);
 }
+
+/// Records each statement it sees as `KIND SQL rows error` on the target's system.
+struct Watcher {
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl StatementObserver for Watcher {
+    fn statement(&self, event: &StatementEvent<'_>) {
+        let rows = match event.rows {
+            Some(rows) => rows.to_string(),
+            None => "-".to_string(),
+        };
+        let error = match event.error {
+            Some(error) => format!("{:?}", error.kind()),
+            None => "-".to_string(),
+        };
+        self.seen.lock().unwrap().push(format!("{} {:?} {} {} {}", event.target.system, event.kind, event.sql, rows, error));
+    }
+}
+
+#[test]
+fn observers_see_every_statement() {
+    let (db, _, _) = database(1);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let db = db.observed(Watcher { seen: seen.clone() });
+    assert_eq!(db.target(), &DbTarget::new("other_sql"));
+    db.query("SELECT", params![]).unwrap();
+    let copy = db.clone();
+    let _: Result<(), DbError> = copy.transaction(|tx| {
+        tx.execute("INSERT a", params![])?;
+        tx.execute("INSERT duplicate", params![])?;
+        Ok(())
+    });
+    let seen = seen.lock().unwrap().clone();
+    let expected: Vec<String> = [
+        "other_sql Query SELECT 2 -",
+        "other_sql Batch BEGIN - -",
+        "other_sql Execute INSERT a 1 -",
+        "other_sql Execute INSERT duplicate - UniqueViolation",
+        "other_sql Batch ROLLBACK - -",
+    ]
+    .iter()
+    .map(|line: &&str| line.to_string())
+    .collect();
+    assert_eq!(seen, expected);
+}

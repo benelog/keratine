@@ -11,9 +11,11 @@ rattle_binary(
     test_deps = ["//keratine-test:keratine_test"],
     deps = [
         "//kera-json:kera_json",
+        "//kera-otlp:kera_otlp",
         "//keratine-core:keratine",
         "//keratine-db:keratine_db",
         "//keratine-mysql:keratine_mysql",
+        "//keratine-otel:keratine_otel",
         "//keratine-sqlite:keratine_sqlite",
         "@rattle//library/std",
     ],

@@ -1,0 +1,232 @@
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use kera_otlp::{ExporterConfig, Sink};
+use keratine::{App, HttpError, Json, Method, Request, Response};
+use keratine_db::{params, Connect, Connection, Database, DbError, DbTarget, ErrorKind, Executed, PoolConfig, Row, Value};
+
+use crate::sql::summarize;
+use crate::Otel;
+
+#[derive(Clone)]
+struct Keeper {
+    bodies: Arc<Mutex<Vec<String>>>,
+}
+
+impl Sink for Keeper {
+    fn send(&mut self, body: &str) -> Result<(), String> {
+        self.bodies.lock().unwrap().push(body.to_string());
+        Ok(())
+    }
+
+    fn describe(&self) -> String {
+        "memory".to_string()
+    }
+}
+
+/// A database that answers every query with one row and refuses statements that mention `duplicate`.
+struct Fake;
+
+impl Connection for Fake {
+    fn execute(&mut self, sql: &str, _params: &[Value]) -> Result<Executed, DbError> {
+        if sql.contains("duplicate") {
+            return Err(DbError::from_database(ErrorKind::UniqueViolation, 2067, None, "UNIQUE constraint failed"));
+        }
+        Ok(Executed { rows_affected: 1, last_insert_id: Some(1) })
+    }
+
+    fn query(&mut self, _sql: &str, _params: &[Value]) -> Result<Vec<Row>, DbError> {
+        Ok(vec![Row::new(Arc::new(vec!["id".to_string()]), vec![Value::Int(1)])])
+    }
+
+    fn execute_batch(&mut self, _sql: &str) -> Result<(), DbError> {
+        Ok(())
+    }
+}
+
+impl Connect for Fake {
+    fn connect(&self) -> Result<Box<dyn Connection>, DbError> {
+        Ok(Box::new(Fake))
+    }
+
+    fn target(&self) -> DbTarget {
+        DbTarget { namespace: Some("shop".to_string()), host: Some("db.local".to_string()), port: Some(3306), ..DbTarget::new("mysql") }
+    }
+}
+
+fn setup() -> (App, Otel, Keeper) {
+    let keeper = Keeper { bodies: Arc::new(Mutex::new(Vec::new())) };
+    let config = ExporterConfig { max_queue: 1000, max_batch: 1000, interval: Duration::from_secs(60) };
+    let otel = Otel::with_sink("shop", keeper.clone(), config);
+    let db = Database::new(Fake, PoolConfig::default()).observed(otel.clone());
+    let mut app = App::new();
+    let items = db.clone();
+    app.get("/items/{id}", move |req: &Request| {
+        let id = req.path_param_i64("id")?;
+        for _ in 0..3 {
+            items.query("SELECT id FROM item WHERE id = ?", params![id])?;
+        }
+        Ok(Response::text("ok"))
+    });
+    let orders = db.clone();
+    app.post("/orders", move |_: &Request| {
+        orders.execute("INSERT INTO orders (id) VALUES (duplicate)", params![])?;
+        Ok(Response::text("made"))
+    });
+    app.get("/parent", |_: &Request| Ok(Response::text(Otel::traceparent().unwrap_or_default())));
+    app.get("/boom", |_: &Request| Err(HttpError::internal("the disk is full")));
+    app.observe(otel.clone());
+    (app, otel, keeper)
+}
+
+/// Every span sent, in order, as JSON.
+fn spans(otel: &Otel, keeper: &Keeper) -> Vec<Json> {
+    assert!(otel.flush(Duration::from_secs(10)));
+    let mut out = Vec::new();
+    for body in keeper.bodies.lock().unwrap().iter() {
+        let json = Json::parse(body).unwrap();
+        let scope = json.get("resourceSpans").unwrap().at(0).unwrap().get("scopeSpans").unwrap().at(0).unwrap().clone();
+        for span in scope.get("spans").unwrap().as_array().unwrap() {
+            out.push(span.clone());
+        }
+    }
+    out
+}
+
+fn attribute(span: &Json, key: &str) -> Option<Json> {
+    for entry in span.get("attributes")?.as_array()? {
+        if entry.str_field("key").ok()? == key {
+            let value = entry.get("value")?;
+            return value.as_object()?.first().map(|field: &(String, Json)| field.1.clone());
+        }
+    }
+    None
+}
+
+fn text(span: &Json, key: &str) -> String {
+    attribute(span, key).and_then(|value: Json| value.as_str().map(|s: &str| s.to_string())).unwrap_or_default()
+}
+
+#[test]
+fn a_request_and_its_statements_share_a_trace() {
+    let (app, otel, keeper) = setup();
+    let response = app.handle(Request::new(Method::Get, "/items/7?full=1").with_header("Host", "shop.local:8080"));
+    assert_eq!(response.status().code(), 200);
+    let spans = spans(&otel, &keeper);
+    assert_eq!(spans.len(), 4);
+    let server = &spans[3];
+    assert_eq!(server.str_field("name").unwrap(), "GET /items/{id}");
+    assert_eq!(server.i64_field("kind").unwrap(), 2);
+    assert!(server.get("parentSpanId").is_none());
+    assert_eq!(text(server, "http.route"), "/items/{id}");
+    assert_eq!(text(server, "url.path"), "/items/7");
+    assert_eq!(text(server, "url.query"), "full=1");
+    assert_eq!(text(server, "http.response.status_code"), "200");
+    assert_eq!(text(server, "server.address"), "shop.local");
+    assert_eq!(text(server, "server.port"), "8080");
+    for query in &spans[..3] {
+        assert_eq!(query.str_field("name").unwrap(), "SELECT item");
+        assert_eq!(query.i64_field("kind").unwrap(), 3);
+        assert_eq!(query.str_field("traceId").unwrap(), server.str_field("traceId").unwrap());
+        assert_eq!(query.str_field("parentSpanId").unwrap(), server.str_field("spanId").unwrap());
+        assert_eq!(text(query, "db.system.name"), "mysql");
+        assert_eq!(text(query, "db.namespace"), "shop");
+        assert_eq!(text(query, "db.query.text"), "SELECT id FROM item WHERE id = ?");
+        assert_eq!(text(query, "db.collection.name"), "item");
+        assert_eq!(text(query, "server.address"), "db.local");
+        assert_eq!(text(query, "db.response.returned_rows"), "1");
+        let start: u64 = query.str_field("startTimeUnixNano").unwrap().parse().unwrap();
+        let server_start: u64 = server.str_field("startTimeUnixNano").unwrap().parse().unwrap();
+        assert!(start >= server_start);
+    }
+}
+
+#[test]
+fn each_request_starts_a_new_trace() {
+    let (app, otel, keeper) = setup();
+    app.handle(Request::new(Method::Get, "/boom"));
+    app.handle(Request::new(Method::Get, "/boom"));
+    let spans = spans(&otel, &keeper);
+    assert_eq!(spans.len(), 2);
+    assert!(spans[0].str_field("traceId").unwrap() != spans[1].str_field("traceId").unwrap());
+}
+
+#[test]
+fn failures_mark_the_spans() {
+    let (app, otel, keeper) = setup();
+    assert_eq!(app.handle(Request::new(Method::Post, "/orders")).status().code(), 500);
+    assert_eq!(app.handle(Request::new(Method::Get, "/boom")).status().code(), 500);
+    assert_eq!(app.handle(Request::new(Method::Get, "/nowhere")).status().code(), 404);
+    let spans = spans(&otel, &keeper);
+    assert_eq!(spans.len(), 4);
+    let insert = &spans[0];
+    assert_eq!(insert.str_field("name").unwrap(), "INSERT orders");
+    assert_eq!(insert.get("status").unwrap().i64_field("code").unwrap(), 2);
+    assert_eq!(text(insert, "error.type"), "2067");
+    let order = &spans[1];
+    assert_eq!(order.get("status").unwrap().i64_field("code").unwrap(), 2);
+    assert_eq!(text(order, "error.type"), "500");
+    let boom = &spans[2];
+    assert_eq!(boom.get("status").unwrap().str_field("message").unwrap(), "the disk is full");
+    let event = boom.get("events").unwrap().at(0).unwrap();
+    assert_eq!(event.str_field("name").unwrap(), "exception");
+    let missing = &spans[3];
+    assert_eq!(missing.str_field("name").unwrap(), "GET");
+    assert!(missing.get("status").is_none());
+    assert_eq!(text(missing, "http.route"), "");
+}
+
+#[test]
+fn joins_the_callers_trace() {
+    let (app, otel, keeper) = setup();
+    let parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let response = app.handle(Request::new(Method::Get, "/parent").with_header("traceparent", parent));
+    let handed_on = response.body_text().to_string();
+    let spans = spans(&otel, &keeper);
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].str_field("traceId").unwrap(), "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(spans[0].str_field("parentSpanId").unwrap(), "00f067aa0ba902b7");
+    let span_id = spans[0].str_field("spanId").unwrap();
+    assert_eq!(handed_on, format!("00-4bf92f3577b34da6a3ce929d0e0e4736-{}-01", span_id));
+    assert_eq!(Otel::traceparent(), None);
+}
+
+#[test]
+fn an_unsampled_caller_sends_nothing() {
+    let (app, otel, keeper) = setup();
+    let parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00";
+    app.handle(Request::new(Method::Get, "/items/1").with_header("traceparent", parent));
+    assert!(spans(&otel, &keeper).is_empty());
+}
+
+#[test]
+fn a_statement_outside_a_request_is_its_own_trace() {
+    let keeper = Keeper { bodies: Arc::new(Mutex::new(Vec::new())) };
+    let otel = Otel::with_sink("shop", keeper.clone(), ExporterConfig::default());
+    let db = Database::new(Fake, PoolConfig::default()).observed(otel.clone());
+    db.execute_batch("CREATE TABLE item (id INTEGER)").unwrap();
+    let spans = spans(&otel, &keeper);
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].str_field("name").unwrap(), "CREATE");
+    assert!(spans[0].get("parentSpanId").is_none());
+}
+
+#[test]
+fn summarizes_statements() {
+    let cases: [(&str, Option<&str>, Option<&str>); 8] = [
+        ("SELECT id, title FROM todo WHERE done = ?", Some("SELECT"), Some("todo")),
+        ("select * from `todo`", Some("SELECT"), Some("todo")),
+        ("INSERT INTO todo (title) VALUES (?)", Some("INSERT"), Some("todo")),
+        ("UPDATE todo SET done = ? WHERE id = ?", Some("UPDATE"), Some("todo")),
+        ("DELETE FROM todo WHERE id = ?", Some("DELETE"), Some("todo")),
+        ("SELECT 1", Some("SELECT"), None),
+        ("BEGIN; COMMIT", Some("BEGIN"), None),
+        ("  ", None, None),
+    ];
+    for (sql, operation, table) in cases {
+        let (got_operation, got_table) = summarize(sql);
+        assert_eq!(got_operation.as_deref(), operation, "{}", sql);
+        assert_eq!(got_table.as_deref(), table, "{}", sql);
+    }
+    assert_eq!(summarize("SELECT * FROM (SELECT 1)").1, None);
+}
