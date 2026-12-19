@@ -461,9 +461,12 @@ fn observers_see_what_the_server_refuses() {
     let port = server.port();
 
     assert!(exchange(port, "nonsense\r\n\r\n").starts_with("HTTP/1.1 400 "));
-    // A head past the limit that hasn't ended yet.
+    // A head past the limit that hasn't ended yet, and one that came whole in one write.
     let long = format!("GET /hello/a HTTP/1.1\r\nHost: x\r\nX-Long: {}", "a".repeat(1000));
     let answer = exchange(port, &long);
+    assert!(answer.starts_with("HTTP/1.1 431 "), "{}", answer);
+    let whole = format!("{}\r\n\r\n", long);
+    let answer = exchange(port, &whole);
     assert!(answer.starts_with("HTTP/1.1 431 "), "{}", answer);
     let large = "POST /todos?draft=1 HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n";
     assert!(exchange(port, large).starts_with("HTTP/1.1 413 "));
@@ -476,6 +479,7 @@ fn observers_see_what_the_server_refuses() {
     let seen = watcher.seen.lock().unwrap().clone();
     let expected: Vec<String> = [
         "refused 400 - - true",
+        "refused 431 - - true",
         "refused 431 - - true",
         "refused 413 POST /todos?draft=1 true",
         "refused 408 - - true",

@@ -480,6 +480,10 @@ fn advance(conn: &mut Conn, config: &ServerConfig) -> Step {
             }
             return Step::Wait;
         };
+        // A head that came whole in one read is held to the limit too, not only one that is still arriving.
+        if raw_head.len() > config.max_head_bytes {
+            return Step::Refuse(Failure::Answer(Status::REQUEST_HEADER_FIELDS_TOO_LARGE), None);
+        }
         let head = match parse_head(&raw_head) {
             Ok(head) => head,
             Err(failure) => return Step::Refuse(failure, None),
