@@ -22,6 +22,7 @@ rattle_library(
 rattle_test(
     name = "keratine_sqlite_test",
     size = "small",
+    cc_deps = [":sqlite_shim"],
     crate = ":keratine_sqlite",
     proved = False,
 )

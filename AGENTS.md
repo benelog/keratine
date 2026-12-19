@@ -5,6 +5,8 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
 
 ## Writing Rattle
 
+- **Read `skills/rattle-coding/SKILL.md` before writing or building Rattle code.**
+  It covers project setup, the Rust dialect, the Rust habits that break, calling C and the build loop.
 - **Read Rattle's own skill before writing a contract or a proof.**
   It is `skills/rattle/SKILL.md` in the Rattle repository, which `user.bazelrc` points at.
 - **Code starts in the Rust dialect, as `.rs` files.**
