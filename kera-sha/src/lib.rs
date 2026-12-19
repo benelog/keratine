@@ -5,7 +5,8 @@
 //! SHA-384 and HKDF are what TLS 1.3's key schedule needs.
 //!
 //! The hashes have no branch and no memory index that depends on the data, so HMAC and HKDF over a secret key run in
-//! time that depends only on the lengths. That is how the code is written, and nothing proves it.
+//! time that depends only on the lengths. That is how the code is written, and the disassembly of the compression
+//! functions shows conditional jumps only on loop counters and indices; nothing proves it.
 
 mod blocks;
 mod hkdf;

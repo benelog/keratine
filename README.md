@@ -20,7 +20,7 @@ A rattlesnake's rattle is made of keratin, segment by segment, as silk is what a
 * **A database layer of its own.**
   SQLite comes linked from source, and the MySQL driver speaks MySQL's protocol in Rattle, with no C client library.
 * **Standalone pieces.**
-  JSON (`kera-json`), SHA-1/SHA-256/HMAC (`kera-sha`) and RSA-OAEP (`kera-rsa`) depend on nothing but std, so any Rattle program can take them alone.
+  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), and X25519 and ECDSA P-256 (`kera-ecc`) depend on nothing but std and each other, so any Rattle program can take them alone.
 
 ## Modules
 
@@ -32,8 +32,10 @@ A rattlesnake's rattle is made of keratin, segment by segment, as silk is what a
 | `keratine-mysql` | `keratine_mysql` | The MySQL driver, in Rattle |
 | `keratine-test` | `keratine_test` | A test client that calls an app without a network |
 | `kera-json` | `kera_json` | JSON values, parsing and writing |
-| `kera-sha` | `kera_sha` | SHA-1, SHA-256 and HMAC-SHA-256 |
-| `kera-rsa` | `kera_rsa` | RSA public keys (PEM, DER) and OAEP encryption |
+| `kera-sha` | `kera_sha` | SHA-1, SHA-256, SHA-384 and SHA-512, HMAC-SHA-256 and HMAC-SHA-384, and HKDF |
+| `kera-rsa` | `kera_rsa` | RSA public keys (PEM, DER), OAEP encryption, and PSS and PKCS #1 v1.5 signature verification |
+| `kera-aead` | `kera_aead` | AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 |
+| `kera-ecc` | `kera_ecc` | X25519 key exchange and ECDSA P-256 signature verification |
 | `example-todo` | | A todo list with a JSON API, on SQLite or MySQL |
 
 ## Requirements
@@ -100,7 +102,7 @@ Every crate builds, and every test passes, with the compiler bootstrapped from R
 
 | What | Verdict |
 |---|---|
-| `kera-json`, `kera-sha`, `kera-rsa`, `keratine-core`, `keratine-db`, `keratine-mysql`, `keratine-sqlite`, `keratine-test` | Proved memory safe, every module, with their tests |
+| `kera-json`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `keratine-core`, `keratine-db`, `keratine-mysql`, `keratine-sqlite`, `keratine-test` | Proved memory safe, every module, with their tests |
 | `keratine-mysql`'s `live_check` | An executable with an unconditional verdict |
 | `example-todo`, and `keratine-sqlite`'s tests | An executable with a verdict that assumes `keratine_sqlite`'s C functions as axioms |
 
