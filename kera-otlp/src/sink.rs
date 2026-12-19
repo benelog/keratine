@@ -8,7 +8,7 @@ use kera_x509::TrustAnchors;
 
 /// Where an exporter's batches go. `HttpSink` is the real one; a test keeps the bodies instead.
 pub trait Sink: Send {
-    /// Delivers one `ExportTraceServiceRequest` in OTLP's JSON form, or says why it couldn't.
+    /// Delivers one export request in OTLP's JSON form, of spans or of metrics, or says why it couldn't.
     fn send(&mut self, body: &str) -> Result<(), String>;
 
     /// Where the batches go, for the message that says they didn't arrive.
@@ -39,6 +39,26 @@ impl Endpoint {
     /// A full URL as `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` gives it, used as it is.
     pub fn traces(url: &str) -> Result<Endpoint, String> {
         Endpoint::parse(url)
+    }
+
+    /// A base URL's endpoint for another signal: metrics go to `/v1/metrics` under it.
+    pub fn base_for(url: &str, signal: &str) -> Result<Endpoint, String> {
+        let mut endpoint = Endpoint::parse(url)?;
+        let base = endpoint.path.trim_end_matches('/');
+        endpoint.path = format!("{}/v1/{}", base, signal);
+        Ok(endpoint)
+    }
+
+    /// A full URL, as `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` gives it, used as it is.
+    pub fn exact(url: &str) -> Result<Endpoint, String> {
+        Endpoint::parse(url)
+    }
+
+    /// The endpoint of another signal beside this one, if this is the `/v1/traces` of a base URL: `/v1/metrics`
+    /// beside `/v1/traces`.
+    pub fn sibling(&self, signal: &str) -> Option<Endpoint> {
+        let base = self.path.strip_suffix("/v1/traces")?;
+        Some(Endpoint { path: format!("{}/v1/{}", base, signal), ..self.clone() })
     }
 
     fn parse(url: &str) -> Result<Endpoint, String> {

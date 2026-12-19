@@ -1,11 +1,15 @@
 use std::cell::Cell;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kera_otlp::{now_nanos, Endpoint, Exporter, ExporterConfig, HttpSink, IdSource, Resource, Scope, Sink, Span, SpanContext, SpanId, SpanKind};
-use keratine::{Outcome, Refused, Request, RequestObserver};
-use keratine_db::{StatementEvent, StatementKind, StatementObserver};
+use kera_otlp::{
+    now_nanos, Endpoint, Exporter, ExporterConfig, HttpSink, IdSource, MetricExporter, Resource, Scope, Sink, Span, SpanContext, SpanId,
+    SpanKind, Value,
+};
+use keratine::{Outcome, Refused, Request, RequestObserver, Status};
+use keratine_db::{PoolView, StatementEvent, StatementKind, StatementObserver};
 
+use crate::metrics::MetricState;
 use crate::sql::summarize;
 
 /// The span of the request that this thread is serving.
@@ -25,21 +29,38 @@ thread_local! {
 pub struct OtelConfig {
     /// `service.name`, which a viewer groups spans by.
     pub service_name: String,
+    /// Where spans go.
     pub endpoint: Endpoint,
+    /// Where metrics go; `None` sends none.
+    pub metrics: Option<Endpoint>,
+    /// How often the metrics are sent.
+    pub metrics_interval: Duration,
     /// For an `https://` endpoint, the PEM file of the certificates to trust in place of the system's bundle.
     pub ca_file: Option<String>,
     pub exporter: ExporterConfig,
 }
 
 impl OtelConfig {
+    /// Spans to `endpoint`, and metrics every 5 seconds to `/v1/metrics` beside it, if it is the `/v1/traces` of a
+    /// base URL, as `Endpoint::base` gives.
     pub fn new(service_name: &str, endpoint: Endpoint) -> OtelConfig {
-        OtelConfig { service_name: service_name.to_string(), endpoint, ca_file: None, exporter: ExporterConfig::default() }
+        let metrics = endpoint.sibling("metrics");
+        OtelConfig {
+            service_name: service_name.to_string(),
+            endpoint,
+            metrics,
+            metrics_interval: Duration::from_secs(5),
+            ca_file: None,
+            exporter: ExporterConfig::default(),
+        }
     }
 }
 
 struct Inner {
     exporter: Exporter,
     ids: IdSource,
+    /// What the metrics are made from, if any are sent.
+    metrics: Option<(MetricExporter, Arc<Mutex<MetricState>>)>,
 }
 
 /// Turns requests and statements into spans, and sends them. Clones share one exporter.
@@ -55,26 +76,49 @@ const SCOPE: &str = "keratine";
 const VERSION: &str = "0.1.0";
 
 impl Otel {
-    /// Sends to the OTLP/HTTP endpoint in `config`.
+    /// Sends to the OTLP/HTTP endpoints in `config`.
     pub fn start(config: OtelConfig) -> Otel {
-        let mut sink = HttpSink::new(config.endpoint.clone());
-        if let Some(path) = &config.ca_file {
-            sink = sink.ca_file(path);
-        }
-        Otel::with_sink(&config.service_name, sink, config.exporter)
+        let sink = |endpoint: &Endpoint| -> HttpSink {
+            let sink = HttpSink::new(endpoint.clone());
+            match &config.ca_file {
+                Some(path) => sink.ca_file(path),
+                None => sink,
+            }
+        };
+        let metrics = config.metrics.as_ref().map(|endpoint: &Endpoint| (sink(endpoint), config.metrics_interval));
+        Otel::build(&config.service_name, sink(&config.endpoint), metrics, config.exporter.clone())
     }
 
-    /// Sends to any sink, as a test does.
+    /// Sends spans to any sink, and no metrics, as a test does.
     pub fn with_sink<S: Sink + 'static>(service_name: &str, sink: S, config: ExporterConfig) -> Otel {
-        let exporter = Exporter::start_with(Resource::service(service_name), Scope::new(SCOPE, VERSION), sink, config);
-        Otel { inner: Arc::new(Inner { exporter, ids: IdSource::new() }) }
+        Otel::build::<S, HttpSink>(service_name, sink, None, config)
+    }
+
+    /// Sends spans to one sink and metrics to another, every `interval`, as a test does.
+    pub fn with_sinks<S: Sink + 'static, M: Sink + 'static>(service_name: &str, spans: S, metrics: M, interval: Duration, config: ExporterConfig) -> Otel {
+        Otel::build(service_name, spans, Some((metrics, interval)), config)
+    }
+
+    fn build<S: Sink + 'static, M: Sink + 'static>(service_name: &str, spans: S, metrics: Option<(M, Duration)>, config: ExporterConfig) -> Otel {
+        let resource = Resource::service(service_name);
+        let scope = Scope::new(SCOPE, VERSION);
+        let exporter = Exporter::start_with(resource.clone(), scope.clone(), spans, config);
+        let metrics = metrics.map(|(sink, interval): (M, Duration)| {
+            let state = Arc::new(Mutex::new(MetricState::new(now_nanos())));
+            let read = state.clone();
+            let produce = move || read.lock().unwrap().collect(now_nanos());
+            (MetricExporter::start(resource, scope, sink, interval, produce), state)
+        });
+        Otel { inner: Arc::new(Inner { exporter, ids: IdSource::new(), metrics }) }
     }
 
     /// The configuration that OpenTelemetry's environment variables give, if they ask for traces at all.
     ///
     /// `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or else `OTEL_EXPORTER_OTLP_ENDPOINT` with `/v1/traces` added, says where
     /// to send them; with neither, or with `OTEL_SDK_DISABLED=true`, this is `Ok(None)`. `OTEL_SERVICE_NAME` names the
-    /// service, and `default_service` is the name without it. For an `https://` endpoint,
+    /// service, and `default_service` is the name without it. Metrics go to `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, or
+    /// to `/v1/metrics` under `OTEL_EXPORTER_OTLP_ENDPOINT`, every `OTEL_METRIC_EXPORT_INTERVAL` milliseconds, and
+    /// `OTEL_METRICS_EXPORTER=none` sends none. For an `https://` endpoint,
     /// `OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE` or `OTEL_EXPORTER_OTLP_CERTIFICATE` names the certificates to trust.
     pub fn config_from_env(default_service: &str) -> Result<Option<OtelConfig>, String> {
         let read = |name: &str| -> Option<String> {
@@ -86,13 +130,26 @@ impl Otel {
         if read("OTEL_SDK_DISABLED").map(|value: String| value.eq_ignore_ascii_case("true")).unwrap_or(false) {
             return Ok(None);
         }
-        let endpoint = match (read("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"), read("OTEL_EXPORTER_OTLP_ENDPOINT")) {
+        let base = read("OTEL_EXPORTER_OTLP_ENDPOINT");
+        let endpoint = match (read("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"), &base) {
             (Some(url), _) => Endpoint::traces(&url)?,
-            (None, Some(url)) => Endpoint::base(&url)?,
+            (None, Some(url)) => Endpoint::base(url)?,
             (None, None) => return Ok(None),
         };
         let service = read("OTEL_SERVICE_NAME").unwrap_or_else(|| default_service.to_string());
         let mut config = OtelConfig::new(&service, endpoint);
+        config.metrics = match (read("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"), &base) {
+            (Some(url), _) => Some(Endpoint::exact(&url)?),
+            (None, Some(url)) => Some(Endpoint::base_for(url, "metrics")?),
+            (None, None) => None,
+        };
+        if read("OTEL_METRICS_EXPORTER").map(|value: String| value.eq_ignore_ascii_case("none")).unwrap_or(false) {
+            config.metrics = None;
+        }
+        if let Some(millis) = read("OTEL_METRIC_EXPORT_INTERVAL") {
+            let millis: u64 = millis.parse().map_err(|_| format!("OTEL_METRIC_EXPORT_INTERVAL is milliseconds, not {}", millis))?;
+            config.metrics_interval = Duration::from_millis(millis);
+        }
         config.ca_file = read("OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE").or_else(|| read("OTEL_EXPORTER_OTLP_CERTIFICATE"));
         Ok(Some(config))
     }
@@ -102,9 +159,39 @@ impl Otel {
         Ok(Otel::config_from_env(default_service)?.map(Otel::start))
     }
 
-    /// Sends what is queued and waits for it, up to `timeout`, as a program does before it ends.
+    /// Sends the metrics as they stand and the spans that are queued, waiting for the spans up to `timeout`, as a
+    /// program does before it ends. Returns whether both went to their sinks.
     pub fn flush(&self, timeout: Duration) -> bool {
-        self.inner.exporter.flush(timeout)
+        let metrics_sent = match &self.inner.metrics {
+            Some((exporter, _)) => exporter.export_now(),
+            None => true,
+        };
+        self.inner.exporter.flush(timeout) && metrics_sent
+    }
+
+    /// Adds a duration to the metrics, if they are sent.
+    fn measure(&self, request: bool, attributes: Vec<(String, Value)>, elapsed: Duration) {
+        if let Some((_, state)) = &self.inner.metrics {
+            let mut state = state.lock().unwrap();
+            if request {
+                state.request(attributes, elapsed.as_secs_f64());
+            } else {
+                state.statement(attributes, elapsed.as_secs_f64());
+            }
+        }
+    }
+
+    /// The attributes of `http.server.request.duration`.
+    fn request_attributes(method: &str, route: Option<&str>, status: Status) -> Vec<(String, Value)> {
+        let mut attributes = vec![("http.request.method".to_string(), Value::from(method)), ("url.scheme".to_string(), Value::from("http"))];
+        if let Some(route) = route {
+            attributes.push(("http.route".to_string(), Value::from(route)));
+        }
+        attributes.push(("http.response.status_code".to_string(), Value::from(status.code())));
+        if status.is_server_error() {
+            attributes.push(("error.type".to_string(), Value::from(status.code().to_string())));
+        }
+        attributes
     }
 
     /// The `traceparent` header for a call that the current request makes to another service, so its spans join
@@ -200,6 +287,7 @@ impl RequestObserver for Otel {
         if let Some(agent) = request.header("User-Agent") {
             span.set("user_agent.original", agent);
         }
+        self.measure(true, Otel::request_attributes(method, outcome.route, status), outcome.elapsed);
         // A 4xx is the client's mistake, so OpenTelemetry leaves a server span's status unset for it.
         if status.is_server_error() {
             let code = status.code().to_string();
@@ -238,6 +326,7 @@ impl RequestObserver for Otel {
         }
         span.set("http.response.status_code", refused.status.code());
         span.set("client.address", peer_address(refused.peer));
+        self.measure(true, Otel::request_attributes(method, None, refused.status), refused.elapsed);
         if refused.status.is_server_error() {
             let code = refused.status.code().to_string();
             span.set("error.type", code.as_str());
@@ -248,6 +337,13 @@ impl RequestObserver for Otel {
 }
 
 impl StatementObserver for Otel {
+    /// Keeps the pool, to send its state with the metrics.
+    fn observing(&self, pool: &PoolView) {
+        if let Some((_, state)) = &self.inner.metrics {
+            state.lock().unwrap().pool(pool.clone());
+        }
+    }
+
     fn statement(&self, event: &StatementEvent<'_>) {
         let end = now_nanos();
         let start = end.saturating_sub(nanos(event.elapsed));
@@ -265,6 +361,24 @@ impl StatementObserver for Otel {
             (Some(operation), None) => operation.clone(),
             _ => target.system.clone(),
         };
+        let mut measured = vec![("db.system.name".to_string(), Value::from(target.system.as_str()))];
+        if let Some(namespace) = &target.namespace {
+            measured.push(("db.namespace".to_string(), Value::from(namespace.as_str())));
+        }
+        if let Some(operation) = &operation {
+            measured.push(("db.operation.name".to_string(), Value::from(operation.as_str())));
+        }
+        if let Some(table) = &table {
+            measured.push(("db.collection.name".to_string(), Value::from(table.as_str())));
+        }
+        if let Some(error) = event.error {
+            let kind = match error.code() {
+                Some(code) => code.to_string(),
+                None => format!("{:?}", error.kind()),
+            };
+            measured.push(("error.type".to_string(), Value::from(kind)));
+        }
+        self.measure(false, measured, event.elapsed);
         let mut span = Span::new(context, parent, &name, SpanKind::Client, start, end);
         span.set("db.system.name", target.system.as_str()).set("db.query.text", event.sql);
         if let Some(namespace) = &target.namespace {

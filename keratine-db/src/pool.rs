@@ -19,6 +19,39 @@ impl Default for PoolConfig {
 struct Idle {
     connections: Vec<Box<dyn Connection>>,
     open: usize,
+    /// Callers blocked until a connection comes back.
+    waiting: usize,
+}
+
+/// How a pool's connections stand at one moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolState {
+    /// Connections handed out, or being opened for a caller.
+    pub used: usize,
+    /// Open connections that wait in the pool.
+    pub idle: usize,
+    /// The most connections the pool opens.
+    pub max: usize,
+    /// Callers waiting for a connection to come back, because all `max` are used.
+    pub waiting: usize,
+}
+
+/// A pool's state and target, without its connections or its observer, for a metrics reader to keep.
+#[derive(Clone)]
+pub struct PoolView {
+    pool: Arc<Pool>,
+}
+
+impl PoolView {
+    pub fn state(&self) -> PoolState {
+        let idle = self.pool.idle.lock().unwrap();
+        let resting = idle.connections.len();
+        PoolState { used: idle.open.saturating_sub(resting), idle: resting, max: self.pool.config.max_connections, waiting: idle.waiting }
+    }
+
+    pub fn target(&self) -> &DbTarget {
+        &self.pool.target
+    }
 }
 
 struct Pool {
@@ -56,14 +89,16 @@ impl Database {
             connector: Box::new(connector),
             target,
             config,
-            idle: Mutex::new(Idle { connections: Vec::new(), open: 0 }),
+            idle: Mutex::new(Idle { connections: Vec::new(), open: 0, waiting: 0 }),
             returned: Condvar::new(),
         };
         Database { pool: Arc::new(pool), observer: None }
     }
 
     /// This pool with an observer that sees every statement run through it, and through its clones made after.
+    /// The observer is shown the pool first, through `StatementObserver::observing`.
     pub fn observed<O: StatementObserver + 'static>(mut self, observer: O) -> Database {
+        observer.observing(&self.view());
         let observer: Arc<dyn StatementObserver> = Arc::new(observer);
         self.observer = Some(observer);
         self
@@ -72,6 +107,16 @@ impl Database {
     /// What the pool's connections are to.
     pub fn target(&self) -> &DbTarget {
         &self.pool.target
+    }
+
+    /// How the pool's connections stand now.
+    pub fn state(&self) -> PoolState {
+        self.view().state()
+    }
+
+    /// A handle on the pool's state that holds no connection and no observer.
+    pub fn view(&self) -> PoolView {
+        PoolView { pool: self.pool.clone() }
     }
 
     fn pooled(&self, connection: Box<dyn Connection>) -> PooledConnection {
@@ -107,7 +152,9 @@ impl Database {
             if now >= deadline {
                 return Err(DbError::new(ErrorKind::PoolTimeout, "no database connection became free in time"));
             }
+            idle.waiting += 1;
             idle = self.pool.returned.wait_timeout(idle, deadline - now).unwrap().0;
+            idle.waiting -= 1;
         }
     }
 

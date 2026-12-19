@@ -173,6 +173,7 @@ if let Some(otel) = &otel {
 ```
 
 The spans follow OpenTelemetry's semantic conventions for HTTP servers and databases, carry the SQL with its `?` placeholders but never the parameters, and leave on a thread of their own in batches, as OTLP/HTTP in JSON.
+Every 5 seconds the metrics go too: the durations of requests and statements as histograms, and how many connections each observed pool has used, idle and waited for, so that a full pool shows.
 A request with a `traceparent` header joins its caller's trace, and `Otel::traceparent()` gives the header for a call that the handler makes.
 
 An `https://` endpoint is reached over TLS 1.3 with `kera-tls`, trusting the system's bundle, or the PEM file that `OTEL_EXPORTER_OTLP_CERTIFICATE` names.

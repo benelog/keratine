@@ -159,3 +159,32 @@ fn observers_see_every_statement() {
     .collect();
     assert_eq!(seen, expected);
 }
+
+#[test]
+fn the_pool_reports_its_state() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let opener = Opener { log, opened: Arc::new(AtomicUsize::new(0)) };
+    let db = Database::new(opener, PoolConfig { max_connections: 2, acquire_timeout: Duration::from_secs(10) });
+    let empty = PoolState { used: 0, idle: 0, max: 2, waiting: 0 };
+    assert_eq!(db.state(), empty);
+    db.query("SELECT", params![]).unwrap();
+    assert_eq!(db.state(), PoolState { idle: 1, ..empty });
+    let first = db.connection().unwrap();
+    let second = db.connection().unwrap();
+    assert_eq!(db.state(), PoolState { used: 2, ..empty });
+
+    // A caller that finds every connection used waits, and a view of the pool sees it.
+    let view = db.view();
+    let blocked = db.clone();
+    let handle = std::thread::spawn(move || blocked.query("SELECT", params![]).map(|rows: Vec<Row>| rows.len()));
+    let started = std::time::Instant::now();
+    while view.state().waiting == 0 && started.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(view.state(), PoolState { used: 2, waiting: 1, ..empty });
+    drop(first);
+    assert_eq!(handle.join().unwrap().unwrap(), 2);
+    drop(second);
+    assert_eq!(view.state(), PoolState { idle: 2, ..empty });
+    assert_eq!(view.target(), &DbTarget::new("other_sql"));
+}

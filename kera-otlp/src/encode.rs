@@ -12,7 +12,7 @@ fn value(value: &Value) -> Json {
     }
 }
 
-fn attributes(list: &[(String, Value)]) -> Json {
+pub(crate) fn attributes(list: &[(String, Value)]) -> Json {
     let mut out = Json::array();
     for (key, item) in list {
         out.push(Json::object().with("key", key.as_str()).with("value", value(item)));

@@ -258,3 +258,78 @@ fn a_refused_request_is_a_span_of_its_own() {
     assert_eq!(text(unknown, "error.type"), "501");
     assert_eq!(unknown.get("status").unwrap().i64_field("code").unwrap(), 2);
 }
+
+/// The metrics in the last body a metrics sink kept, by name.
+fn metrics_named(keeper: &Keeper, name: &str) -> Json {
+    let bodies = keeper.bodies.lock().unwrap();
+    let json = Json::parse(bodies.last().unwrap()).unwrap();
+    let list = json.get("resourceMetrics").unwrap().at(0).unwrap().get("scopeMetrics").unwrap().at(0).unwrap().get("metrics").unwrap().clone();
+    for metric in list.as_array().unwrap() {
+        if metric.str_field("name").unwrap() == name {
+            return metric.clone();
+        }
+    }
+    panic!("no metric {}", name);
+}
+
+fn point_with<'a>(points: &'a Json, key: &str, value: &str) -> &'a Json {
+    for point in points.as_array().unwrap() {
+        if text(point, key) == value {
+            return point;
+        }
+    }
+    panic!("no point with {} = {}", key, value);
+}
+
+#[test]
+fn sends_durations_and_pool_state_as_metrics() {
+    let spans = Keeper { bodies: Arc::new(Mutex::new(Vec::new())) };
+    let metrics = Keeper { bodies: Arc::new(Mutex::new(Vec::new())) };
+    let config = ExporterConfig { max_queue: 1000, max_batch: 1000, interval: Duration::from_secs(60) };
+    let otel = Otel::with_sinks("shop", spans, metrics.clone(), Duration::from_secs(60), config);
+    let db = Database::new(Fake, PoolConfig { max_connections: 4, ..PoolConfig::default() }).observed(otel.clone());
+    let held = db.connection().unwrap();
+    let mut app = App::new();
+    let items = db.clone();
+    app.get("/items/{id}", move |_: &Request| {
+        items.query("SELECT id FROM item", params![])?;
+        Ok(Response::text("ok"))
+    });
+    app.get("/boom", |_: &Request| Err(HttpError::internal("no")));
+    app.observe(otel.clone());
+    app.handle(Request::new(Method::Get, "/items/1"));
+    app.handle(Request::new(Method::Get, "/items/2"));
+    app.handle(Request::new(Method::Get, "/boom"));
+    assert!(otel.flush(Duration::from_secs(10)));
+
+    let requests = metrics_named(&metrics, "http.server.request.duration");
+    assert_eq!(requests.str_field("unit").unwrap(), "s");
+    let points = requests.get("histogram").unwrap().get("dataPoints").unwrap().clone();
+    assert_eq!(points.as_array().unwrap().len(), 2);
+    assert_eq!(point_with(&points, "http.route", "/items/{id}").str_field("count").unwrap(), "2");
+    assert_eq!(text(point_with(&points, "http.route", "/boom"), "error.type"), "500");
+
+    let statements = metrics_named(&metrics, "db.client.operation.duration");
+    let point = statements.get("histogram").unwrap().get("dataPoints").unwrap().at(0).unwrap().clone();
+    assert_eq!(point.str_field("count").unwrap(), "2");
+    assert_eq!(text(&point, "db.operation.name"), "SELECT");
+    assert_eq!(text(&point, "db.collection.name"), "item");
+
+    let counts = metrics_named(&metrics, "db.client.connection.count").get("sum").unwrap().get("dataPoints").unwrap().clone();
+    let used = point_with(&counts, "db.client.connection.state", "used");
+    assert_eq!(used.str_field("asInt").unwrap(), "1");
+    assert_eq!(text(used, "db.client.connection.pool.name"), "mysql://db.local:3306/shop");
+    assert_eq!(point_with(&counts, "db.client.connection.state", "idle").str_field("asInt").unwrap(), "1");
+    let max = metrics_named(&metrics, "db.client.connection.max").get("sum").unwrap().get("dataPoints").unwrap().at(0).unwrap().clone();
+    assert_eq!(max.str_field("asInt").unwrap(), "4");
+    let pending = metrics_named(&metrics, "db.client.connection.pending_requests");
+    assert_eq!(pending.get("sum").unwrap().get("dataPoints").unwrap().at(0).unwrap().str_field("asInt").unwrap(), "0");
+    drop(held);
+}
+
+#[test]
+fn names_pools_after_what_they_connect_to() {
+    use crate::metrics::pool_name;
+    assert_eq!(pool_name(&DbTarget { namespace: Some("todo.db".to_string()), ..DbTarget::new("sqlite") }), "sqlite:todo.db");
+    assert_eq!(pool_name(&DbTarget::new("other_sql")), "other_sql");
+}

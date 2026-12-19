@@ -166,8 +166,14 @@ Each offers an observer trait instead, `RequestObserver` with `App::observe` and
 Checked on 20 December 2026 against Spider Sense 0.1.0 standalone, which reads OTLP/JSON: `example-todo --otel http://localhost:4000` showed each route as an endpoint, each statement with the routes that ran it, a caller's `traceparent` joined, and a request's queries as children of its span.
 A scratch program that ran one `SELECT` 20 times a request was named by `findings` as an N+1, with its traces.
 
-Not yet: metrics and logs.
-A request count and a latency histogram can be made from the spans by the viewer, and Keratine has no log facade to hook, only `eprintln!`.
+- **Metrics are what spans don't show.**
+  A pool that is full shows as requests that wait with no slow statement, so `Database::observed` shows the observer the pool, through a `PoolView` that holds no connection, and `keratine-otel` sends `db.client.connection.count` by state, `.max` and `.pending_requests`, as OpenTelemetry's conventions name them.
+  Beside them go `http.server.request.duration` and `db.client.operation.duration`, histograms with the conventions' bounds, so that a viewer that keeps no spans still has latency.
+  Sums and histograms are cumulative from the start of the process, so a batch that is lost loses no count, and they go every 5 seconds from a thread of their own to `/v1/metrics` beside `/v1/traces`, or where `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` says.
+  On 20 December 2026, six requests at once over a pool of two, with Spider Sense standalone reading, were named by `findings` as `pool-exhausted`, with 2 of 2 connections used and 4 callers waiting.
+
+Not yet: logs.
+Keratine has no log facade to hook, only `eprintln!`.
 
 ## What is proved about HTTP
 

@@ -1,7 +1,8 @@
 //! OpenTelemetry tracing for a Keratine application.
 //!
 //! One `Otel` observes both tiers: each request that `keratine` serves becomes a server span, and each statement
-//! that `keratine_db` runs while serving it becomes a client span under it. The spans follow OpenTelemetry's
+//! that `keratine_db` runs while serving it becomes a client span under it. With a metrics endpoint it also sends
+//! the durations of requests and statements as histograms, and the state of each pool it observes. The spans follow OpenTelemetry's
 //! semantic conventions for HTTP and databases, so a collector or a viewer that knows them reads them as it reads a
 //! Java agent's:
 //!
@@ -15,6 +16,7 @@
 //!
 //! Nothing is instrumented behind the application's back: what is traced is what it hands an `Otel` to.
 
+mod metrics;
 mod sql;
 mod trace;
 

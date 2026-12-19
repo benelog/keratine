@@ -19,7 +19,7 @@ mod value;
 pub use connection::{Connect, Connection, Executed};
 pub use error::{DbError, ErrorKind};
 pub use observe::{DbTarget, StatementEvent, StatementKind, StatementObserver};
-pub use pool::{Database, PoolConfig, PooledConnection, Transaction};
+pub use pool::{Database, PoolConfig, PoolState, PoolView, PooledConnection, Transaction};
 pub use row::Row;
 pub use value::{FromValue, Value};
 

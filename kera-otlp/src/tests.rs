@@ -254,3 +254,71 @@ fn a_missing_ca_file_is_an_error_before_connecting() {
     let error = sink.send("{}").unwrap_err();
     assert!(error.starts_with("cannot read the certificates in /nonexistent/ca.pem"), "{}", error);
 }
+
+#[test]
+fn a_histogram_counts_into_buckets() {
+    let mut histogram = Histogram::new(&[0.1, 1.0]);
+    for value in [0.05, 0.1, 0.5, 3.0, f64::NAN] {
+        histogram.record(value);
+    }
+    let point = histogram.point(&[("k".to_string(), Value::from("v"))], 10, 20);
+    assert_eq!(point.count, 4);
+    assert_eq!(point.bucket_counts, vec![2, 1, 1]);
+    assert_eq!((point.min, point.max), (0.05, 3.0));
+    assert!((point.sum - 3.65).abs() < 1e-9);
+}
+
+#[test]
+fn encodes_otlp_json_metrics() {
+    let mut histogram = Histogram::new(&DURATION_BOUNDS);
+    histogram.record(0.02);
+    let attributes = vec![("http.route".to_string(), Value::from("/todos"))];
+    let metrics = vec![
+        Metric::new("http.server.request.duration", "", "s", MetricData::Histogram(vec![histogram.point(&attributes, 1, 2)])),
+        Metric::new(
+            "db.client.connection.count",
+            "Connections",
+            "{connection}",
+            MetricData::Sum { points: vec![NumberPoint { attributes: vec![], start_unix_nano: 1, time_unix_nano: 2, value: Number::Int(3) }], monotonic: false },
+        ),
+        Metric::new("load", "", "", MetricData::Gauge(vec![NumberPoint { attributes: vec![], start_unix_nano: 0, time_unix_nano: 2, value: Number::Double(0.5) }])),
+    ];
+    let body = encode_metrics(&Resource::service("todo"), &Scope::new("keratine", "0.1.0"), &metrics);
+    let json = Json::parse(&body).unwrap();
+    let list = json.get("resourceMetrics").unwrap().at(0).unwrap().get("scopeMetrics").unwrap().at(0).unwrap().get("metrics").unwrap().clone();
+    let duration = list.at(0).unwrap();
+    assert_eq!(duration.str_field("unit").unwrap(), "s");
+    let histogram = duration.get("histogram").unwrap();
+    assert_eq!(histogram.i64_field("aggregationTemporality").unwrap(), 2);
+    let point = histogram.get("dataPoints").unwrap().at(0).unwrap();
+    assert_eq!(point.str_field("count").unwrap(), "1");
+    assert_eq!(point.get("bucketCounts").unwrap().as_array().unwrap().len(), 15);
+    assert_eq!(point.get("bucketCounts").unwrap().at(2).unwrap().as_str(), Some("1"));
+    assert_eq!(point.get("explicitBounds").unwrap().at(0).unwrap().as_f64(), Some(0.005));
+    let sum = list.at(1).unwrap().get("sum").unwrap();
+    assert_eq!(sum.bool_field("isMonotonic").unwrap(), false);
+    assert_eq!(sum.get("dataPoints").unwrap().at(0).unwrap().str_field("asInt").unwrap(), "3");
+    let gauge = list.at(2).unwrap().get("gauge").unwrap().get("dataPoints").unwrap().at(0).unwrap().clone();
+    assert_eq!(gauge.f64_field("asDouble").unwrap(), 0.5);
+    assert!(gauge.get("startTimeUnixNano").is_none());
+}
+
+#[test]
+fn the_metric_exporter_sends_what_it_is_given() {
+    let keeper = Keeper { bodies: Arc::new(Mutex::new(Vec::new())) };
+    let exporter = MetricExporter::start(Resource::service("t"), Scope::new("s", "1"), keeper.clone(), Duration::from_secs(60), || {
+        vec![Metric::new("up", "", "", MetricData::Gauge(vec![NumberPoint { attributes: vec![], start_unix_nano: 0, time_unix_nano: 1, value: Number::Int(1) }]))]
+    });
+    assert!(exporter.export_now());
+    let bodies = keeper.bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].contains("\"name\":\"up\""));
+}
+
+#[test]
+fn finds_the_metrics_endpoint_beside_the_traces_one() {
+    let traces = Endpoint::base("http://localhost:4000/otlp").unwrap();
+    assert_eq!(traces.sibling("metrics").unwrap().path, "/otlp/v1/metrics");
+    assert_eq!(Endpoint::base_for("http://localhost:4000", "metrics").unwrap().path, "/v1/metrics");
+    assert!(Endpoint::traces("http://localhost:4000/custom").unwrap().sibling("metrics").is_none());
+}

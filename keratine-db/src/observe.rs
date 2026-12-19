@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::DbError;
+use crate::{DbError, PoolView};
 
 /// What a connector connects to, for logs and traces. It never holds a password.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,4 +52,8 @@ pub struct StatementEvent<'a> {
 /// It must not panic: a panic aborts the process.
 pub trait StatementObserver: Send + Sync {
     fn statement(&self, event: &StatementEvent<'_>);
+
+    /// Called once by `Database::observed`, with the pool that the observer is given to, so that it may keep a view
+    /// of the pool's state, as a metrics reader does.
+    fn observing(&self, _pool: &PoolView) {}
 }
