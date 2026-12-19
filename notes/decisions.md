@@ -53,22 +53,70 @@ Wrapping libmysqlclient was rejected: it brings OpenSSL, zlib and zstd, a CMake 
 
 ## The server
 
-A fixed set of worker threads each accepts a connection and serves its requests in turn.
-That is the simplest model that the std of Rattle supports today: there is no `epoll` wrapper, and `async` I/O would need a runtime.
-A kept-alive connection holds its worker until it idles out, so `workers` bounds concurrent connections, not requests.
+Worker threads wait on every connection at once with `epoll`, and a poller thread accepts connections and closes those whose time is up.
+A connection that waits for bytes, whether it is new, kept alive between requests, or halfway through a head or a body, is parked in a table and holds no thread.
+Its socket is in an `epoll` set that reports it once and then not until it is armed again (`EPOLLONESHOT`), and all the workers wait on that set.
+The worker that gets the event reads what has come, and `wire.rt` and `head.rt` take what they can from the bytes, as before.
+If that makes a whole request, the same worker runs the app and writes the response; either way it then closes the connection or parks it again, arming its event itself.
+So `workers` bounds requests being read, handled and answered, not connections, and `notes/load.md` measured a server with four workers answering `/health` in a fraction of a millisecond while a thousand clients held connections open without sending.
 
-So a client that stalls holds a worker too, and the timeouts bound the whole of each part, not each read.
-The first version had only a timeout per read, of 30 seconds: half a request held a worker for 30 seconds, and a byte every 29 seconds would have held it for days.
-Now the head has `head_timeout` (10 seconds) to arrive in all, the body `body_timeout` (60 seconds), and a request that runs out gets a 408.
-That still lets as many stalled clients as there are workers stop the server for `head_timeout`, which `notes/load.md` measured.
-Only a server that doesn't spend a thread on a waiting connection ends that, which needs readiness I/O that Rattle's std doesn't have yet; until then a proxy in front, which buffers whole requests, is the remedy.
+The first server gave each worker a connection to serve in turn, which was the simplest model with no readiness I/O.
+A client that stalled held a worker, so as many stalled clients as there were workers stopped the server for `head_timeout`, and kept-alive connections used up workers while they idled.
+
+The timeouts bound the whole of each part, not each read, and the poller keeps them now.
+The head has `head_timeout` (10 seconds) to arrive in all, the body `body_timeout` (60 seconds), and a request that runs out gets a 408; an idle kept-alive connection gets `idle_timeout` more and is closed without a word.
+The first version had only a timeout per read, of 30 seconds: a byte every 29 seconds would have held a worker for days.
+The poller sleeps until the earliest deadline it knows of, at most a quarter of a second, and looks through the table only when one has passed.
+A worker that parks a connection doesn't wake it, so a deadline can be kept up to a quarter of a second late.
+
+How the pieces fit:
+
+- **Sockets don't block, and what can't wait doesn't.**
+  The poller writes only a 408, and that and the other refusals (a 400, a 413, `100 Continue`) go in one write or not at all.
+  A client that hasn't read its earlier responses can fill its socket's buffer, and then a `100 Continue` that doesn't fit closes the connection instead of waiting.
+- **A worker writes in blocking mode only when it has to.**
+  A response that fits in the socket's buffer goes in one write; a larger one turns blocking on for the rest, within `write_timeout`, and off again.
+- **A worker serves requests that a client sent ahead.**
+  After a response, the bytes already read may hold the next request whole, and the worker serves it without parking, since `epoll` reports only bytes that are still in the socket.
+- **A token can't reach the wrong connection.**
+  A slot's token carries its generation, so an event for a connection that has gone finds nothing.
+  The event is armed with the table's lock held, so no thread can take the connection before it is in its slot, and only the holder of the lock closes a parked one.
+- **Accept failing doesn't spin.**
+  When the process runs out of descriptors, accept fails while connections wait in the backlog, and a level-triggered listener would wake the poller over and over; it stops listening for 50 ms instead.
+- **`stop`** raises an `eventfd` that stays readable, so every thread wakes; the parked connections are closed, and requests being handled finish with `Connection: close`.
+
+Options weighed:
+
+- **`epoll` from Rattle's std, in the dialect.**
+  Taken.
+  `std::os::linux` has `epoll_create1`, `epoll_ctl_add`, `epoll_ctl_mod`, `epoll_wait` and `eventfd2` as plain functions over byte buffers, with contracts, and `TcpStream` has `set_nonblocking` and `as_raw_fd`.
+  `keratine-core/src/poll.rs` wraps them in about 150 lines, whose only `unsafe` hands each new descriptor to an `OwnedFd`, and the build proved the calls' `requires` (the command's number in `may_pass`, the buffer's size) with no proof written.
+  So keratine-core stays proved with no axioms, and nothing new calls C.
+- **A small C shim over `epoll`.**
+  Rejected: std had what was needed, and a shim would have added axioms to the verdict of every program that serves HTTP, and a C file to a crate that had none.
+- **Waiting for an `epoll` wrapper in Rattle's std, with types for events and interest.**
+  Not needed to fix the problem; `poll.rs` is private to keratine-core and small enough to give way to one.
+- **A poller that reads every connection and queues whole requests for the workers.**
+  Tried first, and rejected: each request crossed threads twice, and `/health` with kept-alive clients ran about a quarter slower than on the old server.
+  Workers that wait on the set themselves read and answer in one thread, as the old server did.
+- **A thread per connection.**
+  Rejected: a thousand stalled clients would be a thousand threads, each with its stack, and a flood would make more.
+- **Writing responses from the event loop too, so that a worker never holds a connection.**
+  Rejected for now: a response would have to be written in pieces as the socket takes them, for a gain only against clients that don't read, which `write_timeout` already bounds.
+  A worker that holds a connection while writing is the one remaining way a slow client holds a thread.
+- **An `async` runtime.**
+  Rejected: Rattle has none, and handlers that are plain functions are simpler to write and to prove.
+
+What remains: a parked connection's buffered bytes count against nothing but its own limits, so a thousand clients that each send most of a 10 MiB body hold up to 10 GiB between them.
+`max_body_bytes` is the knob, and a proxy in front, which buffers to disk, is the remedy for large uploads from many clients.
+Nor is there a limit on connections but the process's descriptors; when they run out, new connections wait in the backlog.
 
 The parser refuses anything that two HTTP implementations could read two ways, since that is how requests are smuggled past a proxy: `Content-Length` with `Transfer-Encoding`, conflicting lengths, whitespace before a header's colon, folded lines, and a missing `Host` in HTTP/1.1.
 
 ## What is proved about HTTP
 
 Everything that looks at a request's bytes or writes a response's head is plain Rattle with contracts, in `keratine-core/src/wire.rt`, `head.rt` and `percent.rt`, and the build proves each contract against the definitions in `keratine-core/specs/`.
-`server.rs` stays in the dialect and only moves bytes between the socket and those functions.
+`server.rs` and `poll.rs` stay in the dialect and only move bytes between the socket and those functions.
 Every function there is `#[total]`: it ends and never panics, whatever the bytes, so no request can abort the server through the parser.
 
 What each contract says, in the words of `specs/`:
