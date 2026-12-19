@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# The web tier: an HTTP/1.1 server, routing, requests, responses and filters.
+rattle_library(
+    name = "keratine",
+    deps = [
+        "//kera-json:kera_json",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "keratine_test",
+    size = "small",
+    crate = ":keratine",
+)

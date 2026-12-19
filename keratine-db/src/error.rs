@@ -1,0 +1,86 @@
+use std::fmt;
+
+/// What sort of failure a `DbError` is, as far as the application might act on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// The connection couldn't be made, or broke; the pool drops it.
+    Connection,
+    /// A UNIQUE or PRIMARY KEY constraint refused a row.
+    UniqueViolation,
+    /// A FOREIGN KEY constraint refused a change.
+    ForeignKeyViolation,
+    /// The pool had no connection to give in time.
+    PoolTimeout,
+    /// A column's value didn't convert to the type asked for, or a named column doesn't exist.
+    Conversion,
+    /// The database refused the statement for another reason.
+    Statement,
+}
+
+/// A failure from the database or from reading its results.
+#[derive(Clone, Debug)]
+pub struct DbError {
+    kind: ErrorKind,
+    message: String,
+    code: Option<i64>,
+    sql_state: Option<String>,
+}
+
+impl DbError {
+    pub fn new(kind: ErrorKind, message: &str) -> DbError {
+        DbError { kind, message: message.to_string(), code: None, sql_state: None }
+    }
+
+    /// A failure that the database reported with its own error code, and an SQLSTATE if it has one.
+    pub fn from_database(kind: ErrorKind, code: i64, sql_state: Option<&str>, message: &str) -> DbError {
+        DbError { kind, message: message.to_string(), code: Some(code), sql_state: sql_state.map(|s| s.to_string()) }
+    }
+
+    pub fn connection(message: &str) -> DbError {
+        DbError::new(ErrorKind::Connection, message)
+    }
+
+    pub fn conversion(message: &str) -> DbError {
+        DbError::new(ErrorKind::Conversion, message)
+    }
+
+    pub fn statement(message: &str) -> DbError {
+        DbError::new(ErrorKind::Statement, message)
+    }
+
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The database's own error number, such as SQLite's extended result code or MySQL's error code.
+    pub fn code(&self) -> Option<i64> {
+        self.code
+    }
+
+    pub fn sql_state(&self) -> Option<&str> {
+        match &self.sql_state {
+            Some(state) => Some(state),
+            None => None,
+        }
+    }
+
+    pub fn is_unique_violation(&self) -> bool {
+        self.kind == ErrorKind::UniqueViolation
+    }
+}
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.code, &self.sql_state) {
+            (Some(code), Some(state)) => write!(f, "{} (code {}, SQLSTATE {})", self.message, code, state),
+            (Some(code), None) => write!(f, "{} (code {})", self.message, code),
+            _ => f.write_str(&self.message),
+        }
+    }
+}
+
+impl std::error::Error for DbError {}

@@ -1,0 +1,279 @@
+use kera_json::{FromJson, Json};
+
+use crate::{url, Headers, HttpError, Method, Status};
+
+/// An HTTP request, with its body read in full.
+#[derive(Debug, Clone)]
+pub struct Request {
+    method: Method,
+    raw_path: String,
+    path: String,
+    query: String,
+    headers: Headers,
+    body: Vec<u8>,
+    path_params: Vec<(String, String)>,
+    remote_addr: Option<String>,
+}
+
+impl Request {
+    /// A request for `target`, a path with an optional `?query`, as a test builds one.
+    pub fn new(method: Method, target: &str) -> Request {
+        let (raw_path, query) = match target.find('?') {
+            Some(at) => (&target[..at], &target[at + 1..]),
+            None => (target, ""),
+        };
+        let path = match url::percent_decode(raw_path, false) {
+            Some(path) => path,
+            None => raw_path.to_string(),
+        };
+        Request {
+            method,
+            raw_path: raw_path.to_string(),
+            path,
+            query: query.to_string(),
+            headers: Headers::new(),
+            body: Vec::new(),
+            path_params: Vec::new(),
+            remote_addr: None,
+        }
+    }
+
+    pub fn with_header(mut self, name: &str, value: &str) -> Request {
+        self.headers.add(name, value);
+        self
+    }
+
+    pub fn with_body<B: Into<Vec<u8>>>(mut self, body: B) -> Request {
+        self.body = body.into();
+        self
+    }
+
+    /// A JSON body, with its content type.
+    pub fn with_json(mut self, value: &Json) -> Request {
+        self.headers.set("Content-Type", "application/json");
+        self.body = value.to_string().into_bytes();
+        self
+    }
+
+    /// A form body (`application/x-www-form-urlencoded`), with its content type.
+    pub fn with_form(mut self, fields: &[(&str, &str)]) -> Request {
+        let mut body = String::new();
+        for (i, (key, value)) in fields.iter().enumerate() {
+            if i > 0 {
+                body.push('&');
+            }
+            body.push_str(&url::percent_encode(key));
+            body.push('=');
+            body.push_str(&url::percent_encode(value));
+        }
+        self.headers.set("Content-Type", "application/x-www-form-urlencoded");
+        self.body = body.into_bytes();
+        self
+    }
+
+    pub(crate) fn headers_mut(&mut self) -> &mut Headers {
+        &mut self.headers
+    }
+
+    pub(crate) fn set_remote_addr(&mut self, address: String) {
+        self.remote_addr = Some(address);
+    }
+
+    pub(crate) fn set_path_params(&mut self, params: Vec<(String, String)>) {
+        self.path_params = params;
+    }
+
+    pub(crate) fn raw_path(&self) -> &str {
+        &self.raw_path
+    }
+
+    pub fn method(&self) -> Method {
+        self.method
+    }
+
+    /// The path, percent-decoded.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The query string as it came, without the `?`.
+    pub fn query_string(&self) -> &str {
+        &self.query
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name)
+    }
+
+    pub fn headers(&self) -> &Headers {
+        &self.headers
+    }
+
+    pub fn content_type(&self) -> Option<&str> {
+        self.headers.get("Content-Type")
+    }
+
+    /// The peer's address, for a request that came over the network.
+    pub fn remote_addr(&self) -> Option<&str> {
+        match &self.remote_addr {
+            Some(address) => Some(address),
+            None => None,
+        }
+    }
+
+    /// Whether the client asked for JSON in its `Accept` header.
+    pub fn accepts_json(&self) -> bool {
+        match self.headers.get("Accept") {
+            Some(accept) => accept.contains("application/json"),
+            None => false,
+        }
+    }
+
+    // Path parameters
+
+    /// The value of `{name}` in the route's pattern. A route without that name is a bug in the app, so it gives a 500.
+    pub fn path_param(&self, name: &str) -> Result<&str, HttpError> {
+        for (key, value) in &self.path_params {
+            if key == name {
+                return Ok(value);
+            }
+        }
+        Err(HttpError::new(Status::INTERNAL_SERVER_ERROR, &format!("the route has no path parameter '{}'", name)))
+    }
+
+    /// `{name}` as an integer. A value that isn't one names no resource, so it gives a 404.
+    pub fn path_param_i64(&self, name: &str) -> Result<i64, HttpError> {
+        let value = self.path_param(name)?;
+        match value.parse::<i64>() {
+            Ok(number) => Ok(number),
+            Err(_) => Err(HttpError::not_found(&format!("'{}' is not a valid {}", value, name))),
+        }
+    }
+
+    // Query and form parameters
+
+    /// The first value of `name` in the query string.
+    pub fn query_param(&self, name: &str) -> Option<String> {
+        first_of(url::parse_query(&self.query), name)
+    }
+
+    /// Every value of `name` in the query string.
+    pub fn query_params(&self, name: &str) -> Vec<String> {
+        all_of(url::parse_query(&self.query), name)
+    }
+
+    /// The first value of `name` in a form body.
+    pub fn form_param(&self, name: &str) -> Option<String> {
+        first_of(self.form_pairs(), name)
+    }
+
+    /// Every value of `name` in a form body.
+    pub fn form_params(&self, name: &str) -> Vec<String> {
+        all_of(self.form_pairs(), name)
+    }
+
+    fn form_pairs(&self) -> Vec<(String, String)> {
+        let is_form = match self.content_type() {
+            Some(kind) => kind.to_ascii_lowercase().starts_with("application/x-www-form-urlencoded"),
+            None => false,
+        };
+        if !is_form {
+            return Vec::new();
+        }
+        match std::str::from_utf8(&self.body) {
+            Ok(text) => url::parse_query(text),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// `name` from the query string, or else from a form body.
+    pub fn param(&self, name: &str) -> Option<String> {
+        match self.query_param(name) {
+            Some(value) => Some(value),
+            None => self.form_param(name),
+        }
+    }
+
+    /// `param(name)`, or a 400 that names it.
+    pub fn require_param(&self, name: &str) -> Result<String, HttpError> {
+        match self.param(name) {
+            Some(value) => Ok(value),
+            None => Err(HttpError::bad_request(&format!("missing parameter '{}'", name))),
+        }
+    }
+
+    /// `param(name)` as an integer: `None` if it is missing, and a 400 if it isn't a number.
+    pub fn param_i64(&self, name: &str) -> Result<Option<i64>, HttpError> {
+        match self.param(name) {
+            None => Ok(None),
+            Some(value) => match value.trim().parse::<i64>() {
+                Ok(number) => Ok(Some(number)),
+                Err(_) => Err(HttpError::bad_request(&format!("parameter '{}' is not an integer", name))),
+            },
+        }
+    }
+
+    /// The value of cookie `name` from the `Cookie` header.
+    pub fn cookie(&self, name: &str) -> Option<String> {
+        for header in self.headers.get_all("Cookie") {
+            for part in header.split(';') {
+                let part = part.trim();
+                if let Some(at) = part.find('=') {
+                    if &part[..at] == name {
+                        return Some(part[at + 1..].to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    // The body
+
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    /// The body as text, or a 400 if it isn't UTF-8.
+    pub fn body_text(&self) -> Result<&str, HttpError> {
+        match std::str::from_utf8(&self.body) {
+            Ok(text) => Ok(text),
+            Err(_) => Err(HttpError::bad_request("the body is not UTF-8 text")),
+        }
+    }
+
+    /// The body parsed as JSON, or a 400 that says why it isn't.
+    pub fn body_json(&self) -> Result<Json, HttpError> {
+        match Json::parse(self.body_text()?) {
+            Ok(value) => Ok(value),
+            Err(error) => Err(HttpError::bad_request(&format!("the body is not JSON: {}", error))),
+        }
+    }
+
+    /// The body read as a `T` through its own `FromJson`, or a 400 that says why it can't be.
+    pub fn body_as<T: FromJson>(&self) -> Result<T, HttpError> {
+        match T::from_json(&self.body_json()?) {
+            Ok(value) => Ok(value),
+            Err(error) => Err(HttpError::bad_request(&error.to_string())),
+        }
+    }
+}
+
+fn first_of(pairs: Vec<(String, String)>, name: &str) -> Option<String> {
+    for (key, value) in pairs {
+        if key == name {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn all_of(pairs: Vec<(String, String)>, name: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    for (key, value) in pairs {
+        if key == name {
+            values.push(value);
+        }
+    }
+    values
+}

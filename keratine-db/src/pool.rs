@@ -1,0 +1,247 @@
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::{Connect, Connection, DbError, ErrorKind, Executed, Row, Value};
+
+/// How many connections a pool keeps, and how long a caller waits for one.
+#[derive(Clone, Debug)]
+pub struct PoolConfig {
+    pub max_connections: usize,
+    pub acquire_timeout: Duration,
+}
+
+impl Default for PoolConfig {
+    fn default() -> PoolConfig {
+        PoolConfig { max_connections: 10, acquire_timeout: Duration::from_secs(30) }
+    }
+}
+
+struct Idle {
+    connections: Vec<Box<dyn Connection>>,
+    open: usize,
+}
+
+struct Pool {
+    connector: Box<dyn Connect>,
+    config: PoolConfig,
+    idle: Mutex<Idle>,
+    returned: Condvar,
+}
+
+impl Pool {
+    fn give_back(&self, connection: Option<Box<dyn Connection>>) {
+        let mut idle = self.idle.lock().unwrap();
+        match connection {
+            Some(connection) => idle.connections.push(connection),
+            None => idle.open -= 1,
+        }
+        drop(idle);
+        self.returned.notify_one();
+    }
+}
+
+/// A pool of connections, shared by cloning. This is what an application holds and passes to its services.
+#[derive(Clone)]
+pub struct Database {
+    pool: Arc<Pool>,
+}
+
+impl Database {
+    /// A pool that opens connections through `connector` as callers need them.
+    pub fn new<C: Connect + 'static>(connector: C, config: PoolConfig) -> Database {
+        let pool = Pool {
+            connector: Box::new(connector),
+            config,
+            idle: Mutex::new(Idle { connections: Vec::new(), open: 0 }),
+            returned: Condvar::new(),
+        };
+        Database { pool: Arc::new(pool) }
+    }
+
+    /// A connection for this thread alone, which goes back to the pool when dropped.
+    pub fn connection(&self) -> Result<PooledConnection, DbError> {
+        let deadline = Instant::now() + self.pool.config.acquire_timeout;
+        let mut idle = self.pool.idle.lock().unwrap();
+        loop {
+            if let Some(mut connection) = idle.connections.pop() {
+                drop(idle);
+                if connection.is_alive() {
+                    return Ok(PooledConnection { connection: Some(connection), pool: self.pool.clone(), is_broken: false });
+                }
+                self.pool.give_back(None);
+                idle = self.pool.idle.lock().unwrap();
+                continue;
+            }
+            if idle.open < self.pool.config.max_connections {
+                idle.open += 1;
+                drop(idle);
+                return match self.pool.connector.connect() {
+                    Ok(connection) => Ok(PooledConnection { connection: Some(connection), pool: self.pool.clone(), is_broken: false }),
+                    Err(error) => {
+                        self.pool.give_back(None);
+                        Err(error)
+                    }
+                };
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(DbError::new(ErrorKind::PoolTimeout, "no database connection became free in time"));
+            }
+            idle = self.pool.returned.wait_timeout(idle, deadline - now).unwrap().0;
+        }
+    }
+
+    pub fn execute(&self, sql: &str, params: &[Value]) -> Result<Executed, DbError> {
+        self.connection()?.execute(sql, params)
+    }
+
+    pub fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
+        self.connection()?.query(sql, params)
+    }
+
+    /// The first row, or `None` if there is none.
+    pub fn query_one(&self, sql: &str, params: &[Value]) -> Result<Option<Row>, DbError> {
+        self.connection()?.query_one(sql, params)
+    }
+
+    /// Each row turned into a `T` by `map`.
+    pub fn query_map<T, F>(&self, sql: &str, params: &[Value], map: F) -> Result<Vec<T>, DbError>
+    where
+        F: FnMut(&Row) -> Result<T, DbError>,
+    {
+        self.connection()?.query_map(sql, params, map)
+    }
+
+    pub fn execute_batch(&self, sql: &str) -> Result<(), DbError> {
+        self.connection()?.execute_batch(sql)
+    }
+
+    /// Runs `work` in a transaction on one connection: COMMIT if it returns `Ok`, ROLLBACK if it returns `Err`.
+    ///
+    /// The error type is the caller's, so a handler can return its own errors from inside, as long as a `DbError`
+    /// converts into it.
+    pub fn transaction<T, E, F>(&self, work: F) -> Result<T, E>
+    where
+        E: From<DbError>,
+        F: FnOnce(&mut Transaction) -> Result<T, E>,
+    {
+        let mut connection = self.connection()?;
+        connection.execute_batch("BEGIN")?;
+        let outcome = {
+            let mut transaction = Transaction { connection: &mut connection };
+            work(&mut transaction)
+        };
+        match outcome {
+            Ok(value) => {
+                if let Err(error) = connection.execute_batch("COMMIT") {
+                    // A failed COMMIT may leave the transaction open; don't hand that connection to anyone else.
+                    connection.is_broken = true;
+                    return Err(error.into());
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                if connection.execute_batch("ROLLBACK").is_err() {
+                    connection.is_broken = true;
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+/// A connection borrowed from the pool. A connection error marks it broken, and a broken one is closed instead of
+/// returned.
+pub struct PooledConnection {
+    connection: Option<Box<dyn Connection>>,
+    pool: Arc<Pool>,
+    is_broken: bool,
+}
+
+impl PooledConnection {
+    fn inner(&mut self) -> &mut Box<dyn Connection> {
+        match &mut self.connection {
+            Some(connection) => connection,
+            None => unreachable!("a pooled connection is present until it is dropped"),
+        }
+    }
+
+    fn check<T>(&mut self, result: Result<T, DbError>) -> Result<T, DbError> {
+        if let Err(error) = &result {
+            if error.kind() == ErrorKind::Connection {
+                self.is_broken = true;
+            }
+        }
+        result
+    }
+
+    pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Executed, DbError> {
+        let result = self.inner().execute(sql, params);
+        self.check(result)
+    }
+
+    pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
+        let result = self.inner().query(sql, params);
+        self.check(result)
+    }
+
+    pub fn query_one(&mut self, sql: &str, params: &[Value]) -> Result<Option<Row>, DbError> {
+        let mut rows = self.query(sql, params)?;
+        if rows.is_empty() { Ok(None) } else { Ok(Some(rows.swap_remove(0))) }
+    }
+
+    pub fn query_map<T, F>(&mut self, sql: &str, params: &[Value], mut map: F) -> Result<Vec<T>, DbError>
+    where
+        F: FnMut(&Row) -> Result<T, DbError>,
+    {
+        let rows = self.query(sql, params)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(map(row)?);
+        }
+        Ok(out)
+    }
+
+    pub fn execute_batch(&mut self, sql: &str) -> Result<(), DbError> {
+        let result = self.inner().execute_batch(sql);
+        self.check(result)
+    }
+}
+
+impl Drop for PooledConnection {
+    fn drop(&mut self) {
+        let connection = self.connection.take();
+        if self.is_broken {
+            drop(connection);
+            self.pool.give_back(None);
+        } else {
+            self.pool.give_back(connection);
+        }
+    }
+}
+
+/// The statements of one transaction, which `Database::transaction` commits or rolls back.
+pub struct Transaction<'a> {
+    connection: &'a mut PooledConnection,
+}
+
+impl Transaction<'_> {
+    pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Executed, DbError> {
+        self.connection.execute(sql, params)
+    }
+
+    pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
+        self.connection.query(sql, params)
+    }
+
+    pub fn query_one(&mut self, sql: &str, params: &[Value]) -> Result<Option<Row>, DbError> {
+        self.connection.query_one(sql, params)
+    }
+
+    pub fn query_map<T, F>(&mut self, sql: &str, params: &[Value], map: F) -> Result<Vec<T>, DbError>
+    where
+        F: FnMut(&Row) -> Result<T, DbError>,
+    {
+        self.connection.query_map(sql, params, map)
+    }
+}

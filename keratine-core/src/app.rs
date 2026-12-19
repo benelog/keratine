@@ -1,0 +1,259 @@
+use std::io;
+use std::time::Instant;
+
+use kera_json::Json;
+
+use crate::router::{split_path, Lookup, PathPattern, Router};
+use crate::server::{self, Server, ServerConfig};
+use crate::{HttpError, Method, Request, Response, Status};
+
+/// What a handler returns.
+pub type HandlerResult = Result<Response, HttpError>;
+
+type Before = Box<dyn Fn(&Request) -> Option<Response> + Send + Sync>;
+type After = Box<dyn Fn(&Request, Response) -> Response + Send + Sync>;
+type ErrorPage = Box<dyn Fn(&Request, &HttpError) -> Response + Send + Sync>;
+
+/// The application: routes, filters and settings, built before it starts and fixed after.
+///
+/// `handle` runs one request through it without a network, which is what the server and tests both call. Between
+/// the server's read of a request and a handler there is that one call and the closure it picks.
+pub struct App {
+    router: Router,
+    befores: Vec<(Option<PathPattern>, Before)>,
+    afters: Vec<After>,
+    error_page: Option<ErrorPage>,
+    prefix: String,
+    config: ServerConfig,
+    log_requests: bool,
+}
+
+impl App {
+    pub fn new() -> App {
+        App {
+            router: Router::default(),
+            befores: Vec::new(),
+            afters: Vec::new(),
+            error_page: None,
+            prefix: String::new(),
+            config: ServerConfig::default(),
+            log_requests: false,
+        }
+    }
+
+    /// Registers a handler for `method` and a path pattern such as `/todos/{id}` or `/files/*`.
+    pub fn route<F>(&mut self, method: Method, path: &str, handler: F) -> &mut App
+    where
+        F: Fn(&Request) -> HandlerResult + Send + Sync + 'static,
+    {
+        let full = self.full_path(path);
+        self.router.add(method, &full, Box::new(handler));
+        self
+    }
+
+    pub fn get<F>(&mut self, path: &str, handler: F) -> &mut App
+    where
+        F: Fn(&Request) -> HandlerResult + Send + Sync + 'static,
+    {
+        self.route(Method::Get, path, handler)
+    }
+
+    pub fn post<F>(&mut self, path: &str, handler: F) -> &mut App
+    where
+        F: Fn(&Request) -> HandlerResult + Send + Sync + 'static,
+    {
+        self.route(Method::Post, path, handler)
+    }
+
+    pub fn put<F>(&mut self, path: &str, handler: F) -> &mut App
+    where
+        F: Fn(&Request) -> HandlerResult + Send + Sync + 'static,
+    {
+        self.route(Method::Put, path, handler)
+    }
+
+    pub fn patch<F>(&mut self, path: &str, handler: F) -> &mut App
+    where
+        F: Fn(&Request) -> HandlerResult + Send + Sync + 'static,
+    {
+        self.route(Method::Patch, path, handler)
+    }
+
+    pub fn delete<F>(&mut self, path: &str, handler: F) -> &mut App
+    where
+        F: Fn(&Request) -> HandlerResult + Send + Sync + 'static,
+    {
+        self.route(Method::Delete, path, handler)
+    }
+
+    /// Registers the routes that `routes` adds under `prefix`, as in `app.path("/api", |api| { api.get(..); })`.
+    pub fn path<F: FnOnce(&mut App)>(&mut self, prefix: &str, routes: F) -> &mut App {
+        let outer = self.prefix.clone();
+        self.prefix = self.full_path(prefix);
+        routes(self);
+        self.prefix = outer;
+        self
+    }
+
+    fn full_path(&self, path: &str) -> String {
+        if self.prefix.is_empty() {
+            return path.to_string();
+        }
+        if path == "/" {
+            return self.prefix.clone();
+        }
+        format!("{}{}", self.prefix, path)
+    }
+
+    /// A filter that runs before routing, for every request. A response that it returns is sent in place of the
+    /// handler's, as a login check does.
+    pub fn before<F>(&mut self, filter: F) -> &mut App
+    where
+        F: Fn(&Request) -> Option<Response> + Send + Sync + 'static,
+    {
+        self.befores.push((None, Box::new(filter)));
+        self
+    }
+
+    /// `before`, only for paths that match `path`, such as `/admin/*`.
+    pub fn before_path<F>(&mut self, path: &str, filter: F) -> &mut App
+    where
+        F: Fn(&Request) -> Option<Response> + Send + Sync + 'static,
+    {
+        let full = self.full_path(path);
+        self.befores.push((Some(PathPattern::parse(&full)), Box::new(filter)));
+        self
+    }
+
+    /// A filter that sees every response, an error page's included, and may change it.
+    pub fn after<F>(&mut self, filter: F) -> &mut App
+    where
+        F: Fn(&Request, Response) -> Response + Send + Sync + 'static,
+    {
+        self.afters.push(Box::new(filter));
+        self
+    }
+
+    /// Writes the response for an `HttpError`, in place of the default: JSON for a client that accepts it, and text
+    /// otherwise. A 5xx's message is logged either way.
+    pub fn on_error<F>(&mut self, page: F) -> &mut App
+    where
+        F: Fn(&Request, &HttpError) -> Response + Send + Sync + 'static,
+    {
+        self.error_page = Some(Box::new(page));
+        self
+    }
+
+    /// Logs each request's method, path, status and time to standard error.
+    pub fn log_requests(&mut self) -> &mut App {
+        self.log_requests = true;
+        self
+    }
+
+    pub fn config(&mut self, config: ServerConfig) -> &mut App {
+        self.config = config;
+        self
+    }
+
+    pub fn server_config(&self) -> &ServerConfig {
+        &self.config
+    }
+
+    /// Runs one request through the filters and the router.
+    pub fn handle(&self, request: Request) -> Response {
+        let started = Instant::now();
+        let mut request = request;
+        let mut response = self.dispatch(&mut request);
+        for after in &self.afters {
+            response = after(&request, response);
+        }
+        if self.log_requests {
+            let micros = started.elapsed().as_micros();
+            eprintln!("{} {} {} {}.{:03}ms", request.method(), request.path(), response.status().code(), micros / 1000, micros % 1000);
+        }
+        response
+    }
+
+    fn dispatch(&self, request: &mut Request) -> Response {
+        if !self.befores.is_empty() {
+            let segments = split_path(request.raw_path());
+            for (pattern, filter) in &self.befores {
+                let applies = match pattern {
+                    Some(pattern) => pattern.matches(&segments).is_some(),
+                    None => true,
+                };
+                if applies {
+                    if let Some(response) = filter(request) {
+                        return response;
+                    }
+                }
+            }
+        }
+        let method = request.method();
+        let found = match self.router.find(method, request.raw_path()) {
+            Lookup::Found(handler, params) => Some((handler, params)),
+            Lookup::WrongMethod(allowed) => {
+                let mut names = String::new();
+                for (i, allowed_method) in allowed.iter().enumerate() {
+                    if i > 0 {
+                        names.push_str(", ");
+                    }
+                    names.push_str(allowed_method.as_str());
+                }
+                if method == Method::Options {
+                    return Response::no_content().with_header("Allow", &names);
+                }
+                let error = HttpError::new(Status::METHOD_NOT_ALLOWED, &format!("{} is not allowed here", method));
+                return self.error_response(request, &error).with_header("Allow", &names);
+            }
+            Lookup::Missing => None,
+        };
+        match found {
+            Some((handler, params)) => {
+                request.set_path_params(params);
+                match handler(request) {
+                    Ok(response) => response,
+                    Err(error) => self.error_response(request, &error),
+                }
+            }
+            None => {
+                let error = HttpError::not_found(&format!("no route for {}", request.path()));
+                self.error_response(request, &error)
+            }
+        }
+    }
+
+    fn error_response(&self, request: &Request, error: &HttpError) -> Response {
+        let status = error.status();
+        if status.is_server_error() {
+            eprintln!("keratine: {} {} failed with {}: {}", request.method(), request.path(), status.code(), error.message());
+        }
+        if let Some(page) = &self.error_page {
+            return page(request, error);
+        }
+        // A 5xx's message is for the log, and may hold details that the client shouldn't see.
+        let shown = if status.is_server_error() { status.reason().to_string() } else { error.message().to_string() };
+        let response = if request.accepts_json() {
+            Response::json_value(&Json::object().with("status", status.code() as i64).with("error", shown))
+        } else {
+            Response::text(shown)
+        };
+        response.with_status(status)
+    }
+
+    /// Serves the app on every interface at `port`; port 0 picks a free one, which `Server::port` tells.
+    pub fn start(self, port: u16) -> io::Result<Server> {
+        server::start(self, &format!("0.0.0.0:{}", port))
+    }
+
+    /// Serves the app at `address`, such as `127.0.0.1:8080`.
+    pub fn start_at(self, address: &str) -> io::Result<Server> {
+        server::start(self, address)
+    }
+}
+
+impl Default for App {
+    fn default() -> App {
+        App::new()
+    }
+}

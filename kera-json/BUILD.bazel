@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# A JSON value, a parser and a writer. It needs nothing but std, so any Rattle program can take it alone.
+rattle_library(
+    name = "kera_json",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "kera_json_test",
+    size = "small",
+    crate = ":kera_json",
+)

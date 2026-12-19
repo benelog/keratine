@@ -1,0 +1,39 @@
+//! Keratine: a web framework written in Rattle.
+//!
+//! A handler is a function from a `&Request` to a `Result<Response, HttpError>`, registered as a closure or a function
+//! name. Nothing is scanned or looked up by name at run time: what runs is what the code registers.
+//!
+//! ```ignore
+//! let mut app = App::new();
+//! app.get("/hello/{name}", |req: &Request| Ok(Response::text(format!("Hello, {}", req.path_param("name")?))));
+//! app.start(8080)?.join();
+//! ```
+//!
+//! A panic in Rattle aborts the whole process, since nothing unwinds. So every method that can fail on a request's
+//! input returns a `Result` instead of panicking, and a handler passes failures on with `?`.
+
+mod app;
+mod date;
+mod error;
+mod headers;
+mod method;
+mod request;
+mod response;
+mod router;
+mod server;
+mod status;
+mod url;
+
+pub use app::{App, HandlerResult};
+pub use error::HttpError;
+pub use headers::Headers;
+pub use kera_json::{FromJson, Json, JsonError, ToJson};
+pub use method::Method;
+pub use request::Request;
+pub use response::{Cookie, Response, SameSite};
+pub use server::{Server, ServerConfig};
+pub use status::Status;
+pub use url::{percent_decode, percent_encode, parse_query};
+
+#[cfg(test)]
+mod tests;

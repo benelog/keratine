@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# What every driver shares: values, rows, errors, the Connection trait, a pool and transactions.
+# It knows no database; keratine_sqlite and keratine_mysql implement Connection.
+rattle_library(
+    name = "keratine_db",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "keratine_db_test",
+    size = "small",
+    crate = ":keratine_db",
+)

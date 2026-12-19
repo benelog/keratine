@@ -1,0 +1,28 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+# A todo list with a JSON API and one page, on SQLite by default or MySQL with --mysql URL.
+# SQLite is C, so the program names the C library in cc_deps and isn't proved until the driver's calls are listed
+# as axioms.
+rattle_binary(
+    name = "todo",
+    cc_deps = ["//keratine-sqlite:sqlite_shim"],
+    foreign_stack = 1048576,
+    proved = False,
+    test_deps = ["//keratine-test:keratine_test"],
+    deps = [
+        "//kera-json:kera_json",
+        "//keratine-core:keratine",
+        "//keratine-db:keratine_db",
+        "//keratine-mysql:keratine_mysql",
+        "//keratine-sqlite:keratine_sqlite",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "todo_test",
+    size = "small",
+    cc_deps = ["//keratine-sqlite:sqlite_shim"],
+    crate = ":todo",
+    proved = False,
+)

@@ -1,0 +1,199 @@
+use std::io::{Read, Write};
+use std::net::TcpStream;
+
+use crate::date::http_date;
+use crate::*;
+
+fn hello_app() -> App {
+    let mut app = App::new();
+    app.get("/hello/{name}", |req: &Request| Ok(Response::text(format!("Hello, {}", req.path_param("name")?))));
+    app.get("/todos/{id}", |req: &Request| Ok(Response::text(format!("todo {}", req.path_param_i64("id")?))));
+    app.get("/todos/new", |_: &Request| Ok(Response::text("form")));
+    app.post("/todos", |req: &Request| {
+        let body = req.body_json()?;
+        let title = body.str_field("title").map_err(|e| HttpError::bad_request(e.message()))?;
+        Ok(Response::json_value(&Json::object().with("title", title)).with_status(Status::CREATED))
+    });
+    app.get("/files/*", |req: &Request| Ok(Response::text(req.path_param("*")?.to_string())));
+    app.get("/search", |req: &Request| {
+        let page = req.param_i64("page")?.unwrap_or(1);
+        Ok(Response::text(format!("{} {}", req.require_param("q")?, page)))
+    });
+    app.get("/boom", |_: &Request| Err(HttpError::internal("secret detail")));
+    app
+}
+
+fn get(app: &App, target: &str) -> Response {
+    app.handle(Request::new(Method::Get, target))
+}
+
+#[test]
+fn routes_with_path_parameters() {
+    let app = hello_app();
+    let response = get(&app, "/hello/silk%20road");
+    assert_eq!(response.status(), Status::OK);
+    assert_eq!(response.body_text(), "Hello, silk road");
+    assert_eq!(response.header("content-type"), Some("text/plain; charset=utf-8"));
+}
+
+#[test]
+fn a_literal_segment_beats_a_parameter() {
+    let app = hello_app();
+    assert_eq!(get(&app, "/todos/new").body_text(), "form");
+    assert_eq!(get(&app, "/todos/7").body_text(), "todo 7");
+    assert_eq!(get(&app, "/todos/x").status(), Status::NOT_FOUND);
+}
+
+#[test]
+fn a_wildcard_takes_the_rest() {
+    let app = hello_app();
+    assert_eq!(get(&app, "/files/a/b.txt").body_text(), "a/b.txt");
+    assert_eq!(get(&app, "/files").status(), Status::NOT_FOUND);
+}
+
+#[test]
+fn missing_routes_and_methods() {
+    let app = hello_app();
+    assert_eq!(get(&app, "/nothing").status(), Status::NOT_FOUND);
+    let response = app.handle(Request::new(Method::Delete, "/todos/1"));
+    assert_eq!(response.status(), Status::METHOD_NOT_ALLOWED);
+    assert_eq!(response.header("Allow"), Some("GET, HEAD"));
+    let options = app.handle(Request::new(Method::Options, "/todos"));
+    assert_eq!(options.status(), Status::NO_CONTENT);
+    assert_eq!(options.header("Allow"), Some("POST"));
+}
+
+#[test]
+fn head_falls_back_to_get() {
+    let app = hello_app();
+    let response = app.handle(Request::new(Method::Head, "/hello/x"));
+    assert_eq!(response.status(), Status::OK);
+}
+
+#[test]
+fn json_bodies_in_and_out() {
+    let app = hello_app();
+    let request = Request::new(Method::Post, "/todos").with_json(&Json::object().with("title", "write"));
+    let response = app.handle(request);
+    assert_eq!(response.status(), Status::CREATED);
+    assert_eq!(response.body_text(), r#"{"title":"write"}"#);
+
+    let broken = app.handle(Request::new(Method::Post, "/todos").with_body("{oops"));
+    assert_eq!(broken.status(), Status::BAD_REQUEST);
+    assert!(broken.body_text().starts_with("the body is not JSON"));
+}
+
+#[test]
+fn parameters_from_query_and_form() {
+    let app = hello_app();
+    assert_eq!(get(&app, "/search?q=a+b&page=3").body_text(), "a b 3");
+    assert_eq!(get(&app, "/search?q=x").body_text(), "x 1");
+    assert_eq!(get(&app, "/search").status(), Status::BAD_REQUEST);
+    assert_eq!(get(&app, "/search?q=x&page=two").status(), Status::BAD_REQUEST);
+    let form = Request::new(Method::Get, "/search").with_form(&[("q", "from form")]);
+    assert_eq!(app.handle(form).body_text(), "from form 1");
+}
+
+#[test]
+fn server_errors_hide_their_message() {
+    let app = hello_app();
+    let response = get(&app, "/boom");
+    assert_eq!(response.status(), Status::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.body_text(), "Internal Server Error");
+    let json = app.handle(Request::new(Method::Get, "/nothing").with_header("Accept", "application/json"));
+    assert_eq!(json.body_text(), r#"{"status":404,"error":"no route for /nothing"}"#);
+}
+
+#[test]
+fn filters_run_around_handlers() {
+    let mut app = hello_app();
+    app.before_path("/todos/*", |req: &Request| {
+        if req.header("Authorization").is_none() { Some(Response::text("login first").with_status(Status::UNAUTHORIZED)) } else { None }
+    });
+    app.after(|_: &Request, response: Response| response.with_header("X-Frame-Options", "DENY"));
+    let refused = get(&app, "/todos/1");
+    assert_eq!(refused.status(), Status::UNAUTHORIZED);
+    assert_eq!(refused.header("X-Frame-Options"), Some("DENY"));
+    let allowed = app.handle(Request::new(Method::Get, "/todos/1").with_header("Authorization", "yes"));
+    assert_eq!(allowed.body_text(), "todo 1");
+    assert_eq!(get(&app, "/hello/a").status(), Status::OK);
+}
+
+#[test]
+fn groups_prefix_their_routes() {
+    let mut app = App::new();
+    app.path("/api", |api| {
+        api.get("/", |_: &Request| Ok(Response::text("root")));
+        api.path("/v1", |v1| {
+            v1.get("/ping", |_: &Request| Ok(Response::text("pong")));
+        });
+    });
+    assert_eq!(get(&app, "/api").body_text(), "root");
+    assert_eq!(get(&app, "/api/v1/ping").body_text(), "pong");
+}
+
+#[test]
+fn cookies() {
+    let request = Request::new(Method::Get, "/").with_header("Cookie", "a=1; session=xyz");
+    assert_eq!(request.cookie("session"), Some("xyz".to_string()));
+    let response = Response::text("").with_cookie(&Cookie::new("session", "abc").max_age(60));
+    assert_eq!(response.header("Set-Cookie"), Some("session=abc; Path=/; Max-Age=60; HttpOnly; SameSite=Lax"));
+}
+
+#[test]
+fn http_dates() {
+    assert_eq!(http_date(784111777), "Sun, 06 Nov 1994 08:49:37 GMT");
+    assert_eq!(http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+    assert_eq!(http_date(1_709_251_200), "Fri, 01 Mar 2024 00:00:00 GMT");
+}
+
+#[test]
+fn percent_coding() {
+    assert_eq!(percent_decode("a%20b+c", true), Some("a b c".to_string()));
+    assert_eq!(percent_decode("a+b", false), Some("a+b".to_string()));
+    assert_eq!(percent_decode("%e2%82%ac", false), Some("\u{20ac}".to_string()));
+    assert_eq!(percent_decode("%zz", false), None);
+    assert_eq!(percent_decode("%2", false), None);
+    assert_eq!(percent_encode("a b/é"), "a%20b%2F%C3%A9");
+}
+
+/// Sends raw bytes to a running server and reads until it closes the connection.
+fn exchange(port: u16, raw: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.write_all(raw.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).unwrap();
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[test]
+fn serves_over_the_network() {
+    let mut app = hello_app();
+    app.config(ServerConfig { workers: 2, ..ServerConfig::default() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let port = server.port();
+
+    // Two requests on one connection, the second asking to close it.
+    let reply = exchange(port, "GET /hello/a HTTP/1.1\r\nHost: x\r\n\r\nGET /hello/b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{}", reply);
+    assert!(reply.contains("Hello, a") && reply.contains("Hello, b"), "{}", reply);
+    assert!(reply.contains("Connection: close\r\n"));
+
+    let chunked = exchange(port, "POST /todos HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\n{\"titl\r\n9\r\ne\":\"cut\"}\r\n0\r\n\r\n");
+    assert!(chunked.starts_with("HTTP/1.1 201 Created\r\n"), "{}", chunked);
+    assert!(chunked.ends_with("{\"title\":\"cut\"}"), "{}", chunked);
+
+    let head = exchange(port, "HEAD /hello/a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    assert!(head.contains("Content-Length: 8\r\n") && head.ends_with("\r\n\r\n"), "{}", head);
+
+    let smuggled = exchange(port, "POST /todos HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    assert!(smuggled.starts_with("HTTP/1.1 400 "), "{}", smuggled);
+
+    let no_host = exchange(port, "GET /hello/a HTTP/1.1\r\n\r\n");
+    assert!(no_host.starts_with("HTTP/1.1 400 "), "{}", no_host);
+
+    let old = exchange(port, "GET /hello/a HTTP/1.0\r\n\r\n");
+    assert!(old.starts_with("HTTP/1.1 200 OK\r\n") && old.contains("Connection: close"), "{}", old);
+
+    server.stop();
+}

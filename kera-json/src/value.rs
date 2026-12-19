@@ -1,0 +1,307 @@
+use std::fmt;
+
+use crate::{parse, write, JsonError};
+
+/// A JSON value. An object keeps its fields in order, as a list of pairs.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    /// A number written without a fraction or an exponent that fits in an `i64`.
+    Int(i64),
+    /// Any other number.
+    Float(f64),
+    Str(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    /// Parses one JSON value, with nothing but whitespace around it.
+    pub fn parse(text: &str) -> Result<Json, JsonError> {
+        parse::parse(text)
+    }
+
+    /// An empty object, to fill with `with`.
+    pub fn object() -> Json {
+        Json::Object(Vec::new())
+    }
+
+    /// An empty array, to fill with `with_item`.
+    pub fn array() -> Json {
+        Json::Array(Vec::new())
+    }
+
+    /// This object with `key` set to `value`, replacing an earlier field of that name.
+    /// On anything but an object, it returns the value unchanged.
+    pub fn with<V: Into<Json>>(mut self, key: &str, value: V) -> Json {
+        self.insert(key, value);
+        self
+    }
+
+    /// This array with `value` appended. On anything but an array, it returns the value unchanged.
+    pub fn with_item<V: Into<Json>>(mut self, value: V) -> Json {
+        self.push(value);
+        self
+    }
+
+    /// Sets `key` to `value` in an object; returns false, changing nothing, on anything else.
+    pub fn insert<V: Into<Json>>(&mut self, key: &str, value: V) -> bool {
+        match self {
+            Json::Object(fields) => {
+                let value = value.into();
+                for field in fields.iter_mut() {
+                    if field.0 == key {
+                        field.1 = value;
+                        return true;
+                    }
+                }
+                fields.push((key.to_string(), value));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Appends to an array; returns false, changing nothing, on anything else.
+    pub fn push<V: Into<Json>>(&mut self, value: V) -> bool {
+        match self {
+            Json::Array(items) => {
+                items.push(value.into());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The field `key` of an object. If the text repeated the key, the last one wins, as in JavaScript.
+    pub fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Object(fields) => {
+                let mut i = fields.len();
+                while i > 0 {
+                    i -= 1;
+                    if fields[i].0 == key {
+                        return Some(&fields[i].1);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Element `index` of an array.
+    pub fn at(&self, index: usize) -> Option<&Json> {
+        match self {
+            Json::Array(items) => items.get(index),
+            _ => None,
+        }
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self, Json::Null)
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Json::Int(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// The number as an `f64`, an `Int` included.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::Int(value) => Some(*value as f64),
+            Json::Float(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&Vec<Json>> {
+        match self {
+            Json::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    pub fn as_object(&self) -> Option<&Vec<(String, Json)>> {
+        match self {
+            Json::Object(fields) => Some(fields),
+            _ => None,
+        }
+    }
+
+    /// The field `key`, or an error that names it.
+    pub fn field(&self, key: &str) -> Result<&Json, JsonError> {
+        match self.get(key) {
+            Some(value) => Ok(value),
+            None => Err(JsonError::new(&format!("missing field '{}'", key))),
+        }
+    }
+
+    pub fn str_field(&self, key: &str) -> Result<String, JsonError> {
+        match self.field(key)?.as_str() {
+            Some(value) => Ok(value.to_string()),
+            None => Err(JsonError::new(&format!("field '{}' is not a string", key))),
+        }
+    }
+
+    pub fn i64_field(&self, key: &str) -> Result<i64, JsonError> {
+        match self.field(key)?.as_i64() {
+            Some(value) => Ok(value),
+            None => Err(JsonError::new(&format!("field '{}' is not an integer", key))),
+        }
+    }
+
+    pub fn f64_field(&self, key: &str) -> Result<f64, JsonError> {
+        match self.field(key)?.as_f64() {
+            Some(value) => Ok(value),
+            None => Err(JsonError::new(&format!("field '{}' is not a number", key))),
+        }
+    }
+
+    pub fn bool_field(&self, key: &str) -> Result<bool, JsonError> {
+        match self.field(key)?.as_bool() {
+            Some(value) => Ok(value),
+            None => Err(JsonError::new(&format!("field '{}' is not a boolean", key))),
+        }
+    }
+
+    /// A string field that may be missing or null.
+    pub fn opt_str_field(&self, key: &str) -> Result<Option<String>, JsonError> {
+        match self.get(key) {
+            None | Some(Json::Null) => Ok(None),
+            Some(Json::Str(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(JsonError::new(&format!("field '{}' is not a string", key))),
+        }
+    }
+
+    /// An integer field that may be missing or null.
+    pub fn opt_i64_field(&self, key: &str) -> Result<Option<i64>, JsonError> {
+        match self.get(key) {
+            None | Some(Json::Null) => Ok(None),
+            Some(Json::Int(value)) => Ok(Some(*value)),
+            Some(_) => Err(JsonError::new(&format!("field '{}' is not an integer", key))),
+        }
+    }
+
+    /// A boolean field that may be missing or null.
+    pub fn opt_bool_field(&self, key: &str) -> Result<Option<bool>, JsonError> {
+        match self.get(key) {
+            None | Some(Json::Null) => Ok(None),
+            Some(Json::Bool(value)) => Ok(Some(*value)),
+            Some(_) => Err(JsonError::new(&format!("field '{}' is not a boolean", key))),
+        }
+    }
+
+    /// Compact JSON text. `to_string()` gives the same.
+    pub fn to_compact(&self) -> String {
+        let mut out = String::new();
+        write::write(self, &mut out, None, 0);
+        out
+    }
+
+    /// JSON text indented by two spaces a level.
+    pub fn to_pretty(&self) -> String {
+        let mut out = String::new();
+        write::write(self, &mut out, Some(2), 0);
+        out
+    }
+}
+
+impl fmt::Display for Json {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_compact())
+    }
+}
+
+impl From<bool> for Json {
+    fn from(value: bool) -> Json {
+        Json::Bool(value)
+    }
+}
+
+impl From<i64> for Json {
+    fn from(value: i64) -> Json {
+        Json::Int(value)
+    }
+}
+
+impl From<i32> for Json {
+    fn from(value: i32) -> Json {
+        Json::Int(value as i64)
+    }
+}
+
+impl From<u32> for Json {
+    fn from(value: u32) -> Json {
+        Json::Int(value as i64)
+    }
+}
+
+impl From<u64> for Json {
+    fn from(value: u64) -> Json {
+        if value <= i64::MAX as u64 { Json::Int(value as i64) } else { Json::Float(value as f64) }
+    }
+}
+
+impl From<usize> for Json {
+    fn from(value: usize) -> Json {
+        Json::from(value as u64)
+    }
+}
+
+impl From<f64> for Json {
+    fn from(value: f64) -> Json {
+        Json::Float(value)
+    }
+}
+
+impl From<&str> for Json {
+    fn from(value: &str) -> Json {
+        Json::Str(value.to_string())
+    }
+}
+
+impl From<String> for Json {
+    fn from(value: String) -> Json {
+        Json::Str(value)
+    }
+}
+
+impl From<&String> for Json {
+    fn from(value: &String) -> Json {
+        Json::Str(value.clone())
+    }
+}
+
+impl From<Vec<Json>> for Json {
+    fn from(items: Vec<Json>) -> Json {
+        Json::Array(items)
+    }
+}
+
+impl<T: Into<Json>> From<Option<T>> for Json {
+    fn from(value: Option<T>) -> Json {
+        match value {
+            Some(value) => value.into(),
+            None => Json::Null,
+        }
+    }
+}

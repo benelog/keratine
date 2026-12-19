@@ -1,0 +1,18 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "sqlite",
+    srcs = ["sqlite3.c"],
+    hdrs = ["sqlite3.h"],
+    copts = ["-O2", "-w"],
+    defines = [
+        "SQLITE_THREADSAFE=1",
+        "SQLITE_DQS=0",
+        "SQLITE_DEFAULT_MEMSTATUS=0",
+        "SQLITE_OMIT_LOAD_EXTENSION",
+        "SQLITE_OMIT_DEPRECATED",
+    ],
+    includes = ["."],
+    linkopts = ["-lpthread", "-lm"],
+    visibility = ["//visibility:public"],
+)

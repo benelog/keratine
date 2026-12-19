@@ -1,0 +1,27 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+# The C side: a thin layer over SQLite's API, so that Rattle passes only integers and slices.
+cc_library(
+    name = "sqlite_shim",
+    srcs = ["c/keratine_sqlite.c"],
+    visibility = ["//visibility:public"],
+    deps = ["@sqlite"],
+)
+
+# A keratine_db driver for SQLite. A program that uses it names :sqlite_shim in its cc_deps.
+rattle_library(
+    name = "keratine_sqlite",
+    cc_deps = [":sqlite_shim"],
+    deps = [
+        "//keratine-db:keratine_db",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "keratine_sqlite_test",
+    size = "small",
+    crate = ":keratine_sqlite",
+    proved = False,
+)

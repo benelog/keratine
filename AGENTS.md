@@ -1,0 +1,45 @@
+# Keratine
+
+Keratine is a web framework written in Rattle, after Spider Silk's design.
+Rattle is a Rust-like language whose compiler proves memory safety, and functional contracts where they are written.
+
+## Writing Rattle
+
+- **Read Rattle's own skill before writing a contract or a proof.**
+  It is `skills/rattle/SKILL.md` in the Rattle repository, which `user.bazelrc` points at.
+- **Code starts in the Rust dialect, as `.rs` files.**
+  The dialect checks overflow and bounds at run time, and Rattle still proves the code memory safe without contracts.
+  A module moves to `.rt` with contracts when its behaviour is worth proving, such as the HTTP parser.
+- **A panic aborts the process.**
+  Rattle has no unwinding, so a panic in one handler kills the server and every request in flight.
+  A method that can fail on a request's input returns a `Result`, and `assert!` is only for bugs found at startup, such as a malformed route pattern.
+
+## Design Principles
+
+- **keratine-core covers the web tier only.**
+  Routing, requests, responses, filters and the HTTP server are its territory.
+  It never depends on keratine-db, and keratine-db never depends on it.
+- **`kera-*` crates stand alone.**
+  `kera-json`, `kera-sha` and `kera-rsa` depend on nothing but Rattle's std (and each other), so a program that is not a Keratine one can take any of them.
+  Code that is general, such as a hash or a cipher, goes into one of them or a new `kera-*` crate, not into a driver.
+- **A module names what it is tied to.**
+  `keratine-sqlite` and `keratine-mysql` implement `keratine_db::Connection`; the core of keratine-db knows no database.
+- **No reflection and no lookup by name at run time.**
+  A handler is a closure or a function registered in code, and a type converts to JSON or from a row by code that it writes.
+- **Foreign code is the exception, and it is named.**
+  Only `keratine-sqlite` calls C, through `c/keratine_sqlite.c`, which passes handles as integers and text as slices, so the Rattle side holds no raw pointer.
+  A new dependency on C needs a reason in `notes/decisions.md`.
+- **There is no DI container.**
+  An application builds its object graph by calling constructors, as `example-todo` does in `main.rs`.
+
+## Building
+
+- `bazel test //...` builds, proves and tests everything that has no foreign code.
+- `bazel run //example-todo:todo` serves the example on port 8080.
+- `bazel run //keratine-mysql:live_check -- mysql://kera:kerapw@127.0.0.1:3307/keratine?allow_public_key_retrieval=true` checks the MySQL driver against a live server.
+
+## Documentation
+
+- **Markdown is one sentence per line.**
+  A line ends where a sentence ends, however long it runs, so a diff shows the sentence that changed.
+- `notes/decisions.md` keeps the reasoning behind each piece and what was rejected.
