@@ -20,7 +20,7 @@ A rattlesnake's rattle is made of keratin, segment by segment.
 * **A database layer of its own.**
   SQLite comes linked from source, and the MySQL driver speaks MySQL's protocol in Rattle, with no C client library, over TLS 1.3 if asked.
 * **Standalone pieces.**
-  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH and ECDSA P-256 (`kera-ecc`), X.509 certificates (`kera-x509`) and a TLS 1.3 client (`kera-tls`) depend on nothing but std and each other, so any Rattle program can take them alone.
+  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH and ECDSA P-256 (`kera-ecc`), X.509 certificates (`kera-x509`), a TLS 1.3 client (`kera-tls`) and a wipe for secrets (`kera-wipe`) depend on nothing but std and each other, so any Rattle program can take them alone.
 
 ## Modules
 
@@ -38,6 +38,7 @@ A rattlesnake's rattle is made of keratin, segment by segment.
 | `kera-ecc` | `kera_ecc` | X25519 and P-256 ECDH key exchange, and ECDSA P-256 signature verification |
 | `kera-x509` | `kera_x509` | X.509 certificates: DER parsing, chains to trust anchors from a PEM bundle, validity and host names |
 | `kera-tls` | `kera_tls` | A TLS 1.3 client over any `Read + Write` |
+| `kera-wipe` | `kera_wipe` | Overwrites secrets with zeros, in calls that the optimizer keeps |
 | `example-todo` | | A todo list with a JSON API, on SQLite or MySQL |
 
 ## Requirements
@@ -164,7 +165,7 @@ Every crate builds, and every test passes, with the compiler bootstrapped from R
 
 | What | Verdict |
 |---|---|
-| `kera-json`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-x509`, `kera-tls`, `keratine-core`, `keratine-db`, `keratine-mysql`, `keratine-sqlite`, `keratine-test` | Proved memory safe, every module, with their tests |
+| `kera-json`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-x509`, `kera-tls`, `kera-wipe`, `keratine-core`, `keratine-db`, `keratine-mysql`, `keratine-sqlite`, `keratine-test` | Proved memory safe, every module, with their tests |
 | `keratine-mysql`'s and `kera-tls`'s `live_check` | Executables with an unconditional verdict |
 | `example-todo`, and `keratine-sqlite`'s tests | An executable with a verdict that assumes `keratine_sqlite`'s C functions as axioms |
 
@@ -177,6 +178,7 @@ The prover doesn't check that; the code does, by construction, and a reader can 
 The verdict also trusts SQLite and the shim in `keratine-sqlite/c/`, the backend, the link and libc, and `bazel build //example-todo:todo` writes the full list to `bazel-bin/example-todo/todo.verdict.axioms`.
 
 `keratine-core`'s HTTP framing, head parser, response heads and percent-encoding are plain Rattle with functional contracts, which the build proves.
+The crypto crates' constant time, and that their secrets are wiped, are checked by reading their machine code, which `tools/constant-time.sh` lists (`tools/README.md`).
 "What is proved about HTTP" in `notes/decisions.md` lists each claim and what it assumes.
 The rest of Keratine is proved memory safe, with no functional contract.
 The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, in plain TCP and over TLS 1.3, also with `require_secure_transport=ON`, and the example serves its API on SQLite and on MySQL.

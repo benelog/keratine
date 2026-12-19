@@ -10,7 +10,7 @@ use crate::cipher::{CipherSuite, Protection};
 use crate::codec::{handshake_message, put_extension, put_u16, put_u24, put_vec16, put_vec8, Reader};
 use crate::error::*;
 use crate::record::{Records, ALERT, APPLICATION_DATA, CHANGE_CIPHER_SPEC, HANDSHAKE};
-use crate::schedule::{derive_secret, finished_data, Hash, Schedule};
+use crate::schedule::{derive_secret, finished_data, Hash, Schedule, Secret};
 use crate::TlsConfig;
 
 const CLIENT_HELLO: u8 = 1;
@@ -70,6 +70,14 @@ fn random_bytes(out: &mut [u8]) -> Result<(), TlsError> {
     source.read_exact(out).map_err(|_| TlsError::internal("cannot read /dev/urandom"))
 }
 
+/// The scalars are wiped when the handshake is over.
+impl Drop for ClientSecrets {
+    fn drop(&mut self) {
+        kera_wipe::wipe(&mut self.key_share_secret);
+        kera_wipe::wipe(&mut self.p256_secret);
+    }
+}
+
 impl ClientSecrets {
     pub(crate) fn generate() -> Result<ClientSecrets, TlsError> {
         let mut random = [0u8; 32];
@@ -83,9 +91,14 @@ impl ClientSecrets {
         for _ in 0..8 {
             random_bytes(&mut p256_secret)?;
             if kera_ecc::p256_public_key(&p256_secret).is_ok() {
-                return Ok(ClientSecrets { random, session_id, key_share_secret, p256_secret, hellos: Vec::new() });
+                let secrets = ClientSecrets { random, session_id, key_share_secret, p256_secret, hellos: Vec::new() };
+                kera_wipe::wipe(&mut key_share_secret);
+                kera_wipe::wipe(&mut p256_secret);
+                return Ok(secrets);
             }
         }
+        kera_wipe::wipe(&mut key_share_secret);
+        kera_wipe::wipe(&mut p256_secret);
         Err(TlsError::internal("the kernel's random numbers gave no P-256 scalar"))
     }
 }
@@ -93,8 +106,8 @@ impl ClientSecrets {
 /// What a finished handshake leaves for the record layer.
 pub(crate) struct Established {
     pub(crate) suite: CipherSuite,
-    pub(crate) client_secret: Vec<u8>,
-    pub(crate) server_secret: Vec<u8>,
+    pub(crate) client_secret: Secret,
+    pub(crate) server_secret: Secret,
     pub(crate) certificates: Vec<Certificate>,
 }
 
@@ -380,31 +393,36 @@ impl<'a> Client<'a> {
     }
 
     /// The shared secret with the server's share.
-    fn shared_secret(&self, share: &[u8]) -> Result<Vec<u8>, TlsError> {
+    fn shared_secret(&self, share: &[u8]) -> Result<Secret, TlsError> {
         if self.group == SECP256R1 {
             let peer = kera_ecc::P256PublicKey::from_sec1(share).map_err(bad_share)?;
-            return Ok(kera_ecc::p256_shared_secret(&self.secrets.p256_secret, &peer).map_err(bad_share)?.to_vec());
+            let mut shared = kera_ecc::p256_shared_secret(&self.secrets.p256_secret, &peer).map_err(bad_share)?;
+            let secret = Secret::new(shared.to_vec());
+            kera_wipe::wipe(&mut shared);
+            return Ok(secret);
         }
         if share.len() != 32 {
             return Err(TlsError::protocol(ILLEGAL_PARAMETER, "the server's X25519 share is not 32 bytes"));
         }
         let mut peer = [0u8; 32];
         peer.copy_from_slice(share);
-        let shared = kera_ecc::x25519_shared_secret(&self.secrets.key_share_secret, &peer).map_err(bad_share)?;
-        Ok(shared.to_vec())
+        let mut shared = kera_ecc::x25519_shared_secret(&self.secrets.key_share_secret, &peer).map_err(bad_share)?;
+        let secret = Secret::new(shared.to_vec());
+        kera_wipe::wipe(&mut shared);
+        Ok(secret)
     }
 
     /// (EC)DHE with the server's share, the handshake secrets, and protection of what the server sends next.
     fn key_exchange<S: Read + Write>(&mut self, records: &mut Records<S>, hello: &ServerHello) -> Result<Schedule, TlsError> {
         let shared = self.shared_secret(&hello.share)?;
-        let schedule = Schedule::handshake(self.hash, &shared, &self.transcript_hash())?;
+        let schedule = Schedule::handshake(self.hash, shared.bytes(), &self.transcript_hash())?;
         if records.has_partial_handshake() {
             return Err(TlsError::protocol(UNEXPECTED_MESSAGE, "a handshake message spans the change of keys"));
         }
-        records.read = Some(Protection::new(hello.suite, &schedule.server_handshake)?);
+        records.read = Some(Protection::new(hello.suite, schedule.server_handshake.bytes())?);
         // From here the client's records, an alert or its Finished, are under its handshake key; ChangeCipherSpec
         // alone goes unprotected.
-        records.write = Some(Protection::new(hello.suite, &schedule.client_handshake)?);
+        records.write = Some(Protection::new(hello.suite, schedule.client_handshake.bytes())?);
         Ok(schedule)
     }
 
@@ -479,7 +497,7 @@ impl<'a> Client<'a> {
     fn read_server_finished<S: Read + Write>(&mut self, records: &mut Records<S>, schedule: &Schedule) -> Result<(), TlsError> {
         let message = next_message(records)?;
         let verify_data = body_of(&message, FINISHED, "the server sent no Finished")?;
-        let expected = finished_data(self.hash, &schedule.server_handshake, &self.transcript_hash())?;
+        let expected = finished_data(self.hash, schedule.server_handshake.bytes(), &self.transcript_hash())?;
         if !kera_aead::equal_in_constant_time(verify_data, &expected) {
             return Err(TlsError::protocol(DECRYPT_ERROR, "the server's Finished is wrong"));
         }
@@ -502,9 +520,9 @@ impl<'a> Client<'a> {
     ) -> Result<Established, TlsError> {
         let master = schedule.master()?;
         let hello_to_server_finished = self.transcript_hash();
-        let client_secret = derive_secret(self.hash, &master, b"c ap traffic", &hello_to_server_finished)?;
-        let server_secret = derive_secret(self.hash, &master, b"s ap traffic", &hello_to_server_finished)?;
-        records.read = Some(Protection::new(suite, &server_secret)?);
+        let client_secret = Secret::new(derive_secret(self.hash, master.bytes(), b"c ap traffic", &hello_to_server_finished)?);
+        let server_secret = Secret::new(derive_secret(self.hash, master.bytes(), b"s ap traffic", &hello_to_server_finished)?);
+        records.read = Some(Protection::new(suite, server_secret.bytes())?);
 
         self.send_change_cipher_spec(records)?;
         let mut flight = Vec::new();
@@ -517,12 +535,12 @@ impl<'a> Client<'a> {
             self.transcript.extend_from_slice(&message);
             flight.extend_from_slice(&message);
         }
-        let verify_data = finished_data(self.hash, &schedule.client_handshake, &self.transcript_hash())?;
+        let verify_data = finished_data(self.hash, schedule.client_handshake.bytes(), &self.transcript_hash())?;
         let finished = handshake_message(FINISHED, &verify_data);
         self.transcript.extend_from_slice(&finished);
         flight.extend_from_slice(&finished);
         records.write_records(HANDSHAKE, &flight)?;
-        records.write = Some(Protection::new(suite, &client_secret)?);
+        records.write = Some(Protection::new(suite, client_secret.bytes())?);
         Ok(Established { suite, client_secret, server_secret, certificates })
     }
 }

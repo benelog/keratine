@@ -9,6 +9,7 @@ rattle_library(
         "//kera-ecc:kera_ecc",
         "//kera-rsa:kera_rsa",
         "//kera-sha:kera_sha",
+        "//kera-wipe:kera_wipe",
         "//kera-x509:kera_x509",
         "@rattle//library/std",
     ],

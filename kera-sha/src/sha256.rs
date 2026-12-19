@@ -15,6 +15,13 @@ const INITIAL: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510
 
 struct State([u32; 8]);
 
+/// After an HMAC key's pad, the state is as good as the key.
+impl Drop for State {
+    fn drop(&mut self) {
+        kera_wipe::wipe_u32(&mut self.0);
+    }
+}
+
 impl Compress for State {
     fn compress(&mut self, block: &[u8]) {
         let mut w = [0u32; 64];
@@ -47,6 +54,7 @@ impl Compress for State {
         for i in 0..8 {
             self.0[i] = self.0[i].wrapping_add(added[i]);
         }
+        kera_wipe::wipe_u32(&mut w);
     }
 }
 

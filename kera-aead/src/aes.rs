@@ -113,6 +113,15 @@ pub(crate) struct Aes {
     rounds: usize,
 }
 
+/// The round keys give the key back, so they are wiped when the key goes.
+impl Drop for Aes {
+    fn drop(&mut self) {
+        for key in self.round_keys.iter_mut() {
+            kera_wipe::wipe(key);
+        }
+    }
+}
+
 impl Aes {
     pub(crate) fn new_128(key: &[u8; 16]) -> Aes {
         Aes::expand(key, 4, 10)
@@ -148,6 +157,9 @@ impl Aes {
             for word in 0..4 {
                 round_keys[round][4 * word..4 * word + 4].copy_from_slice(&w[4 * round + word]);
             }
+        }
+        for word in w.iter_mut() {
+            kera_wipe::wipe(word);
         }
         Aes { round_keys, rounds }
     }

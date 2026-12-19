@@ -46,12 +46,19 @@ fn ghash(key: u128, aad: &[u8], ciphertext: &[u8]) -> u128 {
 #[derive(Clone)]
 struct Gcm {
     aes: Aes,
-    hash_key: u128,
+    hash_key: [u8; 16],
+}
+
+/// H lets anyone forge tags, so it is wiped with the key; `Aes` wipes its own round keys.
+impl Drop for Gcm {
+    fn drop(&mut self) {
+        kera_wipe::wipe(&mut self.hash_key);
+    }
 }
 
 impl Gcm {
     fn new(aes: Aes) -> Gcm {
-        let hash_key = u128::from_be_bytes(aes.encrypt_block(&[0u8; 16]));
+        let hash_key = aes.encrypt_block(&[0u8; 16]);
         Gcm { aes, hash_key }
     }
 
@@ -77,7 +84,7 @@ impl Gcm {
 
     fn tag(&self, nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
         let mask = u128::from_be_bytes(self.aes.encrypt_block(&Gcm::counter_block(nonce, 1)));
-        (ghash(self.hash_key, aad, ciphertext) ^ mask).to_be_bytes()
+        (ghash(u128::from_be_bytes(self.hash_key), aad, ciphertext) ^ mask).to_be_bytes()
     }
 
     fn seal(&self, nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, AeadError> {

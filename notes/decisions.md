@@ -131,7 +131,7 @@ AES uses no table: its S-box is the inverse in GF(2^8), computed as x^254 by mul
 GHASH multiplies with masks over the 128 bits, Poly1305 uses fixed 26-bit limbs and picks its last reduction by a mask, X25519 is a Montgomery ladder with swaps by masks over 51-bit limbs, and tags are compared by OR-ing the XOR of every byte.
 Rust's dialect checks every `+` and `*` for overflow, and each check is a conditional jump on the operands, which here are secret.
 Such a jump never fires, but it is still a branch on a secret, so the limb arithmetic of Poly1305 and of X25519's field uses `wrapping_*`, with comments that bound each sum.
-The check was by reading the disassembly of the test harnesses that `bazel test` builds, function by function, with `nm` for the addresses and `objdump -d` for the code.
+The check was by reading the disassembly of the test harnesses that `bazel test` builds, function by function, with `nm` for the addresses and `objdump -d` for the code; `tools/constant-time.sh` now makes that listing, as "Constant time and wiping" below says.
 In `aes::multiply`, `aes::sub_bytes8`, `gcm::multiply`, `poly1305::block`, `chacha20::quarter_round`, `field25519`'s operations, `conditional_swap` and the ladder, the only conditional jumps left are the stack check, loop counters, and bounds and index arithmetic over public counts.
 The u128 product, `core::ops::mul::impl-Mul-for-u128::mul`, does all three of its partial products whatever the values, and `wrapping_mul` on `u128` compiles inline with no check.
 That holds for this compiler and these builds; another optimizer could change it, so the check has to be repeated when the compiler changes.
@@ -146,6 +146,42 @@ ECDSA verification and the RSA signatures work on public values only, the key, t
 ECDSA reads uncompressed SEC1 points, checks that they lie on the curve, and reads DER signatures strictly: shortest lengths, positive minimal integers, nothing left over.
 PKCS #1 v1.5 builds the one encoding a message has and compares it whole, so it refuses a DigestInfo without its NULL, which Wycheproof calls acceptable.
 PSS takes the salt as long as the hash, as TLS 1.3 requires.
+
+### Constant time and wiping
+
+Every function that touches a secret has had its machine code read, in the test harnesses: SHA-1, SHA-256, SHA-384 and SHA-512 with their block buffers and padding, HMAC and HKDF, the AEADs, X25519 and P-256 ECDH, and `kera-tls`'s key schedule, key exchange and record protection.
+`tools/constant-time.sh` lists their conditional jumps, calls and indexed accesses, `tools/constant-time.txt` is the listing as it was last read, and `tools/README.md` says how to read it and how to run the check again after a compiler change, so that only what changed has to be read.
+In SHA-2, HMAC and HKDF, which use wrapping arithmetic, the only conditional jumps are the stack check, loop counters, overflow and bounds checks of public indices (multiplications such as `i * 4`, unrolled with a constant `i`, that the compiler didn't fold), the lengths of keys and messages, and the allocator's paths on a buffer's size.
+Their only indexed accesses are the message schedule and the round constants by the round's counter, and the allocator's tables by size class, so nothing there had to change.
+In `kera-tls`, the key schedule branches on the hash's kind, on lengths and on `Result`s; removing a record's padding branches on the plaintext's last bytes, as RFC 8446 (5.4) allows.
+
+Rattle's std has no volatile write, and an optimizer may drop a store that nothing reads again, which is what a wipe before a value dies is.
+`kera-wipe`'s `wipe`, `wipe_u32` and `wipe_u64` store zeros through the slice they are given, in a function marked `#[inline(never)]`, and then pass the slice to `black_box`.
+Rattle's optimizer works within a function and removes assignments that nothing needs, but not calls, and inside `wipe` the stores through its parameter are what its caller sees, so they stay; the caller sees only a call, so what follows it can't make them dead.
+In the harnesses every `Drop` that wipes calls `kera_wipe::wipe`, whose machine code is the loop of stores, and `tools/constant-time.sh` lists both, so a compiler that inlined it or dropped the stores would show in the diff.
+That rests on how this compiler optimizes, not on the language's semantics, in which the stores are dead.
+It is a crate of its own because `kera-sha`, `kera-aead`, `kera-ecc` and `kera-tls` all need it, and a wipe is no part of any of them.
+
+Rejected: an `asm fn` for the wipe, which is what the issue asked to try.
+It works: a loop of `mov` of zero, with the contract that every element is zero afterwards, proved against the code for elements of any size by a proof adapted from Rattle's `tests/programs/assembly`, is never inlined, and showed in every `Drop` as a call to its `asm-code`.
+But Rattle refuses a verdict for a program that has both an `asm fn` and foreign code: `example-todo`, which links SQLite and reaches `kera-sha` and `kera-tls` through the MySQL driver, failed with "a proved program with foreign code can't have `kera_wipe::wipe`, since it is an `asm fn`".
+A wipe in the crypto crates would cost every application that uses SQLite its verdict, so the plain function was taken; when Rattle allows `asm fn`s beside foreign code, the `asm fn` is the better wipe.
+
+What is wiped:
+
+- In `kera-sha`, the state and the block buffer of every hasher, the message schedule after each block, HMAC's outer pad and the pads and key copy that `new` makes, and HKDF-Expand's intermediate blocks.
+- In `kera-aead`, AES's round keys and the words of their expansion, GHASH's key H, ChaCha20-Poly1305's key, the first block of ChaCha20 that gives the one-time key, and Poly1305's one-time key and block buffer.
+- In `kera-ecc`, the clamped copy of an X25519 scalar and the limbs of a P-256 scalar, after the ladder.
+- In `kera-tls`, the X25519 and P-256 scalars in `ClientSecrets`, the shared secret, every secret of the key schedule from the early secret to the application traffic secrets, kept in a `Secret` that wipes itself, the traffic keys and IVs as they are expanded, and each direction's IV.
+
+What isn't:
+
+- Copies that a move leaves behind: moving a value copies its bytes, and only the place where it is dropped is wiped, so `Sha256::finish(self)` leaves a copy of the hasher in its caller's frame.
+  A `Vec` moves only its pointer, which is why `Secret` holds one.
+- Registers and stack slots of the computations, such as the ladders' points, the AES and ChaCha20 states, GHASH's accumulator, and values returned by value, such as a digest or the shared secret before `kera-tls` wraps it.
+  Later calls reuse that stack, but nothing clears it on purpose.
+- What a caller holds: a key passed to `Aes128Gcm::new` or `hmac_sha256` is the caller's to wipe, and plaintexts aren't wiped.
+- Memory that a `Vec` gave back as it grew; the secrets are made at their full length, so theirs don't grow.
 
 ### `kera-x509`
 
@@ -196,9 +232,9 @@ Rejected, for the first version: TLS 1.2 and older, whose CBC suites and RSA key
 `TlsConfig::insecure_skip_verification` turns off the chain and host checks, but CertificateVerify is still checked against the leaf's key; it exists for tests.
 
 Secrets are the X25519 and P-256 scalars, the key schedule's secrets and the traffic keys.
-X25519, P-256 ECDH and the AEADs aim at constant time as their crates describe, SHA-2, HMAC and HKDF use wrapping arithmetic with no branch written on their data (their disassembly wasn't read in this phase), and Finished is compared by `equal_in_constant_time`.
+X25519, P-256 ECDH and the AEADs aim at constant time as their crates describe, SHA-2, HMAC and HKDF use wrapping arithmetic with no branch on their data, which their disassembly confirms ("Constant time and wiping"), and Finished is compared by `equal_in_constant_time`.
 Not constant time: removing a record's padding, whose length the peer chose and RFC 8446 (5.4) allows to show, and everything about certificates and signatures, which are public.
-Secrets are not wiped from memory when they are dropped.
+Secrets are wiped from memory when they are dropped, within the limits that "Constant time and wiping" gives.
 
 The tests replay RFC 8448's traces against the client.
 Section 3, the simple 1-RTT handshake, is checked step by step (HKDF labels, X25519, every secret of the key schedule, both Finished values, the traffic keys and IVs, and the protection of each record) and then whole: with the trace's ClientHello, randoms and key, fed the server's records, the client writes the trace's records byte for byte, its application data and close_notify included, and reads the server's.

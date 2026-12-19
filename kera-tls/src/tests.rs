@@ -408,25 +408,25 @@ fn key_schedule_matches_rfc8448() {
     let mut transcript = from_hex(CLIENT_HELLO);
     transcript.extend_from_slice(&from_hex(SERVER_HELLO));
     let schedule = Schedule::handshake(hash, &from_hex(SHARED_SECRET), &hash.digest(&transcript)).unwrap();
-    assert_eq!(schedule.handshake_secret, from_hex(HANDSHAKE_SECRET));
-    assert_eq!(schedule.client_handshake, from_hex(CLIENT_HANDSHAKE_SECRET));
-    assert_eq!(schedule.server_handshake, from_hex(SERVER_HANDSHAKE_SECRET));
+    assert_eq!(schedule.handshake_secret.bytes().to_vec(), from_hex(HANDSHAKE_SECRET));
+    assert_eq!(schedule.client_handshake.bytes().to_vec(), from_hex(CLIENT_HANDSHAKE_SECRET));
+    assert_eq!(schedule.server_handshake.bytes().to_vec(), from_hex(SERVER_HANDSHAKE_SECRET));
     let master = schedule.master().unwrap();
-    assert_eq!(master, from_hex(MASTER_SECRET));
+    assert_eq!(master.bytes().to_vec(), from_hex(MASTER_SECRET));
 
     // The server's Finished covers ClientHello..CertificateVerify; the flight ends with Finished's 36 bytes.
     let flight = from_hex(SERVER_FLIGHT);
     let mut before_finished = transcript.clone();
     before_finished.extend_from_slice(&flight[..flight.len() - 36]);
-    let server_finished = finished_data(hash, &schedule.server_handshake, &hash.digest(&before_finished)).unwrap();
+    let server_finished = finished_data(hash, schedule.server_handshake.bytes(), &hash.digest(&before_finished)).unwrap();
     assert_eq!(server_finished, from_hex(SERVER_FINISHED_VERIFY_DATA));
 
     transcript.extend_from_slice(&flight);
     let through_finished = hash.digest(&transcript);
-    let client_finished = finished_data(hash, &schedule.client_handshake, &through_finished).unwrap();
+    let client_finished = finished_data(hash, schedule.client_handshake.bytes(), &through_finished).unwrap();
     assert_eq!(client_finished, from_hex(CLIENT_FINISHED_VERIFY_DATA));
-    let client_application = crate::schedule::derive_secret(hash, &master, b"c ap traffic", &through_finished).unwrap();
-    let server_application = crate::schedule::derive_secret(hash, &master, b"s ap traffic", &through_finished).unwrap();
+    let client_application = crate::schedule::derive_secret(hash, master.bytes(), b"c ap traffic", &through_finished).unwrap();
+    let server_application = crate::schedule::derive_secret(hash, master.bytes(), b"s ap traffic", &through_finished).unwrap();
     assert_eq!(client_application, from_hex(CLIENT_APPLICATION_SECRET));
     assert_eq!(server_application, from_hex(SERVER_APPLICATION_SECRET));
 }

@@ -11,7 +11,9 @@
 //! timing, and its optimizer could bring back a branch. The tests check the results; the absence of secret-dependent
 //! branches was checked by reading the code and the disassembly of the inner functions, as `notes/decisions.md` says.
 //!
-//! The crate depends on nothing but std.
+//! A key's expanded form, GHASH's key and Poly1305's one-time key are wiped with `kera_wipe` when they are dropped.
+//!
+//! The crate depends on nothing but std and `kera_wipe`.
 
 mod aes;
 mod chacha20;

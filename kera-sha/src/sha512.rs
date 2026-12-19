@@ -47,6 +47,14 @@ struct Core {
     length: u64,
 }
 
+/// The state and the block may hold a secret, as in HMAC; they are wiped when the hasher goes.
+impl Drop for Core {
+    fn drop(&mut self) {
+        kera_wipe::wipe_u64(&mut self.state);
+        kera_wipe::wipe(&mut self.block);
+    }
+}
+
 impl Core {
     fn new(initial: [u64; 8]) -> Core {
         Core { state: initial, block: [0; 128], filled: 0, length: 0 }
@@ -83,6 +91,7 @@ impl Core {
         for i in 0..8 {
             self.state[i] = self.state[i].wrapping_add(added[i]);
         }
+        kera_wipe::wipe_u64(&mut w);
     }
 
     fn update(&mut self, data: &[u8]) {
