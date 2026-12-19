@@ -13,7 +13,7 @@ mod error;
 mod oaep;
 mod signature;
 
-pub use base64::decode as decode_base64;
+pub use base64::{decode as decode_base64, encode as encode_base64};
 pub use bigint::BigUint;
 pub use der::PublicKey;
 pub use error::RsaError;

@@ -276,3 +276,31 @@ fn hkdf_refuses_too_long_an_output() {
     assert!(hkdf_sha256_expand(&[1; 32], b"", 255 * 32 + 1).is_err());
     assert!(hkdf_sha384_expand(&[1; 48], b"", 255 * 48 + 1).is_err());
 }
+
+#[test]
+fn pbkdf2_matches_known_answers() {
+    // RFC 7914, section 11, and the vectors that implementations of PBKDF2-HMAC-SHA256 commonly share.
+    let cases: [(&[u8], &[u8], u32, usize, &str); 5] = [
+        (b"password", b"salt", 1, 32, "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"),
+        (b"password", b"salt", 2, 32, "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"),
+        (b"password", b"salt", 4096, 32, "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"),
+        (
+            b"passwd",
+            b"salt",
+            1,
+            64,
+            "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783",
+        ),
+        (
+            b"passwordPASSWORDpassword",
+            b"saltSALTsaltSALTsaltSALTsaltSALTsalt",
+            4096,
+            40,
+            "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1c635518c7dac47e9",
+        ),
+    ];
+    for (password, salt, iterations, length, expected) in cases {
+        assert_eq!(to_hex(&pbkdf2_hmac_sha256(password, salt, iterations, length)), expected);
+    }
+    assert_eq!(pbkdf2_hmac_sha256(b"p", b"s", 0, 7), pbkdf2_hmac_sha256(b"p", b"s", 1, 7));
+}

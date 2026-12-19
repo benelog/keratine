@@ -1615,3 +1615,14 @@ fn signatures_need_the_right_scheme_and_hash() {
         assert!(verify_pss(&key, SignatureHash::Sha256, &message, &signature[..length]).is_err());
     }
 }
+
+#[test]
+fn base64_round_trips() {
+    // RFC 4648, section 10.
+    for (plain, encoded) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {
+        assert_eq!(encode_base64(plain.as_bytes()), encoded);
+        assert_eq!(decode_base64(encoded).unwrap(), plain.as_bytes().to_vec());
+    }
+    let all: Vec<u8> = (0..=255u8).collect();
+    assert_eq!(decode_base64(&encode_base64(&all)).unwrap(), all);
+}
