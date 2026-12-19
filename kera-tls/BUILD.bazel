@@ -1,0 +1,34 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+# A TLS 1.3 client over any Read + Write.
+# It needs only std and the other kera-* crates, so any Rattle program can take it alone.
+rattle_library(
+    name = "kera_tls",
+    deps = [
+        "//kera-aead:kera_aead",
+        "//kera-ecc:kera_ecc",
+        "//kera-rsa:kera_rsa",
+        "//kera-sha:kera_sha",
+        "//kera-x509:kera_x509",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "kera_tls_test",
+    size = "small",
+    crate = ":kera_tls",
+)
+
+# Connects to a public HTTPS server with the system's CA bundle and prints the status line:
+# `bazel run //kera-tls:live_check -- www.google.com 443`.
+rattle_binary(
+    name = "live_check",
+    root = "live/main.rs",
+    srcs = ["live/main.rs"],
+    deps = [
+        ":kera_tls",
+        "//kera-x509:kera_x509",
+        "@rattle//library/std",
+    ],
+)

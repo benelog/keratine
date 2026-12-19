@@ -1,0 +1,545 @@
+//! The client's side of the full handshake (RFC 8446, 2 and 4), with HelloRetryRequest.
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::net::IpAddr;
+
+use kera_x509::{verify_server, Certificate, SignatureAlgorithm, MAX_PRESENTED};
+
+use crate::cipher::{CipherSuite, Protection};
+use crate::codec::{handshake_message, put_extension, put_u16, put_u24, put_vec16, put_vec8, Reader};
+use crate::error::*;
+use crate::record::{Records, ALERT, APPLICATION_DATA, CHANGE_CIPHER_SPEC, HANDSHAKE};
+use crate::schedule::{derive_secret, finished_data, Hash, Schedule};
+use crate::TlsConfig;
+
+const CLIENT_HELLO: u8 = 1;
+const SERVER_HELLO: u8 = 2;
+pub(crate) const NEW_SESSION_TICKET: u8 = 4;
+const ENCRYPTED_EXTENSIONS: u8 = 8;
+const CERTIFICATE: u8 = 11;
+const CERTIFICATE_REQUEST: u8 = 13;
+const CERTIFICATE_VERIFY: u8 = 15;
+const FINISHED: u8 = 20;
+pub(crate) const KEY_UPDATE: u8 = 24;
+const MESSAGE_HASH: u8 = 254;
+
+const SERVER_NAME: u16 = 0;
+const SUPPORTED_GROUPS: u16 = 10;
+const SIGNATURE_ALGORITHMS: u16 = 13;
+const SUPPORTED_VERSIONS: u16 = 43;
+const COOKIE: u16 = 44;
+const KEY_SHARE: u16 = 51;
+
+const X25519: u16 = 0x001d;
+const SECP256R1: u16 = 0x0017;
+const TLS13: u16 = 0x0304;
+
+const ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+const RSA_PSS_RSAE_SHA256: u16 = 0x0804;
+const RSA_PSS_RSAE_SHA384: u16 = 0x0805;
+const RSA_PKCS1_SHA256: u16 = 0x0401;
+const RSA_PKCS1_SHA384: u16 = 0x0501;
+
+/// The schemes offered in signature_algorithms. PKCS #1 v1.5 is only for signatures in certificates: RFC 8446 (4.2.3)
+/// lets a client list it for them, and a CertificateVerify by it is refused.
+const OFFERED_SCHEMES: [u16; 5] = [ECDSA_SECP256R1_SHA256, RSA_PSS_RSAE_SHA256, RSA_PSS_RSAE_SHA384, RSA_PKCS1_SHA256, RSA_PKCS1_SHA384];
+
+/// ServerHello.random of a HelloRetryRequest: SHA-256 of "HelloRetryRequest" (RFC 8446, 4.1.3).
+const RETRY_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16,
+    0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
+
+/// The client's random values. Tests give fixed ones; `generate` reads them from the kernel.
+pub(crate) struct ClientSecrets {
+    pub(crate) random: [u8; 32],
+    /// legacy_session_id: 32 random bytes for middlebox compatibility mode, or empty for none.
+    pub(crate) session_id: Vec<u8>,
+    /// The X25519 scalar of the first ClientHello's key share.
+    pub(crate) key_share_secret: [u8; 32],
+    /// The P-256 scalar, in [1, n - 1], for a HelloRetryRequest that asks for secp256r1.
+    pub(crate) p256_secret: [u8; 32],
+    /// ClientHellos to send as they are in place of those built here, the first and the one after a retry, for
+    /// RFC 8448's traces. They have to offer these key shares and session id, and suites from the configuration.
+    pub(crate) hellos: Vec<Vec<u8>>,
+}
+
+fn random_bytes(out: &mut [u8]) -> Result<(), TlsError> {
+    let mut source = File::open("/dev/urandom").map_err(|_| TlsError::internal("cannot open /dev/urandom"))?;
+    source.read_exact(out).map_err(|_| TlsError::internal("cannot read /dev/urandom"))
+}
+
+impl ClientSecrets {
+    pub(crate) fn generate() -> Result<ClientSecrets, TlsError> {
+        let mut random = [0u8; 32];
+        let mut session_id = vec![0u8; 32];
+        let mut key_share_secret = [0u8; 32];
+        random_bytes(&mut random)?;
+        random_bytes(&mut session_id)?;
+        random_bytes(&mut key_share_secret)?;
+        // A random 256-bit number is at least P-256's order with a chance of about 2^-32, and then drawn again.
+        let mut p256_secret = [0u8; 32];
+        for _ in 0..8 {
+            random_bytes(&mut p256_secret)?;
+            if kera_ecc::p256_public_key(&p256_secret).is_ok() {
+                return Ok(ClientSecrets { random, session_id, key_share_secret, p256_secret, hellos: Vec::new() });
+            }
+        }
+        Err(TlsError::internal("the kernel's random numbers gave no P-256 scalar"))
+    }
+}
+
+/// What a finished handshake leaves for the record layer.
+pub(crate) struct Established {
+    pub(crate) suite: CipherSuite,
+    pub(crate) client_secret: Vec<u8>,
+    pub(crate) server_secret: Vec<u8>,
+    pub(crate) certificates: Vec<Certificate>,
+}
+
+/// ServerHello or HelloRetryRequest, read.
+struct ServerHello {
+    is_retry: bool,
+    session_id: Vec<u8>,
+    suite: CipherSuite,
+    /// The group of key_share, and in a ServerHello the server's share.
+    group: Option<u16>,
+    share: Vec<u8>,
+    cookie: Option<Vec<u8>>,
+}
+
+struct Client<'a> {
+    config: &'a TlsConfig,
+    secrets: &'a ClientSecrets,
+    /// The group of the key share offered, and the client's public share.
+    group: u16,
+    public_key: Vec<u8>,
+    hellos_sent: usize,
+    /// Every handshake message so far, which the transcript hash covers. A handshake is a few kilobytes, so it is
+    /// kept whole and hashed when a hash is needed.
+    transcript: Vec<u8>,
+    hash: Hash,
+    sent_change_cipher_spec: bool,
+}
+
+/// Runs the handshake over `records`, from ClientHello to the client's Finished.
+pub(crate) fn handshake<S: Read + Write>(records: &mut Records<S>, config: &TlsConfig, secrets: &ClientSecrets) -> Result<Established, TlsError> {
+    if config.cipher_suites.is_empty() {
+        return Err(TlsError::internal("no cipher suite is configured"));
+    }
+    let mut client = Client {
+        config,
+        secrets,
+        group: X25519,
+        public_key: kera_ecc::x25519_public_key(&secrets.key_share_secret).to_vec(),
+        hellos_sent: 0,
+        transcript: Vec::new(),
+        hash: Hash::Sha256,
+        sent_change_cipher_spec: false,
+    };
+    let first_hello = client.client_hello(None)?;
+    client.transcript.extend_from_slice(&first_hello);
+    records.write_records(HANDSHAKE, &first_hello)?;
+
+    let mut message = next_message(records)?;
+    let mut hello = parse_server_hello(&message)?;
+    client.check_server_hello(&hello)?;
+    if hello.is_retry {
+        let (second, reply) = client.retry(records, &message, &hello)?;
+        hello = second;
+        message = reply;
+    }
+    client.hash = hello.suite.hash();
+    client.transcript.extend_from_slice(&message);
+    let schedule = client.key_exchange(records, &hello)?;
+    let (certificate_request, next) = client.read_server_parameters(records)?;
+    let certificates = client.read_server_certificate(records, next)?;
+    client.read_server_finished(records, &schedule)?;
+    client.send_client_finished(records, hello.suite, &schedule, certificate_request, certificates)
+}
+/// Reads records until a whole handshake message has come, skipping middlebox ChangeCipherSpec records.
+pub(crate) fn next_message<S: Read + Write>(records: &mut Records<S>) -> Result<Vec<u8>, TlsError> {
+    loop {
+        if let Some(message) = records.take_handshake()? {
+            return Ok(message);
+        }
+        let record = match records.read_record()? {
+            Some(record) => record,
+            None => return Err(TlsError::Io("the server closed the connection during the handshake".to_string())),
+        };
+        match record.content_type {
+            HANDSHAKE => records.add_handshake(&record.content)?,
+            CHANGE_CIPHER_SPEC => {
+                if record.content.len() != 1 || record.content[0] != 1 {
+                    return Err(TlsError::protocol(UNEXPECTED_MESSAGE, "a malformed ChangeCipherSpec"));
+                }
+            }
+            ALERT => return Err(alert_error(&record.content)),
+            APPLICATION_DATA => return Err(TlsError::protocol(UNEXPECTED_MESSAGE, "application data during the handshake")),
+            _ => return Err(TlsError::protocol(UNEXPECTED_MESSAGE, "a record of an unknown type")),
+        }
+    }
+}
+
+/// The error for an alert record that the peer sent.
+pub(crate) fn alert_error(content: &[u8]) -> TlsError {
+    if content.len() != 2 {
+        return TlsError::decode("a malformed alert");
+    }
+    TlsError::AlertReceived(content[1])
+}
+
+fn bad_share(_error: kera_ecc::EccError) -> TlsError {
+    TlsError::protocol(ILLEGAL_PARAMETER, "the server's key share is not a valid point")
+}
+
+/// A message's type and body, with the four-byte header checked.
+fn body_of<'m>(message: &'m [u8], expected: u8, name: &'static str) -> Result<&'m [u8], TlsError> {
+    if message.len() < 4 || message[0] != expected {
+        return Err(TlsError::protocol(UNEXPECTED_MESSAGE, name));
+    }
+    Ok(&message[4..])
+}
+
+fn parse_server_hello(message: &[u8]) -> Result<ServerHello, TlsError> {
+    let mut reader = Reader::new(body_of(message, SERVER_HELLO, "the server's first message is not ServerHello")?);
+    if reader.u16()? != 0x0303 {
+        return Err(TlsError::protocol(PROTOCOL_VERSION, "the server's legacy_version is not TLS 1.2's"));
+    }
+    let is_retry = reader.take(32)? == &RETRY_RANDOM[..];
+    let session_id = reader.vec8()?.to_vec();
+    let suite = match CipherSuite::from_code(reader.u16()?) {
+        Some(suite) => suite,
+        None => return Err(TlsError::protocol(ILLEGAL_PARAMETER, "the server chose a cipher suite that wasn't offered")),
+    };
+    if reader.u8()? != 0 {
+        return Err(TlsError::protocol(ILLEGAL_PARAMETER, "the server chose compression"));
+    }
+    let mut extensions = Reader::new(reader.vec16()?);
+    reader.finish()?;
+    let mut hello = ServerHello { is_retry, session_id, suite, group: None, share: Vec::new(), cookie: None };
+    let mut seen: Vec<u16> = Vec::new();
+    let mut version = None;
+    while !extensions.is_empty() {
+        let extension_type = extensions.u16()?;
+        let mut data = Reader::new(extensions.vec16()?);
+        if seen.contains(&extension_type) {
+            return Err(TlsError::protocol(ILLEGAL_PARAMETER, "the server sent an extension twice"));
+        }
+        seen.push(extension_type);
+        match extension_type {
+            SUPPORTED_VERSIONS => version = Some(data.u16()?),
+            KEY_SHARE => {
+                hello.group = Some(data.u16()?);
+                if !is_retry {
+                    hello.share = data.vec16()?.to_vec();
+                }
+            }
+            COOKIE if is_retry => {
+                let cookie = data.vec16()?;
+                if cookie.is_empty() {
+                    return Err(TlsError::decode("an empty cookie"));
+                }
+                hello.cookie = Some(cookie.to_vec());
+            }
+            _ => return Err(TlsError::protocol(UNSUPPORTED_EXTENSION, "the server sent an extension that wasn't offered")),
+        }
+        data.finish()?;
+    }
+    if version != Some(TLS13) {
+        return Err(TlsError::protocol(PROTOCOL_VERSION, "the server does not speak TLS 1.3"));
+    }
+    Ok(hello)
+}
+
+impl<'a> Client<'a> {
+    /// ClientHello, with the cookie of a HelloRetryRequest if there was one.
+    fn client_hello(&mut self, cookie: Option<&[u8]>) -> Result<Vec<u8>, TlsError> {
+        self.hellos_sent += 1;
+        if !self.secrets.hellos.is_empty() {
+            return match self.secrets.hellos.get(self.hellos_sent - 1) {
+                Some(hello) => Ok(hello.clone()),
+                None => Err(TlsError::internal("no fixed ClientHello for this retry")),
+            };
+        }
+        let mut body = Vec::with_capacity(512);
+        put_u16(&mut body, 0x0303);
+        body.extend_from_slice(&self.secrets.random);
+        put_vec8(&mut body, &self.secrets.session_id);
+        let mut suites = Vec::new();
+        for suite in &self.config.cipher_suites {
+            put_u16(&mut suites, suite.code());
+        }
+        put_vec16(&mut body, &suites);
+        put_vec8(&mut body, &[0]);
+
+        let mut extensions = Vec::with_capacity(256);
+        let name = self.config.server_name.trim_end_matches('.');
+        if name.parse::<IpAddr>().is_err() && !name.is_empty() && name.len() < 256 {
+            // server_name: a list of one host_name (RFC 6066, 3). An IP address is never sent.
+            let mut entry = vec![0u8];
+            put_vec16(&mut entry, name.as_bytes());
+            let mut list = Vec::new();
+            put_vec16(&mut list, &entry);
+            put_extension(&mut extensions, SERVER_NAME, &list);
+        }
+        let mut groups = Vec::new();
+        put_vec16(&mut groups, &[0x00, 0x1d, 0x00, 0x17]);
+        put_extension(&mut extensions, SUPPORTED_GROUPS, &groups);
+        let mut schemes = Vec::new();
+        for scheme in OFFERED_SCHEMES {
+            put_u16(&mut schemes, scheme);
+        }
+        let mut algorithms = Vec::new();
+        put_vec16(&mut algorithms, &schemes);
+        put_extension(&mut extensions, SIGNATURE_ALGORITHMS, &algorithms);
+        put_extension(&mut extensions, SUPPORTED_VERSIONS, &[2, 0x03, 0x04]);
+        let mut share = Vec::new();
+        put_u16(&mut share, self.group);
+        put_vec16(&mut share, &self.public_key);
+        let mut shares = Vec::new();
+        put_vec16(&mut shares, &share);
+        put_extension(&mut extensions, KEY_SHARE, &shares);
+        if let Some(cookie) = cookie {
+            let mut data = Vec::new();
+            put_vec16(&mut data, cookie);
+            put_extension(&mut extensions, COOKIE, &data);
+        }
+        put_vec16(&mut body, &extensions);
+        Ok(handshake_message(CLIENT_HELLO, &body))
+    }
+
+    fn check_server_hello(&self, hello: &ServerHello) -> Result<(), TlsError> {
+        if hello.session_id != self.secrets.session_id {
+            return Err(TlsError::protocol(ILLEGAL_PARAMETER, "the server did not echo the session id"));
+        }
+        if !self.config.cipher_suites.contains(&hello.suite) {
+            return Err(TlsError::protocol(ILLEGAL_PARAMETER, "the server chose a cipher suite that wasn't offered"));
+        }
+        if !hello.is_retry && hello.group != Some(self.group) {
+            return Err(TlsError::protocol(ILLEGAL_PARAMETER, "the server's key share is not in the group offered"));
+        }
+        Ok(())
+    }
+
+    /// Answers a HelloRetryRequest and reads the ServerHello that follows it.
+    ///
+    /// This client offers X25519, with a share, and secp256r1, without one, so a retry may ask for secp256r1's
+    /// share, for a cookie, or for both (RFC 8446, 4.1.4).
+    fn retry<S: Read + Write>(&mut self, records: &mut Records<S>, message: &[u8], retry: &ServerHello) -> Result<(ServerHello, Vec<u8>), TlsError> {
+        match retry.group {
+            Some(SECP256R1) if self.group == X25519 => {
+                self.group = SECP256R1;
+                let public_key = kera_ecc::p256_public_key(&self.secrets.p256_secret)
+                    .map_err(|_| TlsError::internal("the P-256 scalar is out of range"))?;
+                self.public_key = public_key.to_vec();
+            }
+            Some(_) => return Err(TlsError::protocol(ILLEGAL_PARAMETER, "the HelloRetryRequest asks for a group that wasn't offered, or that has a share")),
+            None if retry.cookie.is_none() => {
+                return Err(TlsError::protocol(ILLEGAL_PARAMETER, "a HelloRetryRequest that changes nothing"))
+            }
+            None => {}
+        }
+        // The transcript starts again with the hash of the first ClientHello (RFC 8446, 4.4.1).
+        let hash = retry.suite.hash();
+        let mut transcript = handshake_message(MESSAGE_HASH, &hash.digest(&self.transcript));
+        transcript.extend_from_slice(message);
+        self.transcript = transcript;
+        self.send_change_cipher_spec(records)?;
+        let cookie = match &retry.cookie {
+            Some(cookie) => Some(cookie.as_slice()),
+            None => None,
+        };
+        let second_hello = self.client_hello(cookie)?;
+        self.transcript.extend_from_slice(&second_hello);
+        records.write_records(HANDSHAKE, &second_hello)?;
+
+        let reply = next_message(records)?;
+        let hello = parse_server_hello(&reply)?;
+        if hello.is_retry {
+            return Err(TlsError::protocol(UNEXPECTED_MESSAGE, "a second HelloRetryRequest"));
+        }
+        if hello.suite != retry.suite {
+            return Err(TlsError::protocol(ILLEGAL_PARAMETER, "the ServerHello's suite differs from the HelloRetryRequest's"));
+        }
+        self.check_server_hello(&hello)?;
+        Ok((hello, reply))
+    }
+
+    fn send_change_cipher_spec<S: Read + Write>(&mut self, records: &mut Records<S>) -> Result<(), TlsError> {
+        if !self.secrets.session_id.is_empty() && !self.sent_change_cipher_spec {
+            records.write_change_cipher_spec()?;
+            self.sent_change_cipher_spec = true;
+        }
+        Ok(())
+    }
+
+    fn transcript_hash(&self) -> Vec<u8> {
+        self.hash.digest(&self.transcript)
+    }
+
+    /// The shared secret with the server's share.
+    fn shared_secret(&self, share: &[u8]) -> Result<Vec<u8>, TlsError> {
+        if self.group == SECP256R1 {
+            let peer = kera_ecc::P256PublicKey::from_sec1(share).map_err(bad_share)?;
+            return Ok(kera_ecc::p256_shared_secret(&self.secrets.p256_secret, &peer).map_err(bad_share)?.to_vec());
+        }
+        if share.len() != 32 {
+            return Err(TlsError::protocol(ILLEGAL_PARAMETER, "the server's X25519 share is not 32 bytes"));
+        }
+        let mut peer = [0u8; 32];
+        peer.copy_from_slice(share);
+        let shared = kera_ecc::x25519_shared_secret(&self.secrets.key_share_secret, &peer).map_err(bad_share)?;
+        Ok(shared.to_vec())
+    }
+
+    /// (EC)DHE with the server's share, the handshake secrets, and protection of what the server sends next.
+    fn key_exchange<S: Read + Write>(&mut self, records: &mut Records<S>, hello: &ServerHello) -> Result<Schedule, TlsError> {
+        let shared = self.shared_secret(&hello.share)?;
+        let schedule = Schedule::handshake(self.hash, &shared, &self.transcript_hash())?;
+        if records.has_partial_handshake() {
+            return Err(TlsError::protocol(UNEXPECTED_MESSAGE, "a handshake message spans the change of keys"));
+        }
+        records.read = Some(Protection::new(hello.suite, &schedule.server_handshake)?);
+        // From here the client's records, an alert or its Finished, are under its handshake key; ChangeCipherSpec
+        // alone goes unprotected.
+        records.write = Some(Protection::new(hello.suite, &schedule.client_handshake)?);
+        Ok(schedule)
+    }
+
+    /// EncryptedExtensions, and CertificateRequest if the server sends one. Gives the request's context, and the
+    /// message after them.
+    ///
+    /// The extensions are checked for form and otherwise ignored: this client offers none that a server answers
+    /// there.
+    fn read_server_parameters<S: Read + Write>(&mut self, records: &mut Records<S>) -> Result<(Option<Vec<u8>>, Vec<u8>), TlsError> {
+        let message = next_message(records)?;
+        let mut reader = Reader::new(body_of(&message, ENCRYPTED_EXTENSIONS, "EncryptedExtensions is missing")?);
+        let mut extensions = Reader::new(reader.vec16()?);
+        reader.finish()?;
+        while !extensions.is_empty() {
+            extensions.u16()?;
+            extensions.vec16()?;
+        }
+        self.transcript.extend_from_slice(&message);
+
+        let message = next_message(records)?;
+        if message.first() != Some(&CERTIFICATE_REQUEST) {
+            return Ok((None, message));
+        }
+        let mut reader = Reader::new(body_of(&message, CERTIFICATE_REQUEST, "CertificateRequest is malformed")?);
+        let context = reader.vec8()?.to_vec();
+        reader.vec16()?;
+        reader.finish()?;
+        self.transcript.extend_from_slice(&message);
+        Ok((Some(context), next_message(records)?))
+    }
+
+    /// Certificate, given, and CertificateVerify: the chain is checked against the configuration, and the
+    /// signature over the transcript against the server's key.
+    fn read_server_certificate<S: Read + Write>(&mut self, records: &mut Records<S>, message: Vec<u8>) -> Result<Vec<Certificate>, TlsError> {
+        let mut reader = Reader::new(body_of(&message, CERTIFICATE, "the server sent no Certificate")?);
+        if !reader.vec8()?.is_empty() {
+            return Err(TlsError::protocol(ILLEGAL_PARAMETER, "the server's Certificate has a request context"));
+        }
+        let mut list = Reader::new(reader.vec24()?);
+        reader.finish()?;
+        let mut certificates = Vec::new();
+        while !list.is_empty() {
+            if certificates.len() >= MAX_PRESENTED {
+                return Err(TlsError::Certificate(kera_x509::X509Error::ChainTooLong));
+            }
+            let der = list.vec24()?;
+            list.vec16()?;
+            certificates.push(Certificate::from_der(der).map_err(TlsError::Certificate)?);
+        }
+        let leaf = match certificates.first() {
+            Some(leaf) => leaf.clone(),
+            None => return Err(TlsError::protocol(DECODE_ERROR, "the server's Certificate is empty")),
+        };
+        if self.config.verifies_chain {
+            let host = if self.config.verifies_host { Some(self.config.server_name.trim_end_matches('.')) } else { None };
+            verify_server(&certificates, &self.config.anchors, host, self.config.now()).map_err(TlsError::Certificate)?;
+        }
+        self.transcript.extend_from_slice(&message);
+
+        let message = next_message(records)?;
+        let mut reader = Reader::new(body_of(&message, CERTIFICATE_VERIFY, "the server sent no CertificateVerify")?);
+        let scheme = reader.u16()?;
+        let signature = reader.vec16()?;
+        reader.finish()?;
+        verify_certificate_verify(&leaf, scheme, signature, &self.transcript_hash())?;
+        self.transcript.extend_from_slice(&message);
+        Ok(certificates)
+    }
+
+    /// The server's Finished, compared in constant time, after which the server's next records are under its
+    /// application traffic key.
+    fn read_server_finished<S: Read + Write>(&mut self, records: &mut Records<S>, schedule: &Schedule) -> Result<(), TlsError> {
+        let message = next_message(records)?;
+        let verify_data = body_of(&message, FINISHED, "the server sent no Finished")?;
+        let expected = finished_data(self.hash, &schedule.server_handshake, &self.transcript_hash())?;
+        if !kera_aead::equal_in_constant_time(verify_data, &expected) {
+            return Err(TlsError::protocol(DECRYPT_ERROR, "the server's Finished is wrong"));
+        }
+        self.transcript.extend_from_slice(&message);
+        if records.has_partial_handshake() {
+            return Err(TlsError::protocol(UNEXPECTED_MESSAGE, "a handshake message spans the change of keys"));
+        }
+        Ok(())
+    }
+
+    /// The application secrets, then the client's flight: ChangeCipherSpec in compatibility mode, an empty
+    /// Certificate if the server asked for one, and Finished.
+    fn send_client_finished<S: Read + Write>(
+        &mut self,
+        records: &mut Records<S>,
+        suite: CipherSuite,
+        schedule: &Schedule,
+        certificate_request: Option<Vec<u8>>,
+        certificates: Vec<Certificate>,
+    ) -> Result<Established, TlsError> {
+        let master = schedule.master()?;
+        let hello_to_server_finished = self.transcript_hash();
+        let client_secret = derive_secret(self.hash, &master, b"c ap traffic", &hello_to_server_finished)?;
+        let server_secret = derive_secret(self.hash, &master, b"s ap traffic", &hello_to_server_finished)?;
+        records.read = Some(Protection::new(suite, &server_secret)?);
+
+        self.send_change_cipher_spec(records)?;
+        let mut flight = Vec::new();
+        if let Some(context) = certificate_request {
+            // No client certificate: an empty list (RFC 8446, 4.4.2).
+            let mut body = Vec::new();
+            put_vec8(&mut body, &context);
+            put_u24(&mut body, 0);
+            let message = handshake_message(CERTIFICATE, &body);
+            self.transcript.extend_from_slice(&message);
+            flight.extend_from_slice(&message);
+        }
+        let verify_data = finished_data(self.hash, &schedule.client_handshake, &self.transcript_hash())?;
+        let finished = handshake_message(FINISHED, &verify_data);
+        self.transcript.extend_from_slice(&finished);
+        flight.extend_from_slice(&finished);
+        records.write_records(HANDSHAKE, &flight)?;
+        records.write = Some(Protection::new(suite, &client_secret)?);
+        Ok(Established { suite, client_secret, server_secret, certificates })
+    }
+}
+
+/// Checks CertificateVerify's signature (RFC 8446, 4.4.3) over 64 spaces, the context string, a zero byte and the
+/// transcript hash, with one of the schemes offered for it.
+fn verify_certificate_verify(leaf: &Certificate, scheme: u16, signature: &[u8], transcript_hash: &[u8]) -> Result<(), TlsError> {
+    let algorithm = match scheme {
+        ECDSA_SECP256R1_SHA256 => SignatureAlgorithm::EcdsaSha256,
+        RSA_PSS_RSAE_SHA256 => SignatureAlgorithm::RsaPssSha256,
+        RSA_PSS_RSAE_SHA384 => SignatureAlgorithm::RsaPssSha384,
+        _ => return Err(TlsError::protocol(ILLEGAL_PARAMETER, "CertificateVerify uses a scheme that wasn't offered for it")),
+    };
+    let mut content = vec![0x20u8; 64];
+    content.extend_from_slice(b"TLS 1.3, server CertificateVerify");
+    content.push(0);
+    content.extend_from_slice(transcript_hash);
+    kera_x509::verify_signature(leaf.public_key(), algorithm, &content, signature)
+        .map_err(|_| TlsError::protocol(DECRYPT_ERROR, "the server's CertificateVerify does not verify"))
+}
