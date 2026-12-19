@@ -17,7 +17,8 @@
 mod app;
 mod date;
 mod error;
-mod head;
+/// A request's head, parsed with proved contracts; `keratine-client` reuses its field parsing for responses.
+pub mod head;
 mod headers;
 mod method;
 mod percent;
@@ -27,7 +28,8 @@ mod router;
 mod server;
 mod status;
 mod url;
-mod wire;
+/// The bytes of HTTP/1.1 with no IO, framed with proved contracts; `keratine-client` reads responses with it.
+pub mod wire;
 
 pub use app::{App, HandlerResult};
 pub use error::HttpError;

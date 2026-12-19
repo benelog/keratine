@@ -1,0 +1,173 @@
+//! A response's head (RFC 9112, 4 to 6), parsed from the bytes that `Inbox::take_head` took, and the framing of the
+//! body that follows it.
+//!
+//! A response comes from the network, so the parser refuses what two HTTP implementations could read two ways, as
+//! `keratine::head::parse_head` does for requests, and it reads the header fields with the same functions, whose
+//! contracts it takes. `parse_response_head`'s contract states what an accepted head can't have: a folded line, a
+//! status outside 100 to 599, a reason or a value with a CR, an LF or a NUL, a header name that isn't a token,
+//! `Content-Length` with `Transfer-Encoding`, or two different lengths. `framing`'s contract states which framing
+//! each head gets. Every function is total, so no response can panic the client here.
+
+use keratine::head::{find_coding, find_length, is_unfolded, line_end, parse_fields, Field};
+use keratine::wire::is_clean;
+
+ghost { use Rattle.keratine.specs.Head as spec };
+ghost { use Rattle.keratine.specs.Wire as wire };
+
+/// What `parse_response_head` found.
+#[derive(Drop)]
+pub struct ResponseHead {
+    /// Whether the status line said HTTP/1.0 rather than HTTP/1.1.
+    pub is_http10: bool,
+    /// The status code, from 100 to 599.
+    pub status: u16,
+    /// The reason phrase, which may be empty.
+    pub reason: Vec<u8>,
+    /// The header fields as they came, each value without the spaces around it.
+    pub fields: Vec<Field>,
+    /// The length that the `Content-Length` fields agree on, if there is one.
+    pub content_length: Option<usize>,
+    /// Whether `Transfer-Encoding` is `chunked`, the only coding this client reads.
+    pub is_chunked: bool,
+}
+
+/// Why a head was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadError {
+    /// The head breaks HTTP/1.1's grammar, or could be read two ways.
+    Malformed,
+    /// The status line names a version of HTTP other than 1.0 and 1.1.
+    Version,
+    /// `Transfer-Encoding` names a coding other than `chunked`.
+    Coding,
+}
+
+/// How the body that follows a head is framed (RFC 9112, 6.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Framing {
+    /// There is no body: the response answers HEAD, or its status is 1xx, 204 or 304.
+    Empty,
+    /// The body is this many bytes.
+    Length(usize),
+    /// The body is chunked.
+    Chunked,
+    /// The body runs until the server closes the connection.
+    UntilClose,
+}
+
+#[derive(Drop)]
+struct StatusLine {
+    is_http10: bool,
+    status: u16,
+    reason: Vec<u8>,
+}
+
+/// Parses a head: the status line, the header fields, and the empty line that ends them.
+#[total]
+pub fn parse_response_head(raw: &[u8]) -> Result<ResponseHead, HeadError>
+    ensures unfolded { (head : _) → result ≡ Ok head → spec.unfolded raw.now ≡ true }
+    ensures status { (head : _) → result ≡ Ok head → (100 ≤ head.status) × (head.status ≤ 599) }
+    ensures reason { (head : _) → result ≡ Ok head → wire.clean head.reason ≡ true }
+    ensures fields { (head : _) → result ≡ Ok head → spec.AllFields head.fields }
+    ensures one_length { (head : _) → result ≡ Ok head → spec.OneLength head.fields head.content_length }
+    ensures one_framing { (head : _) → result ≡ Ok head → spec.lengths_and_codings head.fields ≡ false }
+    ensures chunked { (head : _) → result ≡ Ok head → head.is_chunked ≡ true → head.content_length ≡ None }
+    ensures coding {
+        (head : _) → result ≡ Ok head → head.is_chunked ≡ spec.any_named head.fields spec.transfer_encoding
+    }
+{
+    if !is_unfolded(raw) {
+        return Err(HeadError::Malformed);
+    }
+    let Some(end) = line_end(raw, 0) else { return Err(HeadError::Malformed) };
+    let StatusLine { is_http10, status, reason } = parse_status_line(&raw[..end])?;
+    let fields = match parse_fields(raw, end + 2) {
+        Ok(fields) => fields,
+        Err(_) => return Err(HeadError::Malformed),
+    };
+    let content_length = match find_length(&fields) {
+        Ok(length) => length,
+        Err(_) => return Err(HeadError::Malformed),
+    };
+    let coding = match find_coding(&fields) {
+        Ok(coding) => coding,
+        Err(_) => return Err(HeadError::Malformed),
+    };
+    let is_chunked = match coding {
+        None => false,
+        Some(_) if content_length.is_some() => return Err(HeadError::Malformed),
+        Some(true) => true,
+        Some(false) => return Err(HeadError::Coding),
+    };
+    Ok(ResponseHead { is_http10, status, reason, fields, content_length, is_chunked })
+}
+
+/// How the body after `head` is framed, when it answers a request whose method was HEAD if `answers_head` holds.
+#[total]
+pub fn framing(head: &ResponseHead, answers_head: bool) -> Framing
+    ensures bodiless { specs.bodiless head.now.status answers_head ≡ true → result ≡ types.Empty }
+    ensures length { (count : ℕ) → result ≡ types.Length count → head.now.content_length ≡ Some count }
+    ensures chunked { result ≡ types.Chunked → head.now.is_chunked ≡ true }
+    ensures until_close { result ≡ types.UntilClose → (head.now.content_length ≡ None) × (head.now.is_chunked ≡ false) }
+{
+    if answers_head || head.status < 200 || head.status == 204 || head.status == 304 {
+        return Framing::Empty;
+    }
+    if head.is_chunked {
+        return Framing::Chunked;
+    }
+    match head.content_length {
+        Some(count) => Framing::Length(count),
+        None => Framing::UntilClose,
+    }
+}
+
+/// `HTTP/1.1`, a space, three digits, and a reason after a space, which may be left out with its space.
+#[total]
+fn parse_status_line(line: &[u8]) -> Result<StatusLine, HeadError>
+    ensures {
+        (parsed : _) → result ≡ Ok parsed
+          → (100 ≤ parsed.status) × (parsed.status ≤ 599) × (wire.clean parsed.reason ≡ true)
+    }
+{
+    if line.len() < 12 || line[8] != b' ' {
+        return Err(HeadError::Malformed);
+    }
+    let version = &line[..8];
+    let is_http10 = if version == b"HTTP/1.1" {
+        false
+    } else if version == b"HTTP/1.0" {
+        true
+    } else if &version[..5] == b"HTTP/" {
+        return Err(HeadError::Version);
+    } else {
+        return Err(HeadError::Malformed);
+    };
+    let Some(status) = status_code(line[9], line[10], line[11]) else { return Err(HeadError::Malformed) };
+    let reason = if line.len() == 12 {
+        &line[12..]
+    } else if line[12] == b' ' {
+        &line[13..]
+    } else {
+        return Err(HeadError::Malformed);
+    };
+    if !is_clean(reason) {
+        return Err(HeadError::Malformed);
+    }
+    Ok(StatusLine { is_http10, status, reason: reason.to_vec() })
+}
+
+/// The status code that three digits spell, if it is from 100 to 599.
+#[total]
+fn status_code(hundreds: u8, tens: u8, units: u8) -> Option<u16>
+    ensures { (code : ℕ) → result ≡ Some code → (100 ≤ code) × (code ≤ 599) }
+{
+    if hundreds < b'0' || hundreds > b'9' || tens < b'0' || tens > b'9' || units < b'0' || units > b'9' {
+        return None;
+    }
+    let code = (hundreds - b'0') as u16 * 100 + (tens - b'0') as u16 * 10 + (units - b'0') as u16;
+    if code < 100 || code > 599 {
+        return None;
+    }
+    Some(code)
+}

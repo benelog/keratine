@@ -215,6 +215,9 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **`#![targets("x86_64-linux")]` is accepted in a `.rs` crate root** and removes the 32-bit goals that otherwise come with every `usize` sum (`a usize may have 32 bits here`).
 - **Keep `requires` off what dialect code calls.**
   Dialect code has to prove a callee's `requires` too, so give the API that `.rs` code uses no `requires`, and check at run time instead; keep functions with `requires` private to the `.rt` module.
+- **Another crate's `.rt` code takes a dependency's contracts and specs.**
+  `keratine-client`'s `response_head.rt` calls `keratine::head::parse_fields` and its neighbours, made `pub` in a `pub mod`, and its clauses name `keratine-core`'s definitions with `ghost { use Rattle.keratine.specs.Head as spec };`.
+  Its contracts proved from the callees' `ensures` with no answer in `proofs/`, and four planted bugs were each refused by the clause they broke.
 - **Dialect code proved without help; contracts on loops did not.**
   Every `while` and `for` in a contracted function needs an invariant in `proofs/Invariants.antt`, and every `while` or `loop` in total code a measure, before the tactic even tries the other goals: until then the error says `has goals that proofs/ doesn't answer`.
 

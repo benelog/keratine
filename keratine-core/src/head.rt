@@ -4,6 +4,9 @@
 //! a proxy, and `parse_head`'s contract states what an accepted head can't have: a folded line, a header name that
 //! isn't a token, a value with a CR, an LF or a NUL, `Content-Length` with `Transfer-Encoding`, two different lengths,
 //! a target that isn't a path, or, in HTTP/1.1, no `Host`.
+//!
+//! The functions that read header fields are public, since `keratine-client` parses a response's fields with them and
+//! takes their contracts with it.
 
 use crate::wire::{find_break, is_clean};
 
@@ -89,7 +92,7 @@ pub fn parse_head(raw: &[u8]) -> Result<Head, Refusal>
 
 /// The header fields from `start`, through the empty line that ends them.
 #[total]
-fn parse_fields(raw: &[u8], start: usize) -> Result<Vec<Field>, Refusal>
+pub fn parse_fields(raw: &[u8], start: usize) -> Result<Vec<Field>, Refusal>
     ensures { (fields : _) → result ≡ Ok fields → spec.AllFields fields }
 {
     let mut fields: Vec<Field> = Vec::new();
@@ -107,7 +110,7 @@ fn parse_fields(raw: &[u8], start: usize) -> Result<Vec<Field>, Refusal>
 
 /// The length that the `Content-Length` fields give, if they give one, and refuses lengths that differ.
 #[total]
-fn find_length(fields: &[Field]) -> Result<Option<usize>, Refusal>
+pub fn find_length(fields: &[Field]) -> Result<Option<usize>, Refusal>
     ensures { (length : _) → result ≡ Ok length → spec.OneLength fields.now length }
 {
     let mut length: Option<usize> = None;
@@ -129,7 +132,7 @@ fn find_length(fields: &[Field]) -> Result<Option<usize>, Refusal>
 
 /// Whether the `Transfer-Encoding` field asks for chunked, or `None` if there is none; two such fields are refused.
 #[total]
-fn find_coding(fields: &[Field]) -> Result<Option<bool>, Refusal>
+pub fn find_coding(fields: &[Field]) -> Result<Option<bool>, Refusal>
     ensures { (coding : _) → result ≡ Ok coding → spec.any_named fields.now spec.transfer_encoding ≡ spec.is_some coding }
 {
     let mut coding: Option<bool> = None;
@@ -148,7 +151,7 @@ fn find_coding(fields: &[Field]) -> Result<Option<bool>, Refusal>
 
 /// Whether a field is called `name`, in any case.
 #[total]
-fn any_named(fields: &[Field], name: &[u8]) -> bool
+pub fn any_named(fields: &[Field], name: &[u8]) -> bool
     ensures { result ≡ spec.any_named fields.now name.now }
 {
     let mut i = 0;
@@ -190,7 +193,7 @@ fn expects_continue(fields: &[Field]) -> bool {
 
 /// Whether no line starts with a space or a tab, which would fold it onto the line before (RFC 9112, 5.2).
 #[total]
-fn is_unfolded(raw: &[u8]) -> bool
+pub fn is_unfolded(raw: &[u8]) -> bool
     ensures { result ≡ spec.unfolded raw.now }
 {
     let mut i = 0;
@@ -205,7 +208,7 @@ fn is_unfolded(raw: &[u8]) -> bool
 
 /// Where the line that starts at `from` ends, if a CR LF ends it and it has no other CR or LF.
 #[total]
-fn line_end(raw: &[u8], from: usize) -> Option<usize>
+pub fn line_end(raw: &[u8], from: usize) -> Option<usize>
     ensures { (end : ℕ) → result ≡ Some end → (from ≤ end) × (end + 2 ≤ length raw.now) }
 {
     let end = find_break(raw, from)?;
@@ -292,7 +295,7 @@ fn parse_field(line: &[u8]) -> Option<Field>
 
 /// Where `byte` first is, from `from`.
 #[total]
-fn find_byte(bytes: &[u8], byte: u8, from: usize) -> Option<usize>
+pub fn find_byte(bytes: &[u8], byte: u8, from: usize) -> Option<usize>
     ensures { (at : ℕ) → result ≡ Some at → (from ≤ at) × (at < length bytes.now) × (get_elem? bytes.now at ≡ Some byte) }
 {
     let mut i = from;
@@ -321,7 +324,7 @@ fn trim(bytes: &[u8]) -> &[u8] {
 
 /// Whether `bytes` is a token (RFC 9110, 5.6.2): one or more letters, digits or ``!#$%&'*+-.^_`|~``.
 #[total]
-fn is_token(bytes: &[u8]) -> bool
+pub fn is_token(bytes: &[u8]) -> bool
     ensures { result ≡ spec.is_token bytes.now }
 {
     if bytes.is_empty() {
@@ -347,7 +350,7 @@ fn is_token_byte(byte: u8) -> bool
 
 /// Whether `name` is `lower` in any case. `lower` is lowercase.
 #[total]
-fn same_name(name: &[u8], lower: &[u8]) -> bool
+pub fn same_name(name: &[u8], lower: &[u8]) -> bool
     ensures { result ≡ spec.same_name name.now lower.now }
 {
     if name.len() != lower.len() {

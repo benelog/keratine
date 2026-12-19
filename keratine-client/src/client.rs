@@ -1,0 +1,618 @@
+//! The client: connecting over TCP or TLS, sending a request, and reading its response with `keratine::wire`'s
+//! framing and `parse_response_head`.
+//!
+//! This is dialect code that moves bytes between the socket and the proved functions; what it does with them is
+//! checked by its tests, not proved.
+
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kera_tls::{TlsConfig, TlsError, TlsStream};
+use kera_x509::TrustAnchors;
+use keratine::head::is_token;
+use keratine::wire::{head_bytes, is_clean, Chunk, Inbox};
+
+use crate::response_head::{framing, parse_response_head, Framing, HeadError, ResponseHead};
+use crate::url::Url;
+use crate::{ClientError, Phase};
+
+/// Timeouts and limits. Each timeout bounds the whole of its part, not each read, as the server's do.
+#[derive(Debug, Clone)]
+pub struct ClientConfig {
+    /// For connecting and the TLS handshake. Looking up the host's name has no timeout of its own.
+    pub connect_timeout: Duration,
+    /// For each write of the request.
+    pub write_timeout: Duration,
+    /// For the response's head, from the end of the request.
+    pub head_timeout: Duration,
+    /// For the response's body, from the end of its head.
+    pub body_timeout: Duration,
+    pub max_head_bytes: usize,
+    pub max_body_bytes: usize,
+    /// Sent as `User-Agent` unless the request has its own; empty sends none.
+    pub user_agent: String,
+}
+
+impl Default for ClientConfig {
+    fn default() -> ClientConfig {
+        ClientConfig {
+            connect_timeout: Duration::from_secs(10),
+            write_timeout: Duration::from_secs(30),
+            head_timeout: Duration::from_secs(30),
+            body_timeout: Duration::from_secs(60),
+            max_head_bytes: 64 * 1024,
+            max_body_bytes: 16 * 1024 * 1024,
+            user_agent: "keratine-client".to_string(),
+        }
+    }
+}
+
+/// An HTTP/1.1 request: a method, a URL, header fields and a body.
+#[derive(Debug, Clone)]
+pub struct Request {
+    method: String,
+    url: Url,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Request {
+    pub fn new(method: &str, url: &str) -> Result<Request, ClientError> {
+        Ok(Request { method: method.to_string(), url: Url::parse(url)?, headers: Vec::new(), body: Vec::new() })
+    }
+
+    pub fn get(url: &str) -> Result<Request, ClientError> {
+        Request::new("GET", url)
+    }
+
+    pub fn head(url: &str) -> Result<Request, ClientError> {
+        Request::new("HEAD", url)
+    }
+
+    pub fn post(url: &str) -> Result<Request, ClientError> {
+        Request::new("POST", url)
+    }
+
+    pub fn put(url: &str) -> Result<Request, ClientError> {
+        Request::new("PUT", url)
+    }
+
+    pub fn delete(url: &str) -> Result<Request, ClientError> {
+        Request::new("DELETE", url)
+    }
+
+    /// Adds a header field. `Content-Length`, `Transfer-Encoding` and `Connection` are the client's own, and a request
+    /// that sets one is refused when it is sent, as is a name that isn't a token or a value with a CR, an LF or a NUL.
+    pub fn header(mut self, name: &str, value: &str) -> Request {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    pub fn body(mut self, body: Vec<u8>) -> Request {
+        self.body = body;
+        self
+    }
+
+    pub fn text(self, text: &str) -> Request {
+        self.body(text.as_bytes().to_vec())
+    }
+
+    pub fn method(&self) -> &str {
+        &self.method
+    }
+
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    /// The request line and the header fields, through the empty line.
+    pub(crate) fn head_bytes(&self, user_agent: &str) -> Result<Vec<u8>, ClientError> {
+        if !is_token(self.method.as_bytes()) {
+            return Err(ClientError::Request(format!("the method {:?} is not a token", self.method)));
+        }
+        let mut lines: Vec<Vec<u8>> = Vec::with_capacity(self.headers.len() + 5);
+        lines.push(format!("{} {} HTTP/1.1", self.method, self.url.target).into_bytes());
+        let mut has_host = false;
+        let mut has_agent = false;
+        for (name, value) in &self.headers {
+            if !is_token(name.as_bytes()) {
+                return Err(ClientError::Request(format!("the header name {:?} is not a token", name)));
+            }
+            if !is_clean(value.as_bytes()) {
+                return Err(ClientError::Request(format!("the value of {} has a CR, an LF or a NUL", name)));
+            }
+            let lower = name.to_ascii_lowercase();
+            if lower == "content-length" || lower == "transfer-encoding" || lower == "connection" {
+                return Err(ClientError::Request(format!("the client sets {} itself", name)));
+            }
+            has_host = has_host || lower == "host";
+            has_agent = has_agent || lower == "user-agent";
+        }
+        if !has_host {
+            lines.push(format!("Host: {}", self.url.authority()).into_bytes());
+        }
+        if !has_agent && !user_agent.is_empty() && is_clean(user_agent.as_bytes()) {
+            lines.push(format!("User-Agent: {}", user_agent).into_bytes());
+        }
+        for (name, value) in &self.headers {
+            lines.push(format!("{}: {}", name, value.trim()).into_bytes());
+        }
+        let sends_length = !self.body.is_empty() || self.method == "POST" || self.method == "PUT" || self.method == "PATCH";
+        if sends_length {
+            lines.push(format!("Content-Length: {}", self.body.len()).into_bytes());
+        }
+        lines.push(b"Connection: close".to_vec());
+        // `head_bytes` leaves out a line with a CR, an LF or a NUL, and its contract says that no value can end a line
+        // early; every line here was checked above, so none is left out.
+        Ok(head_bytes(&lines))
+    }
+}
+
+/// A response whose body has been read whole.
+#[derive(Debug, Clone)]
+pub struct Response {
+    status: u16,
+    reason: String,
+    is_http10: bool,
+    headers: Vec<(String, String)>,
+    framing: Framing,
+    body: Vec<u8>,
+}
+
+impl Response {
+    fn from_head(head: ResponseHead, framing: Framing, body: Vec<u8>) -> Response {
+        let ResponseHead { is_http10, status, reason, fields, .. } = head;
+        let mut headers = Vec::with_capacity(fields.len());
+        for field in fields {
+            // The parser has checked the bytes; a value that isn't UTF-8, such as Latin-1 text, is kept as near as it goes.
+            headers.push((String::from_utf8_lossy(&field.name).to_string(), String::from_utf8_lossy(&field.value).to_string()));
+        }
+        Response { status, reason: String::from_utf8_lossy(&reason).to_string(), is_http10, headers, framing, body }
+    }
+
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    pub fn is_success(&self) -> bool {
+        self.status >= 200 && self.status < 300
+    }
+
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+
+    /// Whether the server answered in HTTP/1.0.
+    pub fn is_http10(&self) -> bool {
+        self.is_http10
+    }
+
+    /// The header fields in the order they came.
+    pub fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+
+    /// The first field called `name`, in any case.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(field, _)| field.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
+    }
+
+    /// How the body was framed.
+    pub fn framing(&self) -> Framing {
+        self.framing
+    }
+
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    pub fn into_body(self) -> Vec<u8> {
+        self.body
+    }
+
+    pub fn text(&self) -> Result<&str, ClientError> {
+        std::str::from_utf8(&self.body).map_err(|_| ClientError::BadResponse("the body is not UTF-8"))
+    }
+}
+
+/// Sends requests, each over a connection of its own that it closes after the response.
+pub struct Client {
+    config: ClientConfig,
+    anchors: Option<Arc<TrustAnchors>>,
+}
+
+impl Client {
+    /// A client for `http` URLs. An `https` request needs trust anchors, from `with_anchors` or `with_system_anchors`.
+    pub fn new() -> Client {
+        Client { config: ClientConfig::default(), anchors: None }
+    }
+
+    /// A client that trusts the certificates of the system's CA bundle.
+    pub fn with_system_anchors() -> Result<Client, ClientError> {
+        let anchors = TrustAnchors::system().map_err(|error| ClientError::Tls(TlsError::Certificate(error)))?;
+        Ok(Client::with_anchors(Arc::new(anchors)))
+    }
+
+    pub fn with_anchors(anchors: Arc<TrustAnchors>) -> Client {
+        Client { config: ClientConfig::default(), anchors: Some(anchors) }
+    }
+
+    pub fn with_config(mut self, config: ClientConfig) -> Client {
+        self.config = config;
+        self
+    }
+
+    pub fn config(&self) -> &ClientConfig {
+        &self.config
+    }
+
+    pub fn get(&self, url: &str) -> Result<Response, ClientError> {
+        self.send(&Request::get(url)?)
+    }
+
+    /// Connects, sends `request`, reads the whole response, and closes the connection.
+    pub fn send(&self, request: &Request) -> Result<Response, ClientError> {
+        let head = request.head_bytes(&self.config.user_agent)?;
+        let mut connection = connect(&request.url, &self.config, self.anchors.as_ref())?;
+        let sent = write_request(&mut connection, &head, &request.body);
+        let answers_head = request.method == "HEAD";
+        let result = match sent {
+            Ok(()) => read_response(&mut connection, answers_head, &self.config),
+            // A server may answer before it has read the whole body, as with 413, and close; its answer is worth more
+            // than the failed write.
+            Err(ClientError::Io(reason)) => match read_response(&mut connection, answers_head, &self.config) {
+                Ok(response) => Ok(response),
+                Err(_) => Err(ClientError::Io(reason)),
+            },
+            Err(error) => Err(error),
+        };
+        connection.close();
+        result
+    }
+}
+
+impl Default for Client {
+    fn default() -> Client {
+        Client::new()
+    }
+}
+
+/// Why a read gave no bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReadFailure {
+    /// The part's deadline passed.
+    TimedOut,
+    /// The stream ended where it shouldn't have: over TLS, without close_notify.
+    Cut,
+    Failed(String),
+}
+
+/// Where a response's bytes come from. `read_some` gives 0 when the stream ended as it should: TCP's end, or TLS's
+/// close_notify.
+pub(crate) trait Source {
+    fn read_some(&mut self, buffer: &mut [u8]) -> Result<usize, ReadFailure>;
+    fn set_deadline(&mut self, deadline: Instant);
+}
+
+/// A TCP stream that waits no later than a deadline, and remembers why it stopped: TLS reports both a timeout and an
+/// end without close_notify as an error of kind `UnexpectedEof`, and the client tells them apart by asking this.
+struct Socket {
+    tcp: TcpStream,
+    deadline: Option<Instant>,
+    timed_out: bool,
+    ended: bool,
+}
+
+impl Read for Socket {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if let Some(deadline) = self.deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    self.timed_out = true;
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "the deadline passed".to_string()));
+                }
+                // A zero timeout would mean no timeout at all.
+                self.tcp.set_read_timeout(Some((deadline - now).max(Duration::from_millis(1))))?;
+            }
+            match self.tcp.read(buffer) {
+                Ok(0) if !buffer.is_empty() => {
+                    self.ended = true;
+                    return Ok(0);
+                }
+                Ok(count) => return Ok(count),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock || error.kind() == io::ErrorKind::TimedOut => {
+                    if self.deadline.is_none() {
+                        self.timed_out = true;
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+impl Write for Socket {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        match self.tcp.write(data) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock || error.kind() == io::ErrorKind::TimedOut => {
+                self.timed_out = true;
+                Err(error)
+            }
+            other => other,
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+enum Connection {
+    Plain(Socket),
+    Tls(Box<TlsStream<Socket>>),
+}
+
+impl Connection {
+    fn socket(&self) -> &Socket {
+        match self {
+            Connection::Plain(socket) => socket,
+            Connection::Tls(tls) => tls.get_ref(),
+        }
+    }
+
+    fn socket_mut(&mut self) -> &mut Socket {
+        match self {
+            Connection::Plain(socket) => socket,
+            Connection::Tls(tls) => tls.get_mut(),
+        }
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        match self {
+            Connection::Plain(socket) => socket.write_all(data),
+            Connection::Tls(tls) => tls.write_all(data),
+        }
+    }
+
+    /// Sends close_notify over TLS, and ends the TCP stream. A failure here changes nothing for the response.
+    fn close(&mut self) {
+        if let Connection::Tls(tls) = self {
+            let _ = tls.close();
+        }
+        let _ = self.socket().tcp.shutdown(Shutdown::Both);
+    }
+}
+
+impl Source for Connection {
+    fn read_some(&mut self, buffer: &mut [u8]) -> Result<usize, ReadFailure> {
+        let result = match self {
+            Connection::Plain(socket) => socket.read(buffer),
+            Connection::Tls(tls) => tls.read(buffer),
+        };
+        match result {
+            Ok(count) => Ok(count),
+            Err(error) => {
+                let socket = self.socket();
+                if socket.timed_out {
+                    Err(ReadFailure::TimedOut)
+                } else if socket.ended {
+                    Err(ReadFailure::Cut)
+                } else {
+                    Err(ReadFailure::Failed(format!("{}", error)))
+                }
+            }
+        }
+    }
+
+    fn set_deadline(&mut self, deadline: Instant) {
+        self.socket_mut().deadline = Some(deadline);
+    }
+}
+
+/// Connects to the URL's host, trying each of its addresses in turn, and runs the TLS handshake for `https`, all
+/// within `connect_timeout`.
+fn connect(url: &Url, config: &ClientConfig, anchors: Option<&Arc<TrustAnchors>>) -> Result<Connection, ClientError> {
+    if url.is_https && anchors.is_none() {
+        return Err(ClientError::NoTrustAnchors);
+    }
+    let deadline = Instant::now() + config.connect_timeout;
+    let host = url.host_name();
+    let addresses: Vec<SocketAddr> = match (host, url.port).to_socket_addrs() {
+        Ok(addresses) => addresses.collect(),
+        Err(error) => return Err(ClientError::Connect(format!("cannot resolve {}: {}", host, error))),
+    };
+    if addresses.is_empty() {
+        return Err(ClientError::Connect(format!("no address for {}", host)));
+    }
+    let mut failures: Vec<String> = Vec::new();
+    let mut timed_out = false;
+    let mut tcp = None;
+    for address in &addresses {
+        let now = Instant::now();
+        if now >= deadline {
+            timed_out = true;
+            break;
+        }
+        match TcpStream::connect_timeout(address, deadline - now) {
+            Ok(stream) => {
+                tcp = Some(stream);
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::TimedOut || error.kind() == io::ErrorKind::WouldBlock => {
+                timed_out = true;
+                failures.push(format!("{}: timed out", address));
+            }
+            Err(error) => failures.push(format!("{}: {}", address, error)),
+        }
+    }
+    let Some(tcp) = tcp else {
+        if timed_out && Instant::now() >= deadline {
+            return Err(ClientError::TimedOut(Phase::Connect));
+        }
+        return Err(ClientError::Connect(failures.join(", ")));
+    };
+    if let Err(error) = tcp.set_write_timeout(Some(config.write_timeout)) {
+        return Err(ClientError::Connect(format!("cannot set a timeout: {}", error)));
+    }
+    let socket = Socket { tcp, deadline: Some(deadline), timed_out: false, ended: false };
+    if !url.is_https {
+        return Ok(Connection::Plain(socket));
+    }
+    let Some(anchors) = anchors else { return Err(ClientError::NoTrustAnchors) };
+    let tls_config = TlsConfig::new(host, anchors.clone());
+    match kera_tls::connect(socket, &tls_config) {
+        Ok(tls) => Ok(Connection::Tls(Box::new(tls))),
+        Err(TlsError::Io(_)) if Instant::now() >= deadline => Err(ClientError::TimedOut(Phase::Connect)),
+        Err(error) => Err(ClientError::Tls(error)),
+    }
+}
+
+fn write_request(connection: &mut Connection, head: &[u8], body: &[u8]) -> Result<(), ClientError> {
+    // One write for a small request, so that it goes in as few packets and TLS records as it can.
+    let result = if body.len() <= 16 * 1024 {
+        let mut whole = Vec::with_capacity(head.len() + body.len());
+        whole.extend_from_slice(head);
+        whole.extend_from_slice(body);
+        connection.write_all(&whole)
+    } else {
+        let mut result = connection.write_all(head);
+        if result.is_ok() {
+            result = connection.write_all(body);
+        }
+        result
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(_) if connection.socket().timed_out => Err(ClientError::TimedOut(Phase::Write)),
+        Err(error) => Err(ClientError::Io(format!("cannot send the request: {}", error))),
+    }
+}
+
+/// Reads a response: interim 1xx heads are skipped, then the head and the body that its framing gives.
+pub(crate) fn read_response<S: Source>(source: &mut S, answers_head: bool, config: &ClientConfig) -> Result<Response, ClientError> {
+    let mut inbox = Inbox::new();
+    source.set_deadline(Instant::now() + config.head_timeout);
+    let head = loop {
+        let raw = read_head(source, &mut inbox, config.max_head_bytes)?;
+        let head = match parse_response_head(&raw) {
+            Ok(head) => head,
+            Err(HeadError::Malformed) => return Err(ClientError::BadResponse("the head is malformed or ambiguous")),
+            Err(HeadError::Version) => return Err(ClientError::BadResponse("the response is not HTTP/1.0 or HTTP/1.1")),
+            Err(HeadError::Coding) => return Err(ClientError::BadResponse("the transfer coding is not chunked")),
+        };
+        if head.status == 101 {
+            return Err(ClientError::BadResponse("the server switched protocols, which the client didn't ask for"));
+        }
+        if head.status >= 200 {
+            break head;
+        }
+    };
+    source.set_deadline(Instant::now() + config.body_timeout);
+    let framing = framing(&head, answers_head);
+    let body = read_body(source, &mut inbox, framing, config.max_body_bytes)?;
+    Ok(Response::from_head(head, framing, body))
+}
+
+fn read_more<S: Source>(source: &mut S, inbox: &mut Inbox) -> Result<usize, ReadFailure> {
+    let mut buffer = [0u8; 16384];
+    let count = source.read_some(&mut buffer)?.min(buffer.len());
+    inbox.extend(&buffer[..count]);
+    Ok(count)
+}
+
+/// The status line and the header fields, through the empty line.
+fn read_head<S: Source>(source: &mut S, inbox: &mut Inbox, limit: usize) -> Result<Vec<u8>, ClientError> {
+    loop {
+        if let Some(head) = inbox.take_head() {
+            if head.len() > limit {
+                return Err(ClientError::TooLarge("head"));
+            }
+            return Ok(head);
+        }
+        if inbox.len() > limit {
+            return Err(ClientError::TooLarge("head"));
+        }
+        let ended = match read_more(source, inbox) {
+            Ok(0) => "",
+            Ok(_) => continue,
+            Err(ReadFailure::Cut) => " without close_notify",
+            Err(ReadFailure::TimedOut) => return Err(ClientError::TimedOut(Phase::Head)),
+            Err(ReadFailure::Failed(reason)) => return Err(ClientError::Io(reason)),
+        };
+        return Err(ClientError::Io(if inbox.len() == 0 {
+            format!("the server closed the connection{} before it answered", ended)
+        } else {
+            format!("the server closed the connection{} inside the response's head", ended)
+        }));
+    }
+}
+
+/// The body, framed as `framing` says.
+fn read_body<S: Source>(source: &mut S, inbox: &mut Inbox, framing: Framing, limit: usize) -> Result<Vec<u8>, ClientError> {
+    match framing {
+        Framing::Empty => Ok(Vec::new()),
+        Framing::Length(count) => {
+            if count > limit {
+                return Err(ClientError::TooLarge("body"));
+            }
+            loop {
+                if let Some(body) = inbox.take(count) {
+                    return Ok(body);
+                }
+                match read_more(source, inbox) {
+                    Ok(0) | Err(ReadFailure::Cut) => {
+                        return Err(ClientError::BodyCut { received: inbox.len(), expected: Some(count) });
+                    }
+                    Ok(_) => {}
+                    Err(ReadFailure::TimedOut) => return Err(ClientError::TimedOut(Phase::Body)),
+                    Err(ReadFailure::Failed(reason)) => return Err(ClientError::Io(reason)),
+                }
+            }
+        }
+        Framing::Chunked => {
+            let mut body = Vec::new();
+            loop {
+                match inbox.take_chunk(&mut body, limit) {
+                    Chunk::Data => {}
+                    Chunk::Last => return Ok(body),
+                    Chunk::Bad => return Err(ClientError::BadResponse("a chunk of the body is malformed")),
+                    Chunk::TooLarge => return Err(ClientError::TooLarge("body")),
+                    Chunk::More => match read_more(source, inbox) {
+                        Ok(0) | Err(ReadFailure::Cut) => {
+                            return Err(ClientError::BodyCut { received: body.len(), expected: None });
+                        }
+                        Ok(_) => {}
+                        Err(ReadFailure::TimedOut) => return Err(ClientError::TimedOut(Phase::Body)),
+                        Err(ReadFailure::Failed(reason)) => return Err(ClientError::Io(reason)),
+                    },
+                }
+            }
+        }
+        Framing::UntilClose => {
+            loop {
+                if inbox.len() > limit {
+                    return Err(ClientError::TooLarge("body"));
+                }
+                match read_more(source, inbox) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    // Over TLS, an end without close_notify could be anyone's, so a body that only the end frames is
+                    // not known to be whole.
+                    Err(ReadFailure::Cut) => return Err(ClientError::BodyCut { received: inbox.len(), expected: None }),
+                    Err(ReadFailure::TimedOut) => return Err(ClientError::TimedOut(Phase::Body)),
+                    Err(ReadFailure::Failed(reason)) => return Err(ClientError::Io(reason)),
+                }
+            }
+            let count = inbox.len();
+            Ok(match inbox.take(count) {
+                Some(body) => body,
+                None => Vec::new(),
+            })
+        }
+    }
+}

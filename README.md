@@ -13,6 +13,8 @@ A rattlesnake's rattle is made of keratin, segment by segment.
   Every crate is checked by Rattle's prover, so a request can't make the server read or write memory it shouldn't, even through the HTTP parser or the MySQL protocol reader.
 * **A proved HTTP parser.**
   The code that frames requests, parses their heads and writes response heads has contracts that the build proves: no request can panic it, a head ends at its first empty line, an accepted head can't be read two ways, and no header value can add a header to a response.
+* **An HTTP client with the same proofs.**
+  `keratine-client` calls other services over HTTP and HTTPS, and reads their responses with the server's proved framing and a response-head parser whose contracts the build proves too.
 * **Plain functions.**
   A handler is `Fn(&Request) -> Result<Response, HttpError>`, registered as a closure or a function name, and what runs is what the code registers.
 * **Failures are values.**
@@ -31,6 +33,7 @@ A rattlesnake's rattle is made of keratin, segment by segment.
 | `keratine-sqlite` | `keratine_sqlite` | The SQLite driver, over SQLite's C library |
 | `keratine-mysql` | `keratine_mysql` | The MySQL driver, in Rattle |
 | `keratine-test` | `keratine_test` | A test client that calls an app without a network |
+| `keratine-client` | `keratine_client` | An HTTP/1.1 client over TCP and over TLS 1.3, with a proved response parser |
 | `kera-json` | `kera_json` | JSON values, parsing and writing |
 | `kera-sha` | `kera_sha` | SHA-1, SHA-256, SHA-384 and SHA-512, HMAC-SHA-256 and HMAC-SHA-384, and HKDF |
 | `kera-rsa` | `kera_rsa` | RSA public keys (PEM, DER), OAEP encryption, and PSS and PKCS #1 v1.5 signature verification |
@@ -100,6 +103,7 @@ The first build proves Rattle's standard library and the crates it uses, which t
 |---|---|
 | The web framework | `@keratine//keratine-core:keratine` |
 | The test client, in `test_deps` | `@keratine//keratine-test:keratine_test` |
+| An HTTP client, for `http` and `https` | `@keratine//keratine-client:keratine_client` |
 | Databases, and the MySQL driver | `@keratine//keratine-db:keratine_db`, `@keratine//keratine-mysql:keratine_mysql` |
 | The SQLite driver | `@keratine//keratine-sqlite:keratine_sqlite`, and see below |
 | JSON, hashes, RSA, ciphers or X25519 and P-256 alone | `@keratine//kera-json:kera_json`, `@keratine//kera-sha:kera_sha`, `@keratine//kera-rsa:kera_rsa`, `@keratine//kera-aead:kera_aead`, `@keratine//kera-ecc:kera_ecc` |
@@ -164,8 +168,8 @@ Every crate builds, and every test passes, with the compiler bootstrapped from R
 
 | What | Verdict |
 |---|---|
-| `kera-json`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-x509`, `kera-tls`, `keratine-core`, `keratine-db`, `keratine-mysql`, `keratine-sqlite`, `keratine-test` | Proved memory safe, every module, with their tests |
-| `keratine-mysql`'s and `kera-tls`'s `live_check` | Executables with an unconditional verdict |
+| `kera-json`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-x509`, `kera-tls`, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-sqlite`, `keratine-test` | Proved memory safe, every module, with their tests |
+| `keratine-mysql`'s, `kera-tls`'s and `keratine-client`'s `live_check` | Executables with an unconditional verdict |
 | `example-todo`, and `keratine-sqlite`'s tests | An executable with a verdict that assumes `keratine_sqlite`'s C functions as axioms |
 
 No module is left out of a proof with `unproved`.
@@ -178,9 +182,11 @@ The verdict also trusts SQLite and the shim in `keratine-sqlite/c/`, the backend
 
 `keratine-core`'s HTTP framing, head parser, response heads and percent-encoding are plain Rattle with functional contracts, which the build proves.
 "What is proved about HTTP" in `notes/decisions.md` lists each claim and what it assumes.
+`keratine-client` reuses that framing, and its response-head parser is plain Rattle with contracts that the build proves as well; "An HTTP client" in `notes/decisions.md` lists them.
 The rest of Keratine is proved memory safe, with no functional contract.
 The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, in plain TCP and over TLS 1.3, also with `require_secure_transport=ON`, and the example serves its API on SQLite and on MySQL.
 `kera-tls` replays RFC 8448's 1-RTT and HelloRetryRequest traces byte for byte, and its live check fetches `https://www.google.com/` with each of its three suites.
 Its live check also passes against `github.com`, `example.com` and `www.rfc-editor.org`, whose chains need P-384 keys.
+`keratine-client`'s live check (`bazel run //keratine-client:live_check`) fetches `http://example.com/` and `https://www.google.com/`, both chunked, and pages framed by `Content-Length` over both.
 
 `notes/decisions.md` explains each piece and what was rejected.
