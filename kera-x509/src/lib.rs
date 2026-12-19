@@ -2,10 +2,10 @@
 //! anchors from a PEM bundle, validity dates and host names.
 //!
 //! What a certificate says is read into `Certificate`: names as their encoded bytes, validity as Unix seconds,
-//! the subject's key (RSA, or P-256), basicConstraints, keyUsage, extKeyUsage, and subjectAltName's dNSNames and
-//! iPAddresses. Signatures by RSA PKCS #1 v1.5 and RSASSA-PSS with SHA-256 or SHA-384, and ECDSA P-256 with SHA-256
-//! or SHA-384, are checked; any other algorithm is refused when a signature by it is checked, and so are keys of
-//! other kinds, such as P-384, which appear in some public chains.
+//! the subject's key (RSA, P-256 or P-384), basicConstraints, keyUsage, extKeyUsage, and subjectAltName's dNSNames
+//! and iPAddresses. Signatures by RSA PKCS #1 v1.5 and RSASSA-PSS with SHA-256 or SHA-384, and ECDSA P-256 or P-384
+//! with SHA-256 or SHA-384, are checked; any other algorithm is refused when a signature by it is checked, and so are
+//! keys of other kinds, such as P-521 or Ed25519.
 //!
 //! `verify_server` checks what a TLS server presents: the host name, the leaf's usage, and a path through the
 //! intermediates to one of the `TrustAnchors`. There is no revocation (CRL, OCSP), no policy processing and no name
@@ -43,7 +43,7 @@ pub enum X509Error {
     TooLarge,
     /// A signature uses an algorithm that this crate doesn't verify.
     UnsupportedAlgorithm,
-    /// An issuer's key is of a kind that this crate doesn't use, such as P-384.
+    /// An issuer's key is of a kind that this crate doesn't use, such as P-521 or Ed25519.
     UnsupportedKey,
     /// A signature does not verify, or its algorithm doesn't fit the issuer's key.
     BadSignature,

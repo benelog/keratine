@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::net::IpAddr;
 
-use kera_x509::{verify_server, Certificate, SignatureAlgorithm, MAX_PRESENTED};
+use kera_x509::{verify_server, Certificate, PublicKey, SignatureAlgorithm, MAX_PRESENTED};
 
 use crate::cipher::{CipherSuite, Protection};
 use crate::codec::{handshake_message, put_extension, put_u16, put_u24, put_vec16, put_vec8, Reader};
@@ -36,6 +36,7 @@ const SECP256R1: u16 = 0x0017;
 const TLS13: u16 = 0x0304;
 
 const ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+const ECDSA_SECP384R1_SHA384: u16 = 0x0503;
 const RSA_PSS_RSAE_SHA256: u16 = 0x0804;
 const RSA_PSS_RSAE_SHA384: u16 = 0x0805;
 const RSA_PKCS1_SHA256: u16 = 0x0401;
@@ -43,7 +44,14 @@ const RSA_PKCS1_SHA384: u16 = 0x0501;
 
 /// The schemes offered in signature_algorithms. PKCS #1 v1.5 is only for signatures in certificates: RFC 8446 (4.2.3)
 /// lets a client list it for them, and a CertificateVerify by it is refused.
-const OFFERED_SCHEMES: [u16; 5] = [ECDSA_SECP256R1_SHA256, RSA_PSS_RSAE_SHA256, RSA_PSS_RSAE_SHA384, RSA_PKCS1_SHA256, RSA_PKCS1_SHA384];
+const OFFERED_SCHEMES: [u16; 6] = [
+    ECDSA_SECP256R1_SHA256,
+    ECDSA_SECP384R1_SHA384,
+    RSA_PSS_RSAE_SHA256,
+    RSA_PSS_RSAE_SHA384,
+    RSA_PKCS1_SHA256,
+    RSA_PKCS1_SHA384,
+];
 
 /// ServerHello.random of a HelloRetryRequest: SHA-256 of "HelloRetryRequest" (RFC 8446, 4.1.3).
 const RETRY_RANDOM: [u8; 32] = [
@@ -528,10 +536,20 @@ impl<'a> Client<'a> {
 }
 
 /// Checks CertificateVerify's signature (RFC 8446, 4.4.3) over 64 spaces, the context string, a zero byte and the
-/// transcript hash, with one of the schemes offered for it.
-fn verify_certificate_verify(leaf: &Certificate, scheme: u16, signature: &[u8], transcript_hash: &[u8]) -> Result<(), TlsError> {
+/// transcript hash, with one of the schemes offered for it. An ECDSA scheme in TLS 1.3 names the curve as well as
+/// the hash, so the leaf's key has to be on that curve.
+pub(crate) fn verify_certificate_verify(leaf: &Certificate, scheme: u16, signature: &[u8], transcript_hash: &[u8]) -> Result<(), TlsError> {
+    let curve_matches = match (scheme, leaf.public_key()) {
+        (ECDSA_SECP256R1_SHA256, PublicKey::P256(_)) | (ECDSA_SECP384R1_SHA384, PublicKey::P384(_)) => true,
+        (ECDSA_SECP256R1_SHA256, _) | (ECDSA_SECP384R1_SHA384, _) => false,
+        _ => true,
+    };
+    if !curve_matches {
+        return Err(TlsError::protocol(ILLEGAL_PARAMETER, "CertificateVerify names a curve other than the leaf key's"));
+    }
     let algorithm = match scheme {
         ECDSA_SECP256R1_SHA256 => SignatureAlgorithm::EcdsaSha256,
+        ECDSA_SECP384R1_SHA384 => SignatureAlgorithm::EcdsaSha384,
         RSA_PSS_RSAE_SHA256 => SignatureAlgorithm::RsaPssSha256,
         RSA_PSS_RSAE_SHA384 => SignatureAlgorithm::RsaPssSha384,
         _ => return Err(TlsError::protocol(ILLEGAL_PARAMETER, "CertificateVerify uses a scheme that wasn't offered for it")),

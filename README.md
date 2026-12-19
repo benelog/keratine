@@ -20,7 +20,7 @@ A rattlesnake's rattle is made of keratin, segment by segment.
 * **A database layer of its own.**
   SQLite comes linked from source, and the MySQL driver speaks MySQL's protocol in Rattle, with no C client library, over TLS 1.3 if asked.
 * **Standalone pieces.**
-  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH and ECDSA P-256 (`kera-ecc`), X.509 certificates (`kera-x509`) and a TLS 1.3 client (`kera-tls`) depend on nothing but std and each other, so any Rattle program can take them alone.
+  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH and ECDSA P-256 and P-384 (`kera-ecc`), X.509 certificates (`kera-x509`) and a TLS 1.3 client (`kera-tls`) depend on nothing but std and each other, so any Rattle program can take them alone.
 
 ## Modules
 
@@ -35,7 +35,7 @@ A rattlesnake's rattle is made of keratin, segment by segment.
 | `kera-sha` | `kera_sha` | SHA-1, SHA-256, SHA-384 and SHA-512, HMAC-SHA-256 and HMAC-SHA-384, and HKDF |
 | `kera-rsa` | `kera_rsa` | RSA public keys (PEM, DER), OAEP encryption, and PSS and PKCS #1 v1.5 signature verification |
 | `kera-aead` | `kera_aead` | AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 |
-| `kera-ecc` | `kera_ecc` | X25519 and P-256 ECDH key exchange, and ECDSA P-256 signature verification |
+| `kera-ecc` | `kera_ecc` | X25519 and P-256 ECDH key exchange, and ECDSA P-256 and P-384 signature verification |
 | `kera-x509` | `kera_x509` | X.509 certificates: DER parsing, chains to trust anchors from a PEM bundle, validity and host names |
 | `kera-tls` | `kera_tls` | A TLS 1.3 client over any `Read + Write` |
 | `example-todo` | | A todo list with a JSON API, on SQLite or MySQL |
@@ -181,6 +181,6 @@ The verdict also trusts SQLite and the shim in `keratine-sqlite/c/`, the backend
 The rest of Keratine is proved memory safe, with no functional contract.
 The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, in plain TCP and over TLS 1.3, also with `require_secure_transport=ON`, and the example serves its API on SQLite and on MySQL.
 `kera-tls` replays RFC 8448's 1-RTT and HelloRetryRequest traces byte for byte, and its live check fetches `https://www.google.com/` with each of its three suites.
-It can't yet verify chains that need a P-384 key, which many public sites have, such as `github.com` and `example.com`.
+Its live check also passes against `github.com`, `example.com` and `www.rfc-editor.org`, whose chains need P-384 keys.
 
 `notes/decisions.md` explains each piece and what was rejected.

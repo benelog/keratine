@@ -3,7 +3,7 @@
 
 use crate::*;
 
-fn from_hex(text: &str) -> Vec<u8> {
+pub(crate) fn from_hex(text: &str) -> Vec<u8> {
     let digits = text.as_bytes();
     let mut bytes = Vec::new();
     let mut i = 0;
