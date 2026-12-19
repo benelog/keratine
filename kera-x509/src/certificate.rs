@@ -1,6 +1,6 @@
 //! A certificate (RFC 5280, 4.1), read from DER into the fields that TLS server authentication needs.
 
-use kera_ecc::P256PublicKey;
+use kera_ecc::{P256PublicKey, P384PublicKey};
 use kera_rsa::SignatureHash;
 
 use crate::der::{
@@ -23,6 +23,7 @@ const SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
 const SHA384: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
 const EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
 const PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+const SECP384R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
 const ECDSA_WITH_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 const ECDSA_WITH_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
 const BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
@@ -41,12 +42,14 @@ pub const KEY_CERT_SIGN: u16 = 1 << 5;
 pub enum PublicKey {
     Rsa(kera_rsa::PublicKey),
     P256(P256PublicKey),
-    /// A key of another kind or curve, such as P-384 or Ed25519, which this crate can't use. A trust anchor may
+    P384(P384PublicKey),
+    /// A key of another kind or curve, such as P-521 or Ed25519, which this crate can't use. A trust anchor may
     /// have one; a chain through it fails.
     Unsupported,
 }
 
-/// How a certificate is signed. Only the algorithms that the Web PKI and TLS 1.3 use with RSA and P-256 are known.
+/// How a certificate is signed. Only the algorithms that the Web PKI and TLS 1.3 use with RSA, P-256 and P-384 are
+/// known. ECDSA names only the hash; the curve is the key's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignatureAlgorithm {
     RsaPkcs1Sha256,
@@ -370,6 +373,12 @@ pub fn verify_signature(key: &PublicKey, algorithm: SignatureAlgorithm, message:
         (SignatureAlgorithm::EcdsaSha384, PublicKey::P256(key)) => {
             key.verify_prehashed(&kera_sha::sha384(message), signature).map_err(bad_signature)
         }
+        (SignatureAlgorithm::EcdsaSha256, PublicKey::P384(key)) => {
+            key.verify_prehashed(&kera_sha::sha256(message), signature).map_err(bad_signature)
+        }
+        (SignatureAlgorithm::EcdsaSha384, PublicKey::P384(key)) => {
+            key.verify_prehashed(&kera_sha::sha384(message), signature).map_err(bad_signature)
+        }
         _ => Err(X509Error::BadSignature),
     }
 }
@@ -505,13 +514,19 @@ fn public_key(contents: &[u8]) -> Result<PublicKey, X509Error> {
     if id == EC_PUBLIC_KEY {
         let curve = algorithm.read(OBJECT_IDENTIFIER)?;
         algorithm.finish()?;
-        if curve != PRIME256V1 {
-            return Ok(PublicKey::Unsupported);
+        if curve == PRIME256V1 {
+            return match P256PublicKey::from_sec1(key) {
+                Ok(key) => Ok(PublicKey::P256(key)),
+                Err(_) => Err(malformed("the P-256 public key is not an uncompressed point on the curve")),
+            };
         }
-        return match P256PublicKey::from_sec1(key) {
-            Ok(key) => Ok(PublicKey::P256(key)),
-            Err(_) => Err(malformed("the P-256 public key is not an uncompressed point on the curve")),
-        };
+        if curve == SECP384R1 {
+            return match P384PublicKey::from_sec1(key) {
+                Ok(key) => Ok(PublicKey::P384(key)),
+                Err(_) => Err(malformed("the P-384 public key is not an uncompressed point on the curve")),
+            };
+        }
+        return Ok(PublicKey::Unsupported);
     }
     Ok(PublicKey::Unsupported)
 }

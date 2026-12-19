@@ -5,7 +5,9 @@
 
 use crate::EccError;
 
-/// Reads a tag and a short-form length, the only form that a P-256 signature, at most 72 bytes, can have in DER.
+/// Reads a tag and a short-form length, the only form that a P-256 or P-384 signature can have in DER: the contents of a
+/// P-384 signature's SEQUENCE are at most 2 + 49 + 2 + 49 = 102 bytes, below the 128 that would need the long form,
+/// and DER forbids the long form for a shorter length.
 fn item(bytes: &[u8], tag: u8) -> Result<(&[u8], &[u8]), EccError> {
     if bytes.len() < 2 || bytes[0] != tag || bytes[1] >= 0x80 {
         return Err(EccError::BadSignature);
@@ -18,8 +20,8 @@ fn item(bytes: &[u8], tag: u8) -> Result<(&[u8], &[u8]), EccError> {
     Ok((&rest[..length], &rest[length..]))
 }
 
-/// A positive, minimally encoded INTEGER below 2^256, as 32 big-endian bytes.
-fn integer(contents: &[u8]) -> Result<[u8; 32], EccError> {
+/// A positive, minimally encoded INTEGER below 2^(8·size), as `size` big-endian bytes.
+fn integer(contents: &[u8], size: usize) -> Result<Vec<u8>, EccError> {
     let first = match contents.first() {
         Some(&first) => first,
         None => return Err(EccError::BadSignature),
@@ -34,16 +36,16 @@ fn integer(contents: &[u8]) -> Result<[u8; 32], EccError> {
         }
         digits = &contents[1..];
     }
-    if digits.len() > 32 {
+    if digits.len() > size {
         return Err(EccError::BadSignature);
     }
-    let mut out = [0u8; 32];
-    out[32 - digits.len()..].copy_from_slice(digits);
+    let mut out = vec![0u8; size];
+    out[size - digits.len()..].copy_from_slice(digits);
     Ok(out)
 }
 
-/// The signature's r and s, as 32 big-endian bytes each.
-pub(crate) fn parse_signature(der: &[u8]) -> Result<([u8; 32], [u8; 32]), EccError> {
+/// The signature's r and s, as `size` big-endian bytes each: 32 for P-256, 48 for P-384.
+pub(crate) fn parse_signature(der: &[u8], size: usize) -> Result<(Vec<u8>, Vec<u8>), EccError> {
     let (sequence, rest) = item(der, 0x30)?;
     if !rest.is_empty() {
         return Err(EccError::BadSignature);
@@ -53,5 +55,5 @@ pub(crate) fn parse_signature(der: &[u8]) -> Result<([u8; 32], [u8; 32]), EccErr
     if !rest.is_empty() {
         return Err(EccError::BadSignature);
     }
-    Ok((integer(r)?, integer(s)?))
+    Ok((integer(r, size)?, integer(s, size)?))
 }

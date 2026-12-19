@@ -13,7 +13,7 @@ use kera_x509::{Certificate, TrustAnchors, X509Error};
 use crate::cipher::Protection;
 use crate::codec::Reader;
 use crate::error::*;
-use crate::handshake::ClientSecrets;
+use crate::handshake::{verify_certificate_verify, ClientSecrets};
 use crate::schedule::{expand_label, finished_data, hkdf_label, Hash, Schedule};
 use crate::stream::connect_with;
 use crate::*;
@@ -766,10 +766,71 @@ fn builds_a_client_hello() {
     assert!(contains(hello, b"\x00\x0fwww.example.com\x00"));
     // Suites: ChaCha20-Poly1305, AES-128-GCM, AES-256-GCM.
     assert!(contains(hello, &[0, 6, 0x13, 0x03, 0x13, 0x01, 0x13, 0x02]));
+    // signature_algorithms: ECDSA on P-256 and P-384, RSA-PSS with SHA-256 and SHA-384, and PKCS #1 v1.5 for
+    // certificates.
+    let schemes = [0, 13, 0, 14, 0, 12, 4, 3, 5, 3, 8, 4, 8, 5, 4, 1, 5, 1];
+    assert!(contains(hello, &schemes));
 
     // No server_name for an address.
     let config = TlsConfig::new("127.0.0.1", Arc::new(TrustAnchors::new()));
     let mut server = Script::new(&[]);
     assert!(connect_with(&mut server, &config, &secrets).is_err());
     assert!(!contains(&server.output, b"127.0.0.1"));
+}
+
+/// A leaf with a P-384 key, from `kera-x509`'s tests, where the script that made it is.
+const P384_LEAF: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIICNTCCAbugAwIBAgIUC5ptkVgBhh6yQVh2bfT7Umfp888wCgYIKoZIzj0EAwIw\n\
+PzEWMBQGA1UECgwNS2VyYXRpbmUgVGVzdDElMCMGA1UEAwwcS2VyYSBUZXN0IFAt\n\
+Mzg0IEludGVybWVkaWF0ZTAeFw0yNTAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBa\n\
+MB8xHTAbBgNVBAMMFGxlYWYzODQua2VyYS5leGFtcGxlMHYwEAYHKoZIzj0CAQYF\n\
+K4EEACIDYgAERrj1vl0F15iyTLRTDc6ZAdt+CA+E3vw1fQF0e0GxFyKNa8R00MVE\n\
+oV2UHRgb5lx+GOMFSFH5APSHrc05lgfinrcdwqp+dgX5xQcnMSbToX4c8SyAyM3m\n\
+01MIBj6IrWn5o4GXMIGUMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMG\n\
+A1UdJQQMMAoGCCsGAQUFBwMBMB8GA1UdEQQYMBaCFGxlYWYzODQua2VyYS5leGFt\n\
+cGxlMB0GA1UdDgQWBBTf4CO5B1/xQMYSh5lqhqdndhiMqjAfBgNVHSMEGDAWgBSJ\n\
+RgYpc7/rjkyDzw/nqTsnAg6abjAKBggqhkjOPQQDAgNoADBlAjBNY44YDwP2B/Of\n\
+PbA3C/w/MIhDB8lxImJzM3GgqhxzYxpjDiRswVs4It1NZU4vgL4CMQD+Li9MRMHW\n\
+HDcE7r/7pbW7kvvJwD+8lGAsdeGvBMqgU0eE57OSAflDIcqNyt/PJL4=\n\
+-----END CERTIFICATE-----\n";
+
+/// CertificateVerify's signed content for the transcript hash SHA-384("Keratine CertificateVerify test"), signed with
+/// that leaf's key by `openssl dgst -sha384 -sign leaf384.key` and by `openssl dgst -sha256 -sign leaf384.key`.
+const P384_CERTIFICATE_VERIFY_SHA384: &str = concat!(
+    "3065023071aced8a2919716bf5a1ae3d79a13e7271d494bd651c66f2e587ce9be6c14d65b6ed66ea847bf69ad3e7d067d6a0990f0231",
+    "00f97eae14b0ef03c59e4465bd5dc3a58d9a5907cf1437b4d6339688ff43201907c6ad03999b16ecd2bf5464b89ce9b8eb",
+);
+const P384_CERTIFICATE_VERIFY_SHA256: &str = concat!(
+    "3064023069014a536ddcc80d23372eed9162ec6fbe9d4175f53d4100ceb50f78952645814aff5f8499ccb223b22aa3ef9681da550230",
+    "466feeadf9d9fe7acfa072a19efa13a85ddb11c32e29465df92e3bf2b718ad87974572f93339dfaeae99aa7faeae36a8",
+);
+
+#[test]
+fn verifies_an_ecdsa_p384_certificate_verify() {
+    let leaf = Certificate::from_pem(P384_LEAF).unwrap();
+    let transcript_hash = kera_sha::sha384(b"Keratine CertificateVerify test");
+    let signature = from_hex(P384_CERTIFICATE_VERIFY_SHA384);
+    verify_certificate_verify(&leaf, 0x0503, &signature, &transcript_hash).unwrap();
+
+    let mut forged = signature.clone();
+    let last = forged.len() - 1;
+    forged[last] ^= 1;
+    let error = verify_certificate_verify(&leaf, 0x0503, &forged, &transcript_hash).err().unwrap();
+    assert_eq!(error.alert(), Some(DECRYPT_ERROR));
+    let error = verify_certificate_verify(&leaf, 0x0503, &signature, &kera_sha::sha384(b"another transcript")).err().unwrap();
+    assert_eq!(error.alert(), Some(DECRYPT_ERROR));
+
+    // A P-384 key's signature over SHA-256 is good ECDSA, but ecdsa_secp256r1_sha256 names P-256, so it is refused.
+    let by_sha256 = from_hex(P384_CERTIFICATE_VERIFY_SHA256);
+    let mut content = vec![0x20u8; 64];
+    content.extend_from_slice(b"TLS 1.3, server CertificateVerify");
+    content.push(0);
+    content.extend_from_slice(&transcript_hash);
+    kera_x509::verify_signature(leaf.public_key(), kera_x509::SignatureAlgorithm::EcdsaSha256, &content, &by_sha256).unwrap();
+    let error = verify_certificate_verify(&leaf, 0x0403, &by_sha256, &transcript_hash).err().unwrap();
+    assert_eq!(error.alert(), Some(ILLEGAL_PARAMETER));
+    // And ecdsa_secp384r1_sha384 with RFC 8448's RSA leaf is refused for the same reason.
+    let error = verify_certificate_verify(&rfc_certificate(), 0x0503, &signature, &transcript_hash).err().unwrap();
+    assert_eq!(error.alert(), Some(ILLEGAL_PARAMETER));
 }

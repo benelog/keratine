@@ -114,7 +114,7 @@ The first phase, the primitives:
 
 - `kera-sha` has SHA-384 and SHA-512 (one compression function), HMAC-SHA-384, and HKDF-Extract and HKDF-Expand over SHA-256 and SHA-384.
 - `kera-aead` has AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305, each a key type with `seal` and `open`.
-- `kera-ecc` has X25519, ECDH on P-256, and ECDSA P-256 verification.
+- `kera-ecc` has X25519, ECDH on P-256, and ECDSA P-256 verification; ECDSA P-384 verification came later, for `kera-x509` (see below).
 - `kera-rsa` verifies RSASSA-PSS and RSASSA-PKCS1-v1_5 signatures with SHA-256 and SHA-384.
 
 The second phase is `kera-x509` for certificates and `kera-tls` for the handshake, the key schedule and the record layer, and TLS in the MySQL driver.
@@ -144,13 +144,15 @@ If AES's speed matters to MySQL over TLS, a bitsliced AES and a GHASH by constan
 
 ECDSA verification and the RSA signatures work on public values only, the key, the hash and the signature, so they branch freely.
 ECDSA reads uncompressed SEC1 points, checks that they lie on the curve, and reads DER signatures strictly: shortest lengths, positive minimal integers, nothing left over.
+P-256 and P-384 share one implementation over a field of `L` 64-bit limbs, by const generics: Montgomery arithmetic in `montgomery.rs`, and the Jacobian formulas and Shamir's trick in `ecdsa.rs`, with four limbs for P-256 and six for P-384, so that each curve adds only its constants and its key type.
+Rejected: a copy of the P-256 code with six limbs, which would have doubled the code that a reader checks for the same formulas.
 PKCS #1 v1.5 builds the one encoding a message has and compares it whole, so it refuses a DigestInfo without its NULL, which Wycheproof calls acceptable.
 PSS takes the salt as long as the hash, as TLS 1.3 requires.
 
 ### `kera-x509`
 
-`kera-x509` reads a certificate's DER into what server authentication needs: names as their encoded bytes, validity as Unix seconds, the key (RSA, or P-256), basicConstraints, keyUsage, extKeyUsage and subjectAltName's dNSNames and iPAddresses.
-It knows RSA PKCS #1 v1.5 and RSASSA-PSS with SHA-256 or SHA-384, and ECDSA with SHA-256 or SHA-384 by a P-256 key; any other algorithm or key is read and then refused when a signature by it is checked, so a bundle's anchors with other keys are kept and do no harm.
+`kera-x509` reads a certificate's DER into what server authentication needs: names as their encoded bytes, validity as Unix seconds, the key (RSA, P-256 or P-384), basicConstraints, keyUsage, extKeyUsage and subjectAltName's dNSNames and iPAddresses.
+It knows RSA PKCS #1 v1.5 and RSASSA-PSS with SHA-256 or SHA-384, and ECDSA with SHA-256 or SHA-384 by a P-256 or P-384 key, since X.509's ECDSA identifiers name the hash and the curve is the key's; any other algorithm or key, such as P-521 or Ed25519, is read and then refused when a signature by it is checked, so a bundle's anchors with other keys are kept and do no harm.
 The DER reader is strict: one-byte tags, definite lengths in their shortest form, nothing left over, and a certificate of at most 64 KiB.
 The parser doesn't recurse; the path search recurses at most eight intermediates deep, takes at most 16 certificates from a server, and checks at most 64 signatures, so a server that sends many certificates with the same names can't make it slow.
 
@@ -165,16 +167,22 @@ Rejected: the common-name fallback, which RFC 6125 discourages and browsers drop
 Names are compared as bytes, not by RFC 5280's normalization, since issuers encode a child's issuer name by copying their own subject, and normalization brings Unicode case folding into the trusted path.
 Revocation (CRL and OCSP) was left out: it needs network fetches during a handshake, and a client that ignores a fetch that fails, as most do, gains little; nameConstraints and certificate policies were left out too, so an intermediate with critical nameConstraints is refused rather than half-checked.
 
-Many public chains need a P-384 key, which `kera-ecc` doesn't have: `github.com`, `example.com` and `www.rfc-editor.org` fail with "an issuer's key is of an unsupported kind", while `www.google.com`, whose chain is RSA up to a P-256 leaf, passes.
-P-384 verification is the next step for outgoing HTTPS; it needs a six-limb field and a longer DER signature form in `kera-ecc`.
+Many public chains need a P-384 key: `github.com`, `example.com` and `www.rfc-editor.org` failed with "an issuer's key is of an unsupported kind", while `www.google.com`, whose chain is RSA up to a P-256 leaf, passed.
+So `kera-ecc` gained ECDSA P-384 verification (issue #9), and all four now pass the live check.
+A P-384 signature still fits DER's short length form: its SEQUENCE holds at most 2 + 49 + 2 + 49 = 102 bytes, and DER forbids the long form below 128, so the reader stays as strict as for P-256 and refuses Wycheproof's long-form cases; only P-521 would need the long form.
+P-384 is tested against 60 cases of Wycheproof's `ecdsa_secp384r1_sha384_test.json`, up to three of each kind by result and flags and the cases about lengths in the long form, overflowing lengths, padded integers and non-minimal tags.
+All 504 of that file's cases passed once in a scratch program, which isn't kept, since the tests can't read the file.
+P-384 ECDH as a key-exchange group was left out: no server met so far asks for it, and a constant-time six-limb field would need its own reading of the disassembly.
 
 The tests use a small PKI made with OpenSSL 3.5 for them (an RSA root with a GeneralizedTime notAfter, a P-256 intermediate signed with RSA-PSS and a path length of 0, leaves signed with ECDSA SHA-256 and SHA-384), pasted in as PEM constants with the script in a comment, and RFC 8448's self-signed RSA certificate.
+A second PKI, made the same way, has a P-384 root and intermediate that sign with SHA-384, a P-256 leaf that the intermediate signs with SHA-384, a P-384 leaf that it signs with SHA-256, and a self-signed P-521 root whose key is read as unsupported.
 They cover the good chains and each refusal: expired and not yet valid, wrong host, a changed signature and a changed name, an intermediate that isn't a CA, an unknown algorithm (ECDSA with SHA-512), a path too long for pathLenConstraint, a missing intermediate or anchor, and every truncation of a certificate's DER.
 
 ### `kera-tls`
 
 `kera-tls` is a TLS 1.3 client over any `Read + Write`: `connect(stream, &config)` runs the handshake and gives a `TlsStream`, which reads and writes application data.
-It offers TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256 and TLS_AES_256_GCM_SHA384, in that order, since `kera-aead`'s ChaCha20 is much the faster; the groups X25519 and secp256r1, with a share for X25519 only; and the signature schemes ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256 and rsa_pss_rsae_sha384, plus rsa_pkcs1_sha256 and rsa_pkcs1_sha384, which RFC 8446 lets a client list for certificates and which CertificateVerify may not use.
+It offers TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256 and TLS_AES_256_GCM_SHA384, in that order, since `kera-aead`'s ChaCha20 is much the faster; the groups X25519 and secp256r1, with a share for X25519 only; and the signature schemes ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, rsa_pss_rsae_sha256 and rsa_pss_rsae_sha384, plus rsa_pkcs1_sha256 and rsa_pkcs1_sha384, which RFC 8446 lets a client list for certificates and which CertificateVerify may not use.
+A TLS 1.3 ECDSA scheme names the curve as well as the hash, so a CertificateVerify whose scheme's curve isn't the leaf key's is refused with illegal_parameter, even where the signature would verify as X.509's ECDSA does.
 It sends server_name for a DNS name and never for an address, and uses middlebox compatibility mode: a random 32-byte session id and a ChangeCipherSpec before its second flight.
 
 A HelloRetryRequest may ask for secp256r1's share, for a cookie, or both; one that asks for a group that wasn't offered, or for X25519 again, is refused with illegal_parameter.
@@ -204,4 +212,5 @@ The tests replay RFC 8448's traces against the client.
 Section 3, the simple 1-RTT handshake, is checked step by step (HKDF labels, X25519, every secret of the key schedule, both Finished values, the traffic keys and IVs, and the protection of each record) and then whole: with the trace's ClientHello, randoms and key, fed the server's records, the client writes the trace's records byte for byte, its application data and close_notify included, and reads the server's.
 Section 5, the HelloRetryRequest to P-256, is replayed whole in the same way.
 Hand-made servers cover the rest: a changed record, a wrong Finished, a forged CertificateVerify, an untrusted, expired or misnamed certificate, a server without TLS 1.3, a retry for a group not offered, a retry with only a cookie, an oversized record, an alert from the server, and messages split across records after a ChangeCipherSpec; each checks the alert that the client sends.
-`bazel run //kera-tls:live_check -- www.google.com 443` fetches a page with the system's bundle, and so do runs that offer each suite alone.
+A CertificateVerify by a P-384 leaf, signed with OpenSSL, is accepted under ecdsa_secp384r1_sha384 and refused under ecdsa_secp256r1_sha256.
+`bazel run //kera-tls:live_check -- www.google.com 443` fetches a page with the system's bundle, and so do runs that offer each suite alone, and runs against `github.com`, `example.com` and `www.rfc-editor.org`, whose chains need P-384.

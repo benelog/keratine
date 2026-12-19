@@ -1,6 +1,6 @@
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
-# X25519 and P-256 ECDH key exchange, and ECDSA P-256 signature verification.
+# X25519 and P-256 ECDH key exchange, and ECDSA P-256 and P-384 signature verification.
 # It needs only std and kera_sha, so any Rattle program can take it alone.
 rattle_library(
     name = "kera_ecc",

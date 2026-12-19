@@ -9,10 +9,11 @@
 //!
 //! What it does: a full handshake with an X25519 key share, or a P-256 one if the server asks for it by
 //! HelloRetryRequest; the suites TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256 and TLS_AES_256_GCM_SHA384;
-//! server authentication by ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256 or rsa_pss_rsae_sha384 over a certificate
-//! chain that `kera_x509` checks; HelloRetryRequest with a cookie; middlebox compatibility mode; KeyUpdate; and
-//! alerts both ways. NewSessionTicket is read and ignored. What it doesn't: TLS 1.2 and older, resumption and 0-RTT,
-//! client certificates (a CertificateRequest gets an empty Certificate), other groups, and server-side TLS.
+//! server authentication by ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, rsa_pss_rsae_sha256 or
+//! rsa_pss_rsae_sha384 over a certificate chain that `kera_x509` checks; HelloRetryRequest with a cookie; middlebox
+//! compatibility mode; KeyUpdate; and alerts both ways. NewSessionTicket is read and ignored. What it doesn't: TLS
+//! 1.2 and older, resumption and 0-RTT, client certificates (a CertificateRequest gets an empty Certificate), other
+//! groups, and server-side TLS.
 //!
 //! Secrets are the X25519 and P-256 scalars, the key schedule's secrets and the traffic keys. X25519, P-256 ECDH and
 //! the AEADs aim at constant time as `kera_ecc` and `kera_aead` describe, which is a goal that is tested, not proved;

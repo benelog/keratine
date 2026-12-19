@@ -39,6 +39,28 @@
 //!
 //! `openssl verify` accepts `leaf` and `leafrsa` and refuses `deep` for its path length. `RFC8448_SERVER` is the
 //! self-signed certificate in RFC 8448's traces.
+//!
+//! A second PKI, all ECDSA, has a P-384 root and intermediate as many public chains do, made with OpenSSL 3.5.5 by
+//! the same `sign`:
+//!
+//! ```sh
+//! openssl ecparam -name secp384r1 -genkey -noout -out root384.key   # likewise inter384.key, leaf384.key
+//! openssl ecparam -name prime256v1 -genkey -noout -out leaf.key
+//! openssl ecparam -name secp521r1 -genkey -noout -out root521.key
+//! openssl req -x509 -new -key root384.key -subj "/O=Keratine Test/CN=Kera Test P-384 Root" -sha384 \
+//!     -not_before 20250101000000Z -not_after 20550101000000Z \
+//!     -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out root384.pem
+//! sign inter384 inter384.key "/O=Keratine Test/CN=Kera Test P-384 Intermediate" root384.pem root384.key inter \
+//!     2025.. 2040.. sha384
+//! sign leaf leaf.key "/CN=p384.kera.example" inter384.pem inter384.key leaf 2025.. 2035.. sha384
+//! sign leaf384 leaf384.key "/CN=leaf384.kera.example" inter384.pem inter384.key leaf384 2025.. 2035.. sha256
+//! openssl req -x509 -new -key root521.key -subj "/O=Keratine Test/CN=Kera Test P-521 Root" -sha512 \
+//!     -not_before 20250101000000Z -not_after 20550101000000Z \
+//!     -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out root521.pem
+//! ```
+//!
+//! where `leaf`'s subjectAltName is `DNS:p384.kera.example`, and `[leaf384]` is `[leaf]` with
+//! `subjectAltName = DNS:leaf384.kera.example`. `openssl verify` accepts `leaf` and `leaf384` under `root384`.
 
 use crate::*;
 use crate::{der, host, time};
@@ -222,6 +244,91 @@ dCim01qNiNeffx4/AgMBAAGjGjAYMAkGA1UdEwQCMAAwCwYDVR0PBAQDAgWgMA0G\n\
 CSqGSIb3DQEBCwUAA4GBAIWq0qDluSdrkIxl9zpyZxcGGKVMX4p7M30t96WUNlQX\n\
 8uro+KWMj4Fy+TGc82t/1sVbgPIaAwFRVnJglv0zXl5n8tvxAnAuYIzK5r7B/GOk\n\
 Kpm+XD63EHw8VOm56yvVIDscO4TgqLL3WUCbo+rJ2R1ALcwMyPiWEimskYe0K03h\n\
+-----END CERTIFICATE-----\n";
+
+/// The P-384 PKI: a root and an intermediate with P-384 keys that sign with SHA-384.
+const P384_ROOT: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIICETCCAZigAwIBAgIUJQzWqingsXhxnRJBk8EV4/BcORQwCgYIKoZIzj0EAwMw\n\
+NzEWMBQGA1UECgwNS2VyYXRpbmUgVGVzdDEdMBsGA1UEAwwUS2VyYSBUZXN0IFAt\n\
+Mzg0IFJvb3QwIBcNMjUwMTAxMDAwMDAwWhgPMjA1NTAxMDEwMDAwMDBaMDcxFjAU\n\
+BgNVBAoMDUtlcmF0aW5lIFRlc3QxHTAbBgNVBAMMFEtlcmEgVGVzdCBQLTM4NCBS\n\
+b290MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEdSz95jQweVZ9xSx20kNWsetV95ns\n\
+6ZuDTrdfzS4qB9hmh9Q3LBMdxFHgEpVOXlbnTRJbop7/K1Dws3WLhp8CcnRkETlm\n\
+faLbd+jrBLQWt+IOajXxRf0qN0geFgFxiEDHo2MwYTAdBgNVHQ4EFgQULmAgva78\n\
+re6Txe6oRdFNolA2C6IwHwYDVR0jBBgwFoAULmAgva78re6Txe6oRdFNolA2C6Iw\n\
+DwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwMDZwAw\n\
+ZAIwX/o/0qJFZPYXaZ7OFaiy4f2hTemaYtzmRQvdVB/c2LGAAsovKrP6wFYNolIo\n\
+ZDLVAjAaMKPHqdQJvjRunkdLeDmF3NzIUrLXZ3ri2bVyuGb05FN4tzePAjdZ88Xa\n\
+dh7W3YY=\n\
+-----END CERTIFICATE-----\n";
+
+const P384_INTERMEDIATE: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIICGjCCAaGgAwIBAgIUHR7auHI3Mrnj1FY/65LLmrM7bJIwCgYIKoZIzj0EAwMw\n\
+NzEWMBQGA1UECgwNS2VyYXRpbmUgVGVzdDEdMBsGA1UEAwwUS2VyYSBUZXN0IFAt\n\
+Mzg0IFJvb3QwHhcNMjUwMTAxMDAwMDAwWhcNNDAwMTAxMDAwMDAwWjA/MRYwFAYD\n\
+VQQKDA1LZXJhdGluZSBUZXN0MSUwIwYDVQQDDBxLZXJhIFRlc3QgUC0zODQgSW50\n\
+ZXJtZWRpYXRlMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE+tz5025Nv858v65V/vno\n\
+7IBb7oKPR/wpcv8uvHBzIxxrKB5MePbgbPsQyhaOIbjWOJc5jAbYT6E9pP9zI9el\n\
+Hbv2P7Syo3/bt24ltx8EH6/v3LxgGkiiFJGT9vBAPZtBo2YwZDASBgNVHRMBAf8E\n\
+CDAGAQH/AgEAMA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUiUYGKXO/645Mg88P\n\
+56k7JwIOmm4wHwYDVR0jBBgwFoAULmAgva78re6Txe6oRdFNolA2C6IwCgYIKoZI\n\
+zj0EAwMDZwAwZAIwe8wHjc0Dkqeshr4ceDi2YJeLe2ieyMo/bi2SzNAqgU3wQS7+\n\
+DCyU2RBEAVuNUQcrAjA+USgaBL8kvJKfu6W3hqv1JpA/EhSbHfINGvvTqSiRc9oO\n\
+0WDO/Xm1Bcx535G7VMQ=\n\
+-----END CERTIFICATE-----\n";
+
+/// A P-256 leaf that the P-384 intermediate signs with SHA-384.
+const P384_CHAIN_LEAF: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIICETCCAZigAwIBAgIUA1K/+zqaOGwf3NFmv0w9SNOd+HYwCgYIKoZIzj0EAwMw\n\
+PzEWMBQGA1UECgwNS2VyYXRpbmUgVGVzdDElMCMGA1UEAwwcS2VyYSBUZXN0IFAt\n\
+Mzg0IEludGVybWVkaWF0ZTAeFw0yNTAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBa\n\
+MBwxGjAYBgNVBAMMEXAzODQua2VyYS5leGFtcGxlMFkwEwYHKoZIzj0CAQYIKoZI\n\
+zj0DAQcDQgAEvhi6TkFyzMpiyfMSW+cdwmXwEx60mwgD7MzWz3359rHXs/2NWjld\n\
+KQwu1uJDYjwNaMudEnBQQcefT94m7fWb76OBlDCBkTAMBgNVHRMBAf8EAjAAMA4G\n\
+A1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAcBgNVHREEFTATghFw\n\
+Mzg0LmtlcmEuZXhhbXBsZTAdBgNVHQ4EFgQUXwnWzizFJU0O+7Q0oAbA2yl1AR0w\n\
+HwYDVR0jBBgwFoAUiUYGKXO/645Mg88P56k7JwIOmm4wCgYIKoZIzj0EAwMDZwAw\n\
+ZAIwaY+61F98IKM4VvpPJtBCIdKBcI5Y+5KpzkIuHPWBgoDKqToISeDGQ4Ask65R\n\
+d+7pAjAvuiLqo5glPDMy6Y744+mFSRWYT/OamsVd/vF03VYNJecX8ZBkqBkq5pLV\n\
+Qec4etQ=\n\
+-----END CERTIFICATE-----\n";
+
+/// A P-384 leaf that the P-384 intermediate signs with SHA-256.
+const P384_LEAF: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIICNTCCAbugAwIBAgIUC5ptkVgBhh6yQVh2bfT7Umfp888wCgYIKoZIzj0EAwIw\n\
+PzEWMBQGA1UECgwNS2VyYXRpbmUgVGVzdDElMCMGA1UEAwwcS2VyYSBUZXN0IFAt\n\
+Mzg0IEludGVybWVkaWF0ZTAeFw0yNTAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBa\n\
+MB8xHTAbBgNVBAMMFGxlYWYzODQua2VyYS5leGFtcGxlMHYwEAYHKoZIzj0CAQYF\n\
+K4EEACIDYgAERrj1vl0F15iyTLRTDc6ZAdt+CA+E3vw1fQF0e0GxFyKNa8R00MVE\n\
+oV2UHRgb5lx+GOMFSFH5APSHrc05lgfinrcdwqp+dgX5xQcnMSbToX4c8SyAyM3m\n\
+01MIBj6IrWn5o4GXMIGUMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMG\n\
+A1UdJQQMMAoGCCsGAQUFBwMBMB8GA1UdEQQYMBaCFGxlYWYzODQua2VyYS5leGFt\n\
+cGxlMB0GA1UdDgQWBBTf4CO5B1/xQMYSh5lqhqdndhiMqjAfBgNVHSMEGDAWgBSJ\n\
+RgYpc7/rjkyDzw/nqTsnAg6abjAKBggqhkjOPQQDAgNoADBlAjBNY44YDwP2B/Of\n\
+PbA3C/w/MIhDB8lxImJzM3GgqhxzYxpjDiRswVs4It1NZU4vgL4CMQD+Li9MRMHW\n\
+HDcE7r/7pbW7kvvJwD+8lGAsdeGvBMqgU0eE57OSAflDIcqNyt/PJL4=\n\
+-----END CERTIFICATE-----\n";
+
+/// A self-signed P-521 root, whose key this crate reads as unsupported.
+const P521_ROOT: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIICXTCCAb6gAwIBAgIUfzFqCPBeOjMOKqyvxnqXp33zBVEwCgYIKoZIzj0EAwQw\n\
+NzEWMBQGA1UECgwNS2VyYXRpbmUgVGVzdDEdMBsGA1UEAwwUS2VyYSBUZXN0IFAt\n\
+NTIxIFJvb3QwIBcNMjUwMTAxMDAwMDAwWhgPMjA1NTAxMDEwMDAwMDBaMDcxFjAU\n\
+BgNVBAoMDUtlcmF0aW5lIFRlc3QxHTAbBgNVBAMMFEtlcmEgVGVzdCBQLTUyMSBS\n\
+b290MIGbMBAGByqGSM49AgEGBSuBBAAjA4GGAAQB+Hpna+UAi+vZMLw13fAbZdhV\n\
+li1/EUTN5zC602EyTLIK6bPe4EV3i6LuQMXaAlXRT5M7dcvQCdqER6h25DcJcRwB\n\
+5DQFLcVPE8B0JiRwA0vVwcAxp3k+G8JE/0osw5JCoIVNXSvjfcG31xxGWmIdvmuG\n\
+vxpqct1WwYg6T7dA8h9KTpKjYzBhMB0GA1UdDgQWBBTAQNkpE4TnsUjV4KNPD6dt\n\
+Ce30RjAfBgNVHSMEGDAWgBTAQNkpE4TnsUjV4KNPD6dtCe30RjAPBgNVHRMBAf8E\n\
+BTADAQH/MA4GA1UdDwEB/wQEAwIBBjAKBggqhkjOPQQDBAOBjAAwgYgCQgHQmd5h\n\
+rvMOcMZqjvBjrU0BaHIm/BvEIwCoiSsymfRA4g48aL7eaBHfbmdZ+t0I5HOIfdNX\n\
+03jRvVvRX9W5LxlkiAJCAYJbRGxyEQkmeliFgW4Xakbp0UYrsX249VpRoVOjK3sI\n\
+4ADGaNkwd4u3Kc8V8DL3nRWuTTlIuxDID2oVbkZ789X8\n\
 -----END CERTIFICATE-----\n";
 
 const JAN_2025: i64 = 1735689600;
@@ -456,4 +563,76 @@ fn reads_times() {
         assert!(time::parse_time(der::GENERALIZED_TIME, bad).is_err());
     }
     assert!(time::parse_time(der::UTC_TIME, b"20240101000000Z").is_err());
+}
+
+fn p384_anchors() -> TrustAnchors {
+    TrustAnchors::from_pem(P384_ROOT).unwrap()
+}
+
+#[test]
+fn reads_a_p384_pki() {
+    let root = certificate(P384_ROOT);
+    assert_eq!(root.signature_algorithm(), SignatureAlgorithm::EcdsaSha384);
+    assert!(matches!(root.public_key(), PublicKey::P384(_)));
+    root.verify_signed_by(root.public_key()).unwrap();
+
+    let intermediate = certificate(P384_INTERMEDIATE);
+    assert_eq!(intermediate.signature_algorithm(), SignatureAlgorithm::EcdsaSha384);
+    assert!(matches!(intermediate.public_key(), PublicKey::P384(_)));
+    intermediate.verify_signed_by(root.public_key()).unwrap();
+
+    let leaf = certificate(P384_CHAIN_LEAF);
+    assert_eq!(leaf.signature_algorithm(), SignatureAlgorithm::EcdsaSha384);
+    assert!(matches!(leaf.public_key(), PublicKey::P256(_)));
+    leaf.verify_signed_by(intermediate.public_key()).unwrap();
+
+    let leaf384 = certificate(P384_LEAF);
+    assert_eq!(leaf384.signature_algorithm(), SignatureAlgorithm::EcdsaSha256);
+    assert!(matches!(leaf384.public_key(), PublicKey::P384(_)));
+    leaf384.verify_signed_by(intermediate.public_key()).unwrap();
+
+    // Another issuer's key doesn't verify them.
+    assert_eq!(leaf.verify_signed_by(root.public_key()), Err(X509Error::BadSignature));
+    assert_eq!(intermediate.verify_signed_by(certificate(INTERMEDIATE).public_key()), Err(X509Error::BadSignature));
+}
+
+#[test]
+fn accepts_a_p384_chain() {
+    let p384 = p384_anchors();
+    verify_server(&chain(&[P384_CHAIN_LEAF, P384_INTERMEDIATE]), &p384, Some("p384.kera.example"), DEC_2026).unwrap();
+    verify_server(&chain(&[P384_LEAF, P384_INTERMEDIATE]), &p384, Some("leaf384.kera.example"), DEC_2026).unwrap();
+    // Each PKI's leaves chain only to their own root.
+    let result = verify_server(&chain(&[P384_CHAIN_LEAF, P384_INTERMEDIATE]), &anchors(), Some("p384.kera.example"), DEC_2026);
+    assert_eq!(result, Err(X509Error::UnknownIssuer));
+    let result = verify_server(&chain(&[LEAF, INTERMEDIATE]), &p384, Some("test.kera.example"), DEC_2026);
+    assert_eq!(result, Err(X509Error::UnknownIssuer));
+}
+
+#[test]
+fn refuses_a_changed_p384_signature() {
+    // The last byte of the intermediate's DER is the last byte of s in its ECDSA P-384 signature.
+    let mut der = certificate(P384_INTERMEDIATE).der().to_vec();
+    let last = der.len() - 1;
+    der[last] ^= 0x01;
+    let forged = Certificate::from_der(&der).unwrap();
+    let result = verify_server(&[certificate(P384_CHAIN_LEAF), forged], &p384_anchors(), Some("p384.kera.example"), DEC_2026);
+    assert_eq!(result, Err(X509Error::BadSignature));
+
+    let mut der = certificate(P384_LEAF).der().to_vec();
+    let at = der.windows(7).rposition(|window| window == b"leaf384").unwrap();
+    der[at] = b'b';
+    let renamed = Certificate::from_der(&der).unwrap();
+    let result = verify_server(&[renamed, certificate(P384_INTERMEDIATE)], &p384_anchors(), Some("beaf384.kera.example"), DEC_2026);
+    assert_eq!(result, Err(X509Error::BadSignature));
+}
+
+#[test]
+fn reads_a_p521_key_as_unsupported() {
+    let root = certificate(P521_ROOT);
+    assert_eq!(root.public_key(), &PublicKey::Unsupported);
+    // ECDSA with SHA-512 is not known either.
+    assert_eq!(root.signature_algorithm(), SignatureAlgorithm::Unsupported);
+    let leaf = certificate(P384_LEAF);
+    let result = verify_signature(root.public_key(), SignatureAlgorithm::EcdsaSha384, leaf.der(), &[0x30, 0x00]);
+    assert_eq!(result, Err(X509Error::UnsupportedKey));
 }
