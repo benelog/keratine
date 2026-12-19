@@ -1,0 +1,298 @@
+//! The fields of a MySQL packet, with no IO: integers, length-encoded integers and strings, read from the front.
+//!
+//! Each read takes exactly the bytes that the protocol gives the field, from what is left, and never more than is
+//! left; the contracts say so against `specs/Fields.antt`, and the build proves them. Every function is total.
+
+use core::marker::Model;
+
+ghost { use Rattle.keratine_mysql.specs.Fields as spec };
+ghost { from Rattle.core.specs.Numbers.Bits use of_little_endian };
+
+/// Why a packet was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Malformed {
+    /// It ended before a field did.
+    Short,
+    /// A length-encoded integer starts with 0xff, or with 0xfb where NULL can't be.
+    BadLength,
+    /// Bytes are left after the last field.
+    Extra,
+    /// A row's header isn't 0x00.
+    BadRow,
+}
+
+impl Malformed {
+    #[total]
+    pub fn message(self) -> &'static str {
+        match self {
+            Malformed::Short => "a MySQL packet ended early",
+            Malformed::BadLength => "a MySQL packet has a bad length",
+            Malformed::Extra => "a MySQL packet has bytes after its last field",
+            Malformed::BadRow => "a MySQL row has a bad header",
+        }
+    }
+}
+
+/// Reads the fields of one payload from the front. Contracts see it as the bytes not yet read.
+#[derive(Clone, Copy)]
+pub struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Model for Reader<'a> {
+    ghost Value = { List ℕ };
+    ghost Reader = { λ rest. rest.now };
+}
+
+impl<'a> Reader<'a> {
+    #[total]
+    pub fn new(bytes: &'a [u8]) -> Reader<'a>
+        ensures { result ≡ bytes.now }
+    {
+        Reader { rest: bytes }
+    }
+
+    #[total]
+    pub fn remaining(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.rest.len()
+    }
+
+    /// The next `count` bytes.
+    #[total]
+    pub fn take(&mut self, count: usize) -> Result<&'a [u8], Malformed>
+        ensures taken { (part : _) → result ≡ Ok part → (self.old ≡ part.now ++ self.new) × (length part.now ≡ count) }
+        ensures short { (e : _) → result ≡ Err e → (self.new ≡ self.old) × (length self.old < count) }
+    {
+        if count > self.rest.len() {
+            return Err(Malformed::Short);
+        }
+        let (part, rest) = self.rest.split_at(count);
+        self.rest = rest;
+        Ok(part)
+    }
+
+    /// Everything that is left.
+    #[total]
+    pub fn rest(&mut self) -> &'a [u8]
+        ensures { (result.now ≡ self.old) × (self.new ≡ []) }
+    {
+        let (part, rest) = self.rest.split_at(self.rest.len());
+        self.rest = rest;
+        part
+    }
+
+    #[total]
+    pub fn u8(&mut self) -> Result<u8, Malformed>
+        ensures { (value : ℕ) → result ≡ Ok value → self.old ≡ value ∷ self.new }
+    {
+        match self.rest.split_first() {
+            Some((&first, rest)) => {
+                self.rest = rest;
+                Ok(first)
+            }
+            None => Err(Malformed::Short),
+        }
+    }
+
+    #[total]
+    pub fn u16(&mut self) -> Result<u16, Malformed>
+        ensures { (value : ℕ) → result ≡ Ok value → spec.Int 2 self.old self.new value }
+    {
+        let b0 = self.u8()? as u16;
+        let b1 = self.u8()? as u16;
+        Ok(b0 + 256 * b1)
+    }
+
+    #[total]
+    pub fn u24(&mut self) -> Result<u32, Malformed>
+        ensures { (value : ℕ) → result ≡ Ok value → spec.Int 3 self.old self.new value }
+    {
+        let b0 = self.u8()? as u32;
+        let b1 = self.u8()? as u32;
+        let b2 = self.u8()? as u32;
+        Ok(b0 + 256 * (b1 + 256 * b2))
+    }
+
+    #[total]
+    pub fn u32(&mut self) -> Result<u32, Malformed>
+        ensures { (value : ℕ) → result ≡ Ok value → spec.Int 4 self.old self.new value }
+    {
+        let b0 = self.u8()? as u32;
+        let b1 = self.u8()? as u32;
+        let b2 = self.u8()? as u32;
+        let b3 = self.u8()? as u32;
+        Ok(b0 + 256 * (b1 + 256 * (b2 + 256 * b3)))
+    }
+
+    #[total]
+    pub fn u64(&mut self) -> Result<u64, Malformed>
+        ensures { (value : ℕ) → result ≡ Ok value → spec.Int 8 self.old self.new value }
+    {
+        let b0 = self.u8()? as u64;
+        let b1 = self.u8()? as u64;
+        let b2 = self.u8()? as u64;
+        let b3 = self.u8()? as u64;
+        let b4 = self.u8()? as u64;
+        let b5 = self.u8()? as u64;
+        let b6 = self.u8()? as u64;
+        let b7 = self.u8()? as u64;
+        Ok(b0 + 256 * (b1 + 256 * (b2 + 256 * (b3 + 256 * (b4 + 256 * (b5 + 256 * (b6 + 256 * b7)))))))
+    }
+
+    /// A length-encoded integer; `None` for 0xfb, which in a text row means NULL.
+    #[total]
+    pub fn lenenc(&mut self) -> Result<Option<u64>, Malformed>
+        ensures some {
+            (value : ℕ) → result ≡ Ok (Some value)
+              → (front : List ℕ) × (self.old ≡ front ++ self.new) × spec.LenInt front value
+        }
+        ensures null { result ≡ Ok None → self.old ≡ 0xfb ∷ self.new }
+    {
+        let first = self.u8()?;
+        if first < 0xfb {
+            return Ok(Some(first as u64));
+        }
+        if first == 0xfb {
+            return Ok(None);
+        }
+        if first == 0xfc {
+            let value = self.u16()?;
+            return Ok(Some(value as u64));
+        }
+        if first == 0xfd {
+            let value = self.u24()?;
+            return Ok(Some(value as u64));
+        }
+        if first == 0xfe {
+            let value = self.u64()?;
+            return Ok(Some(value));
+        }
+        Err(Malformed::BadLength)
+    }
+
+    /// A length-encoded integer that isn't NULL.
+    #[total]
+    pub fn lenenc_int(&mut self) -> Result<u64, Malformed>
+        ensures {
+            (value : ℕ) → result ≡ Ok value
+              → (front : List ℕ) × (self.old ≡ front ++ self.new) × spec.LenInt front value
+        }
+    {
+        match self.lenenc()? {
+            Some(value) => Ok(value),
+            None => Err(Malformed::BadLength),
+        }
+    }
+
+    /// A length-encoded string: exactly as many bytes as its length says.
+    #[total]
+    pub fn lenenc_bytes(&mut self) -> Result<&'a [u8], Malformed>
+        ensures { (part : _) → result ≡ Ok part → (front : List ℕ) × (self.old ≡ front ++ self.new) × spec.LenBytes front part.now }
+    {
+        let length = self.lenenc_int()?;
+        if length > self.rest.len() as u64 {
+            return Err(Malformed::Short);
+        }
+        self.take(length as usize)
+    }
+
+    /// The value of a text-protocol row: NULL, or a length-encoded string.
+    #[total]
+    pub fn text_cell(&mut self) -> Result<Option<&'a [u8]>, Malformed>
+        ensures some { (part : _) → result ≡ Ok (Some part) → (front : List ℕ) × (self.old ≡ front ++ self.new) × spec.LenBytes front part.now }
+        ensures null { result ≡ Ok None → self.old ≡ 0xfb ∷ self.new }
+    {
+        let Some(length) = self.lenenc()? else { return Ok(None) };
+        if length > self.rest.len() as u64 {
+            return Err(Malformed::Short);
+        }
+        Ok(Some(self.take(length as usize)?))
+    }
+
+    /// A binary-protocol value of a column of type `kind`, which isn't NULL: as many bytes as the type fixes, or a
+    /// length byte and that many bytes (dates and times), or a length-encoded string.
+    #[total]
+    pub fn binary_value(&mut self, kind: u8) -> Result<&'a [u8], Malformed>
+        ensures { (part : _) → result ≡ Ok part → (front : List ℕ) × (self.old ≡ front ++ self.new) × spec.BinaryValue kind front part.now }
+    {
+        let width = fixed_width(kind);
+        if width > 0 {
+            return self.take(width);
+        }
+        if is_temporal(kind) {
+            let length = self.u8()?;
+            return self.take(length as usize);
+        }
+        self.lenenc_bytes()
+    }
+
+    /// Bytes up to a NUL, which is skipped, or to the end if there is none.
+    #[total]
+    pub fn nul_bytes(&mut self) -> &'a [u8] {
+        let mut end = 0;
+        while end < self.rest.len() && self.rest[end] != 0 {
+            end += 1;
+        }
+        let (part, rest) = self.rest.split_at(end);
+        self.rest = match rest.split_first() {
+            Some((_, after)) => after,
+            None => rest,
+        };
+        part
+    }
+}
+
+/// How many bytes a binary-protocol value of type `kind` takes, if the type fixes it; 0 if it doesn't.
+#[total]
+pub fn fixed_width(kind: u8) -> usize
+    ensures { result ≡ spec.fixed_width kind }
+{
+    match kind {
+        1 => 1,
+        2 | 13 => 2,
+        3 | 9 | 4 => 4,
+        8 | 5 => 8,
+        _ => 0,
+    }
+}
+
+/// Whether a binary-protocol value of type `kind` is a length byte and then that many bytes.
+#[total]
+pub fn is_temporal(kind: u8) -> bool
+    ensures { result ≡ spec.is_temporal kind }
+{
+    kind == 10 || kind == 11 || kind == 12 || kind == 7
+}
+
+/// Appends `value` as a length-encoded integer.
+#[total]
+pub fn put_lenenc(out: &mut Vec<u8>, value: u64)
+    ensures { (front : List ℕ) × (out.new ≡ out.old ++ front) × spec.LenInt front value }
+{
+    if value < 0xfb {
+        out.push(value as u8);
+    } else if value <= 0xffff {
+        out.push(0xfc);
+        out.push((value % 256) as u8);
+        out.push((value / 256) as u8);
+    } else if value <= 0xff_ffff {
+        out.push(0xfd);
+        out.push((value % 256) as u8);
+        out.push((value / 256 % 256) as u8);
+        out.push((value / 65536) as u8);
+    } else {
+        out.push(0xfe);
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+/// Appends `bytes` as a length-encoded string.
+#[total]
+pub fn put_lenenc_bytes(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { (front : List ℕ) × (out.new ≡ out.old ++ front) × spec.LenBytes front bytes.now }
+{
+    put_lenenc(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}

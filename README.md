@@ -178,8 +178,9 @@ The verdict also trusts SQLite and the shim in `keratine-sqlite/c/`, the backend
 
 `keratine-core`'s HTTP framing, head parser, response heads and percent-encoding are plain Rattle with functional contracts, which the build proves.
 "What is proved about HTTP" in `notes/decisions.md` lists each claim and what it assumes.
+So are the MySQL driver's packet framing, field reader and rows, and "What is proved about MySQL" lists those claims.
 The rest of Keratine is proved memory safe, with no functional contract.
-The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, in plain TCP and over TLS 1.3, also with `require_secure_transport=ON`, and the example serves its API on SQLite and on MySQL.
+The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, in plain TCP and over TLS 1.3, also with `require_secure_transport=ON`, and against MariaDB 11, and the example serves its API on SQLite and on MySQL.
 `kera-tls` replays RFC 8448's 1-RTT and HelloRetryRequest traces byte for byte, and its live check fetches `https://www.google.com/` with each of its three suites.
 It can't yet verify chains that need a P-384 key, which many public sites have, such as `github.com` and `example.com`.
 

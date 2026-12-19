@@ -1,0 +1,66 @@
+//! The rows of a result set, with no IO: each row is split into exactly as many values as the result has columns, or
+//! refused. The contracts say so against `specs/Fields.antt`, and the build proves them.
+//!
+//! A value comes out as its bytes, `None` for NULL; `connection.rs` turns those bytes into a `Value` by the column's
+//! type.
+
+use crate::fields::{Malformed, Reader};
+
+ghost { use Rattle.keratine_mysql.specs.Fields as spec };
+
+/// The values of a text-protocol row of `count` columns: each NULL, or a length-encoded string.
+#[total]
+pub fn text_row(payload: &[u8], count: usize) -> Result<Vec<Option<Vec<u8>>>, Malformed>
+    ensures count { (cells : _) → result ≡ Ok cells → length cells ≡ count }
+    ensures exact { (cells : _) → result ≡ Ok cells → spec.TextRow payload.now cells }
+{
+    let mut reader = Reader::new(payload);
+    let mut cells: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut i = 0;
+    while i < count {
+        match reader.text_cell()? {
+            Some(value) => cells.push(Some(value.to_vec())),
+            None => cells.push(None),
+        }
+        i += 1;
+    }
+    if reader.remaining() != 0 {
+        return Err(Malformed::Extra);
+    }
+    Ok(cells)
+}
+
+/// The values of a binary-protocol row whose columns have the types `kinds`: a 0x00, a bitmap of the NULLs that
+/// starts at bit 2, and then each value that isn't NULL, as its type says.
+#[total]
+pub fn binary_row(payload: &[u8], kinds: &[u8]) -> Result<Vec<Option<Vec<u8>>>, Malformed>
+    ensures count { (cells : _) → result ≡ Ok cells → length cells ≡ length kinds.now }
+    ensures exact {
+        (cells : _) → result ≡ Ok cells
+          → (nulls values : List ℕ) × (payload.now ≡ 0 ∷ (nulls ++ values)) × (length nulls ≡ (length kinds.now + 9) / 8)
+              × spec.BinaryValues kinds.now cells values
+    }
+{
+    let mut reader = Reader::new(payload);
+    if reader.u8()? != 0 {
+        return Err(Malformed::BadRow);
+    }
+    let nulls = reader.take((kinds.len() + 9) / 8)?;
+    let mut cells: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut i = 0;
+    while i < kinds.len() {
+        let kind = kinds[i];
+        let bit = i + 2;
+        if nulls[bit / 8] & (1 << (bit % 8)) != 0 {
+            cells.push(None);
+        } else {
+            let value = reader.binary_value(kind)?;
+            cells.push(Some(value.to_vec()));
+        }
+        i += 1;
+    }
+    if reader.remaining() != 0 {
+        return Err(Malformed::Extra);
+    }
+    Ok(cells)
+}

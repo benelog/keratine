@@ -15,12 +15,22 @@
 //! it is sent as it is, inside the encrypted connection. Without TLS it is encrypted to the server's RSA key, which
 //! needs that key: give it with `server_public_key`, or let the driver ask the server with
 //! `allow_public_key_retrieval`, which trusts whoever answers on the network.
+//!
+//! What a server sends is read by plain Rattle with contracts, which the build proves: `frame.rt` takes packets from
+//! the bytes, `fields.rt` reads their fields, `rows.rt` splits rows into values and `replies.rt` reads the other
+//! replies. `packet.rs` does the IO, and `connection.rs` turns values into `Value`s.
+
+#![targets("x86_64-linux")]
 
 mod auth;
 mod connection;
+mod fields;
+mod frame;
 mod options;
 mod packet;
 mod protocol;
+mod replies;
+mod rows;
 
 pub use connection::MySqlConnection;
 pub use options::{MySqlOptions, TlsMode};

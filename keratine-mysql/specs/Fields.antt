@@ -1,0 +1,69 @@
+-- The fields of a MySQL packet, on lists of bytes: what the contracts of `src/fields.rt` and `src/rows.rt` say.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, true, ℕ, ⊤,
+    ◌*◌, ◌+◌, ◌++◌, ◌||◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+
+-- ---- Numbers and strings
+
+-- `before` starts with a `count`-byte integer whose value is `value`, the lowest byte first, and `after` follows it.
+abbrev pub Int : ℕ → List ℕ → List ℕ → ℕ → Type 0
+Int count before after value =
+    (front : List ℕ) × (before ≡ front ++ after) × (length front ≡ count) × (value ≡ of_little_endian front)
+
+-- A length-encoded integer: one byte below 0xfb, or 0xfc, 0xfd or 0xfe and then two, three or eight bytes.
+-- 0xfb (NULL in a text row) and 0xff are not integers.
+abbrev pub LenInt : List ℕ → ℕ → Type 0
+LenInt front value =
+    ((front ≡ [ value ]) × (value < 0xfb))
+      ⊎ ((rest : List ℕ) × (front ≡ 0xfc ∷ rest) × (length rest ≡ 2) × (value ≡ of_little_endian rest))
+      ⊎ ((rest : List ℕ) × (front ≡ 0xfd ∷ rest) × (length rest ≡ 3) × (value ≡ of_little_endian rest))
+      ⊎ ((rest : List ℕ) × (front ≡ 0xfe ∷ rest) × (length rest ≡ 8) × (value ≡ of_little_endian rest))
+
+-- A length-encoded string: `front` is a length-encoded integer, then exactly that many bytes, `value`.
+abbrev pub LenBytes : List ℕ → List ℕ → Type 0
+LenBytes front value = (prefix : List ℕ) × (front ≡ prefix ++ value) × LenInt prefix (length value)
+
+-- ---- Rows
+
+-- A value of a text-protocol row: 0xfb for NULL, or a length-encoded string.
+abbrev pub TextCell : List ℕ → Option (List ℕ) → Type 0
+TextCell front None = front ≡ [ 0xfb ]
+TextCell front (Some value) = LenBytes front value
+
+-- `bytes` are exactly the values `cells`, one after another, and nothing else.
+abbrev pub TextRow : List ℕ → List (Option (List ℕ)) → Type 0
+TextRow bytes [] = bytes ≡ []
+TextRow bytes (cell ∷ rest) = (front after : List ℕ) × (bytes ≡ front ++ after) × TextCell front cell × TextRow after rest
+
+-- How many bytes a binary-protocol value of a column type takes, for the types whose values have a fixed size; 0 for
+-- the others. TINY is 1; SHORT and YEAR 2; LONG, INT24 and FLOAT 4; LONGLONG and DOUBLE 8.
+abbrev pub fixed_width : ℕ → ℕ
+fixed_width kind =
+    cond (eqb kind 1) 1
+      (cond (eqb kind 2 || eqb kind 13) 2
+        (cond (eqb kind 3 || eqb kind 9 || eqb kind 4) 4
+          (cond (eqb kind 8 || eqb kind 5) 8 0)))
+
+-- The types whose binary values are one length byte and then that many bytes: DATE, TIME, DATETIME and TIMESTAMP.
+abbrev pub is_temporal : ℕ → Bool
+is_temporal kind = eqb kind 10 || eqb kind 11 || eqb kind 12 || eqb kind 7
+
+-- The bytes `front` of one binary-protocol value of type `kind`, whose content is `value`: as many bytes as the type
+-- fixes, or a length byte and that many, or a length-encoded string.
+abbrev pub BinaryValue : ℕ → List ℕ → List ℕ → Type 0
+BinaryValue kind front value =
+    ((1 ≤ fixed_width kind) × (front ≡ value) × (length value ≡ fixed_width kind))
+      ⊎ ((fixed_width kind ≡ 0) × (is_temporal kind ≡ true) × (front ≡ length value ∷ value))
+      ⊎ ((fixed_width kind ≡ 0) × (is_temporal kind ≡ false) × LenBytes front value)
+
+-- `bytes` are exactly the values that aren't NULL among `cells`, each as its column's type says, and nothing else.
+abbrev pub BinaryValues : List ℕ → List (Option (List ℕ)) → List ℕ → Type 0
+BinaryValues [] [] bytes = bytes ≡ []
+BinaryValues (_ ∷ _) [] _ = ⊥
+BinaryValues [] (_ ∷ _) _ = ⊥
+BinaryValues (_ ∷ kinds) (None ∷ cells) bytes = BinaryValues kinds cells bytes
+BinaryValues (kind ∷ kinds) (Some value ∷ cells) bytes =
+    (front after : List ℕ) × (bytes ≡ front ++ after) × BinaryValue kind front value × BinaryValues kinds cells after

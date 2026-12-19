@@ -1,9 +1,12 @@
 use keratine_db::Value;
 
 use crate::auth::{caching_sha2_password, native_password};
-use crate::connection::{binary_row, text_row};
-use crate::packet::{put_lenenc, Reader};
-use crate::protocol::{parse_column, parse_err, Column, BINARY_CHARSET, TYPE_DATETIME, TYPE_LONGLONG, TYPE_NEWDECIMAL, TYPE_TINY, TYPE_VAR_STRING, UNSIGNED_FLAG};
+use crate::connection::{binary_values, text_values};
+use crate::fields::{put_lenenc, put_lenenc_bytes, Malformed, Reader};
+use crate::frame::{self, Inbox, OutOfOrder};
+use crate::protocol::{parse_err, BINARY_CHARSET, TYPE_DATETIME, TYPE_LONGLONG, TYPE_NEWDECIMAL, TYPE_TIME, TYPE_TINY, TYPE_VAR_STRING, UNSIGNED_FLAG};
+use crate::replies::{parse_column, Column};
+use crate::rows::{binary_row, text_row};
 use crate::{MySqlOptions, TlsMode};
 
 fn hex(bytes: &[u8]) -> String {
@@ -27,10 +30,80 @@ fn length_encoded_integers_round_trip() {
     }
     assert_eq!(Reader::new(&[0xfb]).lenenc().unwrap(), None);
     assert!(Reader::new(&[0xfc, 1]).lenenc().is_err());
+    assert_eq!(Reader::new(&[0xff]).lenenc(), Err(Malformed::BadLength));
+    // A length that is longer than the packet is refused, and nothing past the packet is read.
+    let mut reader = Reader::new(&[3, b'a', b'b']);
+    assert_eq!(reader.lenenc_bytes(), Err(Malformed::Short));
+    let mut out = Vec::new();
+    put_lenenc_bytes(&mut out, b"abc");
+    let mut reader = Reader::new(&out);
+    assert_eq!(reader.lenenc_bytes().unwrap().to_vec(), b"abc".to_vec());
+    assert_eq!(reader.remaining(), 0);
+}
+
+fn take_all(inbox: &mut Inbox, sequence: &mut u8) -> Vec<Vec<u8>> {
+    let mut packets = Vec::new();
+    while let Ok(Some(payload)) = inbox.take_packet(sequence) {
+        packets.push(payload);
+    }
+    packets
+}
+
+#[test]
+fn frames_packets() {
+    let mut sequence = 7u8;
+    let mut bytes = frame::frame(b"hello", &mut sequence);
+    assert_eq!(bytes, vec![5, 0, 0, 7, b'h', b'e', b'l', b'l', b'o']);
+    assert_eq!(sequence, 8);
+    bytes.extend_from_slice(&frame::frame(b"", &mut sequence));
+    let mut inbox = Inbox::new();
+    let mut reading = 7u8;
+    // A byte at a time: nothing is taken until a packet is whole.
+    let mut packets = Vec::new();
+    for byte in &bytes {
+        inbox.extend(&[*byte]);
+        packets.extend(take_all(&mut inbox, &mut reading));
+    }
+    assert_eq!(packets, vec![b"hello".to_vec(), Vec::new()]);
+    assert_eq!(reading, 9);
+    assert_eq!(inbox.len(), 0);
+}
+
+#[test]
+fn numbers_wrap_and_order_is_checked() {
+    let mut sequence = 255u8;
+    let bytes = frame::frame(b"x", &mut sequence);
+    assert_eq!(sequence, 0);
+    let mut inbox = Inbox::new();
+    inbox.extend(&bytes);
+    let mut wrong = 3u8;
+    assert_eq!(inbox.take_packet(&mut wrong), Err(OutOfOrder));
+    assert_eq!(wrong, 3);
+    assert_eq!(inbox.len(), bytes.len());
+}
+
+#[test]
+fn splits_large_payloads() {
+    // 0xffffff bytes fill one frame, so an empty frame follows; one more byte goes into a second frame.
+    for size in [0xff_ffff, 0xff_ffff + 1] {
+        let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let mut sequence = 0u8;
+        let bytes = frame::frame(&payload, &mut sequence);
+        assert_eq!(sequence, 2);
+        assert_eq!(bytes.len(), size + 8);
+        assert_eq!(bytes[..4].to_vec(), vec![0xff, 0xff, 0xff, 0]);
+        let mut inbox = Inbox::new();
+        inbox.extend(&bytes[..bytes.len() - 1]);
+        let mut reading = 0u8;
+        assert_eq!(inbox.take_packet(&mut reading), Ok(None));
+        inbox.extend(&bytes[bytes.len() - 1..]);
+        assert_eq!(inbox.take_packet(&mut reading), Ok(Some(payload)));
+        assert_eq!(reading, 2);
+    }
 }
 
 fn column(name: &str, column_type: u8, flags: u16, charset: u16) -> Column {
-    Column { name: name.to_string(), charset, column_type, flags }
+    Column { name: name.as_bytes().to_vec(), charset, column_type, flags }
 }
 
 #[test]
@@ -47,7 +120,7 @@ fn reads_a_column_definition() {
     payload.extend_from_slice(&0u16.to_le_bytes());
     payload.extend_from_slice(&[0, 0, 0]);
     let parsed = parse_column(&payload).unwrap();
-    assert_eq!(parsed.name, "title");
+    assert_eq!(parsed.name, b"title".to_vec());
     assert_eq!(parsed.column_type, TYPE_VAR_STRING);
     assert_eq!(parsed.charset, 45);
 }
@@ -62,8 +135,11 @@ fn reads_text_rows() {
         column("note", TYPE_VAR_STRING, 0, 45),
     ];
     let payload = [&[2u8, b'4', b'2'][..], &[3, b'a', b'b', b'c'], &[4, b'1', b'.', b'5', b'0'], &[2, 0xff, 0x00], &[0xfb]].concat();
-    let values = text_row(&payload, &columns).unwrap();
+    let values = text_values(&payload, &columns).unwrap();
     assert_eq!(values, vec![Value::Int(42), Value::Text("abc".to_string()), Value::Text("1.50".to_string()), Value::Blob(vec![0xff, 0]), Value::Null]);
+    // One value too few, or one too many, and the row is refused.
+    assert_eq!(text_row(&payload, 6), Err(Malformed::Short));
+    assert_eq!(text_row(&payload, 4), Err(Malformed::Extra));
 }
 
 #[test]
@@ -82,7 +158,8 @@ fn reads_binary_rows() {
     payload.extend_from_slice(&u64::MAX.to_le_bytes());
     payload.extend_from_slice(&[7, 0xea, 0x07, 3, 9, 14, 5, 0]); // 2026-03-09 14:05:00
     payload.extend_from_slice(&[2, b'h', b'i']);
-    let values = binary_row(&payload, &columns).unwrap();
+    let kinds: Vec<u8> = columns.iter().map(|c| c.column_type).collect();
+    let values = binary_values(&payload, &kinds, &columns).unwrap();
     assert_eq!(
         values,
         vec![
@@ -93,6 +170,24 @@ fn reads_binary_rows() {
             Value::Text("hi".to_string()),
         ]
     );
+    let mut longer = payload.clone();
+    longer.push(0);
+    assert_eq!(binary_row(&longer, &kinds), Err(Malformed::Extra));
+    assert_eq!(binary_row(&payload[..payload.len() - 1], &kinds), Err(Malformed::Short));
+}
+
+#[test]
+fn reads_binary_times() {
+    let columns = vec![column("t", TYPE_TIME, 0, BINARY_CHARSET), column("u", TYPE_TIME, 0, BINARY_CHARSET)];
+    let kinds = vec![TYPE_TIME, TYPE_TIME];
+    let mut payload = vec![0u8, 0];
+    payload.extend_from_slice(&[8, 1, 1, 0, 0, 0, 2, 3, 4]); // -26:03:04
+    payload.extend_from_slice(&[0]);
+    let values = binary_values(&payload, &kinds, &columns).unwrap();
+    assert_eq!(values, vec![Value::Text("-26:03:04".to_string()), Value::Text("00:00:00".to_string())]);
+    // A time of 5 bytes is no TIME.
+    let bad = [0u8, 0, 5, 0, 0, 0, 0, 0, 0];
+    assert!(binary_values(&bad, &kinds[..1], &columns[..1]).is_err());
 }
 
 #[test]

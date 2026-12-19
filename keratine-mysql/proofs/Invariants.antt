@@ -1,0 +1,59 @@
+-- What each loop keeps.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.keratine_mysql.crate.given use
+    frame-frame-given, frame-impl-Inbox-take_packet-given, fields-impl-Reader-a-nul_bytes-given, replies-before_nul-given,
+    rows-binary_row-given, rows-text_row-given
+from Rattle.keratine_mysql.specs.Frame use Full, after, frames, joined
+from Rattle.keratine_mysql.specs.Fields use BinaryValues, TextRow
+from RattleGenerated.Prelude use List, length, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌
+from native.List use drop, get_elem?, take
+
+abbrev pub frame-impl-Inbox-take_packet {𝓁} : frame-impl-Inbox-take_packet-given {𝓁, _}
+frame-impl-Inbox-take_packet = record {
+  frame = λ now.
+      (now.at ≤ length now.bytes.now)
+      × (full : List (List ℕ)) × Full full × (take now.at now.bytes.now ≡ frames now.sequence.old full)
+      × (now.payload ≡ joined full) × (now.number ≡ after now.sequence.old (length full));
+  frame-measure = λ now. length now.bytes - now.at;
+}
+
+abbrev pub frame-frame {𝓁} : frame-frame-given {𝓁, _}
+frame-frame = record {
+  frame = λ now.
+      (full : List (List ℕ)) × Full full × (now.out ≡ frames now.sequence.old full)
+      × (now.payload.now ≡ joined full ++ now.rest.now) × (now.number ≡ after now.sequence.old (length full));
+  frame-measure = λ now. length now.rest;
+}
+
+abbrev pub fields-impl-Reader-a-nul_bytes {𝓁} : fields-impl-Reader-a-nul_bytes-given {𝓁, _}
+fields-impl-Reader-a-nul_bytes = record {
+  loop-end = λ now. now.end ≤ length now.fields_of-self.rest.now;
+  loop-end-measure = λ now. length now.fields_of-self.rest.now - now.end;
+}
+
+abbrev pub replies-before_nul {𝓁} : replies-before_nul-given {𝓁, _}
+replies-before_nul = record {
+  loop-end = λ now. now.end ≤ length now.bytes.now;
+  loop-end-measure = λ now. length now.bytes - now.end;
+}
+
+abbrev pub rows-text_row {𝓁} : rows-text_row-given {𝓁, _}
+rows-text_row = record {
+  loop-i = λ now.
+      (now.i ≤ now.count) × (length now.cells ≡ now.i)
+      × (front : List ℕ) × (now.payload.now ≡ front ++ now.reader) × TextRow front now.cells;
+  loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub rows-binary_row {𝓁} : rows-binary_row-given {𝓁, _}
+rows-binary_row = record {
+  loop-i = λ now.
+      (now.i ≤ length now.kinds.now) × (length now.cells ≡ now.i)
+      × (length now.nulls.now ≡ (length now.kinds.now + 9) / 8)
+      × (values : List ℕ) × (now.payload.now ≡ 0 ∷ (now.nulls.now ++ (values ++ now.reader)))
+      × BinaryValues (take now.i now.kinds.now) now.cells values;
+  loop-i-measure = λ now. length now.kinds - now.i;
+}

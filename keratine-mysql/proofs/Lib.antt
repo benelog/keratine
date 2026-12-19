@@ -1,0 +1,383 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Frame
+pub mod Fields
+
+use Rattle.keratine_mysql.crate.needs as needs
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends, equal_clones
+from Rattle.keratine_mysql.crate.proofs.Frame use
+    after-one, frame-read, frame-written, full-snoc, joined-snoc, length-body, length-snoc
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from Rattle.keratine_mysql.crate.proofs.Fields use
+    binary-none-snoc, binary-some-snoc, empty-of, int-cons, int-last, lenint-eight, lenint-small, lenint-three, lenint-two,
+    text-row-snoc
+from Rattle.keratine_mysql.specs.Frame use after, frames, joined, most, next
+from Rattle.keratine_mysql.specs.Fields use BinaryValue, BinaryValues, LenBytes, LenInt, TextCell, TextRow
+from RattleGenerated.Prelude use
+    List, None, Ok, Some, [], length, ℕ, refl, ◌%◌, ◌*◌, ◌+◌, ◌++◌, ◌/◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, inl, inr
+from native.List use
+    drop, drop_of_length-le, get_elem?, length-append, length-take_of_le, take, take-append-drop, take_of_length-le
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc)
+
+-- ---- frame.rt: reading
+
+pub frame-impl-Inbox-take_packet-frame-preserved {𝓁} : needs.frame-impl-Inbox-take_packet-frame-preserved-goal {𝓁}
+frame-impl-Inbox-take_packet-frame-preserved known =
+    let bytes = known.as_slice-bytes.result.now in
+    let kept = known.frame.invariant in
+    let at = known.frame.at in
+    let size = known.size.result in
+    let sequence = known.args.sequence.old in
+    let fits : at + 4 + size ≤ length bytes = omega only (known.if-len-size.is, known.len-2.ensures.value, known.start.is, known.if-len-lt4.is, known.len.ensures.value) in
+    let body = drop (at + 4) (take (at + 4 + size) bytes) in
+    let long : length body ≡ size = length-body bytes (at + 4) size fits in
+    let end_is : known.end.result ≡ at + 4 + size = omega only (known.end.is, known.start.is) in
+    let read : take (at + 4 + size) bytes ≡ frames sequence (kept.1 ++ [ body ]) =
+        frame-read bytes sequence at size known.frame.number known.element-bytes.value known.element-bytes-2.value
+          known.element-bytes-3.value kept.1 kept.3 kept.5 known.element-bytes.is known.element-bytes-2.is
+          known.element-bytes-3.is (known.element-bytes-4.is ∙ ap Some known.if-bytes-number.is)
+          known.ranges-bytes.value known.ranges-bytes-2.value known.ranges-bytes-3.value known.size.is fits in
+    let piece : known.index.result.now ≡ body = grind_qf (known.index.ensures.value, known.start.is, end_is) in
+    let filled : length body ≡ most =
+        long ∙ omega only (known.if-size-lt16777215.is, known.size.is, known.ranges-bytes.value, known.ranges-bytes-2.value,
+          known.ranges-bytes-3.value) in
+    ( omega only (fits, end_is)
+    , kept.1 ++ [ body ]
+    , full-snoc kept.1 body kept.2 filled
+    , rw end_is read
+    , equal_appends known.extend_from_slice.ensures.value ∙ ap (λ p. p ++ known.index.result.now) kept.4
+        ∙ ap (λ b. joined kept.1 ++ b) piece ∙ sym (joined-snoc kept.1 body)
+    , known.next-number.ensures.value ∙ ap next kept.5 ∙ sym (after-one sequence (length kept.1))
+        ∙ ap (after sequence) (sym (length-snoc kept.1 body))
+    )
+
+pub frame-impl-Inbox-take_packet-returns-clause-taken {𝓁} : needs.frame-impl-Inbox-take_packet-returns-clause-taken-goal {𝓁}
+frame-impl-Inbox-take_packet-returns-clause-taken known payload found =
+    let bytes = known.as_slice-bytes.result.now in
+    let kept = known.frame.invariant in
+    let at = known.frame.at in
+    let size = known.size.result in
+    let sequence = known.args.sequence.old in
+    let fits : at + 4 + size ≤ length bytes = omega only (known.if-len-size.is, known.len-2.ensures.value, known.start.is, known.if-len-lt4.is, known.len.ensures.value) in
+    let body = drop (at + 4) (take (at + 4 + size) bytes) in
+    let long : length body ≡ size = length-body bytes (at + 4) size fits in
+    let end_is : known.end.result ≡ at + 4 + size = omega only (known.end.is, known.start.is) in
+    let read : take (at + 4 + size) bytes ≡ frames sequence (kept.1 ++ [ body ]) =
+        frame-read bytes sequence at size known.frame.number known.element-bytes.value known.element-bytes-2.value
+          known.element-bytes-3.value kept.1 kept.3 kept.5 known.element-bytes.is known.element-bytes-2.is
+          known.element-bytes-3.is (known.element-bytes-4.is ∙ ap Some known.if-bytes-number.is)
+          known.ranges-bytes.value known.ranges-bytes-2.value known.ranges-bytes-3.value known.size.is fits in
+    let piece : known.index.result.now ≡ body = grind_qf (known.index.ensures.value, known.start.is, end_is) in
+    let appended : known.borrow-extend_from_slice.new ≡ joined kept.1 ++ body =
+        equal_appends known.extend_from_slice.ensures.value ∙ ap (λ p. p ++ known.index.result.now) kept.4
+          ∙ ap (λ b. joined kept.1 ++ b) piece in
+    let sent : payload ≡ joined kept.1 ++ body = grind_qf (found, appended) in
+    let old : known.args.self.old ≡ bytes = known.fields_of-self.is ∙ sym known.as_slice-bytes.ensures.value in
+    ( take known.end.result bytes
+    , known.drop_front.ensures.value ∙ ap (λ b. take known.end.result b ++ known.args.self.new) old
+    , ( kept.1
+      , body
+      , kept.2
+      , rw long known.if-size-lt16777215.is
+      , rw end_is read
+      , sent
+      , known.end-sequence ∙ known.next-number.ensures.value ∙ ap next kept.5 ∙ sym (after-one sequence (length kept.1))
+      )
+    )
+
+pub frame-impl-Inbox-drop_front-returns {𝓁} : needs.frame-impl-Inbox-drop_front-returns-goal {𝓁}
+frame-impl-Inbox-drop_front-returns known =
+    let count = known.args.count in
+    let bytes = known.fields_of-self.bytes in
+    let rest : known.args.self.new ≡ drop count bytes = grind_qf (known.end-self, known.replace.ensures.value, known.split_off-rest.ensures.rest) in
+    rw (known.fields_of-self.is, rest) (sym (take-append-drop count bytes))
+
+-- ---- frame.rt: writing
+
+pub frame-frame-frame-preserved {𝓁} : needs.frame-frame-frame-preserved-goal {𝓁}
+frame-frame-frame-preserved known =
+    let kept = known.frame.invariant in
+    let size = known.if-len-lt16777215.size in
+    let rest = known.frame.rest.now in
+    let sequence = known.args.sequence.old in
+    let whole : size ≡ 16777215 =
+        elim known.if-len-lt16777215.branch [
+          | inl way ↦
+              omega only (way.size-is, way.len-size.ensures.value, way.if-len-lt16777215.is, known.len.ensures.value,
+                known.if-size-lt16777215.is)
+          | inr way ↦ way.size-is
+        ] in
+    let fits : size ≤ length rest =
+        elim known.if-len-lt16777215.branch [
+          | inl way ↦ omega only (way.size-is, way.len-size.ensures.value)
+          | inr way ↦ omega only (way.size-is, way.if-len-lt16777215.is, known.len.ensures.value)
+        ] in
+    let body = take size rest in
+    let long : length body ≡ size = length-take_of_le size rest fits in
+    let pushed : known.borrow-push-4.new ≡ (((known.frame.out ++ [ size % 256 ]) ++ [ size / 256 % 256 ]) ++ [ size / 65536 ]) ++ [ known.frame.number ] =
+        known.push-4.ensures.value
+          ∙ ap (λ o. o ++ [ known.frame.number ])
+              (known.push-3.ensures.value
+                ∙ ap (λ o. o ++ [ size / 65536 ]) (known.push-2.ensures.value ∙ ap (λ o. o ++ [ size / 256 % 256 ]) known.push.ensures.value)) in
+    ( kept.0 ++ [ body ]
+    , full-snoc kept.0 body kept.1 (long ∙ whole)
+    , equal_appends known.extend_from_slice.ensures.value ∙ ap (λ o. o ++ known.split_at-body.result.0.now) pushed
+        ∙ ap (λ b. (((((known.frame.out ++ [ size % 256 ]) ++ [ size / 256 % 256 ]) ++ [ size / 65536 ]) ++ [ known.frame.number ]) ++ b))
+            known.split_at-body.ensures.front
+        ∙ frame-written sequence known.frame.number size kept.0 known.frame.out body kept.2 kept.4 long
+    , kept.3 ∙ ap (λ r. joined kept.0 ++ r) (sym (take-append-drop size rest))
+        ∙ sym (append_assoc (joined kept.0) body (drop size rest)) ∙ ap (λ j. j ++ drop size rest) (sym (joined-snoc kept.0 body))
+        ∙ ap (λ r. joined (kept.0 ++ [ body ]) ++ r) (sym known.split_at-body.ensures.rest)
+    , known.next-number.ensures.value ∙ ap next kept.4 ∙ sym (after-one sequence (length kept.0))
+        ∙ ap (after sequence) (sym (length-snoc kept.0 body))
+    )
+
+pub frame-frame-returns {𝓁} : needs.frame-frame-returns-goal {𝓁}
+frame-frame-returns known =
+    let kept = known.frame.invariant in
+    let size = known.if-len-lt16777215.size in
+    let rest = known.frame.rest.now in
+    let sequence = known.args.sequence.old in
+    let all : size ≡ length rest =
+        elim known.if-len-lt16777215.branch [
+          | inl way ↦ way.size-is ∙ way.len-size.ensures.value
+          | inr way ↦ absurd (omega only (way.size-is, known.if-size-lt16777215.is))
+        ] in
+    let body = take size rest in
+    let long : length body ≡ size = length-take_of_le size rest (omega only (all)) in
+    let same : body ≡ rest = take_of_length-le rest (omega only (all)) in
+    let pushed : known.borrow-push-4.new ≡ (((known.frame.out ++ [ size % 256 ]) ++ [ size / 256 % 256 ]) ++ [ size / 65536 ]) ++ [ known.frame.number ] =
+        known.push-4.ensures.value
+          ∙ ap (λ o. o ++ [ known.frame.number ])
+              (known.push-3.ensures.value
+                ∙ ap (λ o. o ++ [ size / 65536 ]) (known.push-2.ensures.value ∙ ap (λ o. o ++ [ size / 256 % 256 ]) known.push.ensures.value)) in
+    ( kept.0
+    , body
+    , kept.1
+    , rw long known.if-size-lt16777215.is
+    , equal_appends known.extend_from_slice.ensures.value ∙ ap (λ o. o ++ known.split_at-body.result.0.now) pushed
+        ∙ ap (λ b. (((((known.frame.out ++ [ size % 256 ]) ++ [ size / 256 % 256 ]) ++ [ size / 65536 ]) ++ [ known.frame.number ]) ++ b))
+            known.split_at-body.ensures.front
+        ∙ frame-written sequence known.frame.number size kept.0 known.frame.out body kept.2 kept.4 long
+    , kept.3 ∙ ap (λ r. joined kept.0 ++ r) (sym same)
+    , known.end-sequence ∙ known.next-number.ensures.value ∙ ap next kept.4 ∙ sym (after-one sequence (length kept.0))
+    )
+
+-- ---- fields.rt
+
+pub fields-impl-Reader-a-take-returns-clause-taken {𝓁} : needs.fields-impl-Reader-a-take-returns-clause-taken-goal {𝓁}
+fields-impl-Reader-a-take-returns-clause-taken known part found =
+    let rest = known.fields_of-self.rest.now in
+    let count = known.args.count in
+    let fits : count ≤ length rest = omega only (known.if-count-len.is, known.len.ensures.value) in
+    let is_part : part ≡ known.split_at-part.result.0 = grind_qf (found) in
+    let front : part.now ≡ take count rest = ap (λ p. p.now) is_part ∙ known.split_at-part.ensures.front in
+    ( grind_qf (known.fields_of-self.is, known.end-self, known.split_at-part.ensures.rest, front, take-append-drop count rest)
+    , rw front (length-take_of_le count rest fits)
+    )
+
+pub fields-impl-Reader-a-rest-returns {𝓁} : needs.fields-impl-Reader-a-rest-returns-goal {𝓁}
+fields-impl-Reader-a-rest-returns known =
+    let rest = known.fields_of-self.rest.now in
+    let all : length rest ≤ known.len.result = omega only (known.len.ensures.value) in
+    ( grind_qf (known.split_at-part.ensures.front, known.fields_of-self.is, take_of_length-le rest all)
+    , grind_qf (known.split_at-part.ensures.rest, known.end-self, drop_of_length-le rest all)
+    )
+
+-- ---- fields.rt: integers
+
+pub fields-impl-Reader-a-u16-returns {𝓁} : needs.fields-impl-Reader-a-u16-returns-goal {𝓁}
+fields-impl-Reader-a-u16-returns known value found =
+    let v : value ≡ known.b0.result + 256 * known.b1.result = grind_qf (found) in
+    rw (v, known.b0.is, known.b1.is)
+      (int-cons _ _ _ 1 _ _ (known.u8.ensures.value known.in_ok-u8.field-0 known.in_ok-u8.is)
+        (int-last _ _ _ (known.u8-2.ensures.value known.in_ok-u8-2.field-0 known.in_ok-u8-2.is)))
+
+pub fields-impl-Reader-a-u24-returns {𝓁} : needs.fields-impl-Reader-a-u24-returns-goal {𝓁}
+fields-impl-Reader-a-u24-returns known value found =
+    let v : value ≡ known.b0.result + 256 * (known.b1.result + 256 * known.b2.result) = grind_qf (found) in
+    rw (v, known.b0.is, known.b1.is, known.b2.is)
+      (int-cons _ _ _ 2 _ _ (known.u8.ensures.value known.in_ok-u8.field-0 known.in_ok-u8.is)
+        (int-cons _ _ _ 1 _ _ (known.u8-2.ensures.value known.in_ok-u8-2.field-0 known.in_ok-u8-2.is)
+        (int-last _ _ _ (known.u8-3.ensures.value known.in_ok-u8-3.field-0 known.in_ok-u8-3.is))))
+
+pub fields-impl-Reader-a-u32-returns {𝓁} : needs.fields-impl-Reader-a-u32-returns-goal {𝓁}
+fields-impl-Reader-a-u32-returns known value found =
+    let v : value ≡ known.b0.result + 256 * (known.b1.result + 256 * (known.b2.result + 256 * known.b3.result)) = grind_qf (found) in
+    rw (v, known.b0.is, known.b1.is, known.b2.is, known.b3.is)
+      (int-cons _ _ _ 3 _ _ (known.u8.ensures.value known.in_ok-u8.field-0 known.in_ok-u8.is)
+        (int-cons _ _ _ 2 _ _ (known.u8-2.ensures.value known.in_ok-u8-2.field-0 known.in_ok-u8-2.is)
+        (int-cons _ _ _ 1 _ _ (known.u8-3.ensures.value known.in_ok-u8-3.field-0 known.in_ok-u8-3.is)
+        (int-last _ _ _ (known.u8-4.ensures.value known.in_ok-u8-4.field-0 known.in_ok-u8-4.is)))))
+
+pub fields-impl-Reader-a-u64-returns {𝓁} : needs.fields-impl-Reader-a-u64-returns-goal {𝓁}
+fields-impl-Reader-a-u64-returns known value found =
+    let v : value ≡ known.b0.result + 256 * (known.b1.result + 256 * (known.b2.result + 256 * (known.b3.result + 256 * (known.b4.result + 256 * (known.b5.result + 256 * (known.b6.result + 256 * known.b7.result)))))) = grind_qf (found) in
+    rw (v, known.b0.is, known.b1.is, known.b2.is, known.b3.is, known.b4.is, known.b5.is, known.b6.is, known.b7.is)
+      (int-cons _ _ _ 7 _ _ (known.u8.ensures.value known.in_ok-u8.field-0 known.in_ok-u8.is)
+        (int-cons _ _ _ 6 _ _ (known.u8-2.ensures.value known.in_ok-u8-2.field-0 known.in_ok-u8-2.is)
+        (int-cons _ _ _ 5 _ _ (known.u8-3.ensures.value known.in_ok-u8-3.field-0 known.in_ok-u8-3.is)
+        (int-cons _ _ _ 4 _ _ (known.u8-4.ensures.value known.in_ok-u8-4.field-0 known.in_ok-u8-4.is)
+        (int-cons _ _ _ 3 _ _ (known.u8-5.ensures.value known.in_ok-u8-5.field-0 known.in_ok-u8-5.is)
+        (int-cons _ _ _ 2 _ _ (known.u8-6.ensures.value known.in_ok-u8-6.field-0 known.in_ok-u8-6.is)
+        (int-cons _ _ _ 1 _ _ (known.u8-7.ensures.value known.in_ok-u8-7.field-0 known.in_ok-u8-7.is)
+        (int-last _ _ _ (known.u8-8.ensures.value known.in_ok-u8-8.field-0 known.in_ok-u8-8.is)))))))))
+
+-- ---- fields.rt: length-encoded integers and values
+
+pub fields-impl-Reader-a-lenenc-returns-then-first-lt251-clause-some {𝓁}
+    : needs.fields-impl-Reader-a-lenenc-returns-then-first-lt251-clause-some-goal {𝓁}
+fields-impl-Reader-a-lenenc-returns-then-first-lt251-clause-some known value found =
+    let first = known.in_ok-first.field-0 in
+    let v : value ≡ first = grind_qf (found) in
+    rw (v, known.end-self)
+      (lenint-small known.args.self.old known.borrow-u8.new first (known.u8-first.ensures.value first known.in_ok-first.is)
+        known.if-first-lt251.is)
+
+pub fields-impl-Reader-a-lenenc-returns-then-first-eq252-clause-some {𝓁}
+    : needs.fields-impl-Reader-a-lenenc-returns-then-first-eq252-clause-some-goal {𝓁}
+fields-impl-Reader-a-lenenc-returns-then-first-eq252-clause-some known value found =
+    let first = known.in_ok-first.field-0 in
+    let marker : known.args.self.old ≡ 0xfc ∷ known.borrow-u8.new =
+        known.u8-first.ensures.value first known.in_ok-first.is ∙ ap (λ b. b ∷ known.borrow-u8.new) known.if-first-eq252.is in
+    let v : value ≡ known.in_ok-value.field-0 = grind_qf (found) in
+    rw v (lenint-two known.args.self.old known.borrow-u8.new known.args.self.new known.in_ok-value.field-0 marker
+      (known.u16-value.ensures.value known.in_ok-value.field-0 known.in_ok-value.is))
+
+pub fields-impl-Reader-a-lenenc-returns-then-first-eq253-clause-some {𝓁}
+    : needs.fields-impl-Reader-a-lenenc-returns-then-first-eq253-clause-some-goal {𝓁}
+fields-impl-Reader-a-lenenc-returns-then-first-eq253-clause-some known value found =
+    let first = known.in_ok-first.field-0 in
+    let marker : known.args.self.old ≡ 0xfd ∷ known.borrow-u8.new =
+        known.u8-first.ensures.value first known.in_ok-first.is ∙ ap (λ b. b ∷ known.borrow-u8.new) known.if-first-eq253.is in
+    let v : value ≡ known.in_ok-value-2.field-0 = grind_qf (found) in
+    rw v (lenint-three known.args.self.old known.borrow-u8.new known.args.self.new known.in_ok-value-2.field-0 marker
+      (known.u24-value.ensures.value known.in_ok-value-2.field-0 known.in_ok-value-2.is))
+
+pub fields-impl-Reader-a-lenenc-returns-then-first-eq254-clause-some {𝓁}
+    : needs.fields-impl-Reader-a-lenenc-returns-then-first-eq254-clause-some-goal {𝓁}
+fields-impl-Reader-a-lenenc-returns-then-first-eq254-clause-some known value found =
+    let first = known.in_ok-first.field-0 in
+    let marker : known.args.self.old ≡ 0xfe ∷ known.borrow-u8.new =
+        known.u8-first.ensures.value first known.in_ok-first.is ∙ ap (λ b. b ∷ known.borrow-u8.new) known.if-first-eq254.is in
+    let v : value ≡ known.in_ok-value-3.field-0 = grind_qf (found) in
+    rw v (lenint-eight known.args.self.old known.borrow-u8.new known.args.self.new known.in_ok-value-3.field-0 marker
+      (known.u64-value.ensures.value known.in_ok-value-3.field-0 known.in_ok-value-3.is))
+
+pub fields-impl-Reader-a-binary_value-returns-then-width-gt0 {𝓁}
+    : needs.fields-impl-Reader-a-binary_value-returns-then-width-gt0-goal {𝓁}
+fields-impl-Reader-a-binary_value-returns-then-width-gt0 known part found =
+    let taken = known.take.ensures.taken part found in
+    let width = known.fixed_width-width.ensures.value in
+    ( part.now
+    , taken.0
+    , inl (omega only (known.if-width-gt0.is, width), refl, taken.1 ∙ width)
+    )
+
+pub fields-impl-Reader-a-binary_value-returns-then-is_temporal {𝓁}
+    : needs.fields-impl-Reader-a-binary_value-returns-then-is_temporal-goal {𝓁}
+fields-impl-Reader-a-binary_value-returns-then-is_temporal known part found =
+    let taken = known.take-then-is_temporal.ensures.taken part found in
+    let length_byte = known.in_ok-length.field-0 in
+    let first : known.args.self.old ≡ length_byte ∷ known.borrow-u8.new =
+        known.u8-length.ensures.value length_byte known.in_ok-length.is in
+    ( length_byte ∷ part.now
+    , first ∙ ap (λ r. length_byte ∷ r) taken.0
+    , inr (inl
+        ( omega only (known.if-width-gt0.is, known.fixed_width-width.ensures.value)
+        , sym known.is_temporal.ensures.value ∙ known.if-is_temporal.is
+        , ap (λ n. n ∷ part.now) (sym taken.1)
+        ))
+    )
+
+-- ---- rows.rt
+
+pub rows-text_row-loop-i-preserved {𝓁} : needs.rows-text_row-loop-i-preserved-goal {𝓁}
+rows-text_row-loop-i-preserved known =
+    let kept = known.loop-i.invariant in
+    let next = known.borrow-text_cell.new in
+    elim known.match-text_cell.branch [
+      | inl way ↦
+          let part = way.in-Some.field-0 in
+          let got : known.text_cell.result ≡ Ok (Some part) = grind_qf (known.in_ok-text_cell.is, way.in-Some.is) in
+          let cell = known.text_cell.ensures.some part got in
+          let copy : way.to_vec.result ≡ part.now = equal_clones part.now way.to_vec.result way.to_vec.ensures.value in
+          let cells : known.match-text_cell.cells ≡ known.loop-i.cells ++ [ Some way.to_vec.result ] =
+              way.cells-is ∙ way.push.ensures.value in
+          ( omega only (known.loop-i-test.is, known.i.is)
+          , rw cells (grind (kept.1, known.i.is, length-append known.loop-i.cells [ Some way.to_vec.result ]))
+          , kept.2 ++ cell.0
+          , kept.3 ∙ ap (λ r. kept.2 ++ r) cell.1 ∙ sym (append_assoc kept.2 cell.0 next)
+          , rw cells (text-row-snoc kept.2 cell.0 known.loop-i.cells (Some way.to_vec.result) kept.4 (rw copy cell.2))
+          )
+      | inr way ↦
+          let got : known.text_cell.result ≡ Ok None = grind_qf (known.in_ok-text_cell.is, way.in-None.is) in
+          let null : known.loop-i.reader ≡ 0xfb ∷ next = known.text_cell.ensures.null got in
+          let cells : known.match-text_cell.cells ≡ known.loop-i.cells ++ [ None ] =
+              way.cells-is ∙ way.push-in-None.ensures.value in
+          ( omega only (known.loop-i-test.is, known.i.is)
+          , rw cells (grind (kept.1, known.i.is, length-append known.loop-i.cells [ None ]))
+          , kept.2 ++ [ 0xfb ]
+          , kept.3 ∙ ap (λ r. kept.2 ++ r) null ∙ sym (append_assoc kept.2 [ 0xfb ] next)
+          , rw cells (text-row-snoc kept.2 [ 0xfb ] known.loop-i.cells None kept.4 refl)
+          )
+    ]
+
+pub rows-binary_row-loop-i-preserved {𝓁} : needs.rows-binary_row-loop-i-preserved-goal {𝓁}
+rows-binary_row-loop-i-preserved known =
+    let kept = known.loop-i.invariant in
+    let kinds = known.args.kinds.now in
+    let i = known.loop-i.i in
+    let nulls = known.in_ok-nulls.field-0.now in
+    let kind = known.element-kinds.value in
+    let next_kinds : take known.i.result kinds ≡ take i kinds ++ [ kind ] =
+        rw known.i.is (take_next kinds i known.element-kinds.is) in
+    elim known.if-nulls-ne0.branch [
+      | inl way ↦
+          let cells : known.if-nulls-ne0.cells ≡ known.loop-i.cells ++ [ None ] = way.cells-is ∙ way.push.ensures.value in
+          ( omega only (known.loop-i-test.is, known.i.is, known.len-2.ensures.value)
+          , rw cells (grind (kept.1, known.i.is, length-append known.loop-i.cells [ None ]))
+          , kept.2
+          , kept.3
+          , rw way.reader-is kept.4
+          , rw (next_kinds, cells) (binary-none-snoc (take i kinds) known.loop-i.cells kept.3 kind kept.5)
+          )
+      | inr way ↦
+          let part = way.in_ok-value.field-0 in
+          let value = way.binary_value-value.ensures.value part way.in_ok-value.is in
+          let copy : way.to_vec.result ≡ part.now = equal_clones part.now way.to_vec.result way.to_vec.ensures.value in
+          let cells : known.if-nulls-ne0.cells ≡ known.loop-i.cells ++ [ Some way.to_vec.result ] =
+              way.cells-is ∙ way.push-else-nulls-ne0.ensures.value in
+          ( omega only (known.loop-i-test.is, known.i.is, known.len-2.ensures.value)
+          , rw cells (grind (kept.1, known.i.is, length-append known.loop-i.cells [ Some way.to_vec.result ]))
+          , kept.2
+          , kept.3 ++ value.0
+          , rw way.reader-is
+              (kept.4 ∙ ap (λ r. 0 ∷ (nulls ++ (kept.3 ++ r))) value.1
+                ∙ ap (λ r. 0 ∷ (nulls ++ r)) (sym (append_assoc kept.3 value.0 way.borrow-binary_value.new)))
+          , rw (next_kinds, cells)
+              (binary-some-snoc (take i kinds) known.loop-i.cells kept.3 kind value.0 way.to_vec.result kept.5 (rw copy value.2))
+          )
+    ]
+
+pub rows-binary_row-returns-clause-exact {𝓁} : needs.rows-binary_row-returns-clause-exact-goal {𝓁}
+rows-binary_row-returns-clause-exact known cells found =
+    let kept = known.loop-i.invariant in
+    let kinds = known.args.kinds.now in
+    let nulls = known.in_ok-nulls.field-0.now in
+    let same : cells ≡ known.loop-i.cells = grind_qf (found) in
+    let all : take known.loop-i.i kinds ≡ kinds =
+        take_of_length-le kinds (omega only (known.loop-i-test.is, known.len-2.ensures.value)) in
+    let empty : known.loop-i.reader ≡ [] =
+        empty-of known.loop-i.reader (sym known.remaining.ensures.value ∙ known.if-remaining-ne0.is) in
+    ( nulls
+    , kept.3
+    , kept.4 ∙ ap (λ r. 0 ∷ (nulls ++ (kept.3 ++ r))) empty ∙ ap (λ r. 0 ∷ (nulls ++ r)) (append-nil kept.3)
+    , kept.2
+    , rw same (subst (λ k. BinaryValues k known.loop-i.cells kept.3) all kept.5)
+    )

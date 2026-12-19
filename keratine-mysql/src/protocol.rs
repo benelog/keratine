@@ -1,8 +1,9 @@
-//! Constants and the packets that most replies share: OK, ERR, EOF and column definitions.
+//! Constants, and the error that an ERR packet stands for. `replies.rt` reads the packets themselves.
 
 use keratine_db::{DbError, ErrorKind};
 
-use crate::packet::Reader;
+use crate::packet::broken;
+use crate::replies::{self, ErrPacket};
 
 pub(crate) const CLIENT_LONG_PASSWORD: u32 = 0x1;
 pub(crate) const CLIENT_LONG_FLAG: u32 = 0x4;
@@ -53,49 +54,18 @@ pub(crate) const TYPE_VAR_STRING: u8 = 253;
 
 pub(crate) const UNSIGNED_FLAG: u16 = 32;
 
-/// What an OK packet says.
-pub(crate) struct Done {
-    pub(crate) affected_rows: u64,
-    pub(crate) last_insert_id: u64,
-    pub(crate) status: u16,
-}
-
-/// An OK packet, or the OK that ends a result set when EOF is deprecated; both start with one header byte.
-pub(crate) fn parse_ok(payload: &[u8]) -> Result<Done, DbError> {
-    let mut reader = Reader::new(payload);
-    reader.u8()?;
-    let affected_rows = reader.lenenc_int()?;
-    let last_insert_id = reader.lenenc_int()?;
-    let status = if reader.remaining() >= 2 { reader.u16()? } else { 0 };
-    Ok(Done { affected_rows, last_insert_id, status })
-}
-
-/// The status flags of an old-style EOF packet.
-pub(crate) fn parse_eof_status(payload: &[u8]) -> Result<u16, DbError> {
-    let mut reader = Reader::new(payload);
-    reader.u8()?;
-    if reader.remaining() < 4 {
-        return Ok(0);
-    }
-    reader.u16()?;
-    reader.u16()
-}
-
+/// The error that an ERR packet says; one that can't be read is a broken connection.
 pub(crate) fn parse_err(payload: &[u8]) -> DbError {
-    let mut reader = Reader::new(payload);
-    let _ = reader.u8();
-    let code = match reader.u16() {
-        Ok(code) => code,
-        Err(_) => return DbError::connection("the server sent a malformed error"),
-    };
-    let mut state: Option<String> = None;
-    if reader.remaining() >= 6 && payload[3] == b'#' {
-        let _ = reader.u8();
-        if let Ok(bytes) = reader.take(5) {
-            state = Some(String::from_utf8_lossy(bytes).to_string());
-        }
+    match replies::parse_err(payload) {
+        Ok(packet) => error_of(packet),
+        Err(_) => broken("the server sent a malformed error"),
     }
-    let message = String::from_utf8_lossy(reader.rest()).to_string();
+}
+
+fn error_of(packet: ErrPacket) -> DbError {
+    let ErrPacket { code, state, message } = packet;
+    let state = state.map(|bytes| String::from_utf8_lossy(&bytes).to_string());
+    let message = String::from_utf8_lossy(&message).to_string();
     let kind = match code {
         1062 | 1586 => ErrorKind::UniqueViolation,
         1216 | 1217 | 1451 | 1452 => ErrorKind::ForeignKeyViolation,
@@ -103,34 +73,4 @@ pub(crate) fn parse_err(payload: &[u8]) -> DbError {
         _ => ErrorKind::Statement,
     };
     DbError::from_database(kind, code as i64, state.as_deref(), &message)
-}
-
-/// The parts of a column definition that reading its values needs.
-#[derive(Clone, Debug)]
-pub(crate) struct Column {
-    pub(crate) name: String,
-    pub(crate) charset: u16,
-    pub(crate) column_type: u8,
-    pub(crate) flags: u16,
-}
-
-impl Column {
-    pub(crate) fn is_unsigned(&self) -> bool {
-        self.flags & UNSIGNED_FLAG != 0
-    }
-}
-
-pub(crate) fn parse_column(payload: &[u8]) -> Result<Column, DbError> {
-    let mut reader = Reader::new(payload);
-    for _ in 0..4 {
-        reader.lenenc_bytes()?; // catalog, schema, table, original table
-    }
-    let name = String::from_utf8_lossy(reader.lenenc_bytes()?).to_string();
-    reader.lenenc_bytes()?; // original name
-    reader.lenenc_int()?; // the length of the fixed fields, 0x0c
-    let charset = reader.u16()?;
-    reader.u32()?; // column length
-    let column_type = reader.u8()?;
-    let flags = reader.u16()?;
-    Ok(Column { name, charset, column_type, flags })
 }

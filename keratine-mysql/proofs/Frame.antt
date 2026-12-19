@@ -1,0 +1,121 @@
+-- Facts about the specs of `specs/Frame.antt`, for the proofs of `src/frame.rt`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, Some, [], length, min, ℕ, refl, ⊤,
+    ◌%◌, ◌*◌, ◌/◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from Rattle.keratine_mysql.specs.Frame use Full, Packet, after, frames, header, joined, most, next
+from native.List use drop, drop-append_of_le, drop_of_length-le, get_elem?, length-append, length-drop, length-take_of_le, take, take-append-drop, take-take
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- Sequence numbers
+
+pub after-suc : (sequence count : ℕ) → after sequence (suc count) ≡ next (after sequence count)
+after-suc _ zero = refl
+after-suc sequence (suc count) = after-suc (next sequence) count
+
+pub after-one : (sequence count : ℕ) → after sequence (count + 1) ≡ next (after sequence count)
+after-one sequence count =
+    let step : count + 1 ≡ suc count = omega in
+    ap (after sequence) step ∙ after-suc sequence count
+
+-- ---- Frames
+
+pub frames-snoc : (sequence : ℕ) (bodies : List (List ℕ)) (body : List ℕ)
+    → frames sequence (bodies ++ [ body ])
+        ≡ frames sequence bodies ++ (header (length body) (after sequence (length bodies)) ++ body)
+frames-snoc sequence [] body = ap (λ rest. header (length body) sequence ++ rest) (append-nil body)
+frames-snoc sequence (first ∷ rest) body =
+    let h = header (length first) sequence in
+    let f = frames (next sequence) rest in
+    let t = header (length body) (after (next sequence) (length rest)) ++ body in
+    ap (λ tail. h ++ (first ++ tail)) (frames-snoc (next sequence) rest body)
+      ∙ ap (λ tail. h ++ tail) (sym (append_assoc first f t))
+      ∙ sym (append_assoc h (first ++ f) t)
+
+pub joined-snoc : (bodies : List (List ℕ)) (body : List ℕ) → joined (bodies ++ [ body ]) ≡ joined bodies ++ body
+joined-snoc [] body = append-nil body
+joined-snoc (first ∷ rest) body = ap (λ tail. first ++ tail) (joined-snoc rest body) ∙ sym (append_assoc first (joined rest) body)
+
+pub full-snoc : (bodies : List (List ℕ)) (body : List ℕ) → Full bodies → length body ≡ most → Full (bodies ++ [ body ])
+full-snoc [] body _ size = (size, tt)
+full-snoc (first ∷ rest) body full size = (full.0, full-snoc rest body full.1 size)
+
+pub length-snoc : (bodies : List (List ℕ)) (body : List ℕ) → length (bodies ++ [ body ]) ≡ length bodies + 1
+length-snoc bodies body = length-append bodies [ body ]
+
+-- ---- Slices
+
+pub take-split : (bytes : List ℕ) (middle to : ℕ) → middle ≤ to → take to bytes ≡ take middle bytes ++ drop middle (take to bytes)
+take-split bytes middle to high =
+    let smaller : min middle to ≡ middle = omega only (high) in
+    let front : take middle (take to bytes) ≡ take middle bytes =
+        take-take middle to bytes ∙ ap (λ n. take n bytes) smaller in
+    sym (take-append-drop middle (take to bytes)) ∙ ap (λ f. f ++ drop middle (take to bytes)) front
+
+-- Four bytes in a row.
+pub take-four : (bytes : List ℕ) (at a b c d : ℕ)
+    → get_elem? bytes at ≡ Some a → get_elem? bytes (at + 1) ≡ Some b
+    → get_elem? bytes (at + 2) ≡ Some c → get_elem? bytes (at + 3) ≡ Some d
+    → take (at + 4) bytes ≡ take at bytes ++ [ a, b, c, d ]
+take-four bytes at a b c d ga gb gc gd =
+    let one : take (at + 1) bytes ≡ take at bytes ++ [ a ] = take_next bytes at ga in
+    let two : take (at + 1 + 1) bytes ≡ take (at + 1) bytes ++ [ b ] = take_next bytes (at + 1) gb in
+    let three : take (at + 2 + 1) bytes ≡ take (at + 2) bytes ++ [ c ] = take_next bytes (at + 2) gc in
+    let four : take (at + 3 + 1) bytes ≡ take (at + 3) bytes ++ [ d ] = take_next bytes (at + 3) gd in
+    let i2 : at + 2 ≡ at + 1 + 1 = omega in
+    let i3 : at + 3 ≡ at + 2 + 1 = omega in
+    let i4 : at + 4 ≡ at + 3 + 1 = omega in
+    let upto2 : take (at + 2) bytes ≡ take at bytes ++ [ a, b ] =
+        ap (λ n. take n bytes) i2 ∙ two ∙ ap (λ f. f ++ [ b ]) one ∙ append_assoc (take at bytes) [ a ] [ b ] in
+    let upto3 : take (at + 3) bytes ≡ take at bytes ++ [ a, b, c ] =
+        ap (λ n. take n bytes) i3 ∙ three ∙ ap (λ f. f ++ [ c ]) upto2 ∙ append_assoc (take at bytes) [ a, b ] [ c ] in
+    ap (λ n. take n bytes) i4 ∙ four ∙ ap (λ f. f ++ [ d ]) upto3 ∙ append_assoc (take at bytes) [ a, b, c ] [ d ]
+
+-- ---- Steps of the loops
+
+-- A frame's header read from four bytes is the header of its size.
+pub header-of : (size b0 b1 b2 number : ℕ) → b0 < 256 → b1 < 256 → b2 < 256 → size ≡ b0 + 256 * b1 + 65536 * b2
+    → [ b0, b1, b2, number ] ≡ header size number
+header-of size b0 b1 b2 number r0 r1 r2 sum =
+    let e0 : size % 256 ≡ b0 = omega only (sum, r0, r1, r2) in
+    let e1 : size / 256 % 256 ≡ b1 = omega only (sum, r0, r1, r2) in
+    let e2 : size / 65536 ≡ b2 = omega only (sum, r0, r1, r2) in
+    rw (e0, e1, e2) refl
+
+pub length-body : (bytes : List ℕ) (start size : ℕ) → start + size ≤ length bytes
+    → length (drop start (take (start + size) bytes)) ≡ size
+length-body bytes start size fits = rw (length-drop start (take (start + size) bytes), length-take_of_le (start + size) bytes fits) omega
+
+-- One more frame read: the bytes through it are the frames so far and it.
+pub frame-read : (bytes : List ℕ) (sequence at size number b0 b1 b2 : ℕ) (full : List (List ℕ))
+    → take at bytes ≡ frames sequence full → number ≡ after sequence (length full)
+    → get_elem? bytes at ≡ Some b0 → get_elem? bytes (at + 1) ≡ Some b1 → get_elem? bytes (at + 2) ≡ Some b2
+    → get_elem? bytes (at + 3) ≡ Some number
+    → b0 < 256 → b1 < 256 → b2 < 256 → size ≡ b0 + 256 * b1 + 65536 * b2 → at + 4 + size ≤ length bytes
+    → take (at + 4 + size) bytes ≡ frames sequence (full ++ [ drop (at + 4) (take (at + 4 + size) bytes) ])
+frame-read bytes sequence at size number b0 b1 b2 full before counted g0 g1 g2 g3 r0 r1 r2 sum fits =
+    let body = drop (at + 4) (take (at + 4 + size) bytes) in
+    let long : length body ≡ size = length-body bytes (at + 4) size fits in
+    let split : take (at + 4 + size) bytes ≡ take (at + 4) bytes ++ body = take-split bytes (at + 4) (at + 4 + size) omega in
+    let four : take (at + 4) bytes ≡ take at bytes ++ [ b0, b1, b2, number ] = take-four bytes at b0 b1 b2 number g0 g1 g2 g3 in
+    let head : [ b0, b1, b2, number ] ≡ header (length body) (after sequence (length full)) =
+        header-of size b0 b1 b2 number r0 r1 r2 sum ∙ rw (long, counted) refl in
+    split ∙ ap (λ f. f ++ body) (four ∙ ap (λ f. f ++ [ b0, b1, b2, number ]) before ∙ ap (λ h. frames sequence full ++ h) head)
+      ∙ append_assoc (frames sequence full) (header (length body) (after sequence (length full))) body
+      ∙ sym (frames-snoc sequence full body)
+
+-- One more frame written.
+pub frame-written : (sequence number size : ℕ) (full : List (List ℕ)) (out body : List ℕ)
+    → out ≡ frames sequence full → number ≡ after sequence (length full) → length body ≡ size
+    → ((((out ++ [ size % 256 ]) ++ [ size / 256 % 256 ]) ++ [ size / 65536 ]) ++ [ number ]) ++ body
+        ≡ frames sequence (full ++ [ body ])
+frame-written sequence number size full out body before counted long =
+    let flat : ((((out ++ [ size % 256 ]) ++ [ size / 256 % 256 ]) ++ [ size / 65536 ]) ++ [ number ]) ++ body
+        ≡ out ++ (header size number ++ body) =
+        grind (append_assoc) in
+    let head : header size number ≡ header (length body) (after sequence (length full)) = rw (long, counted) refl in
+    flat ∙ ap (λ o. o ++ (header size number ++ body)) before ∙ ap (λ h. frames sequence full ++ (h ++ body)) head
+      ∙ sym (frames-snoc sequence full body)

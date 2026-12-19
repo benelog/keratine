@@ -1,0 +1,47 @@
+-- MySQL's packets, on lists of bytes: what the contracts of `src/frame.rt` say.
+-- A packet travels as frames: a 3-byte length, a sequence number, and that many bytes of payload.
+-- A frame of 0xffffff bytes says that the payload goes on in the next frame, so a packet ends at a shorter one.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, length, ℕ, ⊤,
+    ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌++◌, ◌∷◌, ◌<◌, ◌≡◌
+
+-- The most bytes one frame carries.
+abbrev pub most : ℕ
+most = 16777215
+
+-- The sequence number after `sequence`, which counts modulo 256.
+abbrev pub next : ℕ → ℕ
+next sequence = cond (eqb sequence 255) 0 (sequence + 1)
+
+-- The sequence number `count` frames after `sequence`.
+abbrev pub after : ℕ → ℕ → ℕ
+after sequence zero = sequence
+after sequence (suc count) = after (next sequence) count
+
+-- A frame's header: its length in three bytes, the lowest first, and its sequence number.
+abbrev pub header : ℕ → ℕ → List ℕ
+header size sequence = [ size % 256, size / 256 % 256, size / 65536, sequence ]
+
+-- Frames that carry `bodies`, one each, numbered from `sequence`.
+abbrev pub frames : ℕ → List (List ℕ) → List ℕ
+frames _ [] = []
+frames sequence (body ∷ rest) = header (length body) sequence ++ (body ++ frames (next sequence) rest)
+
+abbrev pub joined : List (List ℕ) → List ℕ
+joined [] = []
+joined (body ∷ rest) = body ++ joined rest
+
+-- Each body fills its frame.
+abbrev pub Full : List (List ℕ) → Type 0
+Full [] = ⊤
+Full (body ∷ rest) = (length body ≡ most) × Full rest
+
+-- `bytes` are one packet whose payload is `payload`, numbered from `sequence`, and `then` numbers what follows:
+-- frames that each carry 0xffffff bytes, then one that carries fewer.
+abbrev pub Packet : ℕ → List ℕ → List ℕ → ℕ → Type 0
+Packet sequence bytes payload then =
+    (full : List (List ℕ)) × (last : List ℕ) × Full full × (length last < most)
+      × (bytes ≡ frames sequence (full ++ [ last ])) × (payload ≡ joined full ++ last)
+      × (then ≡ after sequence (length full + 1))

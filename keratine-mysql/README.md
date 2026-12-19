@@ -15,6 +15,7 @@ bazel run //keratine-mysql:live_check -- URL [server-key.pem]
 It also prints the session's `Ssl_version` and `Ssl_cipher`, which are empty on a plain connection.
 
 These runs cover each authentication path, and all passed on 19 December 2026; the runs over TLS passed on 20 December 2026.
+After the parsing moved into proved modules (`frame.rt`, `fields.rt`, `rows.rt` and `replies.rt`), the runs with the key from the server, with the key given, over TLS and on MariaDB 11 passed again on 20 December 2026.
 
 ### MySQL 8.4, `caching_sha2_password`
 
