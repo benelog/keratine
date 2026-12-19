@@ -1,6 +1,6 @@
 # Keratine
 
-Keratine is a web framework written in Rattle, after Spider Silk's design.
+Keratine is a web framework written in Rattle.
 Rattle is a Rust-like language whose compiler proves memory safety, and functional contracts where they are written.
 
 ## Writing Rattle

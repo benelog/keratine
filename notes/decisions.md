@@ -19,7 +19,6 @@ The only `assert!`s are in route registration, which runs at startup, where fail
 
 SHA, RSA, JSON and, later, TLS are general, and a program that isn't a web app should be able to take them alone.
 They depend on nothing but std and each other, and they are named `kera-*` instead of `keratine-*` to say that they are not part of the framework.
-This follows Spider Silk's `silk-json`.
 
 ## SQLite through C, MySQL in Rattle
 
