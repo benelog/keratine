@@ -268,3 +268,4 @@ A scripted source stands in for a TLS stream that ends without close_notify: a b
 Thirteen heads are refused, among them `Content-Length` with `Transfer-Encoding`, two lengths, a folded line, a NUL in the reason, statuses 099, 600 and 2000, HTTP/2 and a bare LF.
 
 `bazel run //keratine-client:live_check` fetched `http://example.com/` (200, a chunked body of 577 bytes) and `https://www.google.com/` (200, a chunked body of 91,064 bytes) on 20 December 2026, and `http://www.google.com/robots.txt`, `https://www.google.com/robots.txt`, `http://neverssl.com/` and `https://www.google.com/favicon.ico`, each framed by `Content-Length`.
+Once `kera-ecc` had P-384, it fetched `https://github.com/` and `https://example.com/` too, both chunked.
