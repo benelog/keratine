@@ -40,6 +40,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
 - `bazel run //example-todo:todo` serves the example on port 8080.
 - `bazel run //keratine-mysql:live_check -- mysql://kera:kerapw@127.0.0.1:3307/keratine?allow_public_key_retrieval=true` checks the MySQL driver against a live server.
   `keratine-mysql/README.md` has the runs that cover each authentication path.
+- `bazel run //kera-tls:live_check -- www.google.com 443` fetches a page over TLS 1.3 with the system's CA bundle.
 
 ## Documentation
 
