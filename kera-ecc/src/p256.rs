@@ -162,6 +162,11 @@ impl P256PublicKey {
         Ok(P256PublicKey { x, y })
     }
 
+    /// The point's affine coordinates, big-endian.
+    pub(crate) fn coordinates(&self) -> (&[u8; 32], &[u8; 32]) {
+        (&self.x, &self.y)
+    }
+
     /// The key as an uncompressed SEC1 point.
     pub fn to_sec1(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(65);

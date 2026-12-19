@@ -913,3 +913,56 @@ fn ecdsa_refuses_truncated_signatures() {
     }
     assert!(key.verify_sha256(b"another message", &signature).is_err());
 }
+
+// ECDH on P-256: RFC 5903, 8.1 (the IKE group 19 example), and RFC 8448, section 5, whose HelloRetryRequest moves
+// the handshake to secp256r1.
+#[test]
+fn p256_ecdh_rfc5903_vector() {
+    let i = array("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433");
+    let r = array("c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53");
+    let gi = p256_public_key(&i).unwrap();
+    assert_eq!(hex(&gi), "04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c377258118\
+05271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3");
+    let gr = p256_public_key(&r).unwrap();
+    assert_eq!(hex(&gr), "04d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf6\
+356fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab");
+    let girx = "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de";
+    let shared = p256_shared_secret(&i, &P256PublicKey::from_sec1(&gr).unwrap()).unwrap();
+    assert_eq!(hex(&shared), girx);
+    let shared = p256_shared_secret(&r, &P256PublicKey::from_sec1(&gi).unwrap()).unwrap();
+    assert_eq!(hex(&shared), girx);
+}
+
+#[test]
+fn p256_ecdh_rfc8448_vector() {
+    let client = array("ab5473467e19346ceb0a0414e41da21d4d2445bc3025afe97c4e8dc8d513da39");
+    let server = array("8c510601f9765bfb8ed693449a48989859b5cfa879cb9f5443c41c5ff10634ed");
+    assert_eq!(hex(&p256_public_key(&client).unwrap()), "04a6da7392ec591e17abfd535964b99894d13befb221b3def2ebe3830eac8f0151812677c4d6d2237e85cf01d6910cfb83954e76ba7352830534159897e8065780");
+    assert_eq!(hex(&p256_public_key(&server).unwrap()), "04583e054b7a66672ae020ad9d2686fcc85b5ad41a134a0f03ee72b893052bd85b4c8de6776f5b04ac07d83540eab3e3d9c547bc6528c4317d294686093a6cad7d");
+    let server_key = P256PublicKey::from_sec1(&from_hex("04583e054b7a66672ae020ad9d2686fcc85b5ad41a134a0f03ee72b893052bd85b4c8de6776f5b04ac07d83540eab3e3d9c547bc6528c4317d294686093a6cad7d")).unwrap();
+    assert_eq!(hex(&p256_shared_secret(&client, &server_key).unwrap()), "c142ce13ca11b5c2233652e63ad3d97844f1621fbfb9de69d547dc8fedeabeb4");
+}
+
+#[test]
+fn p256_ecdh_edges() {
+    let generator = p256::generator_sec1();
+    let mut one = [0u8; 32];
+    one[31] = 1;
+    assert_eq!(p256_public_key(&one).unwrap().to_vec(), generator);
+    // n - 1 gives -G: the same x, and y negated.
+    let n_minus_1 = array("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550");
+    let negated = p256_public_key(&n_minus_1).unwrap();
+    assert_eq!(negated[..33].to_vec(), generator[..33].to_vec());
+    assert_ne!(negated[33..].to_vec(), generator[33..].to_vec());
+    // 2 · G by the ladder is G + G: the shared secret of 2 with G is the x of 2 · G.
+    let mut two = [0u8; 32];
+    two[31] = 2;
+    let doubled = p256_public_key(&two).unwrap();
+    let with_generator = p256_shared_secret(&two, &P256PublicKey::from_sec1(&generator).unwrap()).unwrap();
+    assert_eq!(with_generator.to_vec(), doubled[1..33].to_vec());
+    // Zero, n and anything above are refused.
+    assert_eq!(p256_public_key(&[0u8; 32]), Err(EccError::InvalidSecretKey));
+    let n = array("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
+    assert_eq!(p256_public_key(&n), Err(EccError::InvalidSecretKey));
+    assert_eq!(p256_public_key(&[0xff; 32]), Err(EccError::InvalidSecretKey));
+}
