@@ -9,6 +9,15 @@ fn word_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
+/// The sum of the products of five pairs of limbs.
+fn dot(a: &[u64; 5], b: [u64; 5]) -> u64 {
+    let mut sum = 0u64;
+    for i in 0..5 {
+        sum = sum.wrapping_add(a[i].wrapping_mul(b[i]));
+    }
+    sum
+}
+
 pub(crate) struct Poly1305 {
     r: [u32; 5],
     h: [u32; 5],
@@ -31,39 +40,38 @@ impl Poly1305 {
         Poly1305 { r, h: [0; 5], pad, buffer: [0; 16], filled: 0 }
     }
 
-    /// Adds a 16-byte block, with 2^128 added if `full`, or 2^(8·length) placed by the caller if not, and multiplies
-    /// by `r` modulo 2^130 - 5.
+    /// Adds a 16-byte block, with 2^128 added when `high_bit` is 2^24 (a full block; a partial one is padded by the
+    /// caller and passes 0), and multiplies by `r` modulo 2^130 - 5.
+    ///
+    /// The arithmetic is written with `wrapping_*` so that no overflow check, which would branch on secret values, is
+    /// compiled in. The limbs of `h` come in below 2^27 and those of `r` below 2^26, so each of the five products
+    /// summed for a limb is below 2^56, and no sum wraps.
     fn block(&mut self, block: &[u8; 16], high_bit: u32) {
-        let [r0, r1, r2, r3, r4] = self.r;
-        let (s1, s2, s3, s4) = (r1 * 5, r2 * 5, r3 * 5, r4 * 5);
-        let h0 = self.h[0].wrapping_add(word_at(block, 0) & MASK_26) as u64;
-        let h1 = self.h[1].wrapping_add((word_at(block, 3) >> 2) & MASK_26) as u64;
-        let h2 = self.h[2].wrapping_add((word_at(block, 6) >> 4) & MASK_26) as u64;
-        let h3 = self.h[3].wrapping_add((word_at(block, 9) >> 6) & MASK_26) as u64;
-        let h4 = self.h[4].wrapping_add((word_at(block, 12) >> 8) | high_bit) as u64;
-        let (r0, r1, r2, r3, r4) = (r0 as u64, r1 as u64, r2 as u64, r3 as u64, r4 as u64);
-        let (s1, s2, s3, s4) = (s1 as u64, s2 as u64, s3 as u64, s4 as u64);
-
-        let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
-        let mut d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
-        let mut d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
-        let mut d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
-        let mut d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
-
-        d1 += d0 >> 26;
-        let mut n0 = (d0 as u32) & MASK_26;
-        d2 += d1 >> 26;
-        let mut n1 = (d1 as u32) & MASK_26;
-        d3 += d2 >> 26;
-        let n2 = (d2 as u32) & MASK_26;
-        d4 += d3 >> 26;
-        let n3 = (d3 as u32) & MASK_26;
-        let carry = (d4 >> 26) as u32;
-        let n4 = (d4 as u32) & MASK_26;
-        n0 = n0.wrapping_add(carry.wrapping_mul(5));
-        n1 = n1.wrapping_add(n0 >> 26);
-        n0 &= MASK_26;
-        self.h = [n0, n1, n2, n3, n4];
+        let r = self.r.map(|limb| limb as u64);
+        let s = [0, r[1].wrapping_mul(5), r[2].wrapping_mul(5), r[3].wrapping_mul(5), r[4].wrapping_mul(5)];
+        let h = [
+            self.h[0].wrapping_add(word_at(block, 0) & MASK_26) as u64,
+            self.h[1].wrapping_add((word_at(block, 3) >> 2) & MASK_26) as u64,
+            self.h[2].wrapping_add((word_at(block, 6) >> 4) & MASK_26) as u64,
+            self.h[3].wrapping_add((word_at(block, 9) >> 6) & MASK_26) as u64,
+            self.h[4].wrapping_add((word_at(block, 12) >> 8) | high_bit) as u64,
+        ];
+        let mut d = [
+            dot(&h, [r[0], s[4], s[3], s[2], s[1]]),
+            dot(&h, [r[1], r[0], s[4], s[3], s[2]]),
+            dot(&h, [r[2], r[1], r[0], s[4], s[3]]),
+            dot(&h, [r[3], r[2], r[1], r[0], s[4]]),
+            dot(&h, [r[4], r[3], r[2], r[1], r[0]]),
+        ];
+        for i in 0..4 {
+            d[i + 1] = d[i + 1].wrapping_add(d[i] >> 26);
+        }
+        let mut next = d.map(|limb| (limb as u32) & MASK_26);
+        // The top carry is below 2^30, so five times it fits in 32 bits.
+        next[0] = next[0].wrapping_add(((d[4] >> 26) as u32).wrapping_mul(5));
+        next[1] = next[1].wrapping_add(next[0] >> 26);
+        next[0] &= MASK_26;
+        self.h = next;
     }
 
     pub(crate) fn update(&mut self, data: &[u8]) {
@@ -120,7 +128,7 @@ impl Poly1305 {
         let mut tag = [0u8; 16];
         let mut carry = 0u64;
         for i in 0..4 {
-            let sum = words[i] as u64 + self.pad[i] as u64 + carry;
+            let sum = (words[i] as u64).wrapping_add(self.pad[i] as u64).wrapping_add(carry);
             tag[4 * i..4 * i + 4].copy_from_slice(&(sum as u32).to_le_bytes());
             carry = sum >> 32;
         }
