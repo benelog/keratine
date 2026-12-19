@@ -24,6 +24,9 @@ rattle_binary(
     name = "live_check",
     root = "live/main.rs",
     srcs = ["live/main.rs"],
+    # The specs and proofs beside it are the library's.
+    proofs = [],
+    specs = [],
     deps = [
         ":keratine_mysql",
         "//keratine-db:keratine_db",

@@ -5,7 +5,7 @@
 Every crate starts as `.rs` files in Rattle's Rust dialect.
 The dialect turns overflow and out-of-bounds indexing into run-time checks, and Rattle proves the result memory safe with no contracts and no handwritten proofs.
 Contracts cost proofs, and a web framework is mostly plumbing whose spec would restate its code.
-They go where a precise claim says something a reader can't see at a glance: the HTTP request parser (that it consumes exactly one request, and never reads past the buffer it was given), percent decoding, and the MySQL packet reader.
+They go where a precise claim says something a reader can't see at a glance: the HTTP request parser (that it consumes exactly one request, and never reads past the buffer it was given), percent decoding, and the MySQL packet reader ("What is proved about MySQL").
 
 ## Results instead of panics
 
@@ -38,7 +38,11 @@ Wrapping libmysqlclient was rejected: it brings OpenSSL, zlib and zstd, a CMake 
 ## MySQL details
 
 - Parameters always go through server-side prepared statements, so a parameter never becomes SQL text.
-  The statement is closed after each use; a per-connection cache is a later optimization.
+  Each connection keeps the statements it prepared, by their SQL text, so a statement used again skips COM_STMT_PREPARE and its round trip.
+  It keeps at most `statement_cache` of them (64 by default), and no more than the server's `max_prepared_stmt_count`, which it reads when it connects; the one used longest ago is closed to make room, and all are closed when the connection is dropped.
+  The map's hasher has a random key, since an application may build SQL from input and a fixed seed would let a client fill one bucket.
+  If the server says a kept statement is gone (error 1243, or 1615 to prepare again), the driver prepares it again and retries, which is safe because the execution failed; if the server is full (1461), it closes every statement it keeps and tries once more.
+  `statement_cache=0` closes each statement after its one use, as the driver did before.
 - Multi-statements are off for the connection, and `execute_batch` turns them on for its one call with `COM_SET_OPTION`.
   Stacked queries are then impossible in `query` and `execute`, even with SQL built by concatenation.
 - `caching_sha2_password`'s full authentication needs TLS or the server's RSA key.
@@ -202,6 +206,43 @@ What these claims assume:
 
 Rejected: proving the request parser equal to a twin of the whole grammar, as `zlib` does for DEFLATE.
 The claims above are the ones that stop smuggling and injection, and each is short enough to read in one place; a twin of RFC 9112 would be longer than the parser, and a reader would have to trust it instead.
+
+## What is proved about MySQL
+
+Everything that looks at the bytes a MySQL server sends is plain Rattle with contracts, in `keratine-mysql/src/frame.rt`, `fields.rt`, `rows.rt` and `replies.rt`, and the build proves each contract against the definitions in `keratine-mysql/specs/`.
+`packet.rs` stays in the dialect and only moves bytes between the socket (or TLS) and an `Inbox`, and `connection.rs` decides what to send and turns the values that `rows.rt` splits out into `Value`s.
+Every function in those four modules is `#[total]`: it ends and never panics, whatever the bytes, so no server and nothing on the network between can abort the program there.
+This matters most when TLS is off, since then anyone on the path can write those bytes.
+
+What each contract says, in the words of `specs/`:
+
+- **A packet is its frames, and nothing more.**
+  `Inbox::take_packet` returns a payload only if the bytes it held were `bytes` followed by what it keeps, and `bytes` are frames numbered from the sequence number it was given, each a 3-byte length, that number and exactly that many bytes, where every frame but the last carries 0xffffff bytes and the last fewer, and the payload is their bodies joined (`Packet`).
+  It moves the sequence number past those frames, counting modulo 256.
+  When it returns nothing, or refuses a frame that has another number, it keeps every byte and the number as they were.
+  `frame::frame`, which frames what the driver sends, gives exactly such bytes for its payload, so a payload of 0xffffff bytes is followed by an empty frame.
+- **A field takes exactly its bytes.**
+  Each read of `Reader`, whose contracts see it as the bytes not yet read, takes a front of what is left and leaves the rest: `take` takes `count` bytes or refuses, and nothing is read past the end of the payload.
+  A 2-, 3-, 4- or 8-byte integer is that many bytes, the lowest first (`Int`).
+  A length-encoded integer is one byte below 0xfb, or 0xfc, 0xfd or 0xfe and then two, three or eight bytes (`LenInt`); 0xfb is NULL where a text row allows it, and 0xff is refused.
+  A length-encoded string is such an integer and then exactly that many bytes (`LenBytes`); a length past the end of the payload is refused.
+- **A row has one value per column, or is refused.**
+  `text_row` returns exactly as many cells as the result has columns, and the payload is exactly those cells one after another, each 0xfb for NULL or a length-encoded string, with nothing left over (`TextRow`).
+  `binary_row` returns one cell per column type, and the payload is 0x00, a NULL bitmap of `(columns + 9) / 8` bytes, and then exactly the values that aren't NULL, each as its column's type says: the fixed size of the integer and float types, a length byte and that many bytes for dates and times, or a length-encoded string (`BinaryValues`).
+  A row with a byte too many or too few is refused, where the old reader ignored what was left.
+
+What these claims assume:
+
+- They are about the bytes that the functions are given.
+  That `packet.rs` passes `Inbox` what the transport delivered, in order, and hands each payload to the parser that the protocol's state calls for, is dialect code that a reader checks; Rattle proves it memory safe, not that it does this.
+- `binary_row` doesn't claim which cells are NULL: that a cell is `None` exactly when its bit in the bitmap is set is tested, not proved.
+  Nor do the contracts say anything of the values' meaning: turning a cell into an integer, a float, a date's text or a string is `connection.rs`, in the dialect, from cells whose sizes the contracts fixed.
+- `replies.rt` (the greeting, OK, ERR, EOF, column definitions, the reply to COM_STMT_PREPARE and a switch of plugin) claims only that it is total; each field it reads is read through `Reader`, so the field claims above hold for it.
+- None of this makes a server honest: a server, or anyone on a network without TLS, can still send wrong values in well-formed packets.
+- Rattle's own trust base applies, as for HTTP.
+
+Rejected: reading a packet with `read_exact` on the socket and the framing beside the IO, as before, which left the length, the sequence number and the continuation to dialect code that no contract stated.
+A take that returns nothing until a whole packet has arrived lets the framing be a pure function of the bytes; `packet.rs` reads at least 16 KiB at a time, and more when more is waiting, so a packet of many frames isn't taken apart again for every read.
 
 ## TLS: the primitives, then `kera-x509` and `kera-tls`
 

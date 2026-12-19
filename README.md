@@ -220,8 +220,9 @@ The verdict also trusts SQLite and the shim in `keratine-sqlite/c/`, the backend
 `keratine-core`'s HTTP framing, head parser, response heads and percent-encoding are plain Rattle with functional contracts, which the build proves.
 "What is proved about HTTP" in `notes/decisions.md` lists each claim and what it assumes.
 `keratine-client` reuses that framing, and its response-head parser is plain Rattle with contracts that the build proves as well; "An HTTP client" in `notes/decisions.md` lists them.
+So are the MySQL driver's packet framing, field reader and rows, and "What is proved about MySQL" lists those claims.
 The rest of Keratine is proved memory safe, with no functional contract.
-The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, in plain TCP and over TLS 1.3, also with `require_secure_transport=ON`, and the example serves its API on SQLite and on MySQL.
+The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, in plain TCP and over TLS 1.3, also with `require_secure_transport=ON`, and against MariaDB 11, and the example serves its API on SQLite and on MySQL.
 `kera-tls` replays RFC 8448's 1-RTT and HelloRetryRequest traces byte for byte, and its live check fetches `https://www.google.com/` with each of its three suites.
 Its live check also passes against `github.com`, `example.com` and `www.rfc-editor.org`, whose chains need P-384 keys.
 `keratine-client`'s live check (`bazel run //keratine-client:live_check`) fetches `http://example.com/` and `https://www.google.com/`, both chunked, and pages framed by `Content-Length` over both.

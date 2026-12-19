@@ -1,13 +1,31 @@
 //! Runs the MySQL driver against a live server, given as a URL: creates a table, writes, reads and drops it.
 //! A second argument names a PEM file with the server's RSA key, for `server_public_key`.
 
-use keratine_db::{params, DbError, ErrorKind};
-use keratine_mysql::MySqlOptions;
+use keratine_db::{params, Connection, DbError, ErrorKind};
+use keratine_mysql::{MySqlConnection, MySqlOptions};
+
+/// How many statements this session has prepared, as the server counts them.
+fn prepared(connection: &mut MySqlConnection) -> Result<i64, DbError> {
+    let rows = connection.query("SHOW SESSION STATUS LIKE 'Com_stmt_prepare'", &[])?;
+    let value = rows.first().ok_or_else(|| DbError::statement("no Com_stmt_prepare"))?.get::<String>("Value")?;
+    value.parse().map_err(|_| DbError::statement("Com_stmt_prepare isn't a number"))
+}
 
 fn check(url: &str, key: Option<&str>) -> Result<(), DbError> {
     let mut options = MySqlOptions::from_url(url)?;
     if let Some(pem) = key {
         options = options.server_public_key(pem);
+    }
+    // On one connection, a statement used twice is prepared once, and with no cache, twice.
+    for (cache, expected) in [(64, 1), (0, 2)] {
+        let mut one = options.clone().statement_cache(cache).open()?;
+        let before = prepared(&mut one)?;
+        for n in 0..2i64 {
+            one.query("SELECT ? + 1 AS n", params![n])?;
+        }
+        let count = prepared(&mut one)? - before;
+        println!("statement_cache={}: prepared {} time(s) for two uses", cache, count);
+        assert_eq!(count, expected);
     }
     let db = options.pool(4);
     // What the server says of this session's TLS: empty values for a plain connection.

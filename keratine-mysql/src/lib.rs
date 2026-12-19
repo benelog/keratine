@@ -5,7 +5,8 @@
 //!
 //! - authentication by `caching_sha2_password` (MySQL 8's default) and `mysql_native_password`;
 //! - statements without parameters over the text protocol, and with parameters as server-side prepared statements,
-//!   so a parameter never becomes part of the SQL text;
+//!   so a parameter never becomes part of the SQL text; each connection keeps up to `statement_cache` of them
+//!   prepared, by their SQL text, for their next use;
 //! - scripts of several statements in `execute_batch`, which turns multi-statements on for that call alone;
 //! - TLS 1.3 by `kera_tls`, if `tls` asks for it: after the server's greeting the driver sends SSLRequest, runs the
 //!   TLS handshake on the socket, checks the server's certificate against `tls_ca` (or the system's bundle) and,
@@ -15,15 +16,27 @@
 //! it is sent as it is, inside the encrypted connection. Without TLS it is encrypted to the server's RSA key, which
 //! needs that key: give it with `server_public_key`, or let the driver ask the server with
 //! `allow_public_key_retrieval`, which trusts whoever answers on the network.
+//!
+//! What a server sends is read by plain Rattle with contracts, which the build proves: `frame.rt` takes packets from
+//! the bytes, `fields.rt` reads their fields, `rows.rt` splits rows into values and `replies.rt` reads the other
+//! replies. `packet.rs` does the IO, and `connection.rs` turns values into `Value`s.
+
+#![targets("x86_64-linux")]
 
 mod auth;
 mod connection;
+mod fields;
+mod frame;
 mod options;
 mod packet;
 mod protocol;
+mod replies;
+mod rows;
 
 pub use connection::MySqlConnection;
 pub use options::{MySqlOptions, TlsMode};
 
+#[cfg(test)]
+mod fake;
 #[cfg(test)]
 mod tests;

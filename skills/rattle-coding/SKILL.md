@@ -218,6 +218,14 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **Another crate's `.rt` code takes a dependency's contracts and specs.**
   `keratine-client`'s `response_head.rt` calls `keratine::head::parse_fields` and its neighbours, made `pub` in a `pub mod`, and its clauses name `keratine-core`'s definitions with `ghost { use Rattle.keratine.specs.Head as spec };`.
   Its contracts proved from the callees' `ensures` with no answer in `proofs/`, and four planted bugs were each refused by the clause they broke.
+- **A binary beside the library takes the library's `specs/` and `proofs/` too.**
+  `live_check` in `keratine-mysql`, a `rattle_binary` in the same package as the crate, failed with ``module `Rattle.keratine_mysql.crate`: not found`` once the package had `proofs/`; `proofs = []` and `specs = []` on the binary ended it.
+- **A struct in a `.rt` module that dialect code drops needs `#[derive(Drop)]`.**
+  `#[derive(Clone, Debug)]` alone left `replies.rt`'s `Column` linear, and every `.rs` line that let one go out of scope was refused with `a value that can't be dropped is lost here`.
+- **A lifetime on an impl joins the names.**
+  The methods of `impl<'a> Reader<'a>` are `fields-impl-Reader-a-take` and so on, in goals and in `Invariants.antt`.
+- **A clause sees a modeled local as its model, and a reference field with `.now`.**
+  `struct Reader<'a> { rest: &'a [u8] }` with the model `λ rest. rest.now` let `take` say `self.old ≡ part.now ++ self.new`, and a loop's invariant over `now.reader` read the bytes left; a measure needs `.now` on such a field too.
 - **Dialect code proved without help; contracts on loops did not.**
   Every `while` and `for` in a contracted function needs an invariant in `proofs/Invariants.antt`, and every `while` or `loop` in total code a measure, before the tactic even tries the other goals: until then the error says `has goals that proofs/ doesn't answer`.
 
@@ -248,8 +256,13 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   `const NAME: &[u8] = b"…"` appears in facts as `head-NAME-value` and computes to its bytes, but a literal such as `b"/"` inside a function body appeared as `(&head-origin_form-string-2).now`; where a contract needed its value, pushing the bytes one at a time made the proof easy.
 - **A spec that the code's library call already defines should use it.**
   `u8::to_ascii_lowercase` ensures `specs.char.to_ascii_lowercase`, so defining the spec's lowercasing as `Rattle.core.specs.Text.Char.to_ascii_lowercase` made the two agree by definition.
+- **An `abbrev` that is a Σ is one component of a tuple.**
+  A goal of `(bytes : List ℕ) × (… ≡ …) × spec.Packet …`, whose `Packet` is itself a Σ of seven parts, took `(bytes, eq, (full, last, …))`; a flat tuple of nine was refused with `this tuple has 9 components but its type has 3`.
+- **Read integers a byte at a time to keep their proofs short.**
+  `b0 + 256 * (b1 + 256 * …)` over `u8` reads matches `of_little_endian` step by step, so one lemma that adds a byte (`int-cons`) answers the 2-, 3-, 4- and 8-byte reads of `keratine-mysql`; omega proves the 8-byte sum fits in a `u64`.
 - **Plant a bug before trusting a proof that came easily.**
   Most of `parse_head`'s contract proved with no answer at all, from its callees' contracts; removing its `Host` check, and then its framing check, made the build refuse exactly the clauses they guard.
+  `keratine-mysql`'s `text_row` proved with no answer too, and removing its check for bytes left after the last value made the build refuse its `exact` clause.
 
 ### Constant time in the dialect
 

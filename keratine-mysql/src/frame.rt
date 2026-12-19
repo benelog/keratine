@@ -1,0 +1,136 @@
+//! MySQL's packets, with no IO: taking a packet from the bytes a server sent, and framing one to send.
+//!
+//! A packet travels as frames, each a 3-byte length, a sequence number and that many bytes; a frame of 0xffffff bytes
+//! says that the payload goes on in the next one. `packet.rs` reads and writes the socket, and the framing is here,
+//! with contracts that the build proves against `specs/Frame.antt`. Every function is total, so no bytes from a
+//! server can panic the driver here.
+
+use core::marker::Model;
+use core::mem;
+
+ghost { use Rattle.keratine_mysql.specs.Frame as spec };
+ghost { from native.List use take };
+
+/// The most bytes that one frame carries.
+const MOST: usize = 0xff_ffff;
+
+/// Bytes read from a server that no packet has taken yet. Contracts see it as the list of those bytes.
+#[derive(Drop)]
+pub struct Inbox {
+    bytes: Vec<u8>,
+}
+
+impl Model for Inbox {
+    ghost Value = { List ℕ };
+    ghost Inbox = { λ bytes. bytes };
+}
+
+/// A frame whose sequence number isn't the one expected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutOfOrder;
+
+impl Inbox {
+    #[total]
+    pub fn new() -> Inbox
+        ensures { result ≡ [] }
+    {
+        Inbox { bytes: Vec::new() }
+    }
+
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.bytes.len()
+    }
+
+    #[total]
+    pub fn extend(&mut self, more: &[u8])
+        ensures { self.new ≡ self.old ++ more.now }
+    {
+        self.bytes.extend_from_slice(more);
+    }
+
+    /// Takes one packet whose first frame has the number `sequence`, and moves `sequence` past its frames.
+    /// `Ok(None)` if it hasn't all arrived; `Err` if a frame has another number. Either way it takes nothing.
+    #[total]
+    pub fn take_packet(&mut self, sequence: &mut u8) -> Result<Option<Vec<u8>>, OutOfOrder>
+        ensures taken {
+            (payload : List ℕ) → result ≡ Ok (Some payload)
+              → (bytes : List ℕ) × (self.old ≡ bytes ++ self.new) × spec.Packet sequence.old bytes payload sequence.new
+        }
+        ensures waits { result ≡ Ok None → (self.new ≡ self.old) × (sequence.new ≡ sequence.old) }
+        ensures refused { (e : _) → result ≡ Err e → (self.new ≡ self.old) × (sequence.new ≡ sequence.old) }
+    {
+        let bytes = self.bytes.as_slice();
+        let mut payload: Vec<u8> = Vec::new();
+        let mut at: usize = 0;
+        let mut number = *sequence;
+        'frame: loop {
+            if bytes.len() - at < 4 {
+                return Ok(None);
+            }
+            let size = bytes[at] as usize + 256 * bytes[at + 1] as usize + 65536 * bytes[at + 2] as usize;
+            if bytes[at + 3] != number {
+                return Err(OutOfOrder);
+            }
+            let start = at + 4;
+            if bytes.len() - start < size {
+                return Ok(None);
+            }
+            let end = start + size;
+            payload.extend_from_slice(&bytes[start..end]);
+            at = end;
+            number = next(number);
+            if size < MOST {
+                break 'frame;
+            }
+        }
+        self.drop_front(at);
+        *sequence = number;
+        Ok(Some(payload))
+    }
+
+    #[total]
+    fn drop_front(&mut self, count: usize)
+        requires { count ≤ length self.old }
+        ensures { self.old ≡ take count self.old ++ self.new }
+    {
+        let rest = self.bytes.split_off(count);
+        let _ = mem::replace(&mut self.bytes, rest);
+    }
+}
+
+/// The frames of one packet whose payload is `payload`, numbered from `sequence`, which it moves past them.
+#[total]
+pub fn frame(payload: &[u8], sequence: &mut u8) -> Vec<u8>
+    ensures { spec.Packet sequence.old result payload.now sequence.new }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = payload;
+    let mut number = *sequence;
+    'frame: loop {
+        let size = if rest.len() < MOST { rest.len() } else { MOST };
+        out.push((size % 256) as u8);
+        out.push((size / 256 % 256) as u8);
+        out.push((size / 65536) as u8);
+        out.push(number);
+        number = next(number);
+        let (body, after) = rest.split_at(size);
+        out.extend_from_slice(body);
+        rest = after;
+        if size < MOST {
+            break 'frame;
+        }
+    }
+    *sequence = number;
+    out
+}
+
+/// The sequence number after `number`, which counts modulo 256.
+#[total]
+fn next(number: u8) -> u8
+    ensures { result ≡ spec.next number }
+{
+    if number == 255 { 0 } else { number + 1 }
+}

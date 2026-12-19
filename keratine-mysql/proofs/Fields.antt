@@ -1,0 +1,87 @@
+-- Facts about the specs of `specs/Fields.antt`, for the proofs of `src/fields.rt` and `src/rows.rt`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], inl, inr, length, ℕ, refl, ⊤,
+    ◌*◌, ◌+◌, ◌++◌, ◌∷◌, ◌<◌, ◌≡◌, ◌⊎◌
+from Rattle.keratine_mysql.specs.Fields use BinaryValue, BinaryValues, Int, LenInt, TextCell, TextRow
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- Integers, a byte at a time
+
+pub int-last : (old new : List ℕ) (b : ℕ) → old ≡ b ∷ new → Int 1 old new b
+int-last old new b first = ([ b ], first, refl, grind)
+
+pub int-cons : (old mid new : List ℕ) (count b value : ℕ) → old ≡ b ∷ mid → Int count mid new value
+    → Int (count + 1) old new (b + 256 * value)
+int-cons old mid new count b value first rest =
+    ( b ∷ rest.0
+    , first ∙ ap (λ r. b ∷ r) rest.1
+    , grind_qf (rest.2)
+    , ap (λ v. b + 256 * v) rest.3
+    )
+
+-- ---- Length-encoded integers
+
+pub lenint-small : (old new : List ℕ) (b : ℕ) → old ≡ b ∷ new → b < 0xfb
+    → (front : List ℕ) × (old ≡ front ++ new) × LenInt front b
+lenint-small old new b first small = ([ b ], first, inl (refl, small))
+
+pub lenint-two : (old mid new : List ℕ) (value : ℕ) → old ≡ 0xfc ∷ mid → Int 2 mid new value
+    → (front : List ℕ) × (old ≡ front ++ new) × LenInt front value
+lenint-two old mid new value first int = (0xfc ∷ int.0, first ∙ ap (λ r. 0xfc ∷ r) int.1, inr (inl (int.0, refl, int.2, int.3)))
+
+pub lenint-three : (old mid new : List ℕ) (value : ℕ) → old ≡ 0xfd ∷ mid → Int 3 mid new value
+    → (front : List ℕ) × (old ≡ front ++ new) × LenInt front value
+lenint-three old mid new value first int =
+    (0xfd ∷ int.0, first ∙ ap (λ r. 0xfd ∷ r) int.1, inr (inr (inl (int.0, refl, int.2, int.3))))
+
+pub lenint-eight : (old mid new : List ℕ) (value : ℕ) → old ≡ 0xfe ∷ mid → Int 8 mid new value
+    → (front : List ℕ) × (old ≡ front ++ new) × LenInt front value
+lenint-eight old mid new value first int =
+    (0xfe ∷ int.0, first ∙ ap (λ r. 0xfe ∷ r) int.1, inr (inr (inr (int.0, refl, int.2, int.3))))
+
+pub empty-of : (bytes : List ℕ) → length bytes ≡ 0 → bytes ≡ []
+empty-of [] _ = refl
+empty-of (_ ∷ _) none = absurd (omega only (none))
+
+-- ---- Rows
+
+pub text-row-snoc : (bytes front : List ℕ) (cells : List (Option (List ℕ))) (cell : Option (List ℕ))
+    → TextRow bytes cells → TextCell front cell → TextRow (bytes ++ front) (cells ++ [ cell ])
+text-row-snoc bytes front [] cell row is_cell = (front, [], ap (λ b. b ++ front) row ∙ sym (append-nil front), is_cell, refl)
+text-row-snoc bytes front (_ ∷ cells) cell row is_cell =
+    ( row.0
+    , row.1 ++ front
+    , ap (λ b. b ++ front) row.2 ∙ append_assoc row.0 row.1 front
+    , row.3
+    , text-row-snoc row.1 front cells cell row.4 is_cell
+    )
+
+pub binary-none-snoc : (kinds : List ℕ) (cells : List (Option (List ℕ))) (bytes : List ℕ) (kind : ℕ)
+    → BinaryValues kinds cells bytes → BinaryValues (kinds ++ [ kind ]) (cells ++ [ None ]) bytes
+binary-none-snoc [] [] _ _ row = row
+binary-none-snoc [] (_ ∷ _) _ _ row = absurd row
+binary-none-snoc (_ ∷ _) [] _ _ row = absurd row
+binary-none-snoc (_ ∷ kinds) (None ∷ cells) bytes kind row = binary-none-snoc kinds cells bytes kind row
+binary-none-snoc (_ ∷ kinds) (Some _ ∷ cells) _ kind row =
+    (row.0, row.1, row.2, row.3, binary-none-snoc kinds cells row.1 kind row.4)
+
+pub binary-some-snoc : (kinds : List ℕ) (cells : List (Option (List ℕ))) (bytes : List ℕ) (kind : ℕ) (front value : List ℕ)
+    → BinaryValues kinds cells bytes → BinaryValue kind front value
+    → BinaryValues (kinds ++ [ kind ]) (cells ++ [ Some value ]) (bytes ++ front)
+binary-some-snoc [] [] bytes _ front _ row is_value =
+    (front, [], ap (λ b. b ++ front) row ∙ sym (append-nil front), is_value, refl)
+binary-some-snoc [] (_ ∷ _) _ _ _ _ row _ = absurd row
+binary-some-snoc (_ ∷ _) [] _ _ _ _ row _ = absurd row
+binary-some-snoc (_ ∷ kinds) (None ∷ cells) bytes kind front value row is_value =
+    binary-some-snoc kinds cells bytes kind front value row is_value
+binary-some-snoc (_ ∷ kinds) (Some _ ∷ cells) _ kind front value row is_value =
+    ( row.0
+    , row.1 ++ front
+    , ap (λ b. b ++ front) row.2 ∙ append_assoc row.0 row.1 front
+    , row.3
+    , binary-some-snoc kinds cells row.1 kind front value row.4 is_value
+    )

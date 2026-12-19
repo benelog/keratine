@@ -31,6 +31,7 @@ pub struct MySqlOptions {
     pub(crate) tls: TlsMode,
     pub(crate) tls_ca: Option<String>,
     pub(crate) tls_verify_host: bool,
+    pub(crate) statement_cache: usize,
 }
 
 // The password stays out of logs.
@@ -59,6 +60,7 @@ impl MySqlOptions {
             tls: TlsMode::Off,
             tls_ca: None,
             tls_verify_host: true,
+            statement_cache: 64,
         }
     }
 
@@ -68,7 +70,8 @@ impl MySqlOptions {
     /// - `allow_public_key_retrieval=true`;
     /// - `tls=off`, `tls=preferred` or `tls=required`;
     /// - `tls_ca=PATH`, a PEM file of the certificates to trust, percent-encoded; the system's bundle by default;
-    /// - `tls_verify_host=false`, to check the server's chain but not that its certificate names the host.
+    /// - `tls_verify_host=false`, to check the server's chain but not that its certificate names the host;
+    /// - `statement_cache=N`, how many prepared statements each connection keeps (64 by default, 0 for none).
     ///
     /// Other options are ignored.
     pub fn from_url(url: &str) -> Result<MySqlOptions, DbError> {
@@ -116,6 +119,10 @@ impl MySqlOptions {
                 }
                 "tls_ca" => options.tls_ca = Some(decode(value)?),
                 "tls_verify_host" => options.tls_verify_host = flag(key, value)?,
+                "statement_cache" => {
+                    options.statement_cache =
+                        value.parse().map_err(|_| DbError::connection("statement_cache in a MySQL URL is a count"))?
+                }
                 _ => {}
             }
         }
@@ -168,6 +175,13 @@ impl MySqlOptions {
     /// name no host, so a server that uses them needs this off, and then any certificate from the CA is accepted.
     pub fn tls_verify_host(mut self, verifies: bool) -> MySqlOptions {
         self.tls_verify_host = verifies;
+        self
+    }
+
+    /// How many prepared statements each connection keeps for their next use, by their SQL text; 64 by default.
+    /// The server's `max_prepared_stmt_count` bounds it too, and 0 closes each statement after its one use.
+    pub fn statement_cache(mut self, count: usize) -> MySqlOptions {
+        self.statement_cache = count;
         self
     }
 
