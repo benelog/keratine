@@ -97,8 +97,21 @@ The first build also proves Rattle's standard library, which took 10 minutes on 
 ## Status
 
 Every crate builds, and every test passes, with the compiler bootstrapped from Rattle's main branch on 19 December 2026.
-Every library crate is proved memory safe, and so is the MySQL live check, as an executable with a verdict.
-`keratine-sqlite`'s tests and `example-todo` link C, so they are built with `proved = False` until the C functions' contracts are written as axioms.
+
+| What | Verdict |
+|---|---|
+| `kera-json`, `kera-sha`, `kera-rsa`, `keratine-core`, `keratine-db`, `keratine-mysql`, `keratine-sqlite`, `keratine-test` | Proved memory safe, every module, with their tests |
+| `keratine-mysql`'s `live_check` | An executable with an unconditional verdict |
+| `example-todo`, and `keratine-sqlite`'s tests | An executable with a verdict that assumes `keratine_sqlite`'s C functions as axioms |
+
+No module is left out of a proof with `unproved`.
+
+`example-todo` links SQLite, so its verdict is conditional: Rattle proves the program's MIR keeps `main`'s contract if each of the 23 functions in `keratine-sqlite/src/ffi.rs` is safe at any arguments, returns a valid value and doesn't exit.
+That is true of the handles that the driver passes, not of any integer: the C side trusts that a handle is one that `ksq_open` or `ksq_prepare` returned and that hasn't been closed, and that one thread uses it at a time.
+The prover doesn't check that; the code does, by construction, and a reader can check it in one file.
+`ffi` is private to `keratine-sqlite`, each handle is owned by one `SqliteConnection` or `Statement` that closes it in `Drop`, and every method that uses one takes `&mut self`.
+The verdict also trusts SQLite and the shim in `keratine-sqlite/c/`, the backend, the link and libc, and `bazel build //example-todo:todo` writes the full list to `bazel-bin/example-todo/todo.verdict.axioms`.
+
 No crate has a functional contract yet.
 The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, and the example serves its API on SQLite and on MySQL.
 

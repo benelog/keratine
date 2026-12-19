@@ -25,7 +25,12 @@ This follows Spider Silk's `silk-json`.
 
 SQLite is a storage engine, not a protocol, so the only way to use it is its C library, linked from the amalgamation.
 A C shim passes handles as integers and copies text into Rattle slices, so the Rattle side has no raw pointers, and the trusted surface is the shim plus SQLite itself.
-A verified program lists `keratine_sqlite` in its `axioms`.
+A verified program lists `keratine_sqlite` in its `axioms`, and `example-todo` does.
+Its `rattle_test` lists `todo` as well: the test harness is a crate of its own, and Rattle's rules want every crate that brings C, through an `extern` block or `cc_deps`, named in the axioms.
+
+The axioms say that each C function is safe at any arguments, which is stronger than what the shim gives: a handle has to be one that SQLite made and that is still open, used by one thread at a time.
+Checking every handle against a table in C was rejected, since it would add a lock and global state to a shim meant to do one SQLite call each, to guard calls that only one private module makes.
+Writing the handle's life into `requires` clauses was rejected for now: `ffi.rs` is in the dialect, which takes no contracts, and a verdict with axioms refuses an import whose header has a type with ghost parameters, which such a clause would need.
 
 MySQL is a network protocol, and its client side is small: a handshake, two authentication plugins, the text protocol and prepared statements.
 Written in Rattle, the code that parses what a server sends is inside what Rattle proves.
