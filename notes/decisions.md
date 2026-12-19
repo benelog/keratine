@@ -65,6 +65,52 @@ Only a server that doesn't spend a thread on a waiting connection ends that, whi
 
 The parser refuses anything that two HTTP implementations could read two ways, since that is how requests are smuggled past a proxy: `Content-Length` with `Transfer-Encoding`, conflicting lengths, whitespace before a header's colon, folded lines, and a missing `Host` in HTTP/1.1.
 
+## Observers, and OpenTelemetry in a crate of its own
+
+A developer who writes a handler wants to see what it did: how long each request took, which SQL it ran, and how often, so that an N+1 is found before it ships.
+OpenTelemetry is the common form for that, and a viewer such as Spider Sense, a collector and UI in one jar, already reads it.
+
+A JVM gets traces from an agent that rewrites bytecode as classes load, so the application changes nothing.
+Rattle has no such moment: a program is compiled and proved ahead of time, and Keratine looks nothing up by name at run time.
+So a Keratine application is traced only where it hands something a tracer, and that is two calls in `main`.
+
+`keratine-core` and `keratine-db` know nothing of OpenTelemetry.
+Each offers an observer trait instead, `RequestObserver` with `App::observe` and `StatementObserver` with `Database::observed`, which costs an empty `Vec` or a `None` when nothing observes.
+`keratine-otel` is the one crate that knows both tiers, and it implements both traits on one `Otel`, so neither tier depends on the other, as before.
+`kera-otlp` has what isn't Keratine's: ids, W3C trace context, spans, the OTLP JSON encoding and the exporter, over std and `kera-json` alone.
+
+- **The router names the route.**
+  A span is named after the route's pattern, such as `GET /api/todos/{id}`, since a name per path would make a viewer group every id apart; so `Router::find` now returns the pattern with the handler.
+  A request that no route took, a 404 or a `before` filter's answer, is named after its method alone, as the conventions say.
+- **The current span lives in a thread-local.**
+  The server serves a request on one thread from its first byte to its last, so the request's span is in a thread-local from `started` to `finished`, and a statement's observer reads it there for its parent.
+  Passing it through `Request` was rejected, since `Database` is called from code that holds no request, as a repository is.
+  `RequestObserver`'s documentation states the thread rule, since a server that one day serves requests on readiness I/O would break it.
+- **Statements are observed in the pool.**
+  `PooledConnection` times each `execute`, `query` and `execute_batch`, so transactions' `BEGIN` and `COMMIT` are spans too.
+  Wrapping a driver's `Connection` was rejected, as it would need every driver's options type to name the wrapper; a driver now only says what it connects to, in `Connect::target`.
+  The SQL goes into `db.query.text` with its `?` placeholders; the parameters never leave the process.
+- **The exporter never blocks a request.**
+  A span goes into a bounded queue, and a thread of its own sends batches every half second, or at 512 spans, over a new connection each.
+  Past 4,096 waiting spans it drops them and counts them, and a collector that isn't running is said once on standard error, not once a batch.
+- **JSON, not protobuf.**
+  OTLP/HTTP takes either, `kera-json` already writes JSON, and a protobuf encoder would be a new crate for no gain on a developer's machine.
+  Ids are hex, as OTLP's JSON form says, and 64-bit numbers are strings, as protobuf's JSON mapping says.
+- **Ids come from SplitMix64.**
+  A trace id names a trace and guards nothing, so it needs to be unlikely to collide, not unpredictable; one seed from `/dev/urandom` and an atomic counter make ids without a system call or a lock.
+- **Sampling follows the caller.**
+  A request whose `traceparent` says unsampled sends nothing, and every other request is traced, which is right for development; a ratio sampler can come when a production deployment needs one.
+- **Configuration is OpenTelemetry's.**
+  `Otel::from_env` reads `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_SERVICE_NAME` and `OTEL_SDK_DISABLED`, and gives `None` without an endpoint, so an application that is not asked to trace doesn't.
+  `http://` only: `kera-tls` could carry HTTPS, but a collector on another host is a later need.
+
+Checked on 20 December 2026 against Spider Sense 0.1.0 standalone, which reads OTLP/JSON: `example-todo --otel http://localhost:4000` showed each route as an endpoint, each statement with the routes that ran it, a caller's `traceparent` joined, and a request's queries as children of its span.
+A scratch program that ran one `SELECT` 20 times a request was named by `findings` as an N+1, with its traces.
+
+Not yet: metrics and logs.
+A request count and a latency histogram can be made from the spans by the viewer, and Keratine has no log facade to hook, only `eprintln!`.
+Requests that the server refuses before they are whole, a 400 or a 408, reach no observer, since `App::handle` never sees them.
+
 ## What is proved about HTTP
 
 Everything that looks at a request's bytes or writes a response's head is plain Rattle with contracts, in `keratine-core/src/wire.rt`, `head.rt` and `percent.rt`, and the build proves each contract against the definitions in `keratine-core/specs/`.

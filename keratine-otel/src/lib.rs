@@ -1,0 +1,24 @@
+//! OpenTelemetry tracing for a Keratine application.
+//!
+//! One `Otel` observes both tiers: each request that `keratine` serves becomes a server span, and each statement
+//! that `keratine_db` runs while serving it becomes a client span under it. The spans follow OpenTelemetry's
+//! semantic conventions for HTTP and databases, so a collector or a viewer that knows them reads them as it reads a
+//! Java agent's:
+//!
+//! ```ignore
+//! let otel = Otel::from_env("todo")?;          // None unless OTEL_EXPORTER_OTLP_ENDPOINT is set
+//! let db = SqliteOptions::file("todo.db").pool(10);
+//! let db = match &otel { Some(otel) => db.observed(otel.clone()), None => db };
+//! let mut app = routes::build(db);
+//! if let Some(otel) = &otel { app.observe(otel.clone()); }
+//! ```
+//!
+//! Nothing is instrumented behind the application's back: what is traced is what it hands an `Otel` to.
+
+mod sql;
+mod trace;
+
+pub use trace::{Otel, OtelConfig};
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# OpenTelemetry tracing for a Keratine application: a span for each request that keratine serves, and a child span
+# for each statement that keratine_db runs while serving it, sent with kera_otlp.
+# It is the one crate that knows both tiers; keratine-core and keratine-db only offer observers.
+rattle_library(
+    name = "keratine_otel",
+    # The current request's span lives in a thread-local.
+    const_eval = True,
+    deps = [
+        "//kera-otlp:kera_otlp",
+        "//keratine-core:keratine",
+        "//keratine-db:keratine_db",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "keratine_otel_test",
+    size = "small",
+    crate = ":keratine_otel",
+)

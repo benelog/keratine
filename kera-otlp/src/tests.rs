@@ -1,0 +1,226 @@
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use kera_json::Json;
+
+use crate::sink::status_code;
+use crate::*;
+
+const PARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+#[test]
+fn reads_and_writes_traceparent() {
+    let context = SpanContext::from_traceparent(PARENT).unwrap();
+    assert_eq!(context.trace_id.to_hex(), "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(context.span_id.to_hex(), "00f067aa0ba902b7");
+    assert!(context.sampled);
+    assert_eq!(context.to_traceparent(), PARENT);
+    assert!(!SpanContext::from_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00").unwrap().sampled);
+    // A later version may add fields after the flags; version 00 may not.
+    assert!(SpanContext::from_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra").is_some());
+}
+
+#[test]
+fn refuses_malformed_traceparent() {
+    for header in [
+        "",
+        "00",
+        "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+        "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e473-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-1",
+    ] {
+        assert!(SpanContext::from_traceparent(header).is_none(), "{}", header);
+    }
+}
+
+#[test]
+fn ids_differ_and_are_never_zero() {
+    let ids = IdSource::seeded(0);
+    let first = ids.trace_id();
+    let second = ids.trace_id();
+    assert!(first != second);
+    assert!(ids.span_id() != ids.span_id());
+    assert_eq!(TraceId::from_hex(&first.to_hex()), Some(first));
+    let random = IdSource::new();
+    assert!(random.trace_id() != random.trace_id());
+}
+
+fn sample_span() -> Span {
+    let context = SpanContext::from_traceparent(PARENT).unwrap();
+    let child = SpanContext { span_id: SpanId([1, 2, 3, 4, 5, 6, 7, 8]), ..context };
+    let mut span = Span::new(child, Some(context.span_id), "GET /todos/{id}", SpanKind::Server, 1_000, 2_500);
+    span.set("http.request.method", "GET").set("http.response.status_code", 500u16).set("http.route", "/todos/{id}");
+    span.fail("HttpError", "the disk is full");
+    span
+}
+
+#[test]
+fn encodes_otlp_json() {
+    let body = encode_traces(&Resource::service("todo"), &Scope::new("keratine", "0.1.0"), &[sample_span()]);
+    let json = Json::parse(&body).unwrap();
+    let resource_spans = json.get("resourceSpans").unwrap().at(0).unwrap();
+    let service = resource_spans.get("resource").unwrap().get("attributes").unwrap().at(0).unwrap();
+    assert_eq!(service.str_field("key").unwrap(), "service.name");
+    assert_eq!(service.get("value").unwrap().str_field("stringValue").unwrap(), "todo");
+    let scope_spans = resource_spans.get("scopeSpans").unwrap().at(0).unwrap();
+    assert_eq!(scope_spans.get("scope").unwrap().str_field("name").unwrap(), "keratine");
+    let span = scope_spans.get("spans").unwrap().at(0).unwrap();
+    assert_eq!(span.str_field("traceId").unwrap(), "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(span.str_field("spanId").unwrap(), "0102030405060708");
+    assert_eq!(span.str_field("parentSpanId").unwrap(), "00f067aa0ba902b7");
+    assert_eq!(span.i64_field("kind").unwrap(), 2);
+    assert_eq!(span.str_field("startTimeUnixNano").unwrap(), "1000");
+    assert_eq!(span.str_field("endTimeUnixNano").unwrap(), "2500");
+    let code = span.get("attributes").unwrap().at(1).unwrap();
+    assert_eq!(code.str_field("key").unwrap(), "http.response.status_code");
+    assert_eq!(code.get("value").unwrap().str_field("intValue").unwrap(), "500");
+    let status = span.get("status").unwrap();
+    assert_eq!(status.i64_field("code").unwrap(), 2);
+    assert_eq!(status.str_field("message").unwrap(), "the disk is full");
+    let event = span.get("events").unwrap().at(0).unwrap();
+    assert_eq!(event.str_field("name").unwrap(), "exception");
+}
+
+#[test]
+fn a_root_span_has_no_parent() {
+    let ids = IdSource::seeded(7);
+    let context = SpanContext { trace_id: ids.trace_id(), span_id: ids.span_id(), sampled: true };
+    let body = encode_traces(&Resource::service("x"), &Scope::new("s", "1"), &[Span::new(context, None, "work", SpanKind::Internal, 5, 3)]);
+    let span = Json::parse(&body).unwrap().get("resourceSpans").unwrap().at(0).unwrap().get("scopeSpans").unwrap().at(0).unwrap().get("spans").unwrap().at(0).unwrap().clone();
+    assert!(span.get("parentSpanId").is_none());
+    assert!(span.get("status").is_none());
+    // An end before the start is clamped to the start.
+    assert_eq!(span.str_field("endTimeUnixNano").unwrap(), "5");
+}
+
+#[test]
+fn parses_endpoints() {
+    let local = Endpoint::base("http://localhost:4318").unwrap();
+    assert_eq!(local, Endpoint { host: "localhost".to_string(), port: 4318, path: "/v1/traces".to_string() });
+    assert_eq!(Endpoint::base("http://collector/otlp/").unwrap().path, "/otlp/v1/traces");
+    assert_eq!(Endpoint::base("http://collector").unwrap().port, 80);
+    assert_eq!(Endpoint::traces("http://127.0.0.1:4000/v1/traces").unwrap().path, "/v1/traces");
+    let v6 = Endpoint::base("http://[::1]:4000").unwrap();
+    assert_eq!((v6.host.as_str(), v6.port), ("::1", 4000));
+    assert!(Endpoint::base("https://collector:4318").is_err());
+    assert!(Endpoint::base("http://:4318").is_err());
+    assert!(Endpoint::base("http://collector:port").is_err());
+    assert!(Endpoint::base("http://[::1:4000").is_err());
+}
+
+#[test]
+fn reads_status_lines() {
+    assert_eq!(status_code(b"HTTP/1.1 200 OK\r\n"), Some(200));
+    assert_eq!(status_code(b"HTTP/1.0 415 Unsupported"), Some(415));
+    assert_eq!(status_code(b"SSH-2.0-OpenSSH"), None);
+    assert_eq!(status_code(b""), None);
+}
+
+/// A sink that keeps each body.
+#[derive(Clone)]
+struct Keeper {
+    bodies: Arc<Mutex<Vec<String>>>,
+}
+
+impl Sink for Keeper {
+    fn send(&mut self, body: &str) -> Result<(), String> {
+        self.bodies.lock().unwrap().push(body.to_string());
+        Ok(())
+    }
+
+    fn describe(&self) -> String {
+        "memory".to_string()
+    }
+}
+
+fn spans_in(body: &str) -> usize {
+    let json = Json::parse(body).unwrap();
+    let spans = json.get("resourceSpans").unwrap().at(0).unwrap().get("scopeSpans").unwrap().at(0).unwrap().get("spans").unwrap().clone();
+    spans.as_array().unwrap().len()
+}
+
+#[test]
+fn the_exporter_batches_and_flushes() {
+    let keeper = Keeper { bodies: Arc::new(Mutex::new(Vec::new())) };
+    let config = ExporterConfig { max_queue: 100, max_batch: 3, interval: Duration::from_secs(60) };
+    let exporter = Exporter::start_with(Resource::service("t"), Scope::new("s", "1"), keeper.clone(), config);
+    for _ in 0..7 {
+        exporter.export(sample_span());
+    }
+    assert!(exporter.flush(Duration::from_secs(10)));
+    let bodies = keeper.bodies.lock().unwrap().clone();
+    let total: usize = bodies.iter().map(|body: &String| spans_in(body)).sum();
+    assert_eq!(total, 7);
+    for body in &bodies {
+        assert!(spans_in(body) <= 3);
+    }
+    // A flush with nothing queued returns at once.
+    assert!(exporter.flush(Duration::from_secs(10)));
+}
+
+#[test]
+fn the_exporter_drops_past_its_queue() {
+    let keeper = Keeper { bodies: Arc::new(Mutex::new(Vec::new())) };
+    let config = ExporterConfig { max_queue: 2, max_batch: 100, interval: Duration::from_secs(60) };
+    let exporter = Exporter::start_with(Resource::service("t"), Scope::new("s", "1"), keeper.clone(), config);
+    for _ in 0..5 {
+        exporter.export(sample_span());
+    }
+    assert!(exporter.flush(Duration::from_secs(10)));
+    let bodies = keeper.bodies.lock().unwrap().clone();
+    let total: usize = bodies.iter().map(|body: &String| spans_in(body)).sum();
+    assert_eq!(total, 2);
+}
+
+#[test]
+fn posts_to_a_collector() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let count = stream.read(&mut buffer).unwrap();
+            if count == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..count]);
+            let text = String::from_utf8_lossy(&request).to_string();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let length = text[..end]
+                    .lines()
+                    .find_map(|line: &str| line.strip_prefix("Content-Length: "))
+                    .map(|value: &str| value.parse::<usize>().unwrap())
+                    .unwrap();
+                if request.len() >= end + 4 + length {
+                    break;
+                }
+            }
+        }
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        String::from_utf8(request).unwrap()
+    });
+    let mut sink = HttpSink::new(Endpoint::base(&format!("http://127.0.0.1:{}", port)).unwrap());
+    sink.send("{\"resourceSpans\":[]}").unwrap();
+    let request = received.join().unwrap();
+    assert!(request.starts_with("POST /v1/traces HTTP/1.1\r\n"));
+    assert!(request.contains("Content-Type: application/json\r\n"));
+    assert!(request.ends_with("\r\n\r\n{\"resourceSpans\":[]}"));
+}
+
+#[test]
+fn a_missing_collector_is_an_error_not_a_panic() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let mut sink = HttpSink::new(Endpoint::base(&format!("http://127.0.0.1:{}", port)).unwrap()).timeout(Duration::from_secs(1));
+    assert!(sink.send("{}").is_err());
+}

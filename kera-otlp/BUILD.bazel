@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# OpenTelemetry traces as OTLP/HTTP JSON: ids, W3C trace context, spans, and an exporter that sends them in batches
+# from a thread of its own. It needs nothing but std and kera-json, so any Rattle program can take it alone.
+rattle_library(
+    name = "kera_otlp",
+    deps = [
+        "//kera-json:kera_json",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "kera_otlp_test",
+    size = "small",
+    crate = ":kera_otlp",
+)
