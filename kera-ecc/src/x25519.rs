@@ -44,6 +44,7 @@ pub fn x25519(scalar: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
         x2 = aa.mul(bb);
         z2 = e.mul(aa.add(e.mul_small(A24)));
     }
+    kera_wipe::wipe(&mut k);
     conditional_swap(&mut x2, &mut x3, swap);
     conditional_swap(&mut z2, &mut z3, swap);
     x2.mul(z2.invert()).to_bytes()

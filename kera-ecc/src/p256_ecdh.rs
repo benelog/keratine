@@ -208,13 +208,14 @@ fn scalar(secret: &[u8; 32]) -> Result<Limbs, EccError> {
 
 /// `secret · (x, y)` as an affine point's coordinates in big-endian bytes.
 fn multiply(secret: &[u8; 32], x: &[u8; 32], y: &[u8; 32]) -> Result<([u8; 32], [u8; 32]), EccError> {
-    let k = scalar(secret)?;
+    let mut k = scalar(secret)?;
     // The point and the curve's constants are public, so `Modulus`, which branches, may convert them.
     let public = Modulus::new(P);
     let one = public.to_montgomery(&[1, 0, 0, 0]);
     let b = public.to_montgomery(&B);
     let point = Projective { x: public.to_montgomery(&from_be_bytes(x)), y: public.to_montgomery(&from_be_bytes(y)), z: one };
     let result = ladder(&b, &one, &k, &point);
+    kera_wipe::wipe_u64(&mut k);
     let z_inverse = invert(&result.z, &one);
     let affine_x = mul(&mul(&result.x, &z_inverse), &[1, 0, 0, 0]);
     let affine_y = mul(&mul(&result.y, &z_inverse), &[1, 0, 0, 0]);

@@ -29,7 +29,7 @@ impl TlsConfig {
             verifies_chain: true,
             verifies_host: true,
             time: None,
-            cipher_suites: vec![CipherSuite::ChaCha20Poly1305Sha256, CipherSuite::Aes128GcmSha256, CipherSuite::Aes256GcmSha384],
+            cipher_suites: vec![CipherSuite::Aes128GcmSha256, CipherSuite::ChaCha20Poly1305Sha256, CipherSuite::Aes256GcmSha384],
         }
     }
 
@@ -54,8 +54,9 @@ impl TlsConfig {
         self
     }
 
-    /// The suites offered, in order of preference. The default is ChaCha20-Poly1305 first, since kera-aead's AES is
-    /// slower, then AES-128-GCM and AES-256-GCM. An empty list keeps the default.
+    /// The suites offered, in order of preference. The default is AES-128-GCM, which RFC 8446 makes mandatory and
+    /// which kera-aead seals at least as fast as ChaCha20-Poly1305, then ChaCha20-Poly1305 and AES-256-GCM. An empty
+    /// list keeps the default.
     pub fn cipher_suites(mut self, suites: &[CipherSuite]) -> TlsConfig {
         if !suites.is_empty() {
             self.cipher_suites = suites.to_vec();

@@ -22,6 +22,8 @@ impl HmacSha256 {
         }
         let mut inner = Sha256::new();
         inner.update(&inner_key);
+        kera_wipe::wipe(&mut block);
+        kera_wipe::wipe(&mut inner_key);
         HmacSha256 { inner, outer_key }
     }
 
@@ -29,13 +31,20 @@ impl HmacSha256 {
         self.inner.update(data);
     }
 
-    pub fn finish(self) -> [u8; 32] {
-        let HmacSha256 { inner, outer_key } = self;
+    pub fn finish(mut self) -> [u8; 32] {
+        let inner = std::mem::replace(&mut self.inner, Sha256::new());
         let inner_digest = inner.finish();
         let mut outer = Sha256::new();
-        outer.update(&outer_key);
+        outer.update(&self.outer_key);
         outer.update(&inner_digest);
         outer.finish()
+    }
+}
+
+/// The outer pad is the key XOR a constant.
+impl Drop for HmacSha256 {
+    fn drop(&mut self) {
+        kera_wipe::wipe(&mut self.outer_key);
     }
 }
 
@@ -68,6 +77,8 @@ impl HmacSha384 {
         }
         let mut inner = Sha384::new();
         inner.update(&inner_key);
+        kera_wipe::wipe(&mut block);
+        kera_wipe::wipe(&mut inner_key);
         HmacSha384 { inner, outer_key }
     }
 
@@ -75,13 +86,20 @@ impl HmacSha384 {
         self.inner.update(data);
     }
 
-    pub fn finish(self) -> [u8; 48] {
-        let HmacSha384 { inner, outer_key } = self;
+    pub fn finish(mut self) -> [u8; 48] {
+        let inner = std::mem::replace(&mut self.inner, Sha384::new());
         let inner_digest = inner.finish();
         let mut outer = Sha384::new();
-        outer.update(&outer_key);
+        outer.update(&self.outer_key);
         outer.update(&inner_digest);
         outer.finish()
+    }
+}
+
+/// The outer pad is the key XOR a constant.
+impl Drop for HmacSha384 {
+    fn drop(&mut self) {
+        kera_wipe::wipe(&mut self.outer_key);
     }
 }
 

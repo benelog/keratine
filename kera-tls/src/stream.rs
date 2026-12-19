@@ -9,7 +9,7 @@ use crate::codec::{handshake_message, Reader};
 use crate::error::*;
 use crate::handshake::{alert_error, handshake, ClientSecrets, KEY_UPDATE, NEW_SESSION_TICKET};
 use crate::record::{Records, ALERT, APPLICATION_DATA, CHANGE_CIPHER_SPEC, HANDSHAKE};
-use crate::schedule::next_traffic_secret;
+use crate::schedule::{next_traffic_secret, Secret};
 use crate::TlsConfig;
 
 /// A TLS 1.3 connection over a stream, which reads and writes application data.
@@ -20,8 +20,8 @@ use crate::TlsConfig;
 pub struct TlsStream<S> {
     records: Records<S>,
     suite: CipherSuite,
-    client_secret: Vec<u8>,
-    server_secret: Vec<u8>,
+    client_secret: Secret,
+    server_secret: Secret,
     certificates: Vec<Certificate>,
     plaintext: Vec<u8>,
     taken: usize,
@@ -163,12 +163,12 @@ impl<S: Read + Write> TlsStream<S> {
                     return Err(TlsError::protocol(UNEXPECTED_MESSAGE, "a handshake message spans the change of keys"));
                 }
                 let hash = self.suite.hash();
-                self.server_secret = next_traffic_secret(hash, &self.server_secret)?;
-                self.records.read = Some(Protection::new(self.suite, &self.server_secret)?);
+                self.server_secret = next_traffic_secret(hash, self.server_secret.bytes())?;
+                self.records.read = Some(Protection::new(self.suite, self.server_secret.bytes())?);
                 if request == 1 && !self.sent_close {
                     self.records.write_records(HANDSHAKE, &handshake_message(KEY_UPDATE, &[0]))?;
-                    self.client_secret = next_traffic_secret(hash, &self.client_secret)?;
-                    self.records.write = Some(Protection::new(self.suite, &self.client_secret)?);
+                    self.client_secret = next_traffic_secret(hash, self.client_secret.bytes())?;
+                    self.records.write = Some(Protection::new(self.suite, self.client_secret.bytes())?);
                 }
                 Ok(())
             }

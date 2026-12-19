@@ -1,0 +1,40 @@
+# Tools
+
+## Constant time in the machine code
+
+Rattle proves memory safety, not timing, so the claim that the crypto crates run in constant time is checked by reading the machine code that the compiler made.
+These two scripts make that reading repeatable.
+
+- `tools/branches.py BINARY PATTERN... [--full]` lists, for each function of BINARY whose symbol matches a PATTERN (a Python regular expression), every conditional jump with the instruction that set its flags, every call, every memory access with an index register, and every division.
+  With `--full` it prints the whole function, with those lines marked.
+  Offsets are from the function's start and targets are by name, so a listing doesn't change when unrelated code moves.
+- `tools/constant-time.sh` builds the test harnesses of `kera-sha`, `kera-aead`, `kera-ecc` and `kera-tls`, and runs `branches.py` on every function in them that touches a secret.
+  It needs `python3`, `nm` and `objdump`.
+
+`tools/constant-time.txt` is the listing that was last read in full.
+After a change to the compiler or to one of these crates, run
+
+```sh
+tools/constant-time.sh > /tmp/listing.txt
+diff tools/constant-time.txt /tmp/listing.txt
+```
+
+and read again each function that the diff touches, with `--full` where a line alone doesn't say what is compared.
+When it is read and found sound, replace `tools/constant-time.txt` with the new listing in the same commit.
+
+### What a reader checks
+
+A function passes if each jump, index and call is on a public value:
+
+- `jl <_overflow>` after `cmp %r15,%rsp` at the top of a function is the stack check.
+- A jump after `cmp $N,%reg` is usually a loop counter or a bounds check of a constant index; see with `--full` that the register holds a counter and not data.
+- A jump after an overflow check of index arithmetic, such as `mul` by a constant then `test %rcx,%rcx`, goes to `core::panicking::failed_operator_at` and depends only on the index.
+- A jump on a length, a `Result` or an enum's tag is public when the value is: a key's or a message's length, the verdict on a tag, a scalar out of range, or a shared secret of zeros.
+  Such verdicts are allowed to branch, since what they decide is revealed anyway.
+- An index by a loop counter, such as SHA-2's `w[i]` and its round constants, or by an allocation's size class inside the allocator, is public.
+- A call to `kera_wipe::wipe` and its kind is the wipe of a secret; the listing shows the callee, a loop of stores of zero over the length and a call to `black_box`, which has to stay a separate function for the wipe to be kept.
+
+A jump or an index on anything computed from a key, a plaintext, a hash state, a scalar or a field element fails, and so does a division by such a value.
+A generic function appears once for each type it is used at, under one name.
+
+`notes/decisions.md` ("Constant time and wiping") says what was found and when.

@@ -3,7 +3,10 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 # AES-GCM and ChaCha20-Poly1305, the AEAD ciphers of TLS 1.3. It needs nothing but std, so any Rattle program can take it alone.
 rattle_library(
     name = "kera_aead",
-    deps = ["@rattle//library/std"],
+    deps = [
+        "//kera-wipe:kera_wipe",
+        "@rattle//library/std",
+    ],
 )
 
 rattle_test(

@@ -6,6 +6,7 @@ rattle_library(
     name = "kera_ecc",
     deps = [
         "//kera-sha:kera_sha",
+        "//kera-wipe:kera_wipe",
         "@rattle//library/std",
     ],
 )

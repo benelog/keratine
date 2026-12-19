@@ -53,6 +53,13 @@ impl Blocks {
     }
 }
 
+/// The block may hold a secret that was hashed, such as an HMAC key's pad.
+impl Drop for Blocks {
+    fn drop(&mut self) {
+        kera_wipe::wipe(&mut self.block);
+    }
+}
+
 pub(crate) fn word_at(block: &[u8], index: usize) -> u32 {
     let at = index * 4;
     u32::from_be_bytes([block[at], block[at + 1], block[at + 2], block[at + 3]])

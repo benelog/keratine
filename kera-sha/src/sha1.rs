@@ -4,6 +4,13 @@ const INITIAL: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d
 
 struct State([u32; 5]);
 
+/// SHA-1 hashes passwords for MySQL, so its state is wiped like SHA-256's.
+impl Drop for State {
+    fn drop(&mut self) {
+        kera_wipe::wipe_u32(&mut self.0);
+    }
+}
+
 impl Compress for State {
     fn compress(&mut self, block: &[u8]) {
         let mut w = [0u32; 80];
@@ -35,6 +42,7 @@ impl Compress for State {
         for i in 0..5 {
             self.0[i] = self.0[i].wrapping_add(added[i]);
         }
+        kera_wipe::wipe_u32(&mut w);
     }
 }
 

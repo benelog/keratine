@@ -71,12 +71,31 @@ pub(crate) fn derive_secret(hash: Hash, secret: &[u8], label: &[u8], transcript_
     expand_label(hash, secret, label, transcript_hash, hash.length())
 }
 
+/// A secret of the key schedule, wiped when it is dropped. A move keeps the bytes where they are, on the heap.
+pub(crate) struct Secret(Vec<u8>);
+
+impl Secret {
+    pub(crate) fn new(bytes: Vec<u8>) -> Secret {
+        Secret(bytes)
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        kera_wipe::wipe(&mut self.0);
+    }
+}
+
 /// The secrets of one handshake, as the schedule makes them in turn.
 pub(crate) struct Schedule {
     pub(crate) hash: Hash,
-    pub(crate) handshake_secret: Vec<u8>,
-    pub(crate) client_handshake: Vec<u8>,
-    pub(crate) server_handshake: Vec<u8>,
+    pub(crate) handshake_secret: Secret,
+    pub(crate) client_handshake: Secret,
+    pub(crate) server_handshake: Secret,
 }
 
 impl Schedule {
@@ -84,30 +103,30 @@ impl Schedule {
     /// HKDF-Extract of zeros.
     pub(crate) fn handshake(hash: Hash, shared_secret: &[u8], hello_hash: &[u8]) -> Result<Schedule, TlsError> {
         let zeros = vec![0u8; hash.length()];
-        let early = hash.extract(&[], &zeros);
-        let derived = derive_secret(hash, &early, b"derived", &hash.digest(&[]))?;
-        let handshake_secret = hash.extract(&derived, shared_secret);
-        let client_handshake = derive_secret(hash, &handshake_secret, b"c hs traffic", hello_hash)?;
-        let server_handshake = derive_secret(hash, &handshake_secret, b"s hs traffic", hello_hash)?;
+        let early = Secret::new(hash.extract(&[], &zeros));
+        let derived = Secret::new(derive_secret(hash, early.bytes(), b"derived", &hash.digest(&[]))?);
+        let handshake_secret = Secret::new(hash.extract(derived.bytes(), shared_secret));
+        let client_handshake = Secret::new(derive_secret(hash, handshake_secret.bytes(), b"c hs traffic", hello_hash)?);
+        let server_handshake = Secret::new(derive_secret(hash, handshake_secret.bytes(), b"s hs traffic", hello_hash)?);
         Ok(Schedule { hash, handshake_secret, client_handshake, server_handshake })
     }
 
     /// The master secret.
-    pub(crate) fn master(&self) -> Result<Vec<u8>, TlsError> {
+    pub(crate) fn master(&self) -> Result<Secret, TlsError> {
         let hash = self.hash;
-        let derived = derive_secret(hash, &self.handshake_secret, b"derived", &hash.digest(&[]))?;
-        Ok(hash.extract(&derived, &vec![0u8; hash.length()]))
+        let derived = Secret::new(derive_secret(hash, self.handshake_secret.bytes(), b"derived", &hash.digest(&[]))?);
+        Ok(Secret::new(hash.extract(derived.bytes(), &vec![0u8; hash.length()])))
     }
 }
 
 /// verify_data of Finished: HMAC(finished_key, transcript hash), with finished_key from the sender's handshake
 /// traffic secret.
 pub(crate) fn finished_data(hash: Hash, traffic_secret: &[u8], transcript_hash: &[u8]) -> Result<Vec<u8>, TlsError> {
-    let key = expand_label(hash, traffic_secret, b"finished", &[], hash.length())?;
-    Ok(hash.hmac(&key, transcript_hash))
+    let key = Secret::new(expand_label(hash, traffic_secret, b"finished", &[], hash.length())?);
+    Ok(hash.hmac(key.bytes(), transcript_hash))
 }
 
 /// The next application traffic secret, for KeyUpdate (RFC 8446, 7.2).
-pub(crate) fn next_traffic_secret(hash: Hash, secret: &[u8]) -> Result<Vec<u8>, TlsError> {
-    expand_label(hash, secret, b"traffic upd", &[], hash.length())
+pub(crate) fn next_traffic_secret(hash: Hash, secret: &[u8]) -> Result<Secret, TlsError> {
+    Ok(Secret::new(expand_label(hash, secret, b"traffic upd", &[], hash.length())?))
 }

@@ -12,6 +12,13 @@ pub struct ChaCha20Poly1305 {
     key: [u8; 32],
 }
 
+/// The key is wiped when it goes.
+impl Drop for ChaCha20Poly1305 {
+    fn drop(&mut self) {
+        kera_wipe::wipe(&mut self.key);
+    }
+}
+
 impl ChaCha20Poly1305 {
     pub fn new(key: &[u8; 32]) -> ChaCha20Poly1305 {
         ChaCha20Poly1305 { key: *key }
@@ -28,10 +35,12 @@ impl ChaCha20Poly1305 {
     /// The tag over the associated data and the ciphertext, each padded to 16 bytes, then their lengths, under the
     /// one-time key from block 0 of the key stream (RFC 8439, 2.6 and 2.8).
     fn tag(&self, nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
-        let first = chacha20::block(&self.key, 0, nonce);
+        let mut first = chacha20::block(&self.key, 0, nonce);
         let mut one_time_key = [0u8; 32];
         one_time_key.copy_from_slice(&first[..32]);
         let mut mac = Poly1305::new(&one_time_key);
+        kera_wipe::wipe(&mut first);
+        kera_wipe::wipe(&mut one_time_key);
         let zeros = [0u8; 16];
         mac.update(aad);
         mac.update(&zeros[..(16 - aad.len() % 16) % 16]);

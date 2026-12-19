@@ -26,6 +26,15 @@ pub(crate) struct Poly1305 {
     filled: usize,
 }
 
+/// The one-time key would let anyone forge a tag for this message, so it is wiped.
+impl Drop for Poly1305 {
+    fn drop(&mut self) {
+        kera_wipe::wipe_u32(&mut self.r);
+        kera_wipe::wipe_u32(&mut self.pad);
+        kera_wipe::wipe(&mut self.buffer);
+    }
+}
+
 impl Poly1305 {
     /// A fresh authenticator under a one-time key: `r`, which is clamped, then `s`.
     pub(crate) fn new(key: &[u8; 32]) -> Poly1305 {
