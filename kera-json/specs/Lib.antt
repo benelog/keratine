@@ -1,0 +1,4 @@
+-- The definitions that the contracts of `src/*.rt` use.
+pub mod Json
+pub mod Parse
+pub mod Write

@@ -1,0 +1,17 @@
+//! The JSON value. Its methods are in `value.rs`; it is here, in plain Rattle, so that its drop can be total, which
+//! the parser's proof that it ends needs when it drops what it read of a text that turns out not to be JSON.
+
+/// A JSON value. An object keeps its fields in order, as a list of pairs.
+#[derive(Drop)]
+#[total]
+pub enum Json {
+    Null,
+    Bool(bool),
+    /// A number written without a fraction or an exponent that fits in an `i64`.
+    Int(i64),
+    /// Any other number.
+    Float(f64),
+    Str(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}

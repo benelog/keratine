@@ -1,0 +1,1243 @@
+-- The parser returns what its twins in `specs/Parse.antt` give.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Parse ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kera_json.crate.needs as needs
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, [], cond, eqb, false, leb, true, ℕ, length, drop, take,
+    ◌&&◌, ◌||◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌, inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+from std.List use append-nil, append_assoc
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.core.specs.Lemmas.Text.Str use test_in
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from RattleGenerated.Prelude use Ok, Err
+from Rattle.kera_json.types use Array, Object, Null
+from Rattle.kera_json.types use Bool as Boolean
+from Rattle.kera_json.types use json-Json-list-back as as_items, json-Json-Object-pair-list-back as as_fields
+from Rattle.core.specs.Numbers.Decimal use ParsesNatural, value_after
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Numbers.FloatText use ParsesFloat, float_of
+from RattleIeee.Float use binary64
+from Rattle.core.specs.Text.Str use is_utf8
+from native.List use drop-drop, get_elem?, length-drop
+from Rattle.kera_json.specs.Parse use
+    Escapes, Within, array, as_str, members, node, number, word, is_digit, object, string, items, nested, outcome, value, number_parts, read_number, float_value, numeral_value, integer, most_i64, most_u64, signed, body, checked, digits_len, exponent_len, fraction_len, starts, whole_len, escaped, hex4, hex_of, is_plain, is_digit, is_high, is_low, is_prefix, is_space, low_half, pair, prepend,
+    skip_space, unescape, utf8
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.kera_json.crate.proofs.Steps use
+    after-high, after-low, after-plain, after_code, cond-false, cond-true, digits-end, digits-step, digits-stop, drop-after, drop-four, escaped-end, escaped-letter, escaped-u,
+    hex4-short, low-not-backslash, low-not-u, low-pair, low_half-none, low_half-short, low_half-some, unicode-none,
+    unicode-some, fields-enter, fields-close, fields-comma, fields-other, fields_next, key-none, key-not, key-some,
+    name-none, name-not, name-some, field-chain, eq-false, eq-true, value-at, value-end, array-step, array-step-none, nested-at, next-close, next-comma, next-other, exponent-none, exponent-some, fraction-none, fraction-some, parts-none, parts-some, whole-numeral,
+    float-none, float-not-utf8, float-ok, parsed-float, read-number-at, slice-take, digits-utf8, neg-step, reads-numeral, prefix-differs, body-control, body-end, body-escape, body-plain, body-quote, checked-not,
+    checked-utf8, exponent-at, fraction-at, starts-end, starts-other, starts-yes, whole-at, whole-end, not-utf8, prepend-nil, prepend-prepend, slice-empty, slice-next, prefix-done, prefix-short, prefix-step, skip-end, skip-step,
+    skip-stop
+
+-- ---- skip_whitespace
+
+pub parse-skip_whitespace-loop-i-preserved {𝓁} : needs.parse-skip_whitespace-loop-i-preserved-goal {𝓁}
+parse-skip_whitespace-loop-i-preserved known =
+    let bytes = known.args.bytes.now in
+    let kept = known.loop-i.invariant in
+    let space : is_space known.element-bytes.value ≡ true =
+        sym known.is_whitespace.ensures.value ∙ known.if-is_whitespace.is in
+    let step = skip-step bytes known.loop-i.i known.element-bytes.value known.element-bytes.is space in
+    ( omega only (kept.0, known.i.is)
+    , omega only (known.i.is, known.if-i-len.is, known.len.ensures.value)
+    , rw known.i.is (kept.2 ∙ step) )
+
+pub parse-skip_whitespace-returns-clause-skips {𝓁} : needs.parse-skip_whitespace-returns-clause-skips-goal {𝓁}
+parse-skip_whitespace-returns-clause-skips known =
+    let bytes = known.args.bytes.now in
+    let i = known.loop-i.i in
+    let stop : skip_space (drop i bytes) ≡ drop i bytes =
+        elim known.not-then-i-len.branch [
+          | inl way ↦ skip-end bytes i (omega only (way.if-i-len.is, known.len.ensures.value))
+          | inr way ↦ skip-stop bytes i way.element-bytes.value way.element-bytes.is
+              (sym way.is_whitespace.ensures.value ∙ way.if-is_whitespace.is)
+        ] in
+    sym (known.loop-i.invariant.2 ∙ stop)
+
+-- ---- digits
+
+pub parse-digits-loop-i-preserved {𝓁} : needs.parse-digits-loop-i-preserved-goal {𝓁}
+parse-digits-loop-i-preserved known =
+    let bytes = known.args.bytes.now in
+    let kept = known.loop-i.invariant in
+    let digit : is_digit known.element-bytes.value ≡ true = sym known.is_digit.ensures.value ∙ known.if-is_digit.is in
+    let step = digits-step bytes known.loop-i.i known.element-bytes.value known.element-bytes.is digit in
+    ( omega only (kept.0, known.i.is)
+    , omega only (known.i.is, known.if-i-len.is, known.len.ensures.value)
+    , rw known.i.is (omega only (kept.0, kept.2, step)) )
+
+pub parse-digits-returns {𝓁} : needs.parse-digits-returns-goal {𝓁}
+parse-digits-returns known =
+    let bytes = known.args.bytes.now in
+    let i = known.loop-i.i in
+    let kept = known.loop-i.invariant in
+    let stop : digits_len (drop i bytes) ≡ 0 =
+        elim known.not-then-i-len.branch [
+          | inl way ↦ digits-end bytes i (omega only (way.if-i-len.is, known.len.ensures.value))
+          | inr way ↦ digits-stop bytes i way.element-bytes.value way.element-bytes.is
+              (sym way.is_digit.ensures.value ∙ way.if-is_digit.is)
+        ] in
+    (omega only (kept.0, kept.2, stop), kept.1)
+
+-- ---- literal
+
+pub parse-literal-returns-then-len-len-clause-unnamed-2 {𝓁}
+    : needs.parse-literal-returns-then-len-len-clause-unnamed-2-goal {𝓁}
+parse-literal-returns-then-len-len-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let short : length (drop known.args.at bytes) < length known.args.word.now =
+        rw (length-drop known.args.at bytes)
+          (omega only (known.if-len-len.is, known.len.ensures.value, known.len-2.ensures.value)) in
+    let no = prefix-short known.args.word.now (drop known.args.at bytes) short in
+    grind_qf (no)
+
+pub parse-literal-returns-then-bytes-word-clause-unnamed-2 {𝓁}
+    : needs.parse-literal-returns-then-bytes-word-clause-unnamed-2-goal {𝓁}
+parse-literal-returns-then-bytes-word-clause-unnamed-2 known =
+    let no = known.loop-i.invariant.2
+        ∙ prefix-differs known.args.word.now known.args.bytes.now known.loop-i.i (known.args.at + known.loop-i.i)
+            known.element-word.value known.element-bytes.value known.element-word.is known.element-bytes.is
+            (λ same. known.if-bytes-word.is (sym same)) in
+    grind_qf (no)
+
+pub parse-literal-loop-i-preserved {𝓁} : needs.parse-literal-loop-i-preserved-goal {𝓁}
+parse-literal-loop-i-preserved known =
+    let word = known.args.word.now in
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    let i = known.loop-i.i in
+    let kept = known.loop-i.invariant in
+    let in_bytes : get_elem? bytes (at + i) ≡ Some known.element-word.value =
+        known.element-bytes.is ∙ ap Some known.if-bytes-word.is in
+    let step = prefix-step word bytes i (at + i) known.element-word.value known.element-word.is in_bytes in
+    let next : at + i + 1 ≡ at + (i + 1) = omega in
+    ( omega only (known.i.is, known.loop-i-test.is, known.len-3.ensures.value)
+    , kept.1
+    , rw known.i.is (kept.2 ∙ step ∙ ap (λ n. is_prefix (drop (i + 1) word) (drop n bytes)) next) )
+
+pub parse-literal-returns-clause-unnamed-2 {𝓁} : needs.parse-literal-returns-clause-unnamed-2-goal {𝓁}
+parse-literal-returns-clause-unnamed-2 known =
+    let word = known.args.word.now in
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    let yes : is_prefix word (drop at bytes) ≡ true =
+        known.loop-i.invariant.2
+          ∙ prefix-done word (drop (at + known.loop-i.i) bytes) known.loop-i.i
+              (omega only (known.loop-i-test.is, known.len-3.ensures.value)) in
+    let rest : drop (length word) (drop at bytes) ≡ drop (at + known.len-4.result) bytes =
+        drop-drop (length word) at bytes ∙ ap (λ n. drop (at + n) bytes) (sym known.len-4.ensures.value) in
+    grind_qf (yes, rest)
+
+-- ---- hex4
+
+pub parse-hex4-returns {𝓁} : needs.parse-hex4-returns-goal {𝓁}
+parse-hex4-returns known =
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    let shape = drop-four bytes at known.element-bytes.value known.element-bytes-2.value known.element-bytes-3.value
+        known.element-bytes-4.value known.element-bytes.is known.element-bytes-2.is known.element-bytes-3.is
+        known.element-bytes-4.is in
+    let digits : hex4 (drop at bytes)
+        ≡ hex_of known.hex_value.result known.hex_value-2.result known.hex_value-3.result known.hex_value-4.result =
+        ap hex4 shape
+          ∙ rw (known.hex_value.ensures.value, known.hex_value-2.ensures.value, known.hex_value-3.ensures.value,
+              known.hex_value-4.ensures.value) refl in
+    elim known.after-match.branch [
+      | inl way ↦
+          way.value-is ∙ sym (digits ∙ rw (way.in-Some.is, way.in-Some-2.is, way.in-Some-3.is, way.in-Some-4.is) refl)
+      | inr way ↦
+          let none : hex_of known.hex_value.result known.hex_value-2.result known.hex_value-3.result
+              known.hex_value-4.result ≡ None =
+              elim way.not-in-Some.branch [
+                | inl one ↦ rw one.in-None.is refl
+                | inr more ↦ elim more [
+                    | inl two ↦ rw (two.in-Some.is, two.in-None-2.is) refl
+                    | inr more ↦ elim more [
+                        | inl three ↦ rw (three.in-Some.is, three.in-Some-2.is, three.in-None-3.is) refl
+                        | inr four ↦ rw (four.in-Some.is, four.in-Some-2.is, four.in-Some-3.is, four.in-None-4.is) refl
+                      ]
+                  ]
+              ] in
+          way.value-is ∙ sym (digits ∙ none)
+    ]
+
+-- ---- escape
+
+pub parse-escape-returns-then-at-len-clause-unnamed-2 {𝓁}
+    : needs.parse-escape-returns-then-at-len-clause-unnamed-2-goal {𝓁}
+parse-escape-returns-then-at-len-clause-unnamed-2 known =
+    escaped-end known.args.bytes.now known.args.at (omega only (known.if-at-len.is, known.len.ensures.value))
+
+pub parse-escape-returns-in-None-clause-unnamed-2 {𝓁} : needs.parse-escape-returns-in-None-clause-unnamed-2-goal {𝓁}
+parse-escape-returns-in-None-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    let u : get_elem? bytes at ≡ Some 117 = known.element-bytes.is ∙ ap Some known.if-byte-eq117.is in
+    escaped-u bytes at u ∙ unicode-none (drop (at + 1) bytes) (sym known.hex4.ensures.value ∙ known.in-None.is)
+
+-- After `\u` and four digits that make `code`, the escape goes on as `after_code` says.
+escape-code : (bytes : List ℕ) (at code : ℕ) → get_elem? bytes at ≡ Some 117 → hex4 (drop (at + 1) bytes) ≡ Some code
+    → escaped (drop at bytes) ≡ after_code code (drop (at + 5) bytes)
+escape-code bytes at code u found =
+    escaped-u bytes at u ∙ unicode-some (drop (at + 1) bytes) code found
+      ∙ ap (after_code code) (drop-after bytes (at + 1) 4 (at + 5) omega)
+
+pub parse-escape-returns-then-bytes-ne117-clause-unnamed-2 {𝓁}
+    : needs.parse-escape-returns-then-bytes-ne117-clause-unnamed-2-goal {𝓁}
+parse-escape-returns-then-bytes-ne117-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    let code = known.in-Some.field-0 in
+    let u : get_elem? bytes at ≡ Some 117 = known.element-bytes.is ∙ ap Some known.if-byte-eq117.is in
+    let found : hex4 (drop (at + 1) bytes) ≡ Some code = sym known.hex4.ensures.value ∙ known.in-Some.is in
+    let high : is_high code ≡ true = grind (known.if-code.is, known.if-code-lt56320.is) in
+    let len = known.len-then-code-lt56320.ensures.value in
+    let none : low_half code (drop (at + 5) bytes) ≡ None =
+        elim known.after-if-len-lt2-then-code-lt56320.branch [
+          | inl way ↦ elim way.after-if-len-lt2-then-code-lt56320-2.branch [
+              | inl short ↦
+                  low_half-short code (drop (at + 5) bytes)
+                    (rw (length-drop (at + 5) bytes) (omega only (short.if-len-lt2.is, len)))
+              | inr other ↦
+                  low-not-backslash bytes (at + 5) code other.element-bytes-2.value other.element-bytes-2.is
+                    other.if-bytes-ne92.is
+            ]
+          | inr way ↦
+              low-not-u bytes (at + 5) (at + 6) code way.element-bytes-3.value omega
+                (way.element-bytes-2.is ∙ ap Some way.if-bytes-ne92.is) way.element-bytes-3.is way.if-bytes-ne117.is
+        ] in
+    escape-code bytes at code u found ∙ after-high code (drop (at + 5) bytes) high ∙ none
+
+pub parse-escape-returns-in-None-2-clause-unnamed-2 {𝓁}
+    : needs.parse-escape-returns-in-None-2-clause-unnamed-2-goal {𝓁}
+parse-escape-returns-in-None-2-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    let code = known.in-Some.field-0 in
+    let u : get_elem? bytes at ≡ Some 117 = known.element-bytes.is ∙ ap Some known.if-byte-eq117.is in
+    let found : hex4 (drop (at + 1) bytes) ≡ Some code = sym known.hex4.ensures.value ∙ known.in-Some.is in
+    let high : is_high code ≡ true = grind (known.if-code.is, known.if-code-lt56320.is) in
+    let slash : get_elem? bytes (at + 5) ≡ Some 92 = known.element-bytes-2.is ∙ ap Some known.if-bytes-ne92.is in
+    let second : get_elem? bytes (at + 6) ≡ Some 117 = known.element-bytes-3.is ∙ ap Some known.if-bytes-ne117.is in
+    let seven : at + 5 + 2 ≡ at + 7 = omega in
+    let none : hex4 (drop (at + 5 + 2) bytes) ≡ None =
+        rw seven (sym known.hex4-then-code-lt56320.ensures.value ∙ known.in-None-hex4.is) in
+    escape-code bytes at code u found ∙ after-high code (drop (at + 5) bytes) high
+      ∙ low-pair bytes (at + 5) (at + 6) code omega slash second ∙ low_half-none code (drop (at + 5 + 2) bytes) none
+
+pub parse-escape-returns-then-low-clause-unnamed-2 {𝓁} : needs.parse-escape-returns-then-low-clause-unnamed-2-goal {𝓁}
+parse-escape-returns-then-low-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    let code = known.in-Some.field-0 in
+    let low = known.in-Some-hex4.field-0 in
+    let u : get_elem? bytes at ≡ Some 117 = known.element-bytes.is ∙ ap Some known.if-byte-eq117.is in
+    let found : hex4 (drop (at + 1) bytes) ≡ Some code = sym known.hex4.ensures.value ∙ known.in-Some.is in
+    let high : is_high code ≡ true = grind (known.if-code.is, known.if-code-lt56320.is) in
+    let slash : get_elem? bytes (at + 5) ≡ Some 92 = known.element-bytes-2.is ∙ ap Some known.if-bytes-ne92.is in
+    let second : get_elem? bytes (at + 6) ≡ Some 117 = known.element-bytes-3.is ∙ ap Some known.if-bytes-ne117.is in
+    let seven : at + 5 + 2 ≡ at + 7 = omega in
+    let low_found : hex4 (drop (at + 5 + 2) bytes) ≡ Some low =
+        rw seven (sym known.hex4-then-code-lt56320.ensures.value ∙ known.in-Some-hex4.is) in
+    let not_low : is_low low ≡ false =
+        elim known.after-if-low-lt56320-then-code-lt56320.branch [
+          | inl way ↦ grind (way.if-low-lt56320.is)
+          | inr way ↦ grind (way.if-low.is)
+        ] in
+    escape-code bytes at code u found ∙ after-high code (drop (at + 5) bytes) high
+      ∙ low-pair bytes (at + 5) (at + 6) code omega slash second ∙ low_half-some code low (drop (at + 5 + 2) bytes) low_found
+      ∙ cond-false (is_low low) _ None not_low
+
+pub parse-escape-returns-clause-unnamed-2 {𝓁} : needs.parse-escape-returns-clause-unnamed-2-goal {𝓁}
+parse-escape-returns-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    elim known.if-byte-eq117.branch [
+      | inl way ↦
+          let u : get_elem? bytes at ≡ Some 117 = known.element-bytes.is ∙ ap Some way.if-byte-eq117.is in
+          let code = way.in-Some.field-0 in
+          let found : hex4 (drop (at + 1) bytes) ≡ Some code = sym way.hex4.ensures.value ∙ way.in-Some.is in
+          let start = escape-code bytes at code u found in
+          elim way.after-if-code.branch [
+            | inl two ↦
+                let low = two.in-Some-hex4.field-0 in
+                let high : is_high code ≡ true = grind (two.if-code.is, two.if-code-lt56320.is) in
+                let is_low_ : is_low low ≡ true = grind (two.if-low-lt56320.is, two.if-low.is) in
+                let slash : get_elem? bytes (at + 5) ≡ Some 92 = two.element-bytes-2.is ∙ ap Some two.if-bytes-ne92.is in
+                let second : get_elem? bytes (at + 6) ≡ Some 117 =
+                    two.element-bytes-3.is ∙ ap Some two.if-bytes-ne117.is in
+                let seven : at + 5 + 2 ≡ at + 7 = omega in
+                let low_found : hex4 (drop (at + 5 + 2) bytes) ≡ Some low =
+                    rw seven
+                      (sym two.hex4-then-code-lt56320.ensures.value ∙ two.in-Some-hex4.is) in
+                let chain : escaped (drop at bytes) ≡ prepend (utf8 (pair code low)) (body (drop (at + 11) bytes)) =
+                    start ∙ after-high code (drop (at + 5) bytes) high
+                      ∙ low-pair bytes (at + 5) (at + 6) code omega slash second
+                      ∙ low_half-some code low (drop (at + 5 + 2) bytes) low_found
+                      ∙ cond-true (is_low low) _ None is_low_
+                      ∙ ap (λ r. prepend (utf8 (pair code low)) (body r)) (drop-after bytes (at + 5 + 2) 4 (at + 11) omega) in
+                rw (way.value-is, two.value-is) (utf8 (pair code low), two.push_utf8.ensures.value, chain)
+            | inr one ↦
+                let high : is_high code ≡ false =
+                    elim one.not-then-code.branch [
+                      | inl below ↦ grind (below.if-code.is)
+                      | inr above ↦ grind (above.if-code-lt56320.is)
+                    ] in
+                elim one.after-if-code-else-code.branch [
+                  | inl bad ↦
+                      let low : is_low code ≡ true = grind (bad.if-code-else-code.is, bad.if-code-lt57344.is) in
+                      rw (way.value-is, one.value-is, bad.value-is)
+                        (start ∙ after-low code (drop (at + 5) bytes) high low)
+                  | inr good ↦
+                      let low : is_low code ≡ false =
+                          elim good.not-then-code-else-code.branch [
+                            | inl below ↦ grind (below.if-code-else-code.is)
+                            | inr above ↦ grind (above.if-code-lt57344.is)
+                          ] in
+                      rw (way.value-is, one.value-is, good.value-is)
+                        (utf8 code, good.push_utf8-else-code.ensures.value,
+                          start ∙ after-plain code (drop (at + 5) bytes) high low)
+                ]
+          ]
+      | inr way ↦
+          let letter = escaped-letter bytes at known.element-bytes.value known.element-bytes.is way.if-byte-eq117.is in
+          elim way.match-unescape.branch [
+            | inl some ↦
+                let plain : unescape known.element-bytes.value ≡ Some some.in-Some-unescape.field-0 =
+                    sym way.unescape.ensures.value ∙ some.in-Some-unescape.is in
+                rw (way.value-is, some.value-is)
+                  ([ some.in-Some-unescape.field-0 ], some.push.ensures.value, letter ∙ rw plain refl)
+            | inr none ↦
+                let missing : unescape known.element-bytes.value ≡ None = sym way.unescape.ensures.value ∙ none.in-None-unescape.is in
+                rw (way.value-is, none.value-is) (letter ∙ rw missing refl)
+          ]
+    ]
+
+-- ---- string
+
+pub parse-string-loop-i-init {𝓁} : needs.parse-string-loop-i-init-goal {𝓁}
+parse-string-loop-i-init known =
+    let bytes = known.args.bytes.now in
+    let start = known.chunks.i in
+    let same : prepend (drop start (take start bytes)) (body (drop start bytes)) ≡ body (drop start bytes) =
+        ap (λ front. prepend front (body (drop start bytes))) (slice-empty bytes start) ∙ prepend-nil _ in
+    (omega, known.chunks.invariant.1, sym same)
+
+pub parse-string-loop-i-preserved {𝓁} : needs.parse-string-loop-i-preserved-goal {𝓁}
+parse-string-loop-i-preserved known =
+    let bytes = known.args.bytes.now in
+    let start = known.chunks.i in
+    let i = known.loop-i.i in
+    let byte = known.element-bytes.value in
+    let kept = known.loop-i.invariant in
+    let plain : is_plain byte ≡ true = sym known.is_plain.ensures.value ∙ known.if-is_plain.is in
+    let next : body (drop start bytes) ≡ prepend (drop start (take (i + 1) bytes)) (body (drop (i + 1) bytes)) =
+        kept.2 ∙ ap (prepend (drop start (take i bytes))) (body-plain bytes i byte known.element-bytes.is plain)
+          ∙ prepend-prepend (drop start (take i bytes)) [ byte ] (body (drop (i + 1) bytes))
+          ∙ ap (λ front. prepend front (body (drop (i + 1) bytes)))
+              (sym (slice-next bytes start i byte kept.0 known.element-bytes.is)) in
+    ( omega only (kept.0, known.i-2.is)
+    , omega only (known.i-2.is, known.if-i-len.is, known.len.ensures.value)
+    , rw known.i-2.is next )
+
+pub parse-string-returns-then-i-len-clause-unnamed-2 {𝓁}
+    : needs.parse-string-returns-then-i-len-clause-unnamed-2-goal {𝓁}
+parse-string-returns-then-i-len-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let i = known.loop-i.i in
+    let ended = body-end bytes i (omega only (known.if-i-len-2.is, known.len-2.ensures.value)) in
+    ap checked
+      (known.chunks.invariant.2
+        ∙ ap (prepend known.chunks.out) (known.loop-i.invariant.2 ∙ ap (prepend (drop known.chunks.i (take i bytes))) ended))
+
+pub parse-string-returns-in-Err-clause-unnamed-2 {𝓁} : needs.parse-string-returns-in-Err-clause-unnamed-2-goal {𝓁}
+parse-string-returns-in-Err-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let i = known.loop-i.i in
+    let slash : get_elem? bytes i ≡ Some 92 = known.element-bytes.is ∙ ap Some known.if-byte-eq92.is in
+    let failed : escaped (drop (i + 1) bytes) ≡ None =
+        subst (λ r. Escapes (drop (i + 1) bytes) bytes known.borrow-extend_from_slice.new known.borrow-escape.new r)
+          known.in-Err.is known.escape.ensures.unnamed-2 in
+    ap checked
+      (known.chunks.invariant.2
+        ∙ ap (prepend known.chunks.out)
+            (known.loop-i.invariant.2
+              ∙ ap (prepend (drop known.chunks.i (take i bytes))) (body-escape bytes i slash ∙ failed)))
+
+pub parse-string-returns-else-byte-eq92-clause-unnamed-2 {𝓁}
+    : needs.parse-string-returns-else-byte-eq92-clause-unnamed-2-goal {𝓁}
+parse-string-returns-else-byte-eq92-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let i = known.loop-i.i in
+    let byte = known.element-bytes.value in
+    let other : is_plain byte ≡ false =
+        elim known.not-then-i-len.branch [
+          | inl way ↦ absurd (omega only (way.if-i-len.is, known.if-i-len-2.is, known.len.ensures.value, known.len-2.ensures.value))
+          | inr way ↦ grind (way.is_plain.ensures.value, way.if-is_plain.is, way.element-bytes.is, known.element-bytes.is)
+        ] in
+    let control = body-control bytes i byte known.element-bytes.is other known.if-byte-eq34.is known.if-byte-eq92.is in
+    ap checked
+      (known.chunks.invariant.2
+        ∙ ap (prepend known.chunks.out) (known.loop-i.invariant.2 ∙ ap (prepend (drop known.chunks.i (take i bytes))) control))
+
+pub parse-string-chunks-preserved {𝓁} : needs.parse-string-chunks-preserved-goal {𝓁}
+parse-string-chunks-preserved known =
+    let bytes = known.args.bytes.now in
+    let i = known.loop-i.i in
+    let out = known.chunks.out in
+    let slice = drop known.chunks.i (take i bytes) in
+    let end = known.in-Ok.field-0 in
+    let slash : get_elem? bytes i ≡ Some 92 = known.element-bytes.is ∙ ap Some known.if-byte-eq92.is in
+    let escaped_ = subst (λ r. Escapes (drop (i + 1) bytes) bytes known.borrow-extend_from_slice.new known.borrow-escape.new r)
+        known.in-Ok.is known.escape.ensures.unnamed-2 in
+    let within = known.escape.ensures.within end known.in-Ok.is in
+    let appended : known.borrow-extend_from_slice.new ≡ out ++ slice =
+        equal_appends known.extend_from_slice.ensures.value ∙ ap (λ s. out ++ s) known.index.ensures.value in
+    let whole : body (drop (known.args.at + 1) bytes) ≡ prepend known.borrow-escape.new (body (drop end bytes)) =
+        known.chunks.invariant.2
+          ∙ ap (prepend out) (known.loop-i.invariant.2 ∙ ap (prepend slice) (body-escape bytes i slash ∙ escaped_.2))
+          ∙ ap (prepend out) (prepend-prepend slice escaped_.0 (body (drop end bytes)))
+          ∙ prepend-prepend out (slice ++ escaped_.0) (body (drop end bytes))
+          ∙ ap (λ front. prepend front (body (drop end bytes)))
+              (sym (append_assoc out slice escaped_.0) ∙ ap (λ s. s ++ escaped_.0) (sym appended) ∙ sym escaped_.1) in
+    ( omega only (known.chunks.invariant.0, known.loop-i.invariant.0, within.0)
+    , within.1
+    , whole )
+
+pub parse-string-returns-clause-unnamed-2 {𝓁} : needs.parse-string-returns-clause-unnamed-2-goal {𝓁}
+parse-string-returns-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let i = known.loop-i.i in
+    let out = known.chunks.out in
+    let slice = drop known.chunks.i (take i bytes) in
+    let decoded = known.borrow-extend_from_slice.new in
+    let quote : get_elem? bytes i ≡ Some 34 = known.element-bytes.is ∙ ap Some known.if-byte-eq34.is in
+    let appended : decoded ≡ out ++ slice =
+        equal_appends known.extend_from_slice.ensures.value ∙ ap (λ s. out ++ s) known.index.ensures.value in
+    let whole : body (drop (known.args.at + 1) bytes) ≡ Some (decoded, drop known.i-2.result bytes) =
+        known.chunks.invariant.2
+          ∙ ap (prepend out) (known.loop-i.invariant.2 ∙ ap (prepend slice) (body-quote bytes i quote))
+          ∙ rw (known.i-2.is, append-nil slice, appended) refl in
+    elim known.match-from_utf8.branch [
+      | inl way ↦
+          let ok = subst
+              (λ r. elim r [ Ok text ↦ IsUtf8 decoded × (text ≡ decoded) | Err _ ↦ IsUtf8 decoded → ⊥ ])
+              way.in-Ok-from_utf8.is known.from_utf8.ensures.value in
+          rw way.value-2-is
+            (ap checked whole ∙ checked-utf8 decoded (drop known.i-2.result bytes) (test_in ok.0)
+              ∙ ap (λ text. Some (text, drop known.i-2.result bytes)) (sym ok.1))
+      | inr way ↦
+          let bad = subst
+              (λ r. elim r [ Ok text ↦ IsUtf8 decoded × (text ≡ decoded) | Err _ ↦ IsUtf8 decoded → ⊥ ])
+              way.in-Err-from_utf8.is known.from_utf8.ensures.value in
+          rw way.value-2-is
+            (ap checked whole ∙ checked-not decoded (drop known.i-2.result bytes) (not-utf8 decoded bad))
+    ]
+
+-- ---- numbers
+
+pub parse-whole_len-returns {𝓁} : needs.parse-whole_len-returns-goal {𝓁}
+parse-whole_len-returns known =
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    elim known.if-at-len.branch [
+      | inl way ↦ way.value-is ∙ sym (whole-end bytes at (omega only (way.if-at-len.is, known.len.ensures.value)))
+      | inr way ↦
+          let b = way.element-bytes.value in
+          let shape = whole-at bytes at b way.element-bytes.is in
+          elim way.if-bytes-eq48.branch [
+            | inl zero_ ↦
+                let is_zero : eqb b 48 ≡ true = grind (zero_.if-bytes-eq48.is) in
+                way.value-is ∙ zero_.value-is ∙ sym (shape ∙ cond-true (eqb b 48) _ _ is_zero)
+            | inr other ↦
+                let not_zero : eqb b 48 ≡ false = grind (other.if-bytes-eq48.is) in
+                elim other.if-is_digit.branch [
+                  | inl digit ↦
+                      let is_digit_ : is_digit b ≡ true = sym other.is_digit.ensures.value ∙ digit.if-is_digit.is in
+                      let count : digit.digits.result - at ≡ digits_len (drop at bytes) =
+                          omega only (digit.digits.ensures.value.0) in
+                      way.value-is ∙ other.value-is ∙ digit.value-is ∙ ap Some count
+                        ∙ sym (shape ∙ cond-false (eqb b 48) _ _ not_zero ∙ cond-true (is_digit b) _ _ is_digit_)
+                  | inr not_digit ↦
+                      let no_digit : is_digit b ≡ false = sym other.is_digit.ensures.value ∙ not_digit.if-is_digit.is in
+                      way.value-is ∙ other.value-is ∙ not_digit.value-is
+                        ∙ sym (shape ∙ cond-false (eqb b 48) _ _ not_zero ∙ cond-false (is_digit b) _ _ no_digit)
+                ]
+          ]
+    ]
+
+pub parse-fraction_len-returns {𝓁} : needs.parse-fraction_len-returns-goal {𝓁}
+parse-fraction_len-returns known =
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    let shape = fraction-at bytes at in
+    elim known.after-if-at-len.branch [
+      | inl way ↦
+          let point = starts-yes bytes at 46 (way.element-bytes.is ∙ ap Some way.if-bytes-eq46.is) in
+          let count : way.count.result ≡ digits_len (drop (at + 1) bytes) =
+              omega only (way.count.is, way.digits.ensures.value.0) in
+          let inner = shape ∙ cond-true (starts 46 (drop at bytes)) _ _ point in
+          elim way.if-count-eq0.branch [
+            | inl none ↦
+                let zero_ : eqb (digits_len (drop (at + 1) bytes)) 0 ≡ true = grind (none.if-count-eq0.is, count) in
+                way.value-is ∙ none.value-is ∙ sym (inner ∙ cond-true _ _ _ zero_)
+            | inr some ↦
+                let more : eqb (digits_len (drop (at + 1) bytes)) 0 ≡ false = grind (some.if-count-eq0.is, count) in
+                way.value-is ∙ some.value-is ∙ ap (λ n. Some (1 + n)) count ∙ sym (inner ∙ cond-false _ _ _ more)
+          ]
+      | inr way ↦
+          let no_point : starts 46 (drop at bytes) ≡ false =
+              elim way.not-then-at-len.branch [
+                | inl ended ↦ starts-end bytes at 46 (omega only (ended.if-at-len.is, known.len.ensures.value))
+                | inr other ↦ starts-other bytes at 46 other.element-bytes.value other.element-bytes.is other.if-bytes-eq46.is
+              ] in
+          way.value-is ∙ sym (shape ∙ cond-false (starts 46 (drop at bytes)) _ _ no_point)
+    ]
+
+pub parse-exponent_len-returns {𝓁} : needs.parse-exponent_len-returns-goal {𝓁}
+parse-exponent_len-returns known =
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    elim known.after-if-at-len.branch [
+      | inl way ↦
+          let b = way.element-bytes.value in
+          let mark : (starts 101 (drop at bytes) || starts 69 (drop at bytes)) ≡ true =
+              elim way.after-if-bytes-eq101.branch [
+                | inl lower ↦ rw (starts-yes bytes at 101 (way.element-bytes.is ∙ ap Some lower.if-bytes-eq101.is)) refl
+                | inr upper ↦
+                    rw (starts-other bytes at 101 b way.element-bytes.is upper.if-bytes-eq101.is,
+                        starts-yes bytes at 69 (way.element-bytes.is ∙ ap Some upper.if-bytes-eq69.is)) refl
+              ] in
+          let s = way.after-if-at-len-then-bytes-eq69.sign in
+          let sign : s ≡ cond (starts 43 (drop (at + 1) bytes) || starts 45 (drop (at + 1) bytes)) 1 0 =
+              elim way.after-if-at-len-then-bytes-eq69.branch [
+                | inl signed ↦
+                    let found = signed.element-bytes-2.is in
+                    elim signed.after-if-bytes-eq43.branch [
+                      | inl plus ↦
+                          signed.sign-is ∙ sym (rw (starts-yes bytes (at + 1) 43 (found ∙ ap Some plus.if-bytes-eq43.is)) refl)
+                      | inr minus ↦
+                          signed.sign-is
+                            ∙ sym (rw (starts-other bytes (at + 1) 43 signed.element-bytes-2.value found minus.if-bytes-eq43.is,
+                                starts-yes bytes (at + 1) 45 (found ∙ ap Some minus.if-bytes-eq45.is)) refl)
+                    ]
+                | inr unsigned ↦
+                    unsigned.sign-is ∙ sym (elim unsigned.not-then-at-len-then-bytes-eq69.branch [
+                      | inl ended ↦
+                          let past : length bytes ≤ at + 1 =
+                              omega only (ended.if-at-len-then-bytes-eq69.is, way.len-then-bytes-eq69.ensures.value) in
+                          rw (starts-end bytes (at + 1) 43 past, starts-end bytes (at + 1) 45 past) refl
+                      | inr other ↦
+                          rw (starts-other bytes (at + 1) 43 other.element-bytes-2.value other.element-bytes-2.is
+                                other.if-bytes-eq43.is,
+                              starts-other bytes (at + 1) 45 other.element-bytes-2.value other.element-bytes-2.is
+                                other.if-bytes-eq45.is) refl
+                    ])
+              ] in
+          let inner = exponent-at bytes at s sign ∙ cond-true _ _ _ mark in
+          let count : way.count.result ≡ digits_len (drop (at + 1 + s) bytes) =
+              omega only (way.count.is, way.digits.ensures.value.0) in
+          elim way.if-count-eq0.branch [
+            | inl none ↦
+                let zero_ : eqb (digits_len (drop (at + 1 + s) bytes)) 0 ≡ true = grind (none.if-count-eq0.is, count) in
+                way.value-is ∙ none.value-is ∙ sym (inner ∙ cond-true _ _ _ zero_)
+            | inr some ↦
+                let more : eqb (digits_len (drop (at + 1 + s) bytes)) 0 ≡ false = grind (some.if-count-eq0.is, count) in
+                way.value-is ∙ some.value-is ∙ ap (λ n. Some (1 + s + n)) count ∙ sym (inner ∙ cond-false _ _ _ more)
+          ]
+      | inr way ↦
+          let no_mark : (starts 101 (drop at bytes) || starts 69 (drop at bytes)) ≡ false =
+              elim way.not-then-at-len.branch [
+                | inl ended ↦
+                    let past : length bytes ≤ at = omega only (ended.if-at-len.is, known.len.ensures.value) in
+                    rw (starts-end bytes at 101 past, starts-end bytes at 69 past) refl
+                | inr other ↦
+                    rw (starts-other bytes at 101 other.element-bytes.value other.element-bytes.is other.if-bytes-eq101.is,
+                        starts-other bytes at 69 other.element-bytes.value other.element-bytes.is other.if-bytes-eq69.is) refl
+              ] in
+          let s = cond (starts 43 (drop (at + 1) bytes) || starts 45 (drop (at + 1) bytes)) 1 0 in
+          way.value-is ∙ sym (exponent-at bytes at s refl ∙ cond-false _ _ _ no_mark)
+    ]
+
+pub parse-integer-returns-in-Err-2 {𝓁} : needs.parse-integer-returns-in-Err-2-goal {𝓁}
+parse-integer-returns-in-Err-2 known =
+    let digits = known.args.digits.now in
+    let bad = subst
+        (λ r. elim r [ Ok text ↦ IsUtf8 digits × (text.now ≡ digits) | Err _ ↦ IsUtf8 digits → ⊥ ])
+        known.in-Err-from_utf8.is known.from_utf8.ensures.value in
+    absurd (bad (digits-utf8 digits known.requires.1))
+
+pub parse-integer-returns-in-Err {𝓁} : needs.parse-integer-returns-in-Err-goal {𝓁}
+parse-integer-returns-in-Err known =
+    let digits = known.args.digits.now in
+    let ok = subst
+        (λ r. elim r [ Ok text ↦ IsUtf8 digits × (text.now ≡ digits) | Err _ ↦ IsUtf8 digits → ⊥ ])
+        known.in-Ok.is known.from_utf8.ensures.value in
+    let parses = subst (λ text. ParsesNatural most_u64 text known.parse.result) ok.1 known.parse.ensures.value in
+    let big = subst (λ r. elim r [ Ok n ↦ n ≡ value_after 0 digits | Err _ ↦ most_u64 < value_after 0 digits ])
+        known.in-Err.is (reads-numeral most_u64 digits known.parse.result known.requires.0 known.requires.1 parses) in
+    let too_big : leb (value_after 0 digits) most_u64 ≡ false = grind (big) in
+    sym (cond-false _ _ None too_big)
+
+pub parse-integer-returns {𝓁} : needs.parse-integer-returns-goal {𝓁}
+parse-integer-returns known =
+    let digits = known.args.digits.now in
+    let n = known.in-Ok-parse.field-0 in
+    let ok = subst
+        (λ r. elim r [ Ok text ↦ IsUtf8 digits × (text.now ≡ digits) | Err _ ↦ IsUtf8 digits → ⊥ ])
+        known.in-Ok.is known.from_utf8.ensures.value in
+    let parses = subst (λ text. ParsesNatural most_u64 text known.parse.result) ok.1 known.parse.ensures.value in
+    let same : n ≡ value_after 0 digits =
+        subst (λ r. elim r [ Ok m ↦ m ≡ value_after 0 digits | Err _ ↦ most_u64 < value_after 0 digits ])
+          known.in-Ok-parse.is (reads-numeral most_u64 digits known.parse.result known.requires.0 known.requires.1 parses) in
+    let fits : leb (value_after 0 digits) most_u64 ≡ true = grind (same, known.ranges-n.n) in
+    let twin_is : integer digits known.args.negative ≡ signed known.args.negative n =
+        cond-true _ _ None fits ∙ ap (signed known.args.negative) (sym same) in
+    elim known.if-not-negative.branch [
+      | inl way ↦
+          let twin_false : integer digits known.args.negative ≡ signed false n =
+              twin_is ∙ ap (λ b. signed b n) way.if-not-negative.is in
+          elim way.if-n.branch [
+            | inl small ↦
+                let in_range : leb n most_i64 ≡ true = grind (small.if-n.is) in
+                way.value-is ∙ small.value-is
+                  ∙ sym (twin_false ∙ cond-true _ _ None in_range)
+            | inr large ↦
+                let out_of_range : leb n most_i64 ≡ false = grind (large.if-n.is) in
+                way.value-is ∙ large.value-is
+                  ∙ sym (twin_false ∙ cond-false _ _ None out_of_range)
+          ]
+      | inr way ↦
+          let twin_true : integer digits known.args.negative ≡ signed true n =
+              twin_is ∙ ap (λ b. signed b n) way.if-not-negative.is in
+          elim way.if-n-eq0.branch [
+            | inl zero_ ↦
+                way.value-is ∙ zero_.value-is
+                  ∙ sym (twin_true ∙ ap (signed true) zero_.if-n-eq0.is)
+            | inr more ↦
+                let shape : n ≡ suc (n - 1) = omega only (more.if-n-eq0.is) in
+                let twin_suc : integer digits known.args.negative ≡ signed true (suc (n - 1)) =
+                    twin_true ∙ ap (signed true) shape in
+                elim more.if-n-else-n-eq0.branch [
+                  | inl small ↦
+                      let in_range : leb (n - 1) most_i64 ≡ true = grind (small.if-n-else-n-eq0.is) in
+                      way.value-is ∙ more.value-is ∙ small.value-is
+                        ∙ ap Some (neg-step (n - 1)) ∙ sym (twin_suc ∙ cond-true _ _ None in_range)
+                  | inr large ↦
+                      let out_of_range : leb (n - 1) most_i64 ≡ false = grind (large.if-n-else-n-eq0.is) in
+                      way.value-is ∙ more.value-is ∙ large.value-is
+                        ∙ sym (twin_suc ∙ cond-false _ _ None out_of_range)
+                ]
+          ]
+    ]
+
+pub parse-numeral-integer-requires {𝓁} : needs.parse-numeral-integer-requires-goal {𝓁}
+parse-numeral-integer-requires known =
+    let bytes = known.args.bytes.now in
+    let start = known.args.at + known.args.sign in
+    rw (known.index.ensures.value, slice-take bytes start known.args.whole) known.requires.1
+
+pub parse-numeral-returns-in-Some-clause-unnamed-2 {𝓁}
+    : needs.parse-numeral-returns-in-Some-clause-unnamed-2-goal {𝓁}
+parse-numeral-returns-in-Some-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    let negative = known.args.negative in
+    let digits = take known.args.whole (drop (at + known.args.sign) bytes) in
+    let whole_only : eqb (known.args.fraction + known.args.exponent) 0 ≡ true = grind (known.if-fraction-eq0.is) in
+    let same_digits : known.index.result.now ≡ digits =
+        known.index.ensures.value ∙ slice-take bytes (at + known.args.sign) known.args.whole in
+    let n_is : integer digits negative ≡ Some known.in-Some.field-0 =
+        rw (← same_digits) (sym known.integer.ensures.value ∙ known.in-Some.is) in
+    read-number-at bytes at negative known.args.sign known.args.whole known.args.fraction known.args.exponent
+      known.end.result known.end.is
+      ∙ rw (whole_only, n_is) refl
+
+pub parse-numeral-returns-clause-unnamed-2 {𝓁} : needs.parse-numeral-returns-clause-unnamed-2-goal {𝓁}
+parse-numeral-returns-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    let negative = known.args.negative in
+    let end = known.end.result in
+    let numeral = drop at (take end bytes) in
+    let digits = take known.args.whole (drop (at + known.args.sign) bytes) in
+    let parts = cond (eqb (known.args.fraction + known.args.exponent) 0) (Some digits) None in
+    let shape = read-number-at bytes at negative known.args.sign known.args.whole known.args.fraction known.args.exponent
+        end known.end.is in
+    let floating : numeral_value negative parts numeral ≡ float_value numeral =
+        elim known.if-fraction-eq0.branch [
+          | inl way ↦
+              let whole_only : eqb (known.args.fraction + known.args.exponent) 0 ≡ true = grind (way.if-fraction-eq0.is) in
+              let same_digits : way.index.result.now ≡ digits =
+                  way.index.ensures.value ∙ slice-take bytes (at + known.args.sign) known.args.whole in
+              let none : integer digits negative ≡ None =
+                  rw (← same_digits) (sym way.integer.ensures.value ∙ way.in-None.is) in
+              rw (whole_only, none) refl
+          | inr way ↦
+              let more : eqb (known.args.fraction + known.args.exponent) 0 ≡ false = grind (way.if-fraction-eq0.is) in
+              rw more refl
+        ] in
+    let text_is : known.index-2.result.now ≡ numeral = known.index-2.ensures.value in
+    elim known.match-from_utf8.branch [
+      | inl way ↦
+          let ok = subst
+              (λ r. elim r [ Ok text ↦ IsUtf8 known.index-2.result.now × (text.now ≡ known.index-2.result.now)
+                           | Err _ ↦ IsUtf8 known.index-2.result.now → ⊥ ])
+              way.in-Ok.is known.from_utf8.ensures.value in
+          let utf8 : is_utf8 numeral ≡ true = rw (← text_is) (test_in ok.0) in
+          let parses : ParsesFloat binary64 numeral way.parse.result =
+              subst (λ text. ParsesFloat binary64 text way.parse.result) (ok.1 ∙ text_is) way.parse.ensures.value in
+          let read = parsed-float numeral way.parse.result parses in
+          elim way.match-parse.branch [
+            | inl good ↦
+                let found = subst (λ r. elim r [ Ok x ↦ float_of binary64 numeral ≡ Some x | Err _ ↦ float_of binary64 numeral ≡ None ])
+                    good.in-Ok-parse.is read in
+                rw (way.value-is, good.value-is)
+                  (shape ∙ rw (floating, float-ok numeral good.in-Ok-parse.field-0 utf8 found) refl)
+            | inr bad ↦
+                let missing = subst (λ r. elim r [ Ok x ↦ float_of binary64 numeral ≡ Some x | Err _ ↦ float_of binary64 numeral ≡ None ])
+                    bad.in-Err.is read in
+                rw (way.value-is, bad.value-is) (shape ∙ rw (floating, float-none numeral missing) refl)
+          ]
+      | inr way ↦
+          let bad = subst
+              (λ r. elim r [ Ok text ↦ IsUtf8 known.index-2.result.now × (text.now ≡ known.index-2.result.now)
+                           | Err _ ↦ IsUtf8 known.index-2.result.now → ⊥ ])
+              way.in-Err-from_utf8.is known.from_utf8.ensures.value in
+          let other : is_utf8 numeral ≡ false = rw (← text_is) (not-utf8 known.index-2.result.now bad) in
+          rw way.value-is (shape ∙ rw (floating, float-not-utf8 numeral other) refl)
+    ]
+
+pub parse-number-prove {𝓁} : needs.parse-number-prove-goal {𝓁}
+parse-number-prove known =
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    elim known.after-if-at-len.branch [
+      | inl way ↦ way.negative-is ∙ sym (starts-yes bytes at 45 (way.element-bytes.is ∙ ap Some way.if-bytes-eq45.is))
+      | inr way ↦
+          way.negative-is ∙ sym (elim way.not-then-at-len.branch [
+            | inl ended ↦ starts-end bytes at 45 (omega only (ended.if-at-len.is, known.len.ensures.value))
+            | inr other ↦ starts-other bytes at 45 other.element-bytes.value other.element-bytes.is other.if-bytes-eq45.is
+          ])
+    ]
+
+pub parse-number-returns-in-None-clause-unnamed-2 {𝓁} : needs.parse-number-returns-in-None-clause-unnamed-2-goal {𝓁}
+parse-number-returns-in-None-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    let s = known.if-negative.sign in
+    ap (number_parts (drop at bytes)) (sym known.prove-2)
+      ∙ parts-none bytes at s (sym known.whole_len.ensures.value ∙ known.in-None.is)
+
+pub parse-number-returns-in-None-2-clause-unnamed-2 {𝓁}
+    : needs.parse-number-returns-in-None-2-clause-unnamed-2-goal {𝓁}
+parse-number-returns-in-None-2-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    let s = known.if-negative.sign in
+    let w = known.in-Some.field-0 in
+    ap (number_parts (drop at bytes)) (sym known.prove-2)
+      ∙ parts-some bytes at s w (sym known.whole_len.ensures.value ∙ known.in-Some.is)
+      ∙ fraction-none bytes at s w (sym known.fraction_len.ensures.value ∙ known.in-None-fraction_len.is)
+
+pub parse-number-returns-in-None-3-clause-unnamed-2 {𝓁}
+    : needs.parse-number-returns-in-None-3-clause-unnamed-2-goal {𝓁}
+parse-number-returns-in-None-3-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    let s = known.if-negative.sign in
+    let w = known.in-Some.field-0 in
+    let f = known.in-Some-fraction_len.field-0 in
+    ap (number_parts (drop at bytes)) (sym known.prove-2)
+      ∙ parts-some bytes at s w (sym known.whole_len.ensures.value ∙ known.in-Some.is)
+      ∙ fraction-some bytes at s w f (sym known.fraction_len.ensures.value ∙ known.in-Some-fraction_len.is)
+      ∙ exponent-none bytes at s w f (sym known.exponent_len.ensures.value ∙ known.in-None-exponent_len.is)
+
+pub parse-number-numeral-requires {𝓁} : needs.parse-number-numeral-requires-goal {𝓁}
+parse-number-numeral-requires known =
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    let s = known.if-negative.sign in
+    let w = known.in-Some.field-0 in
+    ( known.exponent_len.ensures.fits known.in-Some-exponent_len.field-0 known.in-Some-exponent_len.is
+    , whole-numeral (drop (at + s) bytes) w (sym known.whole_len.ensures.value ∙ known.in-Some.is) )
+
+pub parse-number-returns-clause-unnamed-2 {𝓁} : needs.parse-number-returns-clause-unnamed-2-goal {𝓁}
+parse-number-returns-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    let s = known.if-negative.sign in
+    let w = known.in-Some.field-0 in
+    let f = known.in-Some-fraction_len.field-0 in
+    let e = known.in-Some-exponent_len.field-0 in
+    ap (number_parts (drop at bytes)) (sym known.prove-2)
+      ∙ parts-some bytes at s w (sym known.whole_len.ensures.value ∙ known.in-Some.is)
+      ∙ fraction-some bytes at s w f (sym known.fraction_len.ensures.value ∙ known.in-Some-fraction_len.is)
+      ∙ exponent-some bytes at s w f e (sym known.exponent_len.ensures.value ∙ known.in-Some-exponent_len.is)
+      ∙ ap (λ n. read_number (drop at bytes) n s w f e) (sym known.prove)
+      ∙ known.numeral.ensures.unnamed-2
+
+-- ---- array
+
+pub parse-array-returns-then-bytes-eq93-clause-unnamed-2 {𝓁}
+    : needs.parse-array-returns-then-bytes-eq93-clause-unnamed-2-goal {𝓁}
+parse-array-returns-then-bytes-eq93-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let depth = known.args.depth in
+    let i = known.skip_whitespace-i.result in
+    let inside : skip_space (drop (known.args.at + 1) bytes) ≡ drop i bytes = sym known.skip_whitespace-i.ensures.skips in
+    let close = starts-yes bytes i 93 (known.element-bytes.is ∙ ap Some known.if-bytes-eq93.is) in
+    ap (λ n. array n (drop (known.args.at + 1) bytes)) (nested-at depth known.if-depth-ge128.is)
+      ∙ rw (inside, close, drop-drop 1 i bytes, known.new-items.ensures.value) refl
+
+pub parse-array-items-init {𝓁} : needs.parse-array-items-init-goal {𝓁}
+parse-array-items-init known =
+    let bytes = known.args.bytes.now in
+    let depth = known.args.depth in
+    let i = known.skip_whitespace-i.result in
+    let inside : skip_space (drop (known.args.at + 1) bytes) ≡ drop i bytes = sym known.skip_whitespace-i.ensures.skips in
+    let open_ : starts 93 (drop i bytes) ≡ false =
+        elim known.not-then-i-len.branch [
+          | inl ended ↦ starts-end bytes i 93 (omega only (ended.if-i-len.is, known.len.ensures.value))
+          | inr other ↦ starts-other bytes i 93 other.element-bytes.value other.element-bytes.is other.if-bytes-eq93.is
+        ] in
+    ( known.skip_whitespace-i.ensures.within.0
+    , known.skip_whitespace-i.ensures.within.1
+    , ( suc (length (drop i bytes))
+      , rw (length-drop i bytes) (omega)
+      , ap (λ n. array n (drop (known.args.at + 1) bytes)) (nested-at depth known.if-depth-ge128.is)
+          ∙ rw (inside, open_, known.new-items.ensures.value) refl ) )
+
+pub parse-array-items-preserved {𝓁} : needs.parse-array-items-preserved-goal {𝓁}
+parse-array-items-preserved known =
+    let bytes = known.args.bytes.now in
+    let depth = known.args.depth in
+    let element = value (128 - (depth + 1)) in
+    let kept = known.items.invariant in
+    let i0 = known.items.i in
+    let i1 = known.skip_whitespace-i-2.result in
+    let i2 = known.skip_whitespace-i-in-Ok.result in
+    let item = known.in-Ok.field-0.0 in
+    let end = known.in-Ok.field-0.1 in
+    let done = known.items.items in
+    let read : element (drop i1 bytes) ≡ Some (item, drop end bytes) =
+        subst (λ r. value (128 - (depth + 1)) (drop i1 bytes) ≡ outcome bytes r) known.in-Ok.is known.value.ensures.unnamed-2 in
+    let within = subst (λ r. Within bytes i1 r) known.in-Ok.is known.value.ensures.within in
+    let step = array-step element bytes i0 i1 i2 end kept.2.0 done item (array (nested (128 - depth)) (drop (known.args.at + 1) bytes))
+        kept.2.2 kept.2.1 known.skip_whitespace-i-2.ensures.skips read known.skip_whitespace-i-in-Ok.ensures.skips in
+    let comma = starts-yes bytes i2 44 (known.element-bytes.is ∙ ap Some known.if-bytes-eq44.is) in
+    let lengths = known.len-2.ensures.value in
+    ( omega only (kept.0, known.skip_whitespace-i-2.ensures.within.0, within.0, known.skip_whitespace-i-in-Ok.ensures.within.0, known.i.is)
+    , omega only (known.i.is, known.if-i-len-2.is, lengths)
+    , ( kept.2.0 - 1
+      , omega only (kept.2.1, known.skip_whitespace-i-2.ensures.within.0, within.0,
+          known.skip_whitespace-i-in-Ok.ensures.within.0, known.i.is, known.if-i-len-2.is, lengths)
+      , rw (known.i.is, known.push.ensures.value)
+          (step ∙ next-comma element (kept.2.0 - 1) (drop i2 bytes) (done ++ [ item ]) comma
+            ∙ ap (λ t. items element (kept.2.0 - 1) t (done ++ [ item ])) (drop-drop 1 i2 bytes)) ) )
+
+pub parse-array-returns-then-bytes-eq93-2-clause-unnamed-2 {𝓁}
+    : needs.parse-array-returns-then-bytes-eq93-2-clause-unnamed-2-goal {𝓁}
+parse-array-returns-then-bytes-eq93-2-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let depth = known.args.depth in
+    let element = value (128 - (depth + 1)) in
+    let kept = known.items.invariant in
+    let i1 = known.skip_whitespace-i-2.result in
+    let i2 = known.skip_whitespace-i-in-Ok.result in
+    let item = known.in-Ok.field-0.0 in
+    let end = known.in-Ok.field-0.1 in
+    let done = known.items.items in
+    let read : element (drop i1 bytes) ≡ Some (item, drop end bytes) =
+        subst (λ r. value (128 - (depth + 1)) (drop i1 bytes) ≡ outcome bytes r) known.in-Ok.is known.value.ensures.unnamed-2 in
+    let step = array-step element bytes known.items.i i1 i2 end kept.2.0 done item
+        (array (nested (128 - depth)) (drop (known.args.at + 1) bytes))
+        kept.2.2 kept.2.1 known.skip_whitespace-i-2.ensures.skips read known.skip_whitespace-i-in-Ok.ensures.skips in
+    let no_comma : starts 44 (drop i2 bytes) ≡ false =
+        elim known.not-then-i-len-2.branch [
+          | inl ended ↦ starts-end bytes i2 44 (omega only (ended.if-i-len-2.is, known.len-2.ensures.value))
+          | inr other ↦ starts-other bytes i2 44 other.element-bytes.value other.element-bytes.is other.if-bytes-eq44.is
+        ] in
+    let close = starts-yes bytes i2 93 (known.element-bytes.is ∙ ap Some known.if-bytes-eq93-then-i-len.is) in
+    rw known.push.ensures.value
+      (step ∙ next-close element (kept.2.0 - 1) (drop i2 bytes) (done ++ [ item ]) no_comma close
+        ∙ ap (λ t. Some (Array (as_items (done ++ [ item ])), t)) (drop-drop 1 i2 bytes))
+
+pub parse-array-returns-else-i-len-clause-unnamed-2 {𝓁}
+    : needs.parse-array-returns-else-i-len-clause-unnamed-2-goal {𝓁}
+parse-array-returns-else-i-len-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let depth = known.args.depth in
+    let element = value (128 - (depth + 1)) in
+    let kept = known.items.invariant in
+    let i1 = known.skip_whitespace-i-2.result in
+    let i2 = known.skip_whitespace-i-in-Ok.result in
+    let item = known.in-Ok.field-0.0 in
+    let end = known.in-Ok.field-0.1 in
+    let done = known.items.items in
+    let read : element (drop i1 bytes) ≡ Some (item, drop end bytes) =
+        subst (λ r. value (128 - (depth + 1)) (drop i1 bytes) ≡ outcome bytes r) known.in-Ok.is known.value.ensures.unnamed-2 in
+    let step = array-step element bytes known.items.i i1 i2 end kept.2.0 done item
+        (array (nested (128 - depth)) (drop (known.args.at + 1) bytes))
+        kept.2.2 kept.2.1 known.skip_whitespace-i-2.ensures.skips read known.skip_whitespace-i-in-Ok.ensures.skips in
+    let no_comma : starts 44 (drop i2 bytes) ≡ false =
+        elim known.not-then-i-len-2.branch [
+          | inl ended ↦ starts-end bytes i2 44 (omega only (ended.if-i-len-2.is, known.len-2.ensures.value))
+          | inr other ↦ starts-other bytes i2 44 other.element-bytes.value other.element-bytes.is other.if-bytes-eq44.is
+        ] in
+    let no_close : starts 93 (drop i2 bytes) ≡ false =
+        elim known.not-then-i-len-else-i-len.branch [
+          | inl ended ↦ starts-end bytes i2 93 (omega only (ended.if-i-len-else-i-len.is, known.len-else-i-len.ensures.value))
+          | inr other ↦ starts-other bytes i2 93 other.element-bytes.value other.element-bytes.is other.if-bytes-eq93-then-i-len.is
+        ] in
+    step ∙ next-other element (kept.2.0 - 1) (drop i2 bytes) (done ++ [ item ]) no_comma no_close
+
+-- ---- object
+
+pub parse-object-returns-then-bytes-eq125-clause-unnamed-2 {𝓁}
+    : needs.parse-object-returns-then-bytes-eq125-clause-unnamed-2-goal {𝓁}
+parse-object-returns-then-bytes-eq125-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let depth = known.args.depth in
+    let i = known.skip_whitespace-i.result in
+    let inside : skip_space (drop (known.args.at + 1) bytes) ≡ drop i bytes = sym known.skip_whitespace-i.ensures.skips in
+    let close = starts-yes bytes i 125 (known.element-bytes.is ∙ ap Some known.if-bytes-eq125.is) in
+    ap (λ n. object n (drop (known.args.at + 1) bytes)) (nested-at depth known.if-depth-ge128.is)
+      ∙ rw (inside, close, drop-drop 1 i bytes, known.new-fields.ensures.value) refl
+
+pub parse-object-fields-init {𝓁} : needs.parse-object-fields-init-goal {𝓁}
+parse-object-fields-init known =
+    let bytes = known.args.bytes.now in
+    let depth = known.args.depth in
+    let i = known.skip_whitespace-i.result in
+    let inside : skip_space (drop (known.args.at + 1) bytes) ≡ drop i bytes = sym known.skip_whitespace-i.ensures.skips in
+    let open_ : starts 125 (drop i bytes) ≡ false =
+        elim known.not-then-i-len.branch [
+          | inl ended ↦ starts-end bytes i 125 (omega only (ended.if-i-len.is, known.len.ensures.value))
+          | inr other ↦ starts-other bytes i 125 other.element-bytes.value other.element-bytes.is other.if-bytes-eq125.is
+        ] in
+    ( known.skip_whitespace-i.ensures.within.0
+    , known.skip_whitespace-i.ensures.within.1
+    , ( suc (length (drop i bytes))
+      , rw (length-drop i bytes) (omega)
+      , ap (λ n. object n (drop (known.args.at + 1) bytes)) (nested-at depth known.if-depth-ge128.is)
+          ∙ rw (inside, open_, known.new-fields.ensures.value) refl ) )
+
+pub parse-object-returns-then-bytes-ne34-clause-unnamed-2 {𝓁}
+    : needs.parse-object-returns-then-bytes-ne34-clause-unnamed-2-goal {𝓁}
+parse-object-returns-then-bytes-ne34-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let element = value (128 - (known.args.depth + 1)) in
+    let kept = known.fields.invariant in
+    let i1 = known.skip_whitespace-i-2.result in
+    let other_ : starts 34 (drop i1 bytes) ≡ false =
+        elim known.after-if-i-len-3.branch [
+          | inl ended ↦ starts-end bytes i1 34 (omega only (ended.if-i-len-2.is, known.len-2.ensures.value))
+          | inr other ↦ starts-other bytes i1 34 other.element-bytes.value other.element-bytes.is other.if-bytes-ne34.is
+        ] in
+    fields-enter element bytes known.fields.i i1 kept.2.0 known.fields.fields
+        (object (nested (128 - known.args.depth)) (drop (known.args.at + 1) bytes))
+        kept.2.2 kept.2.1 known.skip_whitespace-i-2.ensures.skips
+      ∙ name-not element (kept.2.0 - 1) bytes i1 known.fields.fields other_
+
+pub parse-object-string-requires {𝓁} : needs.parse-object-string-requires-goal {𝓁}
+parse-object-string-requires known =
+    let bytes = known.args.bytes.now in
+    let i1 = known.skip_whitespace-i-2.result in
+    ( omega only (known.if-i-len-2.is, known.len-2.ensures.value)
+    , starts-yes bytes i1 34 (known.element-bytes.is ∙ ap Some known.if-bytes-ne34.is) )
+
+pub parse-object-returns-in-Err-2-clause-unnamed-2 {𝓁}
+    : needs.parse-object-returns-in-Err-2-clause-unnamed-2-goal {𝓁}
+parse-object-returns-in-Err-2-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let element = value (128 - (known.args.depth + 1)) in
+    let kept = known.fields.invariant in
+    let i1 = known.skip_whitespace-i-2.result in
+    let quote = starts-yes bytes i1 34 (known.element-bytes.is ∙ ap Some known.if-bytes-ne34.is) in
+    let none : string (drop (i1 + 1) bytes) ≡ None =
+        subst (λ r. string (drop (i1 + 1) bytes) ≡ outcome bytes r) known.in-Err-string.is known.string.ensures.unnamed-2 in
+    fields-enter element bytes known.fields.i i1 kept.2.0 known.fields.fields
+        (object (nested (128 - known.args.depth)) (drop (known.args.at + 1) bytes))
+        kept.2.2 kept.2.1 known.skip_whitespace-i-2.ensures.skips
+      ∙ name-none element (kept.2.0 - 1) bytes i1 known.fields.fields quote none
+
+pub parse-object-returns-then-bytes-ne58-clause-unnamed-2 {𝓁}
+    : needs.parse-object-returns-then-bytes-ne58-clause-unnamed-2-goal {𝓁}
+parse-object-returns-then-bytes-ne58-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let element = value (128 - (known.args.depth + 1)) in
+    let kept = known.fields.invariant in
+    let i1 = known.skip_whitespace-i-2.result in
+    let i2 = known.skip_whitespace-i-in-Ok.result in
+    let key = known.in-Ok.field-0.0 in
+    let e1 = known.in-Ok.field-0.1 in
+    let quote = starts-yes bytes i1 34 (known.element-bytes.is ∙ ap Some known.if-bytes-ne34.is) in
+    let found : string (drop (i1 + 1) bytes) ≡ Some (key, drop e1 bytes) =
+        subst (λ r. string (drop (i1 + 1) bytes) ≡ outcome bytes r) known.in-Ok.is known.string.ensures.unnamed-2 in
+    let other_ : starts 58 (drop i2 bytes) ≡ false =
+        elim known.after-if-i-len-in-Ok-2.branch [
+          | inl ended ↦ starts-end bytes i2 58 (omega only (ended.if-i-len-in-Ok.is, known.len-in-Ok.ensures.value))
+          | inr other ↦ starts-other bytes i2 58 other.element-bytes-2.value other.element-bytes-2.is other.if-bytes-ne58.is
+        ] in
+    fields-enter element bytes known.fields.i i1 kept.2.0 known.fields.fields
+        (object (nested (128 - known.args.depth)) (drop (known.args.at + 1) bytes))
+        kept.2.2 kept.2.1 known.skip_whitespace-i-2.ensures.skips
+      ∙ name-some element (kept.2.0 - 1) bytes i1 e1 key known.fields.fields quote found
+      ∙ key-not element (kept.2.0 - 1) bytes e1 i2 key known.fields.fields known.skip_whitespace-i-in-Ok.ensures.skips other_
+
+pub parse-object-returns-in-Err-clause-unnamed-2 {𝓁}
+    : needs.parse-object-returns-in-Err-clause-unnamed-2-goal {𝓁}
+parse-object-returns-in-Err-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let depth = known.args.depth in
+    let element = value (128 - (depth + 1)) in
+    let kept = known.fields.invariant in
+    let i1 = known.skip_whitespace-i-2.result in
+    let i2 = known.skip_whitespace-i-in-Ok.result in
+    let i3 = known.skip_whitespace-i-in-Ok-2.result in
+    let key = known.in-Ok.field-0.0 in
+    let e1 = known.in-Ok.field-0.1 in
+    let quote = starts-yes bytes i1 34 (known.element-bytes.is ∙ ap Some known.if-bytes-ne34.is) in
+    let found : string (drop (i1 + 1) bytes) ≡ Some (key, drop e1 bytes) =
+        subst (λ r. string (drop (i1 + 1) bytes) ≡ outcome bytes r) known.in-Ok.is known.string.ensures.unnamed-2 in
+    let colon = starts-yes bytes i2 58 (known.element-bytes-2.is ∙ ap Some known.if-bytes-ne58.is) in
+    let none : element (drop i3 bytes) ≡ None =
+        subst (λ r. value (128 - (depth + 1)) (drop i3 bytes) ≡ outcome bytes r) known.in-Err.is known.value.ensures.unnamed-2 in
+    fields-enter element bytes known.fields.i i1 kept.2.0 known.fields.fields
+        (object (nested (128 - depth)) (drop (known.args.at + 1) bytes))
+        kept.2.2 kept.2.1 known.skip_whitespace-i-2.ensures.skips
+      ∙ name-some element (kept.2.0 - 1) bytes i1 e1 key known.fields.fields quote found
+      ∙ key-none element (kept.2.0 - 1) bytes e1 i2 i3 key known.fields.fields known.skip_whitespace-i-in-Ok.ensures.skips
+          colon known.skip_whitespace-i-in-Ok-2.ensures.skips none
+
+pub parse-object-returns-then-bytes-eq125-2-clause-unnamed-2 {𝓁}
+    : needs.parse-object-returns-then-bytes-eq125-2-clause-unnamed-2-goal {𝓁}
+parse-object-returns-then-bytes-eq125-2-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let depth = known.args.depth in
+    let element = value (128 - (depth + 1)) in
+    let kept = known.fields.invariant in
+    let i1 = known.skip_whitespace-i-2.result in
+    let i2 = known.skip_whitespace-i-in-Ok.result in
+    let i3 = known.skip_whitespace-i-in-Ok-2.result in
+    let i4 = known.skip_whitespace-i-in-Ok-3.result in
+    let key = known.in-Ok.field-0.0 in
+    let item = known.in-Ok-value.field-0.0 in
+    let done = known.fields.fields in
+    let quote = starts-yes bytes i1 34 (known.element-bytes.is ∙ ap Some known.if-bytes-ne34.is) in
+    let found : string (drop (i1 + 1) bytes) ≡ Some (key, drop known.in-Ok.field-0.1 bytes) =
+        subst (λ r. string (drop (i1 + 1) bytes) ≡ outcome bytes r) known.in-Ok.is known.string.ensures.unnamed-2 in
+    let colon = starts-yes bytes i2 58 (known.element-bytes-2.is ∙ ap Some known.if-bytes-ne58.is) in
+    let read : element (drop i3 bytes) ≡ Some (item, drop known.in-Ok-value.field-0.1 bytes) =
+        subst (λ r. value (128 - (depth + 1)) (drop i3 bytes) ≡ outcome bytes r) known.in-Ok-value.is known.value.ensures.unnamed-2 in
+    let chain = field-chain element bytes known.fields.i i1 known.in-Ok.field-0.1 i2 i3 known.in-Ok-value.field-0.1 i4
+        kept.2.0 key item done (object (nested (128 - depth)) (drop (known.args.at + 1) bytes))
+        kept.2.2 kept.2.1 known.skip_whitespace-i-2.ensures.skips quote found known.skip_whitespace-i-in-Ok.ensures.skips colon
+        known.skip_whitespace-i-in-Ok-2.ensures.skips read known.skip_whitespace-i-in-Ok-3.ensures.skips in
+    let no_comma : starts 44 (drop i4 bytes) ≡ false =
+        elim known.not-then-i-len-3.branch [
+          | inl ended ↦ starts-end bytes i4 44 (omega only (ended.if-i-len-3.is, known.len-3.ensures.value))
+          | inr other ↦ starts-other bytes i4 44 other.element-bytes-3.value other.element-bytes-3.is other.if-bytes-eq44.is
+        ] in
+    let close = starts-yes bytes i4 125 (known.element-bytes-3.is ∙ ap Some known.if-bytes-eq125-then-i-len.is) in
+    rw known.push.ensures.value
+      (chain ∙ fields-close element (kept.2.0 - 1) (drop i4 bytes) (done ++ [ (key, item) ]) no_comma close
+        ∙ ap (λ t. Some (Object (as_fields (done ++ [ (key, item) ])), t)) (drop-drop 1 i4 bytes))
+
+pub parse-object-returns-else-i-len-clause-unnamed-2 {𝓁}
+    : needs.parse-object-returns-else-i-len-clause-unnamed-2-goal {𝓁}
+parse-object-returns-else-i-len-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let depth = known.args.depth in
+    let element = value (128 - (depth + 1)) in
+    let kept = known.fields.invariant in
+    let i1 = known.skip_whitespace-i-2.result in
+    let i2 = known.skip_whitespace-i-in-Ok.result in
+    let i3 = known.skip_whitespace-i-in-Ok-2.result in
+    let i4 = known.skip_whitespace-i-in-Ok-3.result in
+    let key = known.in-Ok.field-0.0 in
+    let item = known.in-Ok-value.field-0.0 in
+    let done = known.fields.fields in
+    let quote = starts-yes bytes i1 34 (known.element-bytes.is ∙ ap Some known.if-bytes-ne34.is) in
+    let found : string (drop (i1 + 1) bytes) ≡ Some (key, drop known.in-Ok.field-0.1 bytes) =
+        subst (λ r. string (drop (i1 + 1) bytes) ≡ outcome bytes r) known.in-Ok.is known.string.ensures.unnamed-2 in
+    let colon = starts-yes bytes i2 58 (known.element-bytes-2.is ∙ ap Some known.if-bytes-ne58.is) in
+    let read : element (drop i3 bytes) ≡ Some (item, drop known.in-Ok-value.field-0.1 bytes) =
+        subst (λ r. value (128 - (depth + 1)) (drop i3 bytes) ≡ outcome bytes r) known.in-Ok-value.is known.value.ensures.unnamed-2 in
+    let chain = field-chain element bytes known.fields.i i1 known.in-Ok.field-0.1 i2 i3 known.in-Ok-value.field-0.1 i4
+        kept.2.0 key item done (object (nested (128 - depth)) (drop (known.args.at + 1) bytes))
+        kept.2.2 kept.2.1 known.skip_whitespace-i-2.ensures.skips quote found known.skip_whitespace-i-in-Ok.ensures.skips colon
+        known.skip_whitespace-i-in-Ok-2.ensures.skips read known.skip_whitespace-i-in-Ok-3.ensures.skips in
+    let no_comma : starts 44 (drop i4 bytes) ≡ false =
+        elim known.not-then-i-len-3.branch [
+          | inl ended ↦ starts-end bytes i4 44 (omega only (ended.if-i-len-3.is, known.len-3.ensures.value))
+          | inr other ↦ starts-other bytes i4 44 other.element-bytes-3.value other.element-bytes-3.is other.if-bytes-eq44.is
+        ] in
+    let no_close : starts 125 (drop i4 bytes) ≡ false =
+        elim known.not-then-i-len-else-i-len.branch [
+          | inl ended ↦ starts-end bytes i4 125 (omega only (ended.if-i-len-else-i-len.is, known.len-else-i-len.ensures.value))
+          | inr other ↦ starts-other bytes i4 125 other.element-bytes-3.value other.element-bytes-3.is other.if-bytes-eq125-then-i-len.is
+        ] in
+    chain ∙ fields-other element (kept.2.0 - 1) (drop i4 bytes) (done ++ [ (key, item) ]) no_comma no_close
+
+pub parse-object-fields-preserved {𝓁} : needs.parse-object-fields-preserved-goal {𝓁}
+parse-object-fields-preserved known =
+    let bytes = known.args.bytes.now in
+    let depth = known.args.depth in
+    let element = value (128 - (depth + 1)) in
+    let kept = known.fields.invariant in
+    let i1 = known.skip_whitespace-i-2.result in
+    let i2 = known.skip_whitespace-i-in-Ok.result in
+    let i3 = known.skip_whitespace-i-in-Ok-2.result in
+    let i4 = known.skip_whitespace-i-in-Ok-3.result in
+    let key = known.in-Ok.field-0.0 in
+    let item = known.in-Ok-value.field-0.0 in
+    let done = known.fields.fields in
+    let quote = starts-yes bytes i1 34 (known.element-bytes.is ∙ ap Some known.if-bytes-ne34.is) in
+    let found : string (drop (i1 + 1) bytes) ≡ Some (key, drop known.in-Ok.field-0.1 bytes) =
+        subst (λ r. string (drop (i1 + 1) bytes) ≡ outcome bytes r) known.in-Ok.is known.string.ensures.unnamed-2 in
+    let key_within = subst (λ r. Within bytes i1 r) known.in-Ok.is known.string.ensures.within in
+    let colon = starts-yes bytes i2 58 (known.element-bytes-2.is ∙ ap Some known.if-bytes-ne58.is) in
+    let read : element (drop i3 bytes) ≡ Some (item, drop known.in-Ok-value.field-0.1 bytes) =
+        subst (λ r. value (128 - (depth + 1)) (drop i3 bytes) ≡ outcome bytes r) known.in-Ok-value.is known.value.ensures.unnamed-2 in
+    let item_within = subst (λ r. Within bytes i3 r) known.in-Ok-value.is known.value.ensures.within in
+    let chain = field-chain element bytes known.fields.i i1 known.in-Ok.field-0.1 i2 i3 known.in-Ok-value.field-0.1 i4
+        kept.2.0 key item done (object (nested (128 - depth)) (drop (known.args.at + 1) bytes))
+        kept.2.2 kept.2.1 known.skip_whitespace-i-2.ensures.skips quote found known.skip_whitespace-i-in-Ok.ensures.skips colon
+        known.skip_whitespace-i-in-Ok-2.ensures.skips read known.skip_whitespace-i-in-Ok-3.ensures.skips in
+    let comma = starts-yes bytes i4 44 (known.element-bytes-3.is ∙ ap Some known.if-bytes-eq44.is) in
+    let lengths = known.len-3.ensures.value in
+    ( omega only (kept.0, known.skip_whitespace-i-2.ensures.within.0, key_within.0, known.skip_whitespace-i-in-Ok.ensures.within.0,
+        known.skip_whitespace-i-in-Ok-2.ensures.within.0, item_within.0, known.skip_whitespace-i-in-Ok-3.ensures.within.0, known.i.is)
+    , omega only (known.i.is, known.if-i-len-3.is, lengths)
+    , ( kept.2.0 - 1
+      , omega only (kept.2.1, known.skip_whitespace-i-2.ensures.within.0, key_within.0, known.skip_whitespace-i-in-Ok.ensures.within.0,
+          known.skip_whitespace-i-in-Ok-2.ensures.within.0, item_within.0, known.skip_whitespace-i-in-Ok-3.ensures.within.0,
+          known.i.is, known.if-i-len-3.is, lengths)
+      , rw (known.i.is, known.push.ensures.value)
+          (chain ∙ fields-comma element (kept.2.0 - 1) (drop i4 bytes) (done ++ [ (key, item) ]) comma
+            ∙ ap (λ t. members element (kept.2.0 - 1) t (done ++ [ (key, item) ])) (drop-drop 1 i4 bytes)) ) )
+
+-- ---- value
+
+pub parse-value-returns-then-at-len-clause-unnamed-2 {𝓁}
+    : needs.parse-value-returns-then-at-len-clause-unnamed-2-goal {𝓁}
+parse-value-returns-then-at-len-clause-unnamed-2 known =
+    value-end (128 - known.args.depth) known.args.bytes.now known.args.at
+      (omega only (known.if-at-len.is, known.len.ensures.value))
+
+pub parse-value-object-requires {𝓁} : needs.parse-value-object-requires-goal {𝓁}
+parse-value-object-requires known =
+    ( omega only (known.if-at-len.is, known.len.ensures.value)
+    , known.requires.1
+    , starts-yes known.args.bytes.now known.args.at 123 (known.element-bytes.is ∙ ap Some known.if-byte-eq123.is) )
+
+pub parse-value-array-requires {𝓁} : needs.parse-value-array-requires-goal {𝓁}
+parse-value-array-requires known =
+    ( omega only (known.if-at-len.is, known.len.ensures.value)
+    , known.requires.1
+    , starts-yes known.args.bytes.now known.args.at 91 (known.element-bytes.is ∙ ap Some known.if-byte-eq91.is) )
+
+pub parse-value-string-requires {𝓁} : needs.parse-value-string-requires-goal {𝓁}
+parse-value-string-requires known =
+    ( omega only (known.if-at-len.is, known.len.ensures.value)
+    , starts-yes known.args.bytes.now known.args.at 34 (known.element-bytes.is ∙ ap Some known.if-byte-eq34.is) )
+
+pub parse-value-returns-clause-unnamed-2 {𝓁} : needs.parse-value-returns-clause-unnamed-2-goal {𝓁}
+parse-value-returns-clause-unnamed-2 known =
+    let bytes = known.args.bytes.now in
+    let at = known.args.at in
+    let room = 128 - known.args.depth in
+    let b = known.element-bytes.value in
+    let rest = drop (at + 1) bytes in
+    let inner = nested room in
+    let start = value-at room bytes at b known.element-bytes.is in
+    let whole : drop at bytes ≡ b ∷ rest = drop_next bytes at known.element-bytes.is in
+    elim known.if-byte-eq123.branch [
+      | inl way ↦
+          let e123 = eq-true b 123 way.if-byte-eq123.is in
+          start ∙ rw e123 refl ∙ way.object.ensures.unnamed-2 ∙ ap (outcome bytes) (sym way.value-is)
+      | inr way ↦
+          let e123 = eq-false b 123 way.if-byte-eq123.is in
+          elim way.if-byte-eq91.branch [
+            | inl way2 ↦
+                let e91 = eq-true b 91 way2.if-byte-eq91.is in
+                start ∙ rw (e123, e91) refl ∙ way2.array.ensures.unnamed-2
+                  ∙ ap (outcome bytes) (sym (way.value-is ∙ way2.value-is))
+            | inr way2 ↦
+                let e91 = eq-false b 91 way2.if-byte-eq91.is in
+                elim way2.if-byte-eq34.branch [
+                  | inl way3 ↦
+                      let e34 = eq-true b 34 way3.if-byte-eq34.is in
+                      let read = way3.string.ensures.unnamed-2 in
+                      let chosen = way.value-is ∙ way2.value-is ∙ way3.value-is in
+                      let to_string : node inner (b ∷ rest) ≡ as_str (string rest) = rw (e123, e91, e34) refl in
+                      start ∙ to_string ∙ elim way3.match-string.branch [
+                        | inl ok ↦
+                            rw (read, ok.in-Ok.is, chosen, ok.value-2-is) refl
+                        | inr bad ↦
+                            rw (read, bad.in-Err.is, chosen, bad.value-2-is) refl
+                      ]
+                  | inr way3 ↦
+                      let e34 = eq-false b 34 way3.if-byte-eq34.is in
+                      let chosen3 = way.value-is ∙ way2.value-is ∙ way3.value-is in
+                      elim way3.if-byte-eq116.branch [
+                        | inl way4 ↦
+                            let e116 = eq-true b 116 way4.if-byte-eq116.is in
+                            start ∙ rw (e123, e91, e34, e116) refl ∙ ap (word [ 116, 114, 117, 101 ] (Boolean true)) (sym whole)
+                              ∙ way4.literal.ensures.unnamed-2 ∙ ap (outcome bytes) (sym (chosen3 ∙ way4.value-is))
+                        | inr way4 ↦
+                            let e116 = eq-false b 116 way4.if-byte-eq116.is in
+                            let chosen4 = chosen3 ∙ way4.value-is in
+                            elim way4.if-byte-eq102.branch [
+                              | inl way5 ↦
+                                  let e102 = eq-true b 102 way5.if-byte-eq102.is in
+                                  start ∙ rw (e123, e91, e34, e116, e102) refl
+                                    ∙ ap (word [ 102, 97, 108, 115, 101 ] (Boolean false)) (sym whole)
+                                    ∙ way5.literal-then-byte-eq102.ensures.unnamed-2
+                                    ∙ ap (outcome bytes) (sym (chosen4 ∙ way5.value-is))
+                              | inr way5 ↦
+                                  let e102 = eq-false b 102 way5.if-byte-eq102.is in
+                                  let chosen5 = chosen4 ∙ way5.value-is in
+                                  elim way5.if-byte-eq110.branch [
+                                    | inl way6 ↦
+                                        let e110 = eq-true b 110 way6.if-byte-eq110.is in
+                                        start ∙ rw (e123, e91, e34, e116, e102, e110) refl
+                                          ∙ ap (word [ 110, 117, 108, 108 ] Null) (sym whole)
+                                          ∙ way6.literal-then-byte-eq110.ensures.unnamed-2
+                                          ∙ ap (outcome bytes) (sym (chosen5 ∙ way6.value-is))
+                                    | inr way6 ↦
+                                        let e110 = eq-false b 110 way6.if-byte-eq110.is in
+                                        let chosen6 = chosen5 ∙ way6.value-is in
+                                        elim way6.after-if-byte-eq45.branch [
+                                          | inl way7 ↦
+                                              let either : (eqb b 45 || is_digit b) ≡ true =
+                                                  elim way7.after-if-byte-eq45-else-byte-eq110.branch [
+                                                    | inl minus ↦ rw (eq-true b 45 minus.if-byte-eq45.is) refl
+                                                    | inr digit ↦
+                                                        rw (eq-false b 45 digit.if-byte-eq45.is,
+                                                            sym digit.is_digit.ensures.value ∙ digit.if-is_digit.is) refl
+                                                  ] in
+                                              start ∙ rw (e123, e91, e34, e116, e102, e110, either) refl
+                                                ∙ ap number (sym whole) ∙ way7.number.ensures.unnamed-2
+                                                ∙ ap (outcome bytes) (sym (chosen6 ∙ way7.value-is))
+                                          | inr way7 ↦
+                                              let neither : (eqb b 45 || is_digit b) ≡ false =
+                                                  rw (eq-false b 45 way7.if-byte-eq45.is,
+                                                      sym way7.is_digit.ensures.value ∙ way7.if-is_digit.is) refl in
+                                              start ∙ rw (e123, e91, e34, e116, e102, e110, neither)
+                                                (rw (chosen6, way7.value-is) refl)
+                                        ]
+                                  ]
+                            ]
+                      ]
+                ]
+          ]
+    ]

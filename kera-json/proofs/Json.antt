@@ -1,0 +1,44 @@
+-- Each item of an array or an object is smaller than the whole, so the derived drop ends.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Json ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kera_json.crate.needs as needs
+from RattleGenerated.Prelude use List, None, Some, [], ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌, ◌∷◌
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?
+from std.Path use ap
+from Rattle.kera_json.specs.Json use size, items_size, fields_size, field_size
+from Rattle.kera_json.types use
+    json-Json as Json, Array, Object, json-Json-list-back, json-Json-Object-pair-list-back, json-Json-Object-pair-make
+
+pub item_smaller : (items : List Json) (i : ℕ) (item : Json) → get_elem? items i ≡ Some item
+    → size item < 1 + items_size (json-Json-list-back items)
+item_smaller [] i item found = absurd (grind_qf (found))
+item_smaller (first ∷ rest) zero item found =
+    let same : size first ≡ size item = grind_qf (found) in omega only (same)
+item_smaller (first ∷ rest) (suc i) item found = omega only (item_smaller rest i item found)
+
+pub field_smaller : (fields : List (List ℕ × Json)) (i : ℕ) (field : List ℕ × Json) → get_elem? fields i ≡ Some field
+    → size field.1 < 1 + fields_size (json-Json-Object-pair-list-back fields)
+field_smaller [] i field found = absurd (grind_qf (found))
+field_smaller (first ∷ rest) zero field found =
+    let same : size first.1 ≡ size field.1 = grind_qf (found) in omega only (same)
+field_smaller (first ∷ rest) (suc i) field found = omega only (field_smaller rest i field found)
+
+pub json-Json-impl-Drop-drop-drop-value-field-0-ends {𝓁} : needs.json-Json-impl-Drop-drop-drop-value-field-0-ends-goal {𝓁}
+json-Json-impl-Drop-drop-drop-value-field-0-ends known _ limit within =
+    let whole : size known.args.self ≡ 1 + items_size (json-Json-list-back known.in-Array.field-0) =
+        ap size known.in-Array.is in
+    ( λ index item found. (tt, omega only (within, item_smaller known.in-Array.field-0 index item found, whole))
+    , (λ _ _ _. tt, (λ _ _ _ _. tt, (λ _ _ _. tt, (λ _ _ _ _ _. tt, tt))))
+    , λ _. tt )
+
+pub json-Json-impl-Drop-drop-drop-value-field-0-ends-2 {𝓁} : needs.json-Json-impl-Drop-drop-drop-value-field-0-ends-2-goal {𝓁}
+json-Json-impl-Drop-drop-drop-value-field-0-ends-2 known _ limit within =
+    let whole : size known.args.self ≡ 1 + fields_size (json-Json-Object-pair-list-back known.in-Object.field-0) =
+        ap size known.in-Object.is in
+    ( λ index field found.
+        record { lower = (tt, (tt, omega only (within, field_smaller known.in-Object.field-0 index field found, whole))) }
+    , (λ _ _ _. tt, (λ _ _ _ _. tt, (λ _ _ _. tt, (λ _ _ _ _ _. tt, tt))))
+    , λ _. tt )

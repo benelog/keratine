@@ -1,0 +1,650 @@
+-- Parsing what `write` writes gives the value back: the lemmas behind `text`'s `reads_back`.
+--
+-- `reads` is the heart of it: a value's text, followed by anything that ends a number, reads as the value and leaves
+-- what follows. Arrays and objects read their items with `reads-items` and `reads-fields`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod RoundTrip ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kera_json.crate.needs as needs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, true, ℕ, ℤ, pos, length, drop, take, eqb, leb, ltb, not,
+    inl, inr, ◌||◌, ◌&&◌, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌++◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌
+from RattleIntegers.Integer use negsuc
+from std.List use append-nil, append_assoc
+from std.Path use ap, refl, subst, sym, ◌∙◌
+from Rattle.core.specs.Numbers.Decimal use AreDigits, digits_within, of_integer, of_natural, value_after
+from Rattle.core.specs.Numbers.Decimal use IsNumeral as IsDecimal
+from Rattle.core.specs.Lemmas.Numbers.Decimal use is_numeral
+from Rattle.core.specs.Text.Characters use characters_of
+from Rattle.core.specs.Text.Utf8 use AreScalars, IsScalar, IsUtf8, encode, encode_all, last_bits
+from Rattle.core.specs.Lemmas.Text.Characters use has_its_characters
+from Rattle.core.specs.Lemmas.Text.Str use test_in
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.kera_json.specs.Parse use
+    body, checked, hex4, hex_of, is_high, is_low, unicode, digits_len, escaped, exponent_len, fraction_len, hex_value, is_digit, is_plain, is_space, node,
+    nested, prepend, skip_space, starts, string, value, whole_len, Reader, members, items, array, object, as_str, parse, ended, integer, most_i64, most_u64, number, number_parts, read_number
+from Rattle.kera_json.specs.Write use
+    deeper, escape, escape_all, field, hex_digit, later_fields, later_items, new_line, quote, write, InI64,
+    ItemsReadable, FieldsReadable, Readable
+from Rattle.kera_json.types use json-Json as Json, Int, Null, Array, Object, Str
+from Rattle.kera_json.types use Bool as Boolean, Float as Number
+from Rattle.kera_json.types use
+    json-Json-list, json-Json-list-nil, json-Json-list-cons, json-Json-Object-pair-make,
+    json-Json-Object-pair-list, json-Json-Object-pair-list-nil, json-Json-Object-pair-list-cons
+from Rattle.kera_json.types use json-Json-list-back as as_items, json-Json-Object-pair-list-back as as_fields
+from Rattle.kera_json.crate.proofs.Steps use
+    exponent-some, fraction-some, parts-some, items-some, items_next, next-comma, next-close, fields-comma,
+    fields-close, fields_next, prepend-nil, prepend-prepend, read-number-at, unicode-some
+
+-- ---- Lists
+
+pub take-front : {A : Type 0} (front rest : List A) → take (length front) (front ++ rest) ≡ front
+take-front [] rest = refl
+take-front (x ∷ more) rest = ap (λ tail. x ∷ tail) (take-front more rest)
+
+pub drop-front : {A : Type 0} (front rest : List A) → drop (length front) (front ++ rest) ≡ rest
+drop-front [] rest = refl
+drop-front (x ∷ more) rest = drop-front more rest
+
+pub zero-plus : (n : ℕ) → 0 + n ≡ n
+zero-plus n = omega
+
+pub one-plus : (n : ℕ) → 1 + n ≡ suc n
+one-plus n = omega
+
+pub drop-zero : {A : Type 0} (list : List A) → drop 0 list ≡ list
+drop-zero [] = refl
+drop-zero (x ∷ more) = refl
+
+-- ---- Whitespace
+
+abbrev pub AllSpace : List ℕ → Type 0
+AllSpace [] = Unit {0}
+AllSpace (byte ∷ rest) = (is_space byte ≡ true) × AllSpace rest
+
+pub skip-white : (ws text : List ℕ) → AllSpace ws → skip_space (ws ++ text) ≡ skip_space text
+skip-white [] text _ = refl
+skip-white (b ∷ more) text all = rw all.0 (skip-white more text all.1)
+
+pub space-append : (a b : List ℕ) → AllSpace a → AllSpace b → AllSpace (a ++ b)
+space-append [] b _ right = right
+space-append (x ∷ more) b left right = (left.0, space-append more b left.1 right)
+
+pub space-deeper : (pretty : Bool) (prefix : List ℕ) → AllSpace prefix → AllSpace (deeper pretty prefix)
+space-deeper true prefix all = space-append prefix [ 32, 32 ] all (refl, (refl, tt))
+space-deeper false prefix _ = tt
+
+pub space-line : (pretty : Bool) (prefix : List ℕ) → AllSpace prefix → AllSpace (new_line pretty prefix)
+space-line true prefix all = (refl, all)
+space-line false prefix _ = tt
+
+pub space-after-colon : (pretty : Bool) → AllSpace (cond pretty [ 32 ] [])
+space-after-colon true = (refl, tt)
+space-after-colon false = tt
+
+-- A text that starts with neither whitespace nor a closing bracket or brace.
+abbrev pub Leads : List ℕ → Type 0
+Leads [] = ⊥
+Leads (byte ∷ _) = (is_space byte ≡ false) × (eqb byte 93 ≡ false) × (eqb byte 125 ≡ false)
+
+pub skip-lead : (text : List ℕ) → Leads text → skip_space text ≡ text
+skip-lead [] none = absurd none
+skip-lead (b ∷ more) lead = rw lead.0 refl
+
+-- ---- What may follow a number: nothing, or a byte below `.`, such as a comma or whitespace, or `]` or `}`.
+
+abbrev pub ends : List ℕ → Bool
+ends [] = true
+ends (byte ∷ _) = ltb byte 46 || eqb byte 93 || eqb byte 125
+
+pub ends-fraction : (rest : List ℕ) → ends rest ≡ true → fraction_len rest ≡ Some 0
+ends-fraction [] _ = refl
+ends-fraction (b ∷ more) end =
+    let other : eqb b 46 ≡ false = grind (end) in
+    rw other refl
+
+pub ends-exponent : (rest : List ℕ) → ends rest ≡ true → exponent_len rest ≡ Some 0
+ends-exponent [] _ = refl
+ends-exponent (b ∷ more) end =
+    let small : eqb b 101 ≡ false = grind (end) in
+    let large : eqb b 69 ≡ false = grind (end) in
+    rw (small, large) refl
+
+pub ends-digits : (rest : List ℕ) → ends rest ≡ true → digits_len rest ≡ 0
+ends-digits [] _ = refl
+ends-digits (b ∷ more) end =
+    let other : is_digit b ≡ false = grind (end) in
+    rw other refl
+
+pub ends-line : (pretty : Bool) (prefix : List ℕ) (close : ℕ) (rest : List ℕ) → ends (close ∷ rest) ≡ true
+    → ends (new_line pretty prefix ++ (close ∷ rest)) ≡ true
+ends-line true prefix close rest _ = refl
+ends-line false prefix close rest end = end
+
+-- ---- Strings
+
+pub hex-back : (v : ℕ) → v < 16 → hex_value (hex_digit v) ≡ Some v
+hex-back v small = elim (ltb v 10) as (λ b. ltb v 10 ≡ b → hex_value (hex_digit v) ≡ Some v) [
+  | true ↦ λ digit.
+      let low : leb 48 (48 + v) ≡ true = grind in
+      let high : leb (48 + v) 57 ≡ true = grind (digit) in
+      let back : 48 + v - 48 ≡ v = omega in
+      rw (digit, low, high, back) refl
+  | false ↦ λ letter.
+      let digit_low : leb 48 (97 + (v - 10)) ≡ true = grind in
+      let digit_high : leb (97 + (v - 10)) 57 ≡ false = grind in
+      let low : leb 97 (97 + (v - 10)) ≡ true = grind in
+      let high : leb (97 + (v - 10)) 102 ≡ true = grind (small) in
+      let big : 10 ≤ v = grind (letter) in
+      let back : 97 + (v - 10) - 97 + 10 ≡ v = omega only (big) in
+      rw (letter, digit_low, digit_high, low, high, back) refl
+] refl
+
+abbrev pub AllPlain : List ℕ → Type 0
+AllPlain [] = Unit {0}
+AllPlain (byte ∷ rest) = (is_plain byte ≡ true) × AllPlain rest
+
+pub plain-body : (bytes after : List ℕ) → AllPlain bytes → body (bytes ++ after) ≡ prepend bytes (body after)
+plain-body [] after _ = sym (prepend-nil (body after))
+plain-body (b ∷ more) after all =
+    let quote_ : eqb b 34 ≡ false = grind (all.0) in
+    let slash : eqb b 92 ≡ false = grind (all.0) in
+    let low : leb 32 b ≡ true = grind (all.0) in
+    rw (quote_, slash, low)
+      (ap (prepend [ b ]) (plain-body more after all.1) ∙ prepend-prepend [ b ] more (body after))
+
+pub plain-high : (b : ℕ) → 128 ≤ b → is_plain b ≡ true
+plain-high b high = grind (high)
+
+pub encode-plain : (c : ℕ) → 32 ≤ c → (c ≡ 34 → ⊥) → (c ≡ 92 → ⊥) → AllPlain (encode c)
+encode-plain c low not_quote not_slash = elim (ltb c 0x80) as (λ b. ltb c 0x80 ≡ b → AllPlain (encode c)) [
+  | true ↦ λ ascii. rw ascii (grind (low, not_quote, not_slash), tt)
+  | false ↦ λ wide.
+      let tail1 = plain-high (last_bits c) omega in
+      let tail2 = plain-high (last_bits (c / 0x40)) omega in
+      let tail3 = plain-high (last_bits (c / 0x1000)) omega in
+      elim (ltb c 0x800) as (λ b. ltb c 0x800 ≡ b → AllPlain (encode c)) [
+        | true ↦ λ two. rw (wide, two) (plain-high (0xc0 + c / 0x40) omega, (tail1, tt))
+        | false ↦ λ more.
+            elim (ltb c 0x1_0000) as (λ b. ltb c 0x1_0000 ≡ b → AllPlain (encode c)) [
+              | true ↦ λ three. rw (wide, more, three) (plain-high (0xe0 + c / 0x1000) omega, (tail2, (tail1, tt)))
+              | false ↦ λ four.
+                  rw (wide, more, four) (plain-high (0xf0 + c / 0x4_0000) omega, (tail3, (tail2, (tail1, tt))))
+            ] refl
+      ] refl
+] refl
+
+-- A character the way `escape` writes it reads back as the character's UTF-8.
+pub escape-char : (c : ℕ) (after : List ℕ)
+    → body (escape c ++ after) ≡ prepend (encode c) (body after)
+escape-char c after =
+    let Goal = body (escape c ++ after) ≡ prepend (encode c) (body after) in
+    elim (eqb c 34) as (λ b. eqb c 34 ≡ b → Goal) [
+    | true ↦ λ hit. let same : c ≡ 34 = grind (hit) in rw same refl
+    | false ↦ λ e34. elim (eqb c 92) as (λ b. eqb c 92 ≡ b → Goal) [
+    | true ↦ λ hit. let same : c ≡ 92 = grind (hit) in rw same refl
+    | false ↦ λ e92. elim (eqb c 10) as (λ b. eqb c 10 ≡ b → Goal) [
+    | true ↦ λ hit. let same : c ≡ 10 = grind (hit) in rw same refl
+    | false ↦ λ e10. elim (eqb c 13) as (λ b. eqb c 13 ≡ b → Goal) [
+    | true ↦ λ hit. let same : c ≡ 13 = grind (hit) in rw same refl
+    | false ↦ λ e13. elim (eqb c 9) as (λ b. eqb c 9 ≡ b → Goal) [
+    | true ↦ λ hit. let same : c ≡ 9 = grind (hit) in rw same refl
+    | false ↦ λ e9. elim (eqb c 8) as (λ b. eqb c 8 ≡ b → Goal) [
+    | true ↦ λ hit. let same : c ≡ 8 = grind (hit) in rw same refl
+    | false ↦ λ e8. elim (eqb c 12) as (λ b. eqb c 12 ≡ b → Goal) [
+    | true ↦ λ hit. let same : c ≡ 12 = grind (hit) in rw same refl
+    | false ↦ λ e12. elim (eqb c 0x2028) as (λ b. eqb c 0x2028 ≡ b → Goal) [
+    | true ↦ λ hit. let same : c ≡ 0x2028 = grind (hit) in rw same refl
+    | false ↦ λ e2028. elim (eqb c 0x2029) as (λ b. eqb c 0x2029 ≡ b → Goal) [
+    | true ↦ λ hit. let same : c ≡ 0x2029 = grind (hit) in rw same refl
+    | false ↦ λ e2029. elim (ltb c 32) as (λ b. ltb c 32 ≡ b → Goal) [
+    | true ↦ λ control.
+        let below : c < 32 = grind (control) in
+        let h1 = hex_digit (c / 16) in
+        let h2 = hex_digit (c % 16) in
+        let back : ((0 * 16 + 0) * 16 + c / 16) * 16 + c % 16 ≡ c = omega in
+        let code : hex4 (48 ∷ 48 ∷ h1 ∷ h2 ∷ after) ≡ Some c =
+            rw (hex-back (c / 16) (omega only (below)), hex-back (c % 16) omega) (ap Some back) in
+        let not_high : is_high c ≡ false = grind (below) in
+        let not_low : is_low c ≡ false = grind (below) in
+        let to_unicode : body (escape c ++ after) ≡ unicode (48 ∷ 48 ∷ h1 ∷ h2 ∷ after) =
+            rw (e34, e92, e10, e13, e9, e8, e12, e2028, e2029, control) refl in
+        to_unicode ∙ unicode-some (48 ∷ 48 ∷ h1 ∷ h2 ∷ after) c code ∙ rw (not_high, not_low) refl
+    | false ↦ λ printable.
+        let low : 32 ≤ c = grind (printable) in
+        let not_quote : c ≡ 34 → ⊥ = λ same. grind (same, e34) in
+        let not_slash : c ≡ 92 → ⊥ = λ same. grind (same, e92) in
+        rw (e34, e92, e10, e13, e9, e8, e12, e2028, e2029, printable)
+          (plain-body (encode c) after (encode-plain c low not_quote not_slash))
+    ] refl ] refl ] refl ] refl ] refl ] refl ] refl ] refl ] refl ] refl
+
+-- The characters, escaped, and the closing quote read back as their UTF-8 and what follows the quote.
+pub body-escapes : (characters : List ℕ) (after : List ℕ)
+    → body (escape_all characters ++ (34 ∷ after)) ≡ Some (encode_all characters, after)
+body-escapes [] after = refl
+body-escapes (c ∷ more) after =
+    ap body (append_assoc (escape c) (escape_all more) (34 ∷ after))
+      ∙ escape-char c (escape_all more ++ (34 ∷ after))
+      ∙ ap (prepend (encode c)) (body-escapes more after)
+
+-- A string that `quote` wrote, after its opening quote, reads back as the string, if the string is UTF-8.
+pub string-quote : (text after : List ℕ) → IsUtf8 text
+    → string (escape_all (characters_of text) ++ (34 ∷ after)) ≡ Some (text, after)
+string-quote text after utf8 =
+    let found = has_its_characters text utf8 in
+    let characters = characters_of text in
+    let valid : is_utf8 (encode_all characters) ≡ true = test_in (characters, found.0, refl) in
+    ap checked (body-escapes characters after) ∙ rw valid (ap (λ t. Some (t, after)) (sym found.1))
+
+-- ---- Integers
+
+pub value-node : (room : ℕ) (text : List ℕ) → value room text ≡ node (nested room) text
+value-node zero text = refl
+value-node (suc room) text = refl
+
+-- A number whose integer part `whole_len` finds, with nothing after it but what ends it, reads as its integer.
+pub read-int : (text : List ℕ) (negative : Bool) (sign w : ℕ) (digits rest : List ℕ) (k : ℤ)
+    → starts 45 text ≡ negative
+    → cond negative 1 0 ≡ sign
+    → whole_len (drop sign text) ≡ Some w
+    → drop (sign + w) text ≡ rest
+    → ends rest ≡ true
+    → take w (drop sign text) ≡ digits
+    → integer digits negative ≡ Some k
+    → number text ≡ Some (Int k, rest)
+read-int text negative sign w digits rest k minus signed_ whole after end taken found =
+    let zs : 0 + sign ≡ sign = omega in
+    let e1 : 0 + sign + w ≡ sign + w = omega in
+    let e2 : 0 + sign + w + 0 ≡ sign + w = omega in
+    let no_fraction : fraction_len (drop (0 + sign + w) text) ≡ Some 0 = rw (e1, after) (ends-fraction rest end) in
+    let no_exponent : exponent_len (drop (0 + sign + w + 0) text) ≡ Some 0 = rw (e2, after) (ends-exponent rest end) in
+    let end_is : sign + w ≡ 0 + sign + w + 0 + 0 = omega in
+    let dz = drop-zero text in
+    let start : number (drop 0 text) ≡ number_parts (drop 0 text) sign = rw (dz, minus, signed_) refl in
+    sym (ap number dz) ∙ start
+      ∙ parts-some text 0 sign w (rw zs whole)
+      ∙ fraction-some text 0 sign w 0 no_fraction
+      ∙ exponent-some text 0 sign w 0 0 no_exponent
+      ∙ ap (λ neg. read_number (drop 0 text) neg sign w 0 0) (ap (starts 45) dz ∙ minus)
+      ∙ read-number-at text 0 negative sign w 0 0 (sign + w) end_is
+      ∙ rw (zs, taken, found, after) refl
+
+pub digits-append : (digits rest : List ℕ) → AreDigits digits → digits_len rest ≡ 0
+    → digits_len (digits ++ rest) ≡ length digits
+digits-append [] rest _ none = none
+digits-append (b ∷ more) rest all none =
+    let digit : is_digit b ≡ true = grind (all.0) in
+    rw digit (ap (λ k. 1 + k) (digits-append more rest all.1 none) ∙ omega)
+
+pub head-nonzero : (fuel n : ℕ) → 0 < n → n ≤ fuel
+    → (b : ℕ) × (more : List ℕ) × (digits_within fuel n ≡ b ∷ more) × (eqb b 48 ≡ false)
+head-nonzero zero n some_ small = absurd (omega only (some_, small))
+head-nonzero (suc fuel) n some_ small =
+    elim (ltb n 10) as (λ x. ltb n 10 ≡ x
+      → (b : ℕ) × (more : List ℕ) × (digits_within (suc fuel) n ≡ b ∷ more) × (eqb b 48 ≡ false)) [
+      | true ↦ λ one. (48 + n % 10, [], rw one refl, grind (one, some_))
+      | false ↦ λ many.
+          let big : 10 ≤ n = grind (many) in
+          let inner = head-nonzero fuel (n / 10) (omega only (big)) (omega only (small, big)) in
+          (inner.0, inner.1 ++ [ 48 + n % 10 ], rw (many, inner.2) refl, inner.3)
+    ] refl
+
+pub whole-digits : (b : ℕ) (more rest : List ℕ) → eqb b 48 ≡ false → AreDigits (b ∷ more) → ends rest ≡ true
+    → whole_len ((b ∷ more) ++ rest) ≡ Some (length (b ∷ more))
+whole-digits b more rest other all end =
+    let digit : is_digit b ≡ true = grind (all.0) in
+    let one : 1 + length more ≡ suc (length more) = omega in
+    rw (other, digit) (ap Some (ap (λ k. 1 + k) (digits-append more rest all.1 (ends-digits rest end)) ∙ one))
+
+pub whole-natural : (n : ℕ) (rest : List ℕ) → ends rest ≡ true
+    → whole_len (of_natural n ++ rest) ≡ Some (length (of_natural n))
+whole-natural zero rest _ = refl
+whole-natural (suc m) rest end =
+    let head = head-nonzero (suc m) (suc m) omega omega in
+    let digits : AreDigits (head.0 ∷ head.1) = subst AreDigits head.2 (is_numeral (suc m)).1 in
+    subst (λ d. whole_len (d ++ rest) ≡ Some (length d)) (sym head.2)
+      (whole-digits head.0 head.1 rest head.3 digits end)
+
+-- An integer's digits, with nothing after them but what ends a number.
+pub reads-natural : (room : ℕ) (digits rest : List ℕ) (n : ℕ) → IsDecimal digits n
+    → whole_len (digits ++ rest) ≡ Some (length digits) → n ≤ most_i64 → ends rest ≡ true
+    → value room (digits ++ rest) ≡ Some (Int (pos n), rest)
+reads-natural room [] rest n numeral _ _ _ = absurd (numeral.0 refl)
+reads-natural room (b ∷ more) rest n numeral whole small end =
+    let low : 48 ≤ b = grind (numeral.1.0) in
+    let high : b ≤ 57 = grind (numeral.1.0) in
+    let e123 : eqb b 123 ≡ false = grind (high) in
+    let e91 : eqb b 91 ≡ false = grind (high) in
+    let e34 : eqb b 34 ≡ false = grind (low) in
+    let e116 : eqb b 116 ≡ false = grind (high) in
+    let e102 : eqb b 102 ≡ false = grind (high) in
+    let e110 : eqb b 110 ≡ false = grind (high) in
+    let e45 : eqb b 45 ≡ false = grind (low) in
+    let either : (eqb b 45 || is_digit b) ≡ true = grind (low, high) in
+    let fits : leb n most_u64 ≡ true = grind (small) in
+    let in_i64 : leb n most_i64 ≡ true = grind (small) in
+    let found : integer (b ∷ more) false ≡ Some (pos n) = rw (numeral.2, fits, in_i64) refl in
+    value-node room ((b ∷ more) ++ rest)
+      ∙ rw (e123, e91, e34, e116, e102, e110, either)
+          (read-int ((b ∷ more) ++ rest) false 0 (length (b ∷ more)) (b ∷ more) rest (pos n) e45 refl whole
+            (rw (zero-plus (length (b ∷ more))) (drop-front (b ∷ more) rest)) end (take-front (b ∷ more) rest) found)
+
+pub reads-negative : (room : ℕ) (digits rest : List ℕ) (m : ℕ) → IsDecimal digits (suc m)
+    → whole_len (digits ++ rest) ≡ Some (length digits) → m ≤ most_i64 → ends rest ≡ true
+    → value room ((45 ∷ digits) ++ rest) ≡ Some (Int (negsuc m), rest)
+reads-negative room digits rest m numeral whole small end =
+    let fits : leb (suc m) most_u64 ≡ true = grind (small) in
+    let in_i64 : leb m most_i64 ≡ true = grind (small) in
+    let found : integer digits true ≡ Some (negsuc m) = rw (numeral.2, fits, in_i64) refl in
+    value-node room ((45 ∷ digits) ++ rest)
+      ∙ read-int ((45 ∷ digits) ++ rest) true 1 (length digits) digits rest (negsuc m) refl refl whole
+          (rw (one-plus (length digits)) (drop-front digits rest)) end (take-front digits rest) found
+
+pub reads-integer : (room : ℕ) (k : ℤ) (rest : List ℕ) → InI64 k → ends rest ≡ true
+    → value room (of_integer k ++ rest) ≡ Some (Int k, rest)
+reads-integer room (pos n) rest small end =
+    reads-natural room (of_natural n) rest n (is_numeral n) (whole-natural n rest end) small end
+reads-integer room (negsuc m) rest small end =
+    reads-negative room (of_natural (suc m)) rest m (is_numeral (suc m)) (whole-natural (suc m) rest end) small end
+
+-- ---- Arrays and objects
+
+abbrev pub count : json-Json-list → ℕ
+count json-Json-list-nil = 0
+count (json-Json-list-cons _ rest) = suc (count rest)
+
+abbrev pub listed : json-Json-list → List Json
+listed json-Json-list-nil = []
+listed (json-Json-list-cons item rest) = item ∷ listed rest
+
+abbrev pub fcount : json-Json-Object-pair-list → ℕ
+fcount json-Json-Object-pair-list-nil = 0
+fcount (json-Json-Object-pair-list-cons _ rest) = suc (fcount rest)
+
+abbrev pub flisted : json-Json-Object-pair-list → List (List ℕ × Json)
+flisted json-Json-Object-pair-list-nil = []
+flisted (json-Json-Object-pair-list-cons (json-Json-Object-pair-make key item) rest) = (key, item) ∷ flisted rest
+
+pub back-listed : (items : json-Json-list) → as_items (listed items) ≡ items
+back-listed json-Json-list-nil = refl
+back-listed (json-Json-list-cons item rest) = ap (json-Json-list-cons item) (back-listed rest)
+
+pub back-flisted : (fields : json-Json-Object-pair-list) → as_fields (flisted fields) ≡ fields
+back-flisted json-Json-Object-pair-list-nil = refl
+back-flisted (json-Json-Object-pair-list-cons (json-Json-Object-pair-make key item) rest) =
+    ap (json-Json-Object-pair-list-cons (json-Json-Object-pair-make key item)) (back-flisted rest)
+
+pub length-suffix : (front back : List ℕ) → length back ≤ length (front ++ back)
+length-suffix [] back = omega
+length-suffix (x ∷ more) back = omega only (length-suffix more back)
+
+pub length-prefix : (front back : List ℕ) → length front ≤ length (front ++ back)
+length-prefix [] back = omega
+length-prefix (x ∷ more) back = omega only (length-prefix more back)
+
+pub count-later : (pretty : Bool) (inner : List ℕ) (items : json-Json-list)
+    → count items ≤ length (later_items pretty inner items)
+count-later pretty inner json-Json-list-nil = omega
+count-later pretty inner (json-Json-list-cons item rest) =
+    omega only (count-later pretty inner rest, length-suffix (write pretty inner item) (later_items pretty inner rest),
+      length-suffix (new_line pretty inner) (write pretty inner item ++ later_items pretty inner rest))
+
+pub fcount-later : (pretty : Bool) (inner : List ℕ) (fields : json-Json-Object-pair-list)
+    → fcount fields ≤ length (later_fields pretty inner fields)
+fcount-later pretty inner json-Json-Object-pair-list-nil = omega
+fcount-later pretty inner (json-Json-Object-pair-list-cons first rest) =
+    omega only (fcount-later pretty inner rest, length-suffix (field pretty inner first) (later_fields pretty inner rest))
+
+pub ends-spaces : (close : List ℕ) (c : ℕ) (rest : List ℕ) → AllSpace close → ends (c ∷ rest) ≡ true
+    → ends (close ++ (c ∷ rest)) ≡ true
+ends-spaces [] c rest _ end = end
+ends-spaces (b ∷ more) c rest all _ = grind (all.0)
+
+pub lead-digits : (digits rest : List ℕ) → (digits ≡ [] → ⊥) → AreDigits digits → Leads (digits ++ rest)
+lead-digits [] rest nonempty _ = absurd (nonempty refl)
+lead-digits (b ∷ more) rest _ all = (grind (all.0), grind (all.0), grind (all.0))
+
+pub lead-write : (room : ℕ) (pretty : Bool) (prefix : List ℕ) (v : Json) (rest : List ℕ) → Readable room v
+    → Leads (write pretty prefix v ++ rest)
+lead-write room pretty prefix Null rest _ = (refl, refl, refl)
+lead-write room pretty prefix (Boolean true) rest _ = (refl, refl, refl)
+lead-write room pretty prefix (Boolean false) rest _ = (refl, refl, refl)
+lead-write room pretty prefix (Int (pos n)) rest _ =
+    lead-digits (of_natural n) rest (is_numeral n).0 (is_numeral n).1
+lead-write room pretty prefix (Int (negsuc m)) rest _ = (refl, refl, refl)
+lead-write room pretty prefix (Number x) rest none = absurd none
+lead-write room pretty prefix (Str text) rest _ = (refl, refl, refl)
+lead-write room pretty prefix (Array json-Json-list-nil) rest _ = (refl, refl, refl)
+lead-write room pretty prefix (Array (json-Json-list-cons item more)) rest _ = (refl, refl, refl)
+lead-write room pretty prefix (Object json-Json-Object-pair-list-nil) rest _ = (refl, refl, refl)
+lead-write room pretty prefix (Object (json-Json-Object-pair-list-cons first more)) rest _ = (refl, refl, refl)
+
+pub assoc-four : (a b c d e : List ℕ) → (a ++ (b ++ (c ++ d))) ++ e ≡ a ++ (b ++ (c ++ (d ++ e)))
+assoc-four a b c d e =
+    append_assoc a (b ++ (c ++ d)) e
+      ∙ ap (λ t. a ++ t) (append_assoc b (c ++ d) e ∙ ap (λ t. b ++ t) (append_assoc c d e))
+
+pub assoc-three : (a b c d : List ℕ) → ((a ++ (b ++ c)) ++ d) ≡ a ++ (b ++ (c ++ d))
+assoc-three a b c d = append_assoc a (b ++ c) d ∙ ap (λ t. a ++ t) (append_assoc b c d)
+
+-- One field of an object, its name, colon and value read.
+pub members-one : (element : Reader) (fuel : ℕ) (text : List ℕ) (done : List (List ℕ × Json)) (key after : List ℕ)
+    (item : Json) (next : List ℕ)
+    → starts 34 (skip_space text) ≡ true
+    → string (drop 1 (skip_space text)) ≡ Some (key, after)
+    → starts 58 (skip_space after) ≡ true
+    → element (skip_space (drop 1 (skip_space after))) ≡ Some (item, next)
+    → members element (suc fuel) text done ≡ fields_next element fuel (skip_space next) (done ++ [ (key, item) ])
+members-one element fuel text done key after item next quote_ found colon read = rw (quote_, found, colon, read) refl
+
+pub array-enter : (element : Reader) (text inside : List ℕ) → skip_space text ≡ inside → starts 93 inside ≡ false
+    → array (Some element) text ≡ items element (suc (length inside)) inside []
+array-enter element text inside skipped other = rw (skipped, other) refl
+
+pub object-enter : (element : Reader) (text inside : List ℕ) → skip_space text ≡ inside → starts 125 inside ≡ false
+    → object (Some element) text ≡ members element (suc (length inside)) inside []
+object-enter element text inside skipped other = rw (skipped, other) refl
+
+pub lead-no-close : (text : List ℕ) → Leads text → starts 93 text ≡ false
+lead-no-close [] none = absurd none
+lead-no-close (b ∷ more) lead = lead.1
+
+pub field-open : (a q sp w b : List ℕ)
+    → (a ++ (q ++ (58 ∷ (sp ++ w)))) ++ b ≡ a ++ (q ++ (58 ∷ (sp ++ (w ++ b))))
+field-open a q sp w b =
+    append_assoc a (q ++ (58 ∷ (sp ++ w))) b
+      ∙ ap (λ s. a ++ s) (append_assoc q (58 ∷ (sp ++ w)) b ∙ ap (λ s. q ++ (58 ∷ s)) (append_assoc sp w b))
+
+-- What follows the opening bracket, once the whitespace before the first item is skipped.
+abbrev pub items_text : Bool → List ℕ → json-Json-list → List ℕ → List ℕ → List ℕ
+items_text pretty inner json-Json-list-nil close rest = close ++ (93 ∷ rest)
+items_text pretty inner (json-Json-list-cons item more) close rest =
+    write pretty inner item ++ (later_items pretty inner more ++ (close ++ (93 ∷ rest)))
+
+-- What follows the opening brace, once the whitespace before the first name is skipped.
+abbrev pub fields_text : Bool → List ℕ → json-Json-Object-pair-list → List ℕ → List ℕ → List ℕ
+fields_text pretty inner json-Json-Object-pair-list-nil close rest = close ++ (125 ∷ rest)
+fields_text pretty inner (json-Json-Object-pair-list-cons (json-Json-Object-pair-make key item) more) close rest =
+    quote key ++ (58 ∷ (cond pretty [ 32 ] [] ++ (write pretty inner item
+      ++ (later_fields pretty inner more ++ (close ++ (125 ∷ rest))))))
+
+mutual
+  -- A value's text, with what ends a number after it, reads as the value.
+  pub reads : (room : ℕ) (pretty : Bool) (prefix : List ℕ) (v : Json) (rest : List ℕ)
+      → Readable room v → AllSpace prefix → ends rest ≡ true
+      → value room (write pretty prefix v ++ rest) ≡ Some (v, rest)
+  reads room pretty prefix Null rest _ _ _ = value-node room (write pretty prefix Null ++ rest)
+  reads room pretty prefix (Boolean true) rest _ _ _ = value-node room (write pretty prefix (Boolean true) ++ rest)
+  reads room pretty prefix (Boolean false) rest _ _ _ = value-node room (write pretty prefix (Boolean false) ++ rest)
+  reads room pretty prefix (Int k) rest small _ end = reads-integer room k rest small end
+  reads room pretty prefix (Number x) rest none _ _ = absurd none
+  reads room pretty prefix (Str text) rest utf8 _ _ =
+      value-node room (write pretty prefix (Str text) ++ rest)
+        ∙ ap (λ t. as_str (string t)) (append_assoc (escape_all (characters_of text)) [ 34 ] rest)
+        ∙ ap as_str (string-quote text rest utf8)
+  reads zero pretty prefix (Array _) rest none _ _ = absurd none
+  reads (suc room) pretty prefix (Array json-Json-list-nil) rest _ _ _ =
+      value-node (suc room) (write pretty prefix (Array json-Json-list-nil) ++ rest)
+  reads (suc room) pretty prefix (Array (json-Json-list-cons first more)) rest readable spaces end =
+      let inner = deeper pretty prefix in
+      let inner_spaces = space-deeper pretty prefix spaces in
+      let nli = new_line pretty inner in
+      let nlp = new_line pretty prefix in
+      let y = items_text pretty inner (json-Json-list-cons first more) nlp rest in
+      let shape : (nli ++ (write pretty inner first ++ (later_items pretty inner more ++ (nlp ++ [ 93 ])))) ++ rest
+            ≡ nli ++ y =
+          assoc-four nli (write pretty inner first) (later_items pretty inner more) (nlp ++ [ 93 ]) rest
+            ∙ ap (λ t. nli ++ (write pretty inner first ++ (later_items pretty inner more ++ t)))
+                (append_assoc nlp [ 93 ] rest) in
+      let lead = lead-write room pretty inner first (later_items pretty inner more ++ (nlp ++ (93 ∷ rest))) readable.0 in
+      let opened : array (Some (value room)) (nli ++ y) ≡ items (value room) (suc (length y)) y [] =
+          array-enter (value room) (nli ++ y) y
+            (skip-white nli y (space-line pretty inner inner_spaces) ∙ skip-lead y lead) (lead-no-close y lead) in
+      let enough : count (json-Json-list-cons first more) ≤ suc (length y) =
+          omega only (count-later pretty inner more,
+            length-prefix (later_items pretty inner more) (nlp ++ (93 ∷ rest)),
+            length-suffix (write pretty inner first) (later_items pretty inner more ++ (nlp ++ (93 ∷ rest)))) in
+      value-node (suc room) (write pretty prefix (Array (json-Json-list-cons first more)) ++ rest)
+        ∙ ap (array (Some (value room))) shape
+        ∙ opened
+        ∙ reads-items room pretty inner (json-Json-list-cons first more) [] (suc (length y)) [] nlp rest readable
+            inner_spaces tt (space-line pretty prefix spaces) omega enough
+        ∙ ap (λ l. Some (Array l, rest)) (back-listed (json-Json-list-cons first more))
+  reads zero pretty prefix (Object _) rest none _ _ = absurd none
+  reads (suc room) pretty prefix (Object json-Json-Object-pair-list-nil) rest _ _ _ =
+      value-node (suc room) (write pretty prefix (Object json-Json-Object-pair-list-nil) ++ rest)
+  reads (suc room) pretty prefix
+      (Object (json-Json-Object-pair-list-cons (json-Json-Object-pair-make key item) more)) rest readable spaces end =
+      let inner = deeper pretty prefix in
+      let inner_spaces = space-deeper pretty prefix spaces in
+      let nli = new_line pretty inner in
+      let nlp = new_line pretty prefix in
+      let q = quote key in
+      let sp = cond pretty [ 32 ] [] in
+      let w = write pretty inner item in
+      let l = later_fields pretty inner more in
+      let z = fields_text pretty inner (json-Json-Object-pair-list-cons (json-Json-Object-pair-make key item) more) nlp rest in
+      let first = field pretty inner (json-Json-Object-pair-make key item) in
+      let shape : (first ++ (l ++ (nlp ++ [ 125 ]))) ++ rest ≡ nli ++ z =
+          append_assoc first (l ++ (nlp ++ [ 125 ])) rest
+            ∙ ap (λ t. first ++ t) (append_assoc l (nlp ++ [ 125 ]) rest ∙ ap (λ t. l ++ t) (append_assoc nlp [ 125 ] rest))
+            ∙ field-open nli q sp w (l ++ (nlp ++ (125 ∷ rest))) in
+      let opened : object (Some (value room)) (nli ++ z) ≡ members (value room) (suc (length z)) z [] =
+          object-enter (value room) (nli ++ z) z (skip-white nli z (space-line pretty inner inner_spaces)) refl in
+      let t = nlp ++ (125 ∷ rest) in
+      let enough : fcount (json-Json-Object-pair-list-cons (json-Json-Object-pair-make key item) more) ≤ suc (length z) =
+          omega only (fcount-later pretty inner more, length-prefix l t, length-suffix w (l ++ t),
+            length-suffix sp (w ++ (l ++ t)), length-suffix q (58 ∷ (sp ++ (w ++ (l ++ t))))) in
+      value-node (suc room) (write pretty prefix
+          (Object (json-Json-Object-pair-list-cons (json-Json-Object-pair-make key item) more)) ++ rest)
+        ∙ ap (object (Some (value room))) shape
+        ∙ opened
+        ∙ reads-fields room pretty inner (json-Json-Object-pair-list-cons (json-Json-Object-pair-make key item) more) []
+            (suc (length z)) [] nlp rest readable inner_spaces tt (space-line pretty prefix spaces) omega enough
+        ∙ ap (λ f. Some (Object f, rest))
+            (back-flisted (json-Json-Object-pair-list-cons (json-Json-Object-pair-make key item) more))
+
+  -- The items of an array, from the first, read until the closing bracket.
+  pub reads-items : (room : ℕ) (pretty : Bool) (inner : List ℕ) (all : json-Json-list) (done : List Json)
+      (fuel : ℕ) (ws close rest : List ℕ)
+      → ItemsReadable room all → AllSpace inner → AllSpace ws → AllSpace close → 0 < count all → count all ≤ fuel
+      → items (value room) fuel (ws ++ items_text pretty inner all close rest) done
+        ≡ Some (Array (as_items (done ++ listed all)), rest)
+  reads-items room pretty inner json-Json-list-nil done fuel ws close rest _ _ _ _ some_ _ = absurd (omega only (some_))
+  reads-items room pretty inner (json-Json-list-cons x more) done zero ws close rest _ _ _ _ _ enough =
+      absurd (omega only (enough))
+  reads-items room pretty inner (json-Json-list-cons x json-Json-list-nil) done (suc fuel) ws close rest
+      readable inner_spaces ws_spaces close_spaces _ _ =
+      let after = close ++ (93 ∷ rest) in
+      let read : value room (skip_space (ws ++ (write pretty inner x ++ after))) ≡ Some (x, after) =
+          ap (value room) (skip-white ws (write pretty inner x ++ after) ws_spaces
+              ∙ skip-lead (write pretty inner x ++ after) (lead-write room pretty inner x after readable.0))
+            ∙ reads room pretty inner x after readable.0 inner_spaces (ends-spaces close 93 rest close_spaces refl) in
+      items-some (value room) fuel (ws ++ (write pretty inner x ++ after)) done x after read
+        ∙ ap (λ a. items_next (value room) fuel a (done ++ [ x ])) (skip-white close (93 ∷ rest) close_spaces)
+        ∙ next-close (value room) fuel (93 ∷ rest) (done ++ [ x ]) refl refl
+  reads-items room pretty inner (json-Json-list-cons x (json-Json-list-cons y more)) done (suc fuel) ws close rest
+      readable inner_spaces ws_spaces close_spaces _ enough =
+      let nli = new_line pretty inner in
+      let tail = close ++ (93 ∷ rest) in
+      let after = later_items pretty inner (json-Json-list-cons y more) ++ tail in
+      let read : value room (skip_space (ws ++ (write pretty inner x ++ after))) ≡ Some (x, after) =
+          ap (value room) (skip-white ws (write pretty inner x ++ after) ws_spaces
+              ∙ skip-lead (write pretty inner x ++ after) (lead-write room pretty inner x after readable.0))
+            ∙ reads room pretty inner x after readable.0 inner_spaces refl in
+      items-some (value room) fuel (ws ++ (write pretty inner x ++ after)) done x after read
+        ∙ next-comma (value room) fuel after (done ++ [ x ]) refl
+        ∙ ap (λ t. items (value room) fuel t (done ++ [ x ]))
+            (assoc-three nli (write pretty inner y) (later_items pretty inner more) tail)
+        ∙ reads-items room pretty inner (json-Json-list-cons y more) (done ++ [ x ]) fuel nli close rest readable.1
+            inner_spaces (space-line pretty inner inner_spaces) close_spaces omega (omega only (enough))
+        ∙ ap (λ l. Some (Array (as_items l), rest)) (append_assoc done [ x ] (listed (json-Json-list-cons y more)))
+
+  -- The fields of an object, from the first, read until the closing brace.
+  pub reads-fields : (room : ℕ) (pretty : Bool) (inner : List ℕ) (all : json-Json-Object-pair-list)
+      (done : List (List ℕ × Json)) (fuel : ℕ) (ws close rest : List ℕ)
+      → FieldsReadable room all → AllSpace inner → AllSpace ws → AllSpace close → 0 < fcount all → fcount all ≤ fuel
+      → members (value room) fuel (ws ++ fields_text pretty inner all close rest) done
+        ≡ Some (Object (as_fields (done ++ flisted all)), rest)
+  reads-fields room pretty inner json-Json-Object-pair-list-nil done fuel ws close rest _ _ _ _ some_ _ =
+      absurd (omega only (some_))
+  reads-fields room pretty inner (json-Json-Object-pair-list-cons first more) done zero ws close rest _ _ _ _ _ enough =
+      absurd (omega only (enough))
+  reads-fields room pretty inner
+      (json-Json-Object-pair-list-cons (json-Json-Object-pair-make key item) json-Json-Object-pair-list-nil) done
+      (suc fuel) ws close rest readable inner_spaces ws_spaces close_spaces _ _ =
+      let sp = cond pretty [ 32 ] [] in
+      let after = close ++ (125 ∷ rest) in
+      let tail = 58 ∷ (sp ++ (write pretty inner item ++ after)) in
+      let named : skip_space (ws ++ (quote key ++ tail)) ≡ quote key ++ tail = skip-white ws (quote key ++ tail) ws_spaces in
+      let found : string (drop 1 (skip_space (ws ++ (quote key ++ tail)))) ≡ Some (key, tail) =
+          ap (λ s. string (drop 1 s)) named
+            ∙ ap string (append_assoc (escape_all (characters_of key)) [ 34 ] tail)
+            ∙ string-quote key tail readable.0 in
+      let read : value room (skip_space (drop 1 (skip_space tail))) ≡ Some (item, after) =
+          ap (value room) (skip-white sp (write pretty inner item ++ after) (space-after-colon pretty)
+              ∙ skip-lead (write pretty inner item ++ after) (lead-write room pretty inner item after readable.1))
+            ∙ reads room pretty inner item after readable.1 inner_spaces (ends-spaces close 125 rest close_spaces refl) in
+      members-one (value room) fuel (ws ++ (quote key ++ tail)) done key tail item after (ap (starts 34) named) found refl read
+        ∙ ap (λ a. fields_next (value room) fuel a (done ++ [ (key, item) ])) (skip-white close (125 ∷ rest) close_spaces)
+        ∙ fields-close (value room) fuel (125 ∷ rest) (done ++ [ (key, item) ]) refl refl
+  reads-fields room pretty inner
+      (json-Json-Object-pair-list-cons (json-Json-Object-pair-make key item)
+        (json-Json-Object-pair-list-cons (json-Json-Object-pair-make key2 item2) more)) done
+      (suc fuel) ws close rest readable inner_spaces ws_spaces close_spaces _ enough =
+      let sp = cond pretty [ 32 ] [] in
+      let nli = new_line pretty inner in
+      let after = later_fields pretty inner
+          (json-Json-Object-pair-list-cons (json-Json-Object-pair-make key2 item2) more) ++ (close ++ (125 ∷ rest)) in
+      let tail = 58 ∷ (sp ++ (write pretty inner item ++ after)) in
+      let named : skip_space (ws ++ (quote key ++ tail)) ≡ quote key ++ tail = skip-white ws (quote key ++ tail) ws_spaces in
+      let found : string (drop 1 (skip_space (ws ++ (quote key ++ tail)))) ≡ Some (key, tail) =
+          ap (λ s. string (drop 1 s)) named
+            ∙ ap string (append_assoc (escape_all (characters_of key)) [ 34 ] tail)
+            ∙ string-quote key tail readable.0 in
+      let read : value room (skip_space (drop 1 (skip_space tail))) ≡ Some (item, after) =
+          ap (value room) (skip-white sp (write pretty inner item ++ after) (space-after-colon pretty)
+              ∙ skip-lead (write pretty inner item ++ after) (lead-write room pretty inner item after readable.1))
+            ∙ reads room pretty inner item after readable.1 inner_spaces refl in
+      let more_text = later_fields pretty inner more in
+      let close_text = close ++ (125 ∷ rest) in
+      members-one (value room) fuel (ws ++ (quote key ++ tail)) done key tail item after (ap (starts 34) named) found refl read
+        ∙ fields-comma (value room) fuel after (done ++ [ (key, item) ]) refl
+        ∙ ap (λ s. members (value room) fuel s (done ++ [ (key, item) ]))
+            (append_assoc (field pretty inner (json-Json-Object-pair-make key2 item2)) more_text close_text
+              ∙ field-open nli (quote key2) sp (write pretty inner item2) (more_text ++ close_text))
+        ∙ reads-fields room pretty inner (json-Json-Object-pair-list-cons (json-Json-Object-pair-make key2 item2) more)
+            (done ++ [ (key, item) ]) fuel nli close rest readable.2 inner_spaces (space-line pretty inner inner_spaces)
+            close_spaces omega (omega only (enough))
+        ∙ ap (λ f. Some (Object (as_fields f), rest))
+            (append_assoc done [ (key, item) ]
+              (flisted (json-Json-Object-pair-list-cons (json-Json-Object-pair-make key2 item2) more)))
+
+-- Parsing the whole text of a readable value gives the value.
+pub reads-back : (pretty : Bool) (v : Json) → Readable 128 v → parse (write pretty [] v) ≡ Some v
+reads-back pretty v readable =
+    let text = write pretty [] v in
+    ap parse (sym (append-nil text))
+      ∙ rw (skip-lead (text ++ []) (lead-write 128 pretty [] v [] readable), reads 128 pretty [] v [] readable tt refl) refl

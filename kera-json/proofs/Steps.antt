@@ -1,0 +1,624 @@
+-- How the twins of `specs/Parse.antt` step, at an index of the bytes, as the parser's loops see them.
+
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, true, ℕ, length, drop, take,
+    ◌||◌, ◌&&◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from native.List use drop-take, drop-append_of_le, drop_of_length-le, drop-drop, get_elem?, get_elem?-eq-none, length-drop, length-take
+from std.List use append_assoc
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.core.specs.Lemmas.Text.Characters use utf8_of_ascii
+from Rattle.core.specs.Numbers.Decimal use AreDigits, ParsesNatural, value_after
+from RattleGenerated.Prelude use Err, Ok, Result, inl, inr, ◌⊎◌, pos, ℤ, ◌-ℤ◌
+from RattleIntegers.Integer use negsuc, neg_ℤ
+from RattleIntegers.Proofs.Integer use integers
+from Rattle.core.specs.Numbers.FloatText use ParsesFloat, float_of
+from RattleIeee.Float use Float, binary64
+from Rattle.kera_json.types use json-Json as Json, Array, Object
+from Rattle.kera_json.types use json-Json-list-back as as_items, json-Json-Object-pair-list-back as as_fields
+from Rattle.kera_json.types use Float as Number
+from Rattle.core.specs.Lemmas.Text.Str use test_in, test_out
+from std.Path use ap, refl, subst, sym, ◌∙◌
+from Rattle.kera_json.specs.Parse use
+    IsNumeral, body, checked, digits_len, ended, escaped, exponent_len, float_value, number_exponent, number_fraction,
+    number_parts, string, node, Reader, items, members, nested, value, numeral_value, read_number, fraction_len, hex4, is_digit, starts, whole_len, is_high, is_low, is_plain, is_prefix, is_space, low_half, pair,
+    prepend, skip_space, unescape, unicode, utf8
+
+-- ---- Whitespace
+
+pub skip-step : (bytes : List ℕ) (i byte : ℕ) → get_elem? bytes i ≡ Some byte → is_space byte ≡ true
+    → skip_space (drop i bytes) ≡ skip_space (drop (i + 1) bytes)
+skip-step bytes i byte found space = ap skip_space (drop_next bytes i found) ∙ grind_qf (space)
+
+pub skip-stop : (bytes : List ℕ) (i byte : ℕ) → get_elem? bytes i ≡ Some byte → is_space byte ≡ false
+    → skip_space (drop i bytes) ≡ drop i bytes
+skip-stop bytes i byte found other =
+    ap skip_space (drop_next bytes i found) ∙ grind_qf (other) ∙ sym (drop_next bytes i found)
+
+pub skip-end : (bytes : List ℕ) (i : ℕ) → length bytes ≤ i → skip_space (drop i bytes) ≡ drop i bytes
+skip-end bytes i ended = rw (drop_of_length-le bytes ended) refl
+
+-- ---- Digits
+
+pub digits-step : (bytes : List ℕ) (i byte : ℕ) → get_elem? bytes i ≡ Some byte → is_digit byte ≡ true
+    → digits_len (drop i bytes) ≡ 1 + digits_len (drop (i + 1) bytes)
+digits-step bytes i byte found digit = ap digits_len (drop_next bytes i found) ∙ grind_qf (digit)
+
+pub digits-stop : (bytes : List ℕ) (i byte : ℕ) → get_elem? bytes i ≡ Some byte → is_digit byte ≡ false
+    → digits_len (drop i bytes) ≡ 0
+digits-stop bytes i byte found other = ap digits_len (drop_next bytes i found) ∙ grind_qf (other)
+
+pub digits-end : (bytes : List ℕ) (i : ℕ) → length bytes ≤ i → digits_len (drop i bytes) ≡ 0
+digits-end bytes i ended = rw (drop_of_length-le bytes ended) refl
+
+-- ---- Words
+
+pub prefix-step : (word bytes : List ℕ) (i j byte : ℕ)
+    → get_elem? word i ≡ Some byte → get_elem? bytes j ≡ Some byte
+    → is_prefix (drop i word) (drop j bytes) ≡ is_prefix (drop (i + 1) word) (drop (j + 1) bytes)
+prefix-step word bytes i j byte in_word in_bytes =
+    ap (λ w. is_prefix w (drop j bytes)) (drop_next word i in_word)
+      ∙ ap (is_prefix (byte ∷ drop (i + 1) word)) (drop_next bytes j in_bytes)
+      ∙ grind_qf
+
+pub prefix-differs : (word bytes : List ℕ) (i j w b : ℕ)
+    → get_elem? word i ≡ Some w → get_elem? bytes j ≡ Some b → (w ≡ b → ⊥)
+    → is_prefix (drop i word) (drop j bytes) ≡ false
+prefix-differs word bytes i j w b in_word in_bytes differ =
+    ap (λ x. is_prefix x (drop j bytes)) (drop_next word i in_word)
+      ∙ ap (is_prefix (w ∷ drop (i + 1) word)) (drop_next bytes j in_bytes)
+      ∙ grind_qf (differ)
+
+pub prefix-done : (word bytes : List ℕ) (i : ℕ) → length word ≤ i → is_prefix (drop i word) bytes ≡ true
+prefix-done word bytes i ended = rw (drop_of_length-le word ended) refl
+
+pub prefix-short : (word text : List ℕ) → length text < length word → is_prefix word text ≡ false
+prefix-short [] text short = absurd (omega only (short))
+prefix-short (w ∷ ws) [] short = refl
+prefix-short (w ∷ ws) (b ∷ bs) short = grind_qf (prefix-short ws bs (omega only (short)))
+
+-- ---- Escapes
+
+pub drop-next : (bytes : List ℕ) (i j x : ℕ) → j ≡ i + 1 → get_elem? bytes i ≡ Some x → drop i bytes ≡ x ∷ drop j bytes
+drop-next bytes i j x next found = drop_next bytes i found ∙ ap (λ n. x ∷ drop n bytes) (sym next)
+
+pub drop-four : (bytes : List ℕ) (at a b c d : ℕ)
+    → get_elem? bytes at ≡ Some a → get_elem? bytes (at + 1) ≡ Some b
+    → get_elem? bytes (at + 2) ≡ Some c → get_elem? bytes (at + 3) ≡ Some d
+    → drop at bytes ≡ a ∷ b ∷ c ∷ d ∷ drop (at + 4) bytes
+drop-four bytes at a b c d ha hb hc hd =
+    drop-next bytes at (at + 1) a omega ha
+      ∙ ap (λ r. a ∷ r) (drop-next bytes (at + 1) (at + 2) b omega hb
+        ∙ ap (λ r. b ∷ r) (drop-next bytes (at + 2) (at + 3) c omega hc
+          ∙ ap (λ r. c ∷ r) (drop-next bytes (at + 3) (at + 4) d omega hd)))
+
+pub hex4-short : (text : List ℕ) → length text < 4 → hex4 text ≡ None
+hex4-short [] _ = refl
+hex4-short (a ∷ []) _ = refl
+hex4-short (a ∷ b ∷ []) _ = refl
+hex4-short (a ∷ b ∷ c ∷ []) _ = refl
+hex4-short (a ∷ b ∷ c ∷ d ∷ rest) short = absurd (grind (short))
+
+pub escaped-end : (bytes : List ℕ) (at : ℕ) → length bytes ≤ at → escaped (drop at bytes) ≡ None
+escaped-end bytes at ended = rw (drop_of_length-le bytes ended) refl
+
+pub escaped-u : (bytes : List ℕ) (at : ℕ) → get_elem? bytes at ≡ Some 117
+    → escaped (drop at bytes) ≡ unicode (drop (at + 1) bytes)
+escaped-u bytes at found = ap escaped (drop_next bytes at found)
+
+pub escaped-letter : (bytes : List ℕ) (at letter : ℕ) → get_elem? bytes at ≡ Some letter → (letter ≡ 117 → ⊥)
+    → escaped (drop at bytes)
+      ≡ elim (unescape letter) [ Some byte ↦ prepend [ byte ] (body (drop (at + 1) bytes)) | None ↦ None ]
+escaped-letter bytes at letter found other =
+    let not_u : eqb letter 117 ≡ false = grind (other) in
+    ap escaped (drop_next bytes at found) ∙ rw not_u refl
+
+pub unicode-none : (text : List ℕ) → hex4 text ≡ None → unicode text ≡ None
+unicode-none [] _ = refl
+unicode-none (a ∷ []) _ = refl
+unicode-none (a ∷ b ∷ []) _ = refl
+unicode-none (a ∷ b ∷ c ∷ []) _ = refl
+unicode-none (a ∷ b ∷ c ∷ d ∷ rest) none = rw none refl
+
+abbrev pub after_code : ℕ → List ℕ → Option (List ℕ × List ℕ)
+after_code code rest =
+    cond (is_high code) (low_half code rest) (cond (is_low code) None (prepend (utf8 code) (body rest)))
+
+pub unicode-some : (text : List ℕ) (code : ℕ) → hex4 text ≡ Some code → unicode text ≡ after_code code (drop 4 text)
+unicode-some [] code none = absurd (grind_qf (none))
+unicode-some (a ∷ []) code none = absurd (grind_qf (none))
+unicode-some (a ∷ b ∷ []) code none = absurd (grind_qf (none))
+unicode-some (a ∷ b ∷ c ∷ []) code none = absurd (grind_qf (none))
+unicode-some (a ∷ b ∷ c ∷ d ∷ rest) code found = rw found refl
+
+pub low_half-short : (high : ℕ) (text : List ℕ) → length text < 2 → low_half high text ≡ None
+low_half-short high [] _ = refl
+low_half-short high (s ∷ []) _ = refl
+low_half-short high (s ∷ u ∷ rest) short = absurd (grind (short))
+
+pub low_half-not : (high s u : ℕ) (rest : List ℕ) → (eqb s 92 && eqb u 117) ≡ false
+    → low_half high (s ∷ u ∷ rest) ≡ None
+low_half-not high s u [] _ = refl
+low_half-not high s u (a ∷ []) _ = refl
+low_half-not high s u (a ∷ b ∷ []) _ = refl
+low_half-not high s u (a ∷ b ∷ c ∷ []) _ = refl
+low_half-not high s u (a ∷ b ∷ c ∷ d ∷ rest) other = rw other refl
+
+pub low_half-none : (high : ℕ) (rest : List ℕ) → hex4 rest ≡ None → low_half high (92 ∷ 117 ∷ rest) ≡ None
+low_half-none high [] _ = refl
+low_half-none high (a ∷ []) _ = refl
+low_half-none high (a ∷ b ∷ []) _ = refl
+low_half-none high (a ∷ b ∷ c ∷ []) _ = refl
+low_half-none high (a ∷ b ∷ c ∷ d ∷ rest) none = rw none refl
+
+pub low_half-some : (high low : ℕ) (rest : List ℕ) → hex4 rest ≡ Some low
+    → low_half high (92 ∷ 117 ∷ rest) ≡ cond (is_low low) (prepend (utf8 (pair high low)) (body (drop 4 rest))) None
+low_half-some high low [] none = absurd (grind_qf (none))
+low_half-some high low (a ∷ []) none = absurd (grind_qf (none))
+low_half-some high low (a ∷ b ∷ []) none = absurd (grind_qf (none))
+low_half-some high low (a ∷ b ∷ c ∷ []) none = absurd (grind_qf (none))
+low_half-some high low (a ∷ b ∷ c ∷ d ∷ rest) found = rw found refl
+
+pub drop-after : (bytes : List ℕ) (at k j : ℕ) → j ≡ at + k → drop k (drop at bytes) ≡ drop j bytes
+drop-after bytes at k j same = drop-drop k at bytes ∙ ap (λ n. drop n bytes) (sym same)
+
+pub low_half-first : (high s : ℕ) (rest : List ℕ) → (s ≡ 92 → ⊥) → low_half high (s ∷ rest) ≡ None
+low_half-first high s [] _ = refl
+low_half-first high s (u ∷ rest) other = low_half-not high s u rest (grind (other))
+
+pub low-not-backslash : (bytes : List ℕ) (i high s : ℕ) → get_elem? bytes i ≡ Some s → (s ≡ 92 → ⊥)
+    → low_half high (drop i bytes) ≡ None
+low-not-backslash bytes i high s found other =
+    ap (low_half high) (drop_next bytes i found) ∙ low_half-first high s (drop (i + 1) bytes) other
+
+pub low-not-u : (bytes : List ℕ) (i j high u : ℕ) → j ≡ i + 1 → get_elem? bytes i ≡ Some 92
+    → get_elem? bytes j ≡ Some u → (u ≡ 117 → ⊥) → low_half high (drop i bytes) ≡ None
+low-not-u bytes i j high u next slash found other =
+    let found' : get_elem? bytes (i + 1) ≡ Some u = subst (λ n. get_elem? bytes n ≡ Some u) next found in
+    ap (low_half high) (drop_next bytes i slash ∙ ap (λ r. 92 ∷ r) (drop_next bytes (i + 1) found'))
+      ∙ low_half-not high 92 u (drop (i + 1 + 1) bytes) (grind (other))
+
+pub low-pair : (bytes : List ℕ) (i j high : ℕ) → j ≡ i + 1 → get_elem? bytes i ≡ Some 92
+    → get_elem? bytes j ≡ Some 117 → low_half high (drop i bytes) ≡ low_half high (92 ∷ 117 ∷ drop (i + 2) bytes)
+low-pair bytes i j high next slash u =
+    let u' : get_elem? bytes (i + 1) ≡ Some 117 = subst (λ n. get_elem? bytes n ≡ Some 117) next u in
+    ap (low_half high)
+      (drop_next bytes i slash ∙ ap (λ r. 92 ∷ r) (drop-next bytes (i + 1) (i + 2) 117 omega u'))
+
+pub cond-true : {A : Type 0} (b : Bool) (x y : A) → b ≡ true → cond b x y ≡ x
+cond-true b x y holds = rw holds refl
+
+pub cond-false : {A : Type 0} (b : Bool) (x y : A) → b ≡ false → cond b x y ≡ y
+cond-false b x y no_ = rw no_ refl
+
+pub after-high : (code : ℕ) (rest : List ℕ) → is_high code ≡ true → after_code code rest ≡ low_half code rest
+after-high code rest high = rw high refl
+
+pub after-low : (code : ℕ) (rest : List ℕ) → is_high code ≡ false → is_low code ≡ true → after_code code rest ≡ None
+after-low code rest high low = rw (high, low) refl
+
+pub after-plain : (code : ℕ) (rest : List ℕ) → is_high code ≡ false → is_low code ≡ false
+    → after_code code rest ≡ prepend (utf8 code) (body rest)
+after-plain code rest high low = rw (high, low) refl
+
+-- ---- Strings
+
+pub body-plain : (bytes : List ℕ) (i byte : ℕ) → get_elem? bytes i ≡ Some byte → is_plain byte ≡ true
+    → body (drop i bytes) ≡ prepend [ byte ] (body (drop (i + 1) bytes))
+body-plain bytes i byte found plain =
+    let quote : eqb byte 34 ≡ false = grind (plain) in
+    let slash : eqb byte 92 ≡ false = grind (plain) in
+    let printable : leb 32 byte ≡ true = grind (plain) in
+    ap body (drop_next bytes i found) ∙ rw (quote, slash, printable) refl
+
+pub body-quote : (bytes : List ℕ) (i : ℕ) → get_elem? bytes i ≡ Some 34 → body (drop i bytes) ≡ Some ([], drop (i + 1) bytes)
+body-quote bytes i found = ap body (drop_next bytes i found)
+
+pub body-escape : (bytes : List ℕ) (i : ℕ) → get_elem? bytes i ≡ Some 92 → body (drop i bytes) ≡ escaped (drop (i + 1) bytes)
+body-escape bytes i found = ap body (drop_next bytes i found)
+
+pub body-control : (bytes : List ℕ) (i byte : ℕ) → get_elem? bytes i ≡ Some byte → is_plain byte ≡ false
+    → (byte ≡ 34 → ⊥) → (byte ≡ 92 → ⊥) → body (drop i bytes) ≡ None
+body-control bytes i byte found other not_quote not_slash =
+    let quote : eqb byte 34 ≡ false = grind (not_quote) in
+    let slash : eqb byte 92 ≡ false = grind (not_slash) in
+    let control : leb 32 byte ≡ false = grind (other, not_quote, not_slash) in
+    ap body (drop_next bytes i found) ∙ rw (quote, slash, control) refl
+
+pub body-end : (bytes : List ℕ) (i : ℕ) → length bytes ≤ i → body (drop i bytes) ≡ None
+body-end bytes i ended = rw (drop_of_length-le bytes ended) refl
+
+pub prepend-prepend : (front back : List ℕ) (read : Option (List ℕ × List ℕ))
+    → prepend front (prepend back read) ≡ prepend (front ++ back) read
+prepend-prepend front back None = refl
+prepend-prepend front back (Some read) = ap (λ bytes. Some (bytes, read.1)) (sym (append_assoc front back read.0))
+
+pub slice-empty : (bytes : List ℕ) (i : ℕ) → drop i (take i bytes) ≡ []
+slice-empty bytes i = drop_of_length-le (take i bytes) (omega only (length-take i bytes))
+
+pub slice-next : (bytes : List ℕ) (start i byte : ℕ) → start ≤ i → get_elem? bytes i ≡ Some byte
+    → drop start (take (i + 1) bytes) ≡ drop start (take i bytes) ++ [ byte ]
+slice-next bytes start i byte before found =
+    let within : i < length bytes = grind (get_elem?-eq-none, found) in
+    let short : start ≤ length (take i bytes) = omega only (before, within, length-take i bytes) in
+    ap (drop start) (take_next bytes i found) ∙ drop-append_of_le start (take i bytes) [ byte ] short
+
+pub checked-utf8 : (decoded rest : List ℕ) → is_utf8 decoded ≡ true → checked (Some (decoded, rest)) ≡ Some (decoded, rest)
+checked-utf8 decoded rest utf8 = rw utf8 refl
+
+pub checked-not : (decoded rest : List ℕ) → is_utf8 decoded ≡ false → checked (Some (decoded, rest)) ≡ None
+checked-not decoded rest other = rw other refl
+
+pub prepend-nil : (read : Option (List ℕ × List ℕ)) → prepend [] read ≡ read
+prepend-nil None = refl
+prepend-nil (Some read) = refl
+
+pub not-utf8 : (bytes : List ℕ) → (IsUtf8 bytes → ⊥) → is_utf8 bytes ≡ false
+not-utf8 bytes bad = elim (is_utf8 bytes) as (λ b. is_utf8 bytes ≡ b → b ≡ false) [
+  | true ↦ λ yes_. absurd (bad (test_out bytes yes_))
+  | false ↦ λ _. refl
+] refl
+
+-- ---- Numbers
+
+pub starts-yes : (bytes : List ℕ) (i c : ℕ) → get_elem? bytes i ≡ Some c → starts c (drop i bytes) ≡ true
+starts-yes bytes i c found = ap (starts c) (drop_next bytes i found) ∙ grind_qf
+
+pub starts-other : (bytes : List ℕ) (i c b : ℕ) → get_elem? bytes i ≡ Some b → (b ≡ c → ⊥)
+    → starts c (drop i bytes) ≡ false
+starts-other bytes i c b found other = ap (starts c) (drop_next bytes i found) ∙ grind_qf (other)
+
+pub starts-end : (bytes : List ℕ) (i c : ℕ) → length bytes ≤ i → starts c (drop i bytes) ≡ false
+starts-end bytes i c ended = rw (drop_of_length-le bytes ended) refl
+
+pub whole-at : (bytes : List ℕ) (i b : ℕ) → get_elem? bytes i ≡ Some b
+    → whole_len (drop i bytes) ≡ cond (eqb b 48) (Some 1) (cond (is_digit b) (Some (digits_len (drop i bytes))) None)
+whole-at bytes i b found =
+    ap whole_len (drop_next bytes i found)
+      ∙ ap (λ t. cond (eqb b 48) (Some 1) (cond (is_digit b) (Some (digits_len t)) None)) (sym (drop_next bytes i found))
+
+pub whole-end : (bytes : List ℕ) (i : ℕ) → length bytes ≤ i → whole_len (drop i bytes) ≡ None
+whole-end bytes i ended = rw (drop_of_length-le bytes ended) refl
+
+pub fraction-at : (bytes : List ℕ) (at : ℕ)
+    → fraction_len (drop at bytes)
+      ≡ cond (starts 46 (drop at bytes))
+          (cond (eqb (digits_len (drop (at + 1) bytes)) 0) None (Some (1 + digits_len (drop (at + 1) bytes))))
+          (Some 0)
+fraction-at bytes at = rw (drop-drop 1 at bytes) refl
+
+pub exponent-at : (bytes : List ℕ) (at s : ℕ)
+    → s ≡ cond (starts 43 (drop (at + 1) bytes) || starts 45 (drop (at + 1) bytes)) 1 0
+    → exponent_len (drop at bytes)
+      ≡ cond (starts 101 (drop at bytes) || starts 69 (drop at bytes))
+          (cond (eqb (digits_len (drop (at + 1 + s) bytes)) 0) None (Some (1 + s + digits_len (drop (at + 1 + s) bytes))))
+          (Some 0)
+exponent-at bytes at s sign =
+    let shifted : at + (1 + s) ≡ at + 1 + s = omega in
+    rw (drop-drop 1 at bytes, ← sign, drop-drop (1 + s) at bytes, shifted) refl
+
+pub digits-ascii : (digits : List ℕ) → AreDigits digits
+    → (i byte : ℕ) → i < length digits → get_elem? digits i ≡ Some byte → byte < 0x80
+digits-ascii [] _ i byte within found = absurd (grind_qf (found))
+digits-ascii (x ∷ rest) all zero byte within found = grind_qf (found, all.0)
+digits-ascii (x ∷ rest) all (suc i) byte within found = digits-ascii rest all.1 i byte (grind (within)) found
+
+pub digits-utf8 : (digits : List ℕ) → AreDigits digits → IsUtf8 digits
+digits-utf8 digits all = utf8_of_ascii digits (digits-ascii digits all)
+
+-- What the library's parse of a `u64` gives for one or more digits.
+pub reads-numeral : {E : Type 0} (most : ℕ) (digits : List ℕ) (read : Result ℕ E) → ended digits ≡ false
+    → AreDigits digits → ParsesNatural most digits read
+    → elim read [ Ok n ↦ n ≡ value_after 0 digits | Err _ ↦ most < value_after 0 digits ]
+reads-numeral most [] read nonempty _ _ = absurd (grind_qf (nonempty))
+reads-numeral most (x ∷ rest) (Ok n) _ all parses =
+    let reads = ((parses n).0 refl).0 in
+    elim reads [
+      | inl numeral ↦ sym numeral.2
+      | inr signed_ ↦ absurd (grind_qf (signed_.1, all.0))
+    ]
+reads-numeral most (x ∷ rest) (Err e) _ all parses =
+    let cases : (value_after 0 (x ∷ rest) ≤ most) ⊎ (most < value_after 0 (x ∷ rest)) = omega in
+    elim cases [
+      | inl fits ↦
+          let wrong = (parses (value_after 0 (x ∷ rest))).1 (inl ((λ empty. grind_qf (empty)), all, refl), fits) in
+          absurd (grind_qf (wrong))
+      | inr big ↦ big
+    ]
+
+pub neg-step : (m : ℕ) → neg_ℤ (pos m) -ℤ pos 1 ≡ negsuc m
+neg-step zero = refl
+neg-step (suc m) = grind (integers)
+
+pub slice-take : (bytes : List ℕ) (start count : ℕ) → drop start (take (start + count) bytes) ≡ take count (drop start bytes)
+slice-take bytes start count =
+    let back : start + count - start ≡ count = omega in
+    drop-take start (start + count) bytes ∙ ap (λ n. take n (drop start bytes)) back
+
+abbrev pub read_at : Bool → Option (List ℕ) → List ℕ → List ℕ → ℕ → Option (Json × List ℕ)
+read_at negative digits bytes numeral end = elim (numeral_value negative digits numeral) [
+  | Some json ↦ Some (json, drop end bytes)
+  | None ↦ None
+]
+
+pub read-number-at : (bytes : List ℕ) (at : ℕ) (negative : Bool) (sign whole fraction exponent end : ℕ)
+    → end ≡ at + sign + whole + fraction + exponent
+    → read_number (drop at bytes) negative sign whole fraction exponent
+      ≡ read_at negative (cond (eqb (fraction + exponent) 0) (Some (take whole (drop (at + sign) bytes))) None)
+          bytes (drop at (take end bytes)) end
+read-number-at bytes at negative sign whole fraction exponent end same =
+    let len = sign + whole + fraction + exponent in
+    let whole_end : at + len ≡ end = omega only (same) in
+    rw (drop-drop sign at bytes, ← slice-take bytes at len, drop-drop len at bytes, whole_end) refl
+
+pub float-ok : (numeral : List ℕ) (x : Float) → is_utf8 numeral ≡ true → float_of binary64 numeral ≡ Some x
+    → float_value numeral ≡ Some (Number x)
+float-ok numeral x utf8 found = rw (utf8, found) refl
+
+pub float-none : (numeral : List ℕ) → float_of binary64 numeral ≡ None → float_value numeral ≡ None
+float-none numeral missing =
+    let nothing : Option Json = None in
+    let both : (b : Bool) → cond b nothing nothing ≡ nothing = λ b. elim b as (λ c. cond c nothing nothing ≡ nothing) [
+      | true ↦ refl
+      | false ↦ refl
+    ] in
+    rw missing (both (is_utf8 numeral))
+
+pub float-not-utf8 : (numeral : List ℕ) → is_utf8 numeral ≡ false → float_value numeral ≡ None
+float-not-utf8 numeral other = rw other refl
+
+pub parsed-float : {E : Type 0} (numeral : List ℕ) (read : Result Float E) → ParsesFloat binary64 numeral read
+    → elim read [ Ok x ↦ float_of binary64 numeral ≡ Some x | Err _ ↦ float_of binary64 numeral ≡ None ]
+parsed-float numeral (Ok x) parses = (parses x).0 refl
+parsed-float numeral (Err e) parses =
+    elim (float_of binary64 numeral) as (λ found. float_of binary64 numeral ≡ found → float_of binary64 numeral ≡ None) [
+      | Some y ↦ λ found. absurd (grind_qf ((parses y).1 found))
+      | None ↦ λ found. found
+    ] refl
+
+pub parts-none : (bytes : List ℕ) (at s : ℕ) → whole_len (drop (at + s) bytes) ≡ None
+    → number_parts (drop at bytes) s ≡ None
+parts-none bytes at s none = rw (drop-drop s at bytes, none) refl
+
+pub parts-some : (bytes : List ℕ) (at s w : ℕ) → whole_len (drop (at + s) bytes) ≡ Some w
+    → number_parts (drop at bytes) s ≡ number_fraction (drop at bytes) s w
+parts-some bytes at s w found = rw (drop-drop s at bytes, found) refl
+
+pub fraction-none : (bytes : List ℕ) (at s w : ℕ) → fraction_len (drop (at + s + w) bytes) ≡ None
+    → number_fraction (drop at bytes) s w ≡ None
+fraction-none bytes at s w none =
+    let shifted : at + (s + w) ≡ at + s + w = omega in
+    rw (drop-drop (s + w) at bytes, shifted, none) refl
+
+pub fraction-some : (bytes : List ℕ) (at s w f : ℕ) → fraction_len (drop (at + s + w) bytes) ≡ Some f
+    → number_fraction (drop at bytes) s w ≡ number_exponent (drop at bytes) s w f
+fraction-some bytes at s w f found =
+    let shifted : at + (s + w) ≡ at + s + w = omega in
+    rw (drop-drop (s + w) at bytes, shifted, found) refl
+
+pub exponent-none : (bytes : List ℕ) (at s w f : ℕ) → exponent_len (drop (at + s + w + f) bytes) ≡ None
+    → number_exponent (drop at bytes) s w f ≡ None
+exponent-none bytes at s w f none =
+    let shifted : at + (s + w + f) ≡ at + s + w + f = omega in
+    rw (drop-drop (s + w + f) at bytes, shifted, none) refl
+
+pub exponent-some : (bytes : List ℕ) (at s w f e : ℕ) → exponent_len (drop (at + s + w + f) bytes) ≡ Some e
+    → number_exponent (drop at bytes) s w f ≡ read_number (drop at bytes) (starts 45 (drop at bytes)) s w f e
+exponent-some bytes at s w f e found =
+    let shifted : at + (s + w + f) ≡ at + s + w + f = omega in
+    rw (drop-drop (s + w + f) at bytes, shifted, found) refl
+
+pub take-digits : (b : ℕ) (rest : List ℕ) → is_digit b ≡ true
+    → take (digits_len (b ∷ rest)) (b ∷ rest) ≡ b ∷ take (digits_len rest) rest
+take-digits b rest digit =
+    let count : digits_len (b ∷ rest) ≡ suc (digits_len rest) = grind (digit) in
+    ap (λ n. take n (b ∷ rest)) count
+
+pub digits-prefix : (text : List ℕ) → AreDigits (take (digits_len text) text)
+digits-prefix [] = tt
+digits-prefix (b ∷ rest) = elim (is_digit b) as (λ d. is_digit b ≡ d → AreDigits (take (digits_len (b ∷ rest)) (b ∷ rest))) [
+  | true ↦ λ digit.
+      let low : 48 ≤ b = grind (digit) in
+      let high : b ≤ 57 = grind (digit) in
+      rw (take-digits b rest digit) ((low, high), digits-prefix rest)
+  | false ↦ λ other. rw other tt
+] refl
+
+pub whole-numeral : (text : List ℕ) (w : ℕ) → whole_len text ≡ Some w → IsNumeral (take w text)
+whole-numeral [] w none = absurd (grind_qf (none))
+whole-numeral (b ∷ rest) w found =
+    elim (eqb b 48) as (λ z. eqb b 48 ≡ z → IsNumeral (take w (b ∷ rest))) [
+      | true ↦ λ zero_.
+          let one : w ≡ 1 = grind_qf (found, zero_) in
+          let low : 48 ≤ b = grind (zero_) in
+          let high : b ≤ 57 = grind (zero_) in
+          rw one (refl, ((low, high), tt))
+      | false ↦ λ other.
+          elim (is_digit b) as (λ d. is_digit b ≡ d → IsNumeral (take w (b ∷ rest))) [
+            | true ↦ λ digit.
+                let same : w ≡ digits_len (b ∷ rest) = grind_qf (found, other, digit) in
+                let all = digits-prefix (b ∷ rest) in
+                rw (same, take-digits b rest digit) (refl, rw (take-digits b rest digit) at all)
+            | false ↦ λ not_digit. absurd (grind_qf (found, other, not_digit))
+          ] refl
+    ] refl
+
+-- ---- Arrays and objects
+
+pub nested-at : (depth : ℕ) → depth < 128 → nested (128 - depth) ≡ Some (value (128 - (depth + 1)))
+nested-at depth below =
+    let room : 128 - depth ≡ suc (128 - (depth + 1)) = omega only (below) in
+    ap nested room
+
+abbrev pub items_next : Reader → ℕ → List ℕ → List Json → Option (Json × List ℕ)
+items_next element fuel after done =
+    cond (starts 44 after) (items element fuel (drop 1 after) done)
+      (cond (starts 93 after) (Some (Array (as_items done), drop 1 after)) None)
+
+pub items-none : (element : Reader) (fuel : ℕ) (text : List ℕ) (done : List Json)
+    → element (skip_space text) ≡ None → items element (suc fuel) text done ≡ None
+items-none element fuel text done none = rw none refl
+
+pub items-some : (element : Reader) (fuel : ℕ) (text : List ℕ) (done : List Json) (item : Json) (rest : List ℕ)
+    → element (skip_space text) ≡ Some (item, rest)
+    → items element (suc fuel) text done ≡ items_next element fuel (skip_space rest) (done ++ [ item ])
+items-some element fuel text done item rest found = rw found refl
+
+-- One item of an array, read from `i0` to `end`, and the whitespace after it up to `i2`.
+pub array-step : (element : Reader) (bytes : List ℕ) (i0 i1 i2 end fuel : ℕ) (done : List Json) (item : Json)
+    (whole : Option (Json × List ℕ))
+    → whole ≡ items element fuel (drop i0 bytes) done
+    → length bytes - i0 < fuel
+    → drop i1 bytes ≡ skip_space (drop i0 bytes)
+    → element (drop i1 bytes) ≡ Some (item, drop end bytes)
+    → drop i2 bytes ≡ skip_space (drop end bytes)
+    → whole ≡ items_next element (fuel - 1) (drop i2 bytes) (done ++ [ item ])
+array-step element bytes i0 i1 i2 end fuel done item whole kept enough first read after =
+    let more : fuel ≡ suc (fuel - 1) = omega only (enough) in
+    kept ∙ ap (λ f. items element f (drop i0 bytes) done) more
+      ∙ items-some element (fuel - 1) (drop i0 bytes) done item (drop end bytes) (ap element (sym first) ∙ read)
+      ∙ ap (λ a. items_next element (fuel - 1) a (done ++ [ item ])) (sym after)
+
+pub array-step-none : (element : Reader) (bytes : List ℕ) (i0 i1 fuel : ℕ) (done : List Json)
+    (whole : Option (Json × List ℕ))
+    → whole ≡ items element fuel (drop i0 bytes) done
+    → length bytes - i0 < fuel
+    → drop i1 bytes ≡ skip_space (drop i0 bytes)
+    → element (drop i1 bytes) ≡ None
+    → whole ≡ None
+array-step-none element bytes i0 i1 fuel done whole kept enough first none =
+    let more : fuel ≡ suc (fuel - 1) = omega only (enough) in
+    kept ∙ ap (λ f. items element f (drop i0 bytes) done) more
+      ∙ items-none element (fuel - 1) (drop i0 bytes) done (ap element (sym first) ∙ none)
+
+pub next-comma : (element : Reader) (fuel : ℕ) (after : List ℕ) (done : List Json) → starts 44 after ≡ true
+    → items_next element fuel after done ≡ items element fuel (drop 1 after) done
+next-comma element fuel after done comma = rw comma refl
+
+pub next-close : (element : Reader) (fuel : ℕ) (after : List ℕ) (done : List Json) → starts 44 after ≡ false
+    → starts 93 after ≡ true → items_next element fuel after done ≡ Some (Array (as_items done), drop 1 after)
+next-close element fuel after done comma close = rw (comma, close) refl
+
+pub next-other : (element : Reader) (fuel : ℕ) (after : List ℕ) (done : List Json) → starts 44 after ≡ false
+    → starts 93 after ≡ false → items_next element fuel after done ≡ None
+next-other element fuel after done comma close = rw (comma, close) refl
+
+abbrev pub fields_next : Reader → ℕ → List ℕ → List (List ℕ × Json) → Option (Json × List ℕ)
+fields_next element fuel after done =
+    cond (starts 44 after) (members element fuel (drop 1 after) done)
+      (cond (starts 125 after) (Some (Object (as_fields done), drop 1 after)) None)
+
+abbrev pub fields_key : Reader → ℕ → List ℕ × List ℕ → List (List ℕ × Json) → Option (Json × List ℕ)
+fields_key element fuel key done =
+    let colon = skip_space key.1 in
+    cond (starts 58 colon) (elim (element (skip_space (drop 1 colon))) [
+      | None ↦ None
+      | Some read ↦ fields_next element fuel (skip_space read.1) (done ++ [ (key.0, read.0) ])
+    ]) None
+
+abbrev pub fields_name : Reader → ℕ → List ℕ → List (List ℕ × Json) → Option (Json × List ℕ)
+fields_name element fuel name done =
+    cond (starts 34 name) (elim (string (drop 1 name)) [
+      | None ↦ None
+      | Some key ↦ fields_key element fuel key done
+    ]) None
+
+pub fields-enter : (element : Reader) (bytes : List ℕ) (i0 i1 fuel : ℕ) (done : List (List ℕ × Json))
+    (whole : Option (Json × List ℕ))
+    → whole ≡ members element fuel (drop i0 bytes) done
+    → length bytes - i0 < fuel
+    → drop i1 bytes ≡ skip_space (drop i0 bytes)
+    → whole ≡ fields_name element (fuel - 1) (drop i1 bytes) done
+fields-enter element bytes i0 i1 fuel done whole kept enough first =
+    let more : fuel ≡ suc (fuel - 1) = omega only (enough) in
+    kept ∙ ap (λ f. members element f (drop i0 bytes) done) more
+      ∙ ap (λ t. fields_name element (fuel - 1) t done) (sym first)
+
+pub name-not : (element : Reader) (fuel : ℕ) (bytes : List ℕ) (i1 : ℕ) (done : List (List ℕ × Json))
+    → starts 34 (drop i1 bytes) ≡ false → fields_name element fuel (drop i1 bytes) done ≡ None
+name-not element fuel bytes i1 done other = rw other refl
+
+pub name-none : (element : Reader) (fuel : ℕ) (bytes : List ℕ) (i1 : ℕ) (done : List (List ℕ × Json))
+    → starts 34 (drop i1 bytes) ≡ true → string (drop (i1 + 1) bytes) ≡ None
+    → fields_name element fuel (drop i1 bytes) done ≡ None
+name-none element fuel bytes i1 done quote none = rw (quote, drop-drop 1 i1 bytes, none) refl
+
+pub name-some : (element : Reader) (fuel : ℕ) (bytes : List ℕ) (i1 e1 : ℕ) (key : List ℕ) (done : List (List ℕ × Json))
+    → starts 34 (drop i1 bytes) ≡ true → string (drop (i1 + 1) bytes) ≡ Some (key, drop e1 bytes)
+    → fields_name element fuel (drop i1 bytes) done ≡ fields_key element fuel (key, drop e1 bytes) done
+name-some element fuel bytes i1 e1 key done quote found = rw (quote, drop-drop 1 i1 bytes, found) refl
+
+pub key-not : (element : Reader) (fuel : ℕ) (bytes : List ℕ) (e1 i2 : ℕ) (key : List ℕ) (done : List (List ℕ × Json))
+    → drop i2 bytes ≡ skip_space (drop e1 bytes) → starts 58 (drop i2 bytes) ≡ false
+    → fields_key element fuel (key, drop e1 bytes) done ≡ None
+key-not element fuel bytes e1 i2 key done skipped other = rw (← skipped, other) refl
+
+pub key-none : (element : Reader) (fuel : ℕ) (bytes : List ℕ) (e1 i2 i3 : ℕ) (key : List ℕ) (done : List (List ℕ × Json))
+    → drop i2 bytes ≡ skip_space (drop e1 bytes) → starts 58 (drop i2 bytes) ≡ true
+    → drop i3 bytes ≡ skip_space (drop (i2 + 1) bytes) → element (drop i3 bytes) ≡ None
+    → fields_key element fuel (key, drop e1 bytes) done ≡ None
+key-none element fuel bytes e1 i2 i3 key done skipped colon skipped2 none =
+    rw (← skipped, colon, drop-drop 1 i2 bytes, ← skipped2, none) refl
+
+pub key-some : (element : Reader) (fuel : ℕ) (bytes : List ℕ) (e1 i2 i3 e2 : ℕ) (key : List ℕ) (item : Json)
+    (done : List (List ℕ × Json))
+    → drop i2 bytes ≡ skip_space (drop e1 bytes) → starts 58 (drop i2 bytes) ≡ true
+    → drop i3 bytes ≡ skip_space (drop (i2 + 1) bytes) → element (drop i3 bytes) ≡ Some (item, drop e2 bytes)
+    → fields_key element fuel (key, drop e1 bytes) done
+      ≡ fields_next element fuel (skip_space (drop e2 bytes)) (done ++ [ (key, item) ])
+key-some element fuel bytes e1 i2 i3 e2 key item done skipped colon skipped2 found =
+    rw (← skipped, colon, drop-drop 1 i2 bytes, ← skipped2, found) refl
+
+pub fields-comma : (element : Reader) (fuel : ℕ) (after : List ℕ) (done : List (List ℕ × Json)) → starts 44 after ≡ true
+    → fields_next element fuel after done ≡ members element fuel (drop 1 after) done
+fields-comma element fuel after done comma = rw comma refl
+
+pub fields-close : (element : Reader) (fuel : ℕ) (after : List ℕ) (done : List (List ℕ × Json)) → starts 44 after ≡ false
+    → starts 125 after ≡ true → fields_next element fuel after done ≡ Some (Object (as_fields done), drop 1 after)
+fields-close element fuel after done comma close = rw (comma, close) refl
+
+pub fields-other : (element : Reader) (fuel : ℕ) (after : List ℕ) (done : List (List ℕ × Json)) → starts 44 after ≡ false
+    → starts 125 after ≡ false → fields_next element fuel after done ≡ None
+fields-other element fuel after done comma close = rw (comma, close) refl
+
+pub field-chain : (element : Reader) (bytes : List ℕ) (i0 i1 e1 i2 i3 e2 i4 fuel : ℕ) (key : List ℕ) (item : Json)
+    (done : List (List ℕ × Json)) (whole : Option (Json × List ℕ))
+    → whole ≡ members element fuel (drop i0 bytes) done
+    → length bytes - i0 < fuel
+    → drop i1 bytes ≡ skip_space (drop i0 bytes)
+    → starts 34 (drop i1 bytes) ≡ true
+    → string (drop (i1 + 1) bytes) ≡ Some (key, drop e1 bytes)
+    → drop i2 bytes ≡ skip_space (drop e1 bytes)
+    → starts 58 (drop i2 bytes) ≡ true
+    → drop i3 bytes ≡ skip_space (drop (i2 + 1) bytes)
+    → element (drop i3 bytes) ≡ Some (item, drop e2 bytes)
+    → drop i4 bytes ≡ skip_space (drop e2 bytes)
+    → whole ≡ fields_next element (fuel - 1) (drop i4 bytes) (done ++ [ (key, item) ])
+field-chain element bytes i0 i1 e1 i2 i3 e2 i4 fuel key item done whole kept enough first quote found skipped colon skipped2
+    read skipped3 =
+    fields-enter element bytes i0 i1 fuel done whole kept enough first
+      ∙ name-some element (fuel - 1) bytes i1 e1 key done quote found
+      ∙ key-some element (fuel - 1) bytes e1 i2 i3 e2 key item done skipped colon skipped2 read
+      ∙ ap (λ a. fields_next element (fuel - 1) a (done ++ [ (key, item) ])) (sym skipped3)
+
+-- ---- Values
+
+pub value-nil : (room : ℕ) → value room [] ≡ None
+value-nil zero = refl
+value-nil (suc room) = refl
+
+pub value-end : (room : ℕ) (bytes : List ℕ) (at : ℕ) → length bytes ≤ at → value room (drop at bytes) ≡ None
+value-end room bytes at ended = rw (drop_of_length-le bytes ended) (value-nil room)
+
+pub value-at : (room : ℕ) (bytes : List ℕ) (at b : ℕ) → get_elem? bytes at ≡ Some b
+    → value room (drop at bytes) ≡ node (nested room) (b ∷ drop (at + 1) bytes)
+value-at zero bytes at b found = ap (node None) (drop_next bytes at found)
+value-at (suc room) bytes at b found = ap (node (Some (value room))) (drop_next bytes at found)
+
+pub eq-true : (x c : ℕ) → x ≡ c → eqb x c ≡ true
+eq-true x c same = grind (same)
+
+pub eq-false : (x c : ℕ) → (x ≡ c → ⊥) → eqb x c ≡ false
+eq-false x c other = grind (other)
