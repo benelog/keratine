@@ -47,3 +47,81 @@ Rejected:
   Strings in headers are short, and the lookup above takes at most 26 steps a symbol.
 - An encoder that picks the table's entries, or Huffman code, by what it saves.
   The decoder has to read every form, and an encoder that always does the same thing is easier to check against the RFC.
+
+## HTTP/2 in the client: `kera-h2` (#29)
+
+`keratine-client` speaks HTTP/2 (RFC 9113) to a server that chooses `h2` by ALPN, and HTTP/1.1 to one that chooses `http/1.1` or nothing.
+What it brings: every request to an origin goes over one connection, as streams, so many requests at once to one host pay for one TCP and TLS handshake and don't wait for each other, and services that require HTTP/2, such as gRPC and APNs, can be called.
+`ClientConfig::http2` (on by default) offers `h2` before `http/1.1`; turned off, the client offers `http/1.1` alone, as before.
+There is no h2c over plain TCP, neither by Upgrade nor with prior knowledge, since a server that wants HTTP/2 almost always has TLS; the tests speak to their servers with prior knowledge through a setting that only tests can reach.
+
+The protocol is a crate of its own, `kera-h2`, beside `kera-hpack`, and it depends on std and `kera-hpack` alone.
+It does no I/O: `Connection::receive` takes the bytes that came, `take_output` gives the bytes to send, and `open_stream`, `send_data`, `poll` and `release` are a stream's life.
+That keeps the protocol free of sockets, threads and timeouts, which are the client's, and lets the tests drive it frame by frame; a server could take the same frames later.
+
+- **The frame layer is plain Rattle with contracts** (`frame.rt`), since every byte a peer sends passes through it first: the header, the split of a buffer into frames no longer than `SETTINGS_MAX_FRAME_SIZE`, padding and priority, and the payloads of SETTINGS, WINDOW_UPDATE, RST_STREAM, PING, GOAWAY and PRIORITY.
+  "What is proved about HTTP/2 frames" in `decisions/proofs.md` lists the claims.
+- **The rest is dialect code, checked by tests:** the stream states of 5.1, flow control, the response's fields, and the limits below.
+  A stream is the client's own, odd and rising; it is half-closed when either side has sent END_STREAM and closed when both have or either has reset it, and a frame that its state doesn't allow is the stream error or the connection error that 5.1 names.
+  A stream that the client has released or reset may still get frames that were on the way; their field blocks are still decoded, so that HPACK's table stays in step, and their DATA gives the connection's window back.
+- **Flow control runs both ways.**
+  A request's body goes out as the peer's windows on the connection and the stream allow, in frames that fit its frame size, and waits for WINDOW_UPDATE.
+  What the server sends holds the windows until the caller takes it by `poll`, and only then does WINDOW_UPDATE give it back, once half a window has been taken, so a caller that reads slowly stops the server instead of filling memory: a stream holds at most its window, 256 KiB by default, and the connection 1 MiB.
+- **A response is read as the HTTP/1.1 parser reads one** (8.1 to 8.3): `:status` first and once, three digits from 100 to 599 but 101; names that are tokens in lower case; values with no CR, LF or NUL and no space at either end; none of `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding` and `upgrade`, and `te` only as `trailers`; every `content-length` the same decimal number, and the DATA exactly that long, unless the response answers HEAD or is 204 or 304, which may have no DATA.
+  Interim 1xx heads are skipped, and trailers are checked and dropped.
+  A response that breaks any of these is malformed, and its stream is reset with `PROTOCOL_ERROR` while the connection goes on; the request fails with `ClientError::BadResponse`, as an HTTP/1.1 one does.
+- **Push is off.**
+  The first SETTINGS sends `SETTINGS_ENABLE_PUSH` = 0, and a PUSH_PROMISE ends the connection with `PROTOCOL_ERROR`, since its field block could not be skipped without decoding it.
+- **Priority is not used.**
+  RFC 9113 deprecates the scheme of RFC 7540 (5.3.2), so PRIORITY frames and HEADERS' priority fields are read past.
+
+Limits against the attacks that HTTP/2 implementations have met:
+
+- **A field block of at most 64 KiB** in HEADERS and its CONTINUATION frames before HPACK reads it, and at most `max_head_bytes` (64 KiB) once decoded, which is also sent as `SETTINGS_MAX_HEADER_LIST_SIZE`; a block past either ends the connection, with `ENHANCE_YOUR_CALM` or `COMPRESSION_ERROR`, since HPACK's table would be lost by skipping it.
+  This answers the CONTINUATION flood (CVE-2024-27316 and its kin) and HPACK bombs.
+- **At most 1000 frames in a row that carry nothing of a response:** SETTINGS, PING, RST_STREAM, PRIORITY, empty DATA and CONTINUATION, interim heads and frames of unknown types; a head, trailers or DATA with bytes start the count again.
+  A flood of SETTINGS or PING, whose acknowledgements would fill the output, of RST_STREAM, or of empty frames, ends the connection with `ENHANCE_YOUR_CALM`.
+- **No window passes 2^31 - 1** (6.9.1): a WINDOW_UPDATE that would take the connection's window past it ends the connection, one that would take a stream's resets the stream, and so does a `SETTINGS_INITIAL_WINDOW_SIZE` above it or that would take an open stream's window past it; a WINDOW_UPDATE of 0 is an error too.
+- **DATA beyond a window** is `FLOW_CONTROL_ERROR`, for the connection or the stream.
+- **The server's limits are kept:** no more streams open at once than its `SETTINGS_MAX_CONCURRENT_STREAMS`, nor than 100 of the client's own, and no header list above its `SETTINGS_MAX_HEADER_LIST_SIZE`.
+  Rapid Reset (CVE-2023-44487) is a client's attack on a server, and this client resets a stream only when its caller gives up on it.
+
+### Streams from several threads
+
+A `Client` keeps one HTTP/2 connection per origin, beside its pool of idle HTTP/1.1 connections, and every request to the origin takes a stream of it.
+The connection's protocol state and its socket sit together behind one `Mutex`, so each thread that sends writes its frames under the lock, in the order that HPACK encoded them, which the peer's decoder needs.
+Reading needs no thread of its own.
+A thread that waits for its stream takes the reader's turn if no other thread has it; it waits for bytes on a second handle of the socket (`TcpStream::try_clone`), with `peek` and without the lock, so that other threads can send meanwhile, and then reads what came under the lock and hands it to `Connection::receive`, which files each frame under its stream.
+After each read every waiting thread is woken, looks at its own stream, and takes the reader's turn if it is free; the reader gives it up once its own response is whole.
+A thread that waits without the turn looks again every 50 ms at most, for what changes without a read, such as a stream that another thread released.
+The shared value is one concrete type, `Arc<H2Connection>`, so the dialect's lack of `Arc<dyn T>` didn't matter.
+
+A stream that the server refused, by `REFUSED_STREAM` or a GOAWAY below its identifier, is sent again on a new connection whatever its method, since the server didn't act on it (8.7).
+One whose connection ended or failed before any of its response came is sent again only if its method is idempotent, as over HTTP/1.1.
+Before a request takes an idle HTTP/2 connection, the client reads whatever came while it idled, so a GOAWAY that came then sends the request to a new connection.
+The timeouts are those of HTTP/1.1: `head_timeout` for a free stream and then for the head after the request is sent, `write_timeout` for each wait for a window while sending, and `body_timeout` for the body; a stream whose time runs out is reset with `CANCEL`, and the connection goes on.
+`max_body_bytes` resets a stream whose body grows past it.
+
+The tests run in `kera-h2` against frames written by hand: a response in pieces, padded frames, interim heads and trailers, SETTINGS and PING answered, and each refusal above, from a first frame other than SETTINGS to a window that would pass 2^31 - 1; and in `keratine-client` against a server on the loopback that speaks HTTP/2 with kera-hpack and kera-h2's writers.
+Its main test sends four requests from four threads, a POST among them, to a server that answers none until all four have come on its one connection, then sends the heads, and then each body in two halves with the streams' frames interleaved; each thread gets its own body, the server saw streams 1, 3, 5 and 7 and no second connection, and the client holds one HTTP/2 connection.
+Others send a second request over the first one's connection with a body of 100,000 bytes, more than a stream's first window, which waits for the server's WINDOW_UPDATEs; fail one request with a body shorter than its `content-length` and another with `transfer-encoding` while a third goes on over the same connection; and send a POST again on a new connection after `REFUSED_STREAM` and GOAWAY.
+
+On 20 December 2026, `bazel run //keratine-client:live_check -- http://example.com/ https://www.google.com/ https://github.com/ https://example.com/ https://www.google.com/robots.txt` fetched every `https` URL over HTTP/2, each twice and then four times at once, and the four shared the origin's one connection: `www.google.com` (91,144 bytes in 441 ms on a new connection, then 155 ms on the kept one), `github.com` (532,987 bytes, past a stream's 256 KiB window, in 158 ms and then 83 ms), `example.com`, and Google's `robots.txt`; `http://example.com/` came over HTTP/1.1, as before.
+
+Left out, for now:
+
+- h2c, by Upgrade or by prior knowledge, outside the tests.
+- Server push, and the priority scheme of RFC 9218.
+- Contracts on the stream states and on flow control; they are dialect code with tests, and the frames under them are proved.
+- Trailers in `Response`; they are checked and dropped, which is enough for every service this client has called, but gRPC sends its status in them.
+- Responses read as they come rather than whole, which would let a caller stream a body as large as it likes; the windows already stop a server at the caller's pace inside `send`.
+- CONNECT, and the extended CONNECT of RFC 8441.
+- A server side; `kera-h2`'s frame layer and writers would serve one, but the connection's states are a client's.
+- HTTP/3, which needs QUIC over UDP, a transport of its own.
+
+Rejected:
+
+- A reader thread per connection, which every client would carry, and which could not read while a writer holds the same TLS stream: `kera-tls`'s stream has one record layer for both ways, and splitting it would change the code that the constant-time listing reads.
+- A lock for reading apart from the lock for writing, with each thread blocked in a read: HPACK and the windows are shared by both ways, so the reader needs the protocol state under the same lock, and a reader blocked in the socket would hold it.
+- Reading with a short timeout to let writers in: a timeout in the middle of a TLS record leaves `kera-tls` failed, so the reader waits with `peek` and reads only once bytes have come.
+- Opening a second connection when the first has as many streams as the server allows; the request waits for a free stream instead, within its `head_timeout`.

@@ -7,7 +7,7 @@ One part of the decisions; `notes/decisions.md` lists the others.
 `keratine-client` sends HTTP/1.1 requests over TCP, and over `kera-tls` for `https`, and reads whole responses.
 It is a crate of its own beside `keratine-core`, so that the server doesn't take TLS, and it depends on `keratine-core` for the framing and the field parsing that are already proved there.
 A connection whose response leaves it open waits in a pool for the next request to the same origin ("Kept-alive connections").
-Over TLS, the client offers `http/1.1` by ALPN, since that is all it speaks; HTTP/2 waits for the reasons in "Why HTTP/1.1 alone, for now".
+Over TLS, the client offers `h2` and then `http/1.1` by ALPN, and speaks HTTP/2 to a server that chooses it, as "HTTP/2 in the client" in `decisions/http2.md` says; "HTTP/2, in steps" below says why it came last.
 
 ### Sharing the proved framing
 
@@ -84,17 +84,15 @@ Rejected: a thread that sweeps expired connections, which every client would car
 The tests run against servers on the loopback that serve a plan per connection: three requests over one connection, with lengths, chunks and no body; responses that close it (`Connection: keep-alive, Close`, HTTP/1.0, a body until the end) and one with bytes after its body, none of which is kept; a connection that the server closed while idle, which is passed over before a POST goes out; a GET sent again after a kept connection closed without answering, and a POST that isn't; expiry; two threads at once over a pool of one; and `Connection: close` when the pool is off.
 On 20 December 2026, `live_check` fetched each URL twice: the second fetch went over the kept connection, in 120 ms against 468 ms for `https://www.google.com/`, 30 ms against 141 ms for `https://github.com/` and 154 ms against 293 ms for `http://example.com/`.
 
-### Why HTTP/1.1 alone, for now
+### HTTP/2, in steps
 
-HTTP/2 (RFC 9113) is what a client is asked about first, and it is #29.
-It waits because what it brings is not what this client lacked, and what it costs is large:
+HTTP/2 (RFC 9113) is what a client is asked about first, and it came last, in #29, for these reasons:
 
 - Every public server that this client has met answers HTTP/1.1, and so do the APIs that a web application calls; HTTP/2 is needed for gRPC and APNs, and gains most for many requests at once to one host.
-  Many clients in wide use still speak HTTP/1.1 alone, such as Python's `requests`.
-- The cost of a new connection per request, a TCP and a TLS handshake each, was the larger loss, and kept-alive connections remove most of it.
+- The cost of a new connection per request, a TCP and a TLS handshake each, was the larger loss, and kept-alive connections removed most of it first.
 - HTTP/2 brings HPACK, whose dynamic table is state that a peer drives, frames, flow control on the connection and each stream, and a state machine per stream; each is a place where implementations have been attacked, by Rapid Reset (CVE-2023-44487), CONTINUATION floods and HPACK bombs.
   The HTTP/1.1 framing is proved, and a large unproved layer in front of it would undo what that is for.
-- Streams over one connection from several threads need a reader that hands each stream its frames, and the dialect has no `Arc<dyn T>` yet.
 
-So it goes in steps: kept-alive connections and ALPN, which are here; HPACK as `kera-hpack`, a crate of its own with contracts, in #28; then frames and streams in #29.
+So it went in steps: kept-alive connections and ALPN; HPACK as `kera-hpack`, a crate of its own whose decoder is proved, in #28; then frames, streams and flow control as `kera-h2`, whose frame parser is proved, in #29.
+Streams from several threads share a connection through one lock and a reader's turn that the waiting threads pass among them, with no `Arc<dyn T>` (`decisions/http2.md`, "Streams from several threads").
 HTTP/3 needs QUIC, a transport of its own over UDP, and is not planned.

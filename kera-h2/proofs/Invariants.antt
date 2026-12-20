@@ -1,0 +1,16 @@
+-- What each loop keeps, and why each ends.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kera_h2.crate.given use frame-settings-given
+from Rattle.kera_h2.specs.Frame use settings
+from RattleGenerated.Prelude use List, length, ℕ, ◌%◌, ◌++◌, ◌≡◌
+
+-- ---- frame.rt
+
+abbrev pub frame-settings {𝓁} : frame-settings-given {𝓁, _}
+frame-settings = record {
+  loop-rest = λ now. (settings now.payload.now ≡ now.entries ++ settings now.rest.now) × (length now.rest.now % 6 ≡ 0);
+  loop-rest-measure = λ now. length now.rest;
+}

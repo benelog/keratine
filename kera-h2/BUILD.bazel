@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# HTTP/2 (RFC 9113) for a client, without I/O: frames, streams and flow control, with HPACK from kera-hpack.
+# It needs nothing but std and kera-hpack, so any Rattle program can take it alone.
+rattle_library(
+    name = "kera_h2",
+    deps = [
+        "//kera-hpack:kera_hpack",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "kera_h2_test",
+    size = "small",
+    crate = ":kera_h2",
+)

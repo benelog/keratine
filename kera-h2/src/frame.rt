@@ -1,0 +1,237 @@
+//! HTTP/2's frames as they come from the peer (RFC 9113, 4.1 and 6): the frame header, the split of a buffer into
+//! frames no longer than `SETTINGS_MAX_FRAME_SIZE`, and the payloads whose layout is fixed.
+//!
+//! Every byte that a peer sends passes through here first, so each function is total and has a contract that says
+//! which bytes it read and what it made of them, against `specs/Frame.antt`; the build proves them. What the frames
+//! mean for the connection and its streams is `connection.rs`, which is dialect code.
+
+ghost { use Rattle.kera_h2.specs.Frame as spec };
+
+/// The length of a frame's header.
+pub const HEADER_LENGTH: usize = 9;
+
+pub const DATA: u8 = 0x0;
+pub const HEADERS: u8 = 0x1;
+pub const PRIORITY: u8 = 0x2;
+pub const RST_STREAM: u8 = 0x3;
+pub const SETTINGS: u8 = 0x4;
+pub const PUSH_PROMISE: u8 = 0x5;
+pub const PING: u8 = 0x6;
+pub const GOAWAY: u8 = 0x7;
+pub const WINDOW_UPDATE: u8 = 0x8;
+pub const CONTINUATION: u8 = 0x9;
+
+/// END_STREAM on DATA and HEADERS, and ACK on SETTINGS and PING, are the same bit.
+pub const END_STREAM: u8 = 0x1;
+pub const ACK: u8 = 0x1;
+pub const END_HEADERS: u8 = 0x4;
+pub const PADDED: u8 = 0x8;
+pub const PRIORITY_FLAG: u8 = 0x20;
+
+/// Why a frame was refused before its meaning was looked at. Each ends the connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameError {
+    /// The frame is longer than `SETTINGS_MAX_FRAME_SIZE` (4.2): `FRAME_SIZE_ERROR`.
+    TooLong,
+    /// The frame's type fixes its length, or a least length, and it hasn't that length: `FRAME_SIZE_ERROR`.
+    BadLength,
+    /// The padding is as long as the payload or longer (6.1): `PROTOCOL_ERROR`.
+    BadPadding,
+}
+
+/// A frame's header: the payload's length, the type, the flags, and the stream, without the reserved bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameHeader {
+    pub length: u32,
+    pub kind: u8,
+    pub flags: u8,
+    pub stream: u32,
+}
+
+/// A frame whose payload has come whole: its header, and the payload, borrowed from the buffer it came in.
+#[derive(Clone, Copy)]
+pub struct RawFrame<'a> {
+    pub header: FrameHeader,
+    pub payload: &'a [u8],
+}
+
+/// GOAWAY's fixed fields: the last stream that the peer may have acted on, and the error code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GoAway {
+    pub last_stream: u32,
+    pub code: u32,
+}
+
+/// The frame header at the front of `bytes`, if nine bytes have come.
+#[total]
+pub fn read_header(bytes: &[u8]) -> Option<FrameHeader>
+    ensures some {
+        (header : _) → result ≡ Some header
+          → (9 ≤ length bytes.now) × spec.Header bytes.now header.length header.kind header.flags header.stream
+    }
+    ensures none { result ≡ None → length bytes.now < 9 }
+{
+    if bytes.len() < 9 {
+        return None;
+    }
+    let length = (bytes[0] as u32 * 256 + bytes[1] as u32) * 256 + bytes[2] as u32;
+    let stream = (((bytes[5] % 128) as u32 * 256 + bytes[6] as u32) * 256 + bytes[7] as u32) * 256 + bytes[8] as u32;
+    Some(FrameHeader { length, kind: bytes[3], flags: bytes[4], stream })
+}
+
+/// The first frame of `buffer`, once it has come whole. A header that gives a length above `max_length` is refused
+/// as soon as it has come, so a peer can't make the buffer wait for more than one frame of the size allowed.
+#[total]
+pub fn split_frame(buffer: &[u8], max_length: u32) -> Result<Option<RawFrame<'_>>, FrameError>
+    ensures whole {
+        (frame : _) → result ≡ Ok (Some frame)
+          → spec.Header buffer.now frame.header.length frame.header.kind frame.header.flags frame.header.stream
+            × (frame.header.length ≤ max_length) × ((9 + frame.header.length) ≤ length buffer.now)
+            × (frame.payload.now ≡ take frame.header.length (drop 9 buffer.now))
+    }
+    ensures partial {
+        result ≡ Ok None → (length buffer.now < 9) ⊎ (length buffer.now < (9 + spec.frame_length buffer.now))
+    }
+    ensures too_long {
+        result ≡ Err types.TooLong → (9 ≤ length buffer.now) × (max_length < spec.frame_length buffer.now)
+    }
+{
+    let header = match read_header(buffer) {
+        Some(header) => header,
+        None => return Ok(None),
+    };
+    if header.length > max_length {
+        return Err(FrameError::TooLong);
+    }
+    let end = 9 + header.length as usize;
+    if buffer.len() < end {
+        return Ok(None);
+    }
+    let (_, rest) = buffer.split_at(9);
+    let (payload, _) = rest.split_at(header.length as usize);
+    Ok(Some(RawFrame { header, payload }))
+}
+
+/// DATA's or HEADERS' payload without its padding (6.1, 6.2). With PADDED, the first byte gives the padding's length,
+/// and that many bytes at the end are padding, which has to leave the frame at least that first byte.
+#[total]
+pub fn unpad(flags: u8, payload: &[u8]) -> Result<&[u8], FrameError>
+    ensures { (unpadded : _) → result ≡ Ok unpadded → spec.Unpadded flags payload.now unpadded.now }
+{
+    if flags & 0x8 == 0 {
+        return Ok(payload);
+    }
+    match payload.split_first() {
+        None => Err(FrameError::BadLength),
+        Some((&pad, rest)) => {
+            if pad as usize > rest.len() {
+                return Err(FrameError::BadPadding);
+            }
+            let (kept, _) = rest.split_at(rest.len() - pad as usize);
+            Ok(kept)
+        }
+    }
+}
+
+/// The field block fragment of a HEADERS frame (6.2): the payload without its padding, and without the five bytes
+/// of priority that the PRIORITY flag adds, which this side reads past (RFC 9113 deprecates them, 5.3.2).
+#[total]
+pub fn header_block(flags: u8, payload: &[u8]) -> Result<&[u8], FrameError>
+    ensures {
+        (block : _) → result ≡ Ok block
+          → (unpadded : List ℕ) × spec.Unpadded flags payload.now unpadded × spec.Prioritized flags unpadded block.now
+    }
+{
+    let unpadded = unpad(flags, payload)?;
+    if flags & 0x20 == 0 {
+        return Ok(unpadded);
+    }
+    if unpadded.len() < 5 {
+        return Err(FrameError::BadLength);
+    }
+    let (_, block) = unpadded.split_at(5);
+    Ok(block)
+}
+
+/// A SETTINGS frame's entries (6.5.1), each an identifier of two bytes and a value of four, in the order they came.
+#[total]
+pub fn settings(payload: &[u8]) -> Result<Vec<(u16, u32)>, FrameError>
+    ensures { (entries : _) → result ≡ Ok entries → (length payload.now % 6 ≡ 0) × (entries ≡ spec.settings payload.now) }
+{
+    if payload.len() % 6 != 0 {
+        return Err(FrameError::BadLength);
+    }
+    let mut entries: Vec<(u16, u32)> = Vec::new();
+    let mut rest = payload;
+    while rest.len() >= 6 {
+        let (entry, tail) = rest.split_at(6);
+        let id = entry[0] as u16 * 256 + entry[1] as u16;
+        let value = ((entry[2] as u32 * 256 + entry[3] as u32) * 256 + entry[4] as u32) * 256 + entry[5] as u32;
+        entries.push((id, value));
+        rest = tail;
+    }
+    Ok(entries)
+}
+
+/// WINDOW_UPDATE's increment (6.9), without the reserved bit. Whether it may be 0 depends on the stream, so the
+/// caller decides.
+#[total]
+pub fn window_update(payload: &[u8]) -> Result<u32, FrameError>
+    ensures { (increment : ℕ) → result ≡ Ok increment → (length payload.now ≡ 4) × (increment ≡ spec.u31_at payload.now 0) }
+{
+    if payload.len() != 4 {
+        return Err(FrameError::BadLength);
+    }
+    Ok((((payload[0] % 128) as u32 * 256 + payload[1] as u32) * 256 + payload[2] as u32) * 256 + payload[3] as u32)
+}
+
+/// RST_STREAM's error code (6.4).
+#[total]
+pub fn rst_stream(payload: &[u8]) -> Result<u32, FrameError>
+    ensures { (code : ℕ) → result ≡ Ok code → (length payload.now ≡ 4) × (code ≡ spec.u32_at payload.now 0) }
+{
+    if payload.len() != 4 {
+        return Err(FrameError::BadLength);
+    }
+    Ok(((payload[0] as u32 * 256 + payload[1] as u32) * 256 + payload[2] as u32) * 256 + payload[3] as u32)
+}
+
+/// PING's opaque data (6.7), which is eight bytes.
+#[total]
+pub fn ping(payload: &[u8]) -> Result<&[u8], FrameError>
+    ensures { (opaque : _) → result ≡ Ok opaque → (length payload.now ≡ 8) × (opaque.now ≡ payload.now) }
+{
+    if payload.len() != 8 {
+        return Err(FrameError::BadLength);
+    }
+    Ok(payload)
+}
+
+/// GOAWAY's last stream, without the reserved bit, and its error code (6.8); the debug data after them is not read.
+#[total]
+pub fn goaway(payload: &[u8]) -> Result<GoAway, FrameError>
+    ensures {
+        (fields : _) → result ≡ Ok fields
+          → (8 ≤ length payload.now) × (fields.last_stream ≡ spec.u31_at payload.now 0)
+            × (fields.code ≡ spec.u32_at payload.now 4)
+    }
+{
+    if payload.len() < 8 {
+        return Err(FrameError::BadLength);
+    }
+    let last_stream =
+        (((payload[0] % 128) as u32 * 256 + payload[1] as u32) * 256 + payload[2] as u32) * 256 + payload[3] as u32;
+    let code = ((payload[4] as u32 * 256 + payload[5] as u32) * 256 + payload[6] as u32) * 256 + payload[7] as u32;
+    Ok(GoAway { last_stream, code })
+}
+
+/// PRIORITY's payload (6.3), which is five bytes and is otherwise not read.
+#[total]
+pub fn priority(payload: &[u8]) -> Result<(), FrameError>
+    ensures { result ≡ Ok tt → length payload.now ≡ 5 }
+{
+    if payload.len() != 5 {
+        return Err(FrameError::BadLength);
+    }
+    Ok(())
+}

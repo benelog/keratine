@@ -104,6 +104,7 @@ rattle_test(
 | `kera-tls` | `@keratine//kera-tls:kera_tls` | `kera_tls` | the crypto crates, `kera_webpki_algs`, webpki, pki-types |
 | `kera-otlp` | `@keratine//kera-otlp:kera_otlp` | `kera_otlp` | `kera_json`, `kera_tls` |
 | `kera-hpack` | `@keratine//kera-hpack:kera_hpack` | `kera_hpack` | std |
+| `kera-h2` | `@keratine//kera-h2:kera_h2` | `kera_h2` | `kera_hpack` |
 | rustls-webpki, ported | `@keratine//third_party/rustls-webpki:webpki` | `webpki` | pki-types, and shims under `third_party/` |
 | rustls-pki-types, ported | `@keratine//third_party/rustls-pki-types:pki_types` | `pki_types` | a shim under `third_party/` |
 

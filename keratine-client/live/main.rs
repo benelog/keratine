@@ -1,6 +1,7 @@
 //! Fetches each URL with `keratine_client`, trusting the system's CA bundle, and prints the status, the framing of
 //! the body and its length: `live_check [URL...]`, by default `http://example.com/` and `https://www.google.com/`.
-//! Each URL is fetched twice, and the second fetch says whether it used the first one's connection again.
+//! Each URL is fetched twice, and the second fetch says whether it used the first one's connection again; then each
+//! `https` URL is fetched by four threads at once, which share one connection if the server chose HTTP/2 by ALPN.
 //! It exits with 1 if any fetch fails or doesn't answer 2xx.
 
 use std::time::Instant;
@@ -11,12 +12,20 @@ fn fetch(client: &Client, url: &str) -> Result<(), String> {
     let request = Request::get(url).map_err(|e| format!("{}", e))?;
     let started = Instant::now();
     let response = client.send(&request).map_err(|e| format!("{}", e))?;
+    let version = if response.is_http2() {
+        "2"
+    } else if response.is_http10() {
+        "1.0"
+    } else {
+        "1.1"
+    };
+    // HTTP/2 has no reason phrase.
+    let status = format!("{} {}", response.status(), response.reason());
     println!(
-        "{}: HTTP/{} {} {}, {:?} body of {} bytes, in {} ms over a {} connection",
+        "{}: HTTP/{} {}, {:?} body of {} bytes, in {} ms over a {} connection",
         url,
-        if response.is_http10() { "1.0" } else { "1.1" },
-        response.status(),
-        response.reason(),
+        version,
+        status.trim_end(),
         response.framing(),
         response.body().len(),
         started.elapsed().as_millis(),
@@ -55,6 +64,28 @@ fn main() {
                 failed = true;
             }
         }
+    }
+    let client = std::sync::Arc::new(client);
+    for url in urls.iter().filter(|url| url.starts_with("https://")) {
+        let before = client.http2_connections();
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let client = client.clone();
+                let url = url.clone();
+                std::thread::spawn(move || fetch(&client, &url))
+            })
+            .collect();
+        for thread in threads {
+            match thread.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    println!("{}: failed: {}", url, error);
+                    failed = true;
+                }
+                Err(_) => failed = true,
+            }
+        }
+        println!("{}: four fetches at once, with {} HTTP/2 connections before and {} after", url, before, client.http2_connections());
     }
     if failed {
         println!("live check failed");

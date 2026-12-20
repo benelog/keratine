@@ -165,3 +165,32 @@ What these claims assume, and what they leave out:
 
 Rejected: a twin of the whole decoder, a function in `specs/` from a block and a table to fields and a table, as JSON's parser has.
 It would restate `block.rt` with its six forms, and the claims above are the ones that stop the attacks; each fits in a few lines.
+
+## What is proved about HTTP/2 frames
+
+Every byte that an HTTP/2 peer sends is first split into frames and read by `kera-h2/src/frame.rt`, which is plain Rattle with contracts, and the build proves each against the definitions in `kera-h2/specs/Frame.antt`.
+Every function there is `#[total]`, so no frame can panic the client on its way in.
+What the frames then mean, the stream states and flow control, is `connection.rs`, dialect code that its tests check ("HTTP/2 in the client" in `decisions/http2.md`).
+
+What each contract says, in the words of `specs/Frame.antt`, where `at bytes i` is the byte at `i`:
+
+- **A frame header is its nine bytes, read as RFC 9113's figure draws them.**
+  `read_header` gives a header only if nine bytes have come, and then its length is the first three bytes, the most significant first, its type the fourth, its flags the fifth, and its stream the last four without the high bit, which is reserved (`Header`); with fewer than nine bytes it gives none.
+- **A frame is cut where its length says, and never longer than the limit.**
+  `split_frame` gives a frame only if its header is the buffer's first nine bytes, its length is at most `SETTINGS_MAX_FRAME_SIZE`, the buffer holds the nine bytes and the whole payload, and the payload is exactly the `length` bytes after the header, so the next frame starts right after it.
+  It refuses a header whose length is above the limit as soon as the header has come, before the payload, so a peer can't make the buffer wait for more than one frame of the size allowed; and it waits for more bytes only when fewer than nine, or fewer than the header's length after them, have come.
+- **Padding is removed as 6.1 says.**
+  `unpad` gives the payload itself when PADDED is off; when it is on, the payload is a byte `pad` and then at least `pad` more bytes, and what it gives is those bytes less the last `pad` (`Unpadded`).
+  `header_block` gives that, less the first five bytes when the PRIORITY flag is on, which there have to be (`Prioritized`).
+- **Fixed payloads have their fixed lengths and fields.**
+  `settings` gives entries only for a payload whose length is a multiple of six, and they are its six-byte groups in order, each an identifier of two bytes and a value of four (`settings`); `window_update` takes exactly four bytes and gives them without the reserved bit (`u31_at`), `rst_stream` four bytes as a code (`u32_at`), `ping` exactly eight, `priority` exactly five, and `goaway` at least eight, the last stream without the reserved bit and then the code.
+
+A bug planted in each of five places at once was refused by the clause it breaks, and by no other: the stream read with the reserved bit (`% 255` for `% 128`), as was WINDOW_UPDATE's increment; the check against the frame size left out (`whole`); padding cut from the payload rather than from what follows its first byte (`unpad`'s); and a setting's identifier read with its bytes swapped, which `settings`' loop invariant refused.
+These contracts proved with no answer in `proofs/` beyond that invariant.
+
+What these claims assume, and what they leave out:
+
+- They are about the bytes that the functions are given; that `Connection::receive` gives them what came, in order, and acts on the header and payload that `split_frame` gave, is dialect code that its tests check.
+- Which frame types may come on which stream, and what each does to a stream's state and to the windows, is not proved; the tests cover each refusal of RFC 9113's sections 5 and 6 that `connection.rs` makes.
+- The frames that the client writes are dialect code in `write.rs`, checked by reading them back with `split_frame` in the tests.
+- Rattle's own trust base applies, as for HTTP.

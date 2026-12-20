@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use kera_h2::H2Error;
 use kera_tls::TlsError;
 
 /// The part of an exchange whose time ran out.
@@ -55,6 +56,9 @@ pub enum ClientError {
     BodyCut { received: usize, expected: Option<usize> },
     /// The head or the body is longer than the client's limit.
     TooLarge(&'static str),
+    /// The HTTP/2 connection or the request's stream failed: the server broke the protocol, reset the stream, or went
+    /// away. A malformed HTTP/2 response is `BadResponse`, as an HTTP/1.1 one is.
+    Http2(H2Error),
 }
 
 impl fmt::Display for ClientError {
@@ -75,6 +79,7 @@ impl fmt::Display for ClientError {
                 write!(f, "the body was cut short: the connection ended after {} bytes of it", received)
             }
             ClientError::TooLarge(what) => write!(f, "the response's {} is longer than the limit", what),
+            ClientError::Http2(error) => write!(f, "{}", error),
         }
     }
 }

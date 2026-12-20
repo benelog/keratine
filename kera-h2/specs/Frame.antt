@@ -1,0 +1,67 @@
+-- HTTP/2's frames (RFC 9113, 4.1 and 6) on lists of bytes: what the contracts of `src/frame.rt` say.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, drop, length, take, ℕ, ⊤,
+    ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
+
+-- ---- Bytes at a place
+
+abbrev pub or_zero : Option ℕ → ℕ
+or_zero None = 0
+or_zero (Some n) = n
+
+-- The byte at `i`, or 0 past the end; every use below is within the bytes that the contract says are there.
+abbrev pub at : List ℕ → ℕ → ℕ
+at bytes i = or_zero (get_elem? bytes i)
+
+-- Three bytes from `i`, the first the most significant: a frame's length.
+abbrev pub u24_at : List ℕ → ℕ → ℕ
+u24_at bytes i = (at bytes i * 256 + at bytes (i + 1)) * 256 + at bytes (i + 2)
+
+-- Four bytes from `i`, the first the most significant.
+abbrev pub u32_at : List ℕ → ℕ → ℕ
+u32_at bytes i = ((at bytes i * 256 + at bytes (i + 1)) * 256 + at bytes (i + 2)) * 256 + at bytes (i + 3)
+
+-- Four bytes from `i` without the high bit of the first, which HTTP/2 reserves: a stream's identifier, or a
+-- window's increment.
+abbrev pub u31_at : List ℕ → ℕ → ℕ
+u31_at bytes i = (((at bytes i % 128) * 256 + at bytes (i + 1)) * 256 + at bytes (i + 2)) * 256 + at bytes (i + 3)
+
+-- ---- The frame header (4.1)
+
+-- The length that the frame header at the front of `bytes` gives its payload.
+abbrev pub frame_length : List ℕ → ℕ
+frame_length bytes = u24_at bytes 0
+
+-- The nine bytes at the front of `bytes` are a frame header with these fields: a length of 24 bits, the type, the
+-- flags, and a stream of 31 bits after the reserved bit.
+abbrev pub Header : List ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Header bytes length kind flags stream =
+    (length ≡ frame_length bytes) × (kind ≡ at bytes 3) × (flags ≡ at bytes 4) × (stream ≡ u31_at bytes 5)
+
+-- ---- Padding and priority (6.1, 6.2)
+
+-- `unpadded` is the payload of a DATA or HEADERS frame with `flags` without its padding: the payload itself without
+-- PADDED, and with it, what follows the first byte, `pad`, less the last `pad` bytes, which there have to be.
+abbrev pub Unpadded : ℕ → List ℕ → List ℕ → Type 0
+Unpadded flags payload unpadded =
+    ((bit_and flags 8 ≡ 0) × (unpadded ≡ payload))
+      ⊎ ((bit_and flags 8 ≢ 0) × (pad : ℕ) × (rest : List ℕ) × (payload ≡ pad ∷ rest) × (pad ≤ length rest)
+          × (unpadded ≡ take (length rest - pad) rest))
+
+-- `block` is HEADERS' field block fragment in `unpadded`: `unpadded` itself without the PRIORITY flag, and with it, what
+-- follows its first five bytes.
+abbrev pub Prioritized : ℕ → List ℕ → List ℕ → Type 0
+Prioritized flags unpadded block =
+    ((bit_and flags 32 ≡ 0) × (block ≡ unpadded)) ⊎ ((bit_and flags 32 ≢ 0) × (5 ≤ length unpadded) × (block ≡ drop 5 unpadded))
+
+-- ---- SETTINGS (6.5.1)
+
+-- The entries of a SETTINGS payload, six bytes each: an identifier of two and a value of four. Bytes that don't
+-- make a whole entry make none.
+abbrev pub settings : List ℕ → List (ℕ × ℕ)
+settings (a ∷ (b ∷ (c ∷ (d ∷ (e ∷ (f ∷ rest)))))) =
+    (a * 256 + b, ((c * 256 + d) * 256 + e) * 256 + f) ∷ settings rest
+settings _ = []

@@ -552,3 +552,341 @@ fn which_methods_are_idempotent() {
         assert!(!Request::new(method, "http://a/").unwrap().is_idempotent(), "{}", method);
     }
 }
+
+// ---- HTTP/2, against a server on the loopback that the client speaks to with prior knowledge
+
+/// One HTTP/2 connection of a test server, which reads requests and writes responses frame by frame.
+struct H2Peer {
+    stream: TcpStream,
+    buffer: Vec<u8>,
+    decoder: kera_hpack::Decoder,
+    encoder: kera_hpack::Encoder,
+}
+
+/// A request as the test server saw it: its stream, its fields and its body.
+struct H2Request {
+    id: u32,
+    fields: Vec<kera_h2::Field>,
+    body: Vec<u8>,
+}
+
+impl H2Request {
+    fn field(&self, name: &str) -> String {
+        match self.fields.iter().find(|field| field.name == name.as_bytes()) {
+            Some(field) => String::from_utf8_lossy(&field.value).to_string(),
+            None => String::new(),
+        }
+    }
+}
+
+impl H2Peer {
+    /// Takes a connection, reads the client's preface, and sends this server's SETTINGS.
+    fn accept(listener: &TcpListener) -> H2Peer {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut peer = H2Peer { stream, buffer: Vec::new(), decoder: kera_hpack::Decoder::new(), encoder: kera_hpack::Encoder::new() };
+        while peer.buffer.len() < kera_h2::PREFACE.len() {
+            assert!(peer.fill(), "the client closed before its preface");
+        }
+        assert_eq!(&peer.buffer[..kera_h2::PREFACE.len()], kera_h2::PREFACE);
+        peer.buffer.drain(..kera_h2::PREFACE.len());
+        let mut out = Vec::new();
+        kera_h2::write::settings(&mut out, false, &[(kera_h2::SETTINGS_MAX_CONCURRENT_STREAMS, 100)]);
+        peer.write(&out);
+        peer
+    }
+
+    fn fill(&mut self) -> bool {
+        let mut chunk = [0u8; 16384];
+        match self.stream.read(&mut chunk) {
+            Ok(0) | Err(_) => false,
+            Ok(count) => {
+                self.buffer.extend_from_slice(&chunk[..count]);
+                true
+            }
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let _ = self.stream.write_all(bytes);
+        let _ = self.stream.flush();
+    }
+
+    /// The next frame, or `None` once the client has closed.
+    fn frame(&mut self) -> Option<(kera_h2::frame::FrameHeader, Vec<u8>)> {
+        loop {
+            if let Ok(Some(frame)) = kera_h2::frame::split_frame(&self.buffer, 1 << 24) {
+                let found = (frame.header, frame.payload.to_vec());
+                self.buffer.drain(..9 + found.0.length as usize);
+                return Some(found);
+            }
+            if !self.fill() {
+                return None;
+            }
+        }
+    }
+
+    /// Reads frames until `count` requests have ended, acknowledging the client's SETTINGS and giving back the window
+    /// of each body as it comes.
+    fn requests(&mut self, count: usize) -> Vec<H2Request> {
+        let mut open: Vec<H2Request> = Vec::new();
+        let mut done = Vec::new();
+        while done.len() < count {
+            let Some((header, payload)) = self.frame() else { break };
+            let ends = header.flags & kera_h2::frame::END_STREAM != 0;
+            match header.kind {
+                kera_h2::frame::SETTINGS if header.flags & kera_h2::frame::ACK == 0 => {
+                    let mut out = Vec::new();
+                    kera_h2::write::settings(&mut out, true, &[]);
+                    self.write(&out);
+                }
+                kera_h2::frame::HEADERS => {
+                    assert!(header.flags & kera_h2::frame::END_HEADERS != 0, "the test server reads no CONTINUATION");
+                    let fields = self.decoder.decode(&payload).unwrap();
+                    open.push(H2Request { id: header.stream, fields, body: Vec::new() });
+                }
+                kera_h2::frame::DATA => {
+                    if let Some(request) = open.iter_mut().find(|request| request.id == header.stream) {
+                        request.body.extend_from_slice(&payload);
+                    }
+                    if !payload.is_empty() {
+                        let mut out = Vec::new();
+                        kera_h2::write::window_update(&mut out, 0, payload.len() as u32);
+                        kera_h2::write::window_update(&mut out, header.stream, payload.len() as u32);
+                        self.write(&out);
+                    }
+                }
+                _ => {}
+            }
+            if ends && (header.kind == kera_h2::frame::HEADERS || header.kind == kera_h2::frame::DATA) {
+                if let Some(at) = open.iter().position(|request| request.id == header.stream) {
+                    done.push(open.remove(at));
+                }
+            }
+        }
+        done
+    }
+
+    fn head(&mut self, id: u32, fields: &[(&str, &str)], end_stream: bool) {
+        let fields: Vec<kera_h2::Field> = fields.iter().map(|(name, value)| kera_h2::Field::new(name, value)).collect();
+        let mut block = Vec::new();
+        self.encoder.encode(&fields, &mut block);
+        let mut out = Vec::new();
+        kera_h2::write::headers(&mut out, id, &block, end_stream, 16384);
+        self.write(&out);
+    }
+
+    fn data(&mut self, id: u32, bytes: &[u8], end_stream: bool) {
+        let mut out = Vec::new();
+        kera_h2::write::data(&mut out, id, bytes, end_stream);
+        self.write(&out);
+    }
+
+    fn reset(&mut self, id: u32, code: kera_h2::ErrorCode) {
+        let mut out = Vec::new();
+        kera_h2::write::rst_stream(&mut out, id, code.0);
+        self.write(&out);
+    }
+
+    /// Reads until the client closes, so that its GOAWAY and its end are seen, not a reset.
+    fn drain(&mut self) {
+        while self.frame().is_some() {}
+    }
+}
+
+/// What a request's response says back: its method, its path and how long its body was.
+fn echo(request: &H2Request) -> String {
+    format!("{} {} {}", request.field(":method"), request.field(":path"), request.body.len())
+}
+
+fn h2_client() -> Client {
+    let config = ClientConfig { head_timeout: Duration::from_secs(3), body_timeout: Duration::from_secs(3), ..ClientConfig::default() };
+    Client::new().with_config(config).with_prior_knowledge()
+}
+
+/// A server that takes one connection, waits until `count` requests have come on it, and only then answers them, the
+/// heads first and then each body in two halves, the streams' frames interleaved. Gives back the requests, and how
+/// many more connections came.
+fn serve_h2_at_once(count: usize) -> (u16, JoinHandle<(Vec<H2Request>, usize)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let mut peer = H2Peer::accept(&listener);
+        let requests = peer.requests(count);
+        let bodies: Vec<String> = requests.iter().map(echo).collect();
+        for (request, body) in requests.iter().zip(&bodies) {
+            let length = body.len().to_string();
+            peer.head(request.id, &[(":status", "200"), ("content-length", &length), ("content-type", "text/plain")], false);
+        }
+        for (request, body) in requests.iter().zip(&bodies) {
+            peer.data(request.id, &body.as_bytes()[..body.len() / 2], false);
+        }
+        for (request, body) in requests.iter().zip(&bodies) {
+            peer.data(request.id, &body.as_bytes()[body.len() / 2..], true);
+        }
+        peer.drain();
+        listener.set_nonblocking(true).unwrap();
+        let mut more = 0;
+        while listener.accept().is_ok() {
+            more += 1;
+        }
+        (requests, more)
+    });
+    (port, handle)
+}
+
+#[test]
+fn several_requests_share_one_http2_connection() {
+    let (port, server) = serve_h2_at_once(4);
+    let client = std::sync::Arc::new(h2_client());
+    let threads: Vec<_> = (0..4)
+        .map(|i| {
+            let client = client.clone();
+            let target = url(port, &format!("/{}", i));
+            thread::spawn(move || {
+                let request = if i == 3 { Request::post(&target).unwrap().text("four") } else { Request::get(&target).unwrap() };
+                client.send(&request)
+            })
+        })
+        .collect();
+    for (i, thread) in threads.into_iter().enumerate() {
+        let response = thread.join().unwrap().unwrap();
+        assert!(response.is_http2());
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.header("Content-Type"), Some("text/plain"));
+        let expected = if i == 3 { "POST /3 4".to_string() } else { format!("GET /{} 0", i) };
+        assert_eq!(response.text().unwrap(), expected);
+        assert_eq!(response.framing(), Framing::Length(expected.len()));
+    }
+    // The server answered none until all four had come, so they were open on its one connection at once.
+    assert_eq!(client.http2_connections(), 1);
+    assert_eq!(client.idle_connections(), 1);
+    client.close_idle();
+    let (requests, more) = server.join().unwrap();
+    assert_eq!(more, 0);
+    let mut ids: Vec<u32> = requests.iter().map(|request| request.id).collect();
+    ids.sort();
+    assert_eq!(ids, vec![1, 3, 5, 7]);
+    for request in &requests {
+        assert_eq!(request.field(":scheme"), "http");
+        assert_eq!(request.field(":authority"), format!("127.0.0.1:{}", port));
+        assert_eq!(request.field("user-agent"), "keratine-client");
+    }
+}
+
+#[test]
+fn a_later_request_takes_a_stream_of_the_same_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let mut peer = H2Peer::accept(&listener);
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let request = peer.requests(1).remove(0);
+            let body = echo(&request);
+            peer.head(request.id, &[(":status", "201")], false);
+            peer.data(request.id, body.as_bytes(), true);
+            seen.push(request);
+        }
+        peer.drain();
+        seen
+    });
+    let client = h2_client();
+    let first = client.get(&url(port, "/a")).unwrap();
+    assert!(!first.reused_connection());
+    // A body larger than the window that a stream starts with, which waits for the server's WINDOW_UPDATEs.
+    let body = vec![b'z'; 100_000];
+    let second = client.send(&Request::put(&url(port, "/b")).unwrap().header("Connection-Id", "x").body(body)).unwrap();
+    assert!(second.reused_connection());
+    assert_eq!((second.status(), second.text().unwrap()), (201, "PUT /b 100000"));
+    drop(client);
+    let seen = server.join().unwrap();
+    assert_eq!((seen[0].id, seen[1].id), (1, 3));
+    assert_eq!(seen[1].field("connection-id"), "x");
+    assert_eq!(seen[1].field("content-length"), "100000");
+}
+
+#[test]
+fn a_malformed_http2_response_fails_its_request_alone() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let mut peer = H2Peer::accept(&listener);
+        let request = peer.requests(1).remove(0);
+        peer.head(request.id, &[(":status", "200"), ("content-length", "10")], false);
+        peer.data(request.id, b"short", true);
+        let request = peer.requests(1).remove(0);
+        peer.head(request.id, &[(":status", "200"), ("transfer-encoding", "chunked")], true);
+        let request = peer.requests(1).remove(0);
+        peer.head(request.id, &[(":status", "204")], true);
+        peer.drain();
+    });
+    let client = h2_client();
+    assert_eq!(client.get(&url(port, "/")).unwrap_err(), ClientError::BadResponse("the DATA is shorter than content-length"));
+    assert_eq!(client.get(&url(port, "/")).unwrap_err(), ClientError::BadResponse("a field is specific to HTTP/1.1's connections"));
+    let response = client.get(&url(port, "/")).unwrap();
+    assert_eq!((response.status(), response.framing()), (204, Framing::Empty));
+    assert_eq!(client.http2_connections(), 1);
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_refused_stream_goes_again_on_a_new_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let mut first = H2Peer::accept(&listener);
+        let request = first.requests(1).remove(0);
+        first.head(request.id, &[(":status", "200")], true);
+        // The next request is refused, which tells the client that the server didn't act on it.
+        let refused = first.requests(1).remove(0);
+        first.reset(refused.id, kera_h2::ErrorCode::REFUSED_STREAM);
+        let mut out = Vec::new();
+        kera_h2::write::goaway(&mut out, refused.id, 0, b"");
+        first.write(&out);
+        let mut second = H2Peer::accept(&listener);
+        let again = second.requests(1).remove(0);
+        second.head(again.id, &[(":status", "200")], false);
+        second.data(again.id, echo(&again).as_bytes(), true);
+        second.drain();
+        (refused.id, echo(&again))
+    });
+    let client = h2_client();
+    client.get(&url(port, "/")).unwrap();
+    // A POST isn't idempotent, but a refused stream wasn't acted on, so it may go again (RFC 9113, 8.7).
+    let response = client.send(&Request::post(&url(port, "/p")).unwrap().text("once")).unwrap();
+    assert_eq!(response.text().unwrap(), "POST /p 4");
+    assert!(!response.reused_connection());
+    drop(client);
+    assert_eq!(server.join().unwrap(), (3, "POST /p 4".to_string()));
+}
+
+#[test]
+fn http2_fields_follow_the_request() {
+    let request = Request::get("https://example.com:8443/a?b=c")
+        .unwrap()
+        .header("Host", "other.example")
+        .header("Keep-Alive", "timeout=5")
+        .header("TE", "gzip")
+        .header("Accept", " text/html ")
+        .header("User-Agent", "mine");
+    let fields = request.h2_fields("keratine-client").unwrap();
+    let pairs: Vec<(String, String)> = fields
+        .iter()
+        .map(|field| (String::from_utf8_lossy(&field.name).to_string(), String::from_utf8_lossy(&field.value).to_string()))
+        .collect();
+    let expected: Vec<(String, String)> = [
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "other.example"),
+        (":path", "/a?b=c"),
+        ("accept", "text/html"),
+        ("user-agent", "mine"),
+    ]
+    .iter()
+    .map(|(name, value)| (name.to_string(), value.to_string()))
+    .collect();
+    assert_eq!(pairs, expected);
+    assert!(Request::get("https://a/").unwrap().header("Connection", "close").h2_fields("x").is_err());
+}

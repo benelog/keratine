@@ -244,6 +244,7 @@ These came from proving rustls-webpki, rustls-pki-types and untrusted as the dia
   The same crates compiled with `--unproved` for #24, and the proved build still refused five things, all below.
 - **A constant that calls a `const fn`, or holds a range, needs `const_eval = True`.**
   Without it: ``the codegen interfaces don't describe `core::slice::RefSlice`, so one is out of date, or a constant needs it and the crate's rule lacks `const_eval = True` ``.
+  `const LOOK_AGAIN: Duration = Duration::from_millis(50)` in `keratine-client`, a crate written from scratch, gave the same error for `core::time::Duration`; a constant of milliseconds as a `u64` needs no flag.
 - **A supertrait that a blanket impl provides can loop the trait solver.**
   `trait PemObjectFilter: PemObject` beside `impl<T: PemObjectFilter> PemObject for T` gave ``the bounds here lead back to themselves, or are too large or deep for `--search-depth` `` at each impl; dropping the supertrait, which the blanket impl makes true anyway, ended it.
 - **A `dyn` that borrows from a generic value can't be proved yet.**
@@ -292,6 +293,9 @@ These came from proving rustls-webpki, rustls-pki-types and untrusted as the dia
   `kera-hpack`'s specs name `const CODES: [u32; 257]` in `huffman.rt` as `huffman-CODES`, from `Rattle.kera_hpack.types`, and a `CODES.get(s)` in the code gives a fact about `huffman-CODES-value`; the default tactic joined the two.
   With the spec's lookup written `get_or huffman-CODES s 0`, `next_symbol`'s clause stayed open; written `or_zero (get_elem? huffman-CODES s)`, with `or_zero` a two-line spec, it proved with no answer.
 - **A struct with no `impl Model` is a record of its fields in clauses,** so `kera-hpack`'s `Table` contracts say `self.now.entries` and `self.now.capacity`.
+- **A parser of fixed layouts can prove with no answer at all.**
+  `kera-h2`'s `frame.rt` reads each big-endian field a byte at a time, as `(b0 * 256 + b1) * 256 + b2`, against a spec that names each byte `or_zero (get_elem? bytes i)`, and splits SETTINGS' entries off the front with `split_at(6)` under an invariant over what is left (`settings payload ≡ entries ++ settings rest`); all ten functions proved from that invariant alone.
+  Five bugs planted at once were each refused by their own clause, so an easy pass there was still a real one.
 - **`tt` is built in, and importing it is an error:** ``module `RattleGenerated.Prelude` has no `tt` that can be named from here``.
 - **`omega only ()` doesn't parse** (``expected an expression, found `)` ``); state the fact first, as `let positive : 0 < 128 = omega in`.
 - **`way.zzz` lists an arm's facts,** as `known.zzz` lists a goal's, in `elim known.after-if-x.branch [ inl way ↦ way.zzz | … ]`.

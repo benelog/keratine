@@ -1,5 +1,7 @@
 //! The client: connecting over TCP or TLS, sending a request, reading its response with `keratine::wire`'s framing
-//! and `parse_response_head`, and keeping the connection for the next request to the same origin.
+//! and `parse_response_head`, and keeping the connection for the next request to the same origin. Over TLS, a
+//! server that chooses `h2` by ALPN gets HTTP/2 instead, by `h2.rs`, over one connection that every request to the
+//! origin shares.
 //!
 //! This is dialect code that moves bytes between the socket and the proved functions; what it does with them is
 //! checked by its tests, not proved.
@@ -13,6 +15,7 @@ use kera_tls::{TlsConfig, TlsError, TlsStream, TrustAnchors};
 use keratine::head::{is_token, lists_token};
 use keratine::wire::{head_bytes, is_clean, Chunk, Inbox};
 
+use crate::h2::{self, H2Connection};
 use crate::response_head::{framing, parse_response_head, Framing, HeadError, ResponseHead};
 use crate::url::Url;
 use crate::{ClientError, Phase};
@@ -37,6 +40,9 @@ pub struct ClientConfig {
     pub max_idle_per_origin: usize,
     /// How long an idle connection is kept before it is closed, rather than used again.
     pub idle_timeout: Duration,
+    /// Whether to offer HTTP/2 by ALPN over TLS, before HTTP/1.1. A server that chooses it gets every request to its
+    /// origin over one connection, as streams.
+    pub http2: bool,
 }
 
 impl Default for ClientConfig {
@@ -51,6 +57,7 @@ impl Default for ClientConfig {
             user_agent: "keratine-client".to_string(),
             max_idle_per_origin: 4,
             idle_timeout: Duration::from_secs(30),
+            http2: true,
         }
     }
 }
@@ -58,10 +65,10 @@ impl Default for ClientConfig {
 /// An HTTP/1.1 request: a method, a URL, header fields and a body.
 #[derive(Debug, Clone)]
 pub struct Request {
-    method: String,
+    pub(crate) method: String,
     url: Url,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    pub(crate) body: Vec<u8>,
 }
 
 impl Request {
@@ -113,6 +120,21 @@ impl Request {
         &self.url
     }
 
+    /// The header fields that the caller added, in order.
+    pub fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+
+    /// Whether the request says how long its body is: one that has a body, or whose method expects one.
+    pub(crate) fn sends_length(&self) -> bool {
+        !self.body.is_empty() || self.method == "POST" || self.method == "PUT" || self.method == "PATCH"
+    }
+
+    /// The request's field list for HTTP/2, after the same checks as `head_bytes` makes.
+    pub(crate) fn h2_fields(&self, user_agent: &str) -> Result<Vec<kera_h2::Field>, ClientError> {
+        h2::request_fields(self, user_agent)
+    }
+
     /// Whether the method is idempotent (RFC 9110, 9.2.2): GET, HEAD, OPTIONS, TRACE, PUT or DELETE. Only such a
     /// request is sent again when a kept connection turns out to have been closed before it answered.
     pub fn is_idempotent(&self) -> bool {
@@ -152,8 +174,7 @@ impl Request {
         for (name, value) in &self.headers {
             lines.push(format!("{}: {}", name, value.trim()).into_bytes());
         }
-        let sends_length = !self.body.is_empty() || self.method == "POST" || self.method == "PUT" || self.method == "PATCH";
-        if sends_length {
+        if self.sends_length() {
             lines.push(format!("Content-Length: {}", self.body.len()).into_bytes());
         }
         if !keeps_alive {
@@ -175,6 +196,7 @@ pub struct Response {
     framing: Framing,
     body: Vec<u8>,
     reused: bool,
+    http2: bool,
 }
 
 impl Response {
@@ -185,7 +207,16 @@ impl Response {
             // The parser has checked the bytes; a value that isn't UTF-8, such as Latin-1 text, is kept as near as it goes.
             headers.push((String::from_utf8_lossy(&field.name).to_string(), String::from_utf8_lossy(&field.value).to_string()));
         }
-        Response { status, reason: String::from_utf8_lossy(&reason).to_string(), is_http10, headers, framing, body, reused: false }
+        Response { status, reason: String::from_utf8_lossy(&reason).to_string(), is_http10, headers, framing, body, reused: false, http2: false }
+    }
+
+    /// A response that came over HTTP/2, which has no reason phrase, and whose field names are in lower case.
+    pub(crate) fn from_h2(status: u16, fields: Vec<kera_h2::Field>, framing: Framing, body: Vec<u8>) -> Response {
+        let mut headers = Vec::with_capacity(fields.len());
+        for field in fields {
+            headers.push((String::from_utf8_lossy(&field.name).to_string(), String::from_utf8_lossy(&field.value).to_string()));
+        }
+        Response { status, reason: String::new(), is_http10: false, headers, framing, body, reused: false, http2: true }
     }
 
     pub fn status(&self) -> u16 {
@@ -205,6 +236,11 @@ impl Response {
         self.is_http10
     }
 
+    /// Whether the response came over HTTP/2, which the server chose by ALPN.
+    pub fn is_http2(&self) -> bool {
+        self.http2
+    }
+
     /// The header fields in the order they came.
     pub fn headers(&self) -> &[(String, String)] {
         &self.headers
@@ -215,12 +251,14 @@ impl Response {
         self.headers.iter().find(|(field, _)| field.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
     }
 
-    /// How the body was framed.
+    /// How the body was framed. Over HTTP/2, the DATA frames frame it, and this is `Length` of what they carried, or
+    /// `Empty` for a response that has no body.
     pub fn framing(&self) -> Framing {
         self.framing
     }
 
-    /// Whether the response came over a connection that an earlier request had opened.
+    /// Whether the response came over a connection that an earlier request had opened. Over HTTP/2, one that another
+    /// request opened, which may still be using it.
     pub fn reused_connection(&self) -> bool {
         self.reused
     }
@@ -245,6 +283,10 @@ pub struct Client {
     config: ClientConfig,
     anchors: Option<Arc<TrustAnchors>>,
     idle: Mutex<Vec<Idle>>,
+    /// The HTTP/2 connections, each shared by every request to its origin.
+    h2: Mutex<Vec<Arc<H2Connection>>>,
+    /// HTTP/2 over plain TCP without asking, for the tests' servers; never set otherwise.
+    prior_knowledge: bool,
 }
 
 /// A connection that waits in the pool for its origin's next request.
@@ -255,7 +297,7 @@ struct Idle {
 
 /// Where a connection goes: the scheme, the host in lower case, and the port.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Origin {
+pub(crate) struct Origin {
     is_https: bool,
     host: String,
     port: u16,
@@ -268,17 +310,20 @@ impl Origin {
 }
 
 /// How an exchange over one connection failed.
-enum Failure {
+pub(crate) enum Failure {
     /// Nothing of a response came before the connection failed or ended, so the server may have closed it while it
     /// was idle, before it read the request.
     Unanswered(ClientError),
+    /// The server didn't act on the request: HTTP/2's REFUSED_STREAM, or a GOAWAY below its stream. It may go again
+    /// on another connection, whatever its method.
+    Refused(ClientError),
     Other(ClientError),
 }
 
 impl Client {
     /// A client for `http` URLs. An `https` request needs trust anchors, from `with_anchors` or `with_system_anchors`.
     pub fn new() -> Client {
-        Client { config: ClientConfig::default(), anchors: None, idle: Mutex::new(Vec::new()) }
+        Client { config: ClientConfig::default(), anchors: None, idle: Mutex::new(Vec::new()), h2: Mutex::new(Vec::new()), prior_knowledge: false }
     }
 
     /// A client that trusts the certificates of the system's CA bundle.
@@ -288,7 +333,21 @@ impl Client {
     }
 
     pub fn with_anchors(anchors: Arc<TrustAnchors>) -> Client {
-        Client { config: ClientConfig::default(), anchors: Some(anchors), idle: Mutex::new(Vec::new()) }
+        Client {
+            config: ClientConfig::default(),
+            anchors: Some(anchors),
+            idle: Mutex::new(Vec::new()),
+            h2: Mutex::new(Vec::new()),
+            prior_knowledge: false,
+        }
+    }
+
+    /// Speaks HTTP/2 over plain TCP without asking, as RFC 9113 (3.3) allows with prior knowledge; for the tests'
+    /// servers, which have no TLS.
+    #[cfg(test)]
+    pub(crate) fn with_prior_knowledge(mut self) -> Client {
+        self.prior_knowledge = true;
+        self
     }
 
     pub fn with_config(mut self, config: ClientConfig) -> Client {
@@ -310,10 +369,24 @@ impl Client {
     /// A kept connection that the server closed while it was idle is found before it is used, if the server's end
     /// has come by then. If it comes later, and nothing of a response came, an idempotent request is sent again
     /// over a new connection; any other request fails, since the server may have acted on it.
+    ///
+    /// Over HTTP/2, a request takes a stream of the origin's connection; one that the server refused, by
+    /// REFUSED_STREAM or a GOAWAY below its stream, is sent again over a new connection, whatever its method.
     pub fn send(&self, request: &Request) -> Result<Response, ClientError> {
         let keeps_alive = self.config.max_idle_per_origin > 0;
         let head = request.head_bytes(&self.config.user_agent, keeps_alive)?;
         let origin = Origin::of(&request.url);
+        if let Some(shared) = self.take_h2(&origin) {
+            match shared.send(request, &self.config) {
+                Ok(mut response) => {
+                    response.reused = true;
+                    return Ok(response);
+                }
+                Err(Failure::Refused(_)) => {}
+                Err(Failure::Unanswered(_)) if request.is_idempotent() => {}
+                Err(Failure::Unanswered(error)) | Err(Failure::Other(error)) => return Err(error),
+            }
+        }
         if let Some(connection) = self.take_idle(&origin) {
             match self.exchange(connection, request, &head, keeps_alive) {
                 Ok(mut response) => {
@@ -321,13 +394,67 @@ impl Client {
                     return Ok(response);
                 }
                 Err(Failure::Unanswered(_)) if request.is_idempotent() => {}
-                Err(Failure::Unanswered(error)) | Err(Failure::Other(error)) => return Err(error),
+                Err(Failure::Unanswered(error)) | Err(Failure::Refused(error)) | Err(Failure::Other(error)) => return Err(error),
             }
         }
-        let connection = connect(&request.url, origin, &self.config, self.anchors.as_ref())?;
+        let offers_h2 = self.config.http2 || self.prior_knowledge;
+        let mut connection = connect(&request.url, origin, &self.config, self.anchors.as_ref(), offers_h2)?;
+        if self.prior_knowledge && !request.url.is_https {
+            connection.is_h2 = true;
+        }
+        if connection.is_h2 {
+            let shared = H2Connection::start(connection, &self.config)?;
+            if keeps_alive {
+                self.put_h2(shared.clone());
+            }
+            let result = shared.send(request, &self.config);
+            if !keeps_alive {
+                shared.close();
+            }
+            return match result {
+                Ok(response) => Ok(response),
+                Err(Failure::Unanswered(error)) | Err(Failure::Refused(error)) | Err(Failure::Other(error)) => Err(error),
+            };
+        }
         match self.exchange(connection, request, &head, keeps_alive) {
             Ok(response) => Ok(response),
-            Err(Failure::Unanswered(error)) | Err(Failure::Other(error)) => Err(error),
+            Err(Failure::Unanswered(error)) | Err(Failure::Refused(error)) | Err(Failure::Other(error)) => Err(error),
+        }
+    }
+
+    /// The HTTP/2 connection to `origin`, if one can take a request; those that failed, went away or idled too long
+    /// are dropped on the way, and closed if no request uses them.
+    fn take_h2(&self, origin: &Origin) -> Option<Arc<H2Connection>> {
+        if self.config.max_idle_per_origin == 0 {
+            return None;
+        }
+        let mut dropped = Vec::new();
+        let mut found = None;
+        if let Ok(mut connections) = self.h2.lock() {
+            let mut i = 0;
+            while i < connections.len() {
+                if connections[i].is_usable(self.config.idle_timeout) {
+                    if found.is_none() && connections[i].origin == *origin {
+                        found = Some(connections[i].clone());
+                    }
+                    i += 1;
+                } else {
+                    dropped.push(connections.remove(i));
+                }
+            }
+        }
+        for shared in dropped {
+            if shared.is_idle() {
+                shared.close();
+            }
+        }
+        found
+    }
+
+    fn put_h2(&self, shared: Arc<H2Connection>) {
+        match self.h2.lock() {
+            Ok(mut connections) => connections.push(shared),
+            Err(_) => shared.close(),
         }
     }
 
@@ -421,15 +548,29 @@ impl Client {
         }
     }
 
-    /// How many idle connections the pool holds, for every origin.
+    /// How many idle connections the pool holds, for every origin: HTTP/1.1 connections that wait for a request, and
+    /// HTTP/2 connections that no request is using.
     pub fn idle_connections(&self) -> usize {
-        match self.idle.lock() {
+        let h1 = match self.idle.lock() {
             Ok(idle) => idle.len(),
+            Err(_) => 0,
+        };
+        let h2 = match self.h2.lock() {
+            Ok(connections) => connections.iter().filter(|shared| shared.is_idle()).count(),
+            Err(_) => 0,
+        };
+        h1 + h2
+    }
+
+    /// How many HTTP/2 connections the pool holds, in use or not.
+    pub fn http2_connections(&self) -> usize {
+        match self.h2.lock() {
+            Ok(connections) => connections.len(),
             Err(_) => 0,
         }
     }
 
-    /// Closes every idle connection, sending close_notify over TLS.
+    /// Closes every idle connection, sending close_notify over TLS, and GOAWAY first over HTTP/2.
     pub fn close_idle(&self) {
         let dropped: Vec<Idle> = match self.idle.lock() {
             Ok(mut idle) => idle.drain(..).collect(),
@@ -437,6 +578,20 @@ impl Client {
         };
         for mut entry in dropped {
             entry.connection.close();
+        }
+        let mut idle_h2 = Vec::new();
+        if let Ok(mut connections) = self.h2.lock() {
+            let mut i = 0;
+            while i < connections.len() {
+                if connections[i].is_idle() {
+                    idle_h2.push(connections.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        for shared in idle_h2 {
+            shared.close();
         }
     }
 }
@@ -473,10 +628,10 @@ pub(crate) trait Source {
 
 /// A TCP stream that waits no later than a deadline, and remembers why it stopped: TLS reports both a timeout and an
 /// end without close_notify as an error of kind `UnexpectedEof`, and the client tells them apart by asking this.
-struct Socket {
-    tcp: TcpStream,
+pub(crate) struct Socket {
+    pub(crate) tcp: TcpStream,
     deadline: Option<Instant>,
-    timed_out: bool,
+    pub(crate) timed_out: bool,
     ended: bool,
 }
 
@@ -533,15 +688,17 @@ enum Stream {
 }
 
 /// A connection to an origin, over TCP or TLS.
-struct Connection {
+pub(crate) struct Connection {
     stream: Stream,
-    origin: Origin,
+    pub(crate) origin: Origin,
     /// Whether any byte of a response has come over it since it was taken for the current request.
     answered: bool,
+    /// Whether the server chose HTTP/2 by ALPN.
+    pub(crate) is_h2: bool,
 }
 
 impl Connection {
-    fn socket(&self) -> &Socket {
+    pub(crate) fn socket(&self) -> &Socket {
         match &self.stream {
             Stream::Plain(socket) => socket,
             Stream::Tls(tls) => tls.get_ref(),
@@ -555,7 +712,7 @@ impl Connection {
         }
     }
 
-    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+    pub(crate) fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         match &mut self.stream {
             Stream::Plain(socket) => socket.write_all(data),
             Stream::Tls(tls) => tls.write_all(data),
@@ -563,7 +720,7 @@ impl Connection {
     }
 
     /// Bytes that TLS has decrypted and the client hasn't read; after a whole response, any is more than it held.
-    fn buffered(&self) -> usize {
+    pub(crate) fn buffered(&self) -> usize {
         match &self.stream {
             Stream::Plain(_) => 0,
             Stream::Tls(tls) => tls.buffered(),
@@ -587,7 +744,7 @@ impl Connection {
     }
 
     /// Clears what the last exchange left in the socket's state.
-    fn prepare_for_reuse(&mut self) {
+    pub(crate) fn prepare_for_reuse(&mut self) {
         self.answered = false;
         let socket = self.socket_mut();
         socket.deadline = None;
@@ -596,7 +753,7 @@ impl Connection {
     }
 
     /// Sends close_notify over TLS, and ends the TCP stream. A failure here changes nothing for the response.
-    fn close(&mut self) {
+    pub(crate) fn close(&mut self) {
         if let Stream::Tls(tls) = &mut self.stream {
             let _ = tls.close();
         }
@@ -636,8 +793,8 @@ impl Source for Connection {
 }
 
 /// Connects to the URL's host, trying each of its addresses in turn, and runs the TLS handshake for `https`, all
-/// within `connect_timeout`.
-fn connect(url: &Url, origin: Origin, config: &ClientConfig, anchors: Option<&Arc<TrustAnchors>>) -> Result<Connection, ClientError> {
+/// within `connect_timeout`. With `offers_h2`, ALPN offers `h2` before `http/1.1`.
+fn connect(url: &Url, origin: Origin, config: &ClientConfig, anchors: Option<&Arc<TrustAnchors>>, offers_h2: bool) -> Result<Connection, ClientError> {
     if url.is_https && anchors.is_none() {
         return Err(ClientError::NoTrustAnchors);
     }
@@ -682,14 +839,18 @@ fn connect(url: &Url, origin: Origin, config: &ClientConfig, anchors: Option<&Ar
     }
     let socket = Socket { tcp, deadline: Some(deadline), timed_out: false, ended: false };
     if !url.is_https {
-        return Ok(Connection { stream: Stream::Plain(socket), origin, answered: false });
+        return Ok(Connection { stream: Stream::Plain(socket), origin, answered: false, is_h2: false });
     }
     let Some(anchors) = anchors else { return Err(ClientError::NoTrustAnchors) };
-    // ALPN names HTTP/1.1, which is all this client speaks; a server that chose anything else would be refused by
-    // kera-tls, since it wasn't offered.
-    let tls_config = TlsConfig::new(host, anchors.clone()).alpn_protocols(&[b"http/1.1"]);
+    // ALPN names what this client speaks; a server that chose anything else would be refused by kera-tls, since it
+    // wasn't offered, and one that chose nothing gets HTTP/1.1 (RFC 9113, 3.2).
+    let protocols: &[&[u8]] = if offers_h2 { &[kera_h2::ALPN, b"http/1.1"] } else { &[b"http/1.1"] };
+    let tls_config = TlsConfig::new(host, anchors.clone()).alpn_protocols(protocols);
     match kera_tls::connect(socket, &tls_config) {
-        Ok(tls) => Ok(Connection { stream: Stream::Tls(Box::new(tls)), origin, answered: false }),
+        Ok(tls) => {
+            let is_h2 = tls.alpn_protocol() == Some(kera_h2::ALPN);
+            Ok(Connection { stream: Stream::Tls(Box::new(tls)), origin, answered: false, is_h2 })
+        }
         Err(TlsError::Io(_)) if Instant::now() >= deadline => Err(ClientError::TimedOut(Phase::Connect)),
         Err(error) => Err(ClientError::Tls(error)),
     }

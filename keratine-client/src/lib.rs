@@ -1,4 +1,5 @@
-//! An HTTP/1.1 client over TCP, and over TLS 1.3 with `kera-tls` for `https`.
+//! An HTTP/1.1 client over TCP, and over TLS 1.3 with `kera-tls` for `https`, which speaks HTTP/2 with `kera-h2` to a
+//! server that chooses it by ALPN.
 //!
 //! ```ignore
 //! let client = Client::with_system_anchors()?;
@@ -8,7 +9,8 @@
 //!
 //! A connection whose response leaves it open goes back to a pool, and the next request to the same origin takes it;
 //! `ClientConfig::max_idle_per_origin` and `idle_timeout` bound the pool, and 0 turns it off. Over TLS, the client
-//! offers `http/1.1` by ALPN.
+//! offers `h2` and then `http/1.1` by ALPN; a server that chooses `h2` gets one connection for its origin, which the
+//! requests of every thread share as streams. `ClientConfig::http2 = false` offers `http/1.1` alone.
 //! A response's head is parsed by `parse_response_head`, and its body framed by `keratine::wire`'s `Inbox`, which are
 //! plain Rattle with contracts that the build proves, since a response comes from the network: the same proofs that
 //! keep the server's request parser from being read two ways keep a response from being read two ways.
@@ -23,6 +25,7 @@
 
 mod client;
 mod error;
+mod h2;
 mod response_head;
 mod url;
 

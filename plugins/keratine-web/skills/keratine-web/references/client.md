@@ -1,7 +1,7 @@
 # Calling another service: `keratine_client`
 
-`keratine_client` (`@keratine//keratine-client:keratine_client`) is an HTTP/1.1 client over TCP, and over TLS 1.3 for `https`.
-It reads a response whole, with the same proved framing that the server reads requests with.
+`keratine_client` (`@keratine//keratine-client:keratine_client`) is an HTTP/1.1 client over TCP, and over TLS 1.3 for `https`, which speaks HTTP/2 to a server that chooses it by ALPN.
+It reads a response whole, with the same proved framing that the server reads requests with, or with `kera_h2`'s proved frame parser over HTTP/2.
 It is a crate of its own, so a server that calls nobody does not take TLS with it.
 
 Its `Request` and `Response` are other types than `keratine`'s, with other methods.
@@ -40,13 +40,14 @@ fn place(order: &Order, token: &str) -> Result<u16, ClientError> {
 | `Request::new("PATCH", url)?` | Any method that is a token |
 | `.header(name, value)` | Adds a field |
 | `.body(Vec<u8>)`, `.text(&str)` | The body; the client writes `Content-Length` |
+| `method()`, `url()`, `headers()` | What it holds |
 
 | `Response` | |
 |---|---|
 | `status() -> u16`, `is_success()`, `reason()` | |
 | `header(name) -> Option<&str>`, `headers() -> &[(String, String)]` | Names in any case |
 | `body() -> &[u8]`, `into_body() -> Vec<u8>`, `text() -> Result<&str, ClientError>` | The whole body |
-| `reused_connection()`, `framing()`, `is_http10()` | How it came |
+| `reused_connection()`, `framing()`, `is_http10()`, `is_http2()` | How it came. Over HTTP/2, `reason()` is empty, names are in lower case, and `framing()` is `Length` of the body, or `Empty` |
 
 A response with a 4xx or 5xx status is `Ok`: only a failure of the exchange is an `Err`.
 Check `is_success()` or `status()`.
@@ -123,11 +124,17 @@ let client = Client::with_system_anchors()?.with_config(ClientConfig {
 | `user_agent` | `keratine-client` | Sent unless the request has its own; empty sends none |
 | `max_idle_per_origin` | 4 | Idle connections kept for each scheme, host and port; 0 keeps none |
 | `idle_timeout` | 30 s | How long an idle connection is kept |
+| `http2` | `true` | Offers `h2` before `http/1.1` by ALPN over TLS; `false` offers `http/1.1` alone |
 
 Each timeout bounds the whole of its part, not each read.
 A connection whose response leaves it open goes back to a pool, and the next request to the same origin takes it.
 If the server closed a kept connection before it answered, an idempotent request (GET, HEAD, PUT, DELETE, OPTIONS, TRACE) is sent again over a new connection; a POST fails, since the server may have acted on it.
 `client.close_idle()` closes the pool's connections, and `client.idle_connections()` counts them.
+
+A server that chooses HTTP/2 gets one connection for its origin, and every request to it, from any thread, takes a stream of that connection; `client.http2_connections()` counts them.
+A stream that the server refused, by `REFUSED_STREAM` or a GOAWAY below it, is sent again on a new connection whatever its method, since the server did not act on it.
+A request waits within `head_timeout` for a free stream if the server's `SETTINGS_MAX_CONCURRENT_STREAMS` are all in use.
+Over HTTP/2, the request's `Host` becomes `:authority`, names go in lower case, and `Keep-Alive`, `Proxy-Connection`, `Upgrade`, and `TE` other than `trailers` are left out, since they belong to HTTP/1.1's connections.
 
 ## Errors
 
@@ -145,13 +152,15 @@ If the server closed a kept connection before it answered, an idempotent request
 | `BadResponse(&'static str)` | The head breaks HTTP/1.1's grammar, could be read two ways, or uses what the client does not read |
 | `BodyCut { received, expected }` | The connection ended before the body its framing gives |
 | `TooLarge(&'static str)` | The head or the body is over the limit |
+| `Http2(H2Error)` | The HTTP/2 connection or the stream failed: the server broke the protocol, reset the stream, or went away. A malformed HTTP/2 response is `BadResponse` |
 
 ## What it does not do
 
 Do not write calls for these from memory of reqwest or `HttpClient`; each is the caller's code above `send`.
 
 - **Redirects are not followed.** A 301 or 302 is a response; read `Location` and send again if the application wants to.
-- **No cookie jar, no compression, no proxy, no HTTP/2.** It sends no `Accept-Encoding`, so servers answer uncompressed.
+- **No cookie jar, no compression, no proxy.** It sends no `Accept-Encoding`, so servers answer uncompressed.
+- **No h2c, no server push, no trailers in `Response`, no HTTP/3.** HTTP/2 is over TLS only, by ALPN; trailers are checked and dropped, so gRPC's status can't be read.
 - **No JSON helper.** Set `Content-Type` and pass text, and parse the body with `Json::parse`.
 - **No streaming.** A response is read whole, up to `max_body_bytes`.
 - **`Content-Length`, `Transfer-Encoding` and `Connection` are the client's own.** A request that sets one is refused when it is sent, as is a header name that is not a token or a value with a CR, an LF or a NUL.
@@ -159,4 +168,4 @@ Do not write calls for these from memory of reqwest or `HttpClient`; each is the
 - **TLS is 1.3 only**, with the server's chain and host name always checked. There is no switch to turn the check off; a private CA goes in through `with_anchors`.
 - **The system bundle's path is Debian's.** On another distribution, or in a container without `ca-certificates`, `with_system_anchors` fails or trusts nothing: use `with_anchors` with the bundle's path.
 
-`bazel run @keratine//keratine-client:live_check -- URL...` fetches each URL twice and prints the status, the framing and whether the second fetch reused the connection, which is a quick check of a server the client is to call.
+`bazel run @keratine//keratine-client:live_check -- URL...` fetches each URL twice and prints the version, the status, the framing and whether the second fetch reused the connection, then fetches each `https` URL four times at once, which is a quick check of a server the client is to call.

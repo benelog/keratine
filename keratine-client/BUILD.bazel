@@ -1,14 +1,18 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
 
-# An HTTP/1.1 client over TCP and over kera-tls, with a proved response parser.
+# An HTTP/1.1 client over TCP and over kera-tls, with a proved response parser, and HTTP/2 with kera-h2 when the
+# server chooses it by ALPN.
 # It is a crate of its own, so that keratine-core and the server don't take TLS.
 rattle_library(
     name = "keratine_client",
     deps = [
+        "//kera-h2:kera_h2",
         "//kera-tls:kera_tls",
         "//keratine-core:keratine",
         "@rattle//library/std",
     ],
+    # The tests' HTTP/2 server encodes and decodes its own field blocks.
+    test_deps = ["//kera-hpack:kera_hpack"],
 )
 
 rattle_test(
