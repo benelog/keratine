@@ -209,6 +209,7 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   With it on `kera_tls` alone, `bazel test //kera-tls:kera_tls_test` failed analysis with `a proved crate can't depend on @@//kera-tls:kera_tls.tests, which isn't proved` (#48), so the unproved loop of a library's tests takes the flag on both rules.
 - **`proved = False` on a crate stops the proved crates above it at analysis.**
   With `proved = False` on a new `kera_time` that `kera_log` took, `bazel test //kera-log:kera_log_test` failed with `a proved crate can't depend on @@//kera-time:kera_time, which isn't proved`, so the fast loop covers the new crate's own tests, and its users wait for its proof.
+  With the flag on `kera_rsa`, `bazel build //kera-webpki-algs:bench` failed the same way (#47), so a bench or a check of a crate further up waits until the flag is off.
 - **Don't start a build while files are being written.**
   A build picked up a `mod` whose file didn't exist yet and stopped with `can't read kera-sha/src/hkdf.rt: No such file or directory`.
 
@@ -242,6 +243,9 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **`std::os::linux::clock_gettime` has a `requires` that dialect code proves.**
   A timing binary in `kera-gzip/check` was refused with ``error: `cpu_seconds` has goals that proofs/ doesn't answer``, for `clock_gettime-requires-clause-buffer_2` (a 16-byte buffer) and `clock_gettime-requires-clause-may_pass`.
   A `proofs/Lib.antt` in the binary's package with `pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic` answered both, as `kera-aead/bench` does.
+- **A `&mut self` call can't take an argument that borrows the same value.**
+  Rust's two-phase borrows don't exist: `random.bytes(random.below(90))`, with both methods on `&mut self`, was refused with `this is mutably borrowed while it is already borrowed` (#47).
+  Compute the argument into a local first, or give the type a method that does both.
 
 ### Porting a crate from crates.io
 

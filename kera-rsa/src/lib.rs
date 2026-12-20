@@ -21,4 +21,6 @@ pub use oaep::{encrypt_oaep, encrypt_oaep_random, random_bytes, OaepHash};
 pub use signature::{verify_pkcs1v15, verify_pss, SignatureHash};
 
 #[cfg(test)]
+mod reduction_tests;
+#[cfg(test)]
 mod tests;

@@ -142,6 +142,17 @@ Reading the bundle took kera-x509 4.6 and 9.4 ms, and turning its anchors into w
 Once `kera-x509` was gone (#32), the bench timed webpki alone, and reading the bundle with pki-types' PEM reader and `webpki::anchor_from_trusted_cert`, as `kera_tls::TrustAnchors` does.
 On 20 December 2026, at a load average of 7 to 20, two runs of 50 checks on the same chain of `www.google.com` read the 112 anchors in 1.52 and 1.68 ms, and checked the chain in 76.8 to 78.5 ms.
 
+When `kera-rsa` came to reduce in Montgomery form (#47), the bench checked the chain that `openssl s_client -showcerts` printed for `www.google.com` that day, of the same shape, with the binary built from `origin/main` at 408171a and the one built with #47, on 20 December 2026.
+The machine was shared with other sessions' builds, so each run also gives the CPU time that `/usr/bin/time` reported, divided by the checks, which counts the bundle's reading and the first check in as well; a run is three figures of wall time, each over 20 checks before #47 and over 200 after.
+
+| When, load average | Before #47 | After #47 |
+|---|---|---|
+| 15:20, 7 to 14 | 70.4, 67.2, 69.7; 63.0, 67.3, 82.1; 80.5, 81.0, 77.2 ms (69, 70, 79 ms of CPU) | |
+| 15:29, 30 to 35 | | 2.53, 3.63, 3.14; 2.40, 3.03, 3.58; 3.15, 6.69, 3.16; 2.73, 2.75, 2.60; 3.03, 3.19, 3.01 ms (2.41, 2.36, 2.51, 2.38, 2.43 ms of CPU) |
+| 15:30, 29 to 30, in turn | 335.9, 114.8, 81.2; 122.9, 126.2, 150.8; 93.2, 98.1, 95.3 ms (82, 82, 81 ms of CPU) | 2.84, 3.22, 5.04; 4.50, 3.56, 3.55; 2.57, 2.38, 2.88 ms (2.60, 2.61, 2.33 ms of CPU) |
+
+So a check takes about 2.5 ms of CPU against 70 to 82 before, some 30 times less, and 22 of the 24 figures of wall time after #47 were under 5 ms at a load average near 30, where the figures before it spread from 81 to 336 ms.
+
 ## A TLS client's handshake, by part
 
 Measured on 20 December 2026 for #48, on the same machine at a load average under 1, with `kera-rsa` as `origin/main` had it at 57ded04, before #47.
@@ -154,6 +165,16 @@ Measured on 20 December 2026 for #48, on the same machine at a load average unde
 | `github.com`, P-256 under P-256 under P-384 | 0.57 (0.54–0.89) | 3.26 (3.09–8.42) | 0.90 | 0.29 | 10.4 (9.1–16.9) |
 
 An RSA-2048 verification takes about 17 ms and an RSA-4096 one about 67, and ECDSA on P-256 about 0.9.
+
+After #47, on the same day at a load average of 27 to 41, with other sessions building, `live_check` made seven connections to each host again:
+
+| Host, chain | Key exchange | Chain | CertificateVerify | Key schedule | Handshake, network included |
+|---|---|---|---|---|---|
+| `api.turso.tech`, RSA-2048 throughout | 0.51 (0.47–0.64) | 1.16 (1.04–2.03) | 0.61 (0.55–0.65) | 0.34 | 151 (132–152) |
+| `www.google.com`, P-256 under RSA-2048 under RSA-4096 | 0.48 (0.45–0.60) | 2.57 (2.12–4.14) | 0.92 (0.79–4.93) | 0.32 | 63 (59–68) |
+| `github.com`, P-256 under P-256 under P-384 | 0.51 (0.46–0.57) | 4.06 (3.38–8.11) | 1.17 (0.85–3.13) | 0.29 | 10.5 (9.4–14.3) |
+
+An RSA-2048 verification now takes about 0.6 ms, from Turso's CertificateVerify, and Turso's chain of two of them about 1.2, some 30 times faster than before; GitHub's figures, which #47 doesn't touch, are slower than before by the machine's load.
 Before `ClientSecrets::generate` stopped computing a P-256 public key on every connection, the key exchange took 1.47 to 1.71 ms against Turso, over five connections, and 1.47 to 3.57 against the other two; the multiplication was about 0.9 ms of it.
 
 

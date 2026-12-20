@@ -211,3 +211,33 @@ Wycheproof's ECDSA vectors are for verifying, and stay with verification.
 
 **Left out**: P-384 keys, which no step to HTTPS needs; Ed25519, which no public CA issues; making keys, which `openssl` does; and RSA keys.
 Signing with RSA needs the private exponent in constant time, with CRT and blinding against faults and timing, and `kera-rsa`'s `BigUint` was written for public values and branches on them, so an RSA signer means a constant-time big-number arithmetic of its own; P-256 certificates serve every browser, so RSA keys wait until a user needs one.
+
+## RSA's products reduced by limbs (#47)
+
+`kera-rsa`'s first `BigUint::rem` shifted the dividend in one bit at a time and compared and subtracted at each bit, and `mod_pow` called it after every product, so one RSA-2048 verification took about 17 ms and an RSA-4096 one about 67 (`notes/load.md`, "A TLS client's handshake, by part").
+That was enough for one MySQL login and too slow for TLS, where til's database presents a chain that costs three RSA-2048 verifications a handshake.
+
+`mod_pow` now works in Montgomery form when the modulus is odd, which every RSA modulus is.
+A number `a` stands for `a * R mod m`, with R = 2^(32k) for a modulus of `k` limbs, and a product of two such numbers is reduced by adding the multiple of the modulus that clears its low limb, `k` times, with no division; the code interleaves the multiplication and the reduction a limb at a time (CIOS, in Koç, Acar and Kaliski's terms), in a buffer of `k + 2` limbs that is reused for every product.
+Entering the form is a product by `R^2 mod m` and leaving it a product by 1, so a verification with e = 65537, whose 17 bits are read from the top, is 17 squarings, 2 products by the base, those two, and the two divisions that compute `R mod m` and `R^2 mod m`.
+`-m^-1 mod 2^32` comes from Newton's iteration on the low limb, as `kera-ecc`'s `Modulus::new` computes it for 64 bits.
+An even modulus, which `PublicKey` doesn't refuse but no RSA key has, still squares and multiplies with `rem` after each product.
+
+`rem` is now Knuth's algorithm D (The Art of Computer Programming, volume 2, 4.3.1): it shifts both numbers until the divisor's top bit is set, estimates each limb of the quotient from the top two limbs of the window and corrects it by the third, subtracts, and in the rare case that the estimate was still one too large adds the divisor back.
+It serves `R^2 mod m`, the reduction of the base, and the even case, and a divisor of one limb takes a plain loop of 64-bit remainders.
+
+The limbs stay `u32`, with `u64` products, as `mul` has them.
+With them a check of `www.google.com`'s chain, one RSA-2048 and one RSA-4096 verification and an ECDSA one, took about 2.5 ms of CPU against 82 before, well under the issue's 5 ms, so `u64` limbs with `u128` products, which would quarter the number of limb products but need `wrapping_mul` to avoid the checked `u128` multiplication's call, were not tried; they are the next step if RSA ever matters again.
+
+Rejected:
+
+- **Barrett reduction** needs a constant of `k + 1` limbs computed once a key, and two products of that size for each reduction, where Montgomery's is one; it would also have to be kept beside the key, or computed for each verification like Montgomery's `R^2 mod m`.
+- **Knuth's algorithm D for every product** reduces without a change of form, but each product still pays a division of `2k` limbs by `k`, with its estimate and correction for each limb; Montgomery's reduction is a multiplication by a limb, and `mod_pow` is the only caller that matters.
+- **Keeping a key's Montgomery constants in `PublicKey`** would save the two divisions, a small part of a verification, at the cost of a field that every way of building a key has to fill.
+
+The bit-by-bit `rem` is kept, under `#[cfg(test)]`, as `rem_by_bits`, with `mod_pow_by_bits` beside it, and `reduction_tests.rs` holds `rem` and `mod_pow` to them: on random operands of up to 330 bytes over moduli of up to 160, on 3,000 pairs made of the limbs where an estimate goes wrong (0, 1, 2^31 - 1, 2^31, 2^32 - 2, 2^32 - 1), on three dividends that a model of algorithm D in Python found to need the add-back step, and on the edges: a dividend shorter than the modulus, equal to it, twice it, its square, of all ones, and moduli of one limb, of 1, of 2^32 - 1 and 2^32, of all ones and of 2048 and 4096 bits.
+Removing the add-back step, the estimate's correction by the third limb, or Montgomery's last subtraction each failed these tests, and the last also failed the vectors for OAEP, PSS and PKCS #1 v1.5, which stay as they were.
+
+The arithmetic is still for public values alone, a key, a signature and a message masked by OAEP's seed, as `lib.rs` says: it branches on its operands, both in the estimate's corrections and in Montgomery's last subtraction, and its time depends on them.
+`rem` and `mod_pow` still assert that the modulus isn't zero, and no certificate reaches that assert, since `PublicKey::new` refuses a modulus below 512 bits; the new code adds no assert, and its sums are bounded in comments so that no checked operation can fail.
+The crate is still proved memory safe as a whole, with nothing left out, and the new code needed no change for it.

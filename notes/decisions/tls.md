@@ -116,6 +116,7 @@ Rejected:
   A ticket also links a client's connections to each other, which a full handshake doesn't.
 
 Should #47 fall well short of its target, `live_check api.turso.tech 443 --connections 5` shows it in one command, and the cache is the remedy to take first, being the smaller.
+The projection held: with #47, at a load average of 27 to 41, Turso's chain took a median of 1.16 ms and its CertificateVerify 0.61, and Google's chain 2.57, so the computation of Turso's handshake fell from 55 ms to about 2.6, below the 4 projected, and neither remedy is needed; `notes/load.md` ("A TLS client's handshake, by part") has the figures.
 
 One part was taken: `ClientSecrets::generate` computed a P-256 public key on every connection only to check that the scalar was in range, a multiplication that only a HelloRetryRequest for secp256r1 needs.
 It now checks the range with `kera_ecc::p256_secret_is_valid`, which compares by masks as the scalar's reader does, and the key exchange went from about 1.5 ms to 0.6.
