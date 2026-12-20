@@ -507,6 +507,9 @@ The first build also proves Rattle's standard library, which took 10 minutes on 
 ## Status
 
 Every crate builds, and every test passes, with the compiler bootstrapped from Rattle's main branch on 19 December 2026.
+No module is left out of a proof with `unproved`.
+
+### What the prover's verdicts say
 
 | What | Verdict |
 |---|---|
@@ -516,41 +519,69 @@ Every crate builds, and every test passes, with the compiler bootstrapped from R
 | `keratine-mysql`'s, `keratine-postgres`'s, `keratine-libsql`'s, `kera-tls`'s and `keratine-client`'s `live_check`, and `kera-tls`'s `live_server` | Executables with an unconditional verdict |
 | `example-todo`, and `keratine-sqlite`'s tests | An executable with a verdict that assumes `keratine_sqlite`'s C functions as axioms |
 
-No module is left out of a proof with `unproved`.
+`example-todo` links SQLite, so its verdict is conditional:
 
-`example-todo` links SQLite, so its verdict is conditional: Rattle proves the program's MIR keeps `main`'s contract if each of the 23 functions in `keratine-sqlite/src/ffi.rs` is safe at any arguments, returns a valid value and doesn't exit.
-That is true of the handles that the driver passes, not of any integer: the C side trusts that a handle is one that `ksq_open` or `ksq_prepare` returned and that hasn't been closed, and that one thread uses it at a time.
-The prover doesn't check that; the code does, by construction, and a reader can check it in one file.
-`ffi` is private to `keratine-sqlite`, each handle is owned by one `SqliteConnection` or `Statement` that closes it in `Drop`, and every method that uses one takes `&mut self`.
-The verdict also trusts SQLite and the shim in `keratine-sqlite/c/`, the backend, the link and libc, and `bazel build //example-todo:todo` writes the full list to `bazel-bin/example-todo/todo.verdict.axioms`.
+- Rattle proves the program's MIR keeps `main`'s contract if each of the 23 functions in `keratine-sqlite/src/ffi.rs` is safe at any arguments, returns a valid value and doesn't exit.
+- That is true of the handles that the driver passes, not of any integer: the C side trusts that a handle is one that `ksq_open` or `ksq_prepare` returned and that hasn't been closed, and that one thread uses it at a time.
+- The prover doesn't check that; the code does, by construction, and a reader can check it in one file:
+  - `ffi` is private to `keratine-sqlite`.
+  - Each handle is owned by one `SqliteConnection` or `Statement` that closes it in `Drop`.
+  - Every method that uses one takes `&mut self`.
+- The verdict also trusts SQLite and the shim in `keratine-sqlite/c/`, the backend, the link and libc, and `bazel build //example-todo:todo` writes the full list to `bazel-bin/example-todo/todo.verdict.axioms`.
 
-`keratine-core`'s HTTP framing, head parser, response heads and percent-encoding are plain Rattle with functional contracts, which the build proves.
-So is `kera-template`'s `escape_html`: its output holds none of `&`, `<`, `>`, `"` and `'` except as the first character of the five references it writes, and decodes back to its input; the rest of `kera-template` is dialect code, proved memory safe.
-The crypto crates' constant time, and that their secrets are wiped, are checked by reading their machine code, which `tools/constant-time.sh` lists (`tools/README.md`).
-"What is proved about HTTP" in `notes/decisions/proofs.md` lists each claim and what it assumes.
-`keratine-client` reuses that framing, and its response-head parser is plain Rattle with contracts that the build proves as well; "An HTTP client" in `notes/decisions/client.md` lists them.
-So are the MySQL driver's packet framing, field reader and rows, and "What is proved about MySQL" lists those claims.
+### Functional contracts
 
-`kera-json`'s parser and writer are plain Rattle too: the parser is total with its 128-level bound in the proof, it accepts exactly what a twin of RFC 8259's grammar accepts, and parsing what the writer wrote gives the value back, for every value without floats.
-"What is proved about JSON" in `notes/decisions/proofs.md` says what is claimed about numbers and why floats are left out of the round trip.
-`kera-hpack`'s decoder is plain Rattle with contracts as well, and total: it never reads past a block, accepts Huffman code only with at most 7 bits of EOS's padding, keeps its dynamic table within the limit the caller set, accepts only indices that name an entry, and stops at the caller's limit on a header list; "What is proved about HPACK" lists the claims, and the crate encodes and decodes every example of RFC 7541's Appendix C.
-`kera-h2`'s frame parser is plain Rattle with contracts too: a frame header is its nine bytes as RFC 9113 draws them, a frame is cut where its length says and refused above `SETTINGS_MAX_FRAME_SIZE`, padding is removed as 6.1 says, and fixed payloads have their lengths and fields.
-So are its stream states and flow-control windows: each frame on a stream moves it or refuses it as RFC 9113's 5.1 says, no window passes 2^31 - 1, DATA never goes out beyond the server's windows, DATA beyond the client's is refused, and no more window is given back than data came; "What is proved about HTTP/2 frames" lists the claims, and the connection that acts on them is dialect code with tests.
-What a client sends the server is held to `kera-h2`'s `rules.rt` and `request.rt`, plain Rattle with contracts too: no stream takes HEADERS or DATA after the client ended it, no window passes 2^31 - 1 or drops below 0, and an accepted request's fields have names that are tokens in lower case, clean values, none of HTTP/1.1's connection fields, and `content-length`s that agree; "What is proved about HTTP/2 requests" lists the claims.
+These are plain Rattle with functional contracts, which the build proves.
 The rest of Keratine is proved memory safe, with no functional contract.
-The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, in plain TCP and over TLS 1.3, also with `require_secure_transport=ON`, and against MariaDB 11, and the example serves its API on SQLite, on MySQL, on PostgreSQL and on `sqld`, with only its URL changed.
-The PostgreSQL driver passes its live check against PostgreSQL 17, with SCRAM-SHA-256, streamed and fetched results, and batches pipelined and rewritten; `keratine-postgres/README.md` lists the runs.
-The libSQL driver passes its live check against `sqld` 0.24.33, with a transaction that the server ended and batches that stop at their first error; `keratine-libsql/README.md` lists the run and what was left out.
-Both live checks also run nested transactions, isolation levels and read-only transactions against their servers, and `keratine-sqlite`'s tests do on SQLite.
-`kera-tls` replays RFC 8448's 1-RTT and HelloRetryRequest traces byte for byte, and its live check fetches `https://www.google.com/` with each of its three suites.
-`TlsStream::handshake_times` gives how long a handshake's key exchange, chain, CertificateVerify and key schedule took, which the live check prints; `notes/load.md` has them against an RSA chain and an ECDSA one.
-Its server answers RFC 8448's ClientHello with the trace's ServerHello and handshake keys, serves its own client over each suite and both groups, and serves `curl --tlsv1.3` and `openssl s_client -tls1_3`, which reports the ALPN protocol that it chose.
-Its live check also passes against `github.com`, `example.com` and `www.rfc-editor.org`, whose chains need P-384 keys.
-`example-todo` with a certificate serves its API over HTTPS to `curl --cacert`, over HTTP/2 by ALPN and over HTTP/1.1 with `--http1.1`, and to `keratine-client` in its tests, and a client that stalls in the handshake is closed at `head_timeout` while others are served; `keratine-tls/README.md` lists the run.
-`keratine-client`'s live check (`bazel run //keratine-client:live_check`) fetches `http://example.com/` and `https://www.google.com/`, and pages framed by `Content-Length` over both, each twice, the second time over the connection that the first one kept.
-`https://www.google.com/`, `https://github.com/` and `https://example.com/` choose HTTP/2, and four fetches at once from four threads share the origin's one connection.
-Four more at once on a new client, which has no connection yet, open one between them: one thread opens it and the others wait for it.
-Each page is then read as it comes, to its end and once dropped after its first piece; a body dropped before its end leaves the next fetch a new connection over HTTP/1.1 and the same one over HTTP/2.
+
+- **HTTP:** `keratine-core`'s HTTP framing, head parser, response heads and percent-encoding.
+  "What is proved about HTTP" in `notes/decisions/proofs.md` lists each claim and what it assumes.
+  - `keratine-client` reuses that framing, and its response-head parser has contracts that the build proves as well; "An HTTP client" in `notes/decisions/client.md` lists them.
+- **Templates:** `kera-template`'s `escape_html`.
+  Its output holds none of `&`, `<`, `>`, `"` and `'` except as the first character of the five references it writes, and decodes back to its input.
+  The rest of `kera-template` is dialect code, proved memory safe.
+- **MySQL:** the driver's packet framing, field reader and rows; "What is proved about MySQL" lists those claims.
+- **JSON:** `kera-json`'s parser and writer.
+  - The parser is total, with its 128-level bound in the proof.
+  - It accepts exactly what a twin of RFC 8259's grammar accepts.
+  - Parsing what the writer wrote gives the value back, for every value without floats; "What is proved about JSON" in `notes/decisions/proofs.md` says what is claimed about numbers and why floats are left out of the round trip.
+- **HPACK:** `kera-hpack`'s decoder, which is total.
+  - It never reads past a block, and accepts Huffman code only with at most 7 bits of EOS's padding.
+  - It keeps its dynamic table within the limit the caller set, accepts only indices that name an entry, and stops at the caller's limit on a header list.
+  - "What is proved about HPACK" lists the claims, and the crate encodes and decodes every example of RFC 7541's Appendix C.
+- **HTTP/2:** `kera-h2`.
+  - Its frame parser: a frame header is its nine bytes as RFC 9113 draws them, a frame is cut where its length says and refused above `SETTINGS_MAX_FRAME_SIZE`, padding is removed as 6.1 says, and fixed payloads have their lengths and fields.
+  - Its stream states and flow-control windows: each frame on a stream moves it or refuses it as RFC 9113's 5.1 says, no window passes 2^31 - 1, DATA never goes out beyond the server's windows, DATA beyond the client's is refused, and no more window is given back than data came.
+    "What is proved about HTTP/2 frames" lists the claims, and the connection that acts on them is dialect code with tests.
+  - What a client sends the server, in `rules.rt` and `request.rt`: no stream takes HEADERS or DATA after the client ended it, no window passes 2^31 - 1 or drops below 0, and an accepted request's fields have names that are tokens in lower case, clean values, none of HTTP/1.1's connection fields, and `content-length`s that agree.
+    "What is proved about HTTP/2 requests" lists the claims.
+
+The crypto crates' constant time, and that their secrets are wiped, are not proved: they are checked by reading their machine code, which `tools/constant-time.sh` lists (`tools/README.md`).
+
+### Against real servers and clients
+
+- **Databases:**
+  - The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, in plain TCP and over TLS 1.3, also with `require_secure_transport=ON`, and against MariaDB 11.
+  - The PostgreSQL driver passes its live check against PostgreSQL 17, with SCRAM-SHA-256, streamed and fetched results, and batches pipelined and rewritten; `keratine-postgres/README.md` lists the runs.
+  - Both live checks also run nested transactions, isolation levels and read-only transactions against their servers, and `keratine-sqlite`'s tests do on SQLite.
+  - The libSQL driver passes its live check against `sqld` 0.24.33, with a transaction that the server ended and batches that stop at their first error; `keratine-libsql/README.md` lists the run and what was left out.
+  - The example serves its API on SQLite, on MySQL, on PostgreSQL and on `sqld`, with only its URL changed.
+- **TLS 1.3, `kera-tls`:**
+  - Its client replays RFC 8448's 1-RTT and HelloRetryRequest traces byte for byte.
+  - Its live check fetches `https://www.google.com/` with each of its three suites, and passes against `github.com`, `example.com` and `www.rfc-editor.org`, whose chains need P-384 keys.
+  - `TlsStream::handshake_times` gives how long a handshake's key exchange, chain, CertificateVerify and key schedule took, which the live check prints; `notes/load.md` has them against an RSA chain and an ECDSA one.
+  - Its server answers RFC 8448's ClientHello with the trace's ServerHello and handshake keys, and serves its own client over each suite and both groups.
+  - The server also serves `curl --tlsv1.3` and `openssl s_client -tls1_3`, which reports the ALPN protocol that it chose.
+- **HTTPS in the server, `keratine-tls`:**
+  - `example-todo` with a certificate serves its API over HTTPS to `curl --cacert`, over HTTP/2 by ALPN and over HTTP/1.1 with `--http1.1`, and to `keratine-client` in its tests.
+  - A client that stalls in the handshake is closed at `head_timeout` while others are served.
+  - `keratine-tls/README.md` lists the run.
+- **The HTTP client, `keratine-client`** (`bazel run //keratine-client:live_check`):
+  - It fetches `http://example.com/` and `https://www.google.com/`, and pages framed by `Content-Length` over both, each twice, the second time over the connection that the first one kept.
+  - `https://www.google.com/`, `https://github.com/` and `https://example.com/` choose HTTP/2, and four fetches at once from four threads share the origin's one connection.
+  - Four more at once on a new client, which has no connection yet, open one between them: one thread opens it and the others wait for it.
+  - Each page is then read as it comes, to its end and once dropped after its first piece.
+    A body dropped before its end leaves the next fetch a new connection over HTTP/1.1 and the same one over HTTP/2.
 
 `notes/decisions.md` and the files under `notes/decisions/` explain each piece and what was rejected.
 
