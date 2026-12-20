@@ -18,6 +18,12 @@ state() {  # what a worktree holds beyond origin/main
     echo "$ahead commits ahead, $dirty files uncommitted"
 }
 
+repo=$(gh repo view --json nameWithOwner -q .nameWithOwner)
+blockers() {  # the open issues that GitHub records as blocking issue $1, as "#N, #M"
+    gh api "repos/$repo/issues/$1/dependencies/blocked_by" \
+        --jq '[.[] | select(.state == "open") | "#\(.number)"] | join(", ")' 2>/dev/null || true
+}
+
 echo "Open issues"
 gh issue list --state open --limit 100 --json number,title,labels,assignees \
     --jq 'sort_by(.number)[] | "\(.number)|\([.labels[].name]|join(","))|\([.assignees[].login]|join(","))|\(.title)"' |
@@ -34,7 +40,12 @@ while IFS='|' read -r number labels assignees title; do
             status="taken  $holder, a branch with no worktree"
         fi
     else
-        status="free"
+        waits=$(blockers "$number")
+        if [ -n "$waits" ]; then
+            status="blocked by $waits"
+        else
+            status="free"
+        fi
     fi
     printf '#%-4s %s\n      %s%s%s\n' "$number" "$title" "$status" "${labels:+  [$labels]}" "${assignees:+  assigned to $assignees}"
 done

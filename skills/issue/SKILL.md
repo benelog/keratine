@@ -18,7 +18,7 @@ The scripts below find the main checkout themselves, so they run from it or from
 skills/issue/scripts/open.sh
 ```
 
-It lists each open issue as `free` or `taken`, and under "Other work under way" the worktrees that no claim names and the folders with uncommitted files in the main checkout.
+It lists each open issue as `free`, `taken`, or `blocked by` an open issue that GitHub records as its prerequisite, and under "Other work under way" the worktrees that no claim names and the folders with uncommitted files in the main checkout.
 Read that last part against each free issue's **Where**: a session that started before this skill, or without it, holds an issue with no claim, and its files show there.
 When an issue's folders are being edited, treat the issue as taken.
 If `ListAgents` is available, the other sessions on this machine show there, and one can be asked with `SendMessage` what it is working on.
@@ -29,6 +29,7 @@ When the user named numbers, check them the same way, and say so if one is taken
 
 With numbers, take those.
 Without, take every free issue, bugs first, then the ones that others wait on, then the small before the large.
+An issue blocked by an open one waits until that one lands, even when the user names it; say so, and start it when the blocker closes.
 
 Read each with `gh issue view N --comments`: the body's **Done when** is the target, and comments hold decisions made since.
 An issue that offers options and names no choice needs the user's word before work starts; ask, and carry on with the others meanwhile.

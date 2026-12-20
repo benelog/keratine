@@ -16,7 +16,7 @@ The repository is public: write nothing that isn't meant for it, such as a path 
 - **Check the claim against the code.**
   An issue that says something is missing is wrong if a later commit added it; look before you write.
 - **Split by what one session can finish.**
-  A general piece and its user are two issues, as `kera-hpack` (#28) and HTTP/2 in the client (#29) are, and the second says that it waits on the first.
+  A general piece and its user are two issues, as `kera-hpack` (#28) and HTTP/2 in the client (#29) are, and the second says that it waits on the first, in its text and as a GitHub relation ("Relations" below).
 - **Take the reasoning from the conversation.**
   When the user and you weighed options, the issue says which were weighed and what was decided, or that it is undecided and what the choice turns on.
 
@@ -60,6 +60,24 @@ Write each body to a file in the scratch directory, then:
 ```sh
 gh issue create --title "TITLE" --label enhancement --body-file FILE
 ```
+
+### Relations
+
+What an issue waits on is also a GitHub relation, "blocked by", so that GitHub shows it on both issues and `skills/issue/scripts/open.sh` doesn't offer the blocked one as free.
+An issue waits on another when it builds on what the other makes, or when both change the same code and one has to land first; say which in the text, since the relation doesn't.
+The API takes the blocking issue's `id`, not its number:
+
+```sh
+blocker=$(gh api repos/{owner}/{repo}/issues/56 -q .id)
+gh api -X POST repos/{owner}/{repo}/issues/59/dependencies/blocked_by -F issue_id=$blocker
+gh api repos/{owner}/{repo}/issues/59/dependencies/blocked_by -q '[.[].number]'   # read it back
+```
+
+`{owner}/{repo}` is filled in by `gh` from the checkout.
+A wait on something outside the repository, such as a release upstream (#40), has no issue to point at: it goes in the text, with the `blocked` label.
+An issue split into steps that each stand alone, as #37, #38 and #39 were for HTTPS, chains them by "blocked by", one after the other.
+Sub-issues (`gh api -X POST repos/{owner}/{repo}/issues/N/sub_issues -F sub_issue_id=ID`) are for an issue that is only the sum of its parts; this repository has used none so far.
+A prerequisite found after filing gets the relation then, with a comment that says why.
 
 Then tell the user each issue's number, title and URL, and which waits on which.
 
