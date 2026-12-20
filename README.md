@@ -264,6 +264,7 @@ The rest of the code is the same for every database:
 
 - Parameters are `?` everywhere; the PostgreSQL driver numbers them as `$1`, `$2`, … itself.
 - `insert` returns the key that the database generated, from SQLite's, MySQL's and libSQL's last insert id, and from PostgreSQL by `RETURNING`.
+- Each connection to SQLite, MySQL or PostgreSQL keeps up to 64 of the statements it prepared, by their SQL text, so a statement run again isn't parsed again.
 - Values come back alike: integers as `Int`, a boolean as 1 or 0, which `row.get::<bool>` reads, and NUMERIC and dates as text.
 - `db.target().system` says which database it is (`sqlite`, `mysql` or `postgresql`), for the SQL that does differ, such as a table's definition; a libSQL server says `sqlite`, since its SQL is SQLite's.
 
@@ -584,11 +585,12 @@ No module is left out of a proof with `unproved`.
 
 `example-todo` links SQLite, so its verdict is conditional:
 
-- Rattle proves the program's MIR keeps `main`'s contract if each of the 23 functions in `keratine-sqlite/src/ffi.rs` is safe at any arguments, returns a valid value and doesn't exit.
+- Rattle proves the program's MIR keeps `main`'s contract if each of the 24 functions in `keratine-sqlite/src/ffi.rs` is safe at any arguments, returns a valid value and doesn't exit.
 - That is true of the handles that the driver passes, not of any integer: the C side trusts that a handle is one that `ksq_open` or `ksq_prepare` returned and that hasn't been closed, and that one thread uses it at a time.
 - The prover doesn't check that; the code does, by construction, and a reader can check it in one file:
   - `ffi` is private to `keratine-sqlite`.
   - Each handle is owned by one `SqliteConnection` or `Statement` that closes it in `Drop`.
+  - A `Statement` is owned by the connection that prepared it, in the statements it keeps or in the method that runs it, and the connection finalizes the ones it keeps before it closes its own handle.
   - Every method that uses one takes `&mut self`.
 - The verdict also trusts SQLite and the shim in `keratine-sqlite/c/`, the backend, the link and libc, and `bazel build //example-todo:todo` writes the full list to `bazel-bin/example-todo/todo.verdict.axioms`.
 

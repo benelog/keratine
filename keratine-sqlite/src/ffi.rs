@@ -2,6 +2,8 @@
 //!
 //! They are `safe` because the handles they take are only those that `SqliteOptions::open` and
 //! `SqliteConnection::prepare` made and haven't closed: each handle is owned by one struct, which closes it in `Drop`.
+//! A statement is owned by the connection that prepared it, in its cache or in the method that runs it, and the
+//! connection finalizes the ones it keeps before it closes its own handle.
 
 unsafe extern "C" {
     pub safe fn ksq_open(path: &[u8], code: &mut i32) -> usize;
@@ -12,9 +14,10 @@ unsafe extern "C" {
     pub safe fn ksq_changes(db: usize) -> i64;
     pub safe fn ksq_last_insert_rowid(db: usize) -> i64;
 
-    pub safe fn ksq_prepare(db: usize, sql: &[u8], consumed: &mut usize, code: &mut i32) -> usize;
+    pub safe fn ksq_prepare(db: usize, sql: &[u8], persistent: bool, consumed: &mut usize, code: &mut i32) -> usize;
     pub safe fn ksq_finalize(statement: usize) -> i32;
     pub safe fn ksq_step(statement: usize) -> i32;
+    pub safe fn ksq_reset(statement: usize) -> i32;
 
     pub safe fn ksq_bind_parameter_count(statement: usize) -> i32;
     pub safe fn ksq_bind_null(statement: usize, index: i32) -> i32;

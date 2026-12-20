@@ -3,9 +3,13 @@
 //! SQLite is C, so its calls are foreign: a verified program takes their contracts as axioms, and names this crate in
 //! its `axioms`. The C side (`c/keratine_sqlite.c`) hands out handles as integers and copies text into slices, so
 //! this side holds no raw pointer.
+//!
+//! Each connection keeps the statements it prepared, by their SQL text, so a statement used again isn't parsed again.
 
 mod ffi;
 
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,6 +30,7 @@ pub struct SqliteOptions {
     path: String,
     busy_timeout: Duration,
     setup: Vec<String>,
+    statement_cache: usize,
 }
 
 impl SqliteOptions {
@@ -35,17 +40,30 @@ impl SqliteOptions {
             path: path.to_string(),
             busy_timeout: Duration::from_secs(5),
             setup: vec!["PRAGMA journal_mode = WAL".to_string(), "PRAGMA foreign_keys = ON".to_string()],
+            statement_cache: 64,
         }
     }
 
     /// A private in-memory database. Each connection has its own, so a pool over it has one connection.
     pub fn memory() -> SqliteOptions {
-        SqliteOptions { path: ":memory:".to_string(), busy_timeout: Duration::from_secs(5), setup: vec!["PRAGMA foreign_keys = ON".to_string()] }
+        SqliteOptions {
+            path: ":memory:".to_string(),
+            busy_timeout: Duration::from_secs(5),
+            setup: vec!["PRAGMA foreign_keys = ON".to_string()],
+            statement_cache: 64,
+        }
     }
 
     /// How long a statement waits for another connection's lock before it fails with SQLITE_BUSY.
     pub fn busy_timeout(mut self, timeout: Duration) -> SqliteOptions {
         self.busy_timeout = timeout;
+        self
+    }
+
+    /// How many prepared statements each connection keeps, by their SQL text, for their next use: 64 by default, and 0
+    /// to finalize each statement after its one use.
+    pub fn statement_cache(mut self, count: usize) -> SqliteOptions {
+        self.statement_cache = count;
         self
     }
 
@@ -67,7 +85,7 @@ impl SqliteOptions {
         }
         let millis = self.busy_timeout.as_millis().min(i32::MAX as u128) as i32;
         ffi::ksq_busy_timeout(handle, millis);
-        let mut connection = SqliteConnection { handle, query_only: false };
+        let mut connection = SqliteConnection { handle, query_only: false, statements: Statements::new(self.statement_cache), prepares: 0 };
         for sql in &self.setup {
             connection.execute_batch(sql)?;
         }
@@ -131,10 +149,16 @@ pub struct SqliteConnection {
     handle: usize,
     /// A read-only transaction is open, so `PRAGMA query_only` is on until it ends.
     query_only: bool,
+    /// The statements kept prepared on this connection, which only it runs.
+    statements: Statements,
+    /// How many times this connection has called `sqlite3_prepare`.
+    prepares: u64,
 }
 
 impl Drop for SqliteConnection {
+    /// Finalizes the statements it keeps, and then closes the connection that they belong to.
     fn drop(&mut self) {
+        self.statements.clear();
         ffi::ksq_close(self.handle);
     }
 }
@@ -173,6 +197,55 @@ impl Drop for Statement {
     }
 }
 
+/// The statements that a connection keeps prepared, by their SQL text, so that a statement used again isn't parsed
+/// again. At most `capacity` are kept, and the one used longest ago is finalized to make room.
+///
+/// A statement is taken out while it runs and put back, reset, only once its run has succeeded, so one whose step
+/// failed is finalized rather than kept. The SQL text may come from input, so the map's hasher has a random key.
+struct Statements {
+    by_sql: HashMap<String, Kept, RandomState>,
+    capacity: usize,
+    clock: u64,
+}
+
+struct Kept {
+    statement: Statement,
+    used: u64,
+}
+
+impl Statements {
+    fn new(capacity: usize) -> Statements {
+        Statements { by_sql: HashMap::with_hasher(RandomState::new()), capacity, clock: 0 }
+    }
+
+    /// Takes the statement kept for `sql` out of the cache, with its key, for one run.
+    fn take(&mut self, sql: &str) -> Option<(String, Statement)> {
+        let (key, kept) = self.by_sql.remove_entry(sql)?;
+        Some((key, kept.statement))
+    }
+
+    /// Keeps `statement` for `sql`, finalizing the one used longest ago if the cache is full, or `statement` itself if
+    /// the cache keeps none.
+    fn keep(&mut self, sql: String, statement: Statement) {
+        if self.capacity == 0 {
+            return;
+        }
+        if self.by_sql.len() >= self.capacity {
+            let oldest = self.by_sql.iter().min_by_key(|(_, kept)| kept.used).map(|(sql, _)| sql.clone());
+            if let Some(oldest) = oldest {
+                self.by_sql.remove(&oldest);
+            }
+        }
+        self.clock += 1;
+        self.by_sql.insert(sql, Kept { statement, used: self.clock });
+    }
+
+    /// Finalizes every statement kept.
+    fn clear(&mut self) {
+        self.by_sql.clear();
+    }
+}
+
 fn is_blank(sql: &str) -> bool {
     sql.trim().trim_matches(';').trim().is_empty()
 }
@@ -184,10 +257,12 @@ impl SqliteConnection {
     }
 
     /// Prepares the first statement of `sql`, and returns how many bytes it took. `None` if there was none.
-    fn prepare(&self, sql: &str) -> Result<(Option<Statement>, usize), DbError> {
+    /// `persistent` tells SQLite that the statement will be kept and used again.
+    fn prepare(&mut self, sql: &str, persistent: bool) -> Result<(Option<Statement>, usize), DbError> {
         let mut consumed: usize = 0;
         let mut code: i32 = 0;
-        let handle = ffi::ksq_prepare(self.handle, sql.as_bytes(), &mut consumed, &mut code);
+        self.prepares += 1;
+        let handle = ffi::ksq_prepare(self.handle, sql.as_bytes(), persistent, &mut consumed, &mut code);
         if code != SQLITE_OK {
             if handle != 0 {
                 ffi::ksq_finalize(handle);
@@ -198,9 +273,21 @@ impl SqliteConnection {
         Ok((statement, consumed.min(sql.len())))
     }
 
-    /// Prepares the one statement of `sql` and binds `params` to it.
-    fn prepare_one(&self, sql: &str, params: &[Value]) -> Result<Statement, DbError> {
-        let (statement, consumed) = self.prepare(sql)?;
+    /// Takes the statement kept for `sql`, or prepares it if none is kept, and binds `params` to it.
+    /// The key comes with a statement that was kept, for `keep` to put it back under.
+    fn prepare_one(&mut self, sql: &str, params: &[Value]) -> Result<(Statement, Option<String>), DbError> {
+        let (statement, key) = match self.statements.take(sql) {
+            Some((key, statement)) => (statement, Some(key)),
+            None => (self.prepare_new(sql)?, None),
+        };
+        self.bind(&statement, params)?;
+        Ok((statement, key))
+    }
+
+    /// Prepares the one statement of `sql`.
+    fn prepare_new(&mut self, sql: &str) -> Result<Statement, DbError> {
+        let persistent = self.statements.capacity > 0;
+        let (statement, consumed) = self.prepare(sql, persistent)?;
         let statement = match statement {
             Some(statement) => statement,
             None => return Err(DbError::statement("the SQL holds no statement")),
@@ -208,6 +295,20 @@ impl SqliteConnection {
         if !sql.is_char_boundary(consumed) || !is_blank(&sql[consumed..]) {
             return Err(DbError::statement("the SQL holds more than one statement; use execute_batch for a script"));
         }
+        Ok(statement)
+    }
+
+    /// Resets a statement whose run succeeded, which ends its read of the database and lets go of its parameters, and
+    /// keeps it for the next run of `sql`.
+    fn keep(&mut self, sql: &str, key: Option<String>, statement: Statement) {
+        if self.statements.capacity == 0 {
+            return;
+        }
+        ffi::ksq_reset(statement.handle);
+        self.statements.keep(key.unwrap_or_else(|| sql.to_string()), statement);
+    }
+
+    fn bind(&self, statement: &Statement, params: &[Value]) -> Result<(), DbError> {
         let expected = ffi::ksq_bind_parameter_count(statement.handle);
         if expected as usize != params.len() {
             return Err(DbError::statement(&format!("the statement has {} parameters, but {} were given", expected, params.len())));
@@ -225,7 +326,7 @@ impl SqliteConnection {
                 return Err(self.failure());
             }
         }
-        Ok(statement)
+        Ok(())
     }
 
     fn step(&self, statement: &Statement) -> Result<bool, DbError> {
@@ -234,6 +335,24 @@ impl SqliteConnection {
             SQLITE_DONE => Ok(false),
             _ => Err(self.failure()),
         }
+    }
+
+    /// The row that `statement` stands on. The columns' names are read at the first row, once `sqlite3_step` has
+    /// prepared a kept statement again if the schema changed, and shared by the rows after it.
+    fn row(&self, statement: &Statement, columns: &mut Option<Arc<Vec<String>>>) -> Row {
+        let names = match columns {
+            Some(names) => names.clone(),
+            None => {
+                let names = Arc::new(self.column_names(statement));
+                *columns = Some(names.clone());
+                names
+            }
+        };
+        let mut values = Vec::with_capacity(names.len());
+        for column in 0..names.len() as i32 {
+            values.push(self.column_value(statement, column));
+        }
+        Row::new(names, values)
     }
 
     fn column_names(&self, statement: &Statement) -> Vec<String> {
@@ -278,12 +397,30 @@ fn starts_with_keyword(sql: &str, keyword: &str) -> bool {
 }
 
 impl SqliteConnection {
+    /// How many times this connection has prepared a statement; a statement that it kept is run again without one.
+    pub fn statements_prepared(&self) -> u64 {
+        self.prepares
+    }
+
+    /// How many statements this connection keeps prepared now; at most `statement_cache`.
+    pub fn cached_statements(&self) -> usize {
+        self.statements.by_sql.len()
+    }
+
+    /// Runs one statement with no parameters and no rows, such as `BEGIN`, keeping it prepared for the next time.
+    fn run(&mut self, sql: &str) -> Result<(), DbError> {
+        let (statement, key) = self.prepare_one(sql, &[])?;
+        while self.step(&statement)? {}
+        self.keep(sql, key, statement);
+        Ok(())
+    }
+
     /// Ends a transaction with `sql`, and lets the connection write again if the transaction was read-only.
     fn end(&mut self, sql: &str) -> Result<(), DbError> {
-        let ended = self.execute_batch(sql);
+        let ended = self.run(sql);
         if self.query_only {
             self.query_only = false;
-            self.execute_batch("PRAGMA query_only = OFF")?;
+            self.run("PRAGMA query_only = OFF")?;
         }
         ended
     }
@@ -291,9 +428,9 @@ impl SqliteConnection {
 
 impl Connection for SqliteConnection {
     fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64, DbError> {
-        let statement = self.prepare_one(sql, params)?;
+        let (statement, key) = self.prepare_one(sql, params)?;
         while self.step(&statement)? {}
-        drop(statement);
+        self.keep(sql, key, statement);
         Ok(ffi::ksq_changes(self.handle).max(0) as u64)
     }
 
@@ -314,14 +451,14 @@ impl Connection for SqliteConnection {
     /// `PRAGMA query_only` on until it ends, which makes SQLite refuse every change on this connection.
     fn begin(&mut self, options: &TransactionOptions) -> Result<(), DbError> {
         if !options.read_only {
-            return self.execute_batch("BEGIN");
+            return self.run("BEGIN");
         }
-        self.execute_batch("PRAGMA query_only = ON")?;
+        self.run("PRAGMA query_only = ON")?;
         self.query_only = true;
-        let begun = self.execute_batch("BEGIN");
+        let begun = self.run("BEGIN");
         if begun.is_err() {
             self.query_only = false;
-            self.execute_batch("PRAGMA query_only = OFF")?;
+            self.run("PRAGMA query_only = OFF")?;
         }
         begun
     }
@@ -335,42 +472,38 @@ impl Connection for SqliteConnection {
     }
 
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
-        let statement = self.prepare_one(sql, params)?;
-        let columns = Arc::new(self.column_names(&statement));
-        let count = columns.len() as i32;
+        let (statement, key) = self.prepare_one(sql, params)?;
+        let mut columns = None;
         let mut rows = Vec::new();
         while self.step(&statement)? {
-            let mut values = Vec::with_capacity(columns.len());
-            for column in 0..count {
-                values.push(self.column_value(&statement, column));
-            }
-            rows.push(Row::new(columns.clone(), values));
+            rows.push(self.row(&statement, &mut columns));
         }
+        self.keep(sql, key, statement);
         Ok(rows)
     }
 
     /// SQLite runs in the process, so every way of fetching is the same: a row is read from the statement when it is
-    /// handed over, and none are kept.
+    /// handed over, and none are kept. A callback that stops the rows leaves the statement fit to keep.
     fn query_each(&mut self, sql: &str, params: &[Value], _fetch: Fetch, each: &mut dyn FnMut(&Row) -> Result<(), DbError>) -> Result<u64, DbError> {
-        let statement = self.prepare_one(sql, params)?;
-        let columns = Arc::new(self.column_names(&statement));
-        let count = columns.len() as i32;
+        let (statement, key) = self.prepare_one(sql, params)?;
+        let mut columns = None;
         let mut rows = 0u64;
         while self.step(&statement)? {
-            let mut values = Vec::with_capacity(columns.len());
-            for column in 0..count {
-                values.push(self.column_value(&statement, column));
-            }
             rows += 1;
-            each(&Row::new(columns.clone(), values))?;
+            if let Err(error) = each(&self.row(&statement, &mut columns)) {
+                self.keep(sql, key, statement);
+                return Err(error);
+            }
         }
+        self.keep(sql, key, statement);
         Ok(rows)
     }
 
+    /// A script's statements are prepared for one use each, and none is kept.
     fn execute_batch(&mut self, sql: &str) -> Result<(), DbError> {
         let mut rest = sql;
         while !is_blank(rest) {
-            let (statement, consumed) = self.prepare(rest)?;
+            let (statement, consumed) = self.prepare(rest, false)?;
             if let Some(statement) = statement {
                 while self.step(&statement)? {}
             }

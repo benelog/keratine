@@ -219,3 +219,127 @@ fn a_busy_database_is_a_concurrency_failure() {
         let _ = std::fs::remove_file(format!("{}{}", path_text, suffix));
     }
 }
+
+#[test]
+fn a_statement_run_again_is_not_prepared_again() {
+    use keratine_db::{Fetch, TransactionOptions};
+
+    let mut db = SqliteOptions::memory().open().unwrap();
+    db.execute_batch(schema()).unwrap();
+    let start = db.statements_prepared();
+    // Four statements, each run twice with other parameters: each is prepared once.
+    for name in ["a", "b"] {
+        db.insert("INSERT INTO deck (name) VALUES (?)", params![name], "id").unwrap();
+        db.execute("UPDATE deck SET name = ? WHERE name = ?", params![name, name]).unwrap();
+        assert_eq!(db.query("SELECT name FROM deck WHERE name = ?", params![name]).unwrap()[0].get::<String>("name").unwrap(), name);
+        db.query_each("SELECT name FROM deck ORDER BY id", params![], Fetch::Configured, &mut |_| Ok(())).unwrap();
+    }
+    assert_eq!(db.statements_prepared() - start, 4);
+    assert_eq!(db.cached_statements(), 4);
+    // A transaction's BEGIN and COMMIT are kept too.
+    for _ in 0..2 {
+        db.begin(&TransactionOptions::new()).unwrap();
+        db.execute("DELETE FROM deck WHERE name = ?", params!["none"]).unwrap();
+        db.commit().unwrap();
+    }
+    assert_eq!(db.statements_prepared() - start, 7);
+    // A script is prepared for each run.
+    db.execute_batch("SELECT 1; SELECT 2").unwrap();
+    db.execute_batch("SELECT 1; SELECT 2").unwrap();
+    assert_eq!(db.statements_prepared() - start, 11);
+    assert_eq!(db.cached_statements(), 7);
+}
+
+#[test]
+fn without_a_cache_each_run_prepares() {
+    let mut db = SqliteOptions::memory().statement_cache(0).open().unwrap();
+    db.execute_batch(schema()).unwrap();
+    let start = db.statements_prepared();
+    db.execute("INSERT INTO deck (name) VALUES (?)", params!["a"]).unwrap();
+    db.execute("INSERT INTO deck (name) VALUES (?)", params!["b"]).unwrap();
+    assert_eq!(db.statements_prepared() - start, 2);
+    assert_eq!(db.cached_statements(), 0);
+}
+
+#[test]
+fn evicts_the_statement_used_longest_ago() {
+    let mut db = SqliteOptions::memory().statement_cache(2).open().unwrap();
+    let start = db.statements_prepared();
+    for sql in ["SELECT 1", "SELECT 2", "SELECT 1", "SELECT 3", "SELECT 1", "SELECT 2"] {
+        db.query(sql, params![]).unwrap();
+    }
+    // SELECT 3 pushed out SELECT 2, the one used longest ago, which was prepared again; SELECT 1 stayed.
+    assert_eq!(db.statements_prepared() - start, 4);
+    assert_eq!(db.cached_statements(), 2);
+}
+
+#[test]
+fn a_statement_that_fails_is_not_kept() {
+    let mut db = SqliteOptions::memory().open().unwrap();
+    db.execute_batch(schema()).unwrap();
+    let insert = "INSERT INTO deck (name) VALUES (?)";
+    db.execute(insert, params!["a"]).unwrap();
+    assert_eq!(db.cached_statements(), 1);
+    let start = db.statements_prepared();
+    assert!(db.execute(insert, params!["a"]).unwrap_err().is_unique_violation());
+    assert_eq!(db.cached_statements(), 0);
+    assert_eq!(db.execute(insert, params!["b"]).unwrap(), 1);
+    assert_eq!(db.statements_prepared() - start, 1);
+    // Parameters that don't fit, and SQL that doesn't parse, keep nothing either.
+    assert!(db.execute(insert, params![]).is_err());
+    assert!(db.query("SELEC 1", params![]).is_err());
+    assert_eq!(db.cached_statements(), 0);
+}
+
+#[test]
+fn a_kept_statement_follows_the_schema() {
+    let mut db = SqliteOptions::memory().open().unwrap();
+    db.execute_batch("CREATE TABLE t (a INTEGER)").unwrap();
+    db.execute("INSERT INTO t (a) VALUES (?)", params![1]).unwrap();
+    let all = "SELECT * FROM t";
+    assert_eq!(db.query(all, params![]).unwrap()[0].columns().len(), 1);
+    let start = db.statements_prepared();
+    // SQLite prepares a kept statement again by itself when the schema changed under it (SQLITE_SCHEMA).
+    db.execute_batch("ALTER TABLE t ADD COLUMN b TEXT DEFAULT 'x'").unwrap();
+    let rows = db.query(all, params![]).unwrap();
+    assert_eq!(rows[0].get::<String>("b").unwrap(), "x");
+    assert_eq!(db.statements_prepared() - start, 1);
+    // A table that is gone fails the kept statement, which is then finalized, and the table made again is read anew.
+    db.execute_batch("DROP TABLE t").unwrap();
+    assert!(db.query(all, params![]).is_err());
+    assert_eq!(db.cached_statements(), 1);
+    db.execute_batch("CREATE TABLE t (c INTEGER)").unwrap();
+    assert_eq!(db.query(all, params![]).unwrap().len(), 0);
+}
+
+#[test]
+fn a_kept_statement_holds_no_lock() {
+    use keratine_db::Fetch;
+    use std::time::Duration;
+
+    let path = std::env::temp_dir().join(format!("keratine-sqlite-kept-{}.db", std::process::id()));
+    let path_text = path.to_string_lossy().to_string();
+    let _ = std::fs::remove_file(&path);
+    // With a rollback journal, a reader's lock stops a writer from committing, so a statement left halfway would.
+    let options = SqliteOptions::file(&path_text).setup("PRAGMA journal_mode = DELETE").busy_timeout(Duration::ZERO);
+    let mut reader = options.open().unwrap();
+    let mut writer = options.open().unwrap();
+    reader.execute_batch(schema()).unwrap();
+    for name in ["a", "b", "c"] {
+        reader.execute("INSERT INTO deck (name) VALUES (?)", params![name]).unwrap();
+    }
+    // The callback stops after the first of three rows, and the statement is kept.
+    let stopped = reader.query_each("SELECT name FROM deck", params![], Fetch::Configured, &mut |_| Err(DbError::statement("stop"))).unwrap_err();
+    assert_eq!(stopped.message(), "stop");
+    assert_eq!(reader.cached_statements(), 2);
+    assert_eq!(writer.execute("INSERT INTO deck (name) VALUES (?)", params!["d"]).unwrap(), 1);
+    // A kept statement binds each run's own parameters: a large blob, then NULL.
+    reader.execute("INSERT INTO card (deck_id, front, picture) VALUES (?, ?, ?)", params![1, "x", vec![7u8; 100_000]]).unwrap();
+    reader.execute("INSERT INTO card (deck_id, front, picture) VALUES (?, ?, ?)", params![1, "y", Value::Null]).unwrap();
+    let pictures = reader.query("SELECT picture FROM card ORDER BY id", params![]).unwrap();
+    assert_eq!(pictures[0].get::<Vec<u8>>("picture").unwrap().len(), 100_000);
+    assert_eq!(pictures[1].get::<Option<Vec<u8>>>("picture").unwrap(), None);
+    drop(reader);
+    drop(writer);
+    let _ = std::fs::remove_file(&path);
+}

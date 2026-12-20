@@ -55,7 +55,7 @@ Options follow `?`, joined by `&`, and an option that the driver does not know i
 **SQLite.**
 A file is created if it is missing, in WAL mode with foreign keys enforced.
 `sqlite::memory:` is a private database for each connection, so its pool has one connection whatever is asked for.
-`SqliteOptions` has `busy_timeout(Duration)` and `setup(sql)` for a statement, such as a PRAGMA, that runs on each new connection.
+`SqliteOptions` has `busy_timeout(Duration)`, `setup(sql)` for a statement, such as a PRAGMA, that runs on each new connection, and `statement_cache(n)` for how many prepared statements each connection keeps by their SQL text, 64 by default and 0 for none.
 
 **MySQL.**
 

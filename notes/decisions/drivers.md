@@ -17,6 +17,31 @@ MySQL is a network protocol, and its client side is small: a handshake, two auth
 Written in Rattle, the code that parses what a server sends is inside what Rattle proves.
 Wrapping libmysqlclient was rejected: it brings OpenSSL, zlib and zstd, a CMake build, GPL licensing, and global and thread-local state that Rattle's FFI contracts can't describe.
 
+## SQLite's statements, kept per connection (#71)
+
+#57's profile of `example-todo` at O3 put 12.1% of the server's samples on `GET /api/todos` under `ksq_prepare`, more than the 8.3% under `ksq_step`: parsing the SQL cost more than running it, since the driver prepared each statement anew and finalized it after one use.
+So each connection keeps the statements it prepared, by their SQL text, as the MySQL and PostgreSQL drivers do.
+
+- **Bounded by count:** `SqliteOptions::statement_cache(n)` keeps at most `n` on each connection, 64 by default, as MySQL's `statement_cache`; the one used longest ago is finalized to make room, and `0` finalizes each after its one use, as before.
+  `example-todo`'s statements held 1.3 to 4.9 KB each by `sqlite3_stmt_status(SQLITE_STMTSTATUS_MEMUSED)` in a scratch C program on SQLite 3.55, so 64 statements of that size hold about 300 KB on a connection, beside its page cache of up to 2 MB; there is no server whose limit to read, as MySQL's driver reads `max_prepared_stmt_count`.
+  The map's hasher has a random key, since SQL may be built from input.
+- **Taken out while it runs, and kept only after it succeeds.**
+  A run takes the statement out of the map, and puts it back once its last step has returned `SQLITE_DONE`, or once `query_each`'s callback stopped it, which is the caller's error and not the statement's.
+  A step or a bind that fails drops it, which finalizes it, so no statement that failed is kept, whatever the error; a unique violation then costs a parse the next time, which was judged cheaper than telling the errors that leave a statement sound from those that may not.
+  A schema change needs nothing: statements from `sqlite3_prepare_v3` prepare themselves again inside `sqlite3_step` when the schema they were made under has changed (`SQLITE_SCHEMA`), so the driver reads a row's column names at its first row, after that step, and not before; a table that is gone fails the step, and the statement is dropped.
+- **Reset when it goes back, not when it is taken.**
+  `ksq_reset` calls `sqlite3_reset` and `sqlite3_clear_bindings` as the statement goes back, since a statement left in the middle of its rows holds its read of the database: with a rollback journal, a writer on another connection can't commit, and with WAL, a checkpoint can't pass its snapshot.
+  A test stops `query_each` after its first row and then writes from another connection with no busy timeout; resetting at the next use instead made that write fail with `database is locked`.
+  Clearing the bindings lets go of the copies of text and blobs that the last run bound, which would otherwise live as long as the statement is kept.
+- **Persistent:** a statement that may be kept is prepared with `SQLITE_PREPARE_PERSISTENT`, which tells SQLite to take its memory from the heap rather than the connection's lookaside, a small store meant for statements finalized soon; a script's statements, which `execute_batch` prepares for one use each, aren't.
+- **`BEGIN`, `COMMIT`, `ROLLBACK`** and the `PRAGMA query_only` of a read-only transaction are kept as any statement, since every transaction runs them; savepoints and scripts go through `execute_batch` and are prepared for each use.
+- **The handles stay safe by construction.**
+  A statement is owned by the connection that prepared it, in its map or, while it runs, in the `&mut self` method that runs it, so it is never used from another connection or after its connection is closed; `SqliteConnection`'s `Drop` finalizes the statements it keeps before it closes its own handle.
+  `ksq_reset` is the shim's 24th function, and like the others it is safe at the handles that the driver passes and no others, as "SQLite through C, MySQL in Rattle" above says.
+
+`SqliteConnection::statements_prepared` counts the connection's calls to `sqlite3_prepare`, which the driver's tests read to show that a second run of the same SQL prepares nothing, and `cached_statements` how many it keeps.
+`notes/load.md` ("SQLite's statements kept (#71)") has what it saved.
+
 ## MySQL details
 
 - Parameters always go through server-side prepared statements, so a parameter never becomes SQL text.
@@ -95,7 +120,7 @@ Batch jobs read results larger than memory and write rows by the hundred thousan
   With the JDBC driver, a fetch size streams only on a connection that is not in auto-commit mode, and otherwise the whole result is read into memory; here `query_each` never keeps the rows, and a fetch size works in auto-commit too, by Flush.
   A reader that locks its rows (`SELECT … FOR UPDATE SKIP LOCKED`) and a writer on another connection wait on each other there; here the callback of `query_each` can't run a statement on the connection that holds the locks, so the pattern is to lock a chunk and change it in one transaction, `SELECT … FOR UPDATE SKIP LOCKED LIMIT n` with `query` and the updates on the same `Transaction`, until the query finds no row.
   PostgreSQL aborts a transaction at any error, so a statement that failed in `transaction` can't be retried in it; a statement that may fail goes in a transaction of its own inside, `tx.transaction(…)`, which is a savepoint that the failure rolls back to ("keratine-db as a whole" in `keratine-db.md`).
-- `useServerPrepStmts` and `cachePrepStmts` need no option here: the MySQL driver always prepares statements with parameters on the server and keeps them by their SQL text (`statement_cache`), and the PostgreSQL driver keeps its parsed statements the same way.
+- `useServerPrepStmts` and `cachePrepStmts` need no option here: the MySQL driver always prepares statements with parameters on the server and keeps them by their SQL text (`statement_cache`), the PostgreSQL driver keeps its parsed statements the same way, and the SQLite driver its prepared ones ("SQLite's statements, kept per connection (#71)").
 
 Measured on one machine against containers, with every statement in its own autocommit transaction:
 

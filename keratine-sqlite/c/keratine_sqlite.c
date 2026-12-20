@@ -4,6 +4,7 @@
  * Handles cross to Rattle as integers, and text crosses as (pointer, length) pairs that Rattle passes for its slices,
  * so the Rattle side holds no raw pointer and reads no foreign memory. Each function does one SQLite call or two.
  */
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,8 +68,11 @@ int64_t ksq_last_insert_rowid(uintptr_t db) {
 }
 
 /* Prepares the first statement of sql. `consumed` is how many bytes it took, so that the caller can go on to the
- * next. The statement is 0 for text with no statement in it, such as a comment. */
-uintptr_t ksq_prepare(uintptr_t db, const uint8_t *sql, size_t sql_length, size_t *consumed, int32_t *code) {
+ * next. The statement is 0 for text with no statement in it, such as a comment. `persistent` says that the caller
+ * keeps the statement for many uses, so that SQLite takes its memory from the heap rather than the connection's
+ * lookaside, which is for statements finalized soon. */
+uintptr_t ksq_prepare(uintptr_t db, const uint8_t *sql, size_t sql_length, bool persistent, size_t *consumed,
+                      int32_t *code) {
     *consumed = 0;
     if (sql_length > INT32_MAX) {
         *code = SQLITE_TOOBIG;
@@ -77,7 +81,8 @@ uintptr_t ksq_prepare(uintptr_t db, const uint8_t *sql, size_t sql_length, size_
     sqlite3_stmt *statement = NULL;
     const char *tail = NULL;
     const char *start = sql_length > 0 ? (const char *)sql : "";
-    *code = sqlite3_prepare_v2((sqlite3 *)db, start, (int)sql_length, &statement, &tail);
+    unsigned int flags = persistent ? SQLITE_PREPARE_PERSISTENT : 0;
+    *code = sqlite3_prepare_v3((sqlite3 *)db, start, (int)sql_length, flags, &statement, &tail);
     if (tail != NULL) {
         *consumed = (size_t)(tail - start);
     }
@@ -90,6 +95,15 @@ int32_t ksq_finalize(uintptr_t statement) {
 
 int32_t ksq_step(uintptr_t statement) {
     return sqlite3_step((sqlite3_stmt *)statement);
+}
+
+/* Readies a statement for its next run: ends the run it was in, which lets go of any read of the database that it
+ * held, and unbinds its parameters, which frees the copies of text and blobs that it held. It returns what
+ * sqlite3_reset does, which repeats the error of the run's last step, if it failed. */
+int32_t ksq_reset(uintptr_t statement) {
+    int32_t code = sqlite3_reset((sqlite3_stmt *)statement);
+    sqlite3_clear_bindings((sqlite3_stmt *)statement);
+    return code;
 }
 
 int32_t ksq_bind_parameter_count(uintptr_t statement) {

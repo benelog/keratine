@@ -46,6 +46,45 @@ With one connection sending requests one after another, three rounds each, where
 A read by id, which before took COM_STMT_PREPARE, COM_STMT_EXECUTE and COM_STMT_CLOSE and now takes only the execution, was faster in every round, by 1.3 to 4.6 times.
 A `POST` spends most of its time committing, so saving the preparations of its two statements didn't show.
 
+## SQLite's statements kept (#71)
+
+Measured on 21 December 2026 from 03:58 to 04:02, on the 8-core machine of "Release and dev builds of the server (#57)" below, while other sessions built and loaded their own servers: the load average was between 42 and 67 through the runs, so the rate of one binary differed by up to three times from run to run, and the server's processor time and instructions for each request are the steadier measure.
+Before is `example-todo` at `175b939`, whose SQLite driver prepared each statement for one use, and after keeps up to 64 statements on each connection ("SQLite's statements, kept per connection (#71)" in `decisions/drivers.md`); both were built by `bazel build --config=release //example-todo:todo`, and nothing else differed.
+The client was `keratine-core/bench:load` from the same build, with `/api/todos 5 50 10`: 5 seconds over HTTP/1.1 on 50 kept-alive connections, then 5 over HTTP/2 on 50 connections of 10 streams each.
+Each run started a new server with its defaults on processors 0 to 3 (`taskset -c 0-3`, so 16 workers in 4 shards and a pool of 16), the client on 4 and 5, and two todos in a fresh SQLite file on `/dev/shm`; the two took turns, before, after, after and before, in three sets, and each run started when no other session's load client was running.
+`perf stat -e instructions:u,instructions:k -p PID` counted the server's instructions in the second and third sets, on the processors' performance cores.
+
+| Set, at | Build | HTTP/1.1 | HTTP/2 x10 | Server's processor time a request, user and in all | User-space instructions a request | Load average |
+|---|---|---|---|---|---|---|
+| 1, 03:58:07 | before | 104,187/s, p99 2.24 ms | 113,519/s, p99 9.90 ms | 17.5 and 30.3 µs | | 51 to 55 |
+| 1, 03:58:21 | after | 50,439/s, p99 4.78 ms | 90,896/s, p99 15.78 ms | 15.5 and 29.1 µs | | 56 to 60 |
+| 1, 03:58:31 | after | 104,043/s, p99 1.44 ms | 95,419/s, p99 8.88 ms | 15.1 and 29.3 µs | | 60 to 67 |
+| 1, 03:58:44 | before | 28,795/s, p99 11.85 ms | 62,903/s, p99 24.22 ms | 19.4 and 32.0 µs | | 65 |
+| 2, 03:59:08 | before | 60,375/s, p99 7.64 ms | 66,794/s, p99 23.17 ms | 17.8 and 30.8 µs | 84,400 | 58 |
+| 2, 03:59:18 | after | 79,590/s, p99 5.72 ms | 99,715/s, p99 12.05 ms | 13.9 and 26.2 µs | 65,900 | 56 to 57 |
+| 2, 03:59:28 | after | 92,274/s, p99 4.69 ms | 111,298/s, p99 11.00 ms | 13.4 and 25.5 µs | 65,700 | 57 to 58 |
+| 2, 03:59:39 | before | 95,888/s, p99 4.56 ms | 88,417/s, p99 14.09 ms | 16.7 and 28.8 µs | 83,700 | 55 to 58 |
+| 3, 04:01:17 | before | 34,425/s, p99 15.29 ms | 34,923/s, p99 60.06 ms | 19.6 and 33.9 µs | 83,200 | 42 to 49 |
+| 3, 04:01:27 | after | 42,255/s, p99 9.82 ms | 51,809/s, p99 27.10 ms | 14.2 and 27.6 µs | 65,800 | 49 to 55 |
+| 3, 04:01:38 | after | 43,768/s, p99 11.72 ms | 39,989/s, p99 33.89 ms | 13.9 and 26.6 µs | 64,400 | 55 to 62 |
+| 3, 04:01:50 | before | 41,773/s, p99 16.34 ms | 30,186/s, p99 56.50 ms | 17.5 and 29.3 µs | 81,400 | 62 to 64 |
+
+Over the six runs of each, after answered 4,507,477 requests against 3,810,930 before, 18% more: a mean of 68,728/s against 60,907/s over HTTP/1.1 (+13%) and 81,521/s against 66,124/s over HTTP/2 (+23%).
+The rate rose in four of the six pairs of neighbouring runs and both protocols; the first set's first pair went the other way, and the second set's second pair over HTTP/1.1, where the machine's other work moved the rate more than the cache did.
+What the cache saves is clearer in the server's own work: 64,400 to 65,900 user-space instructions a request against 81,400 to 84,400, a fifth fewer, and 13.4 to 15.5 µs of user time against 16.7 to 19.6, while the kernel's instructions stayed at 27,000 to 31,000 a request in both; every request got a 200, and no server logged an error.
+
+`perf record -F 999 --call-graph lbr -p PID` on each server under the same load at 04:00, with the load average at 39 to 46, gave these shares of the server's samples, with what each function calls:
+
+| | Before | After |
+|---|---|---|
+| Under `App::handle` | 45.4% | 38.0% |
+| Under the driver's `query` | 26.4% | 16.7% |
+| Under `ksq_prepare` (`sqlite3_prepare_v2` before and `sqlite3_prepare_v3` after, `sqlite3RunParser` and the rest) | 14.0% | 0.01%, a connection's first run of each statement |
+| Under `ksq_step` | 7.6% | 10.9% |
+| `sqlite3_reset` | | 0.05% |
+
+So the parse that #57 found the largest part of a `GET /api/todos` is gone, and stepping the kept statement is now the driver's largest part.
+
 ## Stalled clients
 
 40 clients each sent half a request head and stopped.
