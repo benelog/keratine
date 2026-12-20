@@ -8,7 +8,7 @@ A file is meant to be read whole, so one that grows past about 300 lines is spli
 
 - `decisions/drivers.md`, the database drivers: "SQLite through C, MySQL in Rattle", "MySQL details", "One URL picks the database", "Large results and batches", "PostgreSQL in Rattle", "libSQL over HTTP", "Named parameters", "Times in `example-todo`".
 - `decisions/keratine-db.md`, `keratine-db`: "keratine-db as a whole (#27)".
-- `decisions/server.md`, the server: "The server", "Stopping on a signal, within a deadline (#56)", "HTTPS: TLS from a crate beside the server (#39)".
+- `decisions/server.md`, the server: "The server", "Shards of workers, and how many (#59)", "Stopping on a signal, within a deadline (#56)", "HTTPS: TLS from a crate beside the server (#39)".
 - `decisions/observers.md`, observers and OpenTelemetry: "Observers, and OpenTelemetry in a crate of its own".
 - `decisions/logging.md`, logging: "Logging: `kera-log`, a logger passed as a value", "Writing logs from a thread of their own (#58)".
 - `decisions/client.md`, the HTTP client: "An HTTP client: `keratine-client`", "Names on Cloud Run's first generation (#49)".

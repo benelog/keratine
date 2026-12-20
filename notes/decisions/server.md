@@ -6,7 +6,7 @@ One part of the decisions; `notes/decisions.md` lists the others.
 
 Worker threads wait on every connection at once with `epoll`, and a poller thread accepts connections and closes those whose time is up.
 A connection that waits for bytes, whether it is new, kept alive between requests, or halfway through a head or a body, is parked in a table and holds no thread.
-Its socket is in an `epoll` set that reports it once and then not until it is armed again (`EPOLLONESHOT`), and all the workers wait on that set.
+Its socket is in an `epoll` set that reports it once and then not until it is armed again (`EPOLLONESHOT`), and the workers wait on that set; since #59 there is a set and a table for each shard, and each worker waits on its own shard's ("Shards of workers, and how many (#59)" below).
 The worker that gets the event reads what has come, and `wire.rt` and `head.rt` take what they can from the bytes, as before.
 If that makes a whole request, the same worker runs the app and writes the response; either way it then closes the connection or parks it again, arming its event itself.
 So `workers` bounds requests being read, handled and answered, not connections, and `notes/load.md` measured a server with four workers answering `/health` in a fraction of a millisecond while a thousand clients held connections open without sending.
@@ -66,6 +66,59 @@ What remains: a parked connection's buffered bytes count against nothing but its
 Nor is there a limit on connections but the process's descriptors; when they run out, new connections wait in the backlog.
 
 The parser refuses anything that two HTTP implementations could read two ways, since that is how requests are smuggled past a proxy: `Content-Length` with `Transfer-Encoding`, conflicting lengths, whitespace before a header's colon, folded lines, and a missing `Host` in HTTP/1.1.
+
+## Shards of workers, and how many (#59)
+
+`workers` was 32 on any machine, every worker waited on one `epoll` set, and every park and unpark took one `Mutex` over the one table of parked connections.
+On 8 cores, `/health` answered half as many requests with 64 or 128 workers as with 32, and `/api/todos` on SQLite a third fewer (`notes/load.md`, "Workers past the core count, and shards (#59)").
+
+**What was contended.**
+`perf` isn't allowed on the machine, so a scratch build counted instead: each lock of the table was tried with `try_lock` first and its failures counted, the time it was held was timed, each worker's `epoll_wait` was timed, and `/proc/PID/task/*/status` gave the context switches.
+
+- The fall came where the workers outnumbered the requests in hand, not where they passed the cores: against 50 connections, 40 workers answered 116,046/s and 56 answered 52,028/s, and 64 workers answered 124,851/s against 100 connections and 48,953/s against 25.
+  Turning the request log off didn't change it, so the logger, which #58 had moved off the workers, was not what they shared.
+- With 32 workers, a fifth to a quarter of the table's locks found it taken, and it was held 0.77 µs on average; with 64, more than a third, and it was held 1.87 µs.
+  The lock is held across `epoll_ctl`, which takes the set's own mutex in the kernel, the one that `epoll_wait` takes to hand out an event; so every worker queued on two locks, the second of them while holding the first.
+- With 64 workers, 46% of the waits on the set slept, against 1% with 32, and the process made four to five times the voluntary context switches: with more workers than requests in hand, the idle ones sleep on the set, and each request wakes one, through the set's locks again.
+
+**What was done: shards, as Jetty's selectors.**
+The table, its set and the workers are split into shards, `min(processors, workers / 4)` of them, at least one and at most 64; each has its own `epoll` set and table, and its share of the workers wait on its set alone.
+The poller gives each new connection to the next shard in turn, and the connection stays in that shard, over HTTP/2 too; its token carries the shard in 8 bits beside its slot's 24 and its generation's 32, so an event finds its table, and the poller's timeouts and `stop` go through every shard.
+After it, about 1% of the table's locks found it taken, at 32 workers and at 64, and 64 workers answered `/health` at 225,443/s and 272,629/s against 84,131/s and 97,302/s before.
+More of the waits slept after the change than before, 37% at 64 workers, so sleeping on a set was not what cost; sharing one set and one lock among every worker was.
+At 64 workers, one shard answered 91,476/s, as one set did before, two 129,602/s, four 194,219/s and eight 222,632/s, and 16 or 32 shards at 128 workers did no better than 8 within the noise, so the count follows the processors.
+
+**A shard whose workers are all held.**
+A connection that stays in one shard can wait while that shard's workers are all in handlers that wait, such as on a slow query, though other shards' workers are free; with one set, any free worker took it.
+So each shard counts its workers that wait and how often they come back from waiting, and the poller, which looks every 20 ms while some shard has no worker waiting, marks a shard stuck when none of its workers waits and none has come back since its last look, and arms a nudge in the set of the shard with the most workers waiting.
+A worker, before it waits on its own set, takes the events of a stuck shard without waiting, up to 64 a turn, until one of the shard's own workers comes back; the poller unmarks the shard at its next look.
+So a connection whose shard is stuck waits up to about 270 ms, a look of the poller that finds the shard held and one more, not for a handler to finish; `a_shard_whose_workers_are_all_held_is_helped_by_the_others` holds four workers of one shard in handlers of 3 seconds, and a request on a fifth connection of that shard is answered in under a second, where with the poller's marking left out it took 2.9 seconds.
+A shard that is merely busy keeps coming back from its waits, so it is never marked, and the help costs a worker's turn three atomic counts and a load.
+
+**HTTP/2's jobs cross the shards.**
+The ring of #60 stays one for the server, with its lock order and its turns ("Turns between connections (#60)" in `decisions/http2-server.md`), so one connection's streams still run on as many workers as are free, of every shard.
+Its signal, an `eventfd` in every shard's set, is armed in each shard's set in turn, and a worker about to wait takes a job that waits in the ring, so that a job armed in a shard whose workers are all held goes to the first worker free anywhere.
+`a_connection_s_streams_run_on_the_workers_of_every_shard` runs six handlers of 300 ms of one connection on eight workers in two shards in under 550 ms; with the signal armed in the first shard alone and no worker taking jobs before it waits, it took 601 ms, the four workers of one shard twice over.
+
+**The default: four workers for each processor.**
+`ServerConfig::workers` is four times `std::thread::available_parallelism()` by default, at least 8 and at most 256, which is 32 on the 8 cores that measured it, the default before.
+Workers past the processors are there for handlers that wait, such as on a database or another service, while the processors serve other requests; after the change, 64 and 128 workers answered `/health` as fast as 32, so the multiple costs little where handlers don't wait.
+It doesn't read a control group's quota, as the library's `available_parallelism` doesn't, so a container limited to fewer processors than the machine has gets the machine's count; `workers` is set by hand there.
+Past about 32, `/api/todos` waits for the pool's connections instead, 10 by default: with the default pool, 64 workers answered up to a fifth fewer than 32, and with a pool of 64 connections as many, so a database's handlers want a pool about as large as the workers, which is `keratine-db`'s to say.
+
+**Options weighed.**
+
+- **`SO_REUSEPORT`, a listener for each shard.**
+  Rejected: accepting wasn't contended, since one poller accepts, and the kernel spreads connections by a hash of their addresses, which for a few clients from one host, such as a proxy's, can be uneven, where turns are even.
+- **Separate threads for sockets and for handlers, as Jetty's selectors and its `QueuedThreadPool`.**
+  Rejected again, as in "The server" above: each request would cross threads, which measured a quarter slower.
+  A shard's workers both wait on its set and run handlers, which is Jetty's Execute-Produce-Consume on every thread.
+- **Workers that take any shard's events whenever theirs has none.**
+  Rejected: looking at another set costs a system call for each, on every turn that finds its own set empty, where helping only a stuck shard costs an atomic load.
+- **Arming outside the table's lock, to hold it shorter.**
+  Rejected: a connection that the poller closed meanwhile, at its deadline or at `stop`, could have its descriptor given out again before the arm, which would then watch another socket under the old token.
+- **A default of one worker for each processor.**
+  Rejected: it would leave the processors idle while handlers wait on a database, which is what most handlers of a web application do.
 
 ## Stopping on a signal, within a deadline (#56)
 

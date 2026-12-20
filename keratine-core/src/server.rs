@@ -3,9 +3,14 @@
 //!
 //! A connection that waits for bytes (a new one, a kept-alive one between requests, or one whose head or body is still
 //! arriving) is parked in a table, its socket in an `epoll` set that reports it once and then not until it is armed
-//! again. The workers all wait on that set. The one that gets a connection's event reads what has come; if that makes
-//! a whole request, it runs the app and writes the response, and either way it then closes the connection or parks it
-//! again. So a connection holds a thread only while its bytes are read, its request handled and its answer written.
+//! again. The one that gets a connection's event reads what has come; if that makes a whole request, it runs the app
+//! and writes the response, and either way it then closes the connection or parks it again. So a connection holds a
+//! thread only while its bytes are read, its request handled and its answer written.
+//!
+//! The tables, their sets and the workers are split into shards, about one for each processor (#59): the poller gives
+//! each new connection to the next shard in turn, and each worker waits on its own shard's set alone, so that no lock
+//! or set is shared by every worker. When every worker of a shard is held, as by handlers that wait on a slow query,
+//! the poller marks it stuck, and the other shards' workers take its events too until one of its own is free.
 //!
 //! Everything that looks at the bytes is in `wire.rt` and `head.rt`, whose contracts the build proves; this module only
 //! reads and writes the socket.
@@ -28,7 +33,7 @@ use std::mem;
 use std::net::{SocketAddr, TcpListener};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::linux;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -51,6 +56,8 @@ use crate::{App, Method, Refused, Request, Response, Status};
 pub struct ServerConfig {
     /// Threads that run handlers and write responses.
     /// A connection holds one only while its request is handled; one that waits for bytes holds none.
+    /// Four for each processor by default, at least 8 and at most 256, so that handlers that wait on a database leave
+    /// the processors work to do.
     pub workers: usize,
     /// The request line and header fields together.
     pub max_head_bytes: usize,
@@ -79,7 +86,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> ServerConfig {
         ServerConfig {
-            workers: 32,
+            workers: default_workers(),
             max_head_bytes: 16 * 1024,
             max_body_bytes: 10 * 1024 * 1024,
             head_timeout: Duration::from_secs(10),
@@ -104,6 +111,18 @@ const FIRST_LISTENER: u64 = u64::MAX - 4;
 const MAX_LISTENERS: usize = 16;
 /// The token of the signal that a job waits; it is armed once for each job, so it wakes one worker each time.
 const JOBS: u64 = u64::MAX - 2;
+/// The token of a shard's nudge, which wakes one of its workers to help a stuck shard.
+const NUDGE: u64 = u64::MAX - 20;
+/// The most shards, whose index takes 8 bits of a connection's token; the signals' tokens have 255 there.
+const MAX_SHARDS: usize = 64;
+/// The most slots in one shard's table, whose index takes the token's low 24 bits.
+const MAX_SLOTS: usize = 1 << 24;
+/// The default workers for each processor, and the bounds of that default.
+const WORKERS_PER_CORE: usize = 4;
+const MIN_WORKERS: usize = 8;
+const MAX_DEFAULT_WORKERS: usize = 256;
+/// The fewest workers that wait in one shard.
+const WORKERS_PER_SHARD: usize = 4;
 /// The most connections that one turn of the poller accepts, and the most reads a worker makes of one connection
 /// before it serves or parks it.
 const ACCEPTS_PER_TURN: usize = 64;
@@ -117,13 +136,17 @@ const STOP_LOOK_MILLIS: u64 = 10;
 const LONGEST_WAIT_MILLIS: u64 = 250;
 /// How often, at most, the poller looks at the HTTP/2 connections for their timeouts.
 const SWEEP_MILLIS: u64 = 100;
+/// How often the poller looks again at a shard whose workers are all out, to tell whether it is stuck.
+const STUCK_LOOK_MILLIS: u64 = 20;
+/// The most events of a stuck shard that a worker takes before it looks at its own shard again.
+const HELPS_PER_TURN: usize = 64;
 
 pub(crate) struct Shared {
     pub(crate) app: App,
     /// The listeners and the signal to stop, for the poller.
     accepting: Poll,
-    /// The parked connections, for the workers.
-    pub(crate) waiting: Poll,
+    /// The parked connections, each in one shard, and the workers, each waiting on one (#59).
+    shards: Vec<Shard>,
     /// Raised when the server begins to stop: the poller closes the listeners and the connections that wait for a
     /// request, and the requests in hand go on.
     stop: Signal,
@@ -133,11 +156,14 @@ pub(crate) struct Shared {
     quitting: AtomicBool,
     /// The connections that are open, which `stop` waits for.
     open: Arc<Open>,
-    parked: Mutex<Parked>,
     /// The HTTP/2 connections whose requests wait for a worker, in the order that they take turns.
     jobs: Mutex<Ring>,
-    /// Stays readable once raised; armed once per job.
+    /// Stays readable once raised; armed once per job, in one shard's set at a time.
     jobs_signal: Signal,
+    /// Whether a request of an HTTP/2 connection waits in the ring, for a worker that is about to wait for sockets.
+    has_jobs: AtomicBool,
+    /// How many shards are stuck (`Shard::is_stuck`).
+    stuck: AtomicUsize,
     /// The most requests of one HTTP/2 connection that workers answer at once (`per_connection`).
     per_connection: usize,
     /// Every HTTP/2 connection that hasn't closed, for the poller's timeouts and for `stop`.
@@ -152,9 +178,30 @@ pub(crate) struct Shared {
 struct Ring {
     turns: VecDeque<Arc<H2Conn>>,
     is_armed: bool,
+    /// The shard whose set the signal is armed in next, so that the jobs wake each shard's workers in turn.
+    next_shard: usize,
 }
 
-/// The connections that wait for bytes, each in a slot whose index and generation make its `epoll` token.
+/// A share of the parked connections, with its own `epoll` set and table, and the workers that wait on that set
+/// alone (#59). A connection stays in the shard that the poller gave it at its accept, over HTTP/2 too.
+pub(crate) struct Shard {
+    /// The parked connections' sockets, the signal to quit, the signal that a job waits, and the nudge.
+    waiting: Poll,
+    parked: Mutex<Parked>,
+    /// Its workers that wait on its set now.
+    idle: AtomicUsize,
+    /// How often its workers have come back from waiting, so that the poller can tell a shard whose workers are all
+    /// held, such as by handlers that wait on a slow query, from one whose workers are all busy.
+    woken: AtomicU64,
+    /// Set by the poller while no worker of the shard waits and none has come back since its last look: then workers
+    /// of the other shards take the shard's events too, before they wait on their own.
+    is_stuck: AtomicBool,
+    /// Stays readable once raised; the poller arms it to wake one of the shard's workers to help a stuck shard.
+    nudge: Signal,
+}
+
+/// The connections of one shard that wait for bytes, each in a slot whose index, with its shard and its generation,
+/// makes its `epoll` token (`token`).
 struct Parked {
     slots: Vec<Slot>,
     free: Vec<usize>,
@@ -285,6 +332,8 @@ struct Conn {
     tracked: Tracked,
     link: Link,
     peer: SocketAddr,
+    /// The shard that it is parked in, always the same.
+    shard: usize,
     inbox: Inbox,
     phase: Phase,
     /// When the head or the body now arriving has to be in.
@@ -328,6 +377,36 @@ fn listener_token(index: usize) -> u64 {
     FIRST_LISTENER - index as u64
 }
 
+/// A parked connection's token: its slot's generation, its shard and its slot's index.
+fn token(generation: u32, shard: usize, index: usize) -> u64 {
+    (u64::from(generation) << 32) | (((shard & 0xff) as u64) << 24) | (index & 0xff_ffff) as u64
+}
+
+fn shard_of(token: u64) -> usize {
+    ((token >> 24) & 0xff) as usize
+}
+
+fn index_of(token: u64) -> usize {
+    (token & 0xff_ffff) as usize
+}
+
+/// The default of `ServerConfig::workers`: four for each processor that the process may run on, so that handlers
+/// that wait, such as on a database, leave the processors work to do (#59); 32 if Linux doesn't say.
+pub(crate) fn default_workers() -> usize {
+    match thread::available_parallelism() {
+        Ok(cores) => cores.get().saturating_mul(WORKERS_PER_CORE).clamp(MIN_WORKERS, MAX_DEFAULT_WORKERS),
+        Err(_) => 32,
+    }
+}
+
+/// How many shards `workers` workers wait in: one for each processor, but at least `WORKERS_PER_SHARD` workers in each,
+/// so that a handler that waits leaves its shard's other connections workers to be read by (#59).
+fn shard_count(workers: usize) -> usize {
+    let cores = thread::available_parallelism().map(|cores| cores.get()).unwrap_or(1);
+    let by_workers = (workers / WORKERS_PER_SHARD).max(1);
+    cores.min(by_workers).clamp(1, MAX_SHARDS)
+}
+
 pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
     if listens.is_empty() || listens.len() > MAX_LISTENERS {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "a server listens on 1 to 16 addresses"));
@@ -352,30 +431,40 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
         accepting.add(listener.as_raw_fd(), Interest::Always, listener_token(index))?;
         listeners.push(Listening { listener, secure: listen.secure });
     }
-    let waiting = Poll::new()?;
     // Once raised, each stays readable: `stop` wakes the poller, which then pauses it, and `quit` every thread.
     let stop = Signal::new()?;
     accepting.add(stop.fd(), Interest::Always, STOP)?;
     let quit = Signal::new()?;
-    waiting.add(quit.fd(), Interest::Always, QUIT)?;
     accepting.add(quit.fd(), Interest::Always, QUIT)?;
     let jobs_signal = Signal::new()?;
     jobs_signal.raise();
-    waiting.add(jobs_signal.fd(), Interest::Paused, JOBS)?;
     let count = app.server_config().workers.max(1);
     let per_connection = per_connection(count);
+    let mut shards = Vec::new();
+    for _ in 0..shard_count(count) {
+        let waiting = Poll::new()?;
+        waiting.add(quit.fd(), Interest::Always, QUIT)?;
+        waiting.add(jobs_signal.fd(), Interest::Paused, JOBS)?;
+        let nudge = Signal::new()?;
+        nudge.raise();
+        waiting.add(nudge.fd(), Interest::Paused, NUDGE)?;
+        let parked = Mutex::new(Parked { slots: Vec::new(), free: Vec::new(), earliest: None });
+        shards.push(Shard { waiting, parked, idle: AtomicUsize::new(0), woken: AtomicU64::new(0), is_stuck: AtomicBool::new(false), nudge });
+    }
+    let shard_total = shards.len();
     let shared = Arc::new(Shared {
         app,
         accepting,
-        waiting,
+        shards,
         stop,
         stopping: AtomicBool::new(false),
         quit,
         quitting: AtomicBool::new(false),
         open: Arc::new(Open::new()),
-        parked: Mutex::new(Parked { slots: Vec::new(), free: Vec::new(), earliest: None }),
-        jobs: Mutex::new(Ring { turns: VecDeque::new(), is_armed: false }),
+        jobs: Mutex::new(Ring { turns: VecDeque::new(), is_armed: false, next_shard: 0 }),
         jobs_signal,
+        has_jobs: AtomicBool::new(false),
+        stuck: AtomicUsize::new(0),
         per_connection,
         h2s: Mutex::new(Vec::new()),
     });
@@ -389,7 +478,9 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
             Err(_) => break,
         }
         let mine = server.shared.clone();
-        spawned = thread::Builder::new().name(format!("keratine-worker-{}", i + 1)).spawn(move || work(&mine));
+        // Each shard gets its share of the workers, the first ones one more when they don't divide evenly.
+        let shard = i % shard_total;
+        spawned = thread::Builder::new().name(format!("keratine-worker-{}", i + 1)).spawn(move || work(&mine, shard));
     }
     match spawned {
         Ok(thread) => {
@@ -512,6 +603,12 @@ fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
     let mut resume_accepting: Option<Instant> = None;
     let mut last_sweep = Instant::now();
     let mut has_begun_stopping = false;
+    // The shard that the next connection goes to: they take turns.
+    let mut next_shard = 0usize;
+    // Each shard's `woken` at the last look, to tell a stuck shard.
+    let mut last_woken: Vec<u64> = shared.shards.iter().map(|shard| shard.woken.load(Ordering::SeqCst)).collect();
+    let mut is_any_held = false;
+    let mut last_look = Instant::now();
     while !shared.quitting.load(Ordering::SeqCst) {
         if !has_begun_stopping && shared.stopping.load(Ordering::SeqCst) {
             has_begun_stopping = true;
@@ -522,11 +619,14 @@ fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
         }
         let now = Instant::now();
         let mut wait = Duration::from_millis(LONGEST_WAIT_MILLIS);
-        if let Some(earliest) = shared.parked.lock().unwrap().earliest {
+        if let Some(earliest) = earliest(shared) {
             wait = wait.min(earliest.saturating_duration_since(now));
         }
         if let Some(resume) = resume_accepting {
             wait = wait.min(resume.saturating_duration_since(now));
+        }
+        if is_any_held {
+            wait = wait.min(Duration::from_millis(STUCK_LOOK_MILLIS));
         }
         if let Err(error) = shared.accepting.wait(&mut tokens, wait, false) {
             error!(shared.app.logs().server, "keratine: epoll_wait failed: {}", error);
@@ -535,7 +635,7 @@ fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
         }
         let mut has_failed = false;
         for (index, listening) in listeners.iter().enumerate() {
-            if tokens.contains(&listener_token(index)) && !accept_some(shared, config, listening) {
+            if tokens.contains(&listener_token(index)) && !accept_some(shared, config, listening, &mut next_shard) {
                 has_failed = true;
             }
         }
@@ -548,9 +648,15 @@ fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
             resume_accepting = None;
             listen_all(shared, &listeners, Interest::Always);
         }
-        let due = shared.parked.lock().unwrap().earliest.is_some_and(|earliest| earliest <= now);
-        if due {
-            expire(shared, now);
+        for shard in &shared.shards {
+            let due = shard.parked.lock().unwrap().earliest.is_some_and(|earliest| earliest <= now);
+            if due {
+                expire(shared, shard, now);
+            }
+        }
+        if now.saturating_duration_since(last_look) >= Duration::from_millis(STUCK_LOOK_MILLIS) {
+            last_look = now;
+            is_any_held = look_for_stuck(shared, &mut last_woken);
         }
         if now.saturating_duration_since(last_sweep) >= Duration::from_millis(SWEEP_MILLIS) {
             last_sweep = now;
@@ -565,13 +671,55 @@ fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
         }
     }
     // Quitting: the parked connections are dropped, which closes them; `stop` closes the HTTP/2 ones.
-    let waiting = {
-        let mut parked = shared.parked.lock().unwrap();
-        parked.free.clear();
-        parked.earliest = None;
-        mem::take(&mut parked.slots)
-    };
-    drop(waiting);
+    for shard in &shared.shards {
+        let waiting = {
+            let mut parked = shard.parked.lock().unwrap();
+            parked.free.clear();
+            parked.earliest = None;
+            mem::take(&mut parked.slots)
+        };
+        drop(waiting);
+    }
+}
+
+/// Marks each shard stuck whose workers are all out and none of whom has come back since the last look, and wakes a
+/// worker of the shard with the most waiting to help it; unmarks the others. Says whether any shard's workers are all
+/// out, so that the poller looks again soon.
+fn look_for_stuck(shared: &Shared, last_woken: &mut [u64]) -> bool {
+    let mut is_any_held = false;
+    for (index, shard) in shared.shards.iter().enumerate() {
+        let woken = shard.woken.load(Ordering::SeqCst);
+        let is_held = shard.idle.load(Ordering::SeqCst) == 0;
+        let Some(last) = last_woken.get_mut(index) else { continue };
+        let is_stuck = is_held && woken == *last && shared.shards.len() > 1;
+        *last = woken;
+        is_any_held |= is_held;
+        if shard.is_stuck.swap(is_stuck, Ordering::SeqCst) != is_stuck {
+            if is_stuck {
+                shared.stuck.fetch_add(1, Ordering::SeqCst);
+            } else {
+                shared.stuck.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        if is_stuck {
+            let helper = shared.shards.iter().filter(|other| !other.is_stuck.load(Ordering::SeqCst)).max_by_key(|other| other.idle.load(Ordering::SeqCst));
+            if let Some(helper) = helper.filter(|helper| helper.idle.load(Ordering::SeqCst) > 0) {
+                let _ = helper.waiting.change(helper.nudge.fd(), Interest::Once, NUDGE);
+            }
+        }
+    }
+    is_any_held
+}
+
+/// The earliest deadline of a parked connection, in any shard.
+fn earliest(shared: &Shared) -> Option<Instant> {
+    let mut earliest: Option<Instant> = None;
+    for shard in &shared.shards {
+        if let Some(deadline) = shard.parked.lock().unwrap().earliest {
+            earliest = Some(earliest.map_or(deadline, |earliest| earliest.min(deadline)));
+        }
+    }
+    earliest
 }
 
 /// When the server begins to stop: the HTTP/1.1 connections that wait for a request are closed, those whose request
@@ -579,8 +727,8 @@ fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
 /// arriving, and the streams that a connection has, go on.
 fn begin_stopping(shared: &Shared) {
     let mut idle = Vec::new();
-    {
-        let mut parked = shared.parked.lock().unwrap();
+    for shard in &shared.shards {
+        let mut parked = shard.parked.lock().unwrap();
         let mut freed = Vec::new();
         for (index, slot) in parked.slots.iter_mut().enumerate() {
             let Some(Waiting::Http1(conn)) = slot.conn.as_ref() else { continue };
@@ -610,7 +758,7 @@ fn listen_all(shared: &Shared, listeners: &[Listening], interest: Interest) {
 
 /// Accepts the connections that are waiting at one listener, up to a turn's worth; `false` if accept failed and
 /// should rest.
-fn accept_some(shared: &Shared, config: &ServerConfig, listening: &Listening) -> bool {
+fn accept_some(shared: &Shared, config: &ServerConfig, listening: &Listening, next_shard: &mut usize) -> bool {
     for _ in 0..ACCEPTS_PER_TURN {
         match listening.listener.accept() {
             Ok((stream, peer)) => {
@@ -637,7 +785,9 @@ fn accept_some(shared: &Shared, config: &ServerConfig, listening: &Listening) ->
                 let awaits_handshake = secure.is_some();
                 let tracked = Open::track(&shared.open, stream.as_raw_fd());
                 let link = Link::new(stream, secure);
-                let conn = Conn { tracked, link, peer, inbox: Inbox::new(), phase: Phase::Head, deadline, started, is_watched: false, opening, awaits_handshake };
+                let shard = *next_shard % shared.shards.len().max(1);
+                *next_shard = shard + 1;
+                let conn = Conn { tracked, link, peer, shard, inbox: Inbox::new(), phase: Phase::Head, deadline, started, is_watched: false, opening, awaits_handshake };
                 park(shared, conn);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
@@ -673,7 +823,12 @@ fn park_waiting(shared: &Shared, waiting: Waiting) {
 /// Parks a connection, or gives it back to be closed: once the server quits, any connection, since the poller has
 /// emptied the table, and once it stops, an HTTP/1.1 one that waits for a request, as the poller closed those it had.
 fn park_or_refuse(shared: &Shared, mut waiting: Waiting) -> Option<Waiting> {
-    let mut parked = shared.parked.lock().unwrap();
+    let shard_index = match &waiting {
+        Waiting::Http1(conn) => conn.shard,
+        Waiting::Http2(conn) => conn.shard(),
+    };
+    let Some(shard) = shared.shards.get(shard_index) else { return Some(waiting) };
+    let mut parked = shard.parked.lock().unwrap();
     // Under the lock, so that the poller's look at the table, which takes it too, and this can't miss each other.
     if shared.quitting.load(Ordering::SeqCst) {
         return Some(waiting);
@@ -693,10 +848,11 @@ fn park_or_refuse(shared: &Shared, mut waiting: Waiting) -> Option<Waiting> {
     };
     let index = match parked.free.pop() {
         Some(index) => index,
-        None => {
+        None if parked.slots.len() < MAX_SLOTS => {
             parked.slots.push(Slot { generation: 0, conn: None });
             parked.slots.len() - 1
         }
+        None => return Some(waiting),
     };
     let generation = match parked.slots.get_mut(index) {
         Some(slot) => {
@@ -705,9 +861,9 @@ fn park_or_refuse(shared: &Shared, mut waiting: Waiting) -> Option<Waiting> {
         }
         None => return Some(waiting),
     };
-    let token = (u64::from(generation) << 32) | index as u64;
+    let token = token(generation, shard_index, index);
     // The event is armed with the lock held, so no worker can take the connection before it is in its slot.
-    let armed = if is_watched { shared.waiting.change(fd, interest, token) } else { shared.waiting.add(fd, interest, token) };
+    let armed = if is_watched { shard.waiting.change(fd, interest, token) } else { shard.waiting.add(fd, interest, token) };
     if armed.is_err() {
         parked.free.push(index);
         return Some(waiting);
@@ -734,12 +890,13 @@ fn park_or_refuse(shared: &Shared, mut waiting: Waiting) -> Option<Waiting> {
     None
 }
 
-/// Takes the connection that `token` names out of the table, if it is still there.
+/// Takes the connection that `token` names out of its shard's table, if it is still there.
 fn unpark(shared: &Shared, token: u64) -> Option<Waiting> {
-    let index = (token & 0xffff_ffff) as usize;
+    let index = index_of(token);
     let generation = (token >> 32) as u32;
+    let shard = shared.shards.get(shard_of(token))?;
     let waiting = {
-        let mut parked = shared.parked.lock().unwrap();
+        let mut parked = shard.parked.lock().unwrap();
         let slot = parked.slots.get_mut(index)?;
         if slot.generation != generation {
             return None;
@@ -851,19 +1008,45 @@ fn next_job(shared: &Shared, ring: &mut Ring) -> Option<Job> {
     None
 }
 
-/// Arms the signal that wakes one worker, if a connection has a turn waiting and it isn't armed.
+/// Arms the signal that wakes one worker, if a connection has a turn waiting and it isn't armed, in each shard's set in
+/// turn; and says to the workers about to wait whether a turn waits, so that a turn whose shard's workers are all busy
+/// goes to the first worker anywhere that is free.
 fn arm_jobs(shared: &Shared, ring: &mut Ring) {
+    shared.has_jobs.store(!ring.turns.is_empty(), Ordering::SeqCst);
     if !ring.is_armed && !ring.turns.is_empty() {
-        ring.is_armed = shared.waiting.change(shared.jobs_signal.fd(), Interest::Once, JOBS).is_ok();
+        let at = ring.next_shard % shared.shards.len().max(1);
+        ring.next_shard = at + 1;
+        if let Some(shard) = shared.shards.get(at) {
+            ring.is_armed = shard.waiting.change(shared.jobs_signal.fd(), Interest::Once, JOBS).is_ok();
+        }
+    }
+}
+
+/// Takes the request whose turn it is, for a worker about to wait for sockets, if one waits; the signal stays as it
+/// is armed.
+fn take_waiting_job(shared: &Shared) -> Option<Job> {
+    if !shared.has_jobs.load(Ordering::SeqCst) {
+        return None;
+    }
+    let mut ring = shared.jobs.lock().unwrap();
+    let job = next_job(shared, &mut ring);
+    arm_jobs(shared, &mut ring);
+    job
+}
+
+/// Arms a parked HTTP/2 connection again, under `token`, in its shard's set.
+pub(crate) fn rearm(shared: &Shared, fd: RawFd, interest: Interest, token: u64) {
+    if let Some(shard) = shared.shards.get(shard_of(token)) {
+        let _ = shard.waiting.change(fd, interest, token);
     }
 }
 
 /// Closes the parked connections whose deadline has passed: a request that had begun gets a 408, and an idle
 /// connection is just closed.
-fn expire(shared: &Shared, now: Instant) {
+fn expire(shared: &Shared, shard: &Shard, now: Instant) {
     let mut late = Vec::new();
     {
-        let mut parked = shared.parked.lock().unwrap();
+        let mut parked = shard.parked.lock().unwrap();
         let mut earliest: Option<Instant> = None;
         let mut freed = Vec::new();
         for (index, slot) in parked.slots.iter_mut().enumerate() {
@@ -969,41 +1152,84 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
 /// Hands a connection that opened with HTTP/2's preface to `h2.rs`, with every byte it has read.
 fn begin_h2(shared: &Shared, mut conn: Conn) {
     let read = conn.inbox.take(conn.inbox.len()).unwrap_or_default();
-    let (h2_conn, events) = H2Conn::start(conn.tracked, conn.link, conn.peer, conn.is_watched, &read, shared.app.server_config());
+    let (h2_conn, events) = H2Conn::start(conn.tracked, conn.link, conn.peer, conn.shard, conn.is_watched, &read, shared.app.server_config());
     shared.h2s.lock().unwrap().push(h2_conn.clone());
     h2::begin(shared, h2_conn, events);
 }
 
 // ---- The workers
 
-fn work(shared: &Shared) {
+/// A worker of the shard at `shard`, which waits on that shard's set alone.
+fn work(shared: &Shared, shard: usize) {
     let config = shared.app.server_config();
+    let Some(mine) = shared.shards.get(shard) else { return };
     let mut tokens = Vec::new();
     // Workers go on while the server stops, for the requests in hand, until it quits.
     while !shared.quitting.load(Ordering::SeqCst) {
+        // A turn of an HTTP/2 connection that waits, whatever shard was woken for it, and then the sockets: one each
+        // time round, so that neither starves the other.
+        if let Some(job) = take_waiting_job(shared) {
+            h2::serve(shared, job);
+        }
+        if shared.stuck.load(Ordering::SeqCst) > 0 && !help(shared, config, shard, &mut tokens) {
+            return;
+        }
+        mine.idle.fetch_add(1, Ordering::SeqCst);
         // The quit signal wakes every worker, so the timeout only guards against a lost wakeup.
-        if let Err(error) = shared.waiting.wait(&mut tokens, Duration::from_secs(10), true) {
+        let waited = mine.waiting.wait(&mut tokens, Duration::from_secs(10), true);
+        mine.idle.fetch_sub(1, Ordering::SeqCst);
+        mine.woken.fetch_add(1, Ordering::SeqCst);
+        if let Err(error) = waited {
             error!(shared.app.logs().server, "keratine: epoll_wait failed: {}", error);
             thread::sleep(Duration::from_millis(50));
             continue;
         }
         for &token in &tokens {
-            if token == QUIT {
+            if !dispatch(shared, config, token) {
                 return;
-            }
-            if token == JOBS {
-                if let Some(job) = take_job(shared) {
-                    h2::serve(shared, job);
-                }
-                continue;
-            }
-            match unpark(shared, token) {
-                Some(Waiting::Http1(conn)) => read_and_advance(shared, config, conn),
-                Some(Waiting::Http2(conn)) => h2::ready(shared, conn),
-                None => {}
             }
         }
     }
+}
+
+/// Does what a token from a shard's set asks: `false` once the server quits.
+fn dispatch(shared: &Shared, config: &ServerConfig, token: u64) -> bool {
+    match token {
+        QUIT => return false,
+        JOBS => {
+            if let Some(job) = take_job(shared) {
+                h2::serve(shared, job);
+            }
+        }
+        // The nudge only woke the worker, which helps when it goes round.
+        NUDGE => {}
+        _ => match unpark(shared, token) {
+            Some(Waiting::Http1(conn)) => read_and_advance(shared, config, conn),
+            Some(Waiting::Http2(conn)) => h2::ready(shared, conn),
+            None => {}
+        },
+    }
+    true
+}
+
+/// Takes the events of the stuck shards, other than `own`, without waiting, while they stay stuck, up to
+/// `HELPS_PER_TURN`; `false` once the server quits.
+fn help(shared: &Shared, config: &ServerConfig, own: usize, tokens: &mut Vec<u64>) -> bool {
+    let mut helps = 0;
+    for (index, shard) in shared.shards.iter().enumerate() {
+        while index != own && helps < HELPS_PER_TURN && shard.is_stuck.load(Ordering::SeqCst) {
+            if shard.waiting.wait(tokens, Duration::ZERO, true).is_err() || tokens.is_empty() {
+                break;
+            }
+            helps += 1;
+            for &token in tokens.iter() {
+                if !dispatch(shared, config, token) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Serves a request that has arrived, and any whole one that the client sent after it, then parks the connection

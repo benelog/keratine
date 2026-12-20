@@ -9,7 +9,7 @@
 //! todo --port 9090
 //! todo --cert chain.pem --key key.pem      # HTTPS on 8443 too, with h2 by ALPN; --https-port moves it
 //! todo --otel http://localhost:4000        # traces to an OTLP/HTTP collector, such as Spider Sense
-//! todo --workers 4               # threads that run handlers; 32 by default
+//! todo --workers 4               # threads that run handlers; 4 a processor by default
 //! todo --log /var/log/todo.log   # the rolling log file; logs/todo.log by default
 //! TODO_LOG=debug,keratine=warn todo        # log levels, info by default
 //! ```

@@ -18,6 +18,8 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   It keeps connections alive in a pool for the next request to the same origin, and speaks HTTP/2 to a server that chooses `h2` by ALPN, with the requests of every thread sharing one connection as streams.
   A response gives its trailers over both protocols, where gRPC puts its status.
   `send_streaming` gives a body as an `io::Read` as it comes, as large as it likes or without end, while a reader that falls behind holds an HTTP/2 server at the stream's window.
+* **Threads only for requests in hand.**
+  A connection that waits for bytes holds no thread, and the workers that read and answer requests wait in shards, about one for each processor, each with its own `epoll` set, so the four workers for each processor that the server starts by default, for handlers that wait on a database, cost the other requests little.
 * **HTTP/2 behind a proxy.**
   With `ServerConfig::http2` on, the server also speaks HTTP/2 with prior knowledge on the same port, as Envoy, HAProxy, nginx's `grpc_pass` and gRPC clients without TLS do, and runs a connection's streams on as many workers as are free, up to all but a quarter of them, with the connections that have requests waiting taking turns; its limits answer Rapid Reset, CONTINUATION floods, HPACK bombs and settings floods.
 * **HTTPS, and HTTP/2 for browsers.**

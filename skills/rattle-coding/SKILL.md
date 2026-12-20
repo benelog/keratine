@@ -268,6 +268,9 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   The library can't start a process, and SIGTERM to the test's own process ends the runner, so `keratine-core/stop:stop_test` is `rules_shell`'s `sh_test` with the `rattle_binary` in `data` and its `$(rootpath)` in `args`, and talks to it over bash's `/dev/tcp`, with no client to install.
 - **`thread::Builder::name` names a thread to Rattle alone.**
   To split a server's CPU time by thread (#58), `/proc/PID/task/*/comm` of an `example-todo` whose threads are named `keratine-worker-N` and `kera-log` read the program's name, `todo_async`, for every thread, so a profile by thread name needs the threads to count their own time.
+- **Where `perf` isn't allowed, a lock's contention is counted with `try_lock`.**
+  To find what 64 workers shared (#59), on a machine whose `perf_event_paranoid` is 4, a scratch build took the table's `Mutex` with `try_lock` first, counted its failures and then called `lock`, timed how long the guard lived in a wrapper whose `Drop` adds `Instant::elapsed` to an `AtomicU64`, and timed each `epoll_wait`; `/proc/PID/task/*/status` summed over the threads gave the voluntary context switches.
+  `Mutex::try_lock` returns a `Result` in the dialect, as in Rust, and std's lock spins, then yields, then queues (`os/src/lock.rt` in the library), so one held across a system call was held 0.77 µs on average with 32 workers on 8 cores and 1.87 µs with 64.
 - **std's DNS steps can be called one at a time.**
   `std::net::dns::Resolver::of_system()` gives what `/etc/resolv.conf` says, and `std::net::dns::message::{Name, answer_to}` build a question and read an answer, so a probe of a few dozen lines in the dialect found the failing call above with no copy of std.
 - **A trait object from another crate, with `&mut self` methods, proved with no answer.**

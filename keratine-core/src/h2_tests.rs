@@ -557,6 +557,28 @@ fn connections_take_turns_for_the_workers() {
 }
 
 #[test]
+fn a_connection_s_streams_run_on_the_workers_of_every_shard() {
+    // Eight workers wait in two shards of four, and one connection may have six at once (#59): two of its streams run on
+    // the workers of the shard that it isn't in.
+    let server = h2_app(ServerConfig { workers: 8, ..ServerConfig::default() });
+    let mut client = H2Client::connect(server.port(), &[]);
+    let ids = [1, 3, 5, 7, 9, 11];
+    let started = Instant::now();
+    for id in ids {
+        client.get(id, "/slow");
+    }
+    let (answers, goaway) = client.answers(&ids);
+    let elapsed = started.elapsed();
+    assert_eq!(goaway, None);
+    for answer in &answers {
+        assert_eq!((answer.status.as_str(), answer.body.as_slice()), ("200", &b"slow"[..]));
+    }
+    // Six handlers of 300 ms each at once; on four workers, they would take 600 ms.
+    assert!(elapsed < Duration::from_millis(550), "took {:?}", elapsed);
+    server.stop();
+}
+
+#[test]
 fn a_connection_takes_all_but_a_quarter_of_the_workers() {
     use crate::server::per_connection;
     let limits: Vec<usize> = [1, 2, 3, 4, 8, 32].iter().map(|&workers| per_connection(workers)).collect();

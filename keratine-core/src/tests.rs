@@ -512,6 +512,98 @@ fn waiting_clients_hold_no_worker() {
     server.stop();
 }
 
+/// Reads one response from a kept-alive connection, by its `Content-Length`.
+fn read_response(stream: &mut TcpStream) -> String {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let text = String::from_utf8_lossy(&out).to_string();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let length = head.lines().find_map(|line| line.strip_prefix("Content-Length: ")).and_then(|value| value.parse::<usize>().ok());
+            if length.is_some_and(|length| body.len() >= length) {
+                return text;
+            }
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return text,
+            Ok(count) => out.extend_from_slice(&chunk[..count]),
+        }
+    }
+}
+
+#[test]
+fn a_shard_whose_workers_are_all_held_is_helped_by_the_others() {
+    // Eight workers wait in two shards of four, and the connections go to the shards in turn (#59); with one processor
+    // there is one shard, and nothing to show.
+    if std::thread::available_parallelism().map_or(1, |cores| cores.get()) < 2 {
+        return;
+    }
+    let server = slow_app(3000, ServerConfig { workers: 8, ..ServerConfig::default() });
+    let port = server.port();
+    let mut conns = Vec::new();
+    for index in 0..9 {
+        let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        conn.write_all(format!("GET /hello/{} HTTP/1.1\r\nHost: x\r\n\r\n", index).as_bytes()).unwrap();
+        let reply = read_response(&mut conn);
+        assert!(reply.ends_with(&format!("Hello, {}", index)), "{}", reply);
+        conns.push(conn);
+    }
+    // The first shard's four workers are each held by a handler of 3 seconds.
+    for index in [0, 2, 4, 6] {
+        conns[index].write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    // The ninth connection is in that shard too, and a worker of the other shard answers it.
+    let started = Instant::now();
+    conns[8].write_all(b"GET /hello/late HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let reply = read_response(&mut conns[8]);
+    let elapsed = started.elapsed();
+    assert!(reply.ends_with("Hello, late"), "{}", reply);
+    assert!(elapsed < Duration::from_secs(1), "took {:?}", elapsed);
+    for index in [0, 2, 4, 6] {
+        assert!(read_response(&mut conns[index]).ends_with("slow"));
+    }
+    drop(conns);
+    server.stop();
+}
+
+#[test]
+fn every_shard_times_out_and_stops_its_connections() {
+    // Sixteen workers wait in up to four shards, and eight connections go to them in turn (#59).
+    let mut app = hello_app();
+    app.config(ServerConfig { workers: 16, head_timeout: Duration::from_millis(300), ..ServerConfig::default() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let port = server.port();
+    let mut halves = Vec::new();
+    for _ in 0..8 {
+        let mut half = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        half.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        half.write_all(b"GET /hello/h HTTP/1.1\r\nHost: x\r\n").unwrap();
+        halves.push(half);
+    }
+    for half in &mut halves {
+        let mut out = Vec::new();
+        let _ = half.read_to_end(&mut out);
+        assert!(out.starts_with(b"HTTP/1.1 408 "), "{}", String::from_utf8_lossy(&out));
+    }
+    let mut kept = Vec::new();
+    for index in 0..8 {
+        let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        conn.write_all(format!("GET /hello/{} HTTP/1.1\r\nHost: x\r\n\r\n", index).as_bytes()).unwrap();
+        assert!(read_response(&mut conn).ends_with(&format!("Hello, {}", index)));
+        kept.push(conn);
+    }
+    // Stopping closes every shard's idle connections at once.
+    let stopped = server.stop();
+    assert!(stopped.took < Duration::from_secs(1), "took {:?}", stopped.took);
+    for conn in &mut kept {
+        let mut byte = [0u8; 1];
+        assert_eq!(conn.read(&mut byte).unwrap_or(1), 0);
+    }
+}
+
 #[test]
 fn observers_see_what_the_server_refuses() {
     let watcher = Watcher { seen: Arc::new(Mutex::new(Vec::new())) };

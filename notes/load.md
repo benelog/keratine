@@ -315,3 +315,76 @@ Every request got a 200, and with `Async` every one has its line in the file and
 The p50 of HTTP/1.1 was 0.27 ms written by the worker, 0.22 ms through `Async` and 0.19 to 0.20 ms with no request log, and the p99 was 7.3 to 8.3 ms in every run.
 Written by the worker, the request log cost about a quarter of the rate, as #58 measured; through `Async` it costs about an eighth.
 What is left is the copy of each record into each queue, and the writers' own work, two lines a request laid out and written at about 180,000 lines a second, on cores that the workers and the client already fill.
+
+## Workers past the core count, and shards (#59)
+
+Measured on 20 December 2026 on the same 8-core machine, shared with other sessions' builds, with `example-todo` built by `bazel build //example-todo:todo` (a dev build, not O3): before, at `8c36a96`, with one `epoll` set and one table for every worker, and after, with the shards of "Shards of workers, and how many (#59)" in `decisions/server.md`; nothing else differed.
+Each run started a new server with `--workers N`, its request log on and written to files through `Async`, and three todos, in a fresh SQLite file or in MySQL 8.4 in Docker on the loopback (`skills/live-check/scripts/servers.sh up mysql`, the table dropped before each run), with the default pool of 10 connections.
+The client was `keratine-core/bench:load` with `PATH 5 50 1`: 5 seconds over HTTP/1.1 on 50 kept-alive connections, then 5 over HTTP/2 with one stream on each.
+Before and after took turns at each count, and twice, the second time in the other order, from 19:30 to 19:41; the load average was 15 when the runs began, and between 20 and 55 during them, so a rate moves by a quarter or more from run to run, and the two runs in a cell are the two rounds.
+
+`GET /health`, HTTP/1.1:
+
+| Workers | Before | After |
+|---|---|---|
+| 8 | 185,780/s and 174,480/s; p99 1.62 and 1.81 ms | 192,369/s and 210,807/s; p99 1.68 and 1.62 ms |
+| 16 | 193,878/s and 136,682/s; p99 2.15 and 3.18 ms | 209,311/s and 203,023/s; p99 2.38 and 2.45 ms |
+| 32 | 207,951/s and 148,697/s; p99 1.78 and 2.90 ms | 243,731/s and 165,229/s; p99 1.06 and 2.58 ms |
+| 64 | 98,805/s and 72,455/s; p99 4.41 and 7.31 ms | 286,816/s and 192,802/s; p99 0.87 and 2.08 ms |
+| 128 | 98,595/s and 72,498/s; p99 4.76 and 7.46 ms | 223,715/s and 172,296/s; p99 1.63 and 2.14 ms |
+
+`GET /api/todos` on SQLite, HTTP/1.1:
+
+| Workers | Before | After |
+|---|---|---|
+| 8 | 110,088/s and 111,314/s; p99 2.32 and 2.30 ms | 126,505/s and 106,652/s; p99 2.04 and 2.77 ms |
+| 16 | 113,338/s and 106,379/s; p99 3.40 and 3.80 ms | 122,637/s and 115,778/s; p99 3.16 and 3.45 ms |
+| 32 | 141,663/s and 84,266/s; p99 5.34 and 9.67 ms | 124,826/s and 99,203/s; p99 3.69 and 4.38 ms |
+| 64 | 73,235/s and 56,804/s; p99 6.84 and 9.34 ms | 110,960/s and 101,627/s; p99 5.52 and 5.76 ms |
+| 128 | 77,612/s and 60,608/s; p99 5.78 and 7.86 ms | 101,690/s and 75,585/s; p99 6.72 and 9.05 ms |
+
+`GET /api/todos` on MySQL, whose handlers wait on the database, HTTP/1.1:
+
+| Workers | Before | After |
+|---|---|---|
+| 8 | 37,283/s and 29,768/s; p99 3.30 and 4.41 ms | 32,850/s and 32,824/s; p99 2.82 and 2.77 ms |
+| 16 | 30,692/s and 20,110/s; p99 3.85 and 6.55 ms | 35,234/s and 35,025/s; p99 2.87 and 3.12 ms |
+| 32 | 39,779/s and 28,442/s; p99 3.45 and 5.19 ms | 42,763/s and 27,368/s; p99 3.12 and 5.46 ms |
+| 64 | 35,142/s and 23,845/s; p99 6.23 and 10.77 ms | 26,419/s and 27,991/s; p99 8.38 and 6.50 ms |
+| 128 | 28,019/s and 25,146/s; p99 9.23 and 10.58 ms | 31,322/s and 30,096/s; p99 5.76 and 6.05 ms |
+
+Every one of the 55.4 million requests got a 200, HTTP/2's included, and no server logged an error.
+HTTP/2 with one stream went the same way: `/health` at 64 workers ran at 125,381/s and 96,051/s before and 153,555/s and 129,454/s after.
+
+Before, `/health` at 64 and 128 workers ran at half the rate of 32 or fewer, with a p99 two to four times as long; after, 64 and 128 workers answered as many as 32, or more, at every count.
+`/api/todos` on SQLite fell by a third or more past 32 workers before, and after stayed within the noise of 32 at 64, and a little under it at 128.
+On MySQL the rate is bounded by the pool's 10 connections and the round trips to Docker, so every count ran at 25,000 to 43,000/s before and after; the p99 at 128 workers fell from about 10 ms to about 6.
+
+Three more alternating runs of the build after, at 19:43, with the load average from 13 to 36, compared 32 and 64 workers on `/api/todos` alone: 169,231/s, 167,766/s and 148,262/s at 32 against 150,772/s, 124,581/s and 122,247/s at 64 on SQLite, and 47,973/s, 41,453/s and 46,058/s against 39,722/s, 36,748/s and 43,549/s on MySQL.
+So with the default pool, 64 workers answered up to a fifth fewer than 32 where every request takes a connection from the pool: 50 requests in hand wait for 10 connections, and with 64 workers all 50 can be in hand at once.
+A scratch build with the pool's size from an environment variable, not kept, ran the two in turn twice more at 19:50, with the load average from 14 to 47:
+
+| `GET /api/todos` | 32 workers, pool of 10 | 32 workers, pool of 64 | 64 workers, pool of 10 | 64 workers, pool of 64 |
+|---|---|---|---|---|
+| SQLite | 121,760/s and 138,306/s | 143,886/s and 125,205/s | 133,003/s and 116,269/s | 157,837/s and 123,846/s |
+| MySQL | 37,469/s and 34,050/s | 46,938/s and 41,614/s | 35,552/s and 33,801/s | 48,167/s and 41,609/s |
+
+With a pool as large as the workers, 64 workers answered as many as 32 on both databases, so what is left past the cores is the wait for the pool's connections, in `keratine-db`, not the server's.
+
+How the contention was found, with counters in a scratch build of each server, not kept, since `perf` isn't allowed on the machine (`perf_event_paranoid` is 4): each lock of a table was tried first with `try_lock`, and a failure counted, then taken; how long each was held was timed with `Instant`; and each worker's `epoll_wait` was timed, as a sleep when it took more than 20 µs.
+`/proc/PID/task/*/status` gave the voluntary context switches of the server's threads, over the 10 seconds of each run.
+`/health`, 50 connections, at a load average of 20 to 38, in turn, twice each:
+
+| | Before, 32 workers | Before, 64 workers | After, 32 workers | After, 64 workers |
+|---|---|---|---|---|
+| HTTP/1.1 | 186,055/s and 195,461/s | 84,131/s and 97,302/s | 199,454/s and 230,113/s | 225,443/s and 272,629/s |
+| Table locks that found it taken | 21% and 25% | 33% and 38% | 1.2% and 1.3% | 0.7% and 1.0% |
+| Time a table's lock was held, on average | 0.76 and 0.77 µs | 1.86 and 1.87 µs | 0.98 and 0.95 µs | 0.65 and 0.68 µs |
+| Waits on a set that slept | 1.1% and 1.0% | 45% and 47% | 16% and 16% | 37% and 39% |
+| Voluntary context switches | 370,850 and 400,079 | 1,699,891 and 1,915,867 | 530,776 and 595,162 | 1,122,895 and 1,400,661 |
+
+Earlier the same evening, at a load average of 9 to 21, the server before the change answered `/health` at 116,046/s with 40 workers, 96,009/s with 48 and 52,028/s with 56, against 50 connections; 64 workers answered 124,851/s against 100 connections and 48,953/s against 25, where 16 workers answered 113,477/s against 25; with the request log off, 16 workers answered 133,242/s and 132,439/s against 25 connections, and 64 answered 59,035/s and 55,664/s.
+So the fall came where the workers outnumbered the requests in hand, not where they passed the cores, and the request log had no part in it.
+
+The number of shards, with `KERATINE_SHARDS` read by a scratch build, not kept, at a load average of 21 to 69: at 64 workers, one shard answered `/health` at 91,476/s, two at 129,602/s, four at 194,219/s and eight at 222,632/s; at 128 workers, eight at 198,948/s and 205,641/s, sixteen at 221,367/s and thirty-two at 220,314/s.
+So one shard for each processor, the default, takes nearly all of the gain.

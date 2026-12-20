@@ -29,7 +29,7 @@ use kera_h2::{ErrorCode, Event, Field, RequestHead, ServerConnection};
 use crate::date::http_date_now;
 use crate::poll::Interest;
 use crate::secure::{Arrived, Link};
-use crate::server::{job_done, park_h2, queue_jobs, take_turn, Shared, Tracked, READS_PER_TURN};
+use crate::server::{job_done, park_h2, queue_jobs, rearm as rearm_in, take_turn, Shared, Tracked, READS_PER_TURN};
 use crate::{Method, Refused, Request, Response, ServerConfig, Status};
 
 /// How long a connection that has sent its GOAWAY keeps reading, and dropping, what the client still sends, so that
@@ -44,6 +44,8 @@ pub(crate) struct H2Conn {
     /// Whether it came over a secure layer, for `Request::is_secure`.
     is_secure: bool,
     fd: RawFd,
+    /// The server's shard that it is parked in, the one its HTTP/1.1 beginning was (#59).
+    shard: usize,
     /// Set once the socket is shut, so that the server's list can let it go without its lock.
     is_closed: AtomicBool,
     state: Mutex<State>,
@@ -111,6 +113,7 @@ impl H2Conn {
         tracked: Tracked,
         link: Link,
         peer: SocketAddr,
+        shard: usize,
         is_watched: bool,
         read: &[u8],
         config: &ServerConfig,
@@ -138,6 +141,7 @@ impl H2Conn {
             peer: peer.to_string(),
             is_secure,
             fd,
+            shard,
             is_closed: AtomicBool::new(state.is_closed),
             state: Mutex::new(state),
             queue: Mutex::new(queue),
@@ -151,6 +155,10 @@ impl H2Conn {
 
     pub(crate) fn fd(&self) -> RawFd {
         self.fd
+    }
+
+    pub(crate) fn shard(&self) -> usize {
+        self.shard
     }
 
     /// What the connection waits for, as it is parked, and whether it is to be parked at all; `None` once it has
@@ -272,7 +280,7 @@ fn settle(state: &mut State, now: Instant) {
 fn rearm(shared: &Shared, conn: &H2Conn, state: &State) {
     if let Some(token) = state.token {
         if !state.is_closed {
-            let _ = shared.waiting.change(conn.fd, interest_of(state), token);
+            rearm_in(shared, conn.fd, interest_of(state), token);
         }
     }
 }
