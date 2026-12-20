@@ -317,6 +317,7 @@ Every crate builds, and every test passes, with the compiler bootstrapped from R
 | What | Verdict |
 |---|---|
 | `kera-json`, `kera-log`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-x509`, `kera-tls`, `kera-wipe`, `kera-otlp`, `kera-template` and its compiler, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-sqlite`, `keratine-otel`, `keratine-test` | Proved memory safe, every module, with their tests |
+| `third_party/rustcrypto-sha2` and `third_party/cfg-if`, RustCrypto's SHA-2 compression ported to weigh against `kera-sha` (#24), which nothing else uses | Proved memory safe, with their tests |
 | `keratine-mysql`'s, `keratine-postgres`'s, `kera-tls`'s and `keratine-client`'s `live_check` | Executables with an unconditional verdict |
 | `example-todo`, and `keratine-sqlite`'s tests | An executable with a verdict that assumes `keratine_sqlite`'s C functions as axioms |
 

@@ -1,0 +1,43 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+# RustCrypto's sha2 0.11.3, its portable backend unchanged, compiled as the Rust dialect to weigh a port against
+# kera-sha (#24). Nothing else depends on it; notes/decisions.md ("Porting RustCrypto and rustls") says what was found.
+rattle_library(
+    name = "rustcrypto_sha2",
+    test_deps = ["//kera-sha:kera_sha"],
+    deps = [
+        "//third_party/cfg-if:cfg_if",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "rustcrypto_sha2_test",
+    size = "small",
+    crate = ":rustcrypto_sha2",
+)
+
+# `bazel run //third_party/rustcrypto-sha2:bench` compares the speed of the two, built as the test harnesses are;
+# `bench_o3` is the same with every optimization.
+rattle_binary(
+    name = "bench",
+    root = "bench/main.rs",
+    srcs = ["bench/main.rs"],
+    deps = [
+        ":rustcrypto_sha2",
+        "//kera-sha:kera_sha",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_binary(
+    name = "bench_o3",
+    o3 = True,
+    root = "bench/main.rs",
+    srcs = ["bench/main.rs"],
+    deps = [
+        ":rustcrypto_sha2",
+        "//kera-sha:kera_sha",
+        "@rattle//library/std",
+    ],
+)

@@ -9,7 +9,8 @@
 # a difference after a compiler change or an edit is what has to be read again. tools/README.md says more.
 set -eu
 cd "$(dirname "$0")/.."
-bazel build //kera-sha:kera_sha_test //kera-aead:kera_aead_test //kera-ecc:kera_ecc_test //kera-tls:kera_tls_test >&2
+bazel build //kera-sha:kera_sha_test //kera-aead:kera_aead_test //kera-ecc:kera_ecc_test //kera-tls:kera_tls_test \
+    //third_party/rustcrypto-sha2:rustcrypto_sha2_test >&2
 bin=$(bazel info bazel-bin 2>/dev/null)
 list() {
     python3 tools/branches.py "$@"
@@ -44,3 +45,11 @@ list "$bin/kera-tls/kera_tls_test_harness" \
     '^kera_tls::schedule::' \
     '^kera_tls::cipher::impl-Protection::' \
     '^kera_tls::handshake::impl-Client-a::(shared_secret|key_exchange)$'
+
+# RustCrypto's sha2, its portable backend as ported for #24 (notes/decisions.md, "Porting RustCrypto and rustls"), and
+# the hashers around it.
+list "$bin/third_party/rustcrypto-sha2/rustcrypto_sha2_test_harness" \
+    '^rustcrypto_sha2::sha(256|512)::soft::' \
+    '^rustcrypto_sha2::sha(256|512)::compress$' \
+    '^rustcrypto_sha2::(compress256|compress512)$' \
+    '^rustcrypto_sha2::impl-Sha(256|384|512)::'

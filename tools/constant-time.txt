@@ -715,6 +715,12 @@
   call   +0x0d4: call <kera_sha::blocks::impl-Blocks::update>
   call   +0x17c: call <kera_sha::hmac::impl-HmacSha256::finish>
   -- 1 jumps, 3 calls, 0 indexed accesses, 0 divisions
+== kera_sha::hmac::hmac_sha256  (399 bytes, 62 instructions)
+  jump   +0x00a: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x021: call <kera_sha::hmac::impl-HmacSha256::new>
+  call   +0x0d4: call <kera_sha::blocks::impl-Blocks::update>
+  call   +0x17c: call <kera_sha::hmac::impl-HmacSha256::finish>
+  -- 1 jumps, 3 calls, 0 indexed accesses, 0 divisions
 == kera_sha::hkdf::hkdf_sha384_extract  (133 bytes, 25 instructions)
   jump   +0x00a: jl <_overflow>  (out, after cmp %r15,%rsp)
   call   +0x021: call <kera_sha::hmac::impl-HmacSha384::new>
@@ -723,12 +729,6 @@
   call   +0x065: call <rattle_copy>
   call   +0x072: call <kera_sha::hmac::impl-HmacSha384::finish>
   -- 1 jumps, 5 calls, 0 indexed accesses, 0 divisions
-== kera_sha::hmac::hmac_sha256  (399 bytes, 62 instructions)
-  jump   +0x00a: jl <_overflow>  (out, after cmp %r15,%rsp)
-  call   +0x021: call <kera_sha::hmac::impl-HmacSha256::new>
-  call   +0x0d4: call <kera_sha::blocks::impl-Blocks::update>
-  call   +0x17c: call <kera_sha::hmac::impl-HmacSha256::finish>
-  -- 1 jumps, 3 calls, 0 indexed accesses, 0 divisions
 
 == kera_aead::aes::impl-Aes::new_256  (285 bytes, 44 instructions)
   jump   +0x00a: jl <_overflow>  (out, after cmp %r15,%rsp)
@@ -1863,33 +1863,33 @@
   jump   +0x138: jne +0x1a3  (forward, after test %ecx,%ecx)
   call   +0x1cb: call <rattle_fill>
   -- 2 jumps, 4 calls, 0 indexed accesses, 0 divisions
-== kera_ecc::p256_ecdh::multiply  (1520 bytes, 268 instructions)
+== kera_ecc::p256_ecdh::multiply  (1530 bytes, 270 instructions)
   jump   +0x00e: jl <_overflow>  (out, after cmp %r15,%rsp)
   call   +0x020: call <kera_ecc::p256_ecdh::scalar>
   jump   +0x02b: jne +0x43  (forward, after test %r10b,%r10b)
-  call   +0x0a2: call <kera_ecc::montgomery::impl-Modulus::new>
-  call   +0x0ff: call <kera_ecc::montgomery::impl-Modulus::mul>
-  call   +0x181: call <kera_ecc::montgomery::impl-Modulus::mul>
-  call   +0x1ad: call <kera_ecc::montgomery::from_be_bytes>
-  call   +0x1e7: call <kera_ecc::montgomery::impl-Modulus::mul>
-  call   +0x204: call <kera_ecc::montgomery::from_be_bytes>
-  call   +0x23e: call <kera_ecc::montgomery::impl-Modulus::mul>
-  call   +0x2fe: call <kera_ecc::p256_ecdh::ladder>
-  call   +0x36d: call <kera_wipe::wipe_u64>
-  call   +0x382: call <kera_ecc::p256_ecdh::invert>
-  call   +0x3ba: call <kera_ecc::p256_ecdh::mul>
-  call   +0x3f1: call <kera_ecc::p256_ecdh::mul>
-  call   +0x429: call <kera_ecc::p256_ecdh::mul>
-  call   +0x460: call <kera_ecc::p256_ecdh::mul>
-  jump   +0x4b4: jne +0x4c9  (forward, after test %rcx,%rcx)
-  call   +0x4d1: call <kera_ecc::montgomery::to_be_bytes>
-  call   +0x4f1: call <kera_ecc::montgomery::to_be_bytes>
+  call   +0x0a2: call <kera_ecc::montgomery::impl-Modulus-L::new>
+  call   +0x0ff: call <kera_ecc::montgomery::impl-Modulus-L::mul>
+  call   +0x181: call <kera_ecc::montgomery::impl-Modulus-L::mul>
+  call   +0x1b2: call <kera_ecc::montgomery::from_be_slice>
+  call   +0x1ec: call <kera_ecc::montgomery::impl-Modulus-L::mul>
+  call   +0x20e: call <kera_ecc::montgomery::from_be_slice>
+  call   +0x248: call <kera_ecc::montgomery::impl-Modulus-L::mul>
+  call   +0x308: call <kera_ecc::p256_ecdh::ladder>
+  call   +0x377: call <kera_wipe::wipe_u64>
+  call   +0x38c: call <kera_ecc::p256_ecdh::invert>
+  call   +0x3c4: call <kera_ecc::p256_ecdh::mul>
+  call   +0x3fb: call <kera_ecc::p256_ecdh::mul>
+  call   +0x433: call <kera_ecc::p256_ecdh::mul>
+  call   +0x46a: call <kera_ecc::p256_ecdh::mul>
+  jump   +0x4be: jne +0x4d3  (forward, after test %rcx,%rcx)
+  call   +0x4db: call <kera_ecc::montgomery::to_be_bytes>
+  call   +0x4fb: call <kera_ecc::montgomery::to_be_bytes>
   -- 3 jumps, 17 calls, 0 indexed accesses, 0 divisions
-== kera_ecc::p256_ecdh::scalar  (201 bytes, 46 instructions)
+== kera_ecc::p256_ecdh::scalar  (206 bytes, 47 instructions)
   jump   +0x007: jl <_overflow>  (out, after cmp %r15,%rsp)
-  call   +0x00d: call <kera_ecc::montgomery::from_be_bytes>
-  call   +0x070: call <kera_ecc::p256_ecdh::subtract_limbs>
-  jump   +0x0a3: je +0xaf  (forward, after cmp $0x1,%rdx)
+  call   +0x012: call <kera_ecc::montgomery::from_be_slice>
+  call   +0x075: call <kera_ecc::p256_ecdh::subtract_limbs>
+  jump   +0x0a8: je +0xb4  (forward, after cmp $0x1,%rdx)
   -- 2 jumps, 2 calls, 0 indexed accesses, 0 divisions
 == kera_ecc::p256_ecdh::subtract_limbs  (174 bytes, 53 instructions)
   -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
@@ -2408,4 +2408,622 @@
   call   +0x849: call <kera_wipe::wipe>
   call   +0x853: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
   -- 12 jumps, 53 calls, 0 indexed accesses, 0 divisions
+
+== rustcrypto_sha2::impl-Sha256::update  (913 bytes, 206 instructions)
+  jump   +0x00d: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x030: jbe +0x18a  (forward, after test %r8,%r8)
+  jump   +0x03e: ja +0x1e1  (forward, after cmp $0x40,%r8)
+  jump   +0x068: ja +0x212  (forward, after cmp %rbp,%r10)
+  jump   +0x074: ja +0x245  (forward, after cmp %r10,%r9)
+  jump   +0x07e: ja +0x245  (forward, after cmp $0x40,%r10)
+  jump   +0x08e: ja +0x285  (forward, after cmp %rdx,%r8)
+  jump   +0x097: jne +0x2c5  (forward, after cmp %r8,%r10)
+  jump   +0x0a0: jbe +0xd3  (forward, after test %r8,%r8)
+  call   +0x0bb: call <rattle_copy>
+  jump   +0x0e1: ja +0x305  (forward, after cmp %r10,%r9)
+  jump   +0x0f1: ja +0x338  (forward, after cmp %rdx,%r8)
+  jump   +0x10e: jae +0x11b  (forward, after cmp $0x40,%rdx)
+  call   +0x178: call <rustcrypto_sha2::sha256::soft::unroll::compress>
+  call   +0x1b0: call <rustcrypto_sha2::sha256::soft::unroll::compress>
+  jump   +0x1b9: ja +0x36a  (forward, after cmp $0x40,%rbp)
+  jump   +0x1c2: jbe +0x1d2  (forward, after test %rbp,%rbp)
+  call   +0x1cd: call <rattle_copy>
+  call   +0x1fa: call <core::panicking::failed_operator_at>
+  call   +0x228: call <core::panicking::failed_operator_at>
+  call   +0x268: call <core::panicking::abort>
+  call   +0x2a8: call <core::panicking::abort>
+  call   +0x2e8: call <core::panicking::abort>
+  call   +0x31b: call <core::panicking::failed_operator_at>
+  call   +0x35b: call <core::panicking::abort>
+  call   +0x387: call <core::panicking::abort>
+  -- 14 jumps, 12 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::compress  (77 bytes, 28 instructions)
+  jump   +0x00d: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x024: jae +0x42  (forward, after cmp %rbp,%rcx)
+  call   +0x035: call <rustcrypto_sha2::sha256::soft::unroll::compress_block>
+  jump   +0x040: jb +0x26  (back, after cmp %rbp,%rcx)
+  -- 3 jumps, 1 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::compress_block  (6051 bytes, 1400 instructions)
+  jump   +0x010: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x1312: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x1327: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x133c: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x1351: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x1366: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x137b: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x1390: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x13a5: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x13ba: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x13cf: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x13e4: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x13f9: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x140e: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x1423: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x1438: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x144d: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x1462: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x1477: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x148c: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x14a1: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x14b6: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x14cb: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x14e0: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x14f5: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x150a: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x151f: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x1534: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x1549: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x155e: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x1573: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x1588: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x159d: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x15b2: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x15c7: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x15dc: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x15f1: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x1606: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x161b: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x1630: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x1645: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x165a: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x166f: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x1684: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x1699: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x16ae: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x16c3: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x16d8: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  call   +0x16ed: call <rustcrypto_sha2::sha256::soft::unroll::schedule_round>
+  -- 1 jumps, 48 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (292 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (294 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (293 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (294 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (294 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (294 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (294 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (293 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (294 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (294 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (294 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (294 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (294 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (294 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (294 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (293 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (295 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (296 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (296 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (296 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (295 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (296 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (296 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (297 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha256::soft::unroll::schedule_round  (296 bytes, 95 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::impl-Sha256::finish  (1963 bytes, 359 instructions)
+  jump   +0x00c: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x062: jae +0x53d  (forward, after cmp $0x40,%rdx)
+  index  +0x068: movb $0x80,0x10(%rsp,%rdx,1)
+  jump   +0x076: ja +0x55c  (forward, after cmp $0xfffffffffffffffe,%rdx)
+  jump   +0x084: ja +0x57d  (forward, after cmp $0x40,%rdx)
+  jump   +0x0a0: je +0xaf  (forward, after test %rdx,%rdx)
+  jump   +0x0b8: jb +0x18d  (forward, after cmp $0x38,%rdx)
+  call   +0x13c: call <rustcrypto_sha2::sha256::soft::unroll::compress>
+  call   +0x20f: call <rustcrypto_sha2::sha256::soft::unroll::compress>
+  jump   +0x255: jne +0x5ab  (forward, after test %rdi,%rdi)
+  jump   +0x26c: jne +0x5cb  (forward, after test %rdi,%rdi)
+  call   +0x294: call <rattle_copy>
+  jump   +0x2aa: jne +0x5eb  (forward, after test %rdx,%rdx)
+  jump   +0x2c1: jne +0x60b  (forward, after test %rdx,%rdx)
+  call   +0x2e9: call <rattle_copy>
+  jump   +0x302: jne +0x62b  (forward, after test %rcx,%rcx)
+  jump   +0x31c: jne +0x64b  (forward, after test %rcx,%rcx)
+  call   +0x344: call <rattle_copy>
+  jump   +0x35d: jne +0x66b  (forward, after test %rcx,%rcx)
+  jump   +0x377: jne +0x68b  (forward, after test %rcx,%rcx)
+  call   +0x39f: call <rattle_copy>
+  jump   +0x3b8: jne +0x6ab  (forward, after test %rcx,%rcx)
+  jump   +0x3d2: jne +0x6cb  (forward, after test %rcx,%rcx)
+  call   +0x3fa: call <rattle_copy>
+  jump   +0x413: jne +0x6eb  (forward, after test %rcx,%rcx)
+  jump   +0x42d: jne +0x70b  (forward, after test %rcx,%rcx)
+  call   +0x455: call <rattle_copy>
+  jump   +0x46e: jne +0x72b  (forward, after test %rcx,%rcx)
+  jump   +0x488: jne +0x74b  (forward, after test %rcx,%rcx)
+  call   +0x4b0: call <rattle_copy>
+  jump   +0x4c9: jne +0x76b  (forward, after test %rcx,%rcx)
+  jump   +0x4e3: jne +0x78b  (forward, after test %rcx,%rcx)
+  call   +0x50b: call <rattle_copy>
+  call   +0x54e: call <core::slice::out_of_bounds>
+  call   +0x56f: call <core::panicking::failed_operator_at>
+  call   +0x59d: call <core::panicking::abort>
+  call   +0x5c1: call <core::panicking::failed_operator_at>
+  call   +0x5e1: call <core::panicking::failed_operator_at>
+  call   +0x601: call <core::panicking::failed_operator_at>
+  call   +0x621: call <core::panicking::failed_operator_at>
+  call   +0x641: call <core::panicking::failed_operator_at>
+  call   +0x661: call <core::panicking::failed_operator_at>
+  call   +0x681: call <core::panicking::failed_operator_at>
+  call   +0x6a1: call <core::panicking::failed_operator_at>
+  call   +0x6c1: call <core::panicking::failed_operator_at>
+  call   +0x6e1: call <core::panicking::failed_operator_at>
+  call   +0x701: call <core::panicking::failed_operator_at>
+  call   +0x721: call <core::panicking::failed_operator_at>
+  call   +0x741: call <core::panicking::failed_operator_at>
+  call   +0x761: call <core::panicking::failed_operator_at>
+  call   +0x781: call <core::panicking::failed_operator_at>
+  call   +0x7a1: call <core::panicking::failed_operator_at>
+  -- 22 jumps, 29 calls, 1 indexed accesses, 0 divisions
+== rustcrypto_sha2::impl-Sha512::update  (1017 bytes, 212 instructions)
+  jump   +0x00e: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x038: jbe +0x1cc  (forward, after test %r8,%r8)
+  jump   +0x04c: ja +0x226  (forward, after cmp $0x80,%r8)
+  jump   +0x07c: ja +0x25c  (forward, after cmp %rbp,%r10)
+  jump   +0x088: ja +0x294  (forward, after cmp %r10,%r9)
+  jump   +0x095: ja +0x294  (forward, after cmp $0x80,%r10)
+  jump   +0x0a5: ja +0x2d9  (forward, after cmp %rdx,%r8)
+  jump   +0x0ae: jne +0x31e  (forward, after cmp %r8,%r10)
+  jump   +0x0b7: jbe +0xf4  (forward, after test %r8,%r8)
+  call   +0x0d7: call <rattle_copy>
+  jump   +0x105: ja +0x363  (forward, after cmp %r10,%r9)
+  jump   +0x118: ja +0x39b  (forward, after cmp %rdx,%r8)
+  jump   +0x136: jae +0x144  (forward, after cmp $0x80,%rdx)
+  call   +0x1b2: call <rustcrypto_sha2::sha512::soft::unroll::compress>
+  call   +0x1ee: call <rustcrypto_sha2::sha512::soft::unroll::compress>
+  jump   +0x1fa: ja +0x3d2  (forward, after cmp $0x80,%rbp)
+  jump   +0x203: jbe +0x213  (forward, after test %rbp,%rbp)
+  call   +0x20e: call <rattle_copy>
+  call   +0x23f: call <core::panicking::failed_operator_at>
+  call   +0x272: call <core::panicking::failed_operator_at>
+  call   +0x2b7: call <core::panicking::abort>
+  call   +0x2fc: call <core::panicking::abort>
+  call   +0x341: call <core::panicking::abort>
+  call   +0x379: call <core::panicking::failed_operator_at>
+  call   +0x3be: call <core::panicking::abort>
+  call   +0x3ef: call <core::panicking::abort>
+  -- 14 jumps, 12 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::compress  (77 bytes, 28 instructions)
+  jump   +0x00d: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x024: jae +0x42  (forward, after cmp %rbp,%rcx)
+  call   +0x035: call <rustcrypto_sha2::sha512::soft::unroll::compress_block>
+  jump   +0x040: jb +0x26  (back, after cmp %rbp,%rcx)
+  -- 3 jumps, 1 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::compress_block  (1421 bytes, 321 instructions)
+  jump   +0x00e: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x06d: call <rattle_fill>
+  call   +0x07e: call <rustcrypto_sha2::sha512::soft::unroll::load_round>
+  call   +0x08f: call <rustcrypto_sha2::sha512::soft::unroll::load_round>
+  call   +0x0a0: call <rustcrypto_sha2::sha512::soft::unroll::load_round>
+  call   +0x0b1: call <rustcrypto_sha2::sha512::soft::unroll::load_round>
+  call   +0x0c2: call <rustcrypto_sha2::sha512::soft::unroll::load_round>
+  call   +0x0d3: call <rustcrypto_sha2::sha512::soft::unroll::load_round>
+  call   +0x0e4: call <rustcrypto_sha2::sha512::soft::unroll::load_round>
+  call   +0x0f5: call <rustcrypto_sha2::sha512::soft::unroll::load_round>
+  call   +0x106: call <rustcrypto_sha2::sha512::soft::unroll::load_round>
+  call   +0x117: call <rustcrypto_sha2::sha512::soft::unroll::load_round>
+  call   +0x128: call <rustcrypto_sha2::sha512::soft::unroll::load_round>
+  call   +0x139: call <rustcrypto_sha2::sha512::soft::unroll::load_round>
+  call   +0x14a: call <rustcrypto_sha2::sha512::soft::unroll::load_round>
+  call   +0x15b: call <rustcrypto_sha2::sha512::soft::unroll::load_round>
+  call   +0x16c: call <rustcrypto_sha2::sha512::soft::unroll::load_round>
+  call   +0x17d: call <rustcrypto_sha2::sha512::soft::unroll::load_round>
+  call   +0x18b: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x199: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x1a7: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x1b5: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x1c3: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x1d1: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x1df: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x1ed: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x1fb: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x209: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x217: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x225: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x233: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x241: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x24f: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x25d: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x26b: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x279: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x287: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x295: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x2a3: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x2b1: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x2bf: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x2cd: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x2db: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x2e9: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x2f7: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x305: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x313: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x321: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x32f: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x33d: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x34b: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x359: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x367: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x375: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x383: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x391: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x39f: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x3ad: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x3bb: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x3c9: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x3d7: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x3e5: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x3f3: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x401: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x40f: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x41d: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x42b: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x439: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x447: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x455: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x463: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x471: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x47f: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x48d: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x49b: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x4a9: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x4b7: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x4c5: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x4d3: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x4e1: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x4ef: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  call   +0x4fd: call <rustcrypto_sha2::sha512::soft::unroll::schedule_round>
+  -- 1 jumps, 81 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::load_round  (240 bytes, 73 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::load_round  (243 bytes, 73 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::load_round  (243 bytes, 73 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::load_round  (243 bytes, 73 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::load_round  (243 bytes, 73 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::load_round  (243 bytes, 73 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::load_round  (243 bytes, 73 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::load_round  (243 bytes, 73 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::load_round  (243 bytes, 73 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::load_round  (243 bytes, 73 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::load_round  (243 bytes, 73 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::load_round  (243 bytes, 73 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::load_round  (243 bytes, 73 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::load_round  (243 bytes, 73 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::load_round  (243 bytes, 73 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::load_round  (243 bytes, 73 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (310 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (311 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (311 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (311 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (310 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (311 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (311 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (311 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (310 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (311 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (311 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (311 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (310 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (311 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (311 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (312 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::sha512::soft::unroll::schedule_round  (311 bytes, 92 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::impl-Sha384::finish  (1063 bytes, 204 instructions)
+  jump   +0x00a: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x015: call <rustcrypto_sha2::impl-Sha512::finish_state>
+  jump   +0x09a: jne +0x2a7  (forward, after test %rdx,%rdx)
+  jump   +0x0ae: jne +0x2c7  (forward, after test %rdx,%rdx)
+  call   +0x0cb: call <rattle_copy>
+  jump   +0x0e4: jne +0x2e7  (forward, after test %rcx,%rcx)
+  jump   +0x0fe: jne +0x307  (forward, after test %rcx,%rcx)
+  call   +0x11f: call <rattle_copy>
+  jump   +0x138: jne +0x327  (forward, after test %rcx,%rcx)
+  jump   +0x152: jne +0x347  (forward, after test %rcx,%rcx)
+  call   +0x174: call <rattle_copy>
+  jump   +0x18d: jne +0x367  (forward, after test %rcx,%rcx)
+  jump   +0x1a7: jne +0x387  (forward, after test %rcx,%rcx)
+  call   +0x1c9: call <rattle_copy>
+  jump   +0x1e2: jne +0x3a7  (forward, after test %rcx,%rcx)
+  jump   +0x1fc: jne +0x3c7  (forward, after test %rcx,%rcx)
+  call   +0x21e: call <rattle_copy>
+  jump   +0x237: jne +0x3e7  (forward, after test %rcx,%rcx)
+  jump   +0x251: jne +0x407  (forward, after test %rcx,%rcx)
+  call   +0x273: call <rattle_copy>
+  call   +0x2bd: call <core::panicking::failed_operator_at>
+  call   +0x2dd: call <core::panicking::failed_operator_at>
+  call   +0x2fd: call <core::panicking::failed_operator_at>
+  call   +0x31d: call <core::panicking::failed_operator_at>
+  call   +0x33d: call <core::panicking::failed_operator_at>
+  call   +0x35d: call <core::panicking::failed_operator_at>
+  call   +0x37d: call <core::panicking::failed_operator_at>
+  call   +0x39d: call <core::panicking::failed_operator_at>
+  call   +0x3bd: call <core::panicking::failed_operator_at>
+  call   +0x3dd: call <core::panicking::failed_operator_at>
+  call   +0x3fd: call <core::panicking::failed_operator_at>
+  call   +0x41d: call <core::panicking::failed_operator_at>
+  -- 13 jumps, 19 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::impl-Sha512::finish_state  (1041 bytes, 182 instructions)
+  jump   +0x00c: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x0e7: jae +0x38e  (forward, after cmp $0x80,%rsi)
+  index  +0x0ed: movb $0x80,0x10(%rsp,%rsi,1)
+  jump   +0x0fe: ja +0x3b2  (forward, after cmp $0xfffffffffffffffe,%rsi)
+  jump   +0x10f: ja +0x3db  (forward, after cmp $0x80,%rsi)
+  jump   +0x12b: je +0x13b  (forward, after test %rsi,%rsi)
+  jump   +0x147: jb +0x275  (forward, after cmp $0x70,%rsi)
+  call   +0x1d6: call <rustcrypto_sha2::sha512::soft::unroll::compress>
+  call   +0x1fc: call <rattle_fill>
+  call   +0x281: call <core::num::wide::impl-u128::to_le_bytes>
+  call   +0x320: call <rustcrypto_sha2::sha512::soft::unroll::compress>
+  call   +0x39f: call <core::slice::out_of_bounds>
+  call   +0x3c8: call <core::panicking::failed_operator_at>
+  call   +0x3fe: call <core::panicking::abort>
+  -- 6 jumps, 7 calls, 1 indexed accesses, 0 divisions
+== rustcrypto_sha2::impl-Sha512::finish  (1507 bytes, 280 instructions)
+  jump   +0x00c: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x01d: call <rustcrypto_sha2::impl-Sha512::finish_state>
+  jump   +0x0da: jne +0x3e3  (forward, after test %rdx,%rdx)
+  jump   +0x0ee: jne +0x403  (forward, after test %rdx,%rdx)
+  call   +0x111: call <rattle_copy>
+  jump   +0x12a: jne +0x423  (forward, after test %rcx,%rcx)
+  jump   +0x144: jne +0x443  (forward, after test %rcx,%rcx)
+  call   +0x16b: call <rattle_copy>
+  jump   +0x184: jne +0x463  (forward, after test %rcx,%rcx)
+  jump   +0x19e: jne +0x483  (forward, after test %rcx,%rcx)
+  call   +0x1c6: call <rattle_copy>
+  jump   +0x1df: jne +0x4a3  (forward, after test %rcx,%rcx)
+  jump   +0x1f9: jne +0x4c3  (forward, after test %rcx,%rcx)
+  call   +0x221: call <rattle_copy>
+  jump   +0x23a: jne +0x4e3  (forward, after test %rcx,%rcx)
+  jump   +0x254: jne +0x503  (forward, after test %rcx,%rcx)
+  call   +0x27c: call <rattle_copy>
+  jump   +0x295: jne +0x523  (forward, after test %rcx,%rcx)
+  jump   +0x2af: jne +0x543  (forward, after test %rcx,%rcx)
+  call   +0x2d7: call <rattle_copy>
+  jump   +0x2f0: jne +0x563  (forward, after test %rcx,%rcx)
+  jump   +0x30a: jne +0x583  (forward, after test %rcx,%rcx)
+  call   +0x332: call <rattle_copy>
+  jump   +0x34b: jne +0x5a3  (forward, after test %rcx,%rcx)
+  jump   +0x365: jne +0x5c3  (forward, after test %rcx,%rcx)
+  call   +0x38d: call <rattle_copy>
+  call   +0x3f9: call <core::panicking::failed_operator_at>
+  call   +0x419: call <core::panicking::failed_operator_at>
+  call   +0x439: call <core::panicking::failed_operator_at>
+  call   +0x459: call <core::panicking::failed_operator_at>
+  call   +0x479: call <core::panicking::failed_operator_at>
+  call   +0x499: call <core::panicking::failed_operator_at>
+  call   +0x4b9: call <core::panicking::failed_operator_at>
+  call   +0x4d9: call <core::panicking::failed_operator_at>
+  call   +0x4f9: call <core::panicking::failed_operator_at>
+  call   +0x519: call <core::panicking::failed_operator_at>
+  call   +0x539: call <core::panicking::failed_operator_at>
+  call   +0x559: call <core::panicking::failed_operator_at>
+  call   +0x579: call <core::panicking::failed_operator_at>
+  call   +0x599: call <core::panicking::failed_operator_at>
+  call   +0x5b9: call <core::panicking::failed_operator_at>
+  call   +0x5d9: call <core::panicking::failed_operator_at>
+  -- 17 jumps, 25 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::impl-Sha256::new  (139 bytes, 20 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::impl-Sha512::new  (275 bytes, 46 instructions)
+  jump   +0x00b: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x020: call <rattle_fill>
+  -- 1 jumps, 1 calls, 0 indexed accesses, 0 divisions
+== rustcrypto_sha2::impl-Sha384::new  (520 bytes, 71 instructions)
+  jump   +0x00a: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x020: call <rattle_fill>
+  -- 1 jumps, 1 calls, 0 indexed accesses, 0 divisions
 

@@ -601,6 +601,47 @@ Hand-made servers cover the rest: a changed record, a wrong Finished, a forged C
 A CertificateVerify by a P-384 leaf, signed with OpenSSL, is accepted under ecdsa_secp384r1_sha384 and refused under ecdsa_secp256r1_sha256.
 `bazel run //kera-tls:live_check -- www.google.com 443` fetches a page with the system's bundle, and so do runs that offer each suite alone, and runs against `github.com`, `example.com` and `www.rfc-editor.org`, whose chains need P-384.
 
+## Porting RustCrypto and rustls (#24)
+
+Keratine's crypto and TLS were written from scratch, so on 20 December 2026 RustCrypto's crates, rustls-webpki and rustls were tried as the Rust dialect, which keeps the verdict, unlike a crate compiled by rustc and linked as foreign code.
+Each was compiled from its crates.io source with the compiler bootstrapped on 19 December, unproved first, until the first error that a port would have to change code for; apart from sha2's, the sources and those runs are not kept, and the versions are those of that day.
+
+- **`sha2` 0.11.3 → kera-sha: its compression functions are ported, the crate is not.**
+  `third_party/rustcrypto-sha2` holds sha2's `consts.rs` and its portable backends unchanged, but for `load_rk` in `soft/unroll.rs`: sha2 asserts `R < len` in a `const` block, which the dialect refuses as a constant that depends on a generic parameter, and reads the constant through a raw pointer, with `read_volatile` off x86, which Rattle's library doesn't have; it indexes instead.
+  The other backend, `soft/compact.rs`, compiled unchanged, but sha2 picks it only by a `--cfg` that a Rattle build can't set.
+  The hashers around the compression functions, the block buffer and the padding, are Keratine's: sha2's come from `digest`, `block-buffer` and `hybrid-array`, which size arrays with `typenum`, and `typenum` 1.20.1 doesn't compile, since its signed and unsigned integers compute their constants from their generic parameters (`const I8: i8 = -((U::U8 - 1) as i8) - 1`, 15 such constants).
+  sha2's other backends need `core::arch`, `asm!` and `cpufeatures`, which the dialect has none of.
+  It is proved memory safe, passes the FIPS 180-4 vectors that kera-sha passes, and agrees with kera-sha at every length up to 300 bytes, whole and in pieces.
+  `tools/constant-time.sh` lists it: the compression functions jump only on the count of blocks and index nothing, and the hashers jump only on lengths and bounds of constant indices.
+  `bench` hashes 64 MiB with each; on a machine under load, best of six, sha2's unrolled rounds were about as fast as kera-sha for SHA-256 and 1.1 times as fast for SHA-512 in a build like the test harness's, and 1.2 and 1.4 times as fast with `o3 = True` (287 against 239 MiB/s, and 422 against 299).
+  Rattle's dev build doesn't inline sha2's `#[inline(always)]` scheduled rounds, which stay a call each, and still kept pace.
+  Keep kera-sha: the gain is in speed, which the hashes don't limit here, and kera-sha also wipes its state and buffer when they are dropped, which the port's hashers, Keratine's own, don't; its unrolled rounds are the thing to borrow if hashing ever shows in a profile.
+- **AES-GCM and ChaCha20-Poly1305 → kera-aead: blocked by `typenum`.**
+  `aes-gcm` 0.11.1 and `chacha20poly1305` 0.11.0 build on `aead`, `cipher` and `universal-hash`, which take their sizes from `crypto-common` and so from `hybrid-array` and `typenum`; `aes`, `polyval`, `poly1305` and `chacha20` choose their backends with `cpufeatures`.
+  Their portable backends could be taken alone, as sha2's were, but then the modes, the tag and the API around them would be Keratine's again, and kera-aead's bitsliced AES and GHASH are already BearSSL's constant-time designs.
+  Keep kera-aead.
+- **P-256, P-384 and X25519 → kera-ecc: blocked.**
+  `p256` and `p384` 0.14.0 build on `elliptic-curve` 0.14.3, which requires `hybrid-array`; `x25519-dalek` 3.0.0 builds on `curve25519-dalek` 5.1.0, which requires `curve25519-dalek-derive`, a procedural macro, and `cpufeatures`.
+  `p384` adds P-384 field arithmetic from `fiat-crypto`, generated and proved by Coq, which is plain Rust and the best candidate to take alone if P-384 ECDH or P-521 is wanted.
+  Keep kera-ecc.
+- **RSA → kera-rsa: blocked.**
+  `rsa` 0.10.0 requires `crypto-common`, `digest` and `sha2`'s API, so `hybrid-array` and `typenum` again, besides `crypto-bigint` and `crypto-primes`.
+  Keep kera-rsa.
+- **zeroize → kera-wipe: blocked by the language.**
+  `zeroize` 1.9.2 wipes with volatile writes behind an inline-assembly optimization barrier; Rattle's library has neither `ptr::write_volatile` nor `ptr::read_volatile`, and the dialect has no `asm!`, so kera-wipe's wipe in a function that is never inlined is still what this compiler allows.
+  For a port that names `zeroize`, a shim with its `Zeroize` trait and `Zeroizing` wrapper over kera-wipe compiled in place of it, as rustls-pki-types and rustls use them.
+  Keep kera-wipe.
+- **rustls-webpki → kera-x509: it compiles.**
+  `rustls-webpki` 0.103.17 has no unsafe code, and with `rustls-pki-types` 1.16.0 and `untrusted` 0.9.0 it compiled in the dialect, with `alloc` and `std`, after three changes: its and pki-types' 27 `include_bytes!` of DER files written out as byte arrays, which a script does, two lines of pki-types (a match arm that binds `&&str` where the dialect wants `*s`, and a `R: BufRead + ?Sized` parameter given a `dyn BufRead`, which the dialect refuses, written as `&mut dyn BufRead`), and the zeroize shim.
+  It brings what kera-x509 lacks, nameConstraints, CRLs and years of fuzzing, and its signature algorithms are a trait, so kera-ecc and kera-rsa can supply them.
+  It wasn't proved or run against certificates here; porting it, and proving it, is #25.
+- **rustls → kera-tls: not yet.**
+  `rustls` 0.23.49 forbids unsafe code and its build script does nothing without the `read_buf` feature, but with the shims above, `subtle` 2.6.1 with `core_hint_black_box` (its default reads through `read_volatile`), and `once_cell` 1.21.3 with its two `clone_from` overrides removed (the dialect makes a provided method final), it stopped at `Arc<dyn Trait>`: its verifiers, certificate resolvers, session stores, signing keys and time provider are `Arc<dyn …>` in ten fields, and the dialect has `Box<dyn T>` alone.
+  That is its plug-in design throughout, not a few lines, so kera-tls stays until the dialect has `Arc<dyn T>`; then server-side TLS and resumption are the reason to try again.
+
+What a port gains is review that ours never had; what it costs is that a port is unproved code in our tree that has to follow upstream, and that every crate here was written for rustc's optimizer and `core::arch`, so its portable path is the one fewest people use.
+`log`: a port that calls `log::debug!` would need a `log` shim, which #24's comment of 20 December describes; none of the crates tried here needed one, since rustls' `logging` feature is optional.
+
 ## An HTTP client: `keratine-client`
 
 `keratine-client` sends HTTP/1.1 requests over TCP, and over `kera-tls` for `https`, and reads whole responses.

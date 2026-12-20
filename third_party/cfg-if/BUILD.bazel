@@ -1,0 +1,7 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# The cfg-if crate 1.0.4, unchanged: one macro_rules! macro, which sha2's backends use.
+rattle_library(
+    name = "cfg_if",
+    deps = ["@rattle//library/std"],
+)

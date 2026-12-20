@@ -8,7 +8,7 @@ These two scripts make that reading repeatable.
 - `tools/branches.py BINARY PATTERN... [--full]` lists, for each function of BINARY whose symbol matches a PATTERN (a Python regular expression), every conditional jump with the instruction that set its flags, every call, every memory access with an index register, and every division.
   With `--full` it prints the whole function, with those lines marked.
   Offsets are from the function's start and targets are by name, so a listing doesn't change when unrelated code moves.
-- `tools/constant-time.sh` builds the test harnesses of `kera-sha`, `kera-aead`, `kera-ecc` and `kera-tls`, and runs `branches.py` on every function in them that touches a secret.
+- `tools/constant-time.sh` builds the test harnesses of `kera-sha`, `kera-aead`, `kera-ecc`, `kera-tls` and the sha2 port in `third_party/rustcrypto-sha2`, and runs `branches.py` on every function in them that touches a secret.
   It needs `python3`, `nm` and `objdump`.
 
 `tools/constant-time.txt` is the listing that was last read in full.
