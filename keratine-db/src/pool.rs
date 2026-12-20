@@ -19,11 +19,12 @@ const MIN_DEFAULT_CONNECTIONS: usize = 10;
 /// Under PostgreSQL's default `max_connections` of 100 and MySQL's of 151, with room for another client.
 const MAX_DEFAULT_CONNECTIONS: usize = 64;
 
-/// The default of `PoolConfig::max_connections`: four for each processor that the process may run on, as the server
+/// The default of `PoolConfig::max_connections`: four for each processor that the process may use, as the server
 /// has workers by default, so that with both defaults no handler waits for a connection on up to 16 processors; at
 /// least 10, which it was before, and at most 64; 32 if Linux doesn't say.
+/// The processors are those that its threads may run on, no more than its control group's CPU quota allows (#67).
 fn default_max_connections() -> usize {
-    match std::thread::available_parallelism() {
+    match kera_cgroup::available_parallelism() {
         Ok(cores) => cores.get().saturating_mul(CONNECTIONS_PER_CORE).clamp(MIN_DEFAULT_CONNECTIONS, MAX_DEFAULT_CONNECTIONS),
         Err(_) => 32,
     }

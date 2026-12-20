@@ -102,7 +102,7 @@ Its signal, an `eventfd` in every shard's set, is armed in each shard's set in t
 **The default: four workers for each processor.**
 `ServerConfig::workers` is four times `std::thread::available_parallelism()` by default, at least 8 and at most 256, which is 32 on the 8 cores that measured it, the default before.
 Workers past the processors are there for handlers that wait, such as on a database or another service, while the processors serve other requests; after the change, 64 and 128 workers answered `/health` as fast as 32, so the multiple costs little where handlers don't wait.
-It doesn't read a control group's quota, as the library's `available_parallelism` doesn't, so a container limited to fewer processors than the machine has gets the machine's count; `workers` is set by hand there.
+The processors are counted by `kera_cgroup::available_parallelism`, which since #67 reads a control group's CPU quota as well as the affinity mask, so a container limited to one processor gets 8 workers in one shard; "Processors and memory from the control group (#67)" below says how.
 Past about 32, `/api/todos` waits for the pool's connections instead, 10 by default: with the default pool, 64 workers answered up to a fifth fewer than 32, and with a pool of 64 connections as many, so a database's handlers want a pool about as large as the workers, which is `keratine-db`'s to say.
 
 **Options weighed.**
@@ -118,6 +118,58 @@ Past about 32, `/api/todos` waits for the pool's connections instead, 10 by defa
   Rejected: a connection that the poller closed meanwhile, at its deadline or at `stop`, could have its descriptor given out again before the arm, which would then watch another socket under the old token.
 - **A default of one worker for each processor.**
   Rejected: it would leave the processors idle while handlers wait on a database, which is what most handlers of a web application do.
+
+## Processors and memory from the control group (#67)
+
+Since #59 the server's workers and shards follow the processors, and since #66 `keratine-db`'s pool does too, but Rattle's `std::thread::available_parallelism` counts the processors in the thread's affinity mask and nothing else.
+A container that Docker's `--cpus 1`, Kubernetes' `resources.limits.cpu: 1` or Cloud Run's 1 vCPU limits to one processor's time sets no affinity, only a CPU quota in its control group, so on a machine of 64 cores it got 256 workers in 64 shards and a pool of 64 connections, for the time of one processor.
+
+**How the count is read: as Rust's std and the JVM read it.**
+Rust's std reads the quota in `available_parallelism` (`cgroups::quota` in `library/std/src/sys/pal/unix/thread.rs`), and so do the JVM, through `-XX:+UseContainerSupport`, on by default since JDK 10 (`CgroupSubsystem::active_processor_count` in HotSpot), and Go's `GOMAXPROCS` since Go 1.25.
+`kera_cgroup::available_parallelism` does what they do:
+
+- `/proc/self/cgroup` names the process's group: a v1 line that lists the controller, such as `5:cpu,cpuacct:/docker/0123abcd`, comes before v2's `0::/system.slice/app.service`, since a hybrid system keeps the controller in v1, as Rust's std decides.
+- `/proc/self/mountinfo` says where the hierarchy is mounted, and what group its mount shows: a `cgroup2` mount for v2, and for v1 a `cgroup` mount whose options name the controller.
+  A container on a v1 host without a group namespace mounts its own group at `/sys/fs/cgroup/cpu,cpuacct` while `/proc/self/cgroup` names it as `/docker/ID`, so the mount's root, the fourth field, is taken off the group's path, as Rust's `find_mountpoint` does.
+  If `mountinfo` can't be read, the places where systemd and Docker mount them are tried, `/sys/fs/cgroup` for v2 and `/sys/fs/cgroup/cpu` and `/sys/fs/cgroup/cpu,cpuacct` for v1.
+  The process's own group has to be there (with `cgroup.controllers` in v2, as Rust checks), or the files are another group's and nothing is read.
+- The quota is `cpu.max`'s `QUOTA PERIOD` in v2, and `cpu.cfs_quota_us` over `cpu.cfs_period_us` in v1, where -1 is none, and `max` in v2; each group from the process's own up to the mount is read, and the smallest counts, since a parent's quota limits its children, as Rust walks up too.
+- The processors are the quota over its period, rounded up, and never more than the affinity mask allows.
+- A file that is absent or can't be read, or doesn't parse, is no quota, as in Rust, so nothing that the system shows makes it fail; on a machine with no quota the count is the affinity mask's, as before.
+
+**Rounded up, as the JVM does, not down, as Rust does.**
+Rust's std divides and truncates, then takes at least 1, so 1.5 processors are 1; the JVM takes the ceiling of the quota over the period.
+Rounding up was taken: a quota of 1.5 lets the process run on two processors at once for part of each period, and the workers are four a processor anyway, so the difference is 4 workers and one shard; rounding down would leave half a processor's time to fewer threads than the quota allows.
+
+**Where it lives: `kera-cgroup`, which both `keratine-core` and `keratine-db` take.**
+The reading is general, a program that is not a Keratine one may want it, and `keratine-db` needs it as much as the server does, while neither may depend on the other, so it is a `kera-*` crate on std alone, as `AGENTS.md` says of general code.
+Its `available_parallelism` has the signature of std's, so a caller swaps one for the other; `cpu_quota` and `memory_limit` give the parts, and `Cgroup::under(root)` reads the same files under another directory, which is how its tests write v1, v2, `max`, half a processor and a quota above the affinity mask.
+`max_buffered_bytes`' default (#63) read v2's `memory.max` in the process's own group alone, with code of its own in `server.rs`; it now takes `kera_cgroup::memory_limit`, which shares the finding of the group with the quota, walks up as it does, and reads v1's `memory.limit_in_bytes`, where a value of 2^62 or more is v1's way of saying none (9223372036854771712 with 4 KiB pages).
+
+**Options weighed.**
+
+- **The JVM's CPU shares, `cpu.weight` or `cpu.shares`,** which the JVM counted before JDK 19, as Kubernetes' `requests.cpu` sets them, were not read: they are a weight relative to other groups and limit nothing when the machine is idle, which is why the JDK stopped counting them, and neither Rust nor Go reads them.
+- **`cpuset.cpus.effective`** isn't read either: a cpuset limits the affinity mask, which `sched_getaffinity` already counts.
+- **Reading the files once and keeping the answer** was rejected for now: they are read when a `ServerConfig` or a `PoolConfig` is made by default, a few small files once at startup, and a quota changed while the program runs is then seen by the next.
+- **An `Option` in `ServerConfig` for the processors** was rejected: `workers` already is what a program sets when it knows better.
+
+**Checked in a container.**
+The server now logs `keratine: 8 workers in 1 shard` at info when it starts, so what it chose shows in every program's log.
+On 21 December 2026, with Docker 29.10.1 on the 8-processor machine of #59, `example-todo`'s binary mounted into `ubuntu:24.04` as #56 did, and every container held to two processors with `--cpuset-cpus 6,7`, since another session was measuring on the other six:
+
+| Runtime, hierarchy | `--cpus` | The server started |
+|---|---|---|
+| runc, cgroup v2 (`cpu.max` at `/sys/fs/cgroup`) | 1 | 8 workers in 1 shard |
+| runc, cgroup v2 | none (`max 100000`) | 8 workers in 2 shards, the two processors of the mask |
+| runc, cgroup v2 | 0.5 | 8 workers in 1 shard |
+| runc, cgroup v2 | 1.5 | 8 workers in 2 shards |
+| runc, cgroup v2 | 4, above the mask | 8 workers in 2 shards |
+| runc, `--cgroupns=host` (`0::/system.slice/docker-ID.scope`) | 1, and none | 1 shard, and 2 |
+| runsc (gVisor), a v1 hierarchy mounted from the container's group (`1:cpu:/ID`) | 1, and none (`-1`) | 1 shard, and 2 |
+
+Workers are 8 in every row, since 4 a processor is under the least of 8 on one or two processors, so the shards tell the processors apart.
+The unit test in `keratine-core` checks that the default is `(4 × kera_cgroup::available_parallelism()).clamp(8, 256)` on the host, 32 on its 8 processors, and that 8 workers on 1 processor wait in 1 shard and 32 on 8 in 8.
+gVisor shows cgroup v1's layout even on a v2 host, with each controller's mount rooted at the container's own group, the case of Rust's `find_mountpoint`, so a gVisor sandbox gets its quota read too; Cloud Run's first generation, which runs one, wasn't tried.
 
 ## Stopping on a signal, within a deadline (#56)
 
@@ -250,7 +302,7 @@ A body counts until its answer, and not only while its connection is parked, sin
 Pausing the reads of a connection that finds no room, in place of a 503, was rejected: a paused connection keeps what it holds, so all of them could pause on a full budget until `body_timeout`, and a paused HTTP/2 connection would stop its other streams with it.
 The default is a quarter of the smaller of the process's control group's `memory.max`, found through `/proc/self/cgroup`, and the machine's `MemTotal`, or 1 GiB if neither can be read, and never less than `max_body_bytes`, so that one body of the largest size fits when nothing else is held: 128 MiB in Cloud Run's default 512 MiB, a dozen bodies of 10 MiB at once, and 7.6 GiB on the machine that measured it.
 A fixed default was rejected: 1 GiB protects nothing in a container of 512 MiB and refuses uploads needlessly on a large machine.
-cgroup v1's files are elsewhere and aren't read, so there the machine's memory decides.
+Since #67, `kera_cgroup::memory_limit` reads it, and cgroup v1's `memory.limit_in_bytes` too, in the process's group and each above it ("Processors and memory from the control group (#67)").
 It bounds bodies only: heads, responses and what handlers make are not counted.
 
 **`max_queued_requests`: 4,096 HTTP/2 requests waiting by default.**

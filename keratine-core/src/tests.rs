@@ -669,6 +669,21 @@ fn the_limits_default_to_the_descriptors_and_the_memory() {
     assert_eq!(config.max_queued_requests, 4096);
 }
 
+#[test]
+fn the_workers_and_shards_follow_the_processors_that_the_process_may_use() {
+    // The processors are the affinity mask's, no more than the control group's CPU quota (#67).
+    let processors = kera_cgroup::available_parallelism().map_or(8, |cores| cores.get());
+    assert_eq!(ServerConfig::default().workers, (4 * processors).clamp(8, 256));
+    // `docker run --cpus 1`: 8 workers in one shard; 64 processors: 256 in 64; 8 processors: 32 in 8.
+    assert_eq!(crate::server::shards_for(8, 1), 1);
+    assert_eq!(crate::server::shards_for(256, 64), 64);
+    assert_eq!(crate::server::shards_for(32, 8), 8);
+    // At least four workers in each shard, and at most 64 shards.
+    assert_eq!(crate::server::shards_for(8, 8), 2);
+    assert_eq!(crate::server::shards_for(1, 8), 1);
+    assert_eq!(crate::server::shards_for(1024, 128), 64);
+}
+
 /// Reads one response from a kept-alive connection, by its `Content-Length`.
 fn read_response(stream: &mut TcpStream) -> String {
     let mut out = Vec::new();
@@ -692,7 +707,7 @@ fn read_response(stream: &mut TcpStream) -> String {
 fn a_shard_whose_workers_are_all_held_is_helped_by_the_others() {
     // Eight workers wait in two shards of four, and the connections go to the shards in turn (#59); with one processor
     // there is one shard, and nothing to show.
-    if std::thread::available_parallelism().map_or(1, |cores| cores.get()) < 2 {
+    if kera_cgroup::available_parallelism().map_or(1, |cores| cores.get()) < 2 {
         return;
     }
     let server = slow_app(3000, ServerConfig { workers: 8, ..ServerConfig::default() });

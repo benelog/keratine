@@ -284,7 +284,7 @@ server.join();                            // waits for it; server.stop() ends it
 
 | Field | Default | What it bounds |
 |---|---|---|
-| `workers` | 4 a processor, 8 to 256 (32 on 8 cores) | Requests being read, handled and answered at once. A connection that waits for bytes holds no worker. Workers past the processors cover handlers that wait, such as on a database, and cost the others little, since they wait in shards of their own |
+| `workers` | 4 a processor, 8 to 256 (32 on 8 cores; 8 under `docker run --cpus 1`, since a container's CPU quota counts as its processors, rounded up) | Requests being read, handled and answered at once. A connection that waits for bytes holds no worker. Workers past the processors cover handlers that wait, such as on a database, and cost the others little, since they wait in shards of their own |
 | `max_head_bytes` | 16 KiB | The request line and header fields together; 431 beyond |
 | `max_body_bytes` | 10 MiB | The body; 413 beyond |
 | `head_timeout` | 10 s | The whole head; 408 when it runs out |
@@ -296,7 +296,7 @@ server.join();                            // waits for it; server.stop() ends it
 | `stop_timeout` | 5 s | How long `stop` and `stop_on` let the requests in hand finish before they cut what is left |
 | `drain_after_signal` | 0 | How long `stop_on` goes on accepting and serving after the signal, telling each client to go elsewhere, before it stops; for Kubernetes, see [Stopping](#stopping) |
 | `max_connections` | `ulimit -n` less a quarter, at most 1,024 less | Connections open at once over every listener. At the limit the server stops accepting, and new connections wait in the kernel's backlog until one closes; the descriptors left over are the program's, for files and database connections. `usize::MAX` for none but the descriptors |
-| `max_buffered_bytes` | A quarter of the memory (the control group's `memory.max`, or the machine's), 1 GiB if unknown; at least `max_body_bytes` | Request bodies held at once over every connection, HTTP/1.1 and HTTP/2: each counts from its head, at its `Content-Length` or as it comes, until its response is written. One that doesn't fit gets 503 with `Retry-After: 1`, before it is sent if the client waits for `100 Continue`. Raise it with `max_body_bytes` for large uploads from many clients |
+| `max_buffered_bytes` | A quarter of the memory (the control group's limit, `memory.max` or v1's `memory.limit_in_bytes`, or the machine's), 1 GiB if unknown; at least `max_body_bytes` | Request bodies held at once over every connection, HTTP/1.1 and HTTP/2: each counts from its head, at its `Content-Length` or as it comes, until its response is written. One that doesn't fit gets 503 with `Retry-After: 1`, before it is sent if the client waits for `100 Continue`. Raise it with `max_body_bytes` for large uploads from many clients |
 | `max_queued_requests` | 4,096 | HTTP/2 requests that have come whole and wait for a worker, over every connection; 503 with `Retry-After: 1` past it. An HTTP/1.1 request waits in its socket, unread, which costs nothing, so `workers` bounds HTTP/1.1 alone |
 
 - Port 0 picks a free port, which `server.port()` tells; a test that needs a real socket uses it.

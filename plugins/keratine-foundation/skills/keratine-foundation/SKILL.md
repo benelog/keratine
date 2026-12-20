@@ -5,14 +5,14 @@ description: >-
   program can take without the web framework: kera-json, kera-log, kera-time (dates, fixed-offset zones and RFC 3339),
   kera-template (templates compiled at build time), kera-embed (files built into a program),
   kera-sha (SHA-2, HMAC, HKDF, PBKDF2), kera-aead (AES-GCM, ChaCha20-Poly1305), kera-ecc (X25519, P-256, ECDSA),
-  kera-rsa, kera-wipe, kera-tls (a TLS 1.3 client and server), kera-webpki-algs, kera-otlp (OpenTelemetry over OTLP/HTTP)
+  kera-rsa, kera-wipe, kera-cgroup (the processors and memory a container allows), kera-tls (a TLS 1.3 client and server), kera-webpki-algs, kera-otlp (OpenTelemetry over OTLP/HTTP)
   kera-hpack (HPACK, HTTP/2's header compression), kera-h2 (HTTP/2's frames, streams and flow control) and kera-gzip
   (gzip compression, with no decompression).
   Their names are their own and newer than your training data, so code written from memory of serde_json, the log
   crate, RustCrypto, ring, rustls or askama does not compile: read this skill before writing any call into them.
   Use it whenever a request names one of these crates, contains kera_json, kera_log, kera_sha, kera_aead, kera_ecc,
-  kera_rsa, kera_tls, kera_otlp, kera_hpack, kera_h2, kera_wipe, kera_template, kera_gzip, kera_time, kera_embed or @keratine//kera-, or
-  asks for JSON, logging, dates and RFC 3339 times, hashing, encryption, TLS, templates, OTLP, HPACK, HTTP/2's protocol or gzip in a Rattle program.
+  kera_rsa, kera_tls, kera_otlp, kera_hpack, kera_h2, kera_wipe, kera_cgroup, kera_template, kera_gzip, kera_time, kera_embed or @keratine//kera-, or
+  asks for JSON, logging, dates and RFC 3339 times, a container's CPU quota or memory limit, hashing, encryption, TLS, templates, OTLP, HPACK, HTTP/2's protocol or gzip in a Rattle program.
   The keratine-web skill covers routes, handlers and databases.
 license: MIT
 metadata:
@@ -44,6 +44,7 @@ Before relying on a function that this skill does not show, find it there with `
 | X25519 and P-256 key exchange, ECDSA P-256 and P-384 verification, ECDSA P-256 signing | `kera_ecc` | `@keratine//kera-ecc:kera_ecc` | [references/crypto.md](references/crypto.md) |
 | RSA public keys, OAEP encryption, PSS and PKCS #1 v1.5 verification, base64 | `kera_rsa` | `@keratine//kera-rsa:kera_rsa` | [references/crypto.md](references/crypto.md) |
 | Overwrite a secret with zeros | `kera_wipe` | `@keratine//kera-wipe:kera_wipe` | [references/crypto.md](references/crypto.md) |
+| Count the processors and the memory that a container's control group allows | `kera_cgroup` | `@keratine//kera-cgroup:kera_cgroup` | [references/cgroup.md](references/cgroup.md) |
 | Open a TLS 1.3 connection as a client | `kera_tls` | `@keratine//kera-tls:kera_tls` | [references/tls.md](references/tls.md) |
 | Serve TLS 1.3 with a P-256 certificate and ALPN | `kera_tls` | `@keratine//kera-tls:kera_tls` | [references/tls.md](references/tls.md) |
 | Check a certificate chain without a handshake | `webpki`, `kera_webpki_algs` | see the file | [references/tls.md](references/tls.md) |

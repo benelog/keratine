@@ -4,6 +4,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 rattle_library(
     name = "keratine",
     deps = [
+        "//kera-cgroup:kera_cgroup",
         "//kera-h2:kera_h2",
         "//kera-json:kera_json",
         "//kera-log:kera_log",

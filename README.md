@@ -20,6 +20,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   `send_streaming` gives a body as an `io::Read` as it comes, as large as it likes or without end, while a reader that falls behind holds an HTTP/2 server at the stream's window.
 * **Threads only for requests in hand.**
   A connection that waits for bytes holds no thread, and the workers that read and answer requests wait in shards, about one for each processor, each with its own `epoll` set, so the four workers for each processor that the server starts by default, for handlers that wait on a database, cost the other requests little.
+  The processors are those that a container's CPU quota allows, rounded up, as Rust's std and the JVM count them, so `docker run --cpus 1` on a large machine gets 8 workers in one shard and not the machine's count.
 * **Limits on what many clients hold together.**
   `ServerConfig::max_connections` stops accepting at three quarters of `ulimit -n` by default, so the connections run out before the descriptors that the program's files and database need, and the excess waits in the kernel's backlog.
   `max_buffered_bytes`, a quarter of the memory by default, bounds the request bodies held over every connection and both protocols, and `max_queued_requests` (4,096) the HTTP/2 requests that wait for a worker; past either, a request gets 503 with `Retry-After`, before its client sends its body if it waits for `100 Continue`.
@@ -46,7 +47,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 * **One executable, its static files inside.**
   Rattle has no `include_bytes!`, so `embedded_files` writes a package's `static/` into a crate at build time, and `keratine-static` serves it from memory with a type by extension, an `ETag` that the build computed, and a 304 for a client that has the file.
 * **Standalone pieces.**
-  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH, ECDSA P-256 and P-384 verification and ECDSA P-256 signing (`kera-ecc`), signature algorithms for rustls-webpki (`kera-webpki-algs`), a TLS 1.3 client and server (`kera-tls`), HPACK for HTTP/2 (`kera-hpack`), HTTP/2's frames, streams and flow control without I/O (`kera-h2`), a wipe for secrets (`kera-wipe`), dates, fixed-offset zones and RFC 3339 (`kera-time`), gzip compression (`kera-gzip`), files built into a program (`kera-embed`) and templates compiled to Rust (`kera-template`) depend on nothing but std, each other and the crates ported under `third_party/`, so any Rattle program can take them alone.
+  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH, ECDSA P-256 and P-384 verification and ECDSA P-256 signing (`kera-ecc`), signature algorithms for rustls-webpki (`kera-webpki-algs`), a TLS 1.3 client and server (`kera-tls`), HPACK for HTTP/2 (`kera-hpack`), HTTP/2's frames, streams and flow control without I/O (`kera-h2`), a wipe for secrets (`kera-wipe`), the processors and the memory that a control group allows (`kera-cgroup`), dates, fixed-offset zones and RFC 3339 (`kera-time`), gzip compression (`kera-gzip`), files built into a program (`kera-embed`) and templates compiled to Rust (`kera-template`) depend on nothing but std, each other and the crates ported under `third_party/`, so any Rattle program can take them alone.
 * **Skills for coding agents.**
   Two Agent Skills, for the framework and for the standalone crates, install into Claude Code and Codex from this repository as a plugin marketplace ("AI coding agents" below).
 
@@ -79,6 +80,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `kera-hpack` | `kera_hpack` | HPACK, HTTP/2's header compression: a decoder with a proved reader of what a peer sends, and an encoder |
 | `kera-h2` | `kera_h2` | HTTP/2 for a client and a server, without I/O: a proved frame parser, proved stream states and flow-control windows both ways, proved rules for what a client sends a server, and limits against floods |
 | `kera-wipe` | `kera_wipe` | Overwrites secrets with zeros, in calls that the optimizer keeps |
+| `kera-cgroup` | `kera_cgroup` | The processors and the memory that a process may use, with a control group's CPU quota and memory limit read from cgroup v2 or v1, as Rust's std and the JVM read them |
 | `kera-gzip` | `kera_gzip` | gzip compression: `gzip`, `deflate` (raw RFC 1951) and `crc32`; it only compresses |
 | `kera-template` | `kera_template` | HTML and text templates, compiled at build time into typed Rust functions |
 | `kera-embed` | `kera_embed` | Files built into a program at build time, in place of `include_bytes!`, each with its SHA-256 |
@@ -179,6 +181,7 @@ build:release --@keratine//:release
 | Templates | `@keratine//kera-template:kera_template`, and see "Templates" below |
 | gzip compression | `@keratine//kera-gzip:kera_gzip` |
 | Dates, zones as fixed offsets, RFC 3339 | `@keratine//kera-time:kera_time` |
+| The processors and the memory that a container allows | `@keratine//kera-cgroup:kera_cgroup` |
 | Responses sent as gzip, with no proxy in front | `@keratine//keratine-gzip:keratine_gzip` |
 | HTTPS for the server, with HTTP/2 by ALPN | `@keratine//keratine-tls:keratine_tls`, and see "HTTPS" below |
 | Static files inside the executable | `@keratine//keratine-static:keratine_static`, `@keratine//kera-embed:kera_embed`, and see "Static files" below |
@@ -254,7 +257,7 @@ let id = db.insert("INSERT INTO todo (title) VALUES (?)", params!["write the man
 let titles = db.query_map("SELECT title FROM todo ORDER BY id", params![], |row| row.get::<String>("title"))?;
 ```
 
-`PoolConfig::default()` opens up to four connections for each processor, at least 10 and at most 64, which on up to 16 processors is at least the server's default count of workers, so that no handler waits for one; a program that sets its workers sets `max_connections` to match, as `example-todo` does.
+`PoolConfig::default()` opens up to four connections for each processor, counted as the server counts them, with a container's CPU quota, at least 10 and at most 64, which on up to 16 processors is at least the server's default count of workers, so that no handler waits for one; a program that sets its workers sets `max_connections` to match, as `example-todo` does.
 `notes/decisions/keratine-db.md` ("The pool's size, and its handoff (#66)") says why.
 
 The rest of the code is the same for every database:
@@ -573,7 +576,7 @@ No module is left out of a proof with `unproved`.
 
 | What | Verdict |
 |---|---|
-| `kera-json`, `kera-log`, `kera-time`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-webpki-algs`, `kera-tls`, `kera-wipe`, `kera-gzip`, `kera-otlp`, `kera-hpack`, `kera-h2`, `kera-template` and its compiler, `kera-embed` and its tool, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-libsql`, `keratine-sqlite`, `keratine-otel`, `keratine-gzip`, `keratine-static`, `keratine-tls`, `keratine-test` | Proved memory safe, every module, with their tests |
+| `kera-json`, `kera-log`, `kera-time`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-webpki-algs`, `kera-tls`, `kera-wipe`, `kera-cgroup`, `kera-gzip`, `kera-otlp`, `kera-hpack`, `kera-h2`, `kera-template` and its compiler, `kera-embed` and its tool, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-libsql`, `keratine-sqlite`, `keratine-otel`, `keratine-gzip`, `keratine-static`, `keratine-tls`, `keratine-test` | Proved memory safe, every module, with their tests |
 | `third_party/rustcrypto-sha2` and `third_party/cfg-if`, RustCrypto's SHA-2 compression ported to weigh against `kera-sha` (#24), which nothing else uses | Proved memory safe, with their tests |
 | `third_party/rustls-webpki` 0.104.0-alpha.9 (#34), `third_party/rustls-pki-types` 1.16.0 and `third_party/untrusted` 0.9.0, ported for `kera-tls` (#25), and the shims `third_party/zeroize` and `third_party/base64` | Proved memory safe, with their tests; pki-types' one unsafe call, whose `requires` its `proofs/` proves |
 | `keratine-mysql`'s, `keratine-postgres`'s, `keratine-libsql`'s, `kera-tls`'s and `keratine-client`'s `live_check`, and `kera-tls`'s `live_server` | Executables with an unconditional verdict |
@@ -640,6 +643,8 @@ The crypto crates' constant time, and that their secrets are wiped, are not prov
   - `docker stop` of a container running `example-todo` ends it with exit code 0 in about a quarter of a second, under runc, where it is PID 1, and under gVisor's runsc, where before it was killed with 137 and 143.
   - A request in flight at the signal gets its whole response, and an idle HTTPS connection gets close_notify; "Stopping on a signal, within a deadline (#56)" in `notes/decisions/server.md` lists the runs.
   - With `--drain 3`, `example-todo` answers `curl` with `Connection: close`, and over HTTP/2, for the 3 seconds after SIGTERM, then refuses a connection and exits 0; "Draining before stopping, for Kubernetes (#62)" in `notes/decisions/server.md` lists the runs.
+- **A container's CPU quota:**
+  - `example-todo` under `docker run --cpus 1` starts 8 workers in 1 shard, under runc on cgroup v2, in the host's group namespace, and under gVisor's runsc, which shows cgroup v1; with `--cpus 0.5`, `1.5` and a quota above the processors it rounds up and stays under them; "Processors and memory from the control group (#67)" in `notes/decisions/server.md` lists the runs.
 - **The HTTP client, `keratine-client`** (`bazel run //keratine-client:live_check`):
   - It fetches `http://example.com/` and `https://www.google.com/`, and pages framed by `Content-Length` over both, each twice, the second time over the connection that the first one kept.
   - `https://www.google.com/`, `https://github.com/` and `https://example.com/` choose HTTP/2, and four fetches at once from four threads share the origin's one connection.

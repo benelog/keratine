@@ -4,7 +4,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 # It knows no database; keratine_sqlite and keratine_mysql implement Connection.
 rattle_library(
     name = "keratine_db",
-    deps = ["@rattle//library/std"],
+    deps = ["//kera-cgroup:kera_cgroup", "@rattle//library/std"],
 )
 
 rattle_test(

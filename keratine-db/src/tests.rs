@@ -279,7 +279,7 @@ fn a_pool_of_n_serves_4n_callers_within_the_timeout() {
 
 #[test]
 fn the_default_pool_follows_the_processors() {
-    let cores = std::thread::available_parallelism().map(|cores| cores.get()).unwrap_or(8);
+    let cores = kera_cgroup::available_parallelism().map(|cores| cores.get()).unwrap_or(8);
     assert_eq!(PoolConfig::default().max_connections, (4 * cores).clamp(10, 64));
 }
 

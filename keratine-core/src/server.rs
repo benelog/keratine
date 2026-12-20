@@ -63,7 +63,7 @@ pub struct ServerConfig {
     /// Threads that run handlers and write responses.
     /// A connection holds one only while its request is handled; one that waits for bytes holds none.
     /// Four for each processor by default, at least 8 and at most 256, so that handlers that wait on a database leave
-    /// the processors work to do.
+    /// the processors work to do; a control group's CPU quota, as a container's, counts as its processors, rounded up.
     pub workers: usize,
     /// The request line and header fields together.
     pub max_head_bytes: usize,
@@ -568,10 +568,11 @@ fn index_of(token: u64) -> usize {
     (token & 0xff_ffff) as usize
 }
 
-/// The default of `ServerConfig::workers`: four for each processor that the process may run on, so that handlers
-/// that wait, such as on a database, leave the processors work to do (#59); 32 if Linux doesn't say.
+/// The default of `ServerConfig::workers`: four for each processor that the process may use, so that handlers that
+/// wait, such as on a database, leave the processors work to do (#59); 32 if Linux doesn't say.
+/// The processors are those that its threads may run on, no more than its control group's CPU quota allows (#67).
 pub(crate) fn default_workers() -> usize {
-    match thread::available_parallelism() {
+    match kera_cgroup::available_parallelism() {
         Ok(cores) => cores.get().saturating_mul(WORKERS_PER_CORE).clamp(MIN_WORKERS, MAX_DEFAULT_WORKERS),
         Err(_) => 32,
     }
@@ -597,9 +598,9 @@ pub(crate) fn default_max_connections() -> usize {
 }
 
 /// `max_buffered_bytes`' default: a quarter of the memory that the process may use, the smaller of its control group's
-/// `memory.max` and the machine's `MemTotal`; 1 GiB if neither can be read.
+/// limit (`memory.max`, or v1's `memory.limit_in_bytes`) and the machine's `MemTotal`; 1 GiB if neither can be read.
 pub(crate) fn default_max_buffered_bytes() -> usize {
-    let group = memory_max();
+    let group = kera_cgroup::memory_limit();
     let machine = std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| mem_total(&text));
     let memory = match (group, machine) {
         (Some(group), Some(machine)) => group.min(machine),
@@ -609,16 +610,6 @@ pub(crate) fn default_max_buffered_bytes() -> usize {
     usize::try_from(memory / 4).unwrap_or(usize::MAX).max(1)
 }
 
-/// The `memory.max` of the process's own control group in cgroup v2, which `/proc/self/cgroup` names: `/` in a
-/// container that has a namespace of its own, a service's or a user's slice on a host. `None` if it sets none
-/// (`max`), or under cgroup v1, whose files are elsewhere.
-fn memory_max() -> Option<u64> {
-    let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let path = groups.lines().find_map(|line| line.strip_prefix("0::"))?.trim();
-    let file = format!("/sys/fs/cgroup{}/memory.max", path.trim_end_matches('/'));
-    std::fs::read_to_string(file).ok()?.trim().parse::<u64>().ok()
-}
-
 /// The bytes that `/proc/meminfo`'s `MemTotal` line gives, in kB there.
 pub(crate) fn mem_total(meminfo: &str) -> Option<u64> {
     let line = meminfo.lines().find(|line| line.starts_with("MemTotal:"))?;
@@ -626,12 +617,17 @@ pub(crate) fn mem_total(meminfo: &str) -> Option<u64> {
     number.parse::<u64>().ok()?.checked_mul(1024)
 }
 
-/// How many shards `workers` workers wait in: one for each processor, but at least `WORKERS_PER_SHARD` workers in each,
-/// so that a handler that waits leaves its shard's other connections workers to be read by (#59).
+/// How many shards `workers` workers wait in: one for each processor that the process may use, as `default_workers`
+/// counts them, but at least `WORKERS_PER_SHARD` workers in each, so that a handler that waits leaves its shard's
+/// other connections workers to be read by (#59).
 fn shard_count(workers: usize) -> usize {
-    let cores = thread::available_parallelism().map(|cores| cores.get()).unwrap_or(1);
+    shards_for(workers, kera_cgroup::available_parallelism().map(|cores| cores.get()).unwrap_or(1))
+}
+
+/// `shard_count` on `processors` processors.
+pub(crate) fn shards_for(workers: usize, processors: usize) -> usize {
     let by_workers = (workers / WORKERS_PER_SHARD).max(1);
-    cores.min(by_workers).clamp(1, MAX_SHARDS)
+    processors.min(by_workers).clamp(1, MAX_SHARDS)
 }
 
 pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
@@ -704,6 +700,7 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
         h2s: Mutex::new(Vec::new()),
     });
     let mut server = Server { addresses, shared, threads: Vec::with_capacity(count + 1) };
+    info!(server.shared.app.logs().server, "keratine: {} workers in {} {}", count, shard_total, if shard_total == 1 { "shard" } else { "shards" });
     // Named, so that a log's `%thread` tells the poller from the workers.
     let poller = server.shared.clone();
     let mut spawned = thread::Builder::new().name("keratine-poller".to_string()).spawn(move || poll_loop(&poller, listeners));

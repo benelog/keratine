@@ -217,6 +217,7 @@ What the waiting costs is the waiting itself, which the size removes.
 ### Four connections for each processor, from 10 to 64
 
 `PoolConfig::default()` now opens up to four connections for each processor that the process may run on, at least 10 and at most 64; 32 if Linux doesn't say.
+Since #67 the processors are counted by `kera_cgroup::available_parallelism`, as the server's are, so a container's CPU quota counts, rounded up: 10 connections under `docker run --cpus 1`, where the affinity mask would have given 64 on a large machine ("Processors and memory from the control group (#67)" in `decisions/server.md`).
 With a pool of 32 and 32 workers on MySQL the rate was 36,200 a second against 28,900 with 10, and the p99 3.1 ms against 4.7 ms; with 16 it was 31,600.
 What was weighed:
 

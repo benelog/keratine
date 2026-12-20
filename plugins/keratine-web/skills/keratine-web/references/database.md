@@ -337,7 +337,7 @@ let db = drivers.open(&url, config)?;
 
 | Field | Default | Meaning |
 |---|---|---|
-| `max_connections` | 4 for each processor, from 10 to 64 | The most connections the pool opens |
+| `max_connections` | 4 for each processor, from 10 to 64; a container's CPU quota counts as its processors, rounded up | The most connections the pool opens |
 | `acquire_timeout` | 30 s | How long a caller waits for one before a `PoolTimeout` error |
 | `validation_interval` | 500 ms | A connection that came back less than this ago is handed out without asking whether it is alive |
 
