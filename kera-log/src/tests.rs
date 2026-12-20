@@ -778,6 +778,85 @@ fn dropping_the_logger_writes_what_is_queued() {
     assert_eq!(read(&path), expected);
 }
 
+/// Waits up to `long()` for `memory` to hold `count` lines, with no flush, and says whether it came to.
+fn wait_for_lines(memory: &Memory, count: usize) -> bool {
+    let start = std::time::Instant::now();
+    while memory.lines().len() < count {
+        if start.elapsed() > long() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// Waits up to `long()` for the writer to sleep with no timeout.
+fn wait_for_sleep(appender: &Async) -> bool {
+    let start = std::time::Instant::now();
+    while !appender.sleeping() {
+        if start.elapsed() > long() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+#[test]
+fn records_that_come_while_the_writer_gathers_wake_nothing_and_come_as_one_batch() {
+    let gate = Gate::new();
+    gate.open();
+    let appender = Async::gathering(gate.clone(), Duration::from_secs(20));
+    for i in 0..100 {
+        appender.append(&at(Level::Info, &i.to_string(), &[])).unwrap();
+    }
+    assert_eq!(appender.wakes(), 0);
+    let start = std::time::Instant::now();
+    assert!(appender.flush(long()));
+    assert!(start.elapsed() < Duration::from_secs(10), "a flush ends the gathering");
+    assert_eq!(gate.batches(), vec![100]);
+    assert_eq!(gate.memory.lines(), (0..100).map(|i| i.to_string()).collect::<Vec<String>>());
+}
+
+#[test]
+fn a_record_is_written_when_the_gathering_ends_with_no_flush() {
+    let memory = Memory::new().pattern(Pattern::parse("%msg").unwrap());
+    let appender = Async::gathering(memory.clone(), Duration::from_millis(50));
+    appender.append(&at(Level::Info, "a", &[])).unwrap();
+    assert_eq!(appender.wakes(), 0, "the writer gathers from its start");
+    assert!(wait_for_lines(&memory, 1));
+    assert_eq!(memory.lines(), vec!["a"]);
+}
+
+#[test]
+fn a_sleeping_writer_is_woken_once_for_each_sleep() {
+    let memory = Memory::new().pattern(Pattern::parse("%msg").unwrap());
+    let appender = Async::gathering(memory.clone(), Duration::from_millis(20));
+    for (i, message) in ["a", "b"].iter().enumerate() {
+        assert!(wait_for_sleep(&appender));
+        appender.append(&at(Level::Info, message, &[])).unwrap();
+        assert_eq!(appender.wakes(), i as u64 + 1);
+        assert!(wait_for_lines(&memory, i + 1));
+    }
+    assert_eq!(memory.lines(), vec!["a", "b"]);
+}
+
+#[test]
+fn a_queue_half_full_ends_the_gathering_and_dropping_ends_it_too() {
+    let memory = Memory::new().pattern(Pattern::parse("%msg").unwrap());
+    let appender = Async::gathering(memory.clone(), Duration::from_secs(3600)).capacity(10);
+    for i in 0..4 {
+        appender.append(&at(Level::Info, &i.to_string(), &[])).unwrap();
+    }
+    assert_eq!(appender.wakes(), 0);
+    appender.append(&at(Level::Info, "4", &[])).unwrap();
+    assert_eq!(appender.wakes(), 1, "the fifth record of ten wakes the writer");
+    assert!(wait_for_lines(&memory, 5));
+    appender.append(&at(Level::Info, "5", &[])).unwrap();
+    drop(appender);
+    assert_eq!(memory.lines(), (0..6).map(|i| i.to_string()).collect::<Vec<String>>());
+}
+
 #[test]
 fn a_failing_appender_behind_async_spares_the_logger() {
     let broken = Arc::new(AtomicBool::new(true));

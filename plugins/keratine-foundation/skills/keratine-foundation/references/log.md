@@ -137,6 +137,7 @@ root.flush(std::time::Duration::from_secs(5));  // true once every appender wrot
 
 - The record's time, thread, message and context fields are copied where it is logged, so `%d`, `%thread` and `%X{trace_id}` print what they would have; the pattern runs on the writer.
 - Records keep their order, and the writer hands what is queued to the appender in one `append_all`, which `Console` and `RollingFile` make one write.
+- The writer gathers records for 10 ms before it takes the queue, so a line reaches the console or the file up to 10 ms after it is logged, or once the write before it ends; a queue half full, `flush` and dropping the `Async` end the wait at once, so a test reads what was logged after `flush`, not after a sleep.
 - What was dropped is said on standard error, at most once a second: `kera-log: dropped 120 records for the logs/todo.log appender, as its queue was full`.
 - `Logger::flush(timeout)` waits until every appender has written what it was given, and returns whether all did in time; call it before the program exits, since `std::process::exit` runs no destructor and a record still queued is lost.
   Dropping the last clone of the logger writes what is queued too.

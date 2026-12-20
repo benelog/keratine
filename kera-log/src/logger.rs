@@ -193,7 +193,7 @@ impl Logger {
 fn thread_name() -> String {
     let thread = std::thread::current();
     if let Some(name) = thread.name() {
-        return name.to_string();
+        return String::from(name);
     }
     let id = format!("{:?}", thread.id());
     match id.strip_prefix("ThreadId(").and_then(|rest| rest.strip_suffix(')')) {

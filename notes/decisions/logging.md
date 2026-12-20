@@ -58,7 +58,7 @@ With `log_requests`, each request wrote its line to the console and the file on 
   `WhenFull::Wait` and `WhenFull::Drop` give the other two, and `capacity` the size; 8,192 is about a tenth of a second of the measured rate, and a few megabytes of copies.
 - **The writer takes the whole queue at once.**
   It swaps the queue for an empty one under the lock and hands the records to `Appender::append_all`, which `Console` makes one `write` and `RollingFile` one `write` between rolls, under one taking of its lock.
-  The thread that logs holds the lock for a push, and wakes the writer only when the queue was empty, since the writer sleeps on nothing else.
+  The thread that logs holds the lock for a push, and wakes the writer only when the writer sleeps with no timeout or the queue reaches half its capacity ("When the writer wakes, and how long a record waits (#70)").
 - **Flushing is the program's to call.**
   `Logger::flush(timeout)` waits until each appender has written what it was given, and says whether all was; a program calls it after its server has stopped and before it exits, since `std::process::exit` runs no destructor, and `example-todo` calls it last in its stop ("Stopping on a signal, within a deadline (#56)" in `decisions/server.md`) and before each exit that follows an error.
   Dropping an `Async`, with the last clone of its logger, writes what is queued and joins the thread.
@@ -66,3 +66,31 @@ With `log_requests`, each request wrote its line to the console and the file on 
 - **Rejected.**
   One `Async` over both appenders, to copy and queue each record once, was tried as a scratch build and gained nothing that the machine's noise didn't hide, so an `Async` wraps one appender.
   `std::sync::mpsc::sync_channel` gives a bounded queue but neither a batch taken in one step nor a count of what was dropped, which a `Mutex` around a `Vec` and three `Condvar`s give.
+
+## When the writer wakes, and how long a record waits (#70)
+
+#58's writer slept whenever it found the queue empty, and the record that found it empty woke it with a futex.
+A writer that keeps up finds the queue empty at once, so #57's trace of the O3 `example-todo` on `/health` saw about one append in five wake it, at about 7 µs each, and `perf` put 9.5% of the server's samples under the workers' `log_with` and 14.5% in the writer.
+
+- **The writer gathers for 10 milliseconds before it takes the queue.**
+  It takes the queue at most once each 10 ms, counted from its last take, and while it waits on its timeout no record wakes it, so a burst costs no wake at all and comes as one batch, one `write` for the console and one for the file.
+  When a whole 10 ms brings nothing, it sleeps with no timeout and says so in the queue's state, and the next record wakes it; it then gathers for 10 ms from that wake, so a burst after a quiet spell wakes it once.
+  The flag is the LMAX Disruptor's `LiteBlockingWaitStrategy`, whose producers signal the consumer only when it has said that it sleeps, and the timeout is that of Log4j 2's async loggers, whose default `Timeout` wait strategy wakes every 10 ms.
+- **A record waits at most 10 ms, or until the write before it ends.**
+  A record queued while the writer gathers is taken when the 10 ms since the last take are up; one queued while the writer writes is taken when that write ends, or when the 10 ms are up if that is later; one queued while it sleeps wakes it and is taken 10 ms later.
+  The write of a batch is the appender's, so a slow disk lengthens it, as it would any write; the 10 ms are the bound that gathering adds.
+  A lone request's line was in `example-todo`'s file 20 ms after `curl` had its answer, each of three times.
+- **A flush, the close and a queue half full end the gathering at once.**
+  `flush` and dropping the `Async` wake the writer as before, and it takes the queue without waiting out its time, so `Logger::flush` at stop is no slower.
+  The record that brings the queue to half its capacity, 4,096 of the default 8,192, wakes the writer once until it takes the queue, so a burst faster than the writer gathers in 10 ms is written before the queue fills, and the full-queue policy applies, as before, only where the writer can't keep up.
+- **10 ms, not 1 ms or 100 ms.**
+  At the rates measured, 100,000 to 230,000 records a second for each appender, 10 ms is 1,000 to 2,300 records a batch, under half the queue, and a hundred timeouts a second, which cost the writer nothing worth counting; a line on a terminal or in a file is not read within 10 ms.
+  1 ms would wake the writer ten times as often for batches of a few hundred, and 100 ms would fill the queue past half at these rates, so the fill level would do the waking.
+  It is a constant, not an option, as Logback's `AsyncAppender` has none either; a test sets it through a constructor that only tests see.
+- **The copy uses `String::from`.**
+  `perf` showed `to_string` on the record's `&str`s going through `Display` and its formatter (`Formatter::pad`, `write_str` and a growing buffer), so `Queued::of` and the logger's thread name copy with `String::from`, which allocates the length once and copies.
+- **Rejected.**
+  Writing without waking, on a timer alone, would wake an idle program a hundred times a second for nothing, where a writer that sleeps with no timeout costs nothing until a record comes.
+  Waking for a record at the level that waits for room, as the issue suggested, was left out: a warning is rare, and 10 ms is no later than a reader sees it; a record still queued when the process aborts is lost either way.
+  What is left of `log_with` is the copy, its allocations and the queue's lock, which every worker shares: 10 to 12% of its samples spun for that lock.
+  A queue for each worker, merged by the writer, would end the spinning at the cost of keeping the order across threads by a counter, and was left for when it shows.

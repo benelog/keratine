@@ -504,6 +504,7 @@ info!(repository_log, "added {}", id);                           // formats noth
 
 Keratine's own messages go to `keratine.app` (a 5xx's message), `keratine.requests` (each request, with `log_requests`) and `keratine.server` (an `accept` or `epoll` failure).
 `Async` writes an appender's records from a thread of its own, through a queue of 8,192 that drops request lines rather than slow the server when it is full and holds warnings until there is room, and `log.flush(timeout)` writes what is queued before the program exits; it took the cost of `log_requests` on `example-todo` from about a quarter of its rate to about an eighth (`notes/load.md`).
+Its writer gathers records for 10 ms before it writes them, so a burst of requests wakes it once at most and costs one write a batch, which cut the server's processor time for a `/health` request by about a sixth (`notes/load.md`, "The request log's wakes (#70)").
 Without `App::logger`, they go to standard error at `INFO`, as `%msg%n`, which prints what Keratine printed before it had a logger.
 The patterns know `%d{...}`, `%level`, `%logger{n}`, `%thread`, `%msg`, `%X{key}`, `%n` and `%%`, with widths such as `%-5level`; a `Context` adds the fields that `%X` prints.
 A failing appender, such as a file on a full disk, never panics: it says so once on standard error and drops records until it works again.

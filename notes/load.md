@@ -355,6 +355,56 @@ The p50 of HTTP/1.1 was 0.27 ms written by the worker, 0.22 ms through `Async` a
 Written by the worker, the request log cost about a quarter of the rate, as #58 measured; through `Async` it costs about an eighth.
 What is left is the copy of each record into each queue, and the writers' own work, two lines a request laid out and written at about 180,000 lines a second, on cores that the workers and the client already fill.
 
+## The request log's wakes (#70)
+
+Measured on 21 December 2026 from 03:53 to 03:58 on the same 8-core machine as #57's runs, with other sessions' builds running throughout: the load average was 22 when the first run began and 65 when the last ended, and processors 6 and 7 were left to another session.
+The two programs were `example-todo` built by `bazel build --config=release //example-todo:todo` at `175b939` (before) and with this change (after), and the client `keratine-core/bench:load` built the same way, with `/health 5 50 10`: 5 seconds over HTTP/1.1 on 50 kept-alive connections, then 5 over HTTP/2 on 50 connections of 10 streams each.
+Each run started a new server with its defaults, its request log on and written through `Async` to standard error, sent to a file, and to its rolling file, both on a `tmpfs`; before and after took turns, the order turned round each round, four rounds a layout.
+Every request got a 200.
+
+With the server on processors 0 to 3 (16 workers) and the client on 4 and 5, from 03:55 with the load average at 28 to 60:
+
+| `GET /health` | Before | After |
+|---|---|---|
+| HTTP/1.1 | 115,235, 105,772, 106,866 and 101,107/s; mean 107,245/s | 114,541, 105,552, 109,889 and 100,428/s; mean 107,603/s |
+| HTTP/2 x10 | 142,530, 152,424, 176,749 and 138,468/s; mean 152,543/s | 167,797, 149,073, 170,473 and 143,101/s; mean 157,611/s |
+| The server's processor time a request | 21.3 to 21.8 µs; mean 21.4 µs | 17.8 to 18.4 µs; mean 18.1 µs |
+
+No record was dropped in these runs, and HTTP/1.1's rate was the client's, on its two processors, in both.
+
+With the server and the client both on processors 0 to 5 (24 workers), from 03:56 with the load average at 54 to 56:
+
+| `GET /health` | Before | After |
+|---|---|---|
+| HTTP/1.1 | 172,987, 227,393, 191,675 and 209,137/s; mean 200,298/s | 193,441, 226,562, 210,649 and 213,566/s; mean 211,055/s |
+| HTTP/2 x10 | 118,223, 137,725, 149,720 and 161,497/s; mean 141,791/s | 161,422, 177,907, 157,742 and 160,190/s; mean 164,315/s |
+| The server's processor time a request | 18.9 to 21.4 µs; mean 20.1 µs | 17.8 to 19.4 µs; mean 18.4 µs |
+
+Here the writers shared their processors with the client and the workers, and both programs dropped records in three of four runs, up to 114,185 before and 114,987 after, as `WhenFull::DropBelow(Level::Warn)` does where the writer can't keep up.
+
+Rattle's tracer, with a zone on each function of `kera_log` and `keratine::server`, as #57 took it, on the server on 0 to 3 and the client on 4 and 5, 3 seconds a protocol, two runs each in turn from 03:54 with the load average at 22 to 32:
+
+| Traced, `GET /health` | Before | After |
+|---|---|---|
+| Requests | 604,459 and 732,321 | 803,434 and 786,072 |
+| `Logger::log_with` a request | 8.0 and 5.8 µs | 2.5 and 1.8 µs |
+| `Async::append`, two a request, in all | 4,507 and 3,906 ms | 1,735 and 1,126 ms |
+| Futex wakes (`_wake`) of the whole server | 371,876 and 461,854 | 46,282 and 32,466 |
+| `write` calls, the writers' | 352,889 and 431,103 | 1,186 and 1,167 |
+
+So the server's futex wakes, its own included, came to one for each 35 to 48 appends at most, from about one in three, and the writers made one `write` for each 1,350 records, one each 10 ms, from one for each 3.4.
+`log_with` took a third of its time before, measured beside it, and under half of #57's 5.1 µs on a quiet machine.
+
+`perf record -F 999 --call-graph lbr`, as #57 took it, on the same layout, two runs each:
+
+| Share of the server's samples, `GET /health` | Before | After |
+|---|---|---|
+| Under the workers' `Logger::log_with` | 9.2% and 7.5% | 3.2% and 3.4% |
+| The writers' thread, `kera_log::asynchronous::run` | 15.9% and 12.3% | 5.7% and 5.3% |
+
+Before, a third of `log_with`'s samples were in the kernel, where the wakes are spent, and `to_string` on each of the record's texts went through the formatter; after, its samples are the copy, its allocations and the queue's lock, 10 to 12% of them spinning for it.
+`notes/decisions/logging.md` ("When the writer wakes, and how long a record waits (#70)") has the design.
+
 ## Workers past the core count, and shards (#59)
 
 Measured on 20 December 2026 on the same 8-core machine, shared with other sessions' builds, with `example-todo` built by `bazel build //example-todo:todo` (a dev build, not O3): before, at `8c36a96`, with one `epoll` set and one table for every worker, and after, with the shards of "Shards of workers, and how many (#59)" in `decisions/server.md`; nothing else differed.

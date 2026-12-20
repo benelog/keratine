@@ -12,6 +12,10 @@ const DEFAULT_CAPACITY: usize = 8192;
 /// How often, at most, `Async` says on standard error how many records it dropped.
 const REPORT_EVERY_MILLIS: u64 = 1000;
 
+/// How long the writer gathers records before it takes the queue, unless it fills to half, a flush is wanted or the
+/// `Async` is dropped; it is also the longest that a record waits for a writer that isn't busy writing.
+const GATHER_MILLIS: u64 = 10;
+
 /// What `Async` does with a record that finds its queue full.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WhenFull {
@@ -37,17 +41,18 @@ struct Queued {
 }
 
 impl Queued {
+    /// Copies with `String::from`, since `to_string` on a `&str` goes through `Display` and its formatter (#70).
     fn of(record: &Record<'_>) -> Queued {
-        let mut attributes = Vec::new();
+        let mut attributes = Vec::with_capacity(record.attributes.len());
         for (key, value) in record.attributes {
-            attributes.push((key.to_string(), value.to_string()));
+            attributes.push((String::from(*key), String::from(*value)));
         }
         Queued {
             time_millis: record.time_millis,
             level: record.level,
-            logger: record.logger.to_string(),
-            thread: record.thread.to_string(),
-            message: record.message.to_string(),
+            logger: String::from(record.logger),
+            thread: String::from(record.thread),
+            message: String::from(record.message),
             fields: record.fields.to_vec(),
             attributes,
         }
@@ -71,6 +76,14 @@ struct State {
     flush_complete: bool,
     /// Set when the `Async` is dropped: the writer writes what is queued and ends.
     closed: bool,
+    /// Whether the writer sleeps with no timeout, so that the next record has to wake it.
+    asleep: bool,
+    /// Whether the queue reached half its capacity since the writer last took it, and the writer was woken for it.
+    hurry: bool,
+    /// How long the writer gathers records: `GATHER_MILLIS` but in tests.
+    gather: Duration,
+    /// How many records woke the writer, since the appender was made.
+    woken: u64,
 }
 
 struct Shared {
@@ -107,6 +120,8 @@ impl Shared {
 ///
 /// The record's parts are copied where it is logged, and the appender lays it out on the writer's thread and writes
 /// what was queued with one `append_all`, which `Console` and `RollingFile` make one write. Records keep their order.
+/// The writer gathers records for 10 milliseconds before it takes the queue, so a burst wakes it once at most, and a
+/// record waits that long, or until the write before it ends, unless the queue fills to half or a flush is wanted.
 /// The queue holds 8,192 records unless `capacity` says otherwise, and `when_full` says what a record that finds it full
 /// does, `WhenFull::DropBelow(Level::Warn)` by default: an `INFO` request line is dropped and counted rather than slow
 /// the server, and a warning or an error waits. What was dropped is said on standard error, at most once a second.
@@ -128,6 +143,17 @@ pub struct Async {
 impl Async {
     /// Starts the thread that writes `appender`'s records, named `kera-log`.
     pub fn new<A: Appender + 'static>(appender: A) -> Async {
+        Async::start(appender, Duration::from_millis(GATHER_MILLIS))
+    }
+
+    /// An `Async` whose writer gathers records for `gather` in place of `GATHER_MILLIS`, so that a test can tell a wake
+    /// from the end of the gathering.
+    #[cfg(test)]
+    pub(crate) fn gathering<A: Appender + 'static>(appender: A, gather: Duration) -> Async {
+        Async::start(appender, gather)
+    }
+
+    fn start<A: Appender + 'static>(appender: A, gather: Duration) -> Async {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 queue: Vec::new(),
@@ -139,6 +165,10 @@ impl Async {
                 flush_deadline: None,
                 flush_complete: true,
                 closed: false,
+                asleep: false,
+                hurry: false,
+                gather,
+                woken: 0,
             }),
             wake: Condvar::new(),
             room: Condvar::new(),
@@ -175,6 +205,18 @@ impl Async {
     /// How many records were dropped because the queue was full, since the appender was made.
     pub fn dropped(&self) -> u64 {
         self.shared.lock().dropped_in_all
+    }
+
+    /// How many records woke the writer, since the appender was made.
+    #[cfg(test)]
+    pub(crate) fn wakes(&self) -> u64 {
+        self.shared.lock().woken
+    }
+
+    /// Whether the writer sleeps with no timeout, waiting for a record to wake it.
+    #[cfg(test)]
+    pub(crate) fn sleeping(&self) -> bool {
+        self.shared.lock().asleep
     }
 
     fn waits(&self, level: Level) -> bool {
@@ -214,11 +256,20 @@ impl Appender for Async {
             }
             state.waiting = state.waiting.saturating_sub(1);
         }
-        let first = state.queue.is_empty();
         state.queue.push(queued);
+        // A writer that gathers takes the queue when its time is up, so a record wakes it only if it sleeps with no
+        // timeout, or if the queue has reached half its capacity, once until the writer takes it.
+        let half = !state.hurry && state.queue.len().saturating_mul(2) >= self.capacity;
+        if half {
+            state.hurry = true;
+        }
+        let wake = state.asleep || half;
+        if wake {
+            state.asleep = false;
+            state.woken = state.woken.saturating_add(1);
+        }
         drop(state);
-        // The writer sleeps only on an empty queue, so a record behind others needs no call to wake it.
-        if first {
+        if wake {
             self.shared.wake.notify_one();
         }
         Ok(())
@@ -262,6 +313,10 @@ impl Drop for Async {
 
 /// The writer: takes the whole queue at once, hands it to the appender, and answers flushes, until it is closed and
 /// the queue is empty.
+///
+/// It takes the queue at most once each `gather`, counted from its last take, so that the records of a burst wait for
+/// one another and no record wakes it; when a whole `gather` brings nothing, it sleeps until a record wakes it, and
+/// then gathers again from then. A flush, the close, or a queue half full ends the gathering at once.
 fn run(shared: Arc<Shared>) {
     let mut batch: Vec<Queued> = Vec::new();
     let mut flushed: u64 = 0;
@@ -269,17 +324,38 @@ fn run(shared: Arc<Shared>) {
     let mut complete = true;
     let mut unreported: u64 = 0;
     let mut last_report: Option<Instant> = None;
+    // When the writer last took the queue, or last woke from a sleep with no timeout.
+    let mut since = Instant::now();
     loop {
         batch.clear();
         let (flush_wanted, flush_deadline, closed, waiting) = {
             let mut state = shared.lock();
-            while state.queue.is_empty() && state.flush_wanted == flushed && !state.closed {
-                state = match shared.wake.wait(state) {
-                    Ok(state) => state,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
+            while !state.hurry && state.flush_wanted == flushed && !state.closed {
+                let gathered = since.elapsed();
+                if gathered < state.gather {
+                    let left = state.gather - gathered;
+                    state = match shared.wake.wait_timeout(state, left) {
+                        Ok((state, _)) => state,
+                        Err(poisoned) => poisoned.into_inner().0,
+                    };
+                    continue;
+                }
+                if !state.queue.is_empty() {
+                    break;
+                }
+                state.asleep = true;
+                while state.queue.is_empty() && state.flush_wanted == flushed && !state.closed {
+                    state = match shared.wake.wait(state) {
+                        Ok(state) => state,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                }
+                state.asleep = false;
+                since = Instant::now();
             }
             std::mem::swap(&mut state.queue, &mut batch);
+            state.hurry = false;
+            since = Instant::now();
             unreported = unreported.saturating_add(state.dropped);
             state.dropped = 0;
             (state.flush_wanted, state.flush_deadline, state.closed, state.waiting)

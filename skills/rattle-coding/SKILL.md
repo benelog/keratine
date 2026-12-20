@@ -281,6 +281,10 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   The trace's path has to end in `trace` (`the trace's path has to end with "trace"`), what O3 inlined has no zone (`note: no function is left for keratine::server::take_job`), and a 6-second run of 1.3 million requests wrote 1.5 GB to `/dev/shm`.
 - **`perf` resolves Rattle's functions, but only LBR gives their callers.**
   With `perf_event_paranoid` at 1, `perf record -g` gave garbage callers, since Rattle's code keeps no frame pointer, and `--call-graph dwarf` gave none past the sampled function, but `--call-graph lbr` on an Intel processor gave whole user-space chains, a system call's samples charged to its caller (#57).
+- **Rattle's executables share one build id, so `perf` names a second one's functions from the first.**
+  Two O3 builds of `example-todo` both carried `Build ID: faf2c063b09216d582b8f53cf56580670bff29af` (#70), and `perf report` on the second's samples printed the first's names from `~/.debug`, such as `core::panicking::impl-Location::text` where `os::lock::contend` was; `perf buildid-cache --remove BINARY` before each report and `perf record -N`, which caches nothing, gave each its own.
+- **`to_string()` on a `&str` formats it.**
+  The library's `ToString` is the blanket impl over `Display`, with no special case for `str`, so `perf` found `Formatter::pad`, `write_str` and a growing buffer under `kera-log`'s copy of a record (#70); `String::from(text)` allocates the length once and copies.
 - **`eprintln!` panics when standard error can't be written, as in Rust.**
   With `2>/dev/full`, `example-todo` stopped cleanly and then died with `SIGILL`, exit status 132, from an `eprintln!` after the server had stopped (#74); a message that may meet a full disk goes through `writeln!(std::io::stderr(), …)` with its error ignored.
   `example-todo:full_disk_test` runs it with standard error and `--log` on `/dev/full`, where every write fails with `ENOSPC`, and reads the port that it can't print from the inodes in `/proc/PID/fd` and the listening entries of `/proc/net/tcp`.
