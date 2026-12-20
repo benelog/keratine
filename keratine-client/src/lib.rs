@@ -15,6 +15,9 @@
 //! plain Rattle with contracts that the build proves, since a response comes from the network: the same proofs that
 //! keep the server's request parser from being read two ways keep a response from being read two ways.
 //!
+//! `Client::send_streaming` returns once the head has come, with a `StreamingResponse` whose body is an `io::Read` that
+//! reads it as it comes, past `max_body_bytes`.
+//!
 //! A body is read by its `Content-Length`, as chunks, or until the connection closes. Over TLS, an end without
 //! close_notify is not a clean end, so a body that only the end frames is reported as `ClientError::BodyCut` then,
 //! as is any body that ends before its length or its last chunk.
@@ -27,11 +30,13 @@ mod client;
 mod error;
 mod h2;
 mod response_head;
+mod streaming;
 mod url;
 
 pub use client::{Client, ClientConfig, Request, Response};
 pub use error::{ClientError, Phase};
 pub use response_head::{framing, parse_response_head, Framing, HeadError, ResponseHead};
+pub use streaming::StreamingResponse;
 pub use url::Url;
 
 #[cfg(test)]

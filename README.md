@@ -17,6 +17,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   `keratine-client` calls other services over HTTP and HTTPS, and reads their responses with the server's proved framing and a response-head parser whose contracts the build proves too.
   It keeps connections alive in a pool for the next request to the same origin, and speaks HTTP/2 to a server that chooses `h2` by ALPN, with the requests of every thread sharing one connection as streams.
   A response gives its trailers over both protocols, where gRPC puts its status.
+  `send_streaming` gives a body as an `io::Read` as it comes, as large as it likes or without end, while a reader that falls behind holds an HTTP/2 server at the stream's window.
 * **Plain functions.**
   A handler is `Fn(&Request) -> Result<Response, HttpError>`, registered as a closure or a function name, and what runs is what the code registers.
 * **Failures are values.**
@@ -470,6 +471,7 @@ Its live check also passes against `github.com`, `example.com` and `www.rfc-edit
 `keratine-client`'s live check (`bazel run //keratine-client:live_check`) fetches `http://example.com/` and `https://www.google.com/`, and pages framed by `Content-Length` over both, each twice, the second time over the connection that the first one kept.
 `https://www.google.com/`, `https://github.com/` and `https://example.com/` choose HTTP/2, and four fetches at once from four threads share the origin's one connection.
 Four more at once on a new client, which has no connection yet, open one between them: one thread opens it and the others wait for it.
+Each page is then read as it comes, to its end and once dropped after its first piece; a body dropped before its end leaves the next fetch a new connection over HTTP/1.1 and the same one over HTTP/2.
 
 `notes/decisions.md` and the files under `notes/decisions/` explain each piece and what was rejected.
 

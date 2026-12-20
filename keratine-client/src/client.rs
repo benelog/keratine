@@ -8,7 +8,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use kera_tls::{TlsConfig, TlsError, TlsStream, TrustAnchors};
@@ -16,11 +16,13 @@ use keratine::head::{is_token, lists_token, Field};
 use keratine::wire::{head_bytes, is_clean, Chunk, Inbox};
 
 use crate::h2::{self, H2Connection};
+use crate::streaming::StreamingResponse;
 use crate::response_head::{framing, parse_response_head, parse_trailers, Framing, HeadError, ResponseHead};
 use crate::url::Url;
 use crate::{ClientError, Phase};
 
-/// Timeouts and limits. Each timeout bounds the whole of its part, not each read, as the server's do.
+/// Timeouts and limits. Each timeout bounds the whole of its part, not each read, as the server's do, but for a body
+/// read by `send_streaming`, whose `body_timeout` bounds each wait for more of it.
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
     /// For connecting and the TLS handshake. Looking up the host's name has no timeout of its own.
@@ -29,11 +31,14 @@ pub struct ClientConfig {
     pub write_timeout: Duration,
     /// For the response's head, from the end of the request.
     pub head_timeout: Duration,
-    /// For the response's body, from the end of its head.
+    /// For the response's body, from the end of its head; for a body read by `send_streaming`, for each wait for more
+    /// of it, since such a body may never end.
     pub body_timeout: Duration,
     /// For the response's head and its trailers together: over HTTP/1.1 the bytes of the final head and of the
     /// trailer section's field lines, and over HTTP/2 the size of both field lists, as RFC 9113 (6.5.2) counts it.
     pub max_head_bytes: usize,
+    /// For a body that `send` reads whole; for a body read by `send_streaming`, for each chunk of a chunked one, which is
+    /// held whole until it ends.
     pub max_body_bytes: usize,
     /// Sent as `User-Agent` unless the request has its own; empty sends none.
     pub user_agent: String,
@@ -197,8 +202,8 @@ pub struct Response {
     headers: Vec<(String, String)>,
     framing: Framing,
     body: Vec<u8>,
-    trailers: Vec<(String, String)>,
-    reused: bool,
+    pub(crate) trailers: Vec<(String, String)>,
+    pub(crate) reused: bool,
     http2: bool,
 }
 
@@ -254,19 +259,36 @@ fn may_be_trailer(name: &[u8]) -> bool {
     )
 }
 
+/// The trailers of an HTTP/1.1 response that may be trailers, as pairs.
+pub(crate) fn kept_trailers(trailers: Vec<Field>) -> Vec<(String, String)> {
+    let mut kept = Vec::with_capacity(trailers.len());
+    for field in trailers {
+        if may_be_trailer(&field.name) {
+            kept.push(field_pair(&field.name, &field.value));
+        }
+    }
+    kept
+}
+
+/// The trailers of an HTTP/2 response that may be trailers, as pairs.
+pub(crate) fn kept_h2_trailers(trailers: Vec<kera_h2::Field>) -> Vec<(String, String)> {
+    let mut kept = Vec::with_capacity(trailers.len());
+    for field in trailers {
+        if may_be_trailer(&field.name) {
+            kept.push(field_pair(&field.name, &field.value));
+        }
+    }
+    kept
+}
+
 impl Response {
-    fn from_head(head: ResponseHead, framing: Framing, body: Vec<u8>, trailers: Vec<Field>) -> Response {
+    pub(crate) fn from_head(head: ResponseHead, framing: Framing, body: Vec<u8>, trailers: Vec<Field>) -> Response {
         let ResponseHead { is_http10, status, reason, fields, .. } = head;
         let mut headers = Vec::with_capacity(fields.len());
         for field in fields {
             headers.push(field_pair(&field.name, &field.value));
         }
-        let mut kept = Vec::with_capacity(trailers.len());
-        for field in trailers {
-            if may_be_trailer(&field.name) {
-                kept.push(field_pair(&field.name, &field.value));
-            }
-        }
+        let kept = kept_trailers(trailers);
         Response {
             status,
             reason: String::from_utf8_lossy(&reason).to_string(),
@@ -286,12 +308,7 @@ impl Response {
         for field in fields {
             headers.push(field_pair(&field.name, &field.value));
         }
-        let mut kept = Vec::with_capacity(trailers.len());
-        for field in trailers {
-            if may_be_trailer(&field.name) {
-                kept.push(field_pair(&field.name, &field.value));
-            }
-        }
+        let kept = kept_h2_trailers(trailers);
         Response { status, reason: String::new(), is_http10: false, headers, framing, body, trailers: kept, reused: false, http2: true }
     }
 
@@ -359,6 +376,10 @@ impl Response {
         self.body
     }
 
+    pub(crate) fn take_body(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.body)
+    }
+
     pub fn text(&self) -> Result<&str, ClientError> {
         std::str::from_utf8(&self.body).map_err(|_| ClientError::BadResponse("the body is not UTF-8"))
     }
@@ -370,7 +391,9 @@ impl Response {
 pub struct Client {
     config: ClientConfig,
     anchors: Option<Arc<TrustAnchors>>,
-    idle: Mutex<Vec<Idle>>,
+    /// In an `Arc`, so that a body read by `send_streaming` gives its connection back after the call has returned, and a
+    /// `Weak` to it finds the pool gone once the client is.
+    idle: Arc<Mutex<Vec<Idle>>>,
     /// The HTTP/2 connections, each shared by every request to its origin.
     h2: Mutex<Vec<Arc<H2Connection>>>,
     /// The origins to which a connection that may speak HTTP/2 is being opened, and those that chose HTTP/1.1.
@@ -461,7 +484,7 @@ impl Drop for Opening<'_> {
 }
 
 /// A connection that waits in the pool for its origin's next request.
-struct Idle {
+pub(crate) struct Idle {
     connection: Connection,
     since: Instant,
 }
@@ -491,13 +514,98 @@ pub(crate) enum Failure {
     Other(ClientError),
 }
 
+impl Failure {
+    pub(crate) fn into_error(self) -> ClientError {
+        match self {
+            Failure::Unanswered(error) | Failure::Refused(error) | Failure::Other(error) => error,
+        }
+    }
+}
+
+/// What a request gives its caller: a whole `Response`, or a `StreamingResponse` whose body is still to be read. `send`
+/// and `send_streaming` share how a connection is found, opened and given a request, and differ only here.
+pub(crate) trait Answer: Sized {
+    /// The answer over an HTTP/1.1 connection, which it gives back to the pool or closes.
+    fn over_http1(client: &Client, connection: Connection, request: &Request, head: &[u8], keeps_alive: bool) -> Result<Self, Failure>;
+    /// The answer on a stream of a shared HTTP/2 connection.
+    fn over_http2(shared: &Arc<H2Connection>, request: &Request, config: &ClientConfig) -> Result<Self, Failure>;
+    /// Says that it came over a connection that an earlier request had opened.
+    fn set_reused(&mut self);
+}
+
+impl Answer for Response {
+    fn over_http1(client: &Client, connection: Connection, request: &Request, head: &[u8], keeps_alive: bool) -> Result<Response, Failure> {
+        client.exchange(connection, request, head, keeps_alive)
+    }
+
+    fn over_http2(shared: &Arc<H2Connection>, request: &Request, config: &ClientConfig) -> Result<Response, Failure> {
+        shared.send(request, config)
+    }
+
+    fn set_reused(&mut self) {
+        self.reused = true;
+    }
+}
+
+impl Answer for StreamingResponse {
+    fn over_http1(client: &Client, connection: Connection, request: &Request, head: &[u8], keeps_alive: bool) -> Result<StreamingResponse, Failure> {
+        let opened = client.exchange_head(connection, request, head, keeps_alive)?;
+        let pool = Pool {
+            idle: Arc::downgrade(&client.idle),
+            max_idle_per_origin: client.config.max_idle_per_origin,
+            idle_timeout: client.config.idle_timeout,
+        };
+        Ok(StreamingResponse::over_http1(opened, pool, &client.config))
+    }
+
+    fn over_http2(shared: &Arc<H2Connection>, request: &Request, config: &ClientConfig) -> Result<StreamingResponse, Failure> {
+        H2Connection::open(shared, request, config)
+    }
+
+    fn set_reused(&mut self) {
+        self.set_reused_connection();
+    }
+}
+
+/// Where a body read by `send_streaming` gives its HTTP/1.1 connection back once it is read to its end: the client's
+/// pool, unless the client has gone.
+pub(crate) struct Pool {
+    pub(crate) idle: Weak<Mutex<Vec<Idle>>>,
+    pub(crate) max_idle_per_origin: usize,
+    pub(crate) idle_timeout: Duration,
+}
+
+impl Pool {
+    /// Puts the connection in the pool, or closes it if the client has gone.
+    pub(crate) fn put(&self, mut connection: Connection) {
+        match self.idle.upgrade() {
+            Some(idle) => put_idle(&idle, connection, self.max_idle_per_origin, self.idle_timeout),
+            None => connection.close(),
+        }
+    }
+}
+
+/// What came of a request over HTTP/1.1 once the response's head has: the connection, with the body still in it.
+pub(crate) struct Opened {
+    pub(crate) connection: Connection,
+    /// What came after the head, which starts the body.
+    pub(crate) inbox: Inbox,
+    pub(crate) head: ResponseHead,
+    pub(crate) framing: Framing,
+    /// Whether the connection may go back to the pool once the body has been read: the response leaves it open, and
+    /// the client keeps connections.
+    pub(crate) keeps: bool,
+    /// What the trailers may take of `max_head_bytes`, after the head.
+    pub(crate) max_trailers: usize,
+}
+
 impl Client {
     /// A client for `http` URLs. An `https` request needs trust anchors, from `with_anchors` or `with_system_anchors`.
     pub fn new() -> Client {
         Client {
             config: ClientConfig::default(),
             anchors: None,
-            idle: Mutex::new(Vec::new()),
+            idle: Arc::new(Mutex::new(Vec::new())),
             h2: Mutex::new(Vec::new()),
             openings: Mutex::new(Openings::default()),
             opened: Condvar::new(),
@@ -515,7 +623,7 @@ impl Client {
         Client {
             config: ClientConfig::default(),
             anchors: Some(anchors),
-            idle: Mutex::new(Vec::new()),
+            idle: Arc::new(Mutex::new(Vec::new())),
             h2: Mutex::new(Vec::new()),
             openings: Mutex::new(Openings::default()),
             opened: Condvar::new(),
@@ -554,6 +662,23 @@ impl Client {
     /// Over HTTP/2, a request takes a stream of the origin's connection; one that the server refused, by
     /// REFUSED_STREAM or a GOAWAY below its stream, is sent again over a new connection, whatever its method.
     pub fn send(&self, request: &Request) -> Result<Response, ClientError> {
+        self.dispatch(request)
+    }
+
+    /// Sends `request` as `send` does, and returns once the response's head has come, with its body to be read from
+    /// the `StreamingResponse` as an `io::Read`, as it comes; `max_body_bytes` doesn't bound it, so a body may be as
+    /// large as the caller likes, or never end.
+    ///
+    /// Over HTTP/1.1, the connection goes back to the pool once the body has been read to its end, and is closed if the
+    /// response is dropped before then. Over HTTP/2, what the caller hasn't read holds the server at the stream's
+    /// window, and a response dropped before its end resets the stream with `CANCEL`, while the connection goes on.
+    /// `body_timeout` bounds each wait for more of the body rather than the whole of it.
+    pub fn send_streaming(&self, request: &Request) -> Result<StreamingResponse, ClientError> {
+        self.dispatch(request)
+    }
+
+    /// Finds a connection for `request`, or opens one, and gives it the request, for `send` and `send_streaming`.
+    fn dispatch<A: Answer>(&self, request: &Request) -> Result<A, ClientError> {
         let keeps_alive = self.config.max_idle_per_origin > 0;
         let head = request.head_bytes(&self.config.user_agent, keeps_alive)?;
         let origin = Origin::of(&request.url);
@@ -567,9 +692,9 @@ impl Client {
         let mut refused = false;
         loop {
             if let Some(shared) = self.take_h2(&origin) {
-                match shared.send(request, &self.config) {
+                match A::over_http2(&shared, request, &self.config) {
                     Ok(mut response) => {
-                        response.reused = true;
+                        response.set_reused();
                         return Ok(response);
                     }
                     Err(Failure::Refused(_)) => refused = true,
@@ -578,9 +703,9 @@ impl Client {
                 }
             }
             if let Some(connection) = self.take_idle(&origin) {
-                match self.exchange(connection, request, &head, keeps_alive) {
+                match A::over_http1(self, connection, request, &head, keeps_alive) {
                     Ok(mut response) => {
-                        response.reused = true;
+                        response.set_reused();
                         return Ok(response);
                     }
                     Err(Failure::Unanswered(_)) if request.is_idempotent() => {}
@@ -621,8 +746,9 @@ impl Client {
             }
             // The connection is in the pool, so the threads that waited for it find it.
             drop(opening);
-            let result = shared.send(request, &self.config);
-            if !keeps_alive {
+            let result = A::over_http2(&shared, request, &self.config);
+            // A streamed body that holds its stream holds the connection too, and closes it once the stream ends.
+            if !keeps_alive && Arc::strong_count(&shared) == 1 {
                 shared.close();
             }
             return match result {
@@ -632,10 +758,7 @@ impl Client {
         }
         // HTTP/1.1 takes a connection each, so the threads that waited open their own.
         drop(opening);
-        match self.exchange(connection, request, &head, keeps_alive) {
-            Ok(response) => Ok(response),
-            Err(Failure::Unanswered(error)) | Err(Failure::Refused(error)) | Err(Failure::Other(error)) => Err(error),
-        }
+        A::over_http1(self, connection, request, &head, keeps_alive).map_err(Failure::into_error)
     }
 
     /// Takes the turn to open a connection to `origin`, or waits, until `until` at most, for the thread that has it.
@@ -732,28 +855,45 @@ impl Client {
     }
 
     /// Sends the request over `connection` and reads its response; then keeps the connection, or closes it.
-    fn exchange(&self, mut connection: Connection, request: &Request, head: &[u8], keeps_alive: bool) -> Result<Response, Failure> {
+    fn exchange(&self, connection: Connection, request: &Request, head: &[u8], keeps_alive: bool) -> Result<Response, Failure> {
+        let mut opened = self.exchange_head(connection, request, head, keeps_alive)?;
+        opened.connection.set_deadline(Instant::now() + self.config.body_timeout);
+        let read = read_body(&mut opened.connection, &mut opened.inbox, opened.framing, self.config.max_body_bytes, opened.max_trailers);
+        let Opened { mut connection, inbox, head, framing, keeps, .. } = opened;
+        match read {
+            Ok((body, trailers)) => {
+                if keeps && inbox.len() == 0 && connection.buffered() == 0 {
+                    self.put_idle(connection);
+                } else {
+                    connection.close();
+                }
+                Ok(Response::from_head(head, framing, body, trailers))
+            }
+            Err(error) => {
+                connection.close();
+                Err(Failure::Other(error))
+            }
+        }
+    }
+
+    /// Sends the request over `connection` and reads its response's head, leaving the body in the connection.
+    pub(crate) fn exchange_head(&self, mut connection: Connection, request: &Request, head: &[u8], keeps_alive: bool) -> Result<Opened, Failure> {
         let sent = write_request(&mut connection, head, &request.body);
         let answers_head = request.method == "HEAD";
         let mut inbox = Inbox::new();
         let result = match sent {
-            Ok(()) => read_message(&mut connection, &mut inbox, answers_head, &self.config),
+            Ok(()) => read_message_head(&mut connection, &mut inbox, answers_head, &self.config),
             // A server may answer before it has read the whole body, as with 413, and close; its answer is worth more
             // than the failed write.
-            Err(ClientError::Io(reason)) => match read_message(&mut connection, &mut inbox, answers_head, &self.config) {
-                Ok((response, _)) => Ok((response, false)),
+            Err(ClientError::Io(reason)) => match read_message_head(&mut connection, &mut inbox, answers_head, &self.config) {
+                Ok(message) => Ok(MessageHead { stays_open: false, ..message }),
                 Err(_) => Err(ClientError::Io(reason)),
             },
             Err(error) => Err(error),
         };
         match result {
-            Ok((response, stays_open)) => {
-                if keeps_alive && stays_open && inbox.len() == 0 && connection.buffered() == 0 {
-                    self.put_idle(connection);
-                } else {
-                    connection.close();
-                }
-                Ok(response)
+            Ok(MessageHead { head, framing, stays_open, max_trailers }) => {
+                Ok(Opened { connection, inbox, head, framing, keeps: keeps_alive && stays_open, max_trailers })
             }
             Err(error) => {
                 connection.close();
@@ -793,32 +933,8 @@ impl Client {
         Some(connection)
     }
 
-    /// Puts a connection in the pool, closing those that expired, and the oldest of its origin's if there are too many.
     fn put_idle(&self, connection: Connection) {
-        let mut dropped = Vec::new();
-        match self.idle.lock() {
-            Ok(mut idle) => {
-                let mut i = 0;
-                while i < idle.len() {
-                    if idle[i].since.elapsed() >= self.config.idle_timeout {
-                        dropped.push(idle.remove(i).connection);
-                    } else {
-                        i += 1;
-                    }
-                }
-                let same = idle.iter().filter(|entry| entry.connection.origin == connection.origin).count();
-                if same >= self.config.max_idle_per_origin {
-                    if let Some(oldest) = idle.iter().position(|entry| entry.connection.origin == connection.origin) {
-                        dropped.push(idle.remove(oldest).connection);
-                    }
-                }
-                idle.push(Idle { connection, since: Instant::now() });
-            }
-            Err(_) => dropped.push(connection),
-        }
-        for mut connection in dropped {
-            connection.close();
-        }
+        put_idle(&self.idle, connection, self.config.max_idle_per_origin, self.config.idle_timeout);
     }
 
     /// How many idle connections the pool holds, for every origin: HTTP/1.1 connections that wait for a request, and
@@ -866,6 +982,34 @@ impl Client {
         for shared in idle_h2 {
             shared.close();
         }
+    }
+}
+
+/// Puts a connection in the pool, closing those that expired, and the oldest of its origin's if there are too many.
+fn put_idle(pool: &Mutex<Vec<Idle>>, connection: Connection, max_idle_per_origin: usize, idle_timeout: Duration) {
+    let mut dropped = Vec::new();
+    match pool.lock() {
+        Ok(mut idle) => {
+            let mut i = 0;
+            while i < idle.len() {
+                if idle[i].since.elapsed() >= idle_timeout {
+                    dropped.push(idle.remove(i).connection);
+                } else {
+                    i += 1;
+                }
+            }
+            let same = idle.iter().filter(|entry| entry.connection.origin == connection.origin).count();
+            if same >= max_idle_per_origin {
+                if let Some(oldest) = idle.iter().position(|entry| entry.connection.origin == connection.origin) {
+                    dropped.push(idle.remove(oldest).connection);
+                }
+            }
+            idle.push(Idle { connection, since: Instant::now() });
+        }
+        Err(_) => dropped.push(connection),
+    }
+    for mut connection in dropped {
+        connection.close();
     }
 }
 
@@ -1208,6 +1352,24 @@ pub(crate) fn read_response<S: Source>(source: &mut S, answers_head: bool, confi
 /// it is HTTP/1.1, its `Connection` field doesn't list `close`, and its body isn't framed by the connection's end
 /// (RFC 9112, 9.3). What is left in `inbox` came after the response.
 fn read_message<S: Source>(source: &mut S, inbox: &mut Inbox, answers_head: bool, config: &ClientConfig) -> Result<(Response, bool), ClientError> {
+    let MessageHead { head, framing, stays_open, max_trailers } = read_message_head(source, inbox, answers_head, config)?;
+    source.set_deadline(Instant::now() + config.body_timeout);
+    let (body, trailers) = read_body(source, inbox, framing, config.max_body_bytes, max_trailers)?;
+    Ok((Response::from_head(head, framing, body, trailers), stays_open))
+}
+
+/// A response's final head, and what it says of the body after it.
+struct MessageHead {
+    head: ResponseHead,
+    framing: Framing,
+    /// Whether the response leaves the connection open for another request.
+    stays_open: bool,
+    /// What the trailers may take of `max_head_bytes`, after the head.
+    max_trailers: usize,
+}
+
+/// Reads a response's head as `read_message` does, skipping interim ones, and leaves its body in `source` and `inbox`.
+fn read_message_head<S: Source>(source: &mut S, inbox: &mut Inbox, answers_head: bool, config: &ClientConfig) -> Result<MessageHead, ClientError> {
     source.set_deadline(Instant::now() + config.head_timeout);
     let mut head_length = 0;
     let head = loop {
@@ -1226,16 +1388,14 @@ fn read_message<S: Source>(source: &mut S, inbox: &mut Inbox, answers_head: bool
             break head;
         }
     };
-    source.set_deadline(Instant::now() + config.body_timeout);
     let framing = framing(&head, answers_head);
     let stays_open = !head.is_http10 && !lists_token(&head.fields, b"connection", b"close") && framing != Framing::UntilClose;
     // The trailers count against the same limit as the head, so that the two together stay within it.
     let max_trailers = config.max_head_bytes.saturating_sub(head_length);
-    let (body, trailers) = read_body(source, inbox, framing, config.max_body_bytes, max_trailers)?;
-    Ok((Response::from_head(head, framing, body, trailers), stays_open))
+    Ok(MessageHead { head, framing, stays_open, max_trailers })
 }
 
-fn read_more<S: Source>(source: &mut S, inbox: &mut Inbox) -> Result<usize, ReadFailure> {
+pub(crate) fn read_more<S: Source>(source: &mut S, inbox: &mut Inbox) -> Result<usize, ReadFailure> {
     let mut buffer = [0u8; 16384];
     let count = source.read_some(&mut buffer)?.min(buffer.len());
     inbox.extend(&buffer[..count]);

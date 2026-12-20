@@ -478,6 +478,37 @@ fn gives_window_back_only_as_the_caller_takes_data() {
 }
 
 #[test]
+fn held_data_gives_window_back_only_as_the_caller_uses_it() {
+    let mut h2 = Connection::new(Config { stream_window: 65536, connection_window: 65536, ..Config::default() });
+    h2.receive(&settings(&[])).unwrap();
+    h2.open_stream(&get(), true).unwrap();
+    h2.receive(&peer_head()).unwrap();
+    h2.take_output();
+    h2.receive(&data(1, &[0; 16384], false)).unwrap();
+    h2.receive(&data(1, &[0; 16384], false)).unwrap();
+    // Taken but not used: the windows stay spent, as if the data were still unread.
+    assert_eq!(h2.poll_held(1).unwrap().data.len(), 32768);
+    assert!(!has_frame(&h2.take_output(), frame::WINDOW_UPDATE));
+    h2.consume(1, 16384);
+    assert!(!has_frame(&h2.take_output(), frame::WINDOW_UPDATE));
+    h2.consume(1, 16384);
+    let sent = frames(&h2.take_output());
+    let updates: Vec<(u32, u32)> = sent.iter().map(|(header, payload)| (header.stream, frame::window_update(payload).unwrap())).collect();
+    assert_eq!(updates, vec![(0, 32768), (1, 32768)]);
+    // What is used after the stream is gone gives the connection's window back.
+    h2.receive(&data(1, &[0; 16384], false)).unwrap();
+    h2.receive(&data(1, &[0; 16384], false)).unwrap();
+    assert_eq!(h2.poll_held(1).unwrap().data.len(), 32768);
+    h2.release(1);
+    assert_eq!(rst_code(&h2.take_output(), 1), Some(ErrorCode::CANCEL.0));
+    h2.consume(1, 32768);
+    let sent = frames(&h2.take_output());
+    assert_eq!(sent.len(), 1);
+    assert_eq!((sent[0].0.kind, sent[0].0.stream), (frame::WINDOW_UPDATE, 0));
+    assert_eq!(frame::window_update(&sent[0].1).unwrap(), 32768);
+}
+
+#[test]
 fn sends_a_body_as_the_windows_allow() {
     let mut h2 = Connection::new(Config::default());
     h2.receive(&settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 10)])).unwrap();

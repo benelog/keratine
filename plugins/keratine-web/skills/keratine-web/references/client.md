@@ -1,7 +1,7 @@
 # Calling another service: `keratine_client`
 
 `keratine_client` (`@keratine//keratine-client:keratine_client`) is an HTTP/1.1 client over TCP, and over TLS 1.3 for `https`, which speaks HTTP/2 to a server that chooses it by ALPN.
-It reads a response whole, with the same proved framing that the server reads requests with, or with `kera_h2`'s proved frame parser over HTTP/2.
+It reads a response whole, or gives its body as an `io::Read` as it comes, with the same proved framing that the server reads requests with, or with `kera_h2`'s proved frame parser over HTTP/2.
 It is a crate of its own, so a server that calls nobody does not take TLS with it.
 
 Its `Request` and `Response` are other types than `keratine`'s, with other methods.
@@ -66,6 +66,48 @@ let why: Option<&str> = reply.trailer("grpc-message");
 
 A gRPC reply with no message sends its status in its only field block, which is the head, so read `header("grpc-status")` when the trailer is missing.
 A trailer is never merged into `headers()`, and one that RFC 9110 (6.5.1) says cannot be a trailer, since a reader needs it before the body, is dropped: `Content-Length`, `Transfer-Encoding`, `Content-Type`, `Content-Encoding`, `Host`, `Set-Cookie`, `Cache-Control` and the like.
+
+## A body as it comes
+
+`client.send_streaming(&request)?` returns once the head has come, with a `StreamingResponse` whose body is read as an `io::Read`.
+`max_body_bytes` does not bound it, so it serves a download larger than memory, the first bytes of a long response, and a stream that never ends, such as server-sent events or a gRPC server stream.
+
+```rust
+use std::io::Write;
+use keratine_client::{Client, ClientError, Request, StreamingResponse};
+
+fn download(client: &Client, url: &str, file: &mut std::fs::File) -> Result<u64, ClientError> {
+    let mut response: StreamingResponse = client.send_streaming(&Request::get(url)?)?;
+    if !response.is_success() {
+        return Err(ClientError::Io(format!("the status is {}", response.status())));
+    }
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut total = 0;
+    loop {
+        let count = response.read_body(&mut buffer)?;     // 0 once the body has ended
+        if count == 0 {
+            break;
+        }
+        file.write_all(&buffer[..count]).map_err(|e| ClientError::Io(e.to_string()))?;
+        total += count as u64;
+    }
+    Ok(total)                                               // response.trailers() has come by now
+}
+```
+
+| `StreamingResponse` | |
+|---|---|
+| `read_body(&mut buffer) -> Result<usize, ClientError>` | What has come, or waits for more; 0 once the body has ended |
+| `Read::read`, and so `read_to_end`, `read_exact`, `io::copy` | The same, with the failure as an `io::Error` of the same text: `UnexpectedEof` for `BodyCut`, `TimedOut`, `InvalidData` for a refused body |
+| `is_ended()` | Whether the body has been read to its end |
+| `trailer(name)`, `trailers()` | Empty until the body has ended |
+| `status()`, `header(name)`, `headers()`, `reason()`, `framing()`, `reused_connection()`, `is_http10()`, `is_http2()` | As on `Response`. Over HTTP/2, `framing()` is `Length` of `content-length`, or `UntilClose` without one |
+
+- **Read it to its end, or drop it.** Over HTTP/1.1 the connection goes back to the pool only once the body has been read to its end; dropped before then, the connection is closed, since the rest would be read as the next response. Over HTTP/2 a response dropped before its end resets its stream with `CANCEL`, and the connection goes on.
+- **A slow reader holds the server.** Over HTTP/2 what the caller hasn't read holds the stream's window, 256 KiB, so the server stops there rather than filling memory; four such readers at once fill the connection's window of 1 MiB, and the connection's other streams wait for them. Over HTTP/1.1, TCP holds the server the same way.
+- **`body_timeout` bounds each wait for more of the body**, not the whole of it, since such a body may never end. A caller that wants a deadline for the whole checks the time between reads and drops the response.
+- **A chunk of a chunked HTTP/1.1 body is held whole until it ends**, so one chunk is held to `max_body_bytes`; servers send chunks of a few KiB.
+- After a failure, every later read gives it again.
 
 JSON goes out as text and comes back through `Json::parse`:
 
@@ -133,15 +175,15 @@ let client = Client::with_system_anchors()?.with_config(ClientConfig {
 | `connect_timeout` | 10 s | Connecting and the TLS handshake. Looking up the host's name has no timeout |
 | `write_timeout` | 30 s | Each write of the request |
 | `head_timeout` | 30 s | The whole response head, from the end of the request |
-| `body_timeout` | 60 s | The whole body, from the end of its head |
+| `body_timeout` | 60 s | The whole body, from the end of its head; for `send_streaming`, each wait for more of it |
 | `max_head_bytes` | 64 KiB | The response's head and its trailers together |
-| `max_body_bytes` | 16 MiB | The response's body |
+| `max_body_bytes` | 16 MiB | The response's body; for `send_streaming`, each chunk of a chunked HTTP/1.1 body |
 | `user_agent` | `keratine-client` | Sent unless the request has its own; empty sends none |
 | `max_idle_per_origin` | 4 | Idle connections kept for each scheme, host and port; 0 keeps none |
 | `idle_timeout` | 30 s | How long an idle connection is kept |
 | `http2` | `true` | Offers `h2` before `http/1.1` by ALPN over TLS; `false` offers `http/1.1` alone |
 
-Each timeout bounds the whole of its part, not each read.
+Each timeout bounds the whole of its part, not each read, but for a body read by `send_streaming`.
 A connection whose response leaves it open goes back to a pool, and the next request to the same origin takes it.
 If the server closed a kept connection before it answered, an idempotent request (GET, HEAD, PUT, DELETE, OPTIONS, TRACE) is sent again over a new connection; a POST fails, since the server may have acted on it.
 `client.close_idle()` closes the pool's connections, and `client.idle_connections()` counts them.
@@ -179,7 +221,7 @@ Do not write calls for these from memory of reqwest or `HttpClient`; each is the
 - **No h2c, no server push, no HTTP/3.** HTTP/2 is over TLS only, by ALPN.
 - **No gRPC framing.** `trailers()` gives gRPC's status, but the length-prefixed messages in the body and their protobuf are the caller's.
 - **No JSON helper.** Set `Content-Type` and pass text, and parse the body with `Json::parse`.
-- **No streaming.** A response is read whole, up to `max_body_bytes`.
+- **No streamed request body.** A request's body is a `Vec<u8>`, sent whole; only a response's body can be read as it comes, by `send_streaming`.
 - **`Content-Length`, `Transfer-Encoding` and `Connection` are the client's own.** A request that sets one is refused when it is sent, as is a header name that is not a token or a value with a CR, an LF or a NUL.
 - **A URL with `user:password@` is refused**, since sending it leaks it, and so is a byte that is not visible ASCII: percent-encode the path and the query with `keratine::percent_encode`.
 - **TLS is 1.3 only**, with the server's chain and host name always checked. There is no switch to turn the check off; a private CA goes in through `with_anchors`.

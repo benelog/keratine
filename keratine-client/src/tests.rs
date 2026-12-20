@@ -1150,3 +1150,309 @@ fn http2_fields_follow_the_request() {
     assert_eq!(pairs, expected);
     assert!(Request::get("https://a/").unwrap().header("Connection", "close").h2_fields("x").is_err());
 }
+
+// ---- Bodies read as they come (#44)
+
+/// `length` bytes that a misplaced or lost piece would show in.
+fn pattern(length: usize) -> Vec<u8> {
+    (0..length).map(|i| (i % 251) as u8).collect()
+}
+
+/// Takes one connection for each list of answers, and serves each on a thread of its own: it reads a request and
+/// writes the next answer, then reads until the client closes. The handle gives back how many requests each
+/// connection read.
+fn serve_answers(connections: Vec<Vec<Vec<u8>>>) -> (u16, JoinHandle<Vec<usize>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let mut served = Vec::new();
+        for answers in connections {
+            let (mut stream, _) = listener.accept().unwrap();
+            served.push(thread::spawn(move || {
+                let mut count = 0;
+                for answer in answers {
+                    if read_request(&mut stream).is_empty() {
+                        return count;
+                    }
+                    count += 1;
+                    let _ = stream.write_all(&answer);
+                    let _ = stream.flush();
+                }
+                if !read_request(&mut stream).is_empty() {
+                    count += 1;
+                }
+                count
+            }));
+        }
+        served.into_iter().map(|handle| handle.join().unwrap()).collect()
+    });
+    (port, handle)
+}
+
+/// Reads a streamed body to its end in pieces of `piece` bytes.
+fn read_all(response: &mut StreamingResponse, piece: usize) -> Result<Vec<u8>, ClientError> {
+    let mut body = Vec::new();
+    let mut buffer = vec![0u8; piece];
+    loop {
+        let count = response.read_body(&mut buffer)?;
+        if count == 0 {
+            return Ok(body);
+        }
+        body.extend_from_slice(&buffer[..count]);
+    }
+}
+
+#[test]
+fn a_body_past_the_limit_is_read_as_it_comes_over_http1() {
+    let body = pattern(1 << 20);
+    let mut by_length = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+    by_length.extend_from_slice(&body);
+    let mut chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    for piece in body.chunks(8000) {
+        chunked.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+        chunked.extend_from_slice(piece);
+        chunked.extend_from_slice(b"\r\n");
+    }
+    chunked.extend_from_slice(b"0\r\nX-Checksum: done\r\nContent-Length: 5\r\n\r\n");
+    let (port, server) = serve_answers(vec![vec![by_length.clone(), chunked, by_length]]);
+    let config = ClientConfig { max_body_bytes: 64 * 1024, ..quick_config() };
+    let client = Client::new().with_config(config);
+
+    let mut response = client.send_streaming(&Request::get(&url(port, "/length")).unwrap()).unwrap();
+    assert_eq!((response.status(), response.framing()), (200, Framing::Length(body.len())));
+    assert!(!response.is_ended());
+    assert_eq!(read_all(&mut response, 7000).unwrap(), body);
+    assert!(response.is_ended());
+    // Read to its end, the body gave its connection back.
+    assert_eq!(client.idle_connections(), 1);
+    drop(response);
+
+    let mut response = client.send_streaming(&Request::get(&url(port, "/chunked")).unwrap()).unwrap();
+    assert!(response.reused_connection());
+    assert_eq!(response.framing(), Framing::Chunked);
+    let mut start = [0u8; 100];
+    assert_eq!(response.read_body(&mut start).unwrap(), 100);
+    assert!(response.trailers().is_empty());
+    let mut rest = Vec::new();
+    response.read_to_end(&mut rest).unwrap();
+    assert_eq!([&start[..], &rest[..]].concat(), body);
+    // `Content-Length` can't be a trailer, so it is dropped.
+    assert_eq!(response.trailers(), pairs(&[("X-Checksum", "done")]).as_slice());
+    assert_eq!(client.idle_connections(), 1);
+    drop(response);
+
+    // `send` still holds a body to the limit.
+    assert_eq!(client.get(&url(port, "/length")).unwrap_err(), ClientError::TooLarge("body"));
+    drop(client);
+    assert_eq!(server.join().unwrap(), vec![3]);
+}
+
+#[test]
+fn a_body_dropped_halfway_closes_its_http1_connection() {
+    let mut large = b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n".to_vec();
+    large.extend_from_slice(&pattern(1 << 20));
+    let (port, server) = serve_answers(vec![vec![large], vec![OK.to_vec()]]);
+    let client = quick();
+    let mut response = client.send_streaming(&Request::get(&url(port, "/")).unwrap()).unwrap();
+    let mut start = vec![0u8; 10_000];
+    response.read_exact(&mut start).unwrap();
+    assert_eq!(start, pattern(10_000));
+    drop(response);
+    // The rest of the body would be read as the next response, so the connection was closed and not kept.
+    assert_eq!(client.idle_connections(), 0);
+    let next = client.get(&url(port, "/")).unwrap();
+    assert!(!next.reused_connection());
+    assert_eq!(next.text().unwrap(), "ok");
+    drop(client);
+    assert_eq!(server.join().unwrap(), vec![1, 1]);
+}
+
+/// Takes `connections` connections, and on each, on a thread of its own, reads a request and writes the head and then
+/// each byte of the body after a pause of `pause`, and closes.
+fn serve_slowly(connections: usize, head: &'static [u8], body: &'static [u8], pause: Duration) -> (u16, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let mut served = Vec::new();
+        for _ in 0..connections {
+            let (mut stream, _) = listener.accept().unwrap();
+            served.push(thread::spawn(move || {
+                read_request(&mut stream);
+                let _ = stream.write_all(head);
+                for byte in body {
+                    thread::sleep(pause);
+                    if stream.write_all(&[*byte]).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        for thread in served {
+            thread.join().unwrap();
+        }
+    });
+    (port, handle)
+}
+
+#[test]
+fn a_streamed_body_times_out_for_each_wait_rather_than_the_whole() {
+    // Six bytes, one every 100 ms: the whole takes longer than `body_timeout`, and no wait does.
+    let head: &'static [u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n";
+    let (port, server) = serve_slowly(2, head, b"slowly", Duration::from_millis(100));
+    let client = quick();
+    assert_eq!(client.get(&url(port, "/")).unwrap_err(), ClientError::TimedOut(Phase::Body));
+    let mut response = client.send_streaming(&Request::get(&url(port, "/")).unwrap()).unwrap();
+    assert_eq!(read_all(&mut response, 64).unwrap(), b"slowly");
+    server.join().unwrap();
+
+    // One wait that is longer is a timeout, which every later read gives again.
+    let (port, server) = serve_slowly(1, head, b"s", Duration::from_millis(600));
+    let mut response = client.send_streaming(&Request::get(&url(port, "/")).unwrap()).unwrap();
+    let mut buffer = [0u8; 16];
+    assert_eq!(response.read_body(&mut buffer).unwrap_err(), ClientError::TimedOut(Phase::Body));
+    let error = response.read(&mut buffer).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(format!("{}", error), "timed out reading the response's body");
+    drop(response);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_streamed_body_cut_short_is_refused_as_read_body_refuses_it() {
+    use crate::streaming::Unframer;
+    let unframe = |framing: Framing, parts: &[&'static [u8]], end: Result<(), ReadFailure>| -> Result<Vec<u8>, ClientError> {
+        let mut source = Script { parts: parts.to_vec(), end };
+        let mut inbox = keratine::wire::Inbox::new();
+        let mut unframer = Unframer::new(framing, 1 << 20, 1024, Duration::from_secs(1));
+        let mut body = Vec::new();
+        // The script's parts fit the buffer.
+        let mut buffer = [0u8; 64];
+        loop {
+            let count = unframer.read(&mut source, &mut inbox, &mut buffer)?;
+            if count == 0 {
+                return Ok(body);
+            }
+            body.extend_from_slice(&buffer[..count]);
+        }
+    };
+    assert_eq!(unframe(Framing::Length(10), &[b"hello"], Ok(())), Err(ClientError::BodyCut { received: 5, expected: Some(10) }));
+    assert_eq!(unframe(Framing::Chunked, &[b"5\r\nhello\r\n", b"5\r\nwor"], Ok(())), Err(ClientError::BodyCut { received: 5, expected: None }));
+    assert_eq!(unframe(Framing::Chunked, &[b"5\r\nhello\r\n0\r\n\r\n"], Ok(())), Ok(b"hello".to_vec()));
+    assert_eq!(unframe(Framing::Chunked, &[b"5\r\nhello\r\nZ\r\n"], Ok(())), Err(ClientError::BadResponse("a chunk of the body is malformed")));
+    // A chunk is held whole until it ends, so one past the limit is refused.
+    assert_eq!(unframe(Framing::Chunked, &[b"200001\r\n"], Ok(())), Err(ClientError::TooLarge("body")));
+    assert_eq!(unframe(Framing::UntilClose, &[b"all", b" of it"], Ok(())), Ok(b"all of it".to_vec()));
+    assert_eq!(unframe(Framing::UntilClose, &[b"all"], Err(ReadFailure::Cut)), Err(ClientError::BodyCut { received: 3, expected: None }));
+    assert_eq!(unframe(Framing::Length(0), &[b"after"], Ok(())), Ok(Vec::new()));
+}
+
+/// Sends `body` on stream `id` as the client's windows allow, 256 KiB for the stream and 1 MiB for the connection by
+/// `kera_h2::Config`'s defaults, storing in `sent` how much has gone; reads WINDOW_UPDATEs while the windows are
+/// spent. Gives the code of the client's RST_STREAM if one comes.
+fn send_windowed(peer: &mut H2Peer, id: u32, body: &[u8], sent: &std::sync::atomic::AtomicUsize) -> Result<(), u32> {
+    let mut stream_window: i64 = 256 * 1024;
+    let mut connection_window: i64 = 1024 * 1024;
+    let mut at = 0;
+    while at < body.len() {
+        let room = stream_window.min(connection_window).min(16384);
+        if room > 0 {
+            let count = (body.len() - at).min(room as usize);
+            peer.data(id, &body[at..at + count], false);
+            at += count;
+            stream_window -= count as i64;
+            connection_window -= count as i64;
+            sent.store(at, std::sync::atomic::Ordering::SeqCst);
+            continue;
+        }
+        let Some((header, payload)) = peer.frame() else { return Err(0) };
+        match header.kind {
+            kera_h2::frame::WINDOW_UPDATE => {
+                let increment = kera_h2::frame::window_update(&payload).unwrap() as i64;
+                if header.stream == 0 {
+                    connection_window += increment;
+                } else if header.stream == id {
+                    stream_window += increment;
+                }
+            }
+            kera_h2::frame::RST_STREAM if header.stream == id => return Err(kera_h2::frame::rst_stream(&payload).unwrap()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_slow_reader_holds_the_http2_server_at_the_streams_window() {
+    let body = pattern(4 << 20);
+    let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = {
+        let body = body.clone();
+        let sent = sent.clone();
+        thread::spawn(move || {
+            let mut peer = H2Peer::accept(&listener);
+            let request = peer.requests(1).remove(0);
+            peer.head(request.id, &[(":status", "200"), ("content-length", &body.len().to_string())], false);
+            send_windowed(&mut peer, request.id, &body, &sent).unwrap();
+            peer.head(request.id, &[("x-checksum", "done")], true);
+            let request = peer.requests(1).remove(0);
+            peer.head(request.id, &[(":status", "200")], false);
+            peer.data(request.id, echo(&request).as_bytes(), true);
+            peer.drain();
+        })
+    };
+    let config = ClientConfig { max_body_bytes: 1 << 20, ..h2_client().config().clone() };
+    let client = h2_client().with_config(config);
+    let mut response = client.send_streaming(&Request::get(&url(port, "/large")).unwrap()).unwrap();
+    assert!(response.is_http2());
+    assert_eq!((response.status(), response.framing()), (200, Framing::Length(body.len())));
+    let mut first = [0u8; 1];
+    assert_eq!(response.read_body(&mut first).unwrap(), 1);
+    // What the caller hasn't read holds the stream's whole window, and the server can send no more.
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 256 * 1024);
+    let rest = read_all(&mut response, 10_000).unwrap();
+    assert_eq!([&first[..], &rest[..]].concat(), body);
+    assert!(response.is_ended());
+    assert_eq!(response.trailer("x-checksum"), Some("done"));
+    drop(response);
+    // The connection goes on.
+    let next = client.get(&url(port, "/next")).unwrap();
+    assert!(next.reused_connection());
+    assert_eq!(next.text().unwrap(), "GET /next 0");
+    assert_eq!(client.http2_connections(), 1);
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_body_dropped_halfway_resets_its_http2_stream_and_the_connection_goes_on() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let mut peer = H2Peer::accept(&listener);
+        let request = peer.requests(1).remove(0);
+        peer.head(request.id, &[(":status", "200")], false);
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+        let reset = send_windowed(&mut peer, request.id, &pattern(4 << 20), &sent);
+        let request = peer.requests(1).remove(0);
+        peer.head(request.id, &[(":status", "200")], false);
+        peer.data(request.id, echo(&request).as_bytes(), true);
+        peer.drain();
+        reset
+    });
+    let client = h2_client();
+    let mut response = client.send_streaming(&Request::get(&url(port, "/large")).unwrap()).unwrap();
+    assert_eq!(response.framing(), Framing::UntilClose);
+    let mut start = vec![0u8; 20_000];
+    response.read_exact(&mut start).unwrap();
+    assert_eq!(start, pattern(20_000));
+    drop(response);
+    let next = client.get(&url(port, "/next")).unwrap();
+    assert!(next.reused_connection());
+    assert_eq!(next.text().unwrap(), "GET /next 0");
+    assert_eq!(client.http2_connections(), 1);
+    drop(client);
+    assert_eq!(server.join().unwrap(), Err(kera_h2::ErrorCode::CANCEL.0));
+}

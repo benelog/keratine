@@ -368,6 +368,14 @@ impl Connection {
     /// Takes what came on the stream since the last poll, and gives back to the peer's windows what the caller took.
     /// A stream that failed gives its error, every time it is polled.
     pub fn poll(&mut self, id: u32) -> Result<Progress, H2Error> {
+        let progress = self.poll_held(id)?;
+        self.consume(id, progress.data.len());
+        Ok(progress)
+    }
+
+    /// Takes what came on the stream as `poll` does, but gives none of its data back to the windows: the caller gives
+    /// it back by `consume` as it uses it, so that data it holds unread holds the peer at the stream's window.
+    pub fn poll_held(&mut self, id: u32) -> Result<Progress, H2Error> {
         let at = self.index(id)?;
         if let Some(failure) = &self.streams[at].failure {
             return Err(failure.clone());
@@ -377,8 +385,18 @@ impl Connection {
         let data = std::mem::take(&mut stream.data);
         let ended = stream.received_end;
         let trailers = std::mem::take(&mut stream.trailers);
-        self.give_back(Some(at), data.len());
         Ok(Progress { head, data, ended, trailers })
+    }
+
+    /// Gives back `count` bytes of data that `poll_held` took on the stream and that the caller has used, at most what
+    /// it took: to the stream's window while the response goes on, and to the connection's, also once the stream has
+    /// been released or reset.
+    pub fn consume(&mut self, id: u32, count: usize) {
+        let at = match self.find(id) {
+            Lookup::Found(at) => Some(at),
+            _ => None,
+        };
+        self.give_back(at, count);
     }
 
     /// Resets the stream with `code`, unless it has closed, and forgets it, as a caller does when it gives up on a

@@ -74,6 +74,7 @@ That keeps the protocol free of sockets, threads and timeouts, which are the cli
 - **Flow control runs both ways.**
   A request's body goes out as the peer's windows on the connection and the stream allow, in frames that fit its frame size, and waits for WINDOW_UPDATE.
   What the server sends holds the windows until the caller takes it by `poll`, and only then does WINDOW_UPDATE give it back, once half a window has been taken, so a caller that reads slowly stops the server instead of filling memory: a stream holds at most its window, 256 KiB by default, and the connection 1 MiB.
+  `poll_held` takes the data without giving it back, and `consume` gives back what the caller has since used, so that data a caller holds unread still holds the window (#44); `poll` is the two at once.
 - **A response is read as the HTTP/1.1 parser reads one** (8.1 to 8.3): `:status` first and once, three digits from 100 to 599 but 101; names that are tokens in lower case; values with no CR, LF or NUL and no space at either end; none of `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding` and `upgrade`, and `te` only as `trailers`; every `content-length` the same decimal number, and the DATA exactly that long, unless the response answers HEAD or is 204 or 304, which may have no DATA.
   Interim 1xx heads are skipped, and trailers are checked by the head's rules, with no pseudo-field at all, not even `:status`; `poll` gives them in `Progress::trailers` in the poll that first gives `ended`, and empty in every other (#43).
   They come with the end because a trailer block has to end the stream, so a caller that reads the body as it comes gets them when it ends.
@@ -120,6 +121,15 @@ If the server chooses HTTP/1.1 instead, the waiting threads open their own, sinc
 The timeouts are those of HTTP/1.1: `head_timeout` for a free stream and then for the head after the request is sent, `write_timeout` for each wait for a window while sending, and `body_timeout` for the body; a stream whose time runs out is reset with `CANCEL`, and the connection goes on.
 `max_body_bytes` resets a stream whose body grows past it.
 
+A body read as it comes, by `send_streaming` (#44), keeps its stream after the call returns, in an `H2Body` that holds the `Arc<H2Connection>` and the stream's identifier.
+Each read that finds nothing left of what came takes the lock, gives back what the caller has read, waits as any thread does, taking the reader's turn if it is free, takes what came with `poll_held`, and lets the lock go; the lock is never held between reads, so a caller that reads slowly holds nothing of the connection but its stream's window, and the other streams go on.
+What the caller reads goes back to the windows each 32 KiB rather than at each read, which would take the lock each time, and `kera_h2` sends WINDOW_UPDATE once half a window has come back, so a caller that keeps up keeps the server sending.
+Giving the window back when the data is taken from the stream, as `send` does, was rejected for a streamed body: the server could then send a second window while the caller still held the first, so a slow reader would hold two windows, not one.
+Data held unread holds the connection's window as well, so four readers that stop at once fill its 1 MiB and the connection's other streams wait for them; giving the connection's window back as data comes, and holding only the streams', was left out, since the connection's window is what bounds the streams together, to 1 MiB rather than 256 KiB for each of up to 100.
+A body dropped before its end resets its stream with `CANCEL`, and gives back what it held, and the connection goes on; once the stream ends, it is released at once, with what is left of the data the caller's.
+The stream frames the body, so `framing()` is `Length` of a `content-length` that `kera_h2` holds the DATA to, `UntilClose` without one, or `Empty`.
+A connection that no pool holds, because the client keeps no connections or has gone, is closed by the body when its stream ends, which it knows by being the connection's last `Arc`.
+
 The tests run in `kera-h2` against frames written by hand: a response in pieces, padded frames, interim heads and trailers, trailers given once and with the end, a trailer block past the list limit, SETTINGS and PING answered, and each refusal above, from a first frame other than SETTINGS to a window that would pass 2^31 - 1; and in `keratine-client` against a server on the loopback that speaks HTTP/2 with kera-hpack and kera-h2's writers.
 Its main test sends four requests from four threads, a POST among them, to a server that answers none until all four have come on its one connection, then sends the heads, and then each body in two halves with the streams' frames interleaved; each thread gets its own body, the server saw streams 1, 3, 5 and 7 and no second connection, and the client holds one HTTP/2 connection.
 Two tests are about the sharing (#45): one sends a 32 MiB body to a server that grants the window and then reads nothing, so the write blocks under its connection's lock for `write_timeout`, and a request to another origin meanwhile has to finish in under a second, which it didn't before; and one walks the bookkeeping of who opens an origin's connection.
@@ -135,7 +145,6 @@ Left out, for now:
 - h2c, by Upgrade or by prior knowledge, outside the tests.
 - Server push, and the priority scheme of RFC 9218.
 - Contracts on the stream states and on flow control; they are dialect code with tests, and the frames under them are proved.
-- Responses read as they come rather than whole, which would let a caller stream a body as large as it likes; the windows already stop a server at the caller's pace inside `send`.
 - CONNECT, and the extended CONNECT of RFC 8441.
 - A server side; `kera-h2`'s frame layer and writers would serve one, but the connection's states are a client's.
 - HTTP/3, which needs QUIC over UDP, a transport of its own.

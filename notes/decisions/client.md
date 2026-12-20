@@ -4,7 +4,7 @@ One part of the decisions; `notes/decisions.md` lists the others.
 
 ## An HTTP client: `keratine-client`
 
-`keratine-client` sends HTTP/1.1 requests over TCP, and over `kera-tls` for `https`, and reads whole responses.
+`keratine-client` sends HTTP/1.1 requests over TCP, and over `kera-tls` for `https`, and reads whole responses, or gives a body as a reader as it comes ("A body as a reader").
 It is a crate of its own beside `keratine-core`, so that the server doesn't take TLS, and it depends on `keratine-core` for the framing and the field parsing that are already proved there.
 A connection whose response leaves it open waits in a pool for the next request to the same origin ("Kept-alive connections").
 Over TLS, the client offers `h2` and then `http/1.1` by ALPN, and speaks HTTP/2 to a server that chooses it, as "HTTP/2 in the client" in `decisions/http2.md` says; "HTTP/2, in steps" below says why it came last.
@@ -44,6 +44,7 @@ Over plain TCP the end of the stream is the end of such a body, as RFC 9112 says
 `kera-tls` reports a timeout and an end without close_notify alike, as `UnexpectedEof`, so the client wraps the TCP stream in a `Socket` that remembers which happened, and asks it when a read fails.
 The timeouts are those of the server: `connect_timeout` (10 seconds) for connecting, to the host's addresses in turn, and for the TLS handshake, `head_timeout` (30 seconds) for the whole head after the request is sent, and `body_timeout` (60 seconds) for the whole body, each a deadline that every read's timeout is cut to, not a timeout per read.
 `write_timeout` (30 seconds) bounds each write, and name lookup has no timeout of its own, since std's `to_socket_addrs` takes none.
+A body read as it comes is the exception: its `body_timeout` bounds each wait for more of it ("A body as a reader").
 
 A request's method has to be a token, its header names tokens and its values free of CR, LF and NUL, or it is refused before anything is sent; `Content-Length`, `Transfer-Encoding` and `Connection` are the client's own.
 A URL with user information is refused rather than sent in the clear, and so is one with a byte that isn't visible ASCII, which the caller percent-encodes.
@@ -76,6 +77,34 @@ The server's `take_chunk` is now `take_chunk_keeping` with its trailers thrown a
 
 The tests read trailers over both protocols: a chunked body whose trailer section comes in two reads, one with fields that can't be trailers, responses of every framing with none, four malformed sections and a bare LF and a NUL in one, and limits met exactly, passed by one byte, passed by a section that hasn't ended, and 40,000 and 70,000 bytes of one value under the default; over HTTP/2, gRPC's head, message and status, a response without trailers, a status in the only field block, a head and trailers that pass the limit together but not alone, after which the connection serves the next request, and a trailer block past the limit alone, which HPACK refuses with `COMPRESSION_ERROR`.
 On 20 December 2026, with trailers kept, `bazel run //keratine-client:live_check` still fetched `http://example.com/` over HTTP/1.1 (a chunked body of 577 bytes, whose empty trailer section now goes through `take_chunk_keeping`) and `https://www.google.com/` over HTTP/2, twice and then four times at once over one connection.
+
+### A body as a reader (#44)
+
+`Client::send_streaming` sends a request as `send` does and returns once the final head has come, with a `StreamingResponse` whose body the caller reads as an `io::Read`, or by `read_body`, which gives a failure as the `ClientError` itself rather than an `io::Error` of its text.
+`max_body_bytes` doesn't bound such a body, which is what it is for: a download larger than memory, the first bytes of a long response, and a stream that never ends, such as server-sent events or a gRPC server stream.
+Java's `BodyHandlers.ofInputStream()` and reqwest's `Response::chunk` do the same.
+`send` is unchanged, and the two share how a connection is found, opened and given the request through a trait, `Answer`, that `Response` and `StreamingResponse` implement, so a retry of an unanswered request, a refused stream sent again and one opening per origin (#45) hold for both.
+
+Over HTTP/1.1, the body is read by `Unframer`, with the framing and the refusals of `read_body`: by `Content-Length`, never past it, by chunks with `Inbox::take_chunk_keeping`, or until the end, with `BodyCut` for a body cut short.
+What came with the head is given first, and then a body framed by its length or by the end is read straight into the caller's buffer.
+A chunk is held whole until its CRLF, since `take_chunk_keeping` takes whole chunks and its contract is about them, so one chunk is held to `max_body_bytes`, which no server's chunks come near; giving a chunk's data as it comes would need a function of its own in `wire.rt`, with a contract, and is left for when a server needs it.
+The connection goes back to the pool only once the body has been read to its end, after the same checks as after `send`, and a body that fails or is dropped before its end closes it, since the rest would be read as the next response.
+Reading the rest to throw it away on a drop, as Go's client does for a short rest, was rejected: a body that never ends would never let the drop return.
+The body reaches the pool through a `Weak`, for which the client's pool is now in an `Arc`, so a `StreamingResponse` borrows nothing and can go to another thread, and outlive the client, whose going closes the connection instead; a borrow of the client was rejected, since a server-sent events stream is read on a thread of its own.
+
+Over HTTP/2, the body reads its stream as it comes, and what the caller hasn't read holds the server at the stream's window; `decisions/http2.md` ("Streams from several threads") says how, without holding the connection's lock between reads.
+
+`body_timeout` bounds each wait for more of a streamed body, not the whole of it, as reqwest's `read_timeout` does.
+A deadline for the whole would end every stream that never ends, such as server-sent events, after 60 seconds, while a deadline per wait still ends one whose server stopped sending; a caller that wants a deadline for the whole looks at the time between reads and drops the response.
+`send` keeps one deadline for the whole body, which it holds in memory at the end anyway.
+
+The trailers come with the end: over HTTP/1.1 once the last chunk's trailer section has been read, and over HTTP/2 once the stream's end has been taken, which may be before the caller has read the last of the data.
+They are held to the same limit, with the head, and the same fields are dropped.
+
+The tests read a body of 1 MiB, past a `max_body_bytes` of 64 KiB, by its length and in 8,000-byte chunks with trailers, over one kept connection, which `send` still refuses for the same body; drop a body of 1 MiB after 10,000 bytes, after which the pool is empty, the next request opens a new connection, and the server saw the first one closed after one request; read six bytes that come 100 ms apart under a `body_timeout` of 300 ms, which `send` times out on, and time out on one wait of 600 ms, with `TimedOut` from `Read` too; and frame bodies from a scripted source, cut short by their length and inside a chunk, a bad chunk, a chunk past the limit, and a body until the end that ends cleanly and without close_notify.
+Over HTTP/2, a server that sends a body of 4 MiB as the client's windows allow had sent exactly the stream's window of 256 KiB 500 ms after the caller read one byte, then sent the rest as the caller read it, with its trailers at the end, and served the next request on the same connection; another got `RST_STREAM` with `CANCEL` when the caller dropped the body after 20,000 bytes, and served the next request on the same connection.
+Planting two bugs, giving the window back as data is taken rather than as it is read, and putting a half-read HTTP/1.1 connection back in the pool, failed those two tests at the assertion on the window and on the empty pool.
+On 20 December 2026, `bazel run //keratine-client:live_check -- http://www.google.com/ https://github.com/` read each page as it came to its end, 91,009 bytes over HTTP/1.1 and 533,193 bytes over HTTP/2, past a stream's window, and dropped each after 8 KiB: the next fetch of `www.google.com` opened a new connection and the next of `github.com` took a stream of the same one; the default run passed too, and `http://example.com/`'s 577 bytes came with the head, so its connection was kept.
 
 ### Kept-alive connections
 

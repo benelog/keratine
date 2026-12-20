@@ -18,10 +18,11 @@ use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use kera_h2::{ErrorCode, Field, H2Error};
+use kera_h2::{Field, H2Error};
 
 use crate::client::{Connection, Failure, Origin, ReadFailure, Request, Response};
 use crate::response_head::Framing;
+use crate::streaming::StreamingResponse;
 use crate::{ClientConfig, ClientError, Phase};
 
 /// How many milliseconds a waiting thread sleeps at most before it looks again, for what changes without a read,
@@ -291,6 +292,29 @@ impl H2Connection {
 
     /// Sends `request` on a new stream and reads its whole response.
     pub(crate) fn send(&self, request: &Request, config: &ClientConfig) -> Result<Response, Failure> {
+        match self.send_on_stream(request, config, false)? {
+            Exchanged::Whole(response) => Ok(response),
+            // Not reached: only a streamed exchange gives its head alone.
+            Exchanged::Streamed(unattached) => {
+                self.end_stream(unattached.id, unattached.data.len());
+                Err(Failure::Other(ClientError::Io("the response wasn't read whole".to_string())))
+            }
+        }
+    }
+
+    /// Sends `request` on a new stream and returns once the response's head has come, with a body that reads the
+    /// stream as it comes and holds the stream until it ends or is dropped.
+    pub(crate) fn open(this: &Arc<H2Connection>, request: &Request, config: &ClientConfig) -> Result<StreamingResponse, Failure> {
+        match this.send_on_stream(request, config, true)? {
+            Exchanged::Whole(response) => Ok(StreamingResponse::whole(response)),
+            Exchanged::Streamed(body) => {
+                let (response, body) = body.attach(this.clone(), config);
+                Ok(StreamingResponse::over_http2(response, body))
+            }
+        }
+    }
+
+    fn send_on_stream(&self, request: &Request, config: &ClientConfig, streaming: bool) -> Result<Exchanged, Failure> {
         let fields = request.h2_fields(&config.user_agent).map_err(Failure::Other)?;
         let shared = self.lock().map_err(Failure::Other)?;
         let shared = self
@@ -302,26 +326,33 @@ impl H2Connection {
             Err(H2Error::Request(reason)) => return Err(Failure::Other(ClientError::Request(reason.to_string()))),
             Err(error) => return Err(stream_failure(error, false)),
         };
-        let result = self.exchange(shared, id, request, config);
-        let mut shared = match self.lock() {
-            Ok(shared) => shared,
-            Err(error) => return Err(Failure::Other(error)),
-        };
-        match &result {
-            Ok(_) => shared.h2.release(id),
-            Err(_) => shared.h2.reset(id, ErrorCode::CANCEL),
+        let result = self.exchange(shared, id, request, config, streaming);
+        // A streamed body keeps its stream until it ends; any other is done with it.
+        if !matches!(result, Ok(Exchanged::Streamed(_))) {
+            self.end_stream(id, 0);
         }
+        result
+    }
+
+    /// Gives back `held` bytes of the stream's data that were taken and not given back, and releases the stream,
+    /// resetting it with `CANCEL` if it hasn't closed; the connection goes on.
+    fn end_stream(&self, id: u32, held: usize) {
+        let Ok(mut shared) = self.lock() else { return };
+        if held > 0 {
+            shared.h2.consume(id, held);
+        }
+        shared.h2.release(id);
         let _ = shared.flush();
         if shared.h2.active_streams() == 0 {
             shared.idle_since = Instant::now();
         }
         drop(shared);
         self.changed.notify_all();
-        result
     }
 
-    /// Sends the request's body on stream `id` as the windows allow, then reads the response.
-    fn exchange<'a>(&'a self, mut shared: MutexGuard<'a, Shared>, id: u32, request: &Request, config: &ClientConfig) -> Result<Response, Failure> {
+    /// Sends the request's body on stream `id` as the windows allow, then reads the response: all of it, or with
+    /// `streaming` its head, and what came of the body with it, which the windows aren't given back yet.
+    fn exchange<'a>(&'a self, mut shared: MutexGuard<'a, Shared>, id: u32, request: &Request, config: &ClientConfig, streaming: bool) -> Result<Exchanged, Failure> {
         shared.flush().map_err(|error| connection_failure(error, false))?;
         let body = &request.body;
         let mut sent = 0;
@@ -350,22 +381,34 @@ impl H2Connection {
         let mut head = None;
         let mut data: Vec<u8> = Vec::new();
         let mut trailers: Vec<Field> = Vec::new();
+        let mut ended = false;
         loop {
-            match shared.h2.poll(id) {
+            let polled = if streaming { shared.h2.poll_held(id) } else { shared.h2.poll(id) };
+            match polled {
                 Ok(progress) => {
                     if let Some(new_head) = progress.head {
                         head = Some(new_head);
                         deadline = Instant::now() + config.body_timeout;
                         phase = Phase::Body;
                     }
-                    if data.len() + progress.data.len() > config.max_body_bytes {
+                    if !streaming && data.len() + progress.data.len() > config.max_body_bytes {
                         return Err(Failure::Other(ClientError::TooLarge("body")));
                     }
                     data.extend_from_slice(&progress.data);
+                    // A stream that has ended is released here, so what it held goes back to the connection's window.
+                    if streaming && progress.ended {
+                        shared.h2.consume(id, data.len());
+                    }
                     // The data that was taken gives the windows back.
                     shared.flush().map_err(|error| connection_failure(error, head.is_some()))?;
                     if progress.ended {
                         trailers = progress.trailers;
+                        ended = true;
+                        break;
+                    }
+                    // A streamed body is read as it comes, so its head is enough; data before a head is malformed, so
+                    // `data` is all held when the stream is kept.
+                    if streaming && head.is_some() {
                         break;
                     }
                 }
@@ -384,8 +427,226 @@ impl H2Connection {
             return Err(Failure::Other(ClientError::TooLarge("trailers")));
         }
         let bodiless = request.method == "HEAD" || head.status == 204 || head.status == 304;
+        if !ended {
+            return Ok(Exchanged::Streamed(Unattached { id, head, bodiless, data }));
+        }
         let framing = if bodiless { Framing::Empty } else { Framing::Length(data.len()) };
-        Ok(Response::from_h2(head.status, head.fields, framing, data, trailers))
+        Ok(Exchanged::Whole(Response::from_h2(head.status, head.fields, framing, data, trailers)))
+    }
+}
+
+/// What `exchange` read.
+enum Exchanged {
+    /// A whole response, whose stream is done with.
+    Whole(Response),
+    /// A head, with the stream still open for the rest of the body.
+    Streamed(Unattached),
+}
+
+/// A streamed response's stream before it has a handle on its connection: its head, and the data that came with it,
+/// which the windows haven't been given back.
+struct Unattached {
+    id: u32,
+    head: kera_h2::Head,
+    bodiless: bool,
+    data: Vec<u8>,
+}
+
+impl Unattached {
+    /// The response's head, and its body as a reader of the stream.
+    fn attach(self, connection: Arc<H2Connection>, config: &ClientConfig) -> (Response, H2Body) {
+        let Unattached { id, head, bodiless, data } = self;
+        let head_size = list_size(&head.fields);
+        // The stream frames the body; a `content-length` that it carries says how long the body is to be, which
+        // `kera_h2` holds the DATA to.
+        let framing = if bodiless {
+            Framing::Empty
+        } else {
+            match content_length(&head.fields) {
+                Some(length) => Framing::Length(length),
+                None => Framing::UntilClose,
+            }
+        };
+        let held = data.len();
+        let response = Response::from_h2(head.status, head.fields, framing, Vec::new(), Vec::new());
+        let body = H2Body {
+            connection,
+            id,
+            data,
+            at: 0,
+            held,
+            open: true,
+            ended: false,
+            trailers: Vec::new(),
+            head_size,
+            max_head_bytes: config.max_head_bytes,
+            body_timeout: config.body_timeout,
+            failure: None,
+        };
+        (response, body)
+    }
+}
+
+/// The value of `content-length`, which `kera_h2` has checked is a number if it is there.
+fn content_length(fields: &[Field]) -> Option<usize> {
+    let field = fields.iter().find(|field| field.name == b"content-length")?;
+    std::str::from_utf8(&field.value).ok()?.parse::<usize>().ok()
+}
+
+/// How many bytes the caller reads of a streamed body before they are given back to the windows, rather than at each
+/// read, which would take the connection's lock each time. `kera_h2` sends WINDOW_UPDATE once half a window has come
+/// back.
+const GIVE_BACK_AT: usize = 32 * 1024;
+
+/// The body of a response over HTTP/2, read from its stream as it comes. What came and the caller hasn't read holds
+/// the stream's window, so a caller that reads slowly holds the server there. The stream is released once the body
+/// ends, and reset with `CANCEL` if the body is dropped before then.
+pub(crate) struct H2Body {
+    connection: Arc<H2Connection>,
+    id: u32,
+    /// What came of the body and the caller hasn't read, from `at`.
+    data: Vec<u8>,
+    at: usize,
+    /// Bytes taken from the stream and not given back to the windows: what the caller has read since the last give
+    /// back, and what it hasn't read.
+    held: usize,
+    /// The stream hasn't been released.
+    open: bool,
+    /// The stream has ended; what is left is in `data`.
+    ended: bool,
+    trailers: Vec<Field>,
+    head_size: usize,
+    max_head_bytes: usize,
+    body_timeout: Duration,
+    failure: Option<ClientError>,
+}
+
+impl H2Body {
+    /// Reads what came of the body into `buffer`, or waits, at most `body_timeout`, for more; 0 once it has ended.
+    pub(crate) fn read(&mut self, buffer: &mut [u8]) -> Result<usize, ClientError> {
+        if let Some(failure) = &self.failure {
+            return Err(failure.clone());
+        }
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let left = self.data.len() - self.at;
+            if left > 0 {
+                let count = left.min(buffer.len());
+                buffer[..count].copy_from_slice(&self.data[self.at..self.at + count]);
+                self.at += count;
+                if self.open && self.held - (self.data.len() - self.at) >= GIVE_BACK_AT {
+                    self.give_back();
+                }
+                return Ok(count);
+            }
+            if self.ended {
+                return Ok(0);
+            }
+            self.fetch()?;
+        }
+    }
+
+    /// Whether the body has ended and the caller has read all of it.
+    pub(crate) fn is_ended(&self) -> bool {
+        self.ended && self.at == self.data.len()
+    }
+
+    /// The trailers, once the body has ended; empty before then, and once taken.
+    pub(crate) fn take_trailers(&mut self) -> Vec<Field> {
+        std::mem::take(&mut self.trailers)
+    }
+
+    /// Gives back to the windows what the caller has read, so that the server may send as much more.
+    fn give_back(&mut self) {
+        let used = self.held - (self.data.len() - self.at);
+        let Ok(mut shared) = self.connection.lock() else { return };
+        shared.h2.consume(self.id, used);
+        self.held -= used;
+        let _ = shared.flush();
+    }
+
+    /// Waits for more of the body, with what the caller has read given back first, and takes it.
+    fn fetch(&mut self) -> Result<(), ClientError> {
+        let id = self.id;
+        let shared = match self.connection.lock() {
+            Ok(shared) => shared,
+            Err(error) => return Err(self.fail(error)),
+        };
+        let mut shared = shared;
+        shared.h2.consume(id, self.held);
+        self.held = 0;
+        let _ = shared.flush();
+        let waited = self.connection.wait(shared, Instant::now() + self.body_timeout, Phase::Body, |shared| shared.h2.has_progress(id));
+        let mut shared = match waited {
+            Ok(shared) => shared,
+            Err(error) => return Err(self.fail(error)),
+        };
+        let progress = match shared.h2.poll_held(id) {
+            Ok(progress) => progress,
+            Err(error) => {
+                drop(shared);
+                return Err(self.fail(stream_failure(error, true).into_error()));
+            }
+        };
+        self.data = progress.data;
+        self.at = 0;
+        self.held = self.data.len();
+        if progress.ended {
+            self.ended = true;
+            self.trailers = progress.trailers;
+            // What is left is the caller's, so the stream gives back what it held and goes.
+            shared.h2.consume(id, self.held);
+            self.held = 0;
+            shared.h2.release(id);
+            self.open = false;
+            if shared.h2.active_streams() == 0 {
+                shared.idle_since = Instant::now();
+            }
+        }
+        let _ = shared.flush();
+        drop(shared);
+        self.connection.changed.notify_all();
+        if self.ended {
+            self.close_if_alone();
+            if self.head_size.saturating_add(list_size(&self.trailers)) > self.max_head_bytes {
+                return Err(self.fail(ClientError::TooLarge("trailers")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the body with `error`, releasing the stream if it is held, and gives the error.
+    fn fail(&mut self, error: ClientError) -> ClientError {
+        self.failure = Some(error.clone());
+        self.data = Vec::new();
+        self.at = 0;
+        if self.open {
+            self.open = false;
+            self.connection.end_stream(self.id, self.held);
+            self.held = 0;
+            self.close_if_alone();
+        }
+        error
+    }
+
+    /// Closes the connection if no pool and no other request holds it: the client kept no connections, or has gone.
+    fn close_if_alone(&self) {
+        if Arc::strong_count(&self.connection) == 1 {
+            self.connection.close();
+        }
+    }
+}
+
+/// A body dropped before its end resets its stream with `CANCEL`.
+impl Drop for H2Body {
+    fn drop(&mut self) {
+        if self.open {
+            self.open = false;
+            self.connection.end_stream(self.id, self.held);
+            self.close_if_alone();
+        }
     }
 }
 
