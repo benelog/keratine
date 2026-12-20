@@ -1,9 +1,11 @@
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use crate::{
-    debug, error, info, log, trace, warn, Appender, Context, Level, Levels, Logger, ManualClock, Pattern, Record, RollingFile,
+    debug, error, info, log, trace, warn, Appender, Async, Context, Level, Levels, Logger, ManualClock, Pattern, Record,
+    RollingFile, WhenFull,
 };
 
 /// Keeps each record's line, for tests: it never lets one go, so nothing else should use it.
@@ -523,4 +525,287 @@ fn the_file_default_pattern_has_time_level_thread_and_logger() {
     let named = log.named("todo");
     std::thread::Builder::new().name("worker-1".to_string()).spawn(move || info!(named, "hi")).unwrap().join().unwrap();
     assert_eq!(read(&path), "2026-12-20 00:00:00,005 INFO  [worker-1] todo - hi\n");
+}
+
+// ---- Writing from a thread of its own
+
+/// A record at `level` saying `message`, for an appender called directly.
+fn at<'a>(level: Level, message: &'a str, fields: &'a [(String, String)]) -> Record<'a> {
+    Record { time_millis: DEC_20, level, logger: "", thread: "main", message, fields, attributes: &[] }
+}
+
+/// Holds the writer in `append_all` until it is opened, and counts the batches that came in, so a test can fill the
+/// queue behind a writer that is busy.
+#[derive(Clone)]
+struct Gate {
+    memory: Memory,
+    open: Arc<(Mutex<bool>, Condvar)>,
+    /// The size of each batch that came in, in order.
+    batches: Arc<(Mutex<Vec<usize>>, Condvar)>,
+}
+
+impl Gate {
+    fn new() -> Gate {
+        Gate {
+            memory: Memory::new().pattern(Pattern::parse("%msg").unwrap()),
+            open: Arc::new((Mutex::new(false), Condvar::new())),
+            batches: Arc::new((Mutex::new(Vec::new()), Condvar::new())),
+        }
+    }
+
+    fn open(&self) {
+        *self.open.0.lock().unwrap() = true;
+        self.open.1.notify_all();
+    }
+
+    /// Waits until the writer has brought `count` batches.
+    fn wait_for_batches(&self, count: usize) {
+        let mut batches = self.batches.0.lock().unwrap();
+        while batches.len() < count {
+            batches = self.batches.1.wait(batches).unwrap();
+        }
+    }
+
+    fn batches(&self) -> Vec<usize> {
+        self.batches.0.lock().unwrap().clone()
+    }
+}
+
+impl Appender for Gate {
+    fn name(&self) -> String {
+        "gate".to_string()
+    }
+
+    fn append(&self, record: &Record<'_>) -> Result<(), String> {
+        self.memory.append(record)
+    }
+
+    fn append_all(&self, records: &[Record<'_>]) -> Result<(), String> {
+        self.batches.0.lock().unwrap().push(records.len());
+        self.batches.1.notify_all();
+        let mut open = self.open.0.lock().unwrap();
+        while !*open {
+            open = self.open.1.wait(open).unwrap();
+        }
+        drop(open);
+        for record in records {
+            self.memory.append(record)?;
+        }
+        Ok(())
+    }
+}
+
+/// Long enough for any flush in these tests; a constant `Duration` would need `const_eval`.
+fn long() -> Duration {
+    Duration::from_secs(30)
+}
+
+/// An `Async` over a closed gate, whose writer is holding `first` and whose queue is then filled with `queued`.
+fn busy(gate: &Gate, capacity: usize, policy: WhenFull, queued: &[&str]) -> Arc<Async> {
+    let appender = Arc::new(Async::new(gate.clone()).capacity(capacity).when_full(policy));
+    appender.append(&at(Level::Info, "first", &[])).unwrap();
+    gate.wait_for_batches(1);
+    for message in queued {
+        appender.append(&at(Level::Info, message, &[])).unwrap();
+    }
+    appender
+}
+
+#[test]
+fn async_keeps_the_order_of_records() {
+    let memory = Memory::new().pattern(Pattern::parse("%msg").unwrap());
+    let log = Logger::builder().appender(Async::new(memory.clone())).build();
+    let mut expected = Vec::new();
+    for i in 0..3000 {
+        info!(log, "{}", i);
+        expected.push(i.to_string());
+    }
+    assert!(log.flush(long()));
+    assert_eq!(memory.lines(), expected);
+}
+
+#[test]
+fn async_keeps_each_threads_order() {
+    let memory = Memory::new().pattern(Pattern::parse("%thread %msg").unwrap());
+    let log = Logger::builder().appender(Async::new(memory.clone()).capacity(64).when_full(WhenFull::Wait)).build();
+    let mut threads = Vec::new();
+    for t in 0..4 {
+        let log = log.clone();
+        let name = format!("w{}", t);
+        threads.push(std::thread::Builder::new().name(name).spawn(move || {
+            for i in 0..1000 {
+                info!(log, "{}", i);
+            }
+        }).unwrap());
+    }
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert!(log.flush(long()));
+    let lines = memory.lines();
+    assert_eq!(lines.len(), 4000);
+    for t in 0..4 {
+        let prefix = format!("w{} ", t);
+        let numbers: Vec<u32> = lines.iter().filter_map(|line| line.strip_prefix(prefix.as_str())).map(|n| n.parse().unwrap()).collect();
+        assert_eq!(numbers, (0..1000).collect::<Vec<u32>>());
+    }
+}
+
+#[test]
+fn async_keeps_what_the_thread_that_logged_saw() {
+    let memory = Memory::new().pattern(Pattern::parse("%d{HH:mm:ss} %level %logger [%thread] %X{trace_id} %msg").unwrap());
+    let log = Logger::builder().clock(ManualClock::new(DEC_20 + 13 * HOUR)).context(Fixed).appender(Async::new(memory.clone())).build();
+    let named = log.named("todo");
+    std::thread::Builder::new().name("worker-1".to_string()).spawn(move || warn!(named, "hi")).unwrap().join().unwrap();
+    assert!(log.flush(long()));
+    assert_eq!(memory.lines(), vec!["13:00:00 WARN todo [worker-1] 4bf9 hi"]);
+}
+
+/// Adds the same trace id to every record.
+struct Fixed;
+
+impl Context for Fixed {
+    fn add_fields(&self, fields: &mut Vec<(String, String)>) {
+        fields.push(("trace_id".to_string(), "4bf9".to_string()));
+    }
+}
+
+#[test]
+fn the_writer_takes_what_is_queued_as_one_batch() {
+    let gate = Gate::new();
+    let appender = busy(&gate, 100, WhenFull::Wait, &["a", "b", "c", "d"]);
+    gate.open();
+    assert!(appender.flush(long()));
+    assert_eq!(gate.batches(), vec![1, 4]);
+    assert_eq!(gate.memory.lines(), vec!["first", "a", "b", "c", "d"]);
+}
+
+#[test]
+fn a_full_queue_drops_info_and_holds_a_warning_by_default() {
+    let gate = Gate::new();
+    let appender = busy(&gate, 3, WhenFull::DropBelow(Level::Warn), &["a", "b", "c", "dropped", "dropped too"]);
+    assert_eq!(appender.dropped(), 2);
+    let done = Arc::new(AtomicBool::new(false));
+    let warning = {
+        let appender = appender.clone();
+        let done = done.clone();
+        std::thread::spawn(move || {
+            appender.append(&at(Level::Warn, "warning", &[])).unwrap();
+            done.store(true, Ordering::Release);
+        })
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!done.load(Ordering::Acquire), "a warning waits for room");
+    gate.open();
+    warning.join().unwrap();
+    assert!(appender.flush(long()));
+    assert_eq!(gate.memory.lines(), vec!["first", "a", "b", "c", "warning"]);
+    assert_eq!(appender.dropped(), 2);
+}
+
+#[test]
+fn a_full_queue_that_waits_loses_nothing() {
+    let gate = Gate::new();
+    let appender = busy(&gate, 2, WhenFull::Wait, &["a", "b"]);
+    let late = {
+        let appender = appender.clone();
+        std::thread::spawn(move || {
+            for message in ["c", "d", "e"] {
+                appender.append(&at(Level::Info, message, &[])).unwrap();
+            }
+        })
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    gate.open();
+    late.join().unwrap();
+    assert!(appender.flush(long()));
+    assert_eq!(gate.memory.lines(), vec!["first", "a", "b", "c", "d", "e"]);
+    assert_eq!(appender.dropped(), 0);
+}
+
+#[test]
+fn a_full_queue_that_drops_never_waits() {
+    let gate = Gate::new();
+    let appender = busy(&gate, 2, WhenFull::Drop, &["a", "b", "c"]);
+    appender.append(&at(Level::Error, "an error", &[])).unwrap();
+    assert_eq!(appender.dropped(), 2);
+    gate.open();
+    assert!(appender.flush(long()));
+    assert_eq!(gate.memory.lines(), vec!["first", "a", "b"]);
+}
+
+#[test]
+fn a_flush_that_outlasts_its_time_says_so() {
+    let gate = Gate::new();
+    let appender = busy(&gate, 10, WhenFull::Wait, &["a"]);
+    assert!(!appender.flush(Duration::from_millis(50)));
+    gate.open();
+    assert!(appender.flush(long()));
+    assert_eq!(gate.memory.lines(), vec!["first", "a"]);
+}
+
+#[test]
+fn every_line_is_in_the_file_after_the_flush_at_stop() {
+    let directory = scratch("async-flush");
+    let path = format!("{}/app.log", directory);
+    let log = Logger::builder()
+        .clock(ManualClock::new(DEC_20))
+        .appender(Async::new(RollingFile::new(&path).pattern(Pattern::parse("%msg%n").unwrap())))
+        .build();
+    let mut expected = String::new();
+    for i in 0..5000 {
+        info!(log, "line {}", i);
+        expected.push_str(&format!("line {}\n", i));
+    }
+    assert!(log.flush(long()));
+    assert_eq!(read(&path), expected);
+}
+
+#[test]
+fn dropping_the_logger_writes_what_is_queued() {
+    let directory = scratch("async-drop");
+    let path = format!("{}/app.log", directory);
+    let log = Logger::builder()
+        .clock(ManualClock::new(DEC_20))
+        .appender(Async::new(RollingFile::new(&path).pattern(Pattern::parse("%msg%n").unwrap())))
+        .build();
+    let mut expected = String::new();
+    for i in 0..2000 {
+        info!(log, "line {}", i);
+        expected.push_str(&format!("line {}\n", i));
+    }
+    drop(log);
+    assert_eq!(read(&path), expected);
+}
+
+#[test]
+fn a_failing_appender_behind_async_spares_the_logger() {
+    let broken = Arc::new(AtomicBool::new(true));
+    let memory = Memory::new();
+    let log = Logger::builder().appender(Async::new(Flaky { broken: broken.clone(), memory: memory.clone() })).build();
+    info!(log, "one");
+    assert!(!log.flush(long()), "a batch that failed is not written");
+    broken.store(false, Ordering::Release);
+    info!(log, "two");
+    assert!(log.flush(long()));
+    assert_eq!(memory.lines(), vec!["INFO ROOT - two"]);
+}
+
+#[test]
+fn a_file_rolls_between_the_records_of_a_batch() {
+    let directory = scratch("batch");
+    let path = format!("{}/app.log", directory);
+    let file = RollingFile::new(&path).daily().max_size(10).pattern(Pattern::parse("%msg%n").unwrap());
+    let fields = Vec::new();
+    let mut records = Vec::new();
+    for message in ["aaaa", "bbbb", "cccc"] {
+        records.push(at(Level::Info, message, &fields));
+    }
+    let mut tomorrow = at(Level::Info, "next day", &fields);
+    tomorrow.time_millis = DEC_20 + DAY;
+    records.push(tomorrow);
+    file.append_all(&records).unwrap();
+    assert_eq!(read(&format!("{}/app.2026-12-20.0.log", directory)), "aaaa\nbbbb\n");
+    assert_eq!(read(&format!("{}/app.2026-12-20.1.log", directory)), "cccc\n");
+    assert_eq!(read(&path), "next day\n");
 }

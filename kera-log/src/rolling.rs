@@ -223,26 +223,58 @@ impl RollingFile {
         Ok(())
     }
 
-    fn write(&self, state: &mut State, line: &str, today: u64) -> Result<(), String> {
-        if state.file.is_none() {
-            self.open(state, today)?;
-            self.delete_old(today)?;
+    /// Writes lines, each with the day of its record, rolling between them where `max_size` or `daily` says. What
+    /// lies between two rolls goes in one write.
+    fn write(&self, state: &mut State, lines: &[(String, u64)]) -> Result<(), String> {
+        let mut pending: Vec<u8> = Vec::new();
+        for (line, today) in lines {
+            let today = *today;
+            if state.file.is_none() {
+                self.open(state, today)?;
+                self.delete_old(today)?;
+            }
+            let new_day = self.daily && state.day != today;
+            let too_big = match self.max_size {
+                Some(max) => state.size > 0 && state.size.saturating_add(line.len() as u64) > max,
+                None => false,
+            };
+            if new_day || too_big {
+                self.write_out(state, &mut pending)?;
+                self.roll(state, today)?;
+            }
+            pending.extend_from_slice(line.as_bytes());
+            // Counted before it is written; after a failure the file is opened again and its length read anew.
+            state.size = state.size.saturating_add(line.len() as u64);
         }
-        let new_day = self.daily && state.day != today;
-        let too_big = match self.max_size {
-            Some(max) => state.size > 0 && state.size.saturating_add(line.len() as u64) > max,
-            None => false,
-        };
-        if new_day || too_big {
-            self.roll(state, today)?;
+        self.write_out(state, &mut pending)
+    }
+
+    /// Writes what is pending to the active file and empties it.
+    fn write_out(&self, state: &mut State, pending: &mut Vec<u8>) -> Result<(), String> {
+        if pending.is_empty() {
+            return Ok(());
         }
         let file = match state.file.as_mut() {
             Some(file) => file,
             None => return Err(format!("{} is not open", self.path)),
         };
-        file.write_all(line.as_bytes()).map_err(|error| format!("cannot write {}: {}", self.path, error))?;
-        state.size = state.size.saturating_add(line.len() as u64);
+        file.write_all(pending).map_err(|error| format!("cannot write {}: {}", self.path, error))?;
+        pending.clear();
         Ok(())
+    }
+
+    /// Writes the lines under the lock, and closes the file after a failure so that it is opened again at the next
+    /// record, and a directory made again or a disk with room works again.
+    fn write_locked(&self, lines: &[(String, u64)]) -> Result<(), String> {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(_) => return Err("its lock is poisoned".to_string()),
+        };
+        let written = self.write(&mut state, lines);
+        if written.is_err() {
+            state.file = None;
+        }
+        written
     }
 }
 
@@ -253,16 +285,15 @@ impl Appender for RollingFile {
 
     fn append(&self, record: &Record<'_>) -> Result<(), String> {
         let line = self.pattern.to_line(record);
-        let mut state = match self.state.lock() {
-            Ok(state) => state,
-            Err(_) => return Err("its lock is poisoned".to_string()),
-        };
-        let today = day_of(record.time_millis);
-        let written = self.write(&mut state, &line, today);
-        if written.is_err() {
-            // Opened again at the next record, so that a directory made again or a disk with room works again.
-            state.file = None;
+        self.write_locked(&[(line, day_of(record.time_millis))])
+    }
+
+    /// The records' lines in one write, or one between each roll, under one taking of the lock.
+    fn append_all(&self, records: &[Record<'_>]) -> Result<(), String> {
+        let mut lines = Vec::with_capacity(records.len());
+        for record in records {
+            lines.push((self.pattern.to_line(record), day_of(record.time_millis)));
         }
-        written
+        self.write_locked(&lines)
     }
 }

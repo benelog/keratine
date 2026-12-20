@@ -1,4 +1,5 @@
 use std::io::{self, Write};
+use std::time::Duration;
 
 use crate::logger::Record;
 use crate::pattern::Pattern;
@@ -10,6 +11,31 @@ pub trait Appender: Send + Sync {
     fn name(&self) -> String;
 
     fn append(&self, record: &Record<'_>) -> Result<(), String>;
+
+    /// Several records, in order, as `Async`'s thread hands over what was queued. An appender that can write them
+    /// in one call, as `Console` and `RollingFile` do, says so here; by default each goes to `append`, and the first
+    /// failure is returned after the rest were tried.
+    fn append_all(&self, records: &[Record<'_>]) -> Result<(), String> {
+        let mut first_failure = None;
+        for record in records {
+            if let Err(message) = self.append(record) {
+                if first_failure.is_none() {
+                    first_failure = Some(message);
+                }
+            }
+        }
+        match first_failure {
+            Some(message) => Err(message),
+            None => Ok(()),
+        }
+    }
+
+    /// Waits up to `timeout` until what it was given is written, and says whether it all was. An appender that
+    /// writes before `append` returns has nothing to wait for, as is the default.
+    fn flush(&self, timeout: Duration) -> bool {
+        let _ = timeout;
+        true
+    }
 }
 
 /// Writes records to standard error, as `%msg%n` unless a pattern says otherwise.
@@ -42,5 +68,14 @@ impl Appender for Console {
         let mut line = String::new();
         self.pattern.format(record, &mut line);
         io::stderr().write_all(line.as_bytes()).map_err(|error| error.to_string())
+    }
+
+    /// The records' lines in one write.
+    fn append_all(&self, records: &[Record<'_>]) -> Result<(), String> {
+        let mut lines = String::new();
+        for record in records {
+            self.pattern.format(record, &mut lines);
+        }
+        io::stderr().write_all(lines.as_bytes()).map_err(|error| error.to_string())
     }
 }

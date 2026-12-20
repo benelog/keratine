@@ -111,14 +111,15 @@ let title: String = parsed.str_field("title")?;        // opt_str_field for miss
 let text: String = value.to_string();                  // compact; to_pretty() indents
 
 // kera_log: a logger is a value, and the first argument of every macro.
-use kera_log::{info, Console, Logger, RollingFile};
+use kera_log::{info, Async, Console, Logger, RollingFile};
 let root = Logger::builder()
     .spec("info,billing.import=debug")?                // Result<_, String>
     .appender(Console::new())
-    .appender(RollingFile::new("logs/billing.log").daily().max_size(10 << 20).keep(30))
+    .appender(Async::new(RollingFile::new("logs/billing.log").daily().max_size(10 << 20).keep(30)))   // written from a thread of its own
     .build();
 let log = root.named("billing.import");
 info!(log, "imported {} rows", count);
+root.flush(std::time::Duration::from_secs(5));         // before exit: Async's queue is written
 
 // kera_time: instants from 0000 to 9999, RFC 3339, and zones as fixed offsets only.
 use kera_time::{Fraction, Instant, Zone};

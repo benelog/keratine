@@ -271,3 +271,21 @@ Measured on 20 December 2026 for #50, on the same machine, shared with other bui
 | 2,500, `execute_many`, in one transaction | 76 to 88 ms |
 
 `execute_many` sends a thousand rows as the steps of one Hrana `batch`, and outside a transaction each step commits by itself, which is where its time goes: the same rows took a fortieth of it in a transaction, so a job that writes many rows runs its batch in one.
+
+## Request logging from a thread of its own (#58)
+
+Measured on 20 December 2026 on the same 8-core machine, shared with other sessions' builds, with `example-todo` built at O3 by a `rattle_binary` with `o3 = True` beside `todo`, kept out of the repository, and its default 32 workers, SQLite in a fresh file holding three todos.
+The client was `bazel run //keratine-core/bench:load -- 127.0.0.1:PORT /api/todos 5 50 1`: 5 seconds over HTTP/1.1, then 5 over HTTP/2 with one stream, on 50 kept-alive connections.
+Each run started a new server, with its standard error sent to a file; the three ways ran in turn, and the turn twice.
+The load average was 14 when the first run began and 24 when the last did.
+
+| `GET /api/todos` | HTTP/1.1, first | HTTP/1.1, second | HTTP/2, first | HTTP/2, second |
+|---|---|---|---|---|
+| `log_requests`, console and file written by the worker | 78,638/s | 79,401/s | 73,530/s | 73,516/s |
+| `log_requests`, console and file each through `Async` | 91,039/s | 91,359/s | 81,832/s | 81,766/s |
+| No request log, `TODO_LOG=warn`, the `Async` build | 103,114/s | 103,479/s | 92,128/s | 92,015/s |
+
+Every request got a 200, and with `Async` every one has its line in the file and on standard error: no record was dropped at the default 8,192.
+The p50 of HTTP/1.1 was 0.27 ms written by the worker, 0.22 ms through `Async` and 0.19 to 0.20 ms with no request log, and the p99 was 7.3 to 8.3 ms in every run.
+Written by the worker, the request log cost about a quarter of the rate, as #58 measured; through `Async` it costs about an eighth.
+What is left is the copy of each record into each queue, and the writers' own work, two lines a request laid out and written at about 180,000 lines a second, on cores that the workers and the client already fill.

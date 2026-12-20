@@ -35,7 +35,7 @@ mod todo;
 
 use std::time::Duration;
 
-use kera_log::{error, info, Console, Logger, Pattern, RollingFile};
+use kera_log::{error, info, Async, Console, Logger, Pattern, RollingFile};
 use kera_otlp::Endpoint;
 use keratine::{Listen, ServerConfig, Shutdown};
 use keratine_db::{scheme_of, Database, DbError, Drivers, PoolConfig};
@@ -49,8 +49,9 @@ use keratine_tls::Tls;
 use repository::TodoRepository;
 
 /// How long, in milliseconds, each of the traces and the log records that wait may take to reach the collector once
-/// the server has stopped: with `stop_timeout`'s 5 seconds, the program ends within the 10 that Cloud Run gives it
-/// after SIGTERM. Milliseconds, since a `Duration` constant would need `const_eval`.
+/// the server has stopped, and then the logs to reach the console and the file: with `stop_timeout`'s 5 seconds, the
+/// program ends within 8, inside the 10 that Cloud Run gives it after SIGTERM. Milliseconds, since a `Duration`
+/// constant would need `const_eval`.
 const FLUSH_MILLIS: u64 = 1000;
 
 struct Settings {
@@ -132,22 +133,33 @@ fn start_tracing(settings: &Settings) -> Result<Option<Otel>, String> {
 
 /// The logger, as a `logback.xml` would set it up: the console, and a file that rolls each day and at 10 MiB, and
 /// the collector if tracing is on.
+///
+/// The console and the file are written from threads of their own, so a request's line costs its worker a copy into
+/// a queue; a burst that fills a queue drops request lines rather than slow the server, and warnings wait for room.
+/// `Logger::flush` writes what is queued, which the program calls before it exits.
 fn build_logger(settings: &Settings, otel: Option<&Otel>) -> Result<Logger, String> {
     let levels = std::env::var("TODO_LOG").unwrap_or_else(|_| "info".to_string());
     let mut builder = Logger::builder()
         .spec(&levels)?
-        .appender(Console::new())
-        .appender(
+        .appender(Async::new(Console::new()))
+        .appender(Async::new(
             RollingFile::new(&settings.log_path)
                 .daily()
                 .max_size(10 << 20)
                 .keep(30)
                 .pattern(Pattern::parse("%d %-5level [%thread] %logger{36} %X{trace_id} - %msg%n")?),
-        );
+        ));
     if let Some(otel) = otel {
         builder = builder.appender(otel.clone()).context(otel.clone());
     }
     Ok(builder.build())
+}
+
+/// Ends the program after the logger has written what it holds, such as the error that ends it, since
+/// `std::process::exit` runs no destructor.
+fn exit_logged(root: &Logger, code: i32) -> ! {
+    root.flush(Duration::from_millis(FLUSH_MILLIS));
+    std::process::exit(code)
 }
 
 fn main() {
@@ -190,7 +202,7 @@ fn main() {
         Ok(repository) => repository,
         Err(error) => {
             error!(log, "cannot open the database: {}", error);
-            std::process::exit(1);
+            exit_logged(&root, 1);
         }
     };
     let mut app = routes::build(repository);
@@ -209,14 +221,14 @@ fn main() {
         Ok(listens) => listens,
         Err(message) => {
             error!(log, "cannot serve HTTPS: {}", message);
-            std::process::exit(1);
+            exit_logged(&root, 1);
         }
     };
     let server = match app.serve(listens) {
         Ok(server) => server,
         Err(error) => {
             error!(log, "cannot listen on port {}: {}", settings.port, error);
-            std::process::exit(1);
+            exit_logged(&root, 1);
         }
     };
     info!(log, "Todo: http://localhost:{}", server.port());
@@ -232,8 +244,11 @@ fn main() {
             eprintln!("some traces or log records didn't reach the collector");
         }
     }
-    // kera-log writes each record before the call that made it returns, so no log waits yet; a logger that writes from a
-    // thread of its own (#58) is flushed here, after the collector's appender has had its last record.
+    // Last, the console and the file, which write from threads of their own: after the collector's appender has had its
+    // last record, and with "stopped" among what they hold.
+    if !root.flush(Duration::from_millis(FLUSH_MILLIS)) {
+        eprintln!("some log records weren't written");
+    }
 }
 
 #[cfg(test)]

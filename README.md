@@ -61,7 +61,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `keratine-tls` | `keratine_tls` | HTTPS for the server: TLS 1.3 from `kera-tls` under a listener, with `h2` and `http/1.1` by ALPN |
 | `keratine-static` | `keratine_static` | Static files built into the program, served with a type by extension, an `ETag` and 304s |
 | `kera-json` | `kera_json` | JSON values, parsing and writing |
-| `kera-log` | `kera_log` | Logging: levels, named loggers, appenders, rolling files and patterns, with a logger passed as a value |
+| `kera-log` | `kera_log` | Logging: levels, named loggers, appenders, rolling files and patterns, with a logger passed as a value, and appenders written from a thread of their own |
 | `kera-time` | `kera_time` | Instants, the Gregorian calendar from 0000 to 9999, zones as fixed offsets, and RFC 3339 read with any offset and written in UTC |
 | `kera-sha` | `kera_sha` | SHA-1, SHA-256, SHA-384 and SHA-512, HMAC-SHA-256 and HMAC-SHA-384, HKDF, and PBKDF2-HMAC-SHA-256 |
 | `kera-rsa` | `kera_rsa` | RSA public keys (PEM, DER), OAEP encryption, PSS and PKCS #1 v1.5 signature verification, and base64 |
@@ -194,7 +194,8 @@ fn main() {
     // Waits for SIGTERM or SIGINT, closes the port, and lets the requests in hand finish within `stop_timeout`.
     let stopped = server.stop_on(shutdown);
     eprintln!("stopped in {} ms", stopped.took.as_millis());
-    // Here a program flushes its traces, as `otel.flush(timeout)`, and its logs, then returns, which exits 0.
+    // Here a program flushes its traces, as `otel.flush(timeout)`, then its logs, as `log.flush(timeout)`, and returns,
+    // which exits 0.
 }
 ```
 
@@ -446,18 +447,18 @@ A logger is a value that the application builds in `main` and passes on, as it d
 `kera-log` gives what a small `logback.xml` gives a JVM application: levels per logger name, a console, a file that rolls, and Logback's patterns.
 
 ```rust
-use kera_log::{info, Console, Logger, Pattern, RollingFile};
+use kera_log::{info, Async, Console, Logger, Pattern, RollingFile};
 
 let log = Logger::builder()
     .spec("info,todo.repository=debug,keratine=warn")?         // <root level="info"/>, <logger name=... level=.../>
-    .appender(Console::new())                                    // %msg%n on standard error
-    .appender(
+    .appender(Async::new(Console::new()))                        // %msg%n on standard error, from a thread of its own
+    .appender(Async::new(
         RollingFile::new("logs/todo.log")                        // rolls to logs/todo.2026-12-20.0.log, .1.log, ...
             .daily()                                             // at the change of day, in UTC
             .max_size(10 << 20)                                  // and at 10 MiB
             .keep(30)                                            // deleting the oldest archives past 30
             .pattern(Pattern::parse("%d %-5level [%thread] %logger{36} - %msg%n")?),
-    )
+    ))
     .build();
 app.logger(log.clone());                                         // Keratine's own, under keratine.*
 
@@ -466,6 +467,7 @@ info!(repository_log, "added {}", id);                           // formats noth
 ```
 
 Keratine's own messages go to `keratine.app` (a 5xx's message), `keratine.requests` (each request, with `log_requests`) and `keratine.server` (an `accept` or `epoll` failure).
+`Async` writes an appender's records from a thread of its own, through a queue of 8,192 that drops request lines rather than slow the server when it is full and holds warnings until there is room, and `log.flush(timeout)` writes what is queued before the program exits; it took the cost of `log_requests` on `example-todo` from about a quarter of its rate to about an eighth (`notes/load.md`).
 Without `App::logger`, they go to standard error at `INFO`, as `%msg%n`, which prints what Keratine printed before it had a logger.
 The patterns know `%d{...}`, `%level`, `%logger{n}`, `%thread`, `%msg`, `%X{key}`, `%n` and `%%`, with widths such as `%-5level`; a `Context` adds the fields that `%X` prints.
 A failing appender, such as a file on a full disk, never panics: it says so once on standard error and drops records until it works again.

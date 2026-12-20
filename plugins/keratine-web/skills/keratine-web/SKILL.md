@@ -129,7 +129,7 @@ fn main() {
     let server = app.start(8080).unwrap();
     let stopped = server.stop_on(shutdown);          // waits for SIGTERM or SIGINT, then stops within stop_timeout
     eprintln!("stopped in {} ms", stopped.took.as_millis());
-    // flush the traces (`otel.flush(timeout)`) and the logs here, then return: the program exits 0
+    // flush the traces (`otel.flush(timeout)`), then the logs (`root.flush(timeout)`), then return: the program exits 0
 }
 ```
 

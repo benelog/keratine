@@ -11,7 +11,7 @@ deps = [
 ```
 
 ```rust
-use kera_log::{debug, error, info, warn, Console, Level, Logger, Pattern, RollingFile};
+use kera_log::{debug, error, info, warn, Async, Console, Level, Logger, Pattern, RollingFile, WhenFull};
 ```
 
 ## Building a logger
@@ -111,7 +111,36 @@ Patterns don't print them; an appender reads them from `Record::attributes`, as 
 - The directory is made if it is missing, and the file is appended to across restarts.
 - Archives of an earlier run are counted and deleted with the rest, and a file left by an earlier run counts as begun on the day it was last changed.
 - Days are UTC, since Rattle's std has no time zone.
-- Rolling happens on the thread that logs, under the appender's lock; there is no asynchronous appender and no compression.
+- Rolling happens on the thread that writes, under the appender's lock; there is no compression.
+
+## Writing from a thread of its own
+
+`Async::new(appender)` wraps any appender, so the thread that logs only copies the record into a bounded queue, and a thread of its own, named `kera-log`, writes it, as Logback's `AsyncAppender` does.
+
+```rust
+let root = Logger::builder()
+    .spec("info")?
+    .appender(Async::new(Console::new()))
+    .appender(Async::new(RollingFile::new("logs/todo.log").daily().max_size(10 << 20).keep(30)))
+    .build();
+// ... at the end of main, after the server has stopped:
+root.flush(std::time::Duration::from_secs(5));  // true once every appender wrote what it was given
+```
+
+| Method | What it does |
+|---|---|
+| `capacity(records)` | How many records the queue holds; 8,192 by default |
+| `when_full(WhenFull::DropBelow(Level::Warn))` | The default: a record below `WARN` that finds the queue full is dropped and counted, and one at `WARN` or above waits for room |
+| `when_full(WhenFull::Wait)` | Every record waits for room, so nothing is lost and logging goes as fast as the appender writes |
+| `when_full(WhenFull::Drop)` | Every record that finds the queue full is dropped, so the thread that logs never waits |
+| `dropped()` | How many records were dropped since the `Async` was made |
+
+- The record's time, thread, message and context fields are copied where it is logged, so `%d`, `%thread` and `%X{trace_id}` print what they would have; the pattern runs on the writer.
+- Records keep their order, and the writer hands what is queued to the appender in one `append_all`, which `Console` and `RollingFile` make one write.
+- What was dropped is said on standard error, at most once a second: `kera-log: dropped 120 records for the logs/todo.log appender, as its queue was full`.
+- `Logger::flush(timeout)` waits until every appender has written what it was given, and returns whether all did in time; call it before the program exits, since `std::process::exit` runs no destructor and a record still queued is lost.
+  Dropping the last clone of the logger writes what is queued too.
+- An appender that reads the thread it runs on, such as a thread-local, reads the writer's under `Async`; `keratine-otel`'s `Otel` is one, and it already queues, so it goes to `appender` as it is.
 
 ## Patterns
 
@@ -172,6 +201,7 @@ let log = Logger::builder().context(Trace).appender(memory.clone()).build();
 
 A `Record` has the public fields `time_millis` (since 1970, UTC), `level`, `logger`, `thread`, `message`, `fields` (from the contexts) and `attributes` (from `log_with`), and `record.field(key)` reads one context field.
 Both traits need `Send + Sync`, and `append` takes `&self`, so an appender keeps its state behind a `Mutex`.
+`Appender` has two more methods with defaults: `append_all(&[Record])`, which `Async` calls with what was queued and which by default calls `append` for each, and `flush(timeout) -> bool`, which by default has nothing to wait for.
 The crate has no appender that keeps records in memory, since one would grow without bound in a server: a test defines its own, as above.
 
 `Clock` is the third trait, with `SystemClock` as the default and `ManualClock::new(millis)`, with `set` and `advance`, for tests of rolling and of `%d`.
@@ -196,3 +226,4 @@ Return the failure from `append` in an appender of your own; never `unwrap()` in
 | Changing a level at run time | Levels are fixed at `build()`; build another logger |
 | A `logback.xml` or another configuration file | Code in `main`: there is no file format |
 | Local time in `%d` | UTC always |
+| `std::process::exit` right after `error!` with `Async` | `root.flush(timeout)` first, or the line may still be queued |

@@ -111,9 +111,10 @@ The open connections are counted by descriptor in a table that each connection's
 It is watched only while the server stops; one that comes during the flush after `stop_on` has returned stays pending, blocked, and the flush's own timeout bounds that wait instead.
 
 **After the server: the traces, then the logs, then exit.**
-`example-todo` stops the server, logs that it stopped, flushes `keratine-otel` with `Otel::flush` and a second, which waits up to that for the spans and again for the log records, and returns, which exits 0.
+`example-todo` stops the server, logs that it stopped, flushes `keratine-otel` with `Otel::flush` and a second, which waits up to that for the spans and again for the log records, then its console and its file with `Logger::flush` and a second, and returns, which exits 0.
 The traces go after the server, since the requests that finish while it stops make spans and records too.
-A logger that writes from a thread of its own (#58) is flushed after them, since the collector's appender can still log; until then `kera-log` writes each record before the call that made it returns, so no log waits, and `example-todo/src/main.rs` marks the place.
+The logs, written from threads of their own by `kera-log`'s `Async` ("Writing logs from a thread of their own (#58)"), are flushed after them, since the collector's appender can still log, and they hold the line that says the server stopped.
+With `stop_timeout`'s 5 seconds, the stop takes at most 8, inside the 10 that Cloud Run gives after SIGTERM.
 
 **Tests.**
 `keratine-core/src/tests.rs` and `h2_tests.rs` call `stop` in the test's process: a request in hand gets its whole response with `Connection: close` while a new connection is refused and an idle one is closed; a handler past `stop_timeout` is cut, with `cut` at 1; an idle server with a silent client and a half head stops at once; and an HTTP/2 response of 200,000 bytes against the client's first window of 65,535 finishes after GOAWAY once the client gives windows back, and is cut at the deadline if it never does.
@@ -317,7 +318,7 @@ Keratine and its applications wrote with `eprintln!`: no level, no logger name, 
   Days are UTC, computed from the records' own times by `kera-time`, which `keratine-core`'s `Date` header uses too, and which has no zone database (`decisions/time.md`, "Zones: fixed offsets now, the zone database later (#54)").
   An archive is named by the day its records began and an index within that day, as `todo.2026-12-20.0.log`, and the next index is read from the directory, so archives of an earlier run are counted and, with `keep` or `keep_days`, deleted with the rest.
   A file left by an earlier run counts as begun on the day it was last changed, so a daily file rolls at the first record of a later day even across a restart.
-  Rolling happens on the thread that logs, under the appender's lock; an asynchronous appender and compressed archives are out of scope.
+  Rolling happens on the thread that writes, under the appender's lock, and compressed archives are out of scope; `Async` moves the writing to a thread of its own ("Writing logs from a thread of their own (#58)").
 - **Patterns are Logback's, parsed once.**
   `Pattern::parse` refuses an unknown conversion word, so a typo shows at startup and not as a blank column.
   `%d` takes Logback's letters (`yyyy`, `MM`, `dd`, `HH`, `mm`, `ss`, `SSS`, quoted text and `X` for the zone, always `Z`), and `%logger{n}` shortens names as Logback does.
@@ -327,9 +328,35 @@ Keratine and its applications wrote with `eprintln!`: no level, no logger name, 
   `keratine-poller` and `keratine-worker-N`, through the dialect's `thread::Builder`, so `%thread` tells them apart; a thread with no name prints as `thread-N` from its id.
   If Linux refuses one of them, the threads already started are stopped and `start` returns the error, where `thread::spawn` would have panicked.
 - **No appender keeps records in memory.**
-  One would grow without bound in a server, so the crates' tests each define their own, and only `Console` and `RollingFile` are public.
+  One would grow without bound in a server, so the crates' tests each define their own, and only `Console`, `RollingFile` and `Async`, whose queue is bounded, are public.
 - **Context fields are a trait.**
   A `Context` adds key-values to every record, which `%X{key}` prints; `keratine-otel`'s `Otel` is one, adding the trace and span ids that it keeps in a thread-local (#20).
 - **A call can add attributes to its own record.**
   `Logger::log_with(level, message, &[("exception.type", "HttpError")])` gives an appender key-values for that record alone, which patterns don't print and OpenTelemetry's appender sends as attributes.
   They are `&str` pairs, not typed values, as a record is plain text everywhere else in `kera-log`.
+
+## Writing logs from a thread of their own (#58)
+
+With `log_requests`, each request wrote its line to the console and the file on the worker that answered it, under the file's lock and with two `write` calls, and on 20 December 2026 that cost about a quarter of the O3 `example-todo`'s throughput (`notes/load.md`, "Request logging from a thread of its own (#58)").
+`Async::new(appender)` wraps any appender, as Logback's `AsyncAppender` does and as Jetty's `AsyncRequestLogWriter` does for its request log, and `example-todo` wraps its console and its file.
+
+- **The worker copies the record, and the writer lays it out.**
+  The issue proposed formatting on the worker, so that the time, the thread and the trace id are read where they are true; they are, since the logger reads them and the record's copy holds them, so only the pattern runs on the writer, which takes that cost off the worker too.
+  A copy, not a line, is what lets `Async` wrap any appender, whose input is a `Record`.
+  An appender that reads the thread it runs on would read the writer's: `keratine-otel`'s `Otel` reads the request's trace from a thread-local, and it already only queues, so it is not wrapped.
+- **The queue is bounded, and a full one drops records below `WARN`.**
+  `WhenFull::DropBelow(Level::Warn)` is the default: a request line that finds 8,192 records waiting is dropped and counted, and a warning or an error waits for room.
+  A request log that waits ties the server's rate to the disk or the terminal, the cost that `Async` is there to remove; one that drops loses lines, but a request line is one of many, and the count is said on standard error at most once a second.
+  A warning or an error is rare and is what explains a failure, so losing it costs more than the wait, which lasts until the writer takes the queue.
+  Logback's `AsyncAppender` chose the same by default, though from 80% full (`discardingThreshold`), and its `neverBlock` drops all; Jetty's writer drops and warns; Log4j 2's async loggers wait by default.
+  `WhenFull::Wait` and `WhenFull::Drop` give the other two, and `capacity` the size; 8,192 is about a tenth of a second of the measured rate, and a few megabytes of copies.
+- **The writer takes the whole queue at once.**
+  It swaps the queue for an empty one under the lock and hands the records to `Appender::append_all`, which `Console` makes one `write` and `RollingFile` one `write` between rolls, under one taking of its lock.
+  The thread that logs holds the lock for a push, and wakes the writer only when the queue was empty, since the writer sleeps on nothing else.
+- **Flushing is the program's to call.**
+  `Logger::flush(timeout)` waits until each appender has written what it was given, and says whether all was; a program calls it after its server has stopped and before it exits, since `std::process::exit` runs no destructor, and `example-todo` calls it last in its stop ("Stopping on a signal, within a deadline (#56)") and before each exit that follows an error.
+  Dropping an `Async`, with the last clone of its logger, writes what is queued and joins the thread.
+  A record still queued when the process dies, as a panic aborts it, is lost, which a synchronous appender would have written.
+- **Rejected.**
+  One `Async` over both appenders, to copy and queue each record once, was tried as a scratch build and gained nothing that the machine's noise didn't hide, so an `Async` wraps one appender.
+  `std::sync::mpsc::sync_channel` gives a bounded queue but neither a batch taken in one step nor a count of what was dropped, which a `Mutex` around a `Vec` and three `Condvar`s give.

@@ -1,6 +1,7 @@
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::appender::{Appender, Console};
 use crate::clock::{Clock, SystemClock};
@@ -40,14 +41,31 @@ pub trait Context: Send + Sync {
 }
 
 /// An appender, and whether its last record failed, so that a failure is reported once and not for every record.
-struct Slot {
-    appender: Box<dyn Appender>,
+pub(crate) struct Slot {
+    pub(crate) appender: Box<dyn Appender>,
     failing: AtomicBool,
 }
 
 impl Slot {
+    pub(crate) fn new(appender: Box<dyn Appender>) -> Slot {
+        Slot { appender, failing: AtomicBool::new(false) }
+    }
+
     fn append(&self, record: &Record<'_>) {
-        match self.appender.append(record) {
+        let appended = self.appender.append(record);
+        self.note(appended);
+    }
+
+    /// Hands over several records, and says whether the appender took them.
+    pub(crate) fn append_all(&self, records: &[Record<'_>]) -> bool {
+        let appended = self.appender.append_all(records);
+        let took = appended.is_ok();
+        self.note(appended);
+        took
+    }
+
+    fn note(&self, appended: Result<(), String>) {
+        match appended {
             Ok(()) => {
                 if self.failing.swap(false, Ordering::AcqRel) {
                     report(&format!("the {} appender works again", self.appender.name()));
@@ -67,7 +85,7 @@ impl Slot {
 }
 
 /// Writes kera-log's own trouble to standard error, and ignores a failure there, since nothing is left to tell.
-fn report(text: &str) {
+pub(crate) fn report(text: &str) {
     let line = format!("kera-log: {}\n", text);
     let _ = io::stderr().write_all(line.as_bytes());
 }
@@ -154,6 +172,21 @@ impl Logger {
             slot.append(&record);
         }
     }
+
+    /// Waits up to `timeout` until every appender has written what it was given, as `Async` writes on a thread of
+    /// its own, and says whether all did. A program calls it before it exits, after the server has stopped, since
+    /// `std::process::exit` runs no destructor.
+    pub fn flush(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut all = true;
+        for slot in &self.core.slots {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if !slot.appender.flush(left) {
+                all = false;
+            }
+        }
+        all
+    }
 }
 
 /// The current thread's name, or `thread-N` from its id if it has none.
@@ -229,7 +262,7 @@ impl LoggerBuilder {
         let LoggerBuilder { levels, appenders, contexts, clock } = self;
         let mut slots = Vec::new();
         for appender in appenders {
-            slots.push(Slot { appender, failing: AtomicBool::new(false) });
+            slots.push(Slot::new(appender));
         }
         let clock: Box<dyn Clock> = match clock {
             Some(clock) => clock,

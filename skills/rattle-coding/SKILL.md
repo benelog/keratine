@@ -266,6 +266,8 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   A server whose worker slept 10 seconds in a handler exited about 530 ms after SIGTERM, once `stop` had let that worker go and `main` had returned (#56).
 - **A test that sends a signal runs the program as a child of a shell test.**
   The library can't start a process, and SIGTERM to the test's own process ends the runner, so `keratine-core/stop:stop_test` is `rules_shell`'s `sh_test` with the `rattle_binary` in `data` and its `$(rootpath)` in `args`, and talks to it over bash's `/dev/tcp`, with no client to install.
+- **`thread::Builder::name` names a thread to Rattle alone.**
+  To split a server's CPU time by thread (#58), `/proc/PID/task/*/comm` of an `example-todo` whose threads are named `keratine-worker-N` and `kera-log` read the program's name, `todo_async`, for every thread, so a profile by thread name needs the threads to count their own time.
 - **std's DNS steps can be called one at a time.**
   `std::net::dns::Resolver::of_system()` gives what `/etc/resolv.conf` says, and `std::net::dns::message::{Name, answer_to}` build a question and read an answer, so a probe of a few dozen lines in the dialect found the failing call above with no copy of std.
 - **A trait object from another crate, with `&mut self` methods, proved with no answer.**

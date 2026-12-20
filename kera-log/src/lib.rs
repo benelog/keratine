@@ -4,24 +4,27 @@
 //! logger to install.
 //!
 //! ```ignore
-//! use kera_log::{info, Console, Level, Logger, Pattern, RollingFile};
+//! use kera_log::{info, Async, Console, Level, Logger, Pattern, RollingFile};
 //!
 //! let log = Logger::builder()
 //!     .spec("info,todo.repository=debug,keratine=warn")?
 //!     .appender(Console::new())
-//!     .appender(RollingFile::new("logs/todo.log").daily().max_size(10 << 20).keep(30)
-//!         .pattern(Pattern::parse("%d %-5level [%thread] %logger{36} - %msg%n")?))
+//!     .appender(Async::new(RollingFile::new("logs/todo.log").daily().max_size(10 << 20).keep(30)
+//!         .pattern(Pattern::parse("%d %-5level [%thread] %logger{36} - %msg%n")?)))
 //!     .build();
 //! let repository_log = log.named("todo.repository");
 //! info!(repository_log, "added {}", id);
+//! log.flush(Duration::from_secs(5)); // before the program exits
 //! ```
 //!
 //! The macros format nothing when the level is off. A failing appender never panics: it says so once on standard
-//! error and drops records until it works again.
+//! error and drops records until it works again. `Async` writes an appender's records from a thread of its own,
+//! through a bounded queue.
 
 #![targets("x86_64-linux")]
 
 mod appender;
+mod asynchronous;
 mod clock;
 mod date;
 mod level;
@@ -30,6 +33,7 @@ mod pattern;
 mod rolling;
 
 pub use appender::{Appender, Console};
+pub use asynchronous::{Async, WhenFull};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use level::{Level, Levels};
 pub use logger::{Context, Logger, LoggerBuilder, Record};

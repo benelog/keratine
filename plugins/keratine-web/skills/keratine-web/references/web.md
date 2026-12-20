@@ -312,14 +312,14 @@ let shutdown = Shutdown::subscribe()?;    // first in main, before anything star
 // ... the logger, tracing, the database, the app
 let server = app.start(8080)?;
 let stopped = server.stop_on(shutdown);   // waits for SIGTERM or SIGINT, then stops
-// stopped.took, stopped.cut, stopped.signal; flush the traces and the logs, then return
+// stopped.took, stopped.cut, stopped.signal; flush the traces, then the logs (root.flush), then return
 ```
 
 - `Shutdown::subscribe()` takes SIGTERM and SIGINT, and fails once any thread has started (`Otel::start`, a database pool, a `thread::spawn`), since every thread has to block them and a thread blocks only what its parent blocked when it started. A signal that comes before `stop_on` waits for it, so one sent during startup stops the server as soon as it has started.
 - `stop_on(shutdown)` waits for one, logs `keratine: SIGTERM came; stopping within 5000 ms` to `keratine.server`, and stops as `stop()` does. A second signal while it stops ends the process at once with status 128 + the signal's number (143 for SIGTERM), skipping the flush.
 - Stopping closes the ports at once, so a new connection is refused, and closes the connections that wait for a request or are halfway through a head. A request whose head has come, its body still arriving included, is served, with `Connection: close`. An HTTP/2 connection sends GOAWAY naming the last stream it answers, and answers its streams, a response that waits for the client's flow-control windows included; a request that no worker began is refused with `REFUSED_STREAM`, which the client may send again.
 - What is still open when `stop_timeout` (5 s) runs out is cut, both ways, with no close_notify over TLS, so its client sees a response end short or not at all; `stopped.cut` counts those. A handler still running then is left to the process's end, which follows when `main` returns.
-- An idle server stops within milliseconds. The 5 s leave room, under Cloud Run's 10 s, for the traces and logs that `main` flushes after: stop the server, then `otel.flush(Duration::from_secs(1))`, then the logs, then return.
+- An idle server stops within milliseconds. The 5 s leave room, under Cloud Run's 10 s, for the traces and logs that `main` flushes after: stop the server, then `otel.flush(Duration::from_secs(1))`, then the logs with `root.flush(Duration::from_secs(1))`, which writes what `kera_log::Async` still holds, then return.
 
 ## HTTPS
 

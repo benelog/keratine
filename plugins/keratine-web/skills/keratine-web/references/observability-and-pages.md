@@ -12,20 +12,22 @@ A logger is a value that `main` builds and passes on, as it does a `Database`.
 There is no global logger and no `log::info!` that finds one.
 
 ```rust
-use kera_log::{error, info, Console, Logger, Pattern, RollingFile};
+use std::time::Duration;
+
+use kera_log::{error, info, Async, Console, Logger, Pattern, RollingFile};
 
 fn build_logger() -> Result<Logger, String> {
     let levels = std::env::var("APP_LOG").unwrap_or_else(|_| "info".to_string());   // the application picks the variable
     Ok(Logger::builder()
         .spec(&levels)?                                            // "info,app.repository=debug,keratine=warn"
-        .appender(Console::new())                                  // %msg%n on standard error
-        .appender(
+        .appender(Async::new(Console::new()))                      // %msg%n on standard error, from a thread of its own
+        .appender(Async::new(
             RollingFile::new("logs/app.log")                       // rolls to logs/app.2026-12-20.0.log, .1.log, ...
                 .daily()                                           // at the change of day, in UTC
                 .max_size(10 << 20)                                // and at 10 MiB
                 .keep(30)                                          // deleting the oldest archives past 30
                 .pattern(Pattern::parse("%d %-5level [%thread] %logger{36} - %msg%n")?),
-        )
+        ))
         .build())
 }
 
@@ -48,6 +50,7 @@ fn main() {
         }
         Err(cause) => {
             error!(log, "cannot listen: {}", cause);
+            root.flush(Duration::from_secs(1));  // Async's queue, before exit runs no destructor
             std::process::exit(1);
         }
     }
@@ -60,6 +63,7 @@ fn main() {
 - Without `App::logger`, those messages go to standard error at `INFO` as plain lines.
 - Levels are fixed when the logger is built. `.spec(...)` and `Pattern::parse(...)` return `Result<_, String>`, so a typo shows at startup.
 - A failing appender, such as a file on a full disk, never panics: it says so once on standard error and drops records until it works again.
+- `Async::new(appender)` writes from a thread of its own, so a request's line costs its worker a copy into a queue of 8,192; a full queue drops lines below `WARN` and counts them, and warnings wait. `root.flush(timeout)` writes what is queued, so call it before the program exits. The keratine-foundation skill has `WhenFull` and the rest.
 
 A handler logs through a logger that its closure owns:
 
