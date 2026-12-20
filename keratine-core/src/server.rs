@@ -151,6 +151,8 @@ const FIRST_LISTENER: u64 = u64::MAX - 4;
 /// The token of the signal that a connection closed while the server was at `max_connections`; the listeners' tokens
 /// are below `FIRST_LISTENER` and above it.
 const ROOM: u64 = u64::MAX - 21;
+/// The token of the signal that a shard's last waiting worker was taken while the poller didn't look at the shards.
+const HELD: u64 = u64::MAX - 22;
 /// The most listeners that one server has.
 const MAX_LISTENERS: usize = 16;
 /// The token of the signal that a job waits; it is armed once for each job, so it wakes one worker each time.
@@ -211,6 +213,12 @@ pub(crate) struct Shared {
     has_jobs: AtomicBool,
     /// How many shards are stuck (`Shard::is_stuck`).
     stuck: AtomicUsize,
+    /// Whether the poller looks at the shards every `STUCK_LOOK_MILLIS`, as it does from a shard's having no worker
+    /// waiting until `LONGEST_WAIT_MILLIS` after; while it doesn't, the worker that takes a shard's last waiting place
+    /// raises `held` to start it (#68).
+    is_watching: AtomicBool,
+    /// Stays readable once raised, in the poller's set; the poller clears it.
+    held: Signal,
     /// The most requests of one HTTP/2 connection that workers answer at once (`per_connection`).
     per_connection: usize,
     /// The bytes of request bodies held, against `max_buffered_bytes`.
@@ -647,6 +655,8 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
     let config = app.server_config();
     let open = Arc::new(Open::new(config.max_connections.max(1))?);
     accepting.add(open.room.fd(), Interest::Always, ROOM)?;
+    let held = Signal::new()?;
+    accepting.add(held.fd(), Interest::Always, HELD)?;
     // One body of the largest size always fits when no other is held.
     let budget = Arc::new(Budget::new(config.max_buffered_bytes.max(config.max_body_bytes)));
     // The poller owns the listeners, and drops them, which closes the ports, as soon as the server begins to stop.
@@ -694,6 +704,8 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
         jobs_signal,
         has_jobs: AtomicBool::new(false),
         stuck: AtomicUsize::new(0),
+        is_watching: AtomicBool::new(false),
+        held,
         per_connection,
         budget,
         queued: AtomicUsize::new(0),
@@ -906,7 +918,10 @@ fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
     let mut next_shard = 0usize;
     // Each shard's `woken` at the last look, to tell a stuck shard.
     let mut last_woken: Vec<u64> = shared.shards.iter().map(|shard| shard.woken.load(Ordering::SeqCst)).collect();
-    let mut is_any_held = false;
+    // Whether the poller looks at the shards every `STUCK_LOOK_MILLIS`, which it does from a worker's `held` or a look
+    // that finds a shard held until it has found none held for `LONGEST_WAIT_MILLIS` (#68).
+    let mut is_looking = false;
+    let mut last_held: Option<Instant> = None;
     let mut last_look = Instant::now();
     // Whether the listeners are watched, and whether they rest because the server is at `max_connections`.
     let mut is_listening = true;
@@ -927,7 +942,7 @@ fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
         if let Some(resume) = resume_accepting {
             wait = wait.min(resume.saturating_duration_since(now));
         }
-        if is_any_held {
+        if is_looking {
             wait = wait.min(Duration::from_millis(STUCK_LOOK_MILLIS));
         }
         if let Err(error) = shared.accepting.wait(&mut tokens, wait, false) {
@@ -952,6 +967,12 @@ fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
         if tokens.contains(&ROOM) {
             shared.open.room.clear();
         }
+        // A shard's last waiting worker was taken: the looks begin now, not after the rest of a long sleep (#68).
+        if tokens.contains(&HELD) {
+            shared.held.clear();
+            is_looking = true;
+            last_held = Some(Instant::now());
+        }
         // At `max_connections` the listeners rest until a connection closes, and the new ones wait in the backlog.
         if is_full && shared.open.has_room() {
             is_full = false;
@@ -973,7 +994,18 @@ fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
         }
         if now.saturating_duration_since(last_look) >= Duration::from_millis(STUCK_LOOK_MILLIS) {
             last_look = now;
-            is_any_held = look_for_stuck(shared, &mut last_woken);
+            // Cleared before the shards are read, so that a worker that takes a shard's last place after this read
+            // finds it cleared and raises `held`: of its taking and this read, one sees the other.
+            shared.is_watching.store(false, Ordering::SeqCst);
+            if look_for_stuck(shared, &mut last_woken) {
+                last_held = Some(now);
+            }
+            // A busy server's shards are held now and then, so the looks go on for a while after the last, rather
+            // than stop and be woken again (#68).
+            is_looking = last_held.is_some_and(|held| now.saturating_duration_since(held) < Duration::from_millis(LONGEST_WAIT_MILLIS));
+            if is_looking {
+                shared.is_watching.store(true, Ordering::SeqCst);
+            }
         }
         if now.saturating_duration_since(last_sweep) >= Duration::from_millis(SWEEP_MILLIS) {
             last_sweep = now;
@@ -1540,8 +1572,13 @@ fn work(shared: &Shared, shard: usize) {
         mine.idle.fetch_add(1, Ordering::SeqCst);
         // The quit signal wakes every worker, so the timeout only guards against a lost wakeup.
         let waited = mine.waiting.wait(&mut tokens, Duration::from_secs(10), true);
-        mine.idle.fetch_sub(1, Ordering::SeqCst);
+        let was_waiting = mine.idle.fetch_sub(1, Ordering::SeqCst);
         mine.woken.fetch_add(1, Ordering::SeqCst);
+        // The shard's last waiting worker: the poller, if it isn't looking already, starts looking whether the shard is
+        // stuck. Every other turn pays only the comparison.
+        if was_waiting == 1 && shared.shards.len() > 1 && !shared.is_watching.load(Ordering::SeqCst) && !shared.is_watching.swap(true, Ordering::SeqCst) {
+            shared.held.raise();
+        }
         if let Err(error) = waited {
             error!(shared.app.logs().server, "keratine: epoll_wait failed: {}", error);
             thread::sleep(Duration::from_millis(50));

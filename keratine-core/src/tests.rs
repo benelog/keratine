@@ -705,12 +705,28 @@ fn read_response(stream: &mut TcpStream) -> String {
 
 #[test]
 fn a_shard_whose_workers_are_all_held_is_helped_by_the_others() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     // Eight workers wait in two shards of four, and the connections go to the shards in turn (#59); with one processor
     // there is one shard, and nothing to show.
     if kera_cgroup::available_parallelism().map_or(1, |cores| cores.get()) < 2 {
         return;
     }
-    let server = slow_app(3000, ServerConfig { workers: 8, ..ServerConfig::default() });
+    // A handler of `/held` counts itself and waits until the test lets it go.
+    let running = Arc::new(AtomicUsize::new(0));
+    let is_open = Arc::new(AtomicUsize::new(0));
+    let mut app = hello_app();
+    let (held_running, held_open) = (running.clone(), is_open.clone());
+    app.get("/held", move |_: &Request| {
+        held_running.fetch_add(1, Ordering::SeqCst);
+        let started = Instant::now();
+        while held_open.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        held_running.fetch_sub(1, Ordering::SeqCst);
+        Ok(Response::text("held"))
+    });
+    app.config(ServerConfig { workers: 8, ..ServerConfig::default() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
     let port = server.port();
     let mut conns = Vec::new();
     for index in 0..9 {
@@ -721,21 +737,35 @@ fn a_shard_whose_workers_are_all_held_is_helped_by_the_others() {
         assert!(reply.ends_with(&format!("Hello, {}", index)), "{}", reply);
         conns.push(conn);
     }
-    // The first shard's four workers are each held by a handler of 3 seconds.
-    for index in [0, 2, 4, 6] {
-        conns[index].write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    // Three times, each once the poller has stopped looking at the shards, 250 ms after it last found one held, and
+    // gone back to its sleep of up to 250 ms, which help waited out before #68.
+    let mut slowest = Duration::ZERO;
+    for round in 0..3 {
+        std::thread::sleep(Duration::from_millis(600));
+        // The first shard's four workers are each held by a handler.
+        is_open.store(0, Ordering::SeqCst);
+        for index in [0, 2, 4, 6] {
+            conns[index].write_all(b"GET /held HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        }
+        let waited = Instant::now();
+        while running.load(Ordering::SeqCst) < 4 && waited.elapsed() < Duration::from_secs(2) {
+            std::thread::yield_now();
+        }
+        assert_eq!(running.load(Ordering::SeqCst), 4);
+        // The ninth connection is in that shard too, and a worker of the other shard answers it.
+        let started = Instant::now();
+        conns[8].write_all(format!("GET /hello/late{} HTTP/1.1\r\nHost: x\r\n\r\n", round).as_bytes()).unwrap();
+        let reply = read_response(&mut conns[8]);
+        slowest = slowest.max(started.elapsed());
+        assert!(reply.ends_with(&format!("Hello, late{}", round)), "{}", reply);
+        is_open.store(1, Ordering::SeqCst);
+        for index in [0, 2, 4, 6] {
+            assert!(read_response(&mut conns[index]).ends_with("held"));
+        }
     }
-    std::thread::sleep(Duration::from_millis(100));
-    // The ninth connection is in that shard too, and a worker of the other shard answers it.
-    let started = Instant::now();
-    conns[8].write_all(b"GET /hello/late HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
-    let reply = read_response(&mut conns[8]);
-    let elapsed = started.elapsed();
-    assert!(reply.ends_with("Hello, late"), "{}", reply);
-    assert!(elapsed < Duration::from_secs(1), "took {:?}", elapsed);
-    for index in [0, 2, 4, 6] {
-        assert!(read_response(&mut conns[index]).ends_with("slow"));
-    }
+    // Help starts two looks of 20 ms after the shard's last worker is taken, not after the rest of the poller's sleep of
+    // up to 250 ms (#68).
+    assert!(slowest < Duration::from_millis(100), "took {:?}", slowest);
     drop(conns);
     server.stop();
 }

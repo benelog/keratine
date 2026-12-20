@@ -20,6 +20,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   `send_streaming` gives a body as an `io::Read` as it comes, as large as it likes or without end, while a reader that falls behind holds an HTTP/2 server at the stream's window.
 * **Threads only for requests in hand.**
   A connection that waits for bytes holds no thread, and the workers that read and answer requests wait in shards, about one for each processor, each with its own `epoll` set, so the four workers for each processor that the server starts by default, for handlers that wait on a database, cost the other requests little.
+  When every worker of a shard is held by a handler that waits, the other shards' workers take its connections' requests 20 to 40 ms later, not when a handler ends.
   The processors are those that a container's CPU quota allows, rounded up, as Rust's std and the JVM count them, so `docker run --cpus 1` on a large machine gets 8 workers in one shard and not the machine's count.
 * **Limits on what many clients hold together.**
   `ServerConfig::max_connections` stops accepting at three quarters of `ulimit -n` by default, so the connections run out before the descriptors that the program's files and database need, and the excess waits in the kernel's backlog.

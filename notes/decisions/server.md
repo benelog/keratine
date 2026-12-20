@@ -91,13 +91,31 @@ At 64 workers, one shard answered 91,476/s, as one set did before, two 129,602/s
 A connection that stays in one shard can wait while that shard's workers are all in handlers that wait, such as on a slow query, though other shards' workers are free; with one set, any free worker took it.
 So each shard counts its workers that wait and how often they come back from waiting, and the poller, which looks every 20 ms while some shard has no worker waiting, marks a shard stuck when none of its workers waits and none has come back since its last look, and arms a nudge in the set of the shard with the most workers waiting.
 A worker, before it waits on its own set, takes the events of a stuck shard without waiting, up to 64 a turn, until one of the shard's own workers comes back; the poller unmarks the shard at its next look.
-So a connection whose shard is stuck waits up to about 270 ms, a look of the poller that finds the shard held and one more, not for a handler to finish; `a_shard_whose_workers_are_all_held_is_helped_by_the_others` holds four workers of one shard in handlers of 3 seconds, and a request on a fifth connection of that shard is answered in under a second, where with the poller's marking left out it took 2.9 seconds.
+So a connection whose shard is stuck waits for two looks of the poller, 20 to 40 ms, not for a handler to finish; with the poller's marking left out, a request on such a shard took 2.9 seconds in #59's test.
 A shard that is merely busy keeps coming back from its waits, so it is never marked, and the help costs a worker's turn three atomic counts and a load.
+
+**How help starts (#68).**
+The poller sleeps up to 250 ms when nothing is due, so in #59 its looks every 20 ms began only when a sleep ended that found a shard held, and help took up to about 270 ms to start.
+Now the worker that takes a shard's last waiting place, which it knows from what its count of waiting workers was before it took one away, wakes the poller through an `eventfd` in the poller's set, `held`, so the looks begin at once.
+A flag, `is_watching`, says the poller is looking already: the worker raises `held` only if it finds the flag clear and is the one that sets it, and the poller clears it before each look reads the shards and sets it again while it goes on looking.
+Of a worker's taking the last place and the look's reading of that shard, one sees the other, since all four are sequentially consistent, so a shard held just after a look still wakes the poller, and `held` is raised at most once between two looks.
+The poller goes on looking until 250 ms pass with no shard held, not only while one is: a busy server's shards are held now and then, and a first version, which stopped at the first look that found none held, was woken twice a look under load, by its timer and by `held`, 77 to 105 times a second.
+In the common path, then, a worker's turn pays one comparison more, of a value it already has; the turn that takes a shard's last place loads the flag too, which the poller writes at each look.
+Under full load the poller wakes about 70 times a second where it woke 10 to 36, and each wake takes the shards' table locks twice, to find the earliest deadline and those that have passed, which is most of its cost: `perf` gave its thread 15 of 9,185 samples of the server on `/health`, against 1 of 8,614 before, and the rates and the server's processor time for each request stayed within the noise (`notes/load.md`, "Waking the poller for a held shard (#68)").
+`a_shard_whose_workers_are_all_held_is_helped_by_the_others` holds the four workers of one shard in handlers three times, each 600 ms after the last, once the poller has stopped looking and gone back to its long sleep, and a request on a fifth connection of that shard is answered each time in under 100 ms; it took 20 to 25 ms in two runs, and with the wake left out 164 to 184 ms in two, which the test refused.
+
+- **A shard marked to watch, for a worker of another shard about to wait.**
+  Rejected: a worker of another shard that already waits on its own set doesn't go round until an event comes, so on a quiet server no one would look, and each worker would have to tell a held shard from a busy one itself, which the poller's two looks do once for all.
+- **Looking every 20 ms always.**
+  Rejected: an idle server would wake 50 times a second for nothing, where the wake costs only the turns that take a shard's last place.
+- **Marking the shard stuck at the wake, without the second look.**
+  Rejected: a shard whose last worker was just taken is as often busy as held, and a busy one marked stuck would have the other shards' workers polling its set on every turn.
 
 **HTTP/2's jobs cross the shards.**
 The ring of #60 stays one for the server, with its lock order and its turns ("Turns between connections (#60)" in `decisions/http2-server.md`), so one connection's streams still run on as many workers as are free, of every shard.
 Its signal, an `eventfd` in every shard's set, is armed in each shard's set in turn, and a worker about to wait takes a job that waits in the ring, so that a job armed in a shard whose workers are all held goes to the first worker free anywhere.
 `a_connection_s_streams_run_on_the_workers_of_every_shard` runs six handlers of 300 ms of one connection on eight workers in two shards in under 550 ms; with the signal armed in the first shard alone and no worker taking jobs before it waits, it took 601 ms, the four workers of one shard twice over.
+A job whose signal is armed in a shard whose workers are all held waits for that shard to be helped, so before #68 it too could wait out the poller's sleep: under load the test took 572 to 584 ms three times, and on two processors (`taskset -c 0-1`), with the wake of #68 left out, it took 571 and 573 ms in 2 of 45 runs and 300 to 349 ms in the others; with it, 300 to 342 ms in 40 runs.
 
 **The default: four workers for each processor.**
 `ServerConfig::workers` is four times `std::thread::available_parallelism()` by default, at least 8 and at most 256, which is 32 on the 8 cores that measured it, the default before.

@@ -581,6 +581,32 @@ The rates with the limits were 1% lower on `/health` in each pair, which is with
 
 Earlier rounds the same evening, at 21:04 and 21:19 with no pause between servers, and at a load average of 45 to 80 in the first, moved by half or more from run to run, the order of the runs mattering more than the build: the first server to run, with the machine cooler, was the faster, whichever it was.
 
+## Waking the poller for a held shard (#68)
+
+Measured on 21 December 2026 from 04:58 to 05:02 on the same 8-core machine, shared with other sessions' builds and load runs, with `example-todo` built by `bazel build --config=release //example-todo:todo` (O3): before, at `9892b1d`, and after, with the wake of "How help starts (#68)" in `decisions/server.md`; nothing else differed.
+Each run started a new server with `--workers 32`, which made 6 shards on the six processors that `taskset -c 0-5` gave it, its request log on and written through `Async`, and three todos in a fresh SQLite file on `/dev/shm`.
+The client was `keratine-core/bench:load` built with `--config=release`, on the same six processors, with `PATH 5 50 1`: 5 seconds over HTTP/1.1 on 50 kept-alive connections, then 5 over HTTP/2 with one stream on each, as in #59.
+Before and after took turns, after first and the order turned round each round, four rounds; the load average was 13 when the runs began and 28 to 57 for most of them, so a rate moved by half or more from run to run, and each cell lists the four runs in the order they ran.
+The processor time is the server's user and system time from `/proc/PID/stat` over a path's 10 seconds, divided by its requests, and the poller's wakes are its thread's voluntary context switches over the same 10 seconds.
+
+| | Before | After |
+|---|---|---|
+| `GET /health`, HTTP/1.1 | 317,001, 299,013, 163,791 and 349,670/s | 366,276, 158,672, 145,986 and 174,392/s |
+| `GET /health`, HTTP/2 x1 | 185,999, 183,911, 113,245 and 204,866/s | 201,833, 111,223, 126,064 and 125,591/s |
+| `GET /health`, processor time a request | 14.1, 14.3, 14.8 and 12.8 µs; mean 14.0 | 12.9, 15.5, 15.2 and 14.4 µs; mean 14.5 |
+| `GET /health`, the poller's wakes | 10 to 17/s | 65 to 73/s |
+| `GET /api/todos`, HTTP/1.1 | 145,665, 68,955, 101,846 and 177,606/s | 152,741, 94,318, 78,000 and 177,152/s |
+| `GET /api/todos`, HTTP/2 x1 | 151,175, 78,183, 147,428 and 155,684/s | 149,059, 56,586, 74,833 and 151,214/s |
+| `GET /api/todos`, processor time a request | 28.2, 26.6, 26.2 and 25.5 µs; mean 26.6 | 27.9, 24.5, 24.4 and 26.2 µs; mean 25.8 |
+| `GET /api/todos`, the poller's wakes | 24 to 36/s | 67 to 70/s |
+
+Every one of the 25.9 million requests got a 200, and no server logged an error.
+The rates followed the machine's load more than the build, the slowest of each build's runs coming at a load average of 28 to 56; the best run of each build was within 5% of the other's, and the processor time for each request differed by less than its spread within each build.
+#59's figures at 32 workers, from a dev build on all eight processors, were 243,731/s and 165,229/s on `/health` and 124,826/s and 99,203/s on `/api/todos`; these, at O3 on six processors that the client shared, fall in the same range on both sides.
+
+`perf record -N --call-graph lbr -F 999` over 3 seconds of `/health` on HTTP/1.1, with each sample's address looked up with `nm` since `perf`'s own names come from another build with the same build id, gave the poller's thread 1 of 8,614 samples of the server before and 15 of 9,185 after; 7 of the 15 were spinning in `os::lock::contend`, on the shards' table locks that each wake takes twice, and 6 in the kernel.
+A first version, which stopped looking at the first look that found no shard held, woke the poller 77 to 105 times a second under the same load and gave it 28 of 13,741 samples, 21 of them spinning; going on looking for 250 ms after a shard was last held brought it to the figures above.
+
 ## Release and dev builds of the server (#57)
 
 Measured on 21 December 2026 from 03:12 to 03:21, on the same 8-core machine, an Intel Core Ultra 7 258V whose processors 0 to 3 run at up to 4.8 GHz and 4 to 7 at up to 3.7 GHz, with no other session's build running: the load average was 1.5 at 03:02, before the first runs of the evening, and rose to between 4 and 25 during them, from the runs' own threads; `/proc/stat` less the server's and the client's own time gave the rest of the machine 0 to 20 s of the 82 s of processor time in each 10-second run.
