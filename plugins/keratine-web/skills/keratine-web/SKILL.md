@@ -221,7 +221,7 @@ The keratine-foundation skill has the rest of `kera_json`.
 - The server writes `Content-Length`, `Date` and `Connection` itself and drops a handler's. A header whose name is not a token, or whose line holds a CR, an LF or a NUL, is left out, so a value from input cannot add a header.
 - A `Cookie` starts as `Path=/; HttpOnly; SameSite=Lax`. `expire_cookie(name)` tells the client to drop one.
 - A request's body is read whole before the handler runs, up to `ServerConfig::max_body_bytes` (10 MiB by default, 413 beyond), and a response's body is held in memory. There is no streaming either way.
-- The server speaks HTTP/1.1 over plain TCP. TLS and large uploads from many clients belong to a proxy in front. Compression does too, or, where nothing in front compresses (Cloud Run, a server facing its clients), `app.after(keratine_gzip::filter)` from `@keratine//keratine-gzip:keratine_gzip`.
+- The server speaks HTTP/1.1 over plain TCP, and HTTP/2 with prior knowledge too with `ServerConfig { http2: true, .. }`, for a proxy or a gRPC client in front; browsers take HTTP/2 only over TLS. TLS and large uploads from many clients belong to a proxy in front. Compression does too, or, where nothing in front compresses (Cloud Run, a server facing its clients), `app.after(keratine_gzip::filter)` from `@keratine//keratine-gzip:keratine_gzip`.
 - Core has no static files, sessions, multipart forms, CORS or WebSocket. Each is application code over `Request` and `Response`, or a proxy's job; do not invent a method for one.
 - Statuses are `Status` constants (`Status::CREATED`), or `Status(418)` for one without a constant.
 - Register everything before `start`: it takes the `App` by value, and nothing changes after.

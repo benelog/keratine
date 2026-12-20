@@ -3,9 +3,15 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.kera_h2.crate.given use frame-settings-given
+from Rattle.kera_h2.crate.given use
+    frame-settings-given, rules-preface-given, request-content_length-given, request-decimal-given,
+    request-fields_allowed-given, request-first_length-given, request-is_clean_value-given,
+    request-is_lower_token-given, request-is_token-given, request-no_space-given, request-same_bytes-given
+from Rattle.kera_h2.specs.Request use
+    all_lower_tchar, all_regular, all_tchar, any_length, decimal_from, is_some, lengths_are, no_ctl, no_space, same
 from Rattle.kera_h2.specs.Frame use settings
-from RattleGenerated.Prelude use List, length, ℕ, ◌%◌, ◌++◌, ◌≡◌
+from Rattle.kera_h2.specs.Rules use preface
+from RattleGenerated.Prelude use List, drop, length, take, ℕ, ◌%◌, ◌++◌, ◌-◌, ◌≡◌, ◌≤◌
 
 -- ---- frame.rt
 
@@ -13,4 +19,64 @@ abbrev pub frame-settings {𝓁} : frame-settings-given {𝓁, _}
 frame-settings = record {
   loop-rest = λ now. (settings now.payload.now ≡ now.entries ++ settings now.rest.now) × (length now.rest.now % 6 ≡ 0);
   loop-rest-measure = λ now. length now.rest;
+}
+
+-- ---- rules.rt
+
+abbrev pub rules-preface {𝓁} : rules-preface-given {𝓁, _}
+rules-preface = record {
+  loop-i = λ now. (now.i ≤ 24) × (now.i ≤ length now.bytes.now) × (take now.i now.bytes.now ≡ take now.i preface);
+  loop-i-measure = λ now. 24 - now.i;
+}
+
+-- ---- request.rt
+
+abbrev pub request-fields_allowed {𝓁} : request-fields_allowed-given {𝓁, _}
+request-fields_allowed = record {
+  loop-field = λ now. all_regular now.args.fields.now ≡ all_regular now.field-iterator;
+}
+
+abbrev pub request-is_lower_token {𝓁} : request-is_lower_token-given {𝓁, _}
+request-is_lower_token = record {
+  loop-byte = λ now. all_lower_tchar now.args.name.now ≡ all_lower_tchar now.byte-iterator;
+}
+
+abbrev pub request-is_token {𝓁} : request-is_token-given {𝓁, _}
+request-is_token = record {
+  loop-byte = λ now. all_tchar now.args.bytes.now ≡ all_tchar now.byte-iterator;
+}
+
+abbrev pub request-is_clean_value {𝓁} : request-is_clean_value-given {𝓁, _}
+request-is_clean_value = record {
+  loop-byte = λ now. no_ctl now.args.value.now ≡ no_ctl now.byte-iterator;
+}
+
+abbrev pub request-no_space {𝓁} : request-no_space-given {𝓁, _}
+request-no_space = record {
+  loop-byte = λ now. no_space now.args.bytes.now ≡ no_space now.byte-iterator;
+}
+
+abbrev pub request-same_bytes {𝓁} : request-same_bytes-given {𝓁, _}
+request-same_bytes = record {
+  loop-i = λ now.
+      (length now.a.now ≡ length now.b.now) × (now.i ≤ length now.a.now)
+      × (same now.a.now now.b.now ≡ same (drop now.i now.a.now) (drop now.i now.b.now));
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub request-first_length {𝓁} : request-first_length-given {𝓁, _}
+request-first_length = record {
+  loop-field = λ now. any_length now.args.fields.now ≡ any_length now.field-iterator;
+}
+
+abbrev pub request-content_length {𝓁} : request-content_length-given {𝓁, _}
+request-content_length = record {
+  loop-field = λ now.
+      (any_length now.args.fields.now ≡ is_some now.length)
+      × (lengths_are now.args.fields.now now.length ≡ lengths_are now.field-iterator now.length);
+}
+
+abbrev pub request-decimal {𝓁} : request-decimal-given {𝓁, _}
+request-decimal = record {
+  loop-digit = λ now. decimal_from 0 now.args.digits.now ≡ decimal_from now.value now.digit-iterator;
 }

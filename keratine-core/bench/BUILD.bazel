@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Loads a server over HTTP/1.1 with kept-alive connections and then over HTTP/2 with prior knowledge, and prints each
+# rate: `bazel run //keratine-core/bench:load -- HOST:PORT PATH [SECONDS] [CONNECTIONS] [STREAMS]`.
+rattle_binary(
+    name = "load",
+    root = "main.rs",
+    srcs = ["main.rs"],
+    deps = [
+        "//kera-h2:kera_h2",
+        "@rattle//library/std",
+    ],
+)

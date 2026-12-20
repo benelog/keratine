@@ -17,6 +17,7 @@
 mod app;
 mod date;
 mod error;
+mod h2;
 /// A request's head, parsed with proved contracts; `keratine-client` reuses its field parsing for responses.
 pub mod head;
 mod headers;
@@ -48,3 +49,5 @@ pub use url::parse_query;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod h2_tests;

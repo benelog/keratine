@@ -1,0 +1,165 @@
+-- A request's head as HTTP/2 carries it (RFC 9113, 8.2 and 8.3.1): what the contracts of `src/request.rt` say.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, not, true, ℕ,
+    ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌, ◌≡◌
+from Rattle.kera_hpack.types use Field
+from native.List use get_elem?
+
+-- ---- Bytes
+
+abbrev pub within : ℕ → ℕ → ℕ → Bool
+within low high byte = leb low byte && leb byte high
+
+-- Whether the byte at a place is `byte`; there is none past the end.
+abbrev pub is_byte : Option ℕ → ℕ → Bool
+is_byte None _ = false
+is_byte (Some found) byte = eqb found byte
+
+-- Whether two strings of bytes are the same.
+abbrev pub same : List ℕ → List ℕ → Bool
+same [] [] = true
+same (a ∷ rest) (b ∷ others) = eqb a b && same rest others
+same _ _ = false
+
+-- ---- Tokens (RFC 9110, 5.6.2)
+
+-- A byte of a token that is not an upper-case letter.
+abbrev pub lower_tchar : ℕ → Bool
+lower_tchar byte =
+    within 0x30 0x39 byte || within 0x61 0x7a byte
+      || eqb byte 0x21 || eqb byte 0x23 || eqb byte 0x24 || eqb byte 0x25 || eqb byte 0x26 || eqb byte 0x27
+      || eqb byte 0x2a || eqb byte 0x2b || eqb byte 0x2d || eqb byte 0x2e || eqb byte 0x5e || eqb byte 0x5f
+      || eqb byte 0x60 || eqb byte 0x7c || eqb byte 0x7e
+
+-- A byte of a token.
+abbrev pub tchar : ℕ → Bool
+tchar byte = within 0x41 0x5a byte || lower_tchar byte
+
+abbrev pub all_lower_tchar : List ℕ → Bool
+all_lower_tchar [] = true
+all_lower_tchar (byte ∷ rest) = lower_tchar byte && all_lower_tchar rest
+
+abbrev pub all_tchar : List ℕ → Bool
+all_tchar [] = true
+all_tchar (byte ∷ rest) = tchar byte && all_tchar rest
+
+-- A field's name in HTTP/2 (8.2.1): a token with no upper-case letter.
+abbrev pub is_lower_token : List ℕ → Bool
+is_lower_token [] = false
+is_lower_token (byte ∷ rest) = lower_tchar byte && all_lower_tchar rest
+
+abbrev pub is_token : List ℕ → Bool
+is_token [] = false
+is_token (byte ∷ rest) = tchar byte && all_tchar rest
+
+-- ---- Values (8.2.1)
+
+-- No NUL, CR or LF.
+abbrev pub no_ctl : List ℕ → Bool
+no_ctl [] = true
+no_ctl (byte ∷ rest) = not (eqb byte 0 || eqb byte 0x0d || eqb byte 0x0a) && no_ctl rest
+
+-- No space or tab.
+abbrev pub no_space : List ℕ → Bool
+no_space [] = true
+no_space (byte ∷ rest) = not (eqb byte 0x20 || eqb byte 0x09) && no_space rest
+
+abbrev pub blank : Option ℕ → Bool
+blank place = is_byte place 0x20 || is_byte place 0x09
+
+-- A value with no NUL, CR or LF, and no space or tab at either end.
+abbrev pub is_clean_value : List ℕ → Bool
+is_clean_value value =
+    no_ctl value && not (blank (get_elem? value 0)) && not (blank (get_elem? value (length value - 1)))
+
+-- `:path` (8.3.1): `*`, or an origin form, which starts with `/` and has no space.
+abbrev pub is_path : List ℕ → Bool
+is_path value =
+    (eqb (length value) 1 && is_byte (get_elem? value 0) 0x2a)
+      || (is_byte (get_elem? value 0) 0x2f && is_clean_value value && no_space value)
+
+-- `:authority`, if there is one: not empty, clean, and with no space or tab.
+abbrev pub is_authority : Option (List ℕ) → Bool
+is_authority None = true
+is_authority (Some value) = not (eqb (length value) 0) && is_clean_value value && no_space value
+
+-- ---- Names
+
+abbrev pub connection : List ℕ
+connection = [ 0x63, 0x6f, 0x6e, 0x6e, 0x65, 0x63, 0x74, 0x69, 0x6f, 0x6e ]
+
+abbrev pub keep_alive : List ℕ
+keep_alive = [ 0x6b, 0x65, 0x65, 0x70, 0x2d, 0x61, 0x6c, 0x69, 0x76, 0x65 ]
+
+abbrev pub proxy_connection : List ℕ
+proxy_connection = [ 0x70, 0x72, 0x6f, 0x78, 0x79, 0x2d, 0x63, 0x6f, 0x6e, 0x6e, 0x65, 0x63, 0x74, 0x69, 0x6f, 0x6e ]
+
+abbrev pub transfer_encoding : List ℕ
+transfer_encoding = [ 0x74, 0x72, 0x61, 0x6e, 0x73, 0x66, 0x65, 0x72, 0x2d, 0x65, 0x6e, 0x63, 0x6f, 0x64, 0x69, 0x6e, 0x67 ]
+
+abbrev pub upgrade : List ℕ
+upgrade = [ 0x75, 0x70, 0x67, 0x72, 0x61, 0x64, 0x65 ]
+
+abbrev pub te : List ℕ
+te = [ 0x74, 0x65 ]
+
+abbrev pub trailers : List ℕ
+trailers = [ 0x74, 0x72, 0x61, 0x69, 0x6c, 0x65, 0x72, 0x73 ]
+
+abbrev pub content_length : List ℕ
+content_length = [ 0x63, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74, 0x2d, 0x6c, 0x65, 0x6e, 0x67, 0x74, 0x68 ]
+
+-- The fields that only HTTP/1.1's connections have (8.2.2).
+abbrev pub connection_specific : List ℕ → Bool
+connection_specific name =
+    same name connection || same name keep_alive || same name proxy_connection || same name transfer_encoding
+      || same name upgrade
+
+-- ---- Fields
+
+-- A field that a request may carry (8.2): a name that is a token in lower case, a clean value, not a field of
+-- HTTP/1.1's connections, and `te` only as `trailers`.
+abbrev pub regular : Field → Bool
+regular field =
+    is_lower_token field.name && is_clean_value field.value && not (connection_specific field.name)
+      && (not (same field.name te) || same field.value trailers)
+
+abbrev pub all_regular : List Field → Bool
+all_regular [] = true
+all_regular (field ∷ rest) = regular field && all_regular rest
+
+-- ---- Lengths
+
+-- The number that decimal digits spell, read from the left onto `acc`, or `None` if one isn't a digit.
+abbrev pub decimal_from : ℕ → List ℕ → Option ℕ
+decimal_from acc [] = Some acc
+decimal_from acc (digit ∷ rest) = cond (within 0x30 0x39 digit) (decimal_from (acc * 10 + (digit - 0x30)) rest) None
+
+-- One to nineteen digits.
+abbrev pub decimal : List ℕ → Option ℕ
+decimal digits = cond (leb 1 (length digits) && leb (length digits) 19) (decimal_from 0 digits) None
+
+abbrev pub is_some : Option ℕ → Bool
+is_some None = false
+is_some (Some _) = true
+
+abbrev pub agree : Option ℕ → Option ℕ → Bool
+agree (Some a) (Some b) = eqb a b
+agree _ _ = false
+
+-- Every `content-length` field says `length`.
+abbrev pub lengths_are : List Field → Option ℕ → Bool
+lengths_are [] _ = true
+lengths_are (field ∷ rest) length =
+    (not (same field.name content_length) || agree (decimal field.value) length) && lengths_are rest length
+
+abbrev pub any_length : List Field → Bool
+any_length [] = false
+any_length (field ∷ rest) = same field.name content_length || any_length rest
+
+-- Every `content-length` field says `length`, and there is a length if there is such a field.
+abbrev pub lengths : List Field → Option ℕ → Bool
+lengths fields length =
+    lengths_are fields length && ((any_length fields && is_some length) || (not (any_length fields) && not (is_some length)))

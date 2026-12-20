@@ -1,0 +1,171 @@
+//! The rules of RFC 9113 that a server holds a client's frames to, as total functions with contracts: the client's
+//! preface (3.4), which identifiers open a stream (5.1.1), a stream's states as frames come (5.1), the windows of
+//! flow control (6.9.1), and the values that SETTINGS may carry (6.5.2).
+//!
+//! `server.rs` asks these before it acts on a frame, so what the contracts say of them holds of every frame a client
+//! sends; `specs/Rules.antt` writes the RFC's rules out, and the build proves each function against them.
+
+ghost { use Rattle.kera_h2.specs.Rules as spec };
+ghost { from native.List use get_elem? };
+
+/// The 24 bytes that a client sends first (3.4).
+const CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// How far the bytes that came match the client's preface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preface {
+    /// The bytes are the preface's first bytes, and more are needed to tell.
+    Partial,
+    /// The bytes start with the whole preface.
+    Whole,
+    /// The bytes are not the preface.
+    Other,
+}
+
+/// How far `bytes`, the first that came on a connection, match the client's preface. A server that speaks both
+/// protocols on one port waits while this is `Partial`, and only `Other` goes to HTTP/1.1.
+#[total]
+pub fn preface(bytes: &[u8]) -> Preface
+    ensures whole { result ≡ types.Whole → (24 ≤ length bytes.now) × (take 24 bytes.now ≡ spec.preface) }
+    ensures partial { result ≡ types.Partial → (length bytes.now < 24) × (bytes.now ≡ take (length bytes.now) spec.preface) }
+    ensures other { result ≡ types.Other → (i : ℕ) × (i < 24) × (i < length bytes.now) × (get_elem? bytes.now i ≢ get_elem? spec.preface i) }
+{
+    let mut i = 0;
+    while i < bytes.len() && i < CLIENT_PREFACE.len() {
+        if bytes[i] != CLIENT_PREFACE[i] {
+            return Preface::Other;
+        }
+        i += 1;
+    }
+    if i == CLIENT_PREFACE.len() {
+        Preface::Whole
+    } else {
+        Preface::Partial
+    }
+}
+
+/// Whether HEADERS on `id` opens a new stream of the client's: its identifiers are odd, and each is above every
+/// one it has used (5.1.1).
+#[total]
+pub fn opens_stream(id: u32, highest: u32) -> bool
+    ensures { result ≡ true ↔ (id % 2 ≡ 1) × (highest < id) }
+{
+    id % 2 == 1 && id > highest
+}
+
+/// A stream's state on the server (5.1), from the frame that opened it on: a client's stream starts open, or
+/// half-closed (remote) if its first HEADERS ends it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamState {
+    Open,
+    /// The client has sent END_STREAM: half-closed (remote).
+    RemoteEnded,
+    /// The server has sent END_STREAM, and the client hasn't: half-closed (local).
+    LocalEnded,
+    /// Both have ended it, or either has reset it.
+    Ended,
+}
+
+/// Why a frame that carries a request can't be taken on a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamFault {
+    /// The client has already ended the stream: a stream error of `STREAM_CLOSED` (5.1).
+    AfterEnd,
+}
+
+/// The state that a stream opened by HEADERS starts in.
+#[total]
+pub fn opened(end_stream: bool) -> StreamState
+    ensures { result ≡ spec.opened end_stream }
+{
+    if end_stream {
+        StreamState::RemoteEnded
+    } else {
+        StreamState::Open
+    }
+}
+
+/// The state after HEADERS or DATA from the client on a stream that it opened: a stream that the client has ended
+/// takes neither, and END_STREAM half-closes it, or closes it if the server has ended it too.
+#[total]
+pub fn receive(state: StreamState, end_stream: bool) -> Result<StreamState, StreamFault>
+    ensures { result ≡ spec.receive state end_stream }
+    ensures after_end { spec.remote_ended state ≡ true → result ≡ Err types.AfterEnd }
+{
+    match state {
+        StreamState::Open => Ok(if end_stream { StreamState::RemoteEnded } else { StreamState::Open }),
+        StreamState::LocalEnded => Ok(if end_stream { StreamState::Ended } else { StreamState::LocalEnded }),
+        StreamState::RemoteEnded => Err(StreamFault::AfterEnd),
+        StreamState::Ended => Err(StreamFault::AfterEnd),
+    }
+}
+
+/// The state after the server sends END_STREAM on the stream.
+#[total]
+pub fn send_end(state: StreamState) -> StreamState
+    ensures { result ≡ spec.send_end state }
+{
+    match state {
+        StreamState::Open => StreamState::LocalEnded,
+        StreamState::RemoteEnded => StreamState::Ended,
+        StreamState::LocalEnded => StreamState::LocalEnded,
+        StreamState::Ended => StreamState::Ended,
+    }
+}
+
+/// Whether the client has ended the stream, so that no more of its request can come.
+#[total]
+pub fn remote_ended(state: StreamState) -> bool
+    ensures { result ≡ spec.remote_ended state }
+{
+    match state {
+        StreamState::RemoteEnded => true,
+        StreamState::Ended => true,
+        StreamState::Open => false,
+        StreamState::LocalEnded => false,
+    }
+}
+
+/// The window after WINDOW_UPDATE adds `increment`, or `None` if that would take it past 2^31 - 1 (6.9.1).
+#[total]
+pub fn grow_window(window: i64, increment: u32) -> Option<i64>
+    ensures grown { (next : ℤ) → result ≡ Some next → (next ≡ window +ℤ pos increment) × (next ≤ℤ pos 2147483647) }
+    ensures refused { result ≡ None → pos 2147483647 <ℤ window +ℤ pos increment }
+{
+    if window > 2147483647 - increment as i64 {
+        return None;
+    }
+    Some(window + increment as i64)
+}
+
+/// The window after DATA of `length` bytes, padding and all, or `None` if the frame is longer than the window
+/// (6.9.1).
+#[total]
+pub fn take_window(window: i64, length: u32) -> Option<i64>
+    ensures taken { (next : ℤ) → result ≡ Some next → (next ≡ window -ℤ pos length) × (pos 0 ≤ℤ next) }
+    ensures refused { result ≡ None → window <ℤ pos length }
+{
+    if window < length as i64 {
+        return None;
+    }
+    Some(window - length as i64)
+}
+
+/// The error code that a client's setting earns, if its value is out of range (6.5.2): `SETTINGS_ENABLE_PUSH` other
+/// than 0 or 1 and `SETTINGS_MAX_FRAME_SIZE` outside 2^14 to 2^24 - 1 are `PROTOCOL_ERROR`, and
+/// `SETTINGS_INITIAL_WINDOW_SIZE` above 2^31 - 1 is `FLOW_CONTROL_ERROR`. Settings that it doesn't know are allowed.
+#[total]
+pub fn setting_fault(id: u16, value: u32) -> Option<u32>
+    ensures { result ≡ spec.setting_fault id value }
+{
+    if id == 2 && value > 1 {
+        return Some(0x1);
+    }
+    if id == 4 && value > 2147483647 {
+        return Some(0x3);
+    }
+    if id == 5 && (value < 16384 || value > 16777215) {
+        return Some(0x1);
+    }
+    None
+}

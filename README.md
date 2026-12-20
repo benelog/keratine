@@ -18,6 +18,8 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   It keeps connections alive in a pool for the next request to the same origin, and speaks HTTP/2 to a server that chooses `h2` by ALPN, with the requests of every thread sharing one connection as streams.
   A response gives its trailers over both protocols, where gRPC puts its status.
   `send_streaming` gives a body as an `io::Read` as it comes, as large as it likes or without end, while a reader that falls behind holds an HTTP/2 server at the stream's window.
+* **HTTP/2 behind a proxy.**
+  With `ServerConfig::http2` on, the server also speaks HTTP/2 with prior knowledge on the same port, as Envoy, HAProxy, nginx's `grpc_pass` and gRPC clients without TLS do, and runs a connection's streams on as many workers as are free; its limits answer Rapid Reset, CONTINUATION floods, HPACK bombs and settings floods.
 * **Plain functions.**
   A handler is `Fn(&Request) -> Result<Response, HttpError>`, registered as a closure or a function name, and what runs is what the code registers.
 * **Failures are values.**
@@ -38,7 +40,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 
 | Module | Crate | What it is |
 |---|---|---|
-| `keratine-core` | `keratine` | The HTTP/1.1 server, routing, requests, responses and filters |
+| `keratine-core` | `keratine` | The HTTP/1.1 server, with HTTP/2 by prior knowledge when asked, routing, requests, responses and filters |
 | `keratine-db` | `keratine_db` | Values, rows, the `Connection` trait, a connection pool, transactions, and `Drivers`, which picks a driver by a URL |
 | `keratine-sqlite` | `keratine_sqlite` | The SQLite driver, over SQLite's C library |
 | `keratine-mysql` | `keratine_mysql` | The MySQL driver, in Rattle |
@@ -58,7 +60,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `kera-tls` | `kera_tls` | A TLS 1.3 client over any `Read + Write`, whose server certificates rustls-webpki 0.104.0-alpha.9 checks against the trust anchors of a PEM bundle, KeyUsage included, and a TLS 1.3 server with ALPN and a P-256 certificate, as a state machine fed bytes (`ServerConnection`) or over a stream (`accept`) |
 | `kera-otlp` | `kera_otlp` | OpenTelemetry spans, W3C trace context, and an exporter over OTLP/HTTP in JSON |
 | `kera-hpack` | `kera_hpack` | HPACK, HTTP/2's header compression: a decoder with a proved reader of what a peer sends, and an encoder |
-| `kera-h2` | `kera_h2` | HTTP/2 for a client, without I/O: a proved frame parser, proved stream states and flow-control windows both ways, and limits against floods |
+| `kera-h2` | `kera_h2` | HTTP/2 for a client and a server, without I/O: a proved frame parser, proved stream states and flow-control windows both ways, proved rules for what a client sends a server, and limits against floods |
 | `kera-wipe` | `kera_wipe` | Overwrites secrets with zeros, in calls that the optimizer keeps |
 | `kera-gzip` | `kera_gzip` | gzip compression: `gzip`, `deflate` (raw RFC 1951) and `crc32`; it only compresses |
 | `kera-template` | `kera_template` | HTML and text templates, compiled at build time into typed Rust functions |
@@ -469,6 +471,7 @@ So are the MySQL driver's packet framing, field reader and rows, and "What is pr
 `kera-hpack`'s decoder is plain Rattle with contracts as well, and total: it never reads past a block, accepts Huffman code only with at most 7 bits of EOS's padding, keeps its dynamic table within the limit the caller set, accepts only indices that name an entry, and stops at the caller's limit on a header list; "What is proved about HPACK" lists the claims, and the crate encodes and decodes every example of RFC 7541's Appendix C.
 `kera-h2`'s frame parser is plain Rattle with contracts too: a frame header is its nine bytes as RFC 9113 draws them, a frame is cut where its length says and refused above `SETTINGS_MAX_FRAME_SIZE`, padding is removed as 6.1 says, and fixed payloads have their lengths and fields.
 So are its stream states and flow-control windows: each frame on a stream moves it or refuses it as RFC 9113's 5.1 says, no window passes 2^31 - 1, DATA never goes out beyond the server's windows, DATA beyond the client's is refused, and no more window is given back than data came; "What is proved about HTTP/2 frames" lists the claims, and the connection that acts on them is dialect code with tests.
+What a client sends the server is held to `kera-h2`'s `rules.rt` and `request.rt`, plain Rattle with contracts too: no stream takes HEADERS or DATA after the client ended it, no window passes 2^31 - 1 or drops below 0, and an accepted request's fields have names that are tokens in lower case, clean values, none of HTTP/1.1's connection fields, and `content-length`s that agree; "What is proved about HTTP/2 requests" lists the claims.
 The rest of Keratine is proved memory safe, with no functional contract.
 The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, in plain TCP and over TLS 1.3, also with `require_secure_transport=ON`, and against MariaDB 11, and the example serves its API on SQLite, on MySQL and on PostgreSQL, with only its URL changed.
 The PostgreSQL driver passes its live check against PostgreSQL 17, with SCRAM-SHA-256, streamed and fetched results, and batches pipelined and rewritten; `keratine-postgres/README.md` lists the runs.

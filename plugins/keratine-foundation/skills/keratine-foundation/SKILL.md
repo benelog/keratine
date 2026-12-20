@@ -48,7 +48,7 @@ Before relying on a function that this skill does not show, find it there with `
 | Check a certificate chain without a handshake | `webpki`, `kera_webpki_algs` | see the file | [references/tls.md](references/tls.md) |
 | Send spans, metrics and log records over OTLP/HTTP | `kera_otlp` | `@keratine//kera-otlp:kera_otlp` | [references/otlp.md](references/otlp.md) |
 | Encode and decode HTTP/2 header blocks (HPACK) | `kera_hpack` | `@keratine//kera-hpack:kera_hpack` | [references/hpack.md](references/hpack.md) |
-| Speak HTTP/2 as a client over a socket of one's own | `kera_h2` | `@keratine//kera-h2:kera_h2` | [references/h2.md](references/h2.md) |
+| Speak HTTP/2 as a client or a server over a socket of one's own | `kera_h2` | `@keratine//kera-h2:kera_h2` | [references/h2.md](references/h2.md) |
 | Compress to gzip or raw DEFLATE, CRC-32 (compression only) | `kera_gzip` | `@keratine//kera-gzip:kera_gzip` | [references/gzip.md](references/gzip.md) |
 
 For HTTP there are no `kera-*` crates but `kera-hpack`, HTTP/2's header compression, and `kera-h2`, HTTP/2's protocol without I/O.

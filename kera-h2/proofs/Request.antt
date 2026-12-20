@@ -1,0 +1,22 @@
+-- Facts about the specs of `specs/Request.antt`, for the proofs of `src/request.rt`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], drop, eqb, false, length, true, ℕ, refl, ◌&&◌, ◌+◌, ◌∷◌, ◌≡◌, ◌≢◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.kera_h2.specs.Request use same
+from native.List use get_elem?
+
+-- ---- Comparing bytes
+
+pub same-lengths : (a b : List ℕ) → length a ≢ length b → same a b ≡ false
+same-lengths [] [] differ = absurd (differ refl)
+same-lengths [] (y ∷ ys) _ = refl
+same-lengths (x ∷ xs) [] _ = refl
+same-lengths (x ∷ xs) (y ∷ ys) differ =
+    let shorter : length xs ≢ length ys = λ equal. differ (grind (equal)) in
+    grind_qf (same-lengths xs ys shorter)
+
+pub same-step : (a b : List ℕ) (i x y : ℕ) → get_elem? a i ≡ Some x → get_elem? b i ≡ Some y
+    → same (drop i a) (drop i b) ≡ (eqb x y && same (drop (i + 1) a) (drop (i + 1) b))
+same-step a b i x y at_a at_b = rw (drop_next a i at_a, drop_next b i at_b) refl

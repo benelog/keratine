@@ -290,9 +290,12 @@ server.join();                            // waits for it; server.stop() ends it
 | `body_timeout` | 60 s | The whole body; 408 |
 | `write_timeout` | 30 s | A write of the response waiting for the client |
 | `idle_timeout` | 10 s | A kept-alive connection waiting for its next request |
+| `http2` | `false` | Also serve HTTP/2 with prior knowledge (a client that opens with the preface), as a proxy or a gRPC client without TLS speaks |
+| `max_concurrent_streams` | 100 | Streams open at once on one HTTP/2 connection, counting those being handled |
 
 - Port 0 picks a free port, which `server.port()` tells; a test that needs a real socket uses it.
-- `stop` stops accepting, closes idle connections, lets requests in flight finish, and waits for the threads.
+- `stop` stops accepting, closes idle connections, lets requests in flight finish, and waits for the threads; HTTP/2 connections get GOAWAY, and their requests that no worker began are refused with `REFUSED_STREAM`.
+- With `http2` on, a connection that opens with HTTP/2's preface (`curl --http2-prior-knowledge`) is served over HTTP/2, and others over HTTP/1.1 as before. Handlers, filters and observers see the same `Request`: `:authority` arrives as `Host`, split `cookie` fields as one. A malformed HTTP/2 head is reset with `PROTOCOL_ERROR`; what HTTP/1.1 answers with 400, 408, 413 or 501 is answered alike.
 - A handler blocks its worker, so `workers` is also the most handlers running at once. A handler that waits on a slow service holds one for that long.
 - The parser refuses what two HTTP implementations could read two ways: `Content-Length` with `Transfer-Encoding`, conflicting lengths, whitespace before a header's colon, folded lines, and HTTP/1.1 without `Host`. Those get a 400 before any filter runs.
 - `app.log_requests()` logs each request's method, path, status and time at `INFO` to `keratine.requests`, and `app.logger(logger)` says where Keratine's own messages go; see [observability-and-pages.md](observability-and-pages.md).
@@ -347,7 +350,7 @@ None of these has a method in `keratine`, so do not write one from memory of ano
 
 | Wanted | What to do |
 |---|---|
-| TLS on the server, HTTP/2 | A proxy in front (nginx, Caddy, a load balancer) |
+| TLS on the server, HTTP/2 for browsers | A proxy in front (nginx, Caddy, a load balancer); `http2: true` lets the proxy speak HTTP/2 to the server |
 | Compression | A proxy in front, or `app.after(keratine_gzip::filter)` where none compresses (see [Compression](#compression)) |
 | Static files | The proxy, or a `/static/*` route that reads the file with `std::fs` and answers `Response::bytes(content_type, bytes)`; refuse a path with `..` |
 | Sessions, CSRF tokens | Application code over `Cookie` and a store |

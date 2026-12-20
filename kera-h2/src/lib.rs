@@ -1,5 +1,6 @@
-//! HTTP/2 (RFC 9113) for a client, without I/O: the connection preface, frames, the states of the client's streams,
-//! flow control both ways, and HPACK by `kera_hpack`.
+//! HTTP/2 (RFC 9113) for a client and a server, without I/O: the connection preface, frames, the states of the
+//! streams, flow control both ways, and HPACK by `kera_hpack`. `Connection` is a client's side and `ServerConnection`
+//! a server's.
 //!
 //! ```ignore
 //! let mut h2 = Connection::new(Config::default());
@@ -23,8 +24,10 @@
 //! layout is fixed. Each frame that names a stream then meets `streams.rt`, plain Rattle with proved contracts too:
 //! the stream states of 5.1, which say what each frame does to its stream and which error refuses it, and the
 //! flow-control windows of 5.2 and 6.9, which never pass 2^31 - 1, never let DATA out beyond the peer's window, and
-//! refuse DATA beyond this side's. The rest is dialect code, proved memory safe, and checked by its tests: the
-//! connection that acts on those verdicts, the response's fields (8.2, 8.3), and limits against the floods that
+//! refuse DATA beyond this side's. What a client sends a server is held to `rules.rt` and `request.rt`, plain Rattle
+//! with contracts too: the preface, a stream's states as a server sees them, the windows' bounds, the settings'
+//! ranges, and a request's head. The rest is dialect code, proved memory safe, and checked by its tests: the
+//! connections that act on those verdicts, the fields of messages (8.2, 8.3), and limits against the floods that
 //! HTTP/2 implementations have met.
 
 #![targets("x86_64-linux")]
@@ -33,6 +36,9 @@ mod connection;
 pub mod frame;
 mod message;
 mod streams;
+pub mod request;
+pub mod rules;
+mod server;
 pub mod write;
 
 use std::fmt;
@@ -40,6 +46,8 @@ use std::fmt;
 pub use connection::{Config, Connection, Head, Progress};
 pub use kera_hpack::Field;
 pub use message::is_connection_specific;
+pub use request::RequestHead;
+pub use server::{Event, ServerConfig, ServerConnection};
 
 /// What a client sends first on a connection that speaks HTTP/2 (3.4), before its SETTINGS.
 pub const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -170,3 +178,5 @@ impl std::error::Error for H2Error {}
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod server_tests;

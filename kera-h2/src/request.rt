@@ -1,0 +1,308 @@
+//! A request's head as a client sends it over HTTP/2 (RFC 9113, 8.2 and 8.3.1): the pseudo-fields `:method`,
+//! `:scheme`, `:path` and `:authority`, then the fields.
+//!
+//! A head that breaks these rules is malformed (8.1.1), and the server resets its stream with `PROTOCOL_ERROR`. The
+//! rules are those that keep a request from being read two ways, as the HTTP/1.1 parser of `keratine-core` keeps
+//! them: a field's name a token in lower case, a value with no CR, LF or NUL and no space or tab at either end, no
+//! field that only HTTP/1.1's connections have, each pseudo-field once and before the fields, and every
+//! `content-length` the same number. `request_head`'s contracts state what an accepted head can't have, against
+//! `specs/Request.antt`, and the build proves them.
+
+use kera_hpack::Field;
+
+ghost { use Rattle.kera_h2.specs.Request as spec };
+
+const METHOD: &[u8] = b":method";
+const SCHEME: &[u8] = b":scheme";
+const PATH: &[u8] = b":path";
+const AUTHORITY: &[u8] = b":authority";
+
+/// A request's head: the pseudo-fields, and the fields after them, in the order they came.
+#[derive(Drop)]
+pub struct RequestHead {
+    pub method: Vec<u8>,
+    pub scheme: Vec<u8>,
+    /// The path and query, which start with `/`, or `*` for a server-wide OPTIONS.
+    pub path: Vec<u8>,
+    pub authority: Option<Vec<u8>>,
+    pub fields: Vec<Field>,
+    /// The length that every `content-length` field gives, if there is one.
+    pub content_length: Option<u64>,
+}
+
+/// Reads a request's field block, as HPACK decoded it, into its head; a malformed one gives why.
+#[total]
+pub fn request_head(fields: Vec<Field>) -> Result<RequestHead, &'static str>
+    ensures regular { (head : _) → result ≡ Ok head → spec.all_regular head.fields ≡ true }
+    ensures method { (head : _) → result ≡ Ok head → spec.is_token head.method ≡ true }
+    ensures scheme { (head : _) → result ≡ Ok head → spec.is_token head.scheme ≡ true }
+    ensures path { (head : _) → result ≡ Ok head → spec.is_path head.path ≡ true }
+    ensures length { (head : _) → result ≡ Ok head → spec.lengths head.fields head.content_length ≡ true }
+    ensures authority { (head : _) → result ≡ Ok head → spec.is_authority head.authority ≡ true }
+{
+    let mut method: Option<Vec<u8>> = None;
+    let mut scheme: Option<Vec<u8>> = None;
+    let mut path: Option<Vec<u8>> = None;
+    let mut authority: Option<Vec<u8>> = None;
+    let mut regular: Vec<Field> = Vec::new();
+    for field in fields {
+        if !is_pseudo(&field.name) {
+            regular.push(field);
+            continue;
+        }
+        if regular.len() > 0 {
+            return Err("a pseudo-field comes after a field");
+        }
+        let Field { name, value, sensitive: _ } = field;
+        let slot = if name.as_slice() == METHOD {
+            &mut method
+        } else if name.as_slice() == SCHEME {
+            &mut scheme
+        } else if name.as_slice() == PATH {
+            &mut path
+        } else if name.as_slice() == AUTHORITY {
+            &mut authority
+        } else {
+            return Err("a pseudo-field that a request can't have");
+        };
+        if slot.is_some() {
+            return Err("a pseudo-field comes twice");
+        }
+        *slot = Some(value);
+    }
+    if !fields_allowed(&regular) {
+        return Err("a field is not one that HTTP/2 allows in a request");
+    }
+    let Some(method) = method else { return Err(":method is missing") };
+    let Some(scheme) = scheme else { return Err(":scheme is missing") };
+    let Some(path) = path else { return Err(":path is missing") };
+    if !is_token(&method) || !is_token(&scheme) {
+        return Err(":method or :scheme is not a token");
+    }
+    if !is_path(&path) {
+        return Err(":path is neither a path nor *");
+    }
+    if let Some(authority) = &authority {
+        if authority.len() == 0 || !is_clean_value(authority) || !no_space(authority) {
+            return Err(":authority is empty or not clean");
+        }
+    }
+    let content_length = match content_length(&regular) {
+        Ok(length) => length,
+        Err(()) => return Err("content-length is not one decimal length"),
+    };
+    Ok(RequestHead { method, scheme, path, authority, fields: regular, content_length })
+}
+
+/// Whether every field is one that a request may carry, which trailers have to be too (8.1).
+#[total]
+pub fn fields_allowed(fields: &[Field]) -> bool
+    ensures { result ≡ true → spec.all_regular fields.now ≡ true }
+{
+    for field in fields {
+        if !is_regular(field) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a name is a pseudo-field's, which starts with `:`.
+#[total]
+fn is_pseudo(name: &[u8]) -> bool {
+    name.len() > 0 && name[0] == b':'
+}
+
+/// Whether a field is one that a request may carry (8.2): a name that is a token in lower case, a value with no CR,
+/// LF or NUL and no space or tab at either end, not a field of HTTP/1.1's connections, and `te` only as `trailers`.
+#[total]
+pub fn is_regular(field: &Field) -> bool
+    ensures { result ≡ spec.regular field.now }
+{
+    is_lower_token(&field.name)
+        && is_clean_value(&field.value)
+        && !is_connection_specific(&field.name)
+        && (!same_bytes(&field.name, b"te") || same_bytes(&field.value, b"trailers"))
+}
+
+/// Whether `name` is a token in lower case (RFC 9110, 5.6.2; RFC 9113, 8.2.1).
+#[total]
+pub fn is_lower_token(name: &[u8]) -> bool
+    ensures { result ≡ spec.is_lower_token name.now }
+{
+    if name.len() == 0 {
+        return false;
+    }
+    for &byte in name {
+        if !is_lower_tchar(byte) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `bytes` is a token (RFC 9110, 5.6.2), in any case, as a method is.
+#[total]
+pub fn is_token(bytes: &[u8]) -> bool
+    ensures { result ≡ spec.is_token bytes.now }
+{
+    if bytes.len() == 0 {
+        return false;
+    }
+    for &byte in bytes {
+        if !is_tchar(byte) {
+            return false;
+        }
+    }
+    true
+}
+
+#[total]
+fn is_tchar(byte: u8) -> bool
+    ensures { result ≡ spec.tchar byte }
+{
+    (byte >= b'A' && byte <= b'Z') || is_lower_tchar(byte)
+}
+
+#[total]
+fn is_lower_tchar(byte: u8) -> bool
+    ensures { result ≡ spec.lower_tchar byte }
+{
+    (byte >= b'0' && byte <= b'9')
+        || (byte >= b'a' && byte <= b'z')
+        || byte == b'!' || byte == b'#' || byte == b'$' || byte == b'%' || byte == b'&' || byte == b'\''
+        || byte == b'*' || byte == b'+' || byte == b'-' || byte == b'.' || byte == b'^' || byte == b'_'
+        || byte == b'`' || byte == b'|' || byte == b'~'
+}
+
+/// Whether a value has no NUL, CR or LF, and no space or tab at either end (8.2.1).
+#[total]
+pub fn is_clean_value(value: &[u8]) -> bool
+    ensures { result ≡ spec.is_clean_value value.now }
+{
+    for &byte in value {
+        if byte == 0 || byte == b'\r' || byte == b'\n' {
+            return false;
+        }
+    }
+    if value.len() == 0 {
+        return true;
+    }
+    let first = value[0];
+    let last = value[value.len() - 1];
+    first != b' ' && first != b'\t' && last != b' ' && last != b'\t'
+}
+
+/// Whether `:path` is an origin form, which starts with `/` and has no space, or `*` (8.3.1).
+#[total]
+fn is_path(value: &[u8]) -> bool
+    ensures { result ≡ spec.is_path value.now }
+{
+    if value.len() == 1 && value[0] == b'*' {
+        return true;
+    }
+    value.len() > 0 && value[0] == b'/' && is_clean_value(value) && no_space(value)
+}
+
+/// Whether `bytes` has no space or tab, which a request line's target can't have either.
+#[total]
+fn no_space(bytes: &[u8]) -> bool
+    ensures { result ≡ spec.no_space bytes.now }
+{
+    for &byte in bytes {
+        if byte == b' ' || byte == b'\t' {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a field of this name, in lower case, belongs to HTTP/1.1's connections (8.2.2): `connection`,
+/// `keep-alive`, `proxy-connection`, `transfer-encoding` and `upgrade`.
+#[total]
+pub fn is_connection_specific(name: &[u8]) -> bool
+    ensures { result ≡ spec.connection_specific name.now }
+{
+    same_bytes(name, b"connection")
+        || same_bytes(name, b"keep-alive")
+        || same_bytes(name, b"proxy-connection")
+        || same_bytes(name, b"transfer-encoding")
+        || same_bytes(name, b"upgrade")
+}
+
+/// Whether two strings of bytes are the same.
+#[total]
+pub fn same_bytes(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ spec.same a.now b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// What the `content-length` fields say: `None` if there is none, and an error unless each is the same decimal
+/// length, of at most 19 digits.
+#[total]
+fn content_length(fields: &[Field]) -> Result<Option<u64>, ()>
+    ensures { (length : _) → result ≡ Ok length → spec.lengths fields.now length ≡ true }
+{
+    let length = first_length(fields)?;
+    for field in fields {
+        if same_bytes(&field.name, b"content-length") {
+            let agrees = match (decimal(&field.value), length) {
+                (Some(found), Some(first)) => found == first,
+                _ => false,
+            };
+            if !agrees {
+                return Err(());
+            }
+        }
+    }
+    Ok(length)
+}
+
+/// What the first `content-length` field says, if there is one.
+#[total]
+fn first_length(fields: &[Field]) -> Result<Option<u64>, ()>
+    ensures { (length : _) → result ≡ Ok length → spec.any_length fields.now ≡ spec.is_some length }
+{
+    for field in fields {
+        if same_bytes(&field.name, b"content-length") {
+            return match decimal(&field.value) {
+                Some(found) => Ok(Some(found)),
+                None => Err(()),
+            };
+        }
+    }
+    Ok(None)
+}
+
+/// The number that one to nineteen decimal digits spell.
+#[total]
+fn decimal(digits: &[u8]) -> Option<u64>
+    ensures { (n : ℕ) → result ≡ Some n → spec.decimal digits.now ≡ Some n }
+{
+    if digits.len() == 0 || digits.len() > 19 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for &digit in digits {
+        if digit < b'0' || digit > b'9' {
+            return None;
+        }
+        // Nineteen digits stay below 10^19, which a u64 holds; the check never refuses what the length allows.
+        if value >= 1_000_000_000_000_000_000 {
+            return None;
+        }
+        value = value * 10 + (digit - b'0') as u64;
+    }
+    Some(value)
+}

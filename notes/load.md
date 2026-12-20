@@ -220,3 +220,23 @@ Through the server, `GET /` with a thousand todos was sent by a Python client on
 Every one of the 7,200 requests returned 200.
 So one connection's request takes about 2.3 ms more with gzip, which is the compression's CPU time, and sends 5 KB in place of 156 KB; over loopback the bytes cost nothing, so the table shows only the cost, and over a network to a browser the 150 KB saved weigh more than 2 ms on any link slower than about 500 Mbit/s.
 `kera-gzip` writes zlib's bytes within two, in about twice zlib's time at the same level on these bodies, and three to four times on a body of a few kilobytes, where a cost of about 0.2 ms a call, whatever the size, outweighs the matching; the times above put it there, and no profile has said yet where it goes.
+
+## HTTP/2 with prior knowledge against HTTP/1.1 (#36)
+
+Measured on 20 December 2026 on the same 8-core machine, with `example-todo` built by `bazel build //example-todo:todo` (a dev build, not O3) with its default 32 workers, `http2` on, and SQLite in a fresh file holding two todos.
+The client was `bazel run //keratine-core/bench:load -- 127.0.0.1:8080 PATH 10 50 STREAMS`, which runs 10 seconds over HTTP/1.1 with 50 kept-alive connections, each sending its requests one after another, and then 10 seconds over HTTP/2 with prior knowledge on 50 connections, each with `STREAMS` requests open at once, with `kera-h2`'s client.
+The load average was 6 when the runs began and 22 when they ended, from other builds on the machine.
+
+| Request | HTTP/1.1, 50 connections | HTTP/2, 50 connections of 1 stream | HTTP/2, 50 connections of 10 streams |
+|---|---|---|---|
+| `GET /health` | 103,491/s and 98,880/s, p50 0.17 ms, p99 9.3 and 9.9 ms | 88,693/s, p50 0.21 ms, p99 10.3 ms | 90,278/s, p50 0.33 ms, p99 87 ms |
+| `GET /api/todos` | 65,149/s and 73,098/s, p50 0.29 ms, p99 9.3 and 7.6 ms | 65,411/s, p50 0.33 ms, p99 8.7 ms | 65,739/s, p50 0.46 ms, p99 113 ms |
+
+Every one of the 6.5 million requests got a 200, and the server logged no error.
+HTTP/1.1 ran first in each pair, so its two figures are its runs beside the one-stream and the ten-stream ones.
+
+For a request that the server answers in a fraction of a millisecond, HTTP/2 is about as fast as HTTP/1.1, and a little slower with one stream: each response is HPACK-encoded and framed, and the connection's lock is taken to answer it.
+Ten streams on a connection keep the rate, and the p99 rises to about 100 ms: 500 requests are open at once against 32 workers, and those queued as jobs wait for a worker, where over HTTP/1.1 only 50 can be in hand at a time.
+HTTP/2 pays where requests take time: a proxy that puts many clients on a few connections gets their requests handled at once, which over HTTP/1.1 it would need a connection for each; `keratine-core`'s `answers_several_streams_of_one_connection_at_once` answers four handlers of 300 ms on one connection in under 900 ms.
+
+h2load wasn't installed; the load tool above uses the client of #29 instead.

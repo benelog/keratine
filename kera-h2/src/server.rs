@@ -1,0 +1,1048 @@
+//! A server's side of one HTTP/2 connection, without I/O: what came is given to `receive`, whole requests are taken
+//! by `take_events`, a response goes in by `respond`, and what to send is taken from `take_output`.
+//!
+//! The streams are the client's, odd and rising (5.1.1). Each is open from its HEADERS until the client ends it,
+//! and closed once the response has ended too, or either side has reset it (5.1); `rules.rt` decides which frames a
+//! stream's state takes, and `request.rt` reads its head, both with contracts that the build proves. A stream whose
+//! request has been given out is "in hand" until the caller answers it, and it counts against
+//! `SETTINGS_MAX_CONCURRENT_STREAMS` until then even if the client resets it, so a client that opens and resets
+//! streams at once can't make the server run more requests at a time than that.
+//!
+//! Flow control runs both ways (5.2, 6.9). A response's DATA goes out as the client's windows allow, and waits for
+//! WINDOW_UPDATE. A request's body is given back to the connection's window as it comes, but to a stream's own window
+//! only while the bodies that the connection holds come to no more than `max_body_bytes`, or for the oldest stream
+//! that is still sending one, so that one connection holds about what one HTTP/1.1 connection may, and the oldest
+//! body always finishes.
+//!
+//! There is no clock here: `receive`, `respond` and `expire` take the time, and `expire` enforces the timeouts.
+
+use std::time::{Duration, Instant};
+
+use kera_hpack::{Decoder, Encoder, Field, HpackError};
+
+use crate::frame::{self, FrameError, FrameHeader};
+use crate::request::{self, RequestHead};
+use crate::rules::{self, Preface, StreamState};
+use crate::{
+    write, ErrorCode, H2Error, DEFAULT_MAX_FRAME_SIZE, DEFAULT_WINDOW, MAX_WINDOW, SETTINGS_HEADER_TABLE_SIZE,
+    SETTINGS_INITIAL_WINDOW_SIZE, SETTINGS_MAX_CONCURRENT_STREAMS, SETTINGS_MAX_FRAME_SIZE,
+    SETTINGS_MAX_HEADER_LIST_SIZE,
+};
+
+/// What the server asks of a client, and its limits on what the client sends.
+#[derive(Clone, Debug)]
+pub struct ServerConfig {
+    /// Sent as `SETTINGS_MAX_CONCURRENT_STREAMS`: the most streams a client may have open, counting those whose
+    /// requests are being handled.
+    pub max_concurrent_streams: u32,
+    /// Each stream's receive window, sent as `SETTINGS_INITIAL_WINDOW_SIZE`; at least 65,535.
+    pub stream_window: u32,
+    /// The connection's receive window, for all its streams together; at least 65,535.
+    pub connection_window: u32,
+    /// Sent as `SETTINGS_MAX_HEADER_LIST_SIZE`, and the HPACK decoder's limit on a decoded field block.
+    pub max_header_list_size: u32,
+    /// The most bytes that one field block may take in HEADERS and its CONTINUATION frames, before HPACK reads it.
+    pub max_header_block: usize,
+    /// The most bytes of one request's body, and of the bodies that one connection holds before it stops giving
+    /// streams their windows back.
+    pub max_body_bytes: usize,
+    /// How many frames in a row may come that carry nothing of a request: SETTINGS, PING, PRIORITY, RST_STREAM,
+    /// GOAWAY, empty DATA and CONTINUATION, frames on closed streams, and frames of unknown types.
+    pub max_idle_frames: u32,
+    /// How many streams the client may reset before their responses end, or have refused for opening too many,
+    /// beyond the number of responses that ended; more end the connection with `ENHANCE_YOUR_CALM`.
+    pub max_resets: u32,
+    /// How long a field block may take to come whole, from its HEADERS to its last CONTINUATION.
+    pub head_timeout: Duration,
+    /// How long a request's body may take to come whole, from its head.
+    pub body_timeout: Duration,
+    /// How long a response may wait for the client's windows between two DATA frames.
+    pub write_timeout: Duration,
+    /// How long a connection may stay with no stream open before the server ends it with GOAWAY.
+    pub idle_timeout: Duration,
+}
+
+impl Default for ServerConfig {
+    fn default() -> ServerConfig {
+        ServerConfig {
+            max_concurrent_streams: 100,
+            stream_window: DEFAULT_WINDOW,
+            connection_window: 1024 * 1024,
+            max_header_list_size: 16 * 1024,
+            max_header_block: 16 * 1024,
+            max_body_bytes: 10 * 1024 * 1024,
+            max_idle_frames: 1000,
+            max_resets: 100,
+            head_timeout: Duration::from_secs(10),
+            body_timeout: Duration::from_secs(60),
+            write_timeout: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+/// What the client asked, for the caller to answer with `respond`.
+pub enum Event {
+    /// A request whose head and body have come whole.
+    Request { stream: u32, head: RequestHead, body: Vec<u8> },
+    /// A request whose body is longer than `max_body_bytes`, or whose `content-length` says it will be; the rest of
+    /// it is dropped, and once the response has ended the stream is reset with `NO_ERROR` (8.1).
+    TooLarge { stream: u32, head: RequestHead },
+    /// A request whose body didn't come whole within `body_timeout`, which goes as `TooLarge` does.
+    TimedOut { stream: u32, head: RequestHead },
+}
+
+/// One of the client's streams.
+struct Stream {
+    id: u32,
+    state: StreamState,
+    /// The request's head, until it is given out.
+    head: Option<RequestHead>,
+    body: Vec<u8>,
+    /// DATA's bytes so far, without padding.
+    received: u64,
+    content_length: Option<u64>,
+    /// What the client may still send on the stream.
+    receive_window: i64,
+    /// What the server may still send on the stream.
+    send_window: i64,
+    /// Bytes that came and that no WINDOW_UPDATE has given back to the stream yet.
+    taken: u32,
+    /// When the body began to come, or when the response's DATA last went out.
+    since: Instant,
+    /// The request has been given out, and its response hasn't come.
+    in_hand: bool,
+    /// The request was given out before its end, as too large or too late, and what more comes of it is dropped.
+    refusing: bool,
+    /// Either side has reset it; the server, if `by_server`.
+    reset: bool,
+    by_server: bool,
+    /// The response's body that has yet to go out, from `sent`.
+    out: Vec<u8>,
+    sent: usize,
+}
+
+impl Stream {
+    fn is_sending(&self) -> bool {
+        self.sent < self.out.len()
+    }
+
+    /// Whether the client is still sending the request's body, and the server is still taking it.
+    fn is_receiving(&self) -> bool {
+        !self.reset && !self.in_hand && !self.refusing && !rules::remote_ended(self.state) && self.head.is_some()
+    }
+
+    fn is_done(&self) -> bool {
+        !self.in_hand && !self.is_sending() && (self.reset || self.state == StreamState::Ended)
+    }
+}
+
+/// A field block that HEADERS started and that waits for CONTINUATION.
+struct OpenBlock {
+    stream: u32,
+    end_stream: bool,
+    /// The HEADERS frame named the stream itself as its dependency (5.3.1).
+    depends_on_itself: bool,
+    bytes: Vec<u8>,
+    since: Instant,
+}
+
+/// Where a stream that a frame names stands.
+enum Lookup {
+    /// The client hasn't opened it, so it can name it only in HEADERS and PRIORITY.
+    Idle,
+    /// It was open and is closed; `known` if it is one of the streams closed lately, and then `by_server` if the
+    /// server reset it, so that frames still on their way are dropped.
+    Closed { known: bool, by_server: bool },
+    Found(usize),
+}
+
+/// How many closed streams are remembered, to tell frames that were on their way from frames on a stream that the
+/// client knows is closed.
+const REMEMBERED: usize = 128;
+
+/// A connection error: the code for GOAWAY, and why.
+type Fault = (ErrorCode, &'static str);
+
+fn frame_fault(error: FrameError) -> Fault {
+    match error {
+        FrameError::TooLong => (ErrorCode::FRAME_SIZE_ERROR, "a frame is longer than SETTINGS_MAX_FRAME_SIZE"),
+        FrameError::BadLength => (ErrorCode::FRAME_SIZE_ERROR, "a frame's length is wrong for its type"),
+        FrameError::BadPadding => (ErrorCode::PROTOCOL_ERROR, "a frame's padding is as long as its payload"),
+    }
+}
+
+/// A server's side of one HTTP/2 connection.
+pub struct ServerConnection {
+    config: ServerConfig,
+    encoder: Encoder,
+    decoder: Decoder,
+    output: Vec<u8>,
+    inbox: Vec<u8>,
+    has_preface: bool,
+    has_settings: bool,
+    streams: Vec<Stream>,
+    /// The highest stream the client has opened.
+    highest: u32,
+    /// Streams closed lately: the identifier, and whether the server reset it.
+    closed: Vec<(u32, bool)>,
+    peer_max_frame_size: u32,
+    peer_initial_window: u32,
+    /// What the server may still send on the connection.
+    send_window: i64,
+    /// What the client may still send on the connection.
+    receive_window: i64,
+    /// Bytes that came and that no WINDOW_UPDATE has given back to the connection yet.
+    taken: u32,
+    /// Bytes of bodies that the streams hold and haven't given out.
+    buffered: usize,
+    block: Option<OpenBlock>,
+    idle_frames: u32,
+    resets: u32,
+    failure: Option<H2Error>,
+    /// The last stream that the server's GOAWAY said it would answer.
+    last_stream: Option<u32>,
+    client_went_away: bool,
+    events: Vec<Event>,
+    /// Since when no stream has been open.
+    quiet_since: Instant,
+}
+
+impl ServerConnection {
+    /// A connection whose output starts with the server's SETTINGS (3.4): its limit on streams, its windows and its
+    /// limit on a header list; and a WINDOW_UPDATE that raises the connection's window to `connection_window`.
+    pub fn new(config: ServerConfig, now: Instant) -> ServerConnection {
+        let stream_window = config.stream_window.max(DEFAULT_WINDOW).min(MAX_WINDOW);
+        let connection_window = config.connection_window.max(DEFAULT_WINDOW).min(MAX_WINDOW);
+        let mut output = Vec::new();
+        write::settings(
+            &mut output,
+            false,
+            &[
+                (SETTINGS_MAX_CONCURRENT_STREAMS, config.max_concurrent_streams),
+                (SETTINGS_INITIAL_WINDOW_SIZE, stream_window),
+                (SETTINGS_MAX_HEADER_LIST_SIZE, config.max_header_list_size),
+            ],
+        );
+        if connection_window > DEFAULT_WINDOW {
+            write::window_update(&mut output, 0, connection_window - DEFAULT_WINDOW);
+        }
+        let mut decoder = Decoder::new();
+        decoder.set_max_header_list_size(config.max_header_list_size as usize);
+        let config = ServerConfig { stream_window, connection_window, ..config };
+        ServerConnection {
+            config,
+            encoder: Encoder::new().with_table_size(kera_hpack::DEFAULT_TABLE_SIZE).with_huffman(true),
+            decoder,
+            output,
+            inbox: Vec::new(),
+            has_preface: false,
+            has_settings: false,
+            streams: Vec::new(),
+            highest: 0,
+            closed: Vec::new(),
+            peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            peer_initial_window: DEFAULT_WINDOW,
+            send_window: DEFAULT_WINDOW as i64,
+            receive_window: connection_window as i64,
+            taken: 0,
+            buffered: 0,
+            block: None,
+            idle_frames: 0,
+            resets: 0,
+            failure: None,
+            last_stream: None,
+            client_went_away: false,
+            events: Vec::new(),
+            quiet_since: now,
+        }
+    }
+
+    /// The bytes to send, in order; the caller writes all of them before it takes more.
+    pub fn take_output(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.output)
+    }
+
+    pub fn has_output(&self) -> bool {
+        !self.output.is_empty()
+    }
+
+    /// What the client asked since the last call.
+    pub fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Why the connection failed, if it did: the client broke the protocol, and the server sent GOAWAY.
+    pub fn failure(&self) -> Option<&H2Error> {
+        self.failure.as_ref()
+    }
+
+    /// Whether nothing is left to do but send the output and close: the connection failed, or either side went away
+    /// and every stream is done.
+    pub fn is_finished(&self) -> bool {
+        self.failure.is_some() || ((self.last_stream.is_some() || self.client_went_away) && self.streams.is_empty())
+    }
+
+    /// How many streams the client has open, counting those in hand and those whose responses are still going out.
+    pub fn open_streams(&self) -> usize {
+        self.streams.len()
+    }
+
+    /// How many requests have been given out and not answered.
+    pub fn in_hand(&self) -> usize {
+        self.streams.iter().filter(|stream| stream.in_hand).count()
+    }
+
+    /// The highest stream the client has opened.
+    pub fn highest_stream(&self) -> u32 {
+        self.highest
+    }
+
+    /// Sends GOAWAY with `code`, once, naming the highest stream that the client has opened: the server answers the
+    /// streams it has and takes no new one, and the connection is finished once they are done.
+    pub fn go_away(&mut self, code: ErrorCode) {
+        if self.last_stream.is_none() && self.failure.is_none() {
+            write::goaway(&mut self.output, self.highest, code.0, &[]);
+            self.last_stream = Some(self.highest);
+        }
+    }
+
+    /// Takes bytes that came from the client, from the first byte of the connection, and acts on each whole frame in
+    /// them. A connection error queues GOAWAY and is given back now and by every later call.
+    pub fn receive(&mut self, bytes: &[u8], now: Instant) -> Result<(), H2Error> {
+        if let Some(failure) = &self.failure {
+            return Err(failure.clone());
+        }
+        let mut inbox = std::mem::take(&mut self.inbox);
+        inbox.extend_from_slice(bytes);
+        let mut used = 0;
+        if !self.has_preface {
+            match rules::preface(&inbox) {
+                Preface::Partial => {
+                    self.inbox = inbox;
+                    return Ok(());
+                }
+                Preface::Other => return Err(self.fail(ErrorCode::PROTOCOL_ERROR, "the client's preface is wrong")),
+                Preface::Whole => {
+                    self.has_preface = true;
+                    used = crate::PREFACE.len();
+                }
+            }
+        }
+        let mut fault = None;
+        while used < inbox.len() {
+            let Some(rest) = inbox.get(used..) else { break };
+            match frame::split_frame(rest, DEFAULT_MAX_FRAME_SIZE) {
+                Ok(None) => break,
+                Err(error) => {
+                    fault = Some(frame_fault(error));
+                    break;
+                }
+                Ok(Some(raw)) => {
+                    used += frame::HEADER_LENGTH + raw.header.length as usize;
+                    if let Err(error) = self.on_frame(raw.header, raw.payload, now) {
+                        fault = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+        inbox.drain(..used.min(inbox.len()));
+        self.inbox = inbox;
+        if let Some((code, reason)) = fault {
+            return Err(self.fail(code, reason));
+        }
+        self.send_all(now);
+        self.grant_windows();
+        self.tidy(now);
+        Ok(())
+    }
+
+    /// Answers a stream that `take_events` gave out: HEADERS with `:status` and `fields`, which are lower case and
+    /// allowed in HTTP/2, then `body` as DATA as the client's windows allow; an empty body ends the stream with the
+    /// HEADERS. A stream that the client reset meanwhile is forgotten, and gives no error.
+    pub fn respond(&mut self, id: u32, status: u16, fields: &[Field], body: Vec<u8>, now: Instant) -> Result<(), H2Error> {
+        if let Some(failure) = &self.failure {
+            return Err(failure.clone());
+        }
+        let Some(at) = self.streams.iter().position(|stream| stream.id == id && stream.in_hand) else {
+            return Err(H2Error::UnknownStream);
+        };
+        self.streams[at].in_hand = false;
+        if self.streams[at].reset {
+            self.tidy(now);
+            return Ok(());
+        }
+        let mut all = Vec::with_capacity(fields.len() + 1);
+        all.push(Field::new(":status", &status.to_string()));
+        all.extend_from_slice(fields);
+        let mut block = Vec::new();
+        self.encoder.encode(&all, &mut block);
+        let ends = body.is_empty();
+        write::headers(&mut self.output, id, &block, ends, self.peer_max_frame_size as usize);
+        if ends {
+            self.response_ended(at);
+        } else {
+            let stream = &mut self.streams[at];
+            stream.out = body;
+            stream.sent = 0;
+            stream.since = now;
+            self.send(at, now);
+        }
+        self.tidy(now);
+        Ok(())
+    }
+
+    /// Resets a stream in hand with `REFUSED_STREAM`, which tells the client that the server didn't act on it, as a
+    /// server that stops does for requests it hasn't begun.
+    pub fn refuse(&mut self, id: u32, now: Instant) {
+        if let Some(at) = self.streams.iter().position(|stream| stream.id == id && stream.in_hand) {
+            self.streams[at].in_hand = false;
+            self.reset_stream(at, ErrorCode::REFUSED_STREAM);
+            self.tidy(now);
+        }
+    }
+
+    /// Enforces the timeouts at `now`: a field block that hasn't come whole in `head_timeout` ends the connection; a
+    /// body that hasn't in `body_timeout` is given out as `TimedOut`; a response that has waited `write_timeout` for
+    /// the client's windows is reset with `CANCEL`; and a connection with no stream for `idle_timeout` goes away.
+    pub fn expire(&mut self, now: Instant) {
+        if self.failure.is_some() {
+            return;
+        }
+        if let Some(block) = &self.block {
+            if now.saturating_duration_since(block.since) >= self.config.head_timeout {
+                self.fail(ErrorCode::ENHANCE_YOUR_CALM, "a field block didn't come whole in time");
+                return;
+            }
+        }
+        for at in 0..self.streams.len() {
+            let elapsed = now.saturating_duration_since(self.streams[at].since);
+            if self.streams[at].is_receiving() && elapsed >= self.config.body_timeout {
+                self.give_out_early(at, false);
+            } else if self.streams[at].is_sending() && elapsed >= self.config.write_timeout {
+                self.reset_stream(at, ErrorCode::CANCEL);
+            }
+        }
+        self.tidy(now);
+        if self.streams.is_empty()
+            && self.block.is_none()
+            && now.saturating_duration_since(self.quiet_since) >= self.config.idle_timeout
+        {
+            self.go_away(ErrorCode::NO_ERROR);
+        }
+    }
+
+    // ---- Errors and limits
+
+    /// Ends the connection for a connection error: GOAWAY with `code`, naming the highest stream opened.
+    fn fail(&mut self, code: ErrorCode, reason: &'static str) -> H2Error {
+        let error = H2Error::Connection(code, reason);
+        if self.failure.is_none() {
+            write::goaway(&mut self.output, self.highest, code.0, reason.as_bytes());
+            self.failure = Some(error.clone());
+        }
+        error
+    }
+
+    /// Counts a frame that carries nothing of a request.
+    fn idle(&mut self) -> Result<(), Fault> {
+        self.idle_frames += 1;
+        if self.idle_frames > self.config.max_idle_frames {
+            return Err((ErrorCode::ENHANCE_YOUR_CALM, "too many frames in a row that carry no request"));
+        }
+        Ok(())
+    }
+
+    /// Counts a stream that the client reset before its response ended, or that the server refused.
+    fn count_reset(&mut self) -> Result<(), Fault> {
+        self.resets += 1;
+        if self.resets > self.config.max_resets {
+            return Err((ErrorCode::ENHANCE_YOUR_CALM, "too many streams reset or refused"));
+        }
+        Ok(())
+    }
+
+    /// A stream error: RST_STREAM with `code`. What the stream held of a body or a response is let go.
+    fn reset_stream(&mut self, at: usize, code: ErrorCode) {
+        let stream = &mut self.streams[at];
+        if !stream.reset {
+            write::rst_stream(&mut self.output, stream.id, code.0);
+            stream.reset = true;
+            stream.by_server = true;
+        }
+        stream.state = StreamState::Ended;
+        stream.out = Vec::new();
+        stream.sent = 0;
+        let held = std::mem::take(&mut stream.body).len();
+        self.buffered = self.buffered.saturating_sub(held);
+    }
+
+    /// Resets a stream that is not in the table, as a malformed or a refused one.
+    fn reset_new(&mut self, id: u32, code: ErrorCode) {
+        write::rst_stream(&mut self.output, id, code.0);
+        self.remember(id, true);
+    }
+
+    fn remember(&mut self, id: u32, by_server: bool) {
+        if self.closed.len() >= REMEMBERED {
+            self.closed.remove(0);
+        }
+        self.closed.push((id, by_server));
+    }
+
+    /// Forgets the streams that are done, and notes when the last one went.
+    fn tidy(&mut self, now: Instant) {
+        let mut at = 0;
+        while at < self.streams.len() {
+            if self.streams[at].is_done() {
+                let stream = self.streams.remove(at);
+                self.buffered = self.buffered.saturating_sub(stream.body.len());
+                self.remember(stream.id, stream.by_server);
+                if self.streams.is_empty() {
+                    self.quiet_since = now;
+                }
+            } else {
+                at += 1;
+            }
+        }
+    }
+
+    fn find(&self, id: u32) -> Lookup {
+        if let Some(at) = self.streams.iter().position(|stream| stream.id == id) {
+            return Lookup::Found(at);
+        }
+        if id % 2 == 0 || id > self.highest {
+            return Lookup::Idle;
+        }
+        match self.closed.iter().find(|(closed, _)| *closed == id) {
+            Some(&(_, by_server)) => Lookup::Closed { known: true, by_server },
+            None => Lookup::Closed { known: false, by_server: false },
+        }
+    }
+
+    // ---- Frames
+
+    fn on_frame(&mut self, header: FrameHeader, payload: &[u8], now: Instant) -> Result<(), Fault> {
+        if !self.has_settings && (header.kind != frame::SETTINGS || header.flags & frame::ACK != 0) {
+            return Err((ErrorCode::PROTOCOL_ERROR, "the client's first frame is not SETTINGS"));
+        }
+        if let Some(block) = &self.block {
+            if header.kind != frame::CONTINUATION || header.stream != block.stream {
+                return Err((ErrorCode::PROTOCOL_ERROR, "a field block is cut by another frame"));
+            }
+        }
+        match header.kind {
+            frame::DATA => self.on_data(header, payload),
+            frame::HEADERS => self.on_headers(header, payload, now),
+            frame::PRIORITY => self.on_priority(header, payload),
+            frame::RST_STREAM => self.on_rst_stream(header, payload),
+            frame::SETTINGS => self.on_settings(header, payload),
+            frame::PUSH_PROMISE => Err((ErrorCode::PROTOCOL_ERROR, "PUSH_PROMISE from a client")),
+            frame::PING => {
+                if header.stream != 0 {
+                    return Err((ErrorCode::PROTOCOL_ERROR, "PING on a stream"));
+                }
+                let opaque = frame::ping(payload).map_err(frame_fault)?;
+                if header.flags & frame::ACK == 0 {
+                    write::ping(&mut self.output, true, opaque);
+                }
+                self.idle()
+            }
+            frame::GOAWAY => {
+                if header.stream != 0 {
+                    return Err((ErrorCode::PROTOCOL_ERROR, "GOAWAY on a stream"));
+                }
+                frame::goaway(payload).map_err(frame_fault)?;
+                self.client_went_away = true;
+                self.idle()
+            }
+            frame::WINDOW_UPDATE => self.on_window_update(header, payload),
+            frame::CONTINUATION => self.on_continuation(header, payload, now),
+            // A frame of a type that the server doesn't know is ignored (5.5).
+            _ => self.idle(),
+        }
+    }
+
+    fn on_settings(&mut self, header: FrameHeader, payload: &[u8]) -> Result<(), Fault> {
+        if header.stream != 0 {
+            return Err((ErrorCode::PROTOCOL_ERROR, "SETTINGS on a stream"));
+        }
+        if header.flags & frame::ACK != 0 {
+            if !payload.is_empty() {
+                return Err((ErrorCode::FRAME_SIZE_ERROR, "a SETTINGS acknowledgement with a payload"));
+            }
+            return self.idle();
+        }
+        let entries = frame::settings(payload).map_err(frame_fault)?;
+        for (id, value) in entries {
+            if let Some(code) = rules::setting_fault(id, value) {
+                return Err((ErrorCode(code), "a setting's value is out of range"));
+            }
+            match id {
+                SETTINGS_HEADER_TABLE_SIZE => self.encoder.set_max_table_size(value as usize),
+                SETTINGS_INITIAL_WINDOW_SIZE => {
+                    let old = self.peer_initial_window;
+                    for stream in &mut self.streams {
+                        let changed = if value >= old {
+                            rules::grow_window(stream.send_window, value - old)
+                        } else {
+                            Some(stream.send_window - (old - value) as i64)
+                        };
+                        match changed {
+                            Some(window) => stream.send_window = window,
+                            None => {
+                                return Err((ErrorCode::FLOW_CONTROL_ERROR, "SETTINGS_INITIAL_WINDOW_SIZE overflows a window"))
+                            }
+                        }
+                    }
+                    self.peer_initial_window = value;
+                }
+                SETTINGS_MAX_FRAME_SIZE => self.peer_max_frame_size = value,
+                // SETTINGS_ENABLE_PUSH, SETTINGS_MAX_CONCURRENT_STREAMS and SETTINGS_MAX_HEADER_LIST_SIZE limit what
+                // a server would push or send in a field block; this one pushes nothing, and its own fields are few.
+                _ => {}
+            }
+        }
+        write::settings(&mut self.output, true, &[]);
+        self.has_settings = true;
+        self.idle()
+    }
+
+    fn on_priority(&mut self, header: FrameHeader, payload: &[u8]) -> Result<(), Fault> {
+        if header.stream == 0 {
+            return Err((ErrorCode::PROTOCOL_ERROR, "PRIORITY on stream 0"));
+        }
+        if frame::priority(payload).is_err() {
+            self.stream_error(header.stream, ErrorCode::FRAME_SIZE_ERROR);
+            return self.idle();
+        }
+        if dependency(payload) == Some(header.stream) {
+            self.stream_error(header.stream, ErrorCode::PROTOCOL_ERROR);
+        }
+        self.idle()
+    }
+
+    /// A stream error on a stream that may not be in the table: the stream is reset where it is, or as one that was
+    /// never opened.
+    fn stream_error(&mut self, id: u32, code: ErrorCode) {
+        match self.find(id) {
+            Lookup::Found(at) => self.reset_stream(at, code),
+            _ => self.reset_new(id, code),
+        }
+    }
+
+    fn on_rst_stream(&mut self, header: FrameHeader, payload: &[u8]) -> Result<(), Fault> {
+        if header.stream == 0 {
+            return Err((ErrorCode::PROTOCOL_ERROR, "RST_STREAM on stream 0"));
+        }
+        frame::rst_stream(payload).map_err(frame_fault)?;
+        self.idle()?;
+        let at = match self.find(header.stream) {
+            Lookup::Idle => return Err((ErrorCode::PROTOCOL_ERROR, "RST_STREAM on an idle stream")),
+            Lookup::Closed { .. } => return Ok(()),
+            Lookup::Found(at) => at,
+        };
+        let stream = &mut self.streams[at];
+        if stream.reset {
+            return Ok(());
+        }
+        let unanswered = stream.in_hand || stream.is_sending() || !rules::remote_ended(stream.state) || stream.refusing;
+        stream.reset = true;
+        stream.state = StreamState::Ended;
+        stream.out = Vec::new();
+        stream.sent = 0;
+        let held = std::mem::take(&mut stream.body).len();
+        self.buffered = self.buffered.saturating_sub(held);
+        if unanswered {
+            self.count_reset()?;
+        }
+        Ok(())
+    }
+
+    fn on_window_update(&mut self, header: FrameHeader, payload: &[u8]) -> Result<(), Fault> {
+        let increment = frame::window_update(payload).map_err(frame_fault)?;
+        if header.stream == 0 {
+            if increment == 0 {
+                return Err((ErrorCode::PROTOCOL_ERROR, "a WINDOW_UPDATE of 0 for the connection"));
+            }
+            return match rules::grow_window(self.send_window, increment) {
+                Some(window) => {
+                    self.send_window = window;
+                    Ok(())
+                }
+                None => Err((ErrorCode::FLOW_CONTROL_ERROR, "WINDOW_UPDATE takes the connection's window above 2^31 - 1")),
+            };
+        }
+        let at = match self.find(header.stream) {
+            Lookup::Idle => return Err((ErrorCode::PROTOCOL_ERROR, "WINDOW_UPDATE on an idle stream")),
+            Lookup::Closed { .. } => return Ok(()),
+            Lookup::Found(at) => at,
+        };
+        if self.streams[at].reset {
+            return Ok(());
+        }
+        if increment == 0 {
+            self.reset_stream(at, ErrorCode::PROTOCOL_ERROR);
+            return Ok(());
+        }
+        match rules::grow_window(self.streams[at].send_window, increment) {
+            Some(window) => self.streams[at].send_window = window,
+            None => self.reset_stream(at, ErrorCode::FLOW_CONTROL_ERROR),
+        }
+        Ok(())
+    }
+
+    fn on_headers(&mut self, header: FrameHeader, payload: &[u8], now: Instant) -> Result<(), Fault> {
+        if header.stream == 0 {
+            return Err((ErrorCode::PROTOCOL_ERROR, "HEADERS on stream 0"));
+        }
+        let block = frame::header_block(header.flags, payload).map_err(frame_fault)?;
+        if block.len() > self.config.max_header_block {
+            return Err((ErrorCode::ENHANCE_YOUR_CALM, "a field block is longer than the limit"));
+        }
+        let depends_on_itself =
+            header.flags & frame::PRIORITY_FLAG != 0 && header_dependency(header.flags, payload) == Some(header.stream);
+        self.block = Some(OpenBlock {
+            stream: header.stream,
+            end_stream: header.flags & frame::END_STREAM != 0,
+            depends_on_itself,
+            bytes: block.to_vec(),
+            since: now,
+        });
+        if header.flags & frame::END_HEADERS != 0 {
+            return self.finish_block(now);
+        }
+        Ok(())
+    }
+
+    fn on_continuation(&mut self, header: FrameHeader, payload: &[u8], now: Instant) -> Result<(), Fault> {
+        let limit = self.config.max_header_block;
+        let Some(block) = self.block.as_mut() else {
+            return Err((ErrorCode::PROTOCOL_ERROR, "CONTINUATION without HEADERS before it"));
+        };
+        if block.bytes.len() + payload.len() > limit {
+            return Err((ErrorCode::ENHANCE_YOUR_CALM, "a field block is longer than the limit"));
+        }
+        block.bytes.extend_from_slice(payload);
+        let ends = header.flags & frame::END_HEADERS != 0;
+        if payload.is_empty() && !ends {
+            self.idle()?;
+        }
+        if ends {
+            return self.finish_block(now);
+        }
+        Ok(())
+    }
+
+    /// Decodes a whole field block, which keeps HPACK's table in step even for a stream that is refused, and reads it
+    /// as a new stream's head or as an open stream's trailers.
+    fn finish_block(&mut self, now: Instant) -> Result<(), Fault> {
+        let Some(block) = self.block.take() else { return Ok(()) };
+        let fields = match self.decoder.decode(&block.bytes) {
+            Ok(fields) => fields,
+            Err(HpackError::ListTooLarge) => {
+                return Err((ErrorCode::ENHANCE_YOUR_CALM, "a field block decodes to more than SETTINGS_MAX_HEADER_LIST_SIZE"))
+            }
+            Err(_) => return Err((ErrorCode::COMPRESSION_ERROR, "a field block that HPACK refused")),
+        };
+        let id = block.stream;
+        match self.find(id) {
+            Lookup::Found(at) => self.on_trailers(at, fields, block.end_stream),
+            Lookup::Idle if rules::opens_stream(id, self.highest) => self.open(id, fields, &block, now),
+            Lookup::Idle => Err((ErrorCode::PROTOCOL_ERROR, "HEADERS on a stream that a server would open")),
+            Lookup::Closed { known: true, by_server: true } => self.idle(),
+            Lookup::Closed { known: true, by_server: false } => {
+                Err((ErrorCode::STREAM_CLOSED, "HEADERS on a stream that has closed"))
+            }
+            Lookup::Closed { known: false, .. } => {
+                Err((ErrorCode::PROTOCOL_ERROR, "HEADERS on a stream below one the client has opened"))
+            }
+        }
+    }
+
+    /// Opens a stream for a request's head.
+    fn open(&mut self, id: u32, fields: Vec<Field>, block: &OpenBlock, now: Instant) -> Result<(), Fault> {
+        self.highest = id;
+        if self.last_stream.is_some() {
+            // The server has gone away and takes no new stream; the client may send it again elsewhere (6.8).
+            self.remember(id, true);
+            return self.idle();
+        }
+        if block.depends_on_itself {
+            self.reset_new(id, ErrorCode::PROTOCOL_ERROR);
+            return self.idle();
+        }
+        if self.streams.len() >= self.config.max_concurrent_streams as usize {
+            self.reset_new(id, ErrorCode::REFUSED_STREAM);
+            return self.count_reset();
+        }
+        self.idle_frames = 0;
+        let head = match request::request_head(fields) {
+            Ok(head) => head,
+            Err(_) => {
+                self.reset_new(id, ErrorCode::PROTOCOL_ERROR);
+                return Ok(());
+            }
+        };
+        if block.end_stream && head.content_length.unwrap_or(0) != 0 {
+            self.reset_new(id, ErrorCode::PROTOCOL_ERROR);
+            return Ok(());
+        }
+        let content_length = head.content_length;
+        self.streams.push(Stream {
+            id,
+            state: rules::opened(block.end_stream),
+            head: Some(head),
+            body: Vec::new(),
+            received: 0,
+            content_length,
+            receive_window: self.config.stream_window as i64,
+            send_window: self.peer_initial_window as i64,
+            taken: 0,
+            since: now,
+            in_hand: false,
+            refusing: false,
+            reset: false,
+            by_server: false,
+            out: Vec::new(),
+            sent: 0,
+        });
+        let at = self.streams.len() - 1;
+        if content_length.is_some_and(|length| length > self.config.max_body_bytes as u64) {
+            self.give_out_early(at, true);
+        } else if block.end_stream {
+            self.give_out(at);
+        }
+        Ok(())
+    }
+
+    /// A field block on an open stream: trailers, which have to end the request, and are checked and dropped.
+    fn on_trailers(&mut self, at: usize, fields: Vec<Field>, end_stream: bool) -> Result<(), Fault> {
+        if self.streams[at].reset {
+            return if self.streams[at].by_server {
+                self.idle()
+            } else {
+                Err((ErrorCode::STREAM_CLOSED, "HEADERS on a stream that the client reset"))
+            };
+        }
+        let next = match rules::receive(self.streams[at].state, end_stream) {
+            Ok(next) => next,
+            Err(_) => {
+                self.reset_stream(at, ErrorCode::STREAM_CLOSED);
+                return self.idle();
+            }
+        };
+        if !end_stream || !request::fields_allowed(&fields) {
+            self.reset_stream(at, ErrorCode::PROTOCOL_ERROR);
+            return Ok(());
+        }
+        self.streams[at].state = next;
+        self.idle_frames = 0;
+        if !self.streams[at].refusing {
+            self.end_of_request(at);
+        }
+        Ok(())
+    }
+
+    fn on_data(&mut self, header: FrameHeader, payload: &[u8]) -> Result<(), Fault> {
+        if header.stream == 0 {
+            return Err((ErrorCode::PROTOCOL_ERROR, "DATA on stream 0"));
+        }
+        // The whole payload counts against the windows, padding too (6.9.1).
+        let length = header.length;
+        self.receive_window = match rules::take_window(self.receive_window, length) {
+            Some(window) => window,
+            None => return Err((ErrorCode::FLOW_CONTROL_ERROR, "DATA beyond the connection's window")),
+        };
+        let data = frame::unpad(header.flags, payload).map_err(frame_fault)?;
+        let ends = header.flags & frame::END_STREAM != 0;
+        // The connection's window is given back as DATA comes; a stream's only as `grant_windows` allows.
+        self.give_back(length);
+        let at = match self.find(header.stream) {
+            Lookup::Idle => return Err((ErrorCode::PROTOCOL_ERROR, "DATA on an idle stream")),
+            Lookup::Closed { by_server: true, .. } => return self.idle(),
+            Lookup::Closed { by_server: false, .. } => {
+                self.reset_new(header.stream, ErrorCode::STREAM_CLOSED);
+                return self.idle();
+            }
+            Lookup::Found(at) => at,
+        };
+        if self.streams[at].reset {
+            if !self.streams[at].by_server {
+                write::rst_stream(&mut self.output, header.stream, ErrorCode::STREAM_CLOSED.0);
+            }
+            return self.idle();
+        }
+        let next = match rules::receive(self.streams[at].state, ends) {
+            Ok(next) => next,
+            Err(_) => {
+                self.reset_stream(at, ErrorCode::STREAM_CLOSED);
+                return self.idle();
+            }
+        };
+        self.streams[at].receive_window = match rules::take_window(self.streams[at].receive_window, length) {
+            Some(window) => window,
+            None => {
+                self.reset_stream(at, ErrorCode::FLOW_CONTROL_ERROR);
+                return Ok(());
+            }
+        };
+        self.streams[at].state = next;
+        if data.is_empty() && !ends {
+            self.idle()?;
+        } else {
+            self.idle_frames = 0;
+        }
+        let limit = self.config.max_body_bytes as u64;
+        let stream = &mut self.streams[at];
+        stream.taken = stream.taken.saturating_add(length);
+        if stream.refusing {
+            return Ok(());
+        }
+        stream.received += data.len() as u64;
+        if stream.content_length.is_some_and(|expected| stream.received > expected) {
+            self.reset_stream(at, ErrorCode::PROTOCOL_ERROR);
+            return Ok(());
+        }
+        if stream.received > limit {
+            self.give_out_early(at, true);
+            return Ok(());
+        }
+        stream.body.extend_from_slice(data);
+        self.buffered += data.len();
+        if ends {
+            self.end_of_request(at);
+        }
+        Ok(())
+    }
+
+    /// The client ended the request: its DATA has to have given what `content-length` said (8.1.1).
+    fn end_of_request(&mut self, at: usize) {
+        let stream = &self.streams[at];
+        if stream.content_length.is_some_and(|expected| stream.received != expected) {
+            self.reset_stream(at, ErrorCode::PROTOCOL_ERROR);
+            return;
+        }
+        self.give_out(at);
+    }
+
+    /// Gives a whole request out.
+    fn give_out(&mut self, at: usize) {
+        let stream = &mut self.streams[at];
+        let Some(head) = stream.head.take() else { return };
+        let body = std::mem::take(&mut stream.body);
+        self.buffered = self.buffered.saturating_sub(body.len());
+        stream.in_hand = true;
+        self.events.push(Event::Request { stream: stream.id, head, body });
+    }
+
+    /// Gives a request out before its end, as too large or as too late; what more comes of it is dropped.
+    fn give_out_early(&mut self, at: usize, too_large: bool) {
+        let stream = &mut self.streams[at];
+        let Some(head) = stream.head.take() else { return };
+        let held = std::mem::take(&mut stream.body).len();
+        self.buffered = self.buffered.saturating_sub(held);
+        stream.in_hand = true;
+        stream.refusing = true;
+        let id = stream.id;
+        self.events.push(if too_large { Event::TooLarge { stream: id, head } } else { Event::TimedOut { stream: id, head } });
+    }
+
+    // ---- Windows
+
+    /// Notes `count` bytes to give back to the connection's window, which `grant_windows` does once half of it has
+    /// been taken, after the bytes that came in one call have all been read.
+    fn give_back(&mut self, count: u32) {
+        self.taken = self.taken.saturating_add(count);
+    }
+
+    /// Gives the connection and the streams their windows back, by WINDOW_UPDATE once half of one has been taken: the
+    /// connection always, and each stream whose request
+    /// is being dropped, and each that is still sending its body while the bodies held come to no more than
+    /// `max_body_bytes`, or else the oldest of them alone.
+    fn grant_windows(&mut self) {
+        if self.taken > 0 && self.taken >= self.config.connection_window / 2 {
+            write::window_update(&mut self.output, 0, self.taken);
+            self.receive_window += self.taken as i64;
+            self.taken = 0;
+        }
+        let oldest = self.streams.iter().filter(|stream| stream.is_receiving()).map(|stream| stream.id).min();
+        let roomy = self.buffered <= self.config.max_body_bytes;
+        let half = self.config.stream_window / 2;
+        for stream in &mut self.streams {
+            let wanted = stream.refusing || (stream.is_receiving() && (roomy || Some(stream.id) == oldest));
+            if stream.taken >= half && wanted && !stream.reset && !rules::remote_ended(stream.state) {
+                write::window_update(&mut self.output, stream.id, stream.taken);
+                stream.receive_window += stream.taken as i64;
+                stream.taken = 0;
+            }
+        }
+    }
+
+    /// Sends what the windows allow of every response that waits.
+    fn send_all(&mut self, now: Instant) {
+        for at in 0..self.streams.len() {
+            if self.streams[at].is_sending() && !self.streams[at].reset {
+                self.send(at, now);
+            }
+        }
+    }
+
+    /// Sends as much of a stream's response as the windows allow, in frames that fit the client's frame size; the
+    /// last ends the stream.
+    fn send(&mut self, at: usize, now: Instant) {
+        let mut progressed = false;
+        loop {
+            let stream = &self.streams[at];
+            let left = stream.out.len() - stream.sent;
+            if left == 0 {
+                break;
+            }
+            let room = self.send_window.min(stream.send_window).min(self.peer_max_frame_size as i64);
+            if room <= 0 {
+                break;
+            }
+            let count = left.min(room as usize);
+            let start = stream.sent;
+            let ends = count == left;
+            write::data(&mut self.output, stream.id, &stream.out[start..start + count], ends);
+            self.send_window -= count as i64;
+            let stream = &mut self.streams[at];
+            stream.send_window -= count as i64;
+            stream.sent += count;
+            progressed = true;
+            if ends {
+                stream.out = Vec::new();
+                stream.sent = 0;
+                self.response_ended(at);
+                break;
+            }
+        }
+        if progressed {
+            self.streams[at].since = now;
+        }
+    }
+
+    /// The response has ended: the stream half-closes, or closes; a request that hasn't ended is asked to stop with
+    /// RST_STREAM and `NO_ERROR` (8.1).
+    fn response_ended(&mut self, at: usize) {
+        let before = self.streams[at].state;
+        self.streams[at].state = rules::send_end(before);
+        self.resets = self.resets.saturating_sub(1);
+        if !rules::remote_ended(before) {
+            self.reset_stream(at, ErrorCode::NO_ERROR);
+        }
+    }
+}
+
+/// The stream that a PRIORITY frame's payload depends on, without the exclusive bit.
+fn dependency(payload: &[u8]) -> Option<u32> {
+    frame::window_update(payload.get(..4)?).ok()
+}
+
+/// The stream that a HEADERS frame with the PRIORITY flag depends on, after its padding's length.
+fn header_dependency(flags: u8, payload: &[u8]) -> Option<u32> {
+    let skip = if flags & frame::PADDED != 0 { 1 } else { 0 };
+    dependency(payload.get(skip..)?)
+}

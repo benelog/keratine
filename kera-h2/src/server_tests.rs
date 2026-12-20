@@ -1,0 +1,733 @@
+//! The server's side of a connection, driven by frames written by hand, with RFC 9113's text as what they should do.
+
+use std::time::{Duration, Instant};
+
+use kera_hpack::{Decoder, Encoder};
+
+use crate::frame::{self, FrameHeader};
+use crate::*;
+
+/// A client that writes frames by hand, and reads what the server sent.
+struct Client {
+    encoder: Encoder,
+    decoder: Decoder,
+}
+
+impl Client {
+    fn new() -> Client {
+        Client { encoder: Encoder::new().with_table_size(4096), decoder: Decoder::new() }
+    }
+
+    fn block(&mut self, fields: &[(&str, &str)]) -> Vec<u8> {
+        let fields: Vec<Field> = fields.iter().map(|(name, value)| Field::new(name, value)).collect();
+        let mut block = Vec::new();
+        self.encoder.encode(&fields, &mut block);
+        block
+    }
+
+    fn headers(&mut self, stream: u32, fields: &[(&str, &str)], end_stream: bool) -> Vec<u8> {
+        let block = self.block(fields);
+        let mut out = Vec::new();
+        write::headers(&mut out, stream, &block, end_stream, 16384);
+        out
+    }
+
+    fn get(&mut self, stream: u32, path: &str) -> Vec<u8> {
+        self.headers(stream, &[(":method", "GET"), (":scheme", "http"), (":authority", "x"), (":path", path)], true)
+    }
+
+    fn post(&mut self, stream: u32, length: usize) -> Vec<u8> {
+        let length = length.to_string();
+        self.headers(
+            stream,
+            &[(":method", "POST"), (":scheme", "http"), (":authority", "x"), (":path", "/up"), ("content-length", &length)],
+            false,
+        )
+    }
+
+    /// The `:status` and the fields of each HEADERS that the server sent, by stream.
+    fn heads(&mut self, bytes: &[u8]) -> Vec<(u32, Vec<Field>)> {
+        let mut heads = Vec::new();
+        for (header, payload) in frames(bytes) {
+            if header.kind == frame::HEADERS {
+                heads.push((header.stream, self.decoder.decode(&payload).unwrap()));
+            }
+        }
+        heads
+    }
+}
+
+fn settings(entries: &[(u16, u32)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    write::settings(&mut out, false, entries);
+    out
+}
+
+fn data(stream: u32, bytes: &[u8], end_stream: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    write::data(&mut out, stream, bytes, end_stream);
+    out
+}
+
+fn raw(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    write::header(&mut out, payload.len(), kind, flags, stream);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn rst(stream: u32, code: ErrorCode) -> Vec<u8> {
+    let mut out = Vec::new();
+    write::rst_stream(&mut out, stream, code.0);
+    out
+}
+
+fn window_update(stream: u32, increment: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    write::window_update(&mut out, stream, increment);
+    out
+}
+
+fn frames(mut bytes: &[u8]) -> Vec<(FrameHeader, Vec<u8>)> {
+    let mut found = Vec::new();
+    while let Ok(Some(frame)) = frame::split_frame(bytes, 1 << 24) {
+        found.push((frame.header, frame.payload.to_vec()));
+        bytes = &bytes[9 + frame.header.length as usize..];
+    }
+    assert!(bytes.is_empty(), "bytes left after the last frame");
+    found
+}
+
+fn goaway_code(bytes: &[u8]) -> Option<u32> {
+    frames(bytes).iter().find(|(header, _)| header.kind == frame::GOAWAY).map(|(_, payload)| frame::goaway(payload).unwrap().code)
+}
+
+fn rst_code(bytes: &[u8], stream: u32) -> Option<u32> {
+    frames(bytes)
+        .iter()
+        .find(|(header, _)| header.kind == frame::RST_STREAM && header.stream == stream)
+        .map(|(_, payload)| frame::rst_stream(payload).unwrap())
+}
+
+fn data_of(bytes: &[u8], stream: u32) -> (Vec<u8>, bool) {
+    let mut body = Vec::new();
+    let mut ended = false;
+    for (header, payload) in frames(bytes) {
+        if header.kind == frame::DATA && header.stream == stream {
+            body.extend_from_slice(&payload);
+            ended |= header.flags & frame::END_STREAM != 0;
+        }
+    }
+    (body, ended)
+}
+
+/// A server that has had the preface and the client's SETTINGS, with its output so far taken.
+fn start(config: ServerConfig) -> (ServerConnection, Client, Instant) {
+    let now = Instant::now();
+    let mut server = ServerConnection::new(config, now);
+    let mut bytes = PREFACE.to_vec();
+    bytes.extend_from_slice(&settings(&[]));
+    server.receive(&bytes, now).unwrap();
+    server.take_output();
+    (server, Client::new(), now)
+}
+
+fn connection_error(server: &mut ServerConnection, bytes: &[u8], now: Instant) -> ErrorCode {
+    match server.receive(bytes, now) {
+        Err(H2Error::Connection(code, _)) => {
+            assert_eq!(goaway_code(&server.take_output()), Some(code.0));
+            assert!(server.is_finished());
+            code
+        }
+        Ok(()) => panic!("expected a connection error, got none"),
+        Err(other) => panic!("expected a connection error, got {:?}", other),
+    }
+}
+
+fn requests(server: &mut ServerConnection) -> Vec<(u32, RequestHead, Vec<u8>)> {
+    let mut found = Vec::new();
+    for event in server.take_events() {
+        match event {
+            Event::Request { stream, head, body } => found.push((stream, head, body)),
+            _ => panic!("expected only whole requests"),
+        }
+    }
+    found
+}
+
+// ---- The preface and SETTINGS
+
+#[test]
+fn sends_settings_first_and_reads_the_preface() {
+    let now = Instant::now();
+    let mut server = ServerConnection::new(ServerConfig::default(), now);
+    let sent = frames(&server.take_output());
+    assert_eq!(sent[0].0.kind, frame::SETTINGS);
+    let entries = frame::settings(&sent[0].1).unwrap();
+    assert!(entries.contains(&(SETTINGS_MAX_CONCURRENT_STREAMS, 100)));
+    assert!(entries.contains(&(SETTINGS_MAX_HEADER_LIST_SIZE, 16 * 1024)));
+    assert_eq!(frame::window_update(&sent[1].1).unwrap(), 1024 * 1024 - 65535);
+    // The preface in two pieces, then SETTINGS, which is acknowledged.
+    server.receive(&PREFACE[..10], now).unwrap();
+    server.receive(&PREFACE[10..], now).unwrap();
+    server.receive(&settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 1000)]), now).unwrap();
+    assert_eq!(frames(&server.take_output())[0].0, FrameHeader { length: 0, kind: frame::SETTINGS, flags: frame::ACK, stream: 0 });
+
+    let mut wrong = ServerConnection::new(ServerConfig::default(), now);
+    wrong.take_output();
+    assert_eq!(connection_error(&mut wrong, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", now), ErrorCode::PROTOCOL_ERROR);
+
+    // The first frame after the preface has to be SETTINGS (3.4).
+    let mut unsettled = ServerConnection::new(ServerConfig::default(), now);
+    let mut bytes = PREFACE.to_vec();
+    bytes.extend_from_slice(&Client::new().get(1, "/"));
+    assert_eq!(connection_error(&mut unsettled, &bytes, now), ErrorCode::PROTOCOL_ERROR);
+}
+
+#[test]
+fn refuses_settings_out_of_range() {
+    for (entry, code) in [
+        ((SETTINGS_ENABLE_PUSH, 2), ErrorCode::PROTOCOL_ERROR),
+        ((SETTINGS_INITIAL_WINDOW_SIZE, 1 << 31), ErrorCode::FLOW_CONTROL_ERROR),
+        ((SETTINGS_MAX_FRAME_SIZE, 16383), ErrorCode::PROTOCOL_ERROR),
+        ((SETTINGS_MAX_FRAME_SIZE, 1 << 24), ErrorCode::PROTOCOL_ERROR),
+    ] {
+        let (mut server, _, now) = start(ServerConfig::default());
+        assert_eq!(connection_error(&mut server, &settings(&[entry]), now), code, "{:?}", entry);
+    }
+    let (mut server, _, now) = start(ServerConfig::default());
+    assert_eq!(connection_error(&mut server, &raw(frame::SETTINGS, frame::ACK, 0, &[0; 6]), now), ErrorCode::FRAME_SIZE_ERROR);
+}
+
+// ---- Requests and responses
+
+#[test]
+fn answers_a_request() {
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    server.receive(&client.get(1, "/hello?a=b"), now).unwrap();
+    let mut found = requests(&mut server);
+    assert_eq!(found.len(), 1);
+    let (id, head, body) = found.remove(0);
+    assert_eq!((id, head.method.as_slice(), head.path.as_slice(), body.len()), (1, &b"GET"[..], &b"/hello?a=b"[..], 0));
+    assert_eq!(head.authority.as_deref(), Some(&b"x"[..]));
+    assert_eq!(server.in_hand(), 1);
+
+    server.respond(1, 200, &[Field::new("content-type", "text/plain")], b"hi there".to_vec(), now).unwrap();
+    let out = server.take_output();
+    let heads = client.heads(&out);
+    assert_eq!(heads[0].0, 1);
+    assert_eq!(heads[0].1, vec![Field::new(":status", "200"), Field::new("content-type", "text/plain")]);
+    assert_eq!(data_of(&out, 1), (b"hi there".to_vec(), true));
+    assert_eq!(server.open_streams(), 0);
+
+    // A response with no body ends the stream with its HEADERS.
+    server.receive(&client.get(3, "/empty"), now).unwrap();
+    requests(&mut server);
+    server.respond(3, 204, &[], Vec::new(), now).unwrap();
+    let sent = frames(&server.take_output());
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0.flags, frame::END_HEADERS | frame::END_STREAM);
+}
+
+#[test]
+fn answers_several_streams_at_once_in_any_order() {
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    let mut bytes = client.post(1, 6);
+    bytes.extend_from_slice(&client.post(3, 4));
+    bytes.extend_from_slice(&client.get(5, "/five"));
+    bytes.extend_from_slice(&data(1, b"abc", false));
+    bytes.extend_from_slice(&data(3, b"wxyz", true));
+    bytes.extend_from_slice(&data(1, b"def", true));
+    server.receive(&bytes, now).unwrap();
+    let found = requests(&mut server);
+    let order: Vec<(u32, Vec<u8>)> = found.iter().map(|(id, _, body)| (*id, body.clone())).collect();
+    assert_eq!(order, vec![(5, Vec::new()), (3, b"wxyz".to_vec()), (1, b"abcdef".to_vec())]);
+    assert_eq!(server.in_hand(), 3);
+    for id in [3, 1, 5] {
+        server.respond(id, 200, &[], format!("stream {}", id).into_bytes(), now).unwrap();
+    }
+    let out = server.take_output();
+    for id in [1, 3, 5] {
+        assert_eq!(data_of(&out, id), (format!("stream {}", id).into_bytes(), true));
+    }
+    assert_eq!(server.open_streams(), 0);
+}
+
+#[test]
+fn reads_a_head_in_continuation_frames_and_drops_trailers() {
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    let block = client.block(&[(":method", "POST"), (":scheme", "http"), (":authority", "x"), (":path", "/p"), ("x-a", "1")]);
+    let (first, second) = block.split_at(5);
+    let mut bytes = raw(frame::HEADERS, 0, 1, first);
+    bytes.extend_from_slice(&raw(frame::CONTINUATION, frame::END_HEADERS, 1, second));
+    bytes.extend_from_slice(&data(1, b"body", false));
+    bytes.extend_from_slice(&client.headers(1, &[("x-checksum", "1")], true));
+    server.receive(&bytes, now).unwrap();
+    let found = requests(&mut server);
+    assert_eq!(found[0].2, b"body");
+    assert_eq!(found[0].1.fields, vec![Field::new("x-a", "1")]);
+
+    // Trailers have to end the stream, and HEADERS after the end are STREAM_CLOSED (5.1).
+    let mut bytes = client.post(3, 1);
+    bytes.extend_from_slice(&client.headers(3, &[("x-b", "2")], false));
+    server.receive(&bytes, now).unwrap();
+    assert_eq!(rst_code(&server.take_output(), 3), Some(ErrorCode::PROTOCOL_ERROR.0));
+    server.receive(&client.get(5, "/"), now).unwrap();
+    server.take_output();
+    server.receive(&data(5, b"late", true), now).unwrap();
+    assert_eq!(rst_code(&server.take_output(), 5), Some(ErrorCode::STREAM_CLOSED.0));
+}
+
+#[test]
+fn refuses_malformed_requests_as_the_http1_parser_does() {
+    let good = [(":method", "GET"), (":scheme", "http"), (":authority", "x"), (":path", "/")];
+    let cases: Vec<Vec<(&str, &str)>> = vec![
+        // a name in upper case
+        vec![(":method", "GET"), (":scheme", "http"), (":path", "/"), ("X-Upper", "1")],
+        // fields of HTTP/1.1's connections
+        vec![(":method", "GET"), (":scheme", "http"), (":path", "/"), ("connection", "close")],
+        vec![(":method", "GET"), (":scheme", "http"), (":path", "/"), ("transfer-encoding", "chunked")],
+        vec![(":method", "GET"), (":scheme", "http"), (":path", "/"), ("te", "gzip")],
+        // a pseudo-field missing, repeated, unknown, a response's, or after a field
+        vec![(":method", "GET"), (":scheme", "http")],
+        vec![(":method", "GET"), (":method", "POST"), (":scheme", "http"), (":path", "/")],
+        vec![(":method", "GET"), (":scheme", "http"), (":path", "/"), (":protocol", "x")],
+        vec![(":method", "GET"), (":scheme", "http"), (":path", "/"), (":status", "200")],
+        vec![(":method", "GET"), (":scheme", "http"), ("x-a", "1"), (":path", "/")],
+        // a path that is empty, or no path; a value with a space at its end, or an LF in it
+        vec![(":method", "GET"), (":scheme", "http"), (":path", "")],
+        vec![(":method", "GET"), (":scheme", "http"), (":path", "hello")],
+        vec![(":method", "GET"), (":scheme", "http"), (":path", "/"), ("x-a", "b ")],
+        vec![(":method", "GET"), (":scheme", "http"), (":path", "/"), ("x-a", "b\nc")],
+        // two lengths that differ, and a length that isn't a number
+        vec![(":method", "POST"), (":scheme", "http"), (":path", "/"), ("content-length", "3"), ("content-length", "4")],
+        vec![(":method", "POST"), (":scheme", "http"), (":path", "/"), ("content-length", "3x")],
+    ];
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    let mut id = 1;
+    for fields in &cases {
+        server.receive(&client.headers(id, fields, true), now).unwrap();
+        assert_eq!(rst_code(&server.take_output(), id), Some(ErrorCode::PROTOCOL_ERROR.0), "{:?}", fields);
+        assert!(server.take_events().is_empty(), "{:?}", fields);
+        id += 2;
+    }
+    // A length that disagrees with the DATA (8.1.1), more or less.
+    for (length, sent) in [("3", &b"abcd"[..]), ("5", &b"abcd"[..])] {
+        let mut fields = good.to_vec();
+        fields.push(("content-length", length));
+        let mut bytes = client.headers(id, &fields, false);
+        bytes.extend_from_slice(&data(id, sent, true));
+        server.receive(&bytes, now).unwrap();
+        assert_eq!(rst_code(&server.take_output(), id), Some(ErrorCode::PROTOCOL_ERROR.0), "{}", length);
+        assert!(server.take_events().is_empty());
+        id += 2;
+    }
+    // A request with a length and no DATA.
+    let mut fields = good.to_vec();
+    fields.push(("content-length", "1"));
+    server.receive(&client.headers(id, &fields, true), now).unwrap();
+    assert_eq!(rst_code(&server.take_output(), id), Some(ErrorCode::PROTOCOL_ERROR.0));
+    // And the connection still serves.
+    server.receive(&client.get(id + 2, "/"), now).unwrap();
+    assert_eq!(requests(&mut server).len(), 1);
+}
+
+#[test]
+fn refuses_frames_that_a_stream_state_does_not_allow() {
+    // A stream identifier that is even, or below one the client used, ends the connection (5.1.1).
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    assert_eq!(connection_error(&mut server, &client.get(2, "/"), now), ErrorCode::PROTOCOL_ERROR);
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    server.receive(&client.get(5, "/"), now).unwrap();
+    assert_eq!(connection_error(&mut server, &client.get(3, "/"), now), ErrorCode::PROTOCOL_ERROR);
+    // DATA, WINDOW_UPDATE or RST_STREAM on an idle stream (5.1).
+    for bytes in [data(1, b"x", true), window_update(1, 1), rst(1, ErrorCode::CANCEL)] {
+        let (mut server, _, now) = start(ServerConfig::default());
+        assert_eq!(connection_error(&mut server, &bytes, now), ErrorCode::PROTOCOL_ERROR);
+    }
+    // A field block cut by another frame, and CONTINUATION with no HEADERS before it (6.10).
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    let block = client.block(&[(":method", "GET"), (":scheme", "http"), (":path", "/")]);
+    let mut bytes = raw(frame::HEADERS, frame::END_STREAM, 1, &block);
+    bytes.extend_from_slice(&raw(frame::PING, 0, 0, &[0; 8]));
+    assert_eq!(connection_error(&mut server, &bytes, now), ErrorCode::PROTOCOL_ERROR);
+    let (mut server, _, now) = start(ServerConfig::default());
+    assert_eq!(connection_error(&mut server, &raw(frame::CONTINUATION, frame::END_HEADERS, 1, &[0x82]), now), ErrorCode::PROTOCOL_ERROR);
+    // PUSH_PROMISE from a client, and a frame longer than 16,384 bytes.
+    let (mut server, _, now) = start(ServerConfig::default());
+    assert_eq!(connection_error(&mut server, &raw(frame::PUSH_PROMISE, 0, 1, &[0, 0, 0, 2]), now), ErrorCode::PROTOCOL_ERROR);
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    let mut bytes = client.post(1, 20000);
+    bytes.extend_from_slice(&data(1, &[0; 16385], false));
+    assert_eq!(connection_error(&mut server, &bytes, now), ErrorCode::FRAME_SIZE_ERROR);
+    // A stream that depends on itself is a stream error (5.3.1).
+    let (mut server, _, now) = start(ServerConfig::default());
+    server.receive(&raw(frame::PRIORITY, 0, 3, &[0, 0, 0, 3, 16]), now).unwrap();
+    assert_eq!(rst_code(&server.take_output(), 3), Some(ErrorCode::PROTOCOL_ERROR.0));
+}
+
+#[test]
+fn answers_ping_and_reads_priority_past() {
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    let mut bytes = raw(frame::PING, 0, 0, b"12345678");
+    bytes.extend_from_slice(&raw(frame::PRIORITY, 0, 1, &[0, 0, 0, 0, 16]));
+    bytes.extend_from_slice(&client.get(1, "/"));
+    server.receive(&bytes, now).unwrap();
+    let sent = frames(&server.take_output());
+    assert_eq!(sent[0].0, FrameHeader { length: 8, kind: frame::PING, flags: frame::ACK, stream: 0 });
+    assert_eq!(sent[0].1, b"12345678");
+    assert_eq!(requests(&mut server).len(), 1);
+}
+
+// ---- Flow control
+
+#[test]
+fn a_response_waits_for_the_windows() {
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    server.receive(&client.get(1, "/large"), now).unwrap();
+    requests(&mut server);
+    let body = vec![7u8; 100_000];
+    server.respond(1, 200, &[], body.clone(), now).unwrap();
+    let first = server.take_output();
+    let (sent, ended) = data_of(&first, 1);
+    assert_eq!((sent.len(), ended), (65535, false));
+    // DATA frames fit the default frame size.
+    assert!(frames(&first).iter().all(|(header, _)| header.length <= 16384));
+    let mut bytes = window_update(0, 50_000);
+    bytes.extend_from_slice(&window_update(1, 50_000));
+    server.receive(&bytes, now).unwrap();
+    let (rest, ended) = data_of(&server.take_output(), 1);
+    assert_eq!((sent.len() + rest.len(), ended), (100_000, true));
+    assert_eq!(server.open_streams(), 0);
+}
+
+#[test]
+fn a_window_pushed_past_its_limit_is_refused() {
+    let (mut server, _, now) = start(ServerConfig::default());
+    assert_eq!(connection_error(&mut server, &window_update(0, 0x7fff_ffff), now), ErrorCode::FLOW_CONTROL_ERROR);
+    let (mut server, _, now) = start(ServerConfig::default());
+    assert_eq!(connection_error(&mut server, &window_update(0, 0), now), ErrorCode::PROTOCOL_ERROR);
+    // A stream's window: its stream is reset, and the connection goes on.
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    server.receive(&client.get(1, "/"), now).unwrap();
+    requests(&mut server);
+    server.receive(&window_update(1, 0x7fff_ffff), now).unwrap();
+    assert_eq!(rst_code(&server.take_output(), 1), Some(ErrorCode::FLOW_CONTROL_ERROR.0));
+    // A SETTINGS_INITIAL_WINDOW_SIZE that takes an open stream's window past it ends the connection (6.9.2).
+    server.receive(&client.get(3, "/"), now).unwrap();
+    requests(&mut server);
+    server.receive(&window_update(3, 0x7fff_0000), now).unwrap();
+    assert_eq!(connection_error(&mut server, &settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 0x10_0000)]), now), ErrorCode::FLOW_CONTROL_ERROR);
+}
+
+#[test]
+fn data_beyond_a_window_is_refused() {
+    // Beyond the connection's window, which ends the connection.
+    let config = ServerConfig { connection_window: 65535, stream_window: 1 << 20, ..ServerConfig::default() };
+    let (mut server, mut client, now) = start(config);
+    let mut bytes = client.post(1, 200_000);
+    for _ in 0..5 {
+        bytes.extend_from_slice(&data(1, &[1; 16384], false));
+    }
+    assert_eq!(connection_error(&mut server, &bytes, now), ErrorCode::FLOW_CONTROL_ERROR);
+    // Beyond a stream's, which resets the stream.
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    let mut bytes = client.post(1, 200_000);
+    for _ in 0..5 {
+        bytes.extend_from_slice(&data(1, &[1; 16384], false));
+    }
+    server.receive(&bytes, now).unwrap();
+    assert_eq!(rst_code(&server.take_output(), 1), Some(ErrorCode::FLOW_CONTROL_ERROR.0));
+}
+
+#[test]
+fn bodies_held_at_once_are_bounded() {
+    // With room for 100,000 bytes, the second stream's window isn't given back while the first's body is held,
+    // and the first, the oldest, always gets its own.
+    let config = ServerConfig { max_body_bytes: 100_000, ..ServerConfig::default() };
+    let (mut server, mut client, now) = start(config);
+    let mut bytes = client.post(1, 100_000);
+    bytes.extend_from_slice(&client.post(3, 100_000));
+    for id in [1, 3] {
+        for _ in 0..3 {
+            bytes.extend_from_slice(&data(id, &[1; 16384], false));
+        }
+        bytes.extend_from_slice(&data(id, &[1; 16383], false));
+    }
+    server.receive(&bytes, now).unwrap();
+    let updates: Vec<u32> = frames(&server.take_output())
+        .iter()
+        .filter(|(header, _)| header.kind == frame::WINDOW_UPDATE && header.stream != 0)
+        .map(|(header, _)| header.stream)
+        .collect();
+    assert_eq!(updates, vec![1]);
+}
+
+// ---- Limits against the attacks that HTTP/2 servers have met
+
+#[test]
+fn rapid_reset_is_bounded() {
+    // CVE-2023-44487: streams opened and reset at once. A stream in hand counts against the limit until its
+    // response, so no more than 10 run at once, and the connection ends once the resets pass the limit.
+    let config = ServerConfig { max_concurrent_streams: 10, ..ServerConfig::default() };
+    let (mut server, mut client, now) = start(config);
+    let mut given = 0;
+    let mut most = 0;
+    let mut ended = None;
+    for i in 0..1000u32 {
+        let id = 2 * i + 1;
+        let mut bytes = client.get(id, "/slow");
+        bytes.extend_from_slice(&rst(id, ErrorCode::CANCEL));
+        match server.receive(&bytes, now) {
+            Ok(()) => {}
+            Err(H2Error::Connection(code, _)) => {
+                ended = Some((i, code));
+                break;
+            }
+            Err(other) => panic!("{:?}", other),
+        }
+        given += server.take_events().len();
+        most = most.max(server.in_hand());
+    }
+    let (at, code) = ended.expect("the connection never ended");
+    assert_eq!(code, ErrorCode::ENHANCE_YOUR_CALM);
+    assert!(at <= 110, "ended after {} streams", at);
+    assert_eq!(given, 10);
+    assert_eq!(most, 10);
+    assert_eq!(goaway_code(&server.take_output()), Some(ErrorCode::ENHANCE_YOUR_CALM.0));
+}
+
+#[test]
+fn streams_past_the_limit_are_refused() {
+    let config = ServerConfig { max_concurrent_streams: 2, ..ServerConfig::default() };
+    let (mut server, mut client, now) = start(config);
+    let mut bytes = client.get(1, "/");
+    bytes.extend_from_slice(&client.get(3, "/"));
+    bytes.extend_from_slice(&client.get(5, "/"));
+    server.receive(&bytes, now).unwrap();
+    assert_eq!(requests(&mut server).len(), 2);
+    assert_eq!(rst_code(&server.take_output(), 5), Some(ErrorCode::REFUSED_STREAM.0));
+    server.respond(1, 200, &[], Vec::new(), now).unwrap();
+    server.receive(&client.get(7, "/"), now).unwrap();
+    assert_eq!(requests(&mut server).len(), 1);
+}
+
+#[test]
+fn continuation_without_end_is_bounded() {
+    // CVE-2024-27316 and its kin: CONTINUATION frames that never end the block.
+    let config = ServerConfig { max_header_block: 4096, ..ServerConfig::default() };
+    let (mut server, mut client, now) = start(config.clone());
+    let block = client.block(&[(":method", "GET"), (":scheme", "http"), (":path", "/")]);
+    let mut bytes = raw(frame::HEADERS, frame::END_STREAM, 1, &block);
+    let mut code = None;
+    for _ in 0..100 {
+        bytes.extend_from_slice(&raw(frame::CONTINUATION, 0, 1, &[0x82; 100]));
+        match server.receive(&bytes, now) {
+            Ok(()) => bytes.clear(),
+            Err(H2Error::Connection(found, _)) => {
+                code = Some(found);
+                break;
+            }
+            Err(other) => panic!("{:?}", other),
+        }
+    }
+    assert_eq!(code, Some(ErrorCode::ENHANCE_YOUR_CALM));
+    // Empty CONTINUATION frames count as frames that carry nothing.
+    let (mut server, mut client, now) = start(config);
+    let mut bytes = raw(frame::HEADERS, frame::END_STREAM, 1, &client.block(&[(":method", "GET")]));
+    for _ in 0..1001 {
+        bytes.extend_from_slice(&raw(frame::CONTINUATION, 0, 1, &[]));
+    }
+    assert_eq!(connection_error(&mut server, &bytes, now), ErrorCode::ENHANCE_YOUR_CALM);
+}
+
+#[test]
+fn a_head_that_decodes_to_far_more_than_it_weighs_is_refused() {
+    // An HPACK bomb: one field of 3,000 bytes into the table, then an index of one byte for it, many times.
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    let big = "a".repeat(3000);
+    let mut fields = vec![(":method", "GET"), (":scheme", "http"), (":path", "/")];
+    for _ in 0..20 {
+        fields.push(("x-bomb", big.as_str()));
+    }
+    let block = client.block(&fields);
+    assert!(block.len() < 3100, "the block weighs {}", block.len());
+    let mut bytes = Vec::new();
+    write::headers(&mut bytes, 1, &block, true, 16384);
+    assert_eq!(connection_error(&mut server, &bytes, now), ErrorCode::ENHANCE_YOUR_CALM);
+}
+
+#[test]
+fn floods_of_frames_that_carry_nothing_are_bounded() {
+    let floods: Vec<(&str, Vec<u8>)> = vec![
+        ("SETTINGS", settings(&[])),
+        ("PING", raw(frame::PING, 0, 0, &[0; 8])),
+        ("PRIORITY", raw(frame::PRIORITY, 0, 1, &[0, 0, 0, 0, 16])),
+        ("unknown", raw(0x20, 0, 0, &[])),
+    ];
+    for (name, frame_bytes) in floods {
+        let (mut server, _, now) = start(ServerConfig::default());
+        let mut bytes = Vec::new();
+        for _ in 0..1001 {
+            bytes.extend_from_slice(&frame_bytes);
+        }
+        assert_eq!(connection_error(&mut server, &bytes, now), ErrorCode::ENHANCE_YOUR_CALM, "{}", name);
+    }
+    // Empty DATA on an open stream.
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    let mut bytes = client.post(1, 10);
+    for _ in 0..1001 {
+        bytes.extend_from_slice(&data(1, &[], false));
+    }
+    assert_eq!(connection_error(&mut server, &bytes, now), ErrorCode::ENHANCE_YOUR_CALM);
+}
+
+#[test]
+fn a_client_that_never_reads_is_bounded() {
+    // A window of 0 for every stream: the responses wait, and each is reset once write_timeout has passed.
+    let config = ServerConfig { write_timeout: Duration::from_secs(5), ..ServerConfig::default() };
+    let (mut server, mut client, now) = start(config);
+    let mut bytes = settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 0)]);
+    for id in [1, 3, 5] {
+        bytes.extend_from_slice(&client.get(id, "/"));
+    }
+    server.receive(&bytes, now).unwrap();
+    for (id, _, _) in requests(&mut server) {
+        server.respond(id, 200, &[], vec![1; 1000], now).unwrap();
+    }
+    let out = server.take_output();
+    assert_eq!(client.heads(&out).len(), 3);
+    assert!(data_of(&out, 1).0.is_empty());
+    assert_eq!(server.open_streams(), 3);
+    server.expire(now + Duration::from_secs(4));
+    assert_eq!(server.open_streams(), 3);
+    server.expire(now + Duration::from_secs(5));
+    let out = server.take_output();
+    for id in [1, 3, 5] {
+        assert_eq!(rst_code(&out, id), Some(ErrorCode::CANCEL.0));
+    }
+    assert_eq!(server.open_streams(), 0);
+}
+
+// ---- Bodies too large, timeouts, and going away
+
+#[test]
+fn a_body_too_large_is_answered_and_the_stream_stopped() {
+    let config = ServerConfig { max_body_bytes: 10, ..ServerConfig::default() };
+    let (mut server, mut client, now) = start(config);
+    // A length that says so at once.
+    server.receive(&client.post(1, 11), now).unwrap();
+    let events = server.take_events();
+    assert!(matches!(events.as_slice(), [Event::TooLarge { stream: 1, .. }]));
+    server.respond(1, 413, &[], b"too large".to_vec(), now).unwrap();
+    let out = server.take_output();
+    assert_eq!(data_of(&out, 1), (b"too large".to_vec(), true));
+    // The request hadn't ended, so the client is asked to stop sending it (8.1).
+    assert_eq!(rst_code(&out, 1), Some(ErrorCode::NO_ERROR.0));
+    // DATA still on its way is dropped.
+    server.receive(&data(1, b"more", true), now).unwrap();
+    assert!(server.take_output().is_empty());
+
+    // A body with no length that grows past the limit.
+    let mut bytes = client.headers(3, &[(":method", "POST"), (":scheme", "http"), (":path", "/")], false);
+    bytes.extend_from_slice(&data(3, b"0123456789", false));
+    bytes.extend_from_slice(&data(3, b"!", false));
+    server.receive(&bytes, now).unwrap();
+    assert!(matches!(server.take_events().as_slice(), [Event::TooLarge { stream: 3, .. }]));
+}
+
+#[test]
+fn timeouts_hold_for_each_stream_and_for_an_idle_connection() {
+    let config = ServerConfig {
+        head_timeout: Duration::from_secs(1),
+        body_timeout: Duration::from_secs(2),
+        idle_timeout: Duration::from_secs(3),
+        ..ServerConfig::default()
+    };
+    // A body that doesn't come in time is given out as TimedOut, for a 408.
+    let (mut server, mut client, now) = start(config.clone());
+    server.receive(&client.post(1, 10), now).unwrap();
+    server.expire(now + Duration::from_secs(1));
+    assert!(server.take_events().is_empty());
+    server.expire(now + Duration::from_secs(2));
+    assert!(matches!(server.take_events().as_slice(), [Event::TimedOut { stream: 1, .. }]));
+    server.respond(1, 408, &[], Vec::new(), now + Duration::from_secs(2)).unwrap();
+    assert_eq!(rst_code(&server.take_output(), 1), Some(ErrorCode::NO_ERROR.0));
+    // Once no stream is open, idle_timeout ends the connection with GOAWAY and NO_ERROR.
+    let later = now + Duration::from_secs(2);
+    server.expire(later + Duration::from_secs(2));
+    assert!(!server.is_finished());
+    server.expire(later + Duration::from_secs(3));
+    assert_eq!(goaway_code(&server.take_output()), Some(ErrorCode::NO_ERROR.0));
+    assert!(server.is_finished());
+
+    // A field block whose CONTINUATION never comes ends the connection.
+    let (mut server, mut client, now) = start(config);
+    let block = client.block(&[(":method", "GET"), (":scheme", "http"), (":path", "/")]);
+    server.receive(&raw(frame::HEADERS, frame::END_STREAM, 1, &block), now).unwrap();
+    server.expire(now + Duration::from_secs(1));
+    assert!(server.failure().is_some());
+    assert_eq!(goaway_code(&server.take_output()), Some(ErrorCode::ENHANCE_YOUR_CALM.0));
+}
+
+#[test]
+fn going_away_answers_the_streams_in_hand_and_takes_no_new_one() {
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    server.receive(&client.get(1, "/"), now).unwrap();
+    requests(&mut server);
+    server.go_away(ErrorCode::NO_ERROR);
+    let out = server.take_output();
+    let goaway = frames(&out).into_iter().find(|(header, _)| header.kind == frame::GOAWAY).unwrap();
+    assert_eq!(frame::goaway(&goaway.1).unwrap().last_stream, 1);
+    server.receive(&client.get(3, "/"), now).unwrap();
+    assert!(server.take_events().is_empty());
+    assert!(!server.is_finished());
+    server.respond(1, 200, &[], b"ok".to_vec(), now).unwrap();
+    assert_eq!(data_of(&server.take_output(), 1), (b"ok".to_vec(), true));
+    assert!(server.is_finished());
+
+    // A stream in hand that the server never begins is refused, so the client may send it again (8.7).
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    server.receive(&client.get(1, "/"), now).unwrap();
+    requests(&mut server);
+    server.refuse(1, now);
+    assert_eq!(rst_code(&server.take_output(), 1), Some(ErrorCode::REFUSED_STREAM.0));
+    assert_eq!(server.open_streams(), 0);
+}
+
+#[test]
+fn a_reset_stream_in_hand_is_answered_into_nothing() {
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    server.receive(&client.get(1, "/"), now).unwrap();
+    requests(&mut server);
+    server.receive(&rst(1, ErrorCode::CANCEL), now).unwrap();
+    assert_eq!(server.open_streams(), 1);
+    server.respond(1, 200, &[], b"ok".to_vec(), now).unwrap();
+    assert!(server.take_output().is_empty());
+    assert_eq!(server.open_streams(), 0);
+}
+
+// ---- The rules, one by one
+
+#[test]
+fn the_rules_read_the_preface_and_the_states() {
+    use crate::rules::{self, Preface, StreamState};
+    assert_eq!(rules::preface(b""), Preface::Partial);
+    assert_eq!(rules::preface(b"PRI * HTTP/2.0\r\n"), Preface::Partial);
+    assert_eq!(rules::preface(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\nmore"), Preface::Whole);
+    assert_eq!(rules::preface(b"PRI * HTTP/1.1\r\n"), Preface::Other);
+    assert_eq!(rules::preface(b"GET / HTTP/1.1\r\n"), Preface::Other);
+    assert!(rules::opens_stream(3, 1) && !rules::opens_stream(1, 1) && !rules::opens_stream(4, 1));
+    assert_eq!(rules::receive(StreamState::Open, true), Ok(StreamState::RemoteEnded));
+    assert!(rules::receive(StreamState::RemoteEnded, false).is_err());
+    assert_eq!(rules::send_end(StreamState::RemoteEnded), StreamState::Ended);
+    assert_eq!(rules::grow_window(0x7fff_fffe, 1), Some(0x7fff_ffff));
+    assert_eq!(rules::grow_window(0x7fff_fffe, 2), None);
+    assert_eq!(rules::grow_window(-5, 10), Some(5));
+    assert_eq!(rules::take_window(10, 10), Some(0));
+    assert_eq!(rules::take_window(10, 11), None);
+    assert_eq!(rules::setting_fault(2, 1), None);
+    assert_eq!(rules::setting_fault(4, 0x8000_0000), Some(3));
+    assert_eq!(rules::setting_fault(5, 16384), None);
+    assert_eq!(rules::setting_fault(9, u32::MAX), None);
+}

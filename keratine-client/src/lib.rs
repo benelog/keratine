@@ -41,3 +41,5 @@ pub use url::Url;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod server_tests;

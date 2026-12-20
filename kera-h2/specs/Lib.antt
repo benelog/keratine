@@ -1,3 +1,5 @@
--- The definitions that the contracts of `src/frame.rt` and `src/streams.rt` use.
+-- The definitions that the contracts of `src/frame.rt`, `src/streams.rt`, `src/rules.rt` and `src/request.rt` use.
 pub mod Frame
 pub mod Streams
+pub mod Request
+pub mod Rules

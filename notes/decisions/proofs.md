@@ -234,3 +234,35 @@ What these claims assume, and what they leave out:
 - That `connection.rs` asks `receive` about every DATA, HEADERS, RST_STREAM and WINDOW_UPDATE on a stream, keeps the state it gives, ends the stream or the connection with the code that a verdict names, counts DATA against both windows before it keeps it, and writes the number of bytes that `spend` gave, is dialect code that the tests check, as is which of its own errors, such as a malformed response, reset a stream.
 - A stream that the caller has released is forgotten, and a frame on it is taken as on `Cancelled`, which is right for one that the release reset; for one that had closed with both ends, 5.1 would have DATA on it be a stream error, which this ignores instead.
 - The frames on stream 0, the order of HEADERS and CONTINUATION, the response's fields and the limits against floods are tested, not proved.
+## What is proved about HTTP/2 requests
+
+What a client sends a server that speaks HTTP/2 (#36) passes, after `frame.rt` and HPACK's decoder, through `kera-h2/src/rules.rt` and `kera-h2/src/request.rt`, plain Rattle with contracts against `kera-h2/specs/Rules.antt` and `kera-h2/specs/Request.antt`, which the build proves.
+Every function there is `#[total]`, so nothing a client sends can panic them.
+
+`rules.rt`, where each answer of `server.rs` about a frame's place in the protocol comes from:
+
+- **The preface.**
+  `preface` gives `Whole` only if at least 24 bytes have come and the first 24 are `PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`, `Partial` only if fewer have come and all of them are the preface's start, and `Other` only if some byte among the first 24 differs; so `advance` hands a connection to HTTP/2 only on the whole preface, and to HTTP/1.1 only on bytes that can't be one.
+- **Which identifiers open a stream** (5.1.1): `opens_stream` is true exactly when the identifier is odd and above every one the client has used.
+- **A stream's states** (5.1): `opened`, `receive`, `send_end` and `remote_ended` each equal the RFC's table as `Rules.antt` writes it, and `receive`'s `after_end` says that a stream the client has ended takes neither HEADERS nor DATA, which is what keeps a body from growing after the request was given out.
+- **The windows** (6.9.1): `grow_window` gives a window only if it is the old one plus the increment and at most 2^31 - 1, and refuses only a sum above that; `take_window` gives one only if it is the old one less the frame's length and not below 0, and refuses only a frame longer than the window.
+- **The settings' ranges** (6.5.2): `setting_fault` is `PROTOCOL_ERROR` for `SETTINGS_ENABLE_PUSH` above 1 and for `SETTINGS_MAX_FRAME_SIZE` outside 2^14 to 2^24 - 1, `FLOW_CONTROL_ERROR` for `SETTINGS_INITIAL_WINDOW_SIZE` above 2^31 - 1, and nothing for any other.
+
+`request.rt`, where a request's head is read from the fields that HPACK decoded; each clause of `request_head` speaks of a head that it accepts:
+
+- **`regular`:** every field left after the pseudo-fields has a name that is a token in lower case, a value with no NUL, CR or LF and no space or tab at either end, is none of `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding` and `upgrade`, and is `te` only as `trailers`; since `:` is not a token's byte, no pseudo-field is among them.
+- **`method`** and **`scheme`:** each is a token.
+- **`path`:** `*`, or a path that starts with `/`, with no NUL, CR, LF, space or tab.
+- **`authority`:** if there is one, it is not empty and has no NUL, CR, LF, space or tab.
+- **`length`:** every `content-length` field is one to nineteen decimal digits that spell `content_length`, and there is such a field exactly when `content_length` is `Some`; so two lengths that differ, or one that isn't a number, are refused.
+- `fields_allowed`, which trailers go through too, accepts only fields that are all `regular`, and the helpers (`is_lower_token`, `is_token`, `is_clean_value`, `is_path`, `is_connection_specific`, `same_bytes`) each equal their spec.
+
+Bugs were planted, one at a time, in each function, 32 in all, and each was refused by the clause it breaks: among them `receive` taking DATA after `RemoteEnded` (refused by `after_end`), `grow_window` allowing 2^31 (`grown`), `take_window` letting a window reach -1 (`taken`), `preface` taking 16 bytes for the whole (`whole`), `transfer-encoding` left out of the fields of HTTP/1.1's connections, `A` to `Z` taken as lower case, the last byte of a value left unchecked, `content-length` fields left unchecked against each other (refused at the loop's invariant, which carries the clause), and `request_head` without its checks of the path, the method, the scheme, the authority or the fields (each refused by its clause).
+Three goals of `same_bytes` are answered by hand, with two lemmas in `kera-h2/proofs/Request.antt`; every other goal proved by the default tactic once each loop had its invariant.
+
+What these claims assume, and what they leave out:
+
+- They speak of what is accepted, not of why something is refused: a `request_head` that refused everything would meet them, and the tests show that it accepts what RFC 9113 allows.
+- That each pseudo-field comes once and before the fields, and that a request has no pseudo-field but the four, are checked by the code and its tests and by h2spec, not claimed.
+- That `server.rs` asks these functions where it should, acts on their answers, and gives the windows back as `decisions/http2.md` says, is dialect code with tests, as the client's `connection.rs` is.
+- Rattle's own trust base applies, as for HTTP.

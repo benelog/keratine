@@ -212,6 +212,11 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   With the flag on `kera_rsa`, `bazel build //kera-webpki-algs:bench` failed the same way (#47), so a bench or a check of a crate further up waits until the flag is off.
 - **Don't start a build while files are being written.**
   A build picked up a `mod` whose file didn't exist yet and stopped with `can't read kera-sha/src/hkdf.rt: No such file or directory`.
+- **`proved = False` on a library stops every proved crate above it.**
+  With it on `kera-h2` and `keratine-core` for a fast loop (#36), building `example-todo` failed analysis with `a proved crate can't depend on @@//keratine-core:keratine, which isn't proved`, from `keratine-test` far above.
+  A crate in the middle of the graph is tried unproved through a scratch `rattle_binary` with `proved = False` that names it alone, which analyses nothing above it; the crates' own `rattle_test`s run unproved the same way.
+- **`unproved = [...]` doesn't leave out what other modules call.**
+  Its doc says the theorem leaves a module out "but for what the others use", and with `unproved = ["rules", "request"]` on `kera-h2`, whose `server.rs` calls both, `kera_h2.tests` still failed with `` `request-decimal` has goals that its tactic doesn't prove ``; it is no way to build above contracts that aren't proved yet.
 
 ### A `.rt` module in a `.rs` crate
 
@@ -256,6 +261,7 @@ These came from proving rustls-webpki, rustls-pki-types and untrusted as the dia
 - **A constant that calls a `const fn`, or holds a range, needs `const_eval = True`.**
   Without it: ``the codegen interfaces don't describe `core::slice::RefSlice`, so one is out of date, or a constant needs it and the crate's rule lacks `const_eval = True` ``.
   `const LOOK_AGAIN: Duration = Duration::from_millis(50)` in `keratine-client`, a crate written from scratch, gave the same error for `core::time::Duration`; a constant of milliseconds as a `u64` needs no flag.
+  `const LINGER: Duration = Duration::from_secs(1)` in `keratine-core` gave it again, in `rattle contracts`, the first step of a proved build, which an unproved build skips.
 - **A supertrait that a blanket impl provides can loop the trait solver.**
   `trait PemObjectFilter: PemObject` beside `impl<T: PemObjectFilter> PemObject for T` gave ``the bounds here lead back to themselves, or are too large or deep for `--search-depth` `` at each impl; dropping the supertrait, which the blanket impl makes true anyway, ended it.
 - **A `dyn` that borrows from a generic value can't be proved yet.**
@@ -320,6 +326,11 @@ These came from proving rustls-webpki, rustls-pki-types and untrusted as the dia
 - **A new call above an old one renames the old one's facts, and the answers that name them.**
   Moving `take_chunk`'s body into `take_chunk_keeping` (#43), whose last-chunk branch gained a `trailers.extend_from_slice`, made the data branch's answer fail with ``record `needs.wire-impl-Inbox-take_chunk_keeping-known-63` has no field `extend_from_slice` (did you mean `extend_from_slice-2`?)``; the facts of a call in a match's arm are `way.NAME`, and a `&mut` argument that only that arm changes has no `end-NAME` fact at all.
   A new `if` gets its name from what it tests, as `if-end-max` for `end - from > max`, so read the list that the error prints.
+- **A constant byte string read by index matches a spec's list, and so do literals passed to a function.**
+  `kera-h2`'s `rules.rt` compares bytes with `CLIENT_PREFACE[i]`, and `rules-CLIENT_PREFACE-value` computed to the spec's `preface` list; the invariant `take now.i now.bytes.now ≡ take now.i preface`, with `take_next` and `take-length` in the rule set, proved it with no answer.
+  `same_bytes(name, b"transfer-encoding")` in `request.rt` matched the spec's `transfer_encoding` with no answer either, unlike a literal inside a body (`(&head-origin_form-string-2).now` above).
+- **A bug in the body of a loop is refused at the loop's invariant.**
+  Planted in `no_space`, `decimal`, `fields_allowed` and `content_length` of `kera-h2`'s `request.rt`, each was refused at `loop-…-preserved`, not at `returns`, since the invariant carries the clause.
 - **`tt` is built in, and importing it is an error:** ``module `RattleGenerated.Prelude` has no `tt` that can be named from here``.
 - **`omega only ()` doesn't parse** (``expected an expression, found `)` ``); state the fact first, as `let positive : 0 < 128 = omega in`.
 - **`way.zzz` lists an arm's facts,** as `known.zzz` lists a goal's, in `elim known.after-if-x.branch [ inl way ↦ way.zzz | … ]`.

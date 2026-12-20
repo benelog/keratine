@@ -1,7 +1,7 @@
 //! Readiness of sockets, through Linux's `epoll`, and an `eventfd` to wake its waiters, made with the system calls in
 //! Rattle's `std::os::linux`.
 //!
-//! Each descriptor is watched for reading only, and reports a 64-bit token that the caller chose.
+//! Each descriptor is watched for reading, or for writing too, and reports a 64-bit token that the caller chose.
 //! Nothing here owns a watched descriptor: closing one takes it out of the set, as Linux does.
 
 use std::io;
@@ -11,6 +11,7 @@ use std::time::Duration;
 
 const EPOLL_CLOEXEC: u32 = 0x80000;
 const EPOLLIN: u32 = 0x1;
+const EPOLLOUT: u32 = 0x4;
 /// After one event, the descriptor reports nothing until it is armed again.
 const EPOLLONESHOT: u32 = 1 << 30;
 /// Linux's `EINTR`, negated, as a system call answers it.
@@ -29,6 +30,10 @@ pub(crate) enum Interest {
     Always,
     /// The first time it can be read, and then nothing until it is armed again.
     Once,
+    /// The first time it can be read or written, and then nothing until it is armed again.
+    OnceBoth,
+    /// The first time it can be written, and then nothing until it is armed again.
+    OnceWriting,
     /// Nothing, while it stays in the set.
     Paused,
 }
@@ -38,6 +43,8 @@ impl Interest {
         match self {
             Interest::Always => EPOLLIN,
             Interest::Once => EPOLLIN | EPOLLONESHOT,
+            Interest::OnceBoth => EPOLLIN | EPOLLOUT | EPOLLONESHOT,
+            Interest::OnceWriting => EPOLLOUT | EPOLLONESHOT,
             Interest::Paused => 0,
         }
     }

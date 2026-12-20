@@ -35,6 +35,9 @@ How the pieces fit:
 - **Accept failing doesn't spin.**
   When the process runs out of descriptors, accept fails while connections wait in the backlog, and a level-triggered listener would wake the poller over and over; it stops listening for 50 ms instead.
 - **`stop`** raises an `eventfd` that stays readable, so every thread wakes; the parked connections are closed, and requests being handled finish with `Connection: close`.
+- **An HTTP/2 connection is parked in the same table** (#36), shared as an `Arc` with the workers that answer its streams, and armed for writing as well when the socket hasn't taken all its bytes.
+  Its requests run as jobs: a second `eventfd` in the same set, armed once for each job, wakes one idle worker each time.
+  The poller looks at the HTTP/2 connections at most every 100 ms for their timeouts, which are each stream's, and `stop` sends them GOAWAY; "HTTP/2 in the server: prior knowledge (#36)" in `decisions/http2.md` says why.
 
 Options weighed:
 

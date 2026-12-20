@@ -1,8 +1,40 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Request
+
 use Rattle.kera_h2.crate.needs as needs
 from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from Rattle.kera_h2.crate.proofs.Request use same-lengths, same-step
+from RattleGenerated.Prelude use eqb, false, true, ◌≡◌
+from native.List use take-length
 from std.List use append-nil, append_assoc
+from std.Path use refl, sym, ◌∙◌
 
-pub ruleset default_tactic = (auto, append-nil, append_assoc)
+pub ruleset default_tactic = (auto, append-nil, append_assoc, take_next, take-length)
+
+-- ---- request.rt: same_bytes
+
+pub request-same_bytes-returns-then-len-len {𝓁} : needs.request-same_bytes-returns-then-len-len-goal {𝓁}
+request-same_bytes-returns-then-len-len known =
+    sym (same-lengths known.args.a.now known.args.b.now
+      (λ equal. known.if-len-len.is (known.len.ensures.value ∙ equal ∙ sym known.len-2.ensures.value)))
+
+pub request-same_bytes-returns-then-a-b {𝓁} : needs.request-same_bytes-returns-then-a-b-goal {𝓁}
+request-same_bytes-returns-then-a-b known =
+    let step = same-step known.args.a.now known.args.b.now known.loop-i.i known.element-a.value known.element-b.value
+        known.element-a.is known.element-b.is in
+    let differ : eqb known.element-a.value known.element-b.value ≡ false = grind (known.if-a-b.is) in
+    sym (known.loop-i.invariant.2 ∙ step ∙ rw differ refl)
+
+pub request-same_bytes-loop-i-preserved {𝓁} : needs.request-same_bytes-loop-i-preserved-goal {𝓁}
+request-same_bytes-loop-i-preserved known =
+    let step = same-step known.args.a.now known.args.b.now known.loop-i.i known.element-a.value known.element-b.value
+        known.element-a.is known.element-b.is in
+    let equal : eqb known.element-a.value known.element-b.value ≡ true = grind (known.if-a-b.is) in
+    rw known.i.is
+      ( known.loop-i.invariant.0
+      , omega only (known.loop-i-test.is, known.len-3.ensures.value)
+      , known.loop-i.invariant.2 ∙ step ∙ rw equal refl
+      )

@@ -154,9 +154,9 @@ fn main() {
     if let Some(otel) = &otel {
         app.observe(otel.clone());
     }
-    if let Some(workers) = settings.workers {
-        app.config(ServerConfig { workers, ..ServerConfig::default() });
-    }
+    // HTTP/2 with prior knowledge beside HTTP/1.1, for a proxy in front or `curl --http2-prior-knowledge`.
+    let defaults = ServerConfig { http2: true, ..ServerConfig::default() };
+    app.config(ServerConfig { workers: settings.workers.unwrap_or(defaults.workers), ..defaults });
     match app.start(settings.port) {
         Ok(server) => {
             info!(log, "Todo: http://localhost:{}", server.port());

@@ -9,7 +9,11 @@
 //!
 //! Everything that looks at the bytes is in `wire.rt` and `head.rt`, whose contracts the build proves; this module only
 //! reads and writes the socket.
+//!
+//! With `ServerConfig::http2`, a connection whose first bytes are HTTP/2's preface goes to `h2.rs` with every byte
+//! read so far, and is parked in the same table; its requests run on the workers as jobs.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::mem;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -22,9 +26,11 @@ use std::time::{Duration, Instant};
 use kera_log::error;
 
 use crate::date::http_date_now;
+use crate::h2::{self, H2Conn, Job};
 use crate::head::{self, Refusal};
 use crate::poll::{Interest, Poll, Signal};
 use crate::wire::{self, Chunk, Inbox};
+use kera_h2::rules::Preface;
 use crate::{App, Method, Refused, Request, Response, Status};
 
 /// Limits and sizes for the server.
@@ -45,6 +51,12 @@ pub struct ServerConfig {
     pub write_timeout: Duration,
     /// How long a kept-alive connection may wait for its next request, before its head_timeout starts.
     pub idle_timeout: Duration,
+    /// Serve HTTP/2 to a client that opens with its preface, without TLS and without asking (RFC 9113, 3.3), as a
+    /// proxy or a gRPC client does. Off by default: browsers speak HTTP/2 only over TLS, so a server that they reach
+    /// directly gains nothing from it.
+    pub http2: bool,
+    /// The most streams that one HTTP/2 connection may have open, counting those whose requests are being handled.
+    pub max_concurrent_streams: u32,
 }
 
 impl Default for ServerConfig {
@@ -57,6 +69,8 @@ impl Default for ServerConfig {
             body_timeout: Duration::from_secs(60),
             write_timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(10),
+            http2: false,
+            max_concurrent_streams: 100,
         }
     }
 }
@@ -65,26 +79,36 @@ impl Default for ServerConfig {
 /// never reach these.
 const LISTENER: u64 = u64::MAX;
 const STOP: u64 = u64::MAX - 1;
+/// The token of the signal that a job waits; it is armed once for each job, so it wakes one worker each time.
+const JOBS: u64 = u64::MAX - 2;
 /// The most connections that one turn of the poller accepts, and the most reads a worker makes of one connection
 /// before it serves or parks it.
 const ACCEPTS_PER_TURN: usize = 64;
-const READS_PER_TURN: usize = 8;
+pub(crate) const READS_PER_TURN: usize = 8;
 /// How long the poller stops accepting after accept fails, as it does when the process is out of descriptors.
 const ACCEPT_PAUSE_MILLIS: u64 = 50;
 /// The longest the poller sleeps without looking at the clock. A worker that parks a connection doesn't wake the
 /// poller, so a deadline earlier than the poller knew of is kept late by up to this.
 const LONGEST_WAIT_MILLIS: u64 = 250;
+/// How often, at most, the poller looks at the HTTP/2 connections for their timeouts.
+const SWEEP_MILLIS: u64 = 100;
 
-struct Shared {
-    app: App,
+pub(crate) struct Shared {
+    pub(crate) app: App,
     listener: TcpListener,
     /// The listener, for the poller.
     accepting: Poll,
     /// The parked connections and the signal to stop, for the workers.
-    waiting: Poll,
+    pub(crate) waiting: Poll,
     stop: Signal,
-    stopping: AtomicBool,
+    pub(crate) stopping: AtomicBool,
     parked: Mutex<Parked>,
+    /// HTTP/2 requests that wait for a worker, and whether `jobs_signal` is armed to wake one.
+    jobs: Mutex<(VecDeque<Job>, bool)>,
+    /// Stays readable once raised; armed once per job.
+    jobs_signal: Signal,
+    /// Every HTTP/2 connection that hasn't closed, for the poller's timeouts and for `stop`.
+    h2s: Mutex<Vec<Arc<H2Conn>>>,
 }
 
 /// The connections that wait for bytes, each in a slot whose index and generation make its `epoll` token.
@@ -97,7 +121,14 @@ struct Parked {
 
 struct Slot {
     generation: u32,
-    conn: Option<Conn>,
+    conn: Option<Waiting>,
+}
+
+/// A parked connection: one that speaks HTTP/1.1, which the slot owns, or an HTTP/2 one, which it shares with the
+/// workers that answer its streams.
+enum Waiting {
+    Http1(Conn),
+    Http2(Arc<H2Conn>),
 }
 
 struct Conn {
@@ -111,6 +142,8 @@ struct Conn {
     started: Instant,
     /// Whether its socket is in the `epoll` set yet.
     is_watched: bool,
+    /// Until its first request: the first bytes, which may be HTTP/2's preface.
+    opening: Option<Vec<u8>>,
 }
 
 enum Phase {
@@ -137,6 +170,9 @@ pub(crate) fn start(app: App, address: &str) -> io::Result<Server> {
     // Once raised, it stays readable, so every worker wakes for it.
     waiting.add(stop.fd(), Interest::Always, STOP)?;
     accepting.add(stop.fd(), Interest::Always, STOP)?;
+    let jobs_signal = Signal::new()?;
+    jobs_signal.raise();
+    waiting.add(jobs_signal.fd(), Interest::Paused, JOBS)?;
     let count = app.server_config().workers.max(1);
     let shared = Arc::new(Shared {
         app,
@@ -146,6 +182,9 @@ pub(crate) fn start(app: App, address: &str) -> io::Result<Server> {
         stop,
         stopping: AtomicBool::new(false),
         parked: Mutex::new(Parked { slots: Vec::new(), free: Vec::new(), earliest: None }),
+        jobs: Mutex::new((VecDeque::new(), false)),
+        jobs_signal,
+        h2s: Mutex::new(Vec::new()),
     });
     let mut server = Server { address: local, shared, threads: Vec::with_capacity(count + 1) };
     // Named, so that a log's `%thread` tells the poller from the workers.
@@ -193,7 +232,12 @@ impl Server {
     pub fn stop(self) {
         self.shared.stopping.store(true, Ordering::SeqCst);
         self.shared.stop.raise();
+        let shared = self.shared.clone();
         self.join();
+        // HTTP/2 requests that no worker began are refused, so that their clients may send them again.
+        let jobs: Vec<Job> = shared.jobs.lock().unwrap().0.drain(..).collect();
+        let conns = mem::take(&mut *shared.h2s.lock().unwrap());
+        h2::finish(jobs, &conns);
     }
 }
 
@@ -203,6 +247,7 @@ fn poll_loop(shared: &Shared) {
     let config = shared.app.server_config();
     let mut tokens = Vec::new();
     let mut resume_accepting: Option<Instant> = None;
+    let mut last_sweep = Instant::now();
     while !shared.stopping.load(Ordering::SeqCst) {
         let now = Instant::now();
         let mut wait = Duration::from_millis(LONGEST_WAIT_MILLIS);
@@ -230,7 +275,21 @@ fn poll_loop(shared: &Shared) {
         if due {
             expire(shared, now);
         }
+        if now.saturating_duration_since(last_sweep) >= Duration::from_millis(SWEEP_MILLIS) {
+            last_sweep = now;
+            let conns = {
+                let mut h2s = shared.h2s.lock().unwrap();
+                h2s.retain(|conn| !conn.is_closed());
+                h2s.clone()
+            };
+            if !conns.is_empty() {
+                h2::sweep(shared, &conns, now);
+            }
+        }
     }
+    // HTTP/2 connections say GOAWAY, and those with requests in hand stay open for their answers.
+    let conns = shared.h2s.lock().unwrap().clone();
+    h2::go_away_all(&conns);
     // Closing: the parked connections are dropped, which closes them.
     let waiting = {
         let mut parked = shared.parked.lock().unwrap();
@@ -253,7 +312,9 @@ fn accept_some(shared: &Shared, config: &ServerConfig) -> bool {
                 let _ = stream.set_write_timeout(Some(config.write_timeout));
                 let deadline = Instant::now() + config.head_timeout;
                 let started = Instant::now();
-                park(shared, Conn { stream, peer, inbox: Inbox::new(), phase: Phase::Head, deadline, started, is_watched: false });
+                let opening = if config.http2 { Some(Vec::new()) } else { None };
+                let conn = Conn { stream, peer, inbox: Inbox::new(), phase: Phase::Head, deadline, started, is_watched: false, opening };
+                park(shared, conn);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -267,12 +328,29 @@ fn accept_some(shared: &Shared, config: &ServerConfig) -> bool {
 }
 
 /// Puts a connection in the table and arms its event. A connection that can't be watched is closed.
-fn park(shared: &Shared, mut conn: Conn) {
+fn park(shared: &Shared, conn: Conn) {
+    park_waiting(shared, Waiting::Http1(conn));
+}
+
+/// Puts an HTTP/2 connection in the table and arms its event for what it waits for; one that has closed is let go.
+pub(crate) fn park_h2(shared: &Shared, conn: Arc<H2Conn>) {
+    park_waiting(shared, Waiting::Http2(conn));
+}
+
+fn park_waiting(shared: &Shared, mut waiting: Waiting) {
     let mut parked = shared.parked.lock().unwrap();
-    // Under the lock, so that a connection parked after the poller has emptied the table is closed instead.
+    // Under the lock, so that a connection parked after the poller has emptied the table is closed instead. An
+    // HTTP/2 connection is closed by `stop`, which has the list of them.
     if shared.stopping.load(Ordering::SeqCst) {
         return;
     }
+    let (fd, interest, is_watched) = match &waiting {
+        Waiting::Http1(conn) => (conn.stream.as_raw_fd(), Interest::Once, conn.is_watched),
+        Waiting::Http2(conn) => match conn.interest() {
+            Some((interest, is_watched)) => (conn.fd(), interest, is_watched),
+            None => return,
+        },
+    };
     let index = match parked.free.pop() {
         Some(index) => index,
         None => {
@@ -288,40 +366,78 @@ fn park(shared: &Shared, mut conn: Conn) {
         None => return,
     };
     let token = (u64::from(generation) << 32) | index as u64;
-    let fd = conn.stream.as_raw_fd();
     // The event is armed with the lock held, so no worker can take the connection before it is in its slot.
-    let armed = if conn.is_watched {
-        shared.waiting.change(fd, Interest::Once, token)
-    } else {
-        shared.waiting.add(fd, Interest::Once, token)
-    };
+    let armed = if is_watched { shared.waiting.change(fd, interest, token) } else { shared.waiting.add(fd, interest, token) };
     if armed.is_err() {
         parked.free.push(index);
+        if let Waiting::Http2(conn) = &waiting {
+            conn.close();
+        }
         return;
     }
-    conn.is_watched = true;
-    let deadline = conn.deadline;
+    let deadline = match &mut waiting {
+        Waiting::Http1(conn) => {
+            conn.is_watched = true;
+            Some(conn.deadline)
+        }
+        Waiting::Http2(conn) => {
+            conn.armed(Some(token));
+            None
+        }
+    };
     if let Some(slot) = parked.slots.get_mut(index) {
-        slot.conn = Some(conn);
+        slot.conn = Some(waiting);
     }
-    parked.earliest = Some(match parked.earliest {
-        Some(earliest) => earliest.min(deadline),
-        None => deadline,
-    });
+    if let Some(deadline) = deadline {
+        parked.earliest = Some(match parked.earliest {
+            Some(earliest) => earliest.min(deadline),
+            None => deadline,
+        });
+    }
 }
 
 /// Takes the connection that `token` names out of the table, if it is still there.
-fn unpark(shared: &Shared, token: u64) -> Option<Conn> {
+fn unpark(shared: &Shared, token: u64) -> Option<Waiting> {
     let index = (token & 0xffff_ffff) as usize;
     let generation = (token >> 32) as u32;
-    let mut parked = shared.parked.lock().unwrap();
-    let slot = parked.slots.get_mut(index)?;
-    if slot.generation != generation {
-        return None;
+    let waiting = {
+        let mut parked = shared.parked.lock().unwrap();
+        let slot = parked.slots.get_mut(index)?;
+        if slot.generation != generation {
+            return None;
+        }
+        let waiting = slot.conn.take()?;
+        parked.free.push(index);
+        waiting
+    };
+    // Outside the table's lock, which is never taken while a connection's own is held.
+    if let Waiting::Http2(conn) = &waiting {
+        conn.armed(None);
     }
-    let conn = slot.conn.take()?;
-    parked.free.push(index);
-    Some(conn)
+    Some(waiting)
+}
+
+/// Queues HTTP/2 requests for the workers, and arms the signal that wakes one if it isn't armed.
+pub(crate) fn queue_jobs(shared: &Shared, more: Vec<Job>) {
+    if more.is_empty() {
+        return;
+    }
+    let mut jobs = shared.jobs.lock().unwrap();
+    jobs.0.extend(more);
+    if !jobs.1 {
+        jobs.1 = shared.waiting.change(shared.jobs_signal.fd(), Interest::Once, JOBS).is_ok();
+    }
+}
+
+/// Takes one queued job, after the signal woke this worker, and arms the signal again for the next if there is one.
+fn take_job(shared: &Shared) -> Option<Job> {
+    let mut jobs = shared.jobs.lock().unwrap();
+    jobs.1 = false;
+    let job = jobs.0.pop_front();
+    if !jobs.0.is_empty() {
+        jobs.1 = shared.waiting.change(shared.jobs_signal.fd(), Interest::Once, JOBS).is_ok();
+    }
+    job
 }
 
 /// Closes the parked connections whose deadline has passed: a request that had begun gets a 408, and an idle
@@ -333,9 +449,10 @@ fn expire(shared: &Shared, now: Instant) {
         let mut earliest: Option<Instant> = None;
         let mut freed = Vec::new();
         for (index, slot) in parked.slots.iter_mut().enumerate() {
-            let Some(deadline) = slot.conn.as_ref().map(|conn| conn.deadline) else { continue };
+            let Some(Waiting::Http1(conn)) = slot.conn.as_ref() else { continue };
+            let deadline = conn.deadline;
             if deadline <= now {
-                if let Some(conn) = slot.conn.take() {
+                if let Some(Waiting::Http1(conn)) = slot.conn.take() {
                     late.push(conn);
                     freed.push(index);
                 }
@@ -371,6 +488,10 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
             }
             Ok(count) => {
                 conn.inbox.extend(&chunk[..count]);
+                if let Some(opening) = conn.opening.as_mut() {
+                    let wanted = kera_h2::PREFACE.len().saturating_sub(opening.len()).min(count);
+                    opening.extend_from_slice(&chunk[..wanted]);
+                }
                 if count < chunk.len() {
                     break;
                 }
@@ -383,11 +504,20 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
     }
     match advance(&mut conn, config) {
         Step::Ready(head, body) => serve(shared, conn, head, body),
+        Step::Http2 => begin_h2(shared, conn),
         // A peer that has gone can't finish its request; it is closed without a word.
         Step::Wait if has_ended => {}
         Step::Wait => park(shared, conn),
         Step::Refuse(failure, asked) => refuse(shared, &mut conn, failure, asked),
     }
+}
+
+/// Hands a connection that opened with HTTP/2's preface to `h2.rs`, with every byte it has read.
+fn begin_h2(shared: &Shared, mut conn: Conn) {
+    let read = conn.inbox.take(conn.inbox.len()).unwrap_or_default();
+    let (h2_conn, events) = H2Conn::start(conn.stream, conn.peer, conn.is_watched, &read, shared.app.server_config());
+    shared.h2s.lock().unwrap().push(h2_conn.clone());
+    h2::begin(shared, h2_conn, events);
 }
 
 // ---- The workers
@@ -406,8 +536,16 @@ fn work(shared: &Shared) {
             if token == STOP {
                 return;
             }
-            if let Some(conn) = unpark(shared, token) {
-                read_and_advance(shared, config, conn);
+            if token == JOBS {
+                if let Some(job) = take_job(shared) {
+                    h2::serve(shared, job);
+                }
+                continue;
+            }
+            match unpark(shared, token) {
+                Some(Waiting::Http1(conn)) => read_and_advance(shared, config, conn),
+                Some(Waiting::Http2(conn)) => h2::ready(shared, conn),
+                None => {}
             }
         }
     }
@@ -417,6 +555,8 @@ fn work(shared: &Shared) {
 /// or closes it.
 fn serve(shared: &Shared, mut conn: Conn, mut head: Head, mut body: Vec<u8>) {
     let config = shared.app.server_config();
+    // Past the first request, the preface is an HTTP/1.1 request like any other.
+    conn.opening = None;
     loop {
         let keep_alive = head.keep_alive && !shared.stopping.load(Ordering::SeqCst);
         let mut request = Request::new(head.method, &head.target).with_body(body);
@@ -440,6 +580,7 @@ fn serve(shared: &Shared, mut conn: Conn, mut head: Head, mut body: Vec<u8>) {
             }
             Step::Wait => return park(shared, conn),
             Step::Refuse(failure, asked) => return refuse(shared, &mut conn, failure, asked),
+            Step::Http2 => return,
         }
     }
 }
@@ -460,6 +601,8 @@ enum Step {
     Ready(Head, Vec<u8>),
     /// More bytes are needed.
     Wait,
+    /// The connection opened with HTTP/2's preface.
+    Http2,
     /// A request that can't be served, with what it asked for if its head was read.
     Refuse(Failure, Option<Asked>),
 }
@@ -489,6 +632,15 @@ struct Head {
 
 /// Takes as much of a request from the inbox as has arrived, with no read: the head, then the body.
 fn advance(conn: &mut Conn, config: &ServerConfig) -> Step {
+    if let Some(opening) = &conn.opening {
+        // Until the first bytes tell, nothing goes to the HTTP/1.1 parser, which would take `PRI * HTTP/2.0` for a
+        // request line; bytes that stop matching the preface go to it whole.
+        match kera_h2::rules::preface(opening) {
+            Preface::Whole => return Step::Http2,
+            Preface::Partial => return Step::Wait,
+            Preface::Other => conn.opening = None,
+        }
+    }
     if let Phase::Head = conn.phase {
         conn.inbox.skip_blank_lines();
         let Some(raw_head) = conn.inbox.take_head() else {

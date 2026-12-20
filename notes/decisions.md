@@ -11,9 +11,9 @@ A file is meant to be read whole, so one that grows past about 300 lines is spli
 - `decisions/server.md`, the server, its observers and logging: "The server", "Observers, and OpenTelemetry in a crate of its own", "Compression where no proxy compresses: `keratine-gzip` (#53)", "Logging: `kera-log`, a logger passed as a value".
 - `decisions/client.md`, the HTTP client: "An HTTP client: `keratine-client`".
 - `decisions/template.md`, templates: "Templates: `kera-template`".
-- `decisions/proofs.md`, what is proved: "What is proved about HTTP", "What is proved about MySQL", "What is proved about JSON", "What is proved about HPACK", "What is proved about HTTP/2 frames".
+- `decisions/proofs.md`, what is proved: "What is proved about HTTP", "What is proved about MySQL", "What is proved about JSON", "What is proved about HPACK", "What is proved about HTTP/2 frames", "What is proved about HTTP/2 requests".
 - `decisions/crypto.md`, the crypto under TLS: "TLS: the primitives, then `kera-x509` and `kera-tls`", "Porting RustCrypto and rustls (#24)", "ECDSA signing on P-256 (#37)", "RSA's products reduced by limbs (#47)".
-- `decisions/http2.md`, HTTP/2: "HPACK: `kera-hpack` (#28)", "HTTP/2 in the client: `kera-h2` (#29)".
+- `decisions/http2.md`, HTTP/2: "HPACK: `kera-hpack` (#28)", "HTTP/2 in the client: `kera-h2` (#29)", "HTTP/2 in the server: prior knowledge (#36)".
 - `decisions/gzip.md`, compression: "gzip: `kera-gzip` (#51)".
 - `decisions/time.md`, dates and time: "Dates and time: `kera-time` (#54)", "Zones: fixed offsets now, the zone database later (#54)", "The calendar elsewhere".
 - `decisions/tls.md`, certificates and TLS: "`kera-x509`", "`kera-tls`", "A handshake's cost, and why it is neither cached nor resumed (#48)", "The server's side (#38)", "rustls-webpki in place of kera-x509 (#25)".

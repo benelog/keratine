@@ -1,0 +1,56 @@
+-- The rules of RFC 9113 that a server holds a client's frames to: what the contracts of `src/rules.rt` say.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, ltb, true, ℕ,
+    ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌
+from Rattle.kera_h2.types use
+    rules-StreamState as StreamState, rules-StreamFault as StreamFault, Open, RemoteEnded, LocalEnded, Ended, AfterEnd
+
+-- The client's preface (3.4): `PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`.
+abbrev pub preface : List ℕ
+preface =
+    [ 0x50, 0x52, 0x49, 0x20, 0x2a, 0x20, 0x48, 0x54, 0x54, 0x50, 0x2f, 0x32, 0x2e, 0x30, 0x0d, 0x0a, 0x0d, 0x0a,
+      0x53, 0x4d, 0x0d, 0x0a, 0x0d, 0x0a ]
+
+-- ---- A stream's states (5.1), as the server sees a stream that the client opened
+
+-- HEADERS opens a stream, and half-closes it (remote) if it has END_STREAM.
+abbrev pub opened : Bool → StreamState
+opened true = RemoteEnded
+opened false = Open
+
+-- Whether the client has ended the stream: half-closed (remote), or closed.
+abbrev pub remote_ended : StreamState → Bool
+remote_ended Open = false
+remote_ended RemoteEnded = true
+remote_ended LocalEnded = false
+remote_ended Ended = true
+
+-- HEADERS or DATA from the client: taken while the client hasn't ended the stream, and END_STREAM ends it; after its
+-- end, a stream error of STREAM_CLOSED.
+abbrev pub receive : StreamState → Bool → Result StreamState StreamFault
+receive Open false = Ok Open
+receive Open true = Ok RemoteEnded
+receive LocalEnded false = Ok LocalEnded
+receive LocalEnded true = Ok Ended
+receive RemoteEnded _ = Err AfterEnd
+receive Ended _ = Err AfterEnd
+
+-- The server sends END_STREAM: half-closed (local), or closed if the client had ended it.
+abbrev pub send_end : StreamState → StreamState
+send_end Open = LocalEnded
+send_end RemoteEnded = Ended
+send_end LocalEnded = LocalEnded
+send_end Ended = Ended
+
+-- ---- Settings (6.5.2)
+
+-- The error code for a setting whose value is out of range: SETTINGS_ENABLE_PUSH (2) above 1, and
+-- SETTINGS_MAX_FRAME_SIZE (5) outside 2^14 to 2^24 - 1, are PROTOCOL_ERROR (1); SETTINGS_INITIAL_WINDOW_SIZE (4)
+-- above 2^31 - 1 is FLOW_CONTROL_ERROR (3).
+abbrev pub setting_fault : ℕ → ℕ → Option ℕ
+setting_fault id value =
+    cond (eqb id 2 && ltb 1 value) (Some 1)
+      (cond (eqb id 4 && ltb 2147483647 value) (Some 3)
+        (cond (eqb id 5 && (ltb value 16384 || ltb 16777215 value)) (Some 1) None))
