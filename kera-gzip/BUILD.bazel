@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# A gzip compressor (RFC 1951 and RFC 1952). It needs nothing but std, so any Rattle program can take it alone.
+rattle_library(
+    name = "kera_gzip",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "kera_gzip_test",
+    size = "small",
+    crate = ":kera_gzip",
+)

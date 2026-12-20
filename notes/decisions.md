@@ -14,6 +14,7 @@ A file is meant to be read whole, so one that grows past about 300 lines is spli
 - `decisions/proofs.md`, what is proved: "What is proved about HTTP", "What is proved about MySQL", "What is proved about JSON", "What is proved about HPACK", "What is proved about HTTP/2 frames".
 - `decisions/crypto.md`, the crypto under TLS: "TLS: the primitives, then `kera-x509` and `kera-tls`", "Porting RustCrypto and rustls (#24)", "ECDSA signing on P-256 (#37)".
 - `decisions/http2.md`, HTTP/2: "HPACK: `kera-hpack` (#28)", "HTTP/2 in the client: `kera-h2` (#29)".
+- `decisions/gzip.md`, compression: "gzip: `kera-gzip` (#51)".
 - `decisions/tls.md`, certificates and TLS: "`kera-x509`", "`kera-tls`", "rustls-webpki in place of kera-x509 (#25)".
 
 ## Rattle's Rust dialect first, contracts where they pay

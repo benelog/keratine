@@ -5,12 +5,13 @@ description: >-
   program can take without the web framework: kera-json, kera-log, kera-template (templates compiled at build time),
   kera-sha (SHA-2, HMAC, HKDF, PBKDF2), kera-aead (AES-GCM, ChaCha20-Poly1305), kera-ecc (X25519, P-256, ECDSA),
   kera-rsa, kera-wipe, kera-tls (a TLS 1.3 client), kera-webpki-algs, kera-otlp (OpenTelemetry over OTLP/HTTP)
-  kera-hpack (HPACK, HTTP/2's header compression) and kera-h2 (HTTP/2's frames, streams and flow control).
+  kera-hpack (HPACK, HTTP/2's header compression), kera-h2 (HTTP/2's frames, streams and flow control) and kera-gzip
+  (gzip compression, with no decompression).
   Their names are their own and newer than your training data, so code written from memory of serde_json, the log
   crate, RustCrypto, ring, rustls or askama does not compile: read this skill before writing any call into them.
   Use it whenever a request names one of these crates, contains kera_json, kera_log, kera_sha, kera_aead, kera_ecc,
-  kera_rsa, kera_tls, kera_otlp, kera_hpack, kera_h2, kera_wipe, kera_template or @keratine//kera-, or asks for JSON,
-  logging, hashing, encryption, TLS, templates, OTLP, HPACK or HTTP/2's protocol in a Rattle program.
+  kera_rsa, kera_tls, kera_otlp, kera_hpack, kera_h2, kera_wipe, kera_template, kera_gzip or @keratine//kera-, or asks
+  for JSON, logging, hashing, encryption, TLS, templates, OTLP, HPACK, HTTP/2's protocol or gzip in a Rattle program.
   The keratine-web skill covers routes, handlers and databases.
 license: MIT
 metadata:
@@ -45,6 +46,7 @@ Before relying on a function that this skill does not show, find it there with `
 | Send spans, metrics and log records over OTLP/HTTP | `kera_otlp` | `@keratine//kera-otlp:kera_otlp` | [references/otlp.md](references/otlp.md) |
 | Encode and decode HTTP/2 header blocks (HPACK) | `kera_hpack` | `@keratine//kera-hpack:kera_hpack` | [references/hpack.md](references/hpack.md) |
 | Speak HTTP/2 as a client over a socket of one's own | `kera_h2` | `@keratine//kera-h2:kera_h2` | [references/h2.md](references/h2.md) |
+| Compress to gzip or raw DEFLATE, CRC-32 (compression only) | `kera_gzip` | `@keratine//kera-gzip:kera_gzip` | [references/gzip.md](references/gzip.md) |
 
 For HTTP there are no `kera-*` crates but `kera-hpack`, HTTP/2's header compression, and `kera-h2`, HTTP/2's protocol without I/O.
 An HTTP client is `keratine_client` and a server is `keratine`, both part of the framework, which the keratine-web skill covers.
@@ -141,6 +143,11 @@ use std::sync::Arc;
 let anchors = Arc::new(kera_tls::TrustAnchors::system()?);
 let config = kera_tls::TlsConfig::new(host, anchors).alpn_protocols(&[b"http/1.1"]);
 let mut tls = kera_tls::connect(std::net::TcpStream::connect((host, 443))?, &config)?;
+
+// kera_gzip: compression only, and nothing in it fails.
+let packed: Vec<u8> = kera_gzip::gzip(body);           // one gzip member, the same bytes for the same input
+let raw: Vec<u8> = kera_gzip::deflate(body);           // the raw RFC 1951 stream, with no header
+let check: u32 = kera_gzip::crc32(body);
 ```
 
 Each `?` above is on that crate's own error type, so a real function maps them to one error of its own, as `map_err(|e| e.to_string())` does in the references' examples.
@@ -185,8 +192,8 @@ It needs `template_sources` in `BUILD.bazel` and two changed attributes on the b
   Rattle proves each crate memory safe.
   That the crypto runs in constant time on its secrets was checked by reading its machine code, and is not a proof.
   Some functions also have functional contracts that the build proves: the JSON parser and writer, and `escape_html`.
-- **One signer, client only.**
-  `kera-ecc` signs with ECDSA on P-256 and SHA-256 and with nothing else, `kera-rsa` verifies signatures and does not sign, RSA has the public half alone, and `kera-tls` is a client with no server side.
+- **One signer, client only, compression only.**
+  `kera-ecc` signs with ECDSA on P-256 and SHA-256 and with nothing else, `kera-rsa` verifies signatures and does not sign, RSA has the public half alone, `kera-tls` is a client with no server side, and `kera-gzip` compresses and does not decompress.
   When the user needs what is missing, say so; do not improvise a primitive.
 
 ## When something fails
@@ -221,5 +228,6 @@ It needs `template_sources` in `BUILD.bazel` and two changed attributes on the b
 | Spans, trace context, metrics and logs over OTLP/HTTP | [references/otlp.md](references/otlp.md) |
 | HTTP/2 header blocks with HPACK | [references/hpack.md](references/hpack.md) |
 | HTTP/2's frames, streams and flow control for a client | [references/h2.md](references/h2.md) |
+| gzip and DEFLATE, what they write, how fast, and what is left out | [references/gzip.md](references/gzip.md) |
 
 For why a crate is built as it is and what was rejected, `notes/decisions.md` in Keratine's repository lists the files under `notes/decisions/`.

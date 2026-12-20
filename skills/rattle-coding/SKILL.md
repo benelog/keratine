@@ -235,6 +235,9 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   `fn body_of(message: &[u8], expected: u8, name: &'static str) -> Result<&[u8], TlsError>` was refused with `error: a lifetime has to be written here`, since two inputs are references; `fn body_of<'m>(message: &'m [u8], …) -> Result<&'m [u8], TlsError>` fixed it.
 - **Large dialect crates proved unchanged.**
   `kera-tls` and `kera-x509`, about 4,000 lines, compiled with that one error and proved with no change; `proved = False` on the rules during the first runs gave a loop of seconds, and the proved run took about 4 minutes once std was proved.
+- **`std::os::linux::clock_gettime` has a `requires` that dialect code proves.**
+  A timing binary in `kera-gzip/check` was refused with ``error: `cpu_seconds` has goals that proofs/ doesn't answer``, for `clock_gettime-requires-clause-buffer_2` (a 16-byte buffer) and `clock_gettime-requires-clause-may_pass`.
+  A `proofs/Lib.antt` in the binary's package with `pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic` answered both, as `kera-aead/bench` does.
 
 ### Porting a crate from crates.io
 

@@ -1,0 +1,24 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Compresses files to a directory and prints their sizes and times, for `gunzip` to check:
+# `bazel run //kera-gzip/check -- OUT_DIR FILE...`. `check_o3` is the same with every optimization, as a release would be.
+rattle_binary(
+    name = "check",
+    root = "main.rs",
+    srcs = ["main.rs"],
+    deps = [
+        "//kera-gzip:kera_gzip",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_binary(
+    name = "check_o3",
+    o3 = True,
+    root = "main.rs",
+    srcs = ["main.rs"],
+    deps = [
+        "//kera-gzip:kera_gzip",
+        "@rattle//library/std",
+    ],
+)

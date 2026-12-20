@@ -48,6 +48,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
 - `bazel run //keratine-client:live_check` fetches `http://example.com/` and `https://www.google.com/` with the HTTP client, the second over HTTP/2 and four times at once over one connection; other URLs can follow `--`.
 - `bazel run //kera-aead/bench:bench -- 5` measures how fast each AEAD seals, in turn; `notes/load.md` has the numbers.
 - `bazel run //kera-webpki-algs:bench -- CHAIN_PEM HOST` times rustls-webpki checking a chain with Keratine's signature algorithms; `notes/load.md` has the numbers.
+- `bazel run //kera-gzip/check -- OUT_DIR FILE...` compresses files with `kera-gzip` and times it, for `gunzip -c` to check; `notes/decisions/gzip.md` has the numbers.
 - `tools/constant-time.sh` lists the branches and indices in the machine code of every function that touches a secret; `tools/README.md` says how to compare it with the listing last read.
 
 ## Working on issues

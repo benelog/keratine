@@ -142,3 +142,21 @@ Reading the bundle took kera-x509 4.6 and 9.4 ms, and turning its anchors into w
 Once `kera-x509` was gone (#32), the bench timed webpki alone, and reading the bundle with pki-types' PEM reader and `webpki::anchor_from_trusted_cert`, as `kera_tls::TrustAnchors` does.
 On 20 December 2026, at a load average of 7 to 20, two runs of 50 checks on the same chain of `www.google.com` read the 112 anchors in 1.52 and 1.68 ms, and checked the chain in 76.8 to 78.5 ms.
 
+
+## gzip: kera-gzip
+
+Measured on 20 December 2026 for #51, on the same machine, shared with other builds: the load average was 35 to 46.
+`bazel run //kera-gzip/check -- OUT_DIR FILE...` compresses each file five times and gives the fastest in CPU time; `check_o3` is the same with `o3 = True`.
+zlib 1.3.1 was timed through Python's `zlib.compress`, the fastest of 20 calls in `time.process_time`, and its sizes have gzip's 18 bytes of header and trailer in place of zlib's 6.
+
+| `htmx.min.js`, 50,917 bytes | Bytes | CPU time |
+|---|---|---|
+| `kera-gzip`, dev build | 16,377 | 4.7, 5.1, 5.0 ms |
+| `kera-gzip`, O3 | 16,377 | 4.4, 7.7, 4.1 ms |
+| zlib level 1 | 19,259 | 1.2 ms |
+| zlib level 6 | 16,387 | 3.2 ms |
+| zlib level 9 | 16,355 | 3.9 ms |
+| GNU `gzip -6 -n` | 16,350 | |
+
+The two builds ran in turn, dev first; so `kera-gzip` compresses at about 11 MB a second of CPU time, in about one and a half times zlib's time at the same level, and the O3 build was no faster than the machine's noise.
+Over 385 files, 17,463,511 bytes of source, executables and random bytes, it wrote 6,965,632 bytes against GNU gzip's 6,973,310.
