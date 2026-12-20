@@ -1,7 +1,7 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::{Connect, Connection, DbError, DbTarget, ErrorKind, Executed, Fetch, Row, StatementEvent, StatementKind, StatementObserver, Value};
+use crate::{Connect, Connection, DbError, DbTarget, ErrorKind, Executed, Fetch, NamedDatabase, NamedParams, NamedTransaction, Row, StatementEvent, StatementKind, StatementObserver, Value};
 
 /// How many connections a pool keeps, and how long a caller waits for one.
 #[derive(Clone, Debug)]
@@ -214,6 +214,11 @@ impl Database {
         self.connection()?.execute_many(sql, batch)
     }
 
+    /// This pool for SQL with `:name` placeholders, as Spring's `NamedParameterJdbcTemplate` wraps a `JdbcTemplate`.
+    pub fn named(&self) -> NamedDatabase {
+        NamedDatabase::new(self.clone())
+    }
+
     /// Runs `work` in a transaction on one connection: COMMIT if it returns `Ok`, ROLLBACK if it returns `Err`.
     ///
     /// The error type is the caller's, so a handler can return its own errors from inside, as long as a `DbError`
@@ -281,35 +286,68 @@ impl PooledConnection {
         }
     }
 
-    pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Executed, DbError> {
+    /// Runs `sql` and reports it to the observer as `written`, which differs when the application wrote `:name`s.
+    fn run_execute(&mut self, written: &str, sql: &str, params: &[Value]) -> Result<Executed, DbError> {
         let started = Instant::now();
         let result = self.inner().execute(sql, params);
         match &result {
-            Ok(executed) => self.report(sql, StatementKind::Execute, Some(executed.rows_affected), None, started.elapsed()),
-            Err(error) => self.report(sql, StatementKind::Execute, None, Some(error), started.elapsed()),
+            Ok(executed) => self.report(written, StatementKind::Execute, Some(executed.rows_affected), None, started.elapsed()),
+            Err(error) => self.report(written, StatementKind::Execute, None, Some(error), started.elapsed()),
         }
         self.check(result)
     }
 
-    pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
+    fn run_query(&mut self, written: &str, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
         let started = Instant::now();
         let result = self.inner().query(sql, params);
         match &result {
-            Ok(rows) => self.report(sql, StatementKind::Query, Some(rows.len() as u64), None, started.elapsed()),
-            Err(error) => self.report(sql, StatementKind::Query, None, Some(error), started.elapsed()),
+            Ok(rows) => self.report(written, StatementKind::Query, Some(rows.len() as u64), None, started.elapsed()),
+            Err(error) => self.report(written, StatementKind::Query, None, Some(error), started.elapsed()),
         }
         self.check(result)
+    }
+
+    fn run_insert(&mut self, written: &str, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
+        let started = Instant::now();
+        let result = self.inner().insert(sql, params, key);
+        match &result {
+            Ok(_) => self.report(written, StatementKind::Execute, Some(1), None, started.elapsed()),
+            Err(error) => self.report(written, StatementKind::Execute, None, Some(error), started.elapsed()),
+        }
+        self.check(result)
+    }
+
+    fn run_query_each(&mut self, written: &str, sql: &str, params: &[Value], fetch: Fetch, each: &mut dyn FnMut(&Row) -> Result<(), DbError>) -> Result<u64, DbError> {
+        let started = Instant::now();
+        let result = self.inner().query_each(sql, params, fetch, each);
+        match &result {
+            Ok(rows) => self.report(written, StatementKind::Query, Some(*rows), None, started.elapsed()),
+            Err(error) => self.report(written, StatementKind::Query, None, Some(error), started.elapsed()),
+        }
+        self.check(result)
+    }
+
+    fn run_execute_many(&mut self, written: &str, sql: &str, batch: &[Vec<Value>]) -> Result<u64, DbError> {
+        let started = Instant::now();
+        let result = self.inner().execute_many(sql, batch);
+        match &result {
+            Ok(rows) => self.report(written, StatementKind::Execute, Some(*rows), None, started.elapsed()),
+            Err(error) => self.report(written, StatementKind::Execute, None, Some(error), started.elapsed()),
+        }
+        self.check(result)
+    }
+
+    pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Executed, DbError> {
+        self.run_execute(sql, sql, params)
+    }
+
+    pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
+        self.run_query(sql, sql, params)
     }
 
     /// Runs one INSERT and returns the key that the database generated for the column `key`.
     pub fn insert(&mut self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
-        let started = Instant::now();
-        let result = self.inner().insert(sql, params, key);
-        match &result {
-            Ok(_) => self.report(sql, StatementKind::Execute, Some(1), None, started.elapsed()),
-            Err(error) => self.report(sql, StatementKind::Execute, None, Some(error), started.elapsed()),
-        }
-        self.check(result)
+        self.run_insert(sql, sql, params, key)
     }
 
     /// Hands each row to `each` as it arrives, keeping none, as the connection's options say; returns the count.
@@ -325,41 +363,81 @@ impl PooledConnection {
     where
         F: FnMut(&Row) -> Result<(), DbError>,
     {
-        let started = Instant::now();
-        let result = self.inner().query_each(sql, params, fetch, &mut each);
-        match &result {
-            Ok(rows) => self.report(sql, StatementKind::Query, Some(*rows), None, started.elapsed()),
-            Err(error) => self.report(sql, StatementKind::Query, None, Some(error), started.elapsed()),
-        }
-        self.check(result)
+        self.run_query_each(sql, sql, params, fetch, &mut each)
     }
 
     /// Runs one statement for each list of parameters in `batch`; returns the rows changed in all.
     pub fn execute_many(&mut self, sql: &str, batch: &[Vec<Value>]) -> Result<u64, DbError> {
-        let started = Instant::now();
-        let result = self.inner().execute_many(sql, batch);
-        match &result {
-            Ok(rows) => self.report(sql, StatementKind::Execute, Some(*rows), None, started.elapsed()),
-            Err(error) => self.report(sql, StatementKind::Execute, None, Some(error), started.elapsed()),
-        }
-        self.check(result)
+        self.run_execute_many(sql, sql, batch)
     }
 
     pub fn query_one(&mut self, sql: &str, params: &[Value]) -> Result<Option<Row>, DbError> {
-        let mut rows = self.query(sql, params)?;
-        if rows.is_empty() { Ok(None) } else { Ok(Some(rows.swap_remove(0))) }
+        first(self.query(sql, params)?)
     }
 
-    pub fn query_map<T, F>(&mut self, sql: &str, params: &[Value], mut map: F) -> Result<Vec<T>, DbError>
+    pub fn query_map<T, F>(&mut self, sql: &str, params: &[Value], map: F) -> Result<Vec<T>, DbError>
     where
         F: FnMut(&Row) -> Result<T, DbError>,
     {
-        let rows = self.query(sql, params)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            out.push(map(row)?);
+        map_rows(self.query(sql, params)?, map)
+    }
+
+    /// `execute` with `:name` placeholders. An observer sees the SQL as written, with its names.
+    pub(crate) fn execute_named(&mut self, sql: &str, params: &NamedParams) -> Result<Executed, DbError> {
+        let (positional, values) = params.expand(sql)?;
+        self.run_execute(sql, &positional, &values)
+    }
+
+    /// `query` with `:name` placeholders. An observer sees the SQL as written, with its names.
+    pub(crate) fn query_named(&mut self, sql: &str, params: &NamedParams) -> Result<Vec<Row>, DbError> {
+        let (positional, values) = params.expand(sql)?;
+        self.run_query(sql, &positional, &values)
+    }
+
+    pub(crate) fn query_one_named(&mut self, sql: &str, params: &NamedParams) -> Result<Option<Row>, DbError> {
+        first(self.query_named(sql, params)?)
+    }
+
+    pub(crate) fn query_map_named<T, F>(&mut self, sql: &str, params: &NamedParams, map: F) -> Result<Vec<T>, DbError>
+    where
+        F: FnMut(&Row) -> Result<T, DbError>,
+    {
+        map_rows(self.query_named(sql, params)?, map)
+    }
+
+    /// `insert` with `:name` placeholders.
+    pub(crate) fn insert_named(&mut self, sql: &str, params: &NamedParams, key: &str) -> Result<i64, DbError> {
+        let (positional, values) = params.expand(sql)?;
+        self.run_insert(sql, &positional, &values, key)
+    }
+
+    /// `query_each` with `:name` placeholders.
+    pub(crate) fn query_each_named<F>(&mut self, sql: &str, params: &NamedParams, mut each: F) -> Result<u64, DbError>
+    where
+        F: FnMut(&Row) -> Result<(), DbError>,
+    {
+        let (positional, values) = params.expand(sql)?;
+        self.run_query_each(sql, &positional, &values, Fetch::Configured, &mut each)
+    }
+
+    /// `execute_many` with `:name` placeholders, one `NamedParams` for each run.
+    /// Every element has to make the same SQL, so a list bound in one has the same length in all.
+    pub(crate) fn execute_many_named(&mut self, sql: &str, batch: &[NamedParams]) -> Result<u64, DbError> {
+        let mut positional = String::new();
+        let mut rows = Vec::with_capacity(batch.len());
+        for (i, params) in batch.iter().enumerate() {
+            let (expanded, values) = params.expand(sql)?;
+            if i == 0 {
+                positional = expanded;
+            } else if expanded != positional {
+                return Err(DbError::statement("the lists bound in a batch differ in length, so its statements differ"));
+            }
+            rows.push(values);
         }
-        Ok(out)
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        self.run_execute_many(sql, &positional, &rows)
     }
 
     pub fn execute_batch(&mut self, sql: &str) -> Result<(), DbError> {
@@ -371,6 +449,21 @@ impl PooledConnection {
         }
         self.check(result)
     }
+}
+
+fn first(mut rows: Vec<Row>) -> Result<Option<Row>, DbError> {
+    if rows.is_empty() { Ok(None) } else { Ok(Some(rows.swap_remove(0))) }
+}
+
+fn map_rows<T, F>(rows: Vec<Row>, mut map: F) -> Result<Vec<T>, DbError>
+where
+    F: FnMut(&Row) -> Result<T, DbError>,
+{
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push(map(row)?);
+    }
+    Ok(out)
 }
 
 impl Drop for PooledConnection {
@@ -434,5 +527,10 @@ impl Transaction<'_> {
         F: FnMut(&Row) -> Result<T, DbError>,
     {
         self.connection.query_map(sql, params, map)
+    }
+
+    /// This transaction's statements with `:name` placeholders, beside its `?` ones.
+    pub fn named(&mut self) -> NamedTransaction<'_> {
+        NamedTransaction::new(&mut *self.connection)
     }
 }

@@ -185,6 +185,23 @@ db.execute_many("INSERT INTO todo (title) VALUES (?)", &rows)?;
 
 A driver can also be used alone, as `SqliteOptions::file("todo.db").pool(10)` or `PostgresOptions::from_url(&url)?.pool(10)`.
 
+`db.named()` is a `NamedDatabase`, which takes `:name` placeholders, as Spring's `NamedParameterJdbcTemplate` does, and `list` binds a list for `IN`:
+
+```rust
+use keratine_db::{list, named_params};
+
+let named = db.named();
+named.execute("UPDATE todo SET done = :done WHERE id = :id", named_params! { id: 7, done: true })?;
+let titles = named.query_map(
+    "SELECT title FROM todo WHERE done = :done AND id IN (:ids)",
+    named_params! { done: false, ids: list(vec![1, 2, 3]) },
+    |row| row.get::<String>("title"),
+)?;
+named.transaction(|tx| tx.insert("INSERT INTO todo (title) VALUES (:title)", named_params! { title: "tea" }, "id"))?;
+```
+
+Inside `db.transaction`, `tx.named()` takes `:name`s beside the `?` statements of the same transaction.
+
 ## Templates
 
 A template is a file in `templates/` with typed parameters, and the build turns it into a Rust function:

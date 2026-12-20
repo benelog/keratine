@@ -147,6 +147,36 @@ libpq would have brought OpenSSL and Kerberos, global state that Rattle's FFI co
 - A NUL in SQL, a statement's name or a startup parameter is refused before anything is sent, since the protocol's C strings would end there and the rest would be read as the message's next fields.
 - The message reader is dialect code; like MySQL's, it is the candidate for `.rt` contracts that say it never reads past a message.
 
+## Named parameters
+
+`NamedDatabase`, from `db.named()`, takes SQL with `:name` placeholders and a `NamedParams`, as Spring's `NamedParameterJdbcTemplate` takes a map, and `named_params! { id: 7, done: true }` builds one.
+It has `Database`'s methods under the same names, `execute`, `query`, `query_one`, `query_map`, `insert`, `query_each`, `execute_many` and `transaction`, and `NamedTransaction` has `Transaction`'s.
+`keratine-db` turns the SQL into the `?` form before a driver sees it, so `Connection` is unchanged and every driver has named parameters with no code of its own.
+SQLite could bind `:name` itself, but MySQL and PostgreSQL bind by position, and one form keeps the three alike; the PostgreSQL driver then numbers the `?`s as `$1`, `$2`, … as it does for any SQL.
+
+- **A type of its own, as in Spring.**
+  A `_named` twin of each method on `Database`, `PooledConnection` and `Transaction` was rejected: it doubled every type's methods, and each method that `Database` gains would need its twin in three places.
+  `NamedDatabase` is a clone of the `Database`, so it shares the pool and the observer, and costs what cloning a `Database` costs.
+  `Transaction::named` gives a `NamedTransaction` over the same connection, so one transaction can run both forms, as Spring's `NamedParameterJdbcTemplate` and `JdbcTemplate` share a transaction.
+  The expansion and the reporting stay in `PooledConnection`, in methods private to the crate, so a named statement is timed and observed as any other is.
+- **The parser follows Spring's.**
+  A name is a `:` followed by an ASCII letter or `_`, then letters, digits and `_`; nothing inside `'...'`, `"..."`, `` `...` `` or a `--` or `/* */` comment is one, and `::` stays, as PostgreSQL's cast.
+  A `\` escapes no quote, which is right for SQLite and standard SQL but not for MySQL's default mode, so `'it\'s :x'` is misread there; a doubled quote, `'it''s'`, works in both.
+  MySQL's `#` comments are not skipped either, as Spring doesn't, since `#` means nothing in SQLite.
+- **Mistakes fail before anything runs.**
+  A name with no value, a `?` beside names, and an empty list each return a `DbError` of kind `Statement`, and no statement is sent or observed.
+  `IN ()` is not SQL, and expanding an empty list to `NULL` was rejected, since `x NOT IN (NULL)` matches no row where the caller meant every row.
+  A value that the SQL doesn't name is ignored, as Spring ignores it, so one `NamedParams` can serve several statements.
+- **A list is one `?` per element.**
+  `list(ids)` makes `IN (:ids)` into `IN (?, ?, ?)`; a `Value` gained no list variant, since a list is only a way to write the SQL and never a column's value.
+  Each length is another SQL text, so the MySQL driver's statement cache keeps one statement per length used.
+  `execute_many_named` takes one `NamedParams` for each run and refuses a batch whose lists differ in length, since its runs would then be different statements.
+- **Observers see the SQL as written.**
+  A statement's span shows its `:name`s, so the same query with lists of different lengths is one statement in a viewer, and the names say more than `?`s do.
+- **Names are found by a scan of a `Vec`.**
+  A statement has a few parameters, so a map would cost more than it saves, and the application, not a client, picks the names.
+  The SQL is parsed again at each call, which is linear in its length; Spring keeps an LRU cache of parsed SQL, and one can come here if a profile shows the parse.
+
 ## The server
 
 Worker threads wait on every connection at once with `epoll`, and a poller thread accepts connections and closes those whose time is up.
@@ -233,7 +263,7 @@ Each offers an observer trait instead, `RequestObserver` with `App::observe` and
 - **Statements are observed in the pool.**
   `PooledConnection` times each `execute`, `query` and `execute_batch`, so transactions' `BEGIN` and `COMMIT` are spans too.
   Wrapping a driver's `Connection` was rejected, as it would need every driver's options type to name the wrapper; a driver now only says what it connects to, in `Connect::target`.
-  The SQL goes into `db.query.text` with its `?` placeholders; the parameters never leave the process.
+  The SQL goes into `db.query.text` with its `?` or `:name` placeholders; the parameters never leave the process.
 - **The exporter never blocks a request.**
   A span goes into a bounded queue, and a thread of its own sends batches every half second, or at 512 spans, over a new connection each.
   Past 4,096 waiting spans it drops them and counts them, and a collector that isn't running is said once on standard error, not once a batch.

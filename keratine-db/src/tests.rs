@@ -321,3 +321,137 @@ fn rows_come_one_at_a_time_and_batches_add_up() {
     assert_eq!(seen[1], "other_sql Query SELECT - Conversion");
     assert_eq!(seen[2], "other_sql Execute INSERT x 3 -");
 }
+
+fn expanded(sql: &str, params: &NamedParams) -> (String, Vec<Value>) {
+    params.expand(sql).unwrap()
+}
+
+#[test]
+fn names_become_question_marks_in_order() {
+    let params = named_params! { id: 7, title: "tea", done: false };
+    let (sql, values) = expanded("UPDATE todo SET title = :title, done = :done WHERE id = :id", params);
+    assert_eq!(sql, "UPDATE todo SET title = ?, done = ? WHERE id = ?");
+    assert_eq!(values, vec![Value::from("tea"), Value::Int(0), Value::Int(7)]);
+}
+
+#[test]
+fn a_name_used_twice_binds_twice() {
+    let (sql, values) = expanded("SELECT * FROM t WHERE a = :x OR b = :x", named_params! { x: 1 });
+    assert_eq!(sql, "SELECT * FROM t WHERE a = ? OR b = ?");
+    assert_eq!(values, vec![Value::Int(1), Value::Int(1)]);
+}
+
+#[test]
+fn a_list_becomes_one_question_mark_per_element() {
+    let ids: Vec<i64> = vec![3, 5, 8];
+    let (sql, values) = expanded("SELECT * FROM t WHERE id IN (:ids) AND n = :n", named_params! { ids: list(ids), n: 2 });
+    assert_eq!(sql, "SELECT * FROM t WHERE id IN (?, ?, ?) AND n = ?");
+    assert_eq!(values, vec![Value::Int(3), Value::Int(5), Value::Int(8), Value::Int(2)]);
+    let empty: Vec<i64> = Vec::new();
+    let error = named_params! { ids: list(empty) }.expand("SELECT * FROM t WHERE id IN (:ids)").unwrap_err();
+    assert_eq!(error.message(), "the list for the SQL parameter :ids is empty");
+}
+
+#[test]
+fn quotes_comments_and_casts_hold_no_names() {
+    let sql = "SELECT ':a', \"b:c\", `d:e`, 'it''s :f', x::text -- :g\n, /* :h */ :i, a:=1 FROM t";
+    let (out, values) = expanded(sql, named_params! { i: "here" });
+    assert_eq!(out, "SELECT ':a', \"b:c\", `d:e`, 'it''s :f', x::text -- :g\n, /* :h */ ?, a:=1 FROM t");
+    assert_eq!(values, vec![Value::from("here")]);
+}
+
+#[test]
+fn names_end_at_the_first_other_character() {
+    let (sql, values) = expanded("SELECT :a_1+:_b,:c)é:d", named_params! { a_1: 1, _b: 2, c: 3, d: 4 });
+    assert_eq!(sql, "SELECT ?+?,?)é?");
+    assert_eq!(values.len(), 4);
+    let (sql, _) = expanded("SELECT 'é:x' || :y", named_params! { y: 1 });
+    assert_eq!(sql, "SELECT 'é:x' || ?");
+}
+
+#[test]
+fn a_missing_name_or_a_question_mark_fails() {
+    let error = named_params! { a: 1 }.expand("SELECT :a, :b").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Statement);
+    assert_eq!(error.message(), "no value for the SQL parameter :b");
+    assert!(named_params! { a: 1 }.expand("SELECT :a, ?").is_err());
+    assert!(named_params! { a: 1 }.expand("SELECT :a, '?'").is_ok());
+    assert!(named_params!().expand("SELECT 1").is_ok());
+}
+
+#[test]
+fn params_can_be_built_and_replaced() {
+    let mut params = NamedParams::new().add("type", "a").add("n", 1);
+    params.set("n", 2);
+    params.set("tags", list(vec!["x", "y"]));
+    assert_eq!(params.len(), 3);
+    assert_eq!(params.get("n"), Some(&Param::One(Value::Int(2))));
+    assert_eq!(params.get("tags"), Some(&Param::List(vec![Value::from("x"), Value::from("y")])));
+    assert_eq!(params.get("missing"), None);
+}
+
+#[test]
+fn named_statements_run_through_the_pool_and_transactions() {
+    let (db, log, _) = database(1);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let db = db.observed(Watcher { seen: seen.clone() });
+    let named = db.named();
+    named.execute("INSERT :title :done", named_params! { done: true, title: "tea" }).unwrap();
+    let rows = named.query("SELECT :id", named_params! { id: 1 }).unwrap();
+    assert_eq!(rows.len(), 2);
+    let first = named.query_one("SELECT :id", named_params! { id: 1 }).unwrap().unwrap();
+    assert_eq!(first.get::<i64>("id").unwrap(), 1);
+    let titles = named.query_map("SELECT :id", named_params! { id: 1 }, |row: &Row| row.get::<String>("title")).unwrap();
+    assert_eq!(titles, vec!["first".to_string(), "second".to_string()]);
+    // A transaction of `Database` takes both forms.
+    db.transaction(|tx| {
+        tx.execute("DELETE ?", params![9])?;
+        tx.named().execute("INSERT :ids", named_params! { ids: list(vec![4, 5]) })?;
+        tx.named().query_one("SELECT :id", named_params! { id: 1 })?;
+        Ok::<(), DbError>(())
+    })
+    .unwrap();
+    assert!(named.execute("INSERT :missing", named_params!()).is_err());
+    assert_eq!(named.database().target(), &DbTarget::new("other_sql"));
+
+    let log = log.lock().unwrap().clone();
+    assert_eq!(log[0], "INSERT ? ? [tea] [1]");
+    assert_eq!(log[1], "SELECT ?");
+    assert_eq!(log[5..8].to_vec(), vec!["DELETE ? [9]", "INSERT ?, ? [4] [5]", "SELECT ?"]);
+    // The observer sees the SQL as the application wrote it, and nothing for the statement that never ran.
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen[0], "other_sql Execute INSERT :title :done 1 -");
+    assert_eq!(seen[1], "other_sql Query SELECT :id 2 -");
+    assert_eq!(seen[6], "other_sql Execute INSERT :ids 1 -");
+    assert_eq!(seen.len(), 9);
+}
+
+#[test]
+fn insert_query_each_and_execute_many_take_names_too() {
+    let (db, log, _) = database(1);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let db = db.observed(Watcher { seen: seen.clone() });
+    assert_eq!(db.named().insert("INSERT :title", named_params! { title: "tea" }, "id").unwrap(), 7);
+    let mut ids = Vec::new();
+    let count = db.named().query_each("SELECT :id", named_params! { id: 1 }, |row: &Row| {
+        ids.push(row.get::<i64>("id")?);
+        Ok(())
+    });
+    assert_eq!(count.unwrap(), 2);
+    assert_eq!(ids, vec![1, 2]);
+    let batch = vec![named_params! { t: "a", n: 1 }.clone(), named_params! { n: 2, t: "b" }.clone()];
+    assert_eq!(db.named().execute_many("INSERT :t :n", &batch).unwrap(), 2);
+    assert_eq!(db.named().execute_many("INSERT :t", &[]).unwrap(), 0);
+    let uneven = vec![named_params! { ids: list(vec![1]) }.clone(), named_params! { ids: list(vec![1, 2]) }.clone()];
+    assert!(db.named().execute_many("DELETE :ids", &uneven).is_err());
+    let id = db.named().transaction(|tx| tx.insert("INSERT :title", named_params! { title: "x" }, "id")).unwrap();
+    assert_eq!(id, 7);
+
+    let log = log.lock().unwrap().clone();
+    assert_eq!(log, vec!["INSERT ? [tea]", "SELECT ?", "INSERT ? ? [a] [1]", "INSERT ? ? [b] [2]", "BEGIN", "INSERT ? [x]", "COMMIT"]);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen[0], "other_sql Execute INSERT :title 1 -");
+    assert_eq!(seen[1], "other_sql Query SELECT :id 2 -");
+    assert_eq!(seen[2], "other_sql Execute INSERT :t :n 2 -");
+    assert_eq!(seen.len(), 6);
+}

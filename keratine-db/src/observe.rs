@@ -35,7 +35,8 @@ pub enum StatementKind {
 /// One statement that ran, as a `StatementObserver` sees it once it has finished.
 pub struct StatementEvent<'a> {
     pub target: &'a DbTarget,
-    /// The SQL as the application wrote it, with `?` for each parameter; the parameters themselves are not here.
+    /// The SQL as the application wrote it, with `?` or `:name` for each parameter; the parameters themselves are not here.
+    /// A `NamedDatabase`'s SQL is shown with its names, so a list's length doesn't make it another statement.
     pub sql: &'a str,
     pub kind: StatementKind,
     /// The rows that a query returned, or that an execute changed.
