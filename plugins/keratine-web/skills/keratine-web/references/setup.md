@@ -95,6 +95,7 @@ A crate is used in code by the name after the colon.
 | The SQLite driver | `@keratine//keratine-sqlite:keratine_sqlite`, and the next section |
 | An HTTP client, for `http` and `https` | `@keratine//keratine-client:keratine_client` |
 | Tracing with OpenTelemetry | `@keratine//keratine-otel:keratine_otel`, `@keratine//kera-otlp:kera_otlp` |
+| Responses sent as gzip, where no proxy compresses | `@keratine//keratine-gzip:keratine_gzip` |
 | JSON types named directly (`kera_json::Json`) | `@keratine//kera-json:kera_json`; `keratine` passes `Json`, `ToJson`, `FromJson` and `JsonError` on, so a handler needs no more |
 | Logging | `@keratine//kera-log:kera_log` |
 | Templates | `@keratine//kera-template:kera_template`, and `template_sources` (see [observability-and-pages.md](observability-and-pages.md)) |
@@ -160,7 +161,7 @@ bazel test //...              # every rattle_test
 - The first build in a project proves Rattle's standard library in the project's own output base, about a quarter of an hour on 8 cores. Later builds reuse it.
 - Do not start a build while files are still being written: a `mod` whose file does not exist yet fails the build.
 - The executable is `bazel-bin/app`, an x86-64 Linux binary. Rattle's library cannot start a process, and there is no cross-compilation, so the machine that runs it is x86-64 Linux with AVX2 too.
-- The server listens on plain HTTP. In production a proxy in front terminates TLS, compresses, and buffers large uploads.
+- The server listens on plain HTTP. In production a proxy in front terminates TLS, compresses, and buffers large uploads. Where the one in front doesn't compress, as Cloud Run's doesn't, `app.after(keratine_gzip::filter)` does (see [web.md](web.md#compression)).
 - Arguments and the environment are read with `std::env::args()` and `std::env::var(...)`, as `example-todo` does for `--port`, `--db` and `DATABASE_URL`.
 
 ## Rust habits that break in Rattle

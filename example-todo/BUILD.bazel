@@ -26,6 +26,7 @@ rattle_binary(
         "//kera-template:kera_template",
         "//keratine-core:keratine",
         "//keratine-db:keratine_db",
+        "//keratine-gzip:keratine_gzip",
         "//keratine-mysql:keratine_mysql",
         "//keratine-otel:keratine_otel",
         "//keratine-postgres:keratine_postgres",

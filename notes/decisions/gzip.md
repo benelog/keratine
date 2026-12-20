@@ -46,8 +46,10 @@ The tests' inflater was written to check this crate's output, reads a bit at a t
 
 There is one setting, zlib's level 6, and no `Level` parameter.
 On `htmx.min.js`, zlib's level 1 gives 19,259 bytes in 1.2 ms and its level 9 16,355 bytes in 3.9 ms, so a faster level would cost about a fifth more bytes for a third of the time, and a better one would save 0.2%.
-A filter that compresses each response is where a fast level would pay, and #53 can measure whether 5 ms for 50 KB matters there; a level would then be a struct of the four settings above, and the fastest levels would also need zlib's `deflate_fast`, which inserts fewer positions into the chains and doesn't match lazily.
-Rejected for now, since nothing yet calls `gzip` per request: a `Level` that the code has no caller for.
+A filter that compresses each response is where a fast level would pay, and a level would be a struct of the four settings above; the fastest levels would also need zlib's `deflate_fast`, which inserts fewer positions into the chains and doesn't match lazily.
+`keratine-gzip`'s filter (#53) now calls `gzip` per response, and on `example-todo`'s page with a thousand todos it took 2.3 ms of CPU time, twice the rest of the request, where zlib's level 6 takes 1.2 ms and its level 1 0.6 ms for 2.7% more bytes; on the same JSON, level 1 wrote 9% more (`notes/load.md`, "gzip filter: keratine-gzip").
+So a fast level is worth an issue, but the speed-ups below come first: they would bring level 6 toward zlib's own time at no cost in bytes, and a fast level on a matcher twice as slow as zlib's would take about the time of zlib's level 6.
+Until then there is still no `Level`, which only the filter would call and which it doesn't need to work.
 
 ### Later speed-ups
 

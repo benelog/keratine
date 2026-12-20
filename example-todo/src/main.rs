@@ -147,6 +147,8 @@ fn main() {
         }
     };
     let mut app = routes::build(repository);
+    // Nothing in front of it compresses when it runs alone, as on a developer's machine or on Cloud Run.
+    app.after(keratine_gzip::filter);
     app.logger(root.clone());
     app.log_requests();
     if let Some(otel) = &otel {

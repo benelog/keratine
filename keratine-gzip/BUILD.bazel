@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# A filter that sends a Keratine application's responses as gzip, where no proxy in front compresses them, as on
+# Cloud Run: `app.after(keratine_gzip::filter)`. It is the one crate that knows both keratine-core and kera-gzip, so a
+# program behind a proxy builds neither into its web tier.
+rattle_library(
+    name = "keratine_gzip",
+    test_deps = ["//keratine-test:keratine_test"],
+    deps = [
+        "//kera-gzip:kera_gzip",
+        "//keratine-core:keratine",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "keratine_gzip_test",
+    size = "small",
+    crate = ":keratine_gzip",
+)

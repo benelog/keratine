@@ -22,7 +22,8 @@ None of them returns a `Result`: every input compresses, and none panics.
 The same input always gives the same bytes, so a compressed file can be cached or compared by its bytes.
 
 ```rust
-// A response body, as a filter would send it with `Content-Encoding: gzip`.
+// A response body, as a filter would send it with `Content-Encoding: gzip`; in a Keratine application,
+// keratine-gzip's filter does this for every response that gains from it.
 let packed = kera_gzip::gzip(body.as_bytes());
 
 // A body for `Content-Encoding: deflate` is zlib's format (RFC 1950), not raw DEFLATE: it needs a 2-byte header

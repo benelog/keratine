@@ -7,9 +7,9 @@ description: >-
   actix-web, sqlx or serde does not compile: read this skill before answering, even a one-line question or a pasted
   build error.
   Use it whenever a request names Keratine, or contains @keratine//, keratine-core, keratine_db, keratine_sqlite,
-  keratine_mysql, keratine_postgres, keratine_test, keratine_client, keratine_otel or example-todo, and for any task
+  keratine_mysql, keratine_postgres, keratine_test, keratine_client, keratine_otel, keratine_gzip or example-todo, and for any task
   in such a project: Bazel setup, routes, handlers, filters, errors, cookies, JSON bodies, SQL with params! or
-  named_params!, transactions, TestClient, calling another service over HTTP, tracing and logging.
+  named_params!, transactions, TestClient, calling another service over HTTP, tracing, logging and gzip.
   For the kera-* crates without the framework, use the keratine-foundation skill.
   Not for Rust web frameworks, or keratin the protein.
 license: MIT
@@ -221,7 +221,7 @@ The keratine-foundation skill has the rest of `kera_json`.
 - The server writes `Content-Length`, `Date` and `Connection` itself and drops a handler's. A header whose name is not a token, or whose line holds a CR, an LF or a NUL, is left out, so a value from input cannot add a header.
 - A `Cookie` starts as `Path=/; HttpOnly; SameSite=Lax`. `expire_cookie(name)` tells the client to drop one.
 - A request's body is read whole before the handler runs, up to `ServerConfig::max_body_bytes` (10 MiB by default, 413 beyond), and a response's body is held in memory. There is no streaming either way.
-- The server speaks HTTP/1.1 over plain TCP. TLS, compression and large uploads from many clients belong to a proxy in front.
+- The server speaks HTTP/1.1 over plain TCP. TLS and large uploads from many clients belong to a proxy in front. Compression does too, or, where nothing in front compresses (Cloud Run, a server facing its clients), `app.after(keratine_gzip::filter)` from `@keratine//keratine-gzip:keratine_gzip`.
 - Core has no static files, sessions, multipart forms, CORS or WebSocket. Each is application code over `Request` and `Response`, or a proxy's job; do not invent a method for one.
 - Statuses are `Status` constants (`Status::CREATED`), or `Status(418)` for one without a constant.
 - Register everything before `start`: it takes the `App` by value, and nothing changes after.
@@ -322,7 +322,7 @@ Rattle's Rust dialect differs from Rust in places that matter; [references/setup
 | Task | Read |
 |---|---|
 | Labels for every crate, SQLite's extra steps, running and shipping the binary, Rust habits that break in Rattle | [references/setup.md](references/setup.md) |
-| Routing, `Request`, `Response`, errors, filters, cookies, the server's limits and timeouts, observers | [references/web.md](references/web.md) |
+| Routing, `Request`, `Response`, errors, filters, cookies, the server's limits and timeouts, observers, gzip with `keratine_gzip` | [references/web.md](references/web.md) |
 | Drivers and URLs, parameters, rows, transactions, large results, batches, pools, errors | [references/database.md](references/database.md) |
 | `TestClient`, a handler alone, a database in tests, the test's `BUILD.bazel` | [references/testing.md](references/testing.md) |
 | Calling another service: `keratine_client` over HTTP and HTTPS | [references/client.md](references/client.md) |

@@ -8,7 +8,7 @@ A file is meant to be read whole, so one that grows past about 300 lines is spli
 
 - `decisions/drivers.md`, the database drivers: "SQLite through C, MySQL in Rattle", "MySQL details", "One URL picks the database", "Large results and batches", "PostgreSQL in Rattle", "Named parameters", "Times in `example-todo`".
 - `decisions/keratine-db.md`, `keratine-db`: "keratine-db as a whole (#27)".
-- `decisions/server.md`, the server, its observers and logging: "The server", "Observers, and OpenTelemetry in a crate of its own", "Logging: `kera-log`, a logger passed as a value".
+- `decisions/server.md`, the server, its observers and logging: "The server", "Observers, and OpenTelemetry in a crate of its own", "Compression where no proxy compresses: `keratine-gzip` (#53)", "Logging: `kera-log`, a logger passed as a value".
 - `decisions/client.md`, the HTTP client: "An HTTP client: `keratine-client`".
 - `decisions/template.md`, templates: "Templates: `kera-template`".
 - `decisions/proofs.md`, what is proved: "What is proved about HTTP", "What is proved about MySQL", "What is proved about JSON", "What is proved about HPACK", "What is proved about HTTP/2 frames".

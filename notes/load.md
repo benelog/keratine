@@ -195,3 +195,28 @@ zlib 1.3.1 was timed through Python's `zlib.compress`, the fastest of 20 calls i
 
 The two builds ran in turn, dev first; so `kera-gzip` compresses at about 11 MB a second of CPU time, in about one and a half times zlib's time at the same level, and the O3 build was no faster than the machine's noise.
 Over 385 files, 17,463,511 bytes of source, executables and random bytes, it wrote 6,965,632 bytes against GNU gzip's 6,973,310.
+
+## gzip filter: keratine-gzip
+
+Measured on 20 December 2026 for #53, on the same machine, shared with other builds and proofs: the load average was 38 to 42.
+The bodies are `example-todo`'s, with the filter on, fetched without `Accept-Encoding` after adding todos through the API: its page and `GET /api/todos` with 3, 100 and 1,000 todos, each title about 60 characters.
+`kera-gzip` was timed with `bazel-bin/kera-gzip/check/check` (a dev build, as the example is), three runs, and zlib 1.3.1 as in the section above; every file that `check` wrote went back through `gunzip -c` to the bytes it came from.
+
+| Body | Bytes | `kera-gzip` | Its CPU time | zlib level 6 | zlib level 1 |
+|---|---|---|---|---|---|
+| Page, 3 todos | 4,360 | 1,821 | 0.25 to 0.28 ms | 1,822 in 0.07 ms | 1,919 in 0.05 ms |
+| Page, 100 todos | 19,002 | 2,238 | 0.48 to 0.53 ms | 2,238 in 0.23 ms | 2,359 in 0.11 ms |
+| Page, 1,000 todos | 155,803 | 5,245 | 2.28 to 2.51 ms | 5,245 in 1.23 ms | 5,385 in 0.61 ms |
+| JSON, 100 todos | 11,826 | 1,006 | 0.27 to 0.32 ms | 1,006 in 0.11 ms | 1,042 in 0.06 ms |
+| JSON, 1,000 todos | 121,628 | 9,496 | 3.49 to 4.46 ms | 9,498 in 1.44 ms | 10,363 in 0.53 ms |
+
+Through the server, `GET /` with a thousand todos was sent by a Python client on kept-alive connections, alternating runs without and with `Accept-Encoding: gzip`, and the request log gave the server's time for each request, the filter's included.
+
+| Client | Without gzip | With gzip |
+|---|---|---|
+| 1 connection, 200 requests, three runs | 251 to 370/s; server's p50 0.85 to 1.36 ms | 107 to 180/s; server's p50 3.08 to 4.14 ms |
+| 8 connections, 100 requests each, three runs | 506 to 1,377/s; server's p50 0.88 to 1.52 ms | 477 to 500/s; server's p50 4.51 to 9.25 ms |
+
+Every one of the 7,200 requests returned 200.
+So one connection's request takes about 2.3 ms more with gzip, which is the compression's CPU time, and sends 5 KB in place of 156 KB; over loopback the bytes cost nothing, so the table shows only the cost, and over a network to a browser the 150 KB saved weigh more than 2 ms on any link slower than about 500 Mbit/s.
+`kera-gzip` writes zlib's bytes within two, in about twice zlib's time at the same level on these bodies, and three to four times on a body of a few kilobytes, where a cost of about 0.2 ms a call, whatever the size, outweighs the matching; the times above put it there, and no profile has said yet where it goes.

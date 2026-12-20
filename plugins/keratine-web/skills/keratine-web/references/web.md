@@ -2,7 +2,7 @@
 
 Everything here is in the crate `keratine`, whose label is `@keratine//keratine-core:keratine`.
 
-Contents: [Routing](#routing), [Handlers and state](#handlers-and-state), [Request](#request), [Response](#response), [Errors](#errors), [Filters](#filters), [Cookies and a login](#cookies-and-a-login), [The server](#the-server), [Observers](#observers), [What core leaves out](#what-core-leaves-out).
+Contents: [Routing](#routing), [Handlers and state](#handlers-and-state), [Request](#request), [Response](#response), [Errors](#errors), [Filters](#filters), [Cookies and a login](#cookies-and-a-login), [The server](#the-server), [Observers](#observers), [Compression](#compression), [What core leaves out](#what-core-leaves-out).
 
 ## Routing
 
@@ -323,13 +323,32 @@ app.observe(Slow);
 `started` and `finished` come on the thread that runs the request, with nothing else on it in between.
 An observer must not panic.
 
+## Compression
+
+Behind nginx or Caddy the proxy compresses.
+Where nothing in front does, as on Cloud Run, whose front end passes on what the container answers, `keratine-gzip` sends responses as gzip:
+
+```rust
+// BUILD.bazel: deps += "@keratine//keratine-gzip:keratine_gzip"
+let mut app = routes::build(repository);
+app.after(keratine_gzip::filter);                 // last, after the filters that set headers or change a body
+```
+
+- A response goes out as gzip when the request's `Accept-Encoding` takes gzip (not `gzip;q=0`; `x-gzip` and `*` count), it has no `Content-Encoding`, its status is not 1xx, 204, 206 or 304, its body has at least `keratine_gzip::MIN_SIZE` (512) bytes, its `Content-Type` is `text/*`, JSON, JavaScript, XML, XHTML, a web manifest or SVG, and the gzip is smaller.
+- Every response gets `Vary: Accept-Encoding`, added beside any other `Vary` (such as `Cookie`) unless one already names it.
+- A response with `Content-Encoding` is sent as it is, so a handler that compressed ahead, such as one serving static files packed once at startup with `kera_gzip::gzip`, sets `Content-Encoding: gzip` itself, checking `keratine_gzip::accepts_gzip(req)` and `keratine_gzip::compressible(content_type)` first.
+- A HEAD is compressed as its GET, so its `Content-Length` is the compressed one. A strong `ETag` goes out weak (`W/"x"`) on a compressed response; a handler that answers `If-None-Match` compares weakly.
+- There are no settings and no level. A page of 4 KB takes about 0.25 ms of CPU time, and one of 156 KB about 2.3 ms.
+- Responses that the server writes before a request is whole (400, 408, 413, 431, 501) pass no filter, so they are never compressed.
+
 ## What core leaves out
 
 None of these has a method in `keratine`, so do not write one from memory of another framework.
 
 | Wanted | What to do |
 |---|---|
-| TLS on the server, HTTP/2, compression | A proxy in front (nginx, Caddy, a load balancer) |
+| TLS on the server, HTTP/2 | A proxy in front (nginx, Caddy, a load balancer) |
+| Compression | A proxy in front, or `app.after(keratine_gzip::filter)` where none compresses (see [Compression](#compression)) |
 | Static files | The proxy, or a `/static/*` route that reads the file with `std::fs` and answers `Response::bytes(content_type, bytes)`; refuse a path with `..` |
 | Sessions, CSRF tokens | Application code over `Cookie` and a store |
 | Multipart forms, file uploads | Not parsed. Take the file as the request's body (`req.body()`), up to `max_body_bytes` |
