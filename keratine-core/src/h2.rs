@@ -4,10 +4,13 @@
 //! the same way, and its bytes go through its secure layer (`secure.rs`) both ways.
 //!
 //! The connection is shared, as an `Arc<H2Conn>`, between the thread that reads it and the workers that run its
-//! requests: its socket and its protocol state sit behind one lock, held only to read, to answer, and to write what
-//! the socket takes at once. Nothing here blocks on the socket. Bytes that the socket doesn't take wait in the
-//! connection, which is then armed for writing as well as reading, and `write_timeout` closes a connection whose
-//! client stops reading them.
+//! requests: its protocol state sits behind one lock, held to read and to hand an answer to the protocol, which
+//! encodes and frames it, and seals it over TLS, into the bytes that wait for the socket. One worker at a time writes
+//! those outside the lock (#69): a worker that answers while another writes leaves its bytes for that one, which
+//! sends them in its next write, so the answers of a busy connection share their system calls, and a writer that
+//! finds nothing left for it lets go of the writing without taking the lock again. Nothing here blocks on the
+//! socket. Bytes that the socket doesn't take wait in the connection, which is then armed for writing as well as
+//! reading, and `write_timeout` closes a connection whose client stops reading them.
 //!
 //! A read that gives whole requests parks the connection again and puts them in the connection's own queue of jobs;
 //! the connections that have jobs waiting take turns in the server's ring, one job a turn, and the worker that read
@@ -21,8 +24,9 @@
 use std::collections::VecDeque;
 use std::io;
 use std::net::{Shutdown, SocketAddr};
+use std::net::TcpStream;
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -39,6 +43,9 @@ use crate::{Method, Refused, Request, Response, ServerConfig, Status};
 const LINGER_MILLIS: u64 = 1000;
 /// Past this many bytes that the socket hasn't taken, the connection stops reading until it has.
 const HIGH_WATER: usize = 256 * 1024;
+/// The most writes that a worker makes for a connection in a row, others' bytes included, before it leaves the rest
+/// to the worker that the socket's readiness for writing wakes, so that a busy connection doesn't keep one worker.
+const WRITES_IN_A_ROW: usize = 16;
 
 /// One HTTP/2 connection, shared by the thread that reads it and the workers that answer its streams.
 pub(crate) struct H2Conn {
@@ -46,6 +53,10 @@ pub(crate) struct H2Conn {
     /// Whether it came over a secure layer, for `Request::is_secure`.
     is_secure: bool,
     fd: RawFd,
+    /// The socket, which the worker that writes for the connection writes to without its lock.
+    socket: Arc<TcpStream>,
+    /// Who writes outside the lock; the state holds it too.
+    writer: Arc<Writer>,
     /// The server's shard that it is parked in, the one its HTTP/1.1 beginning was (#59).
     shard: usize,
     /// Set once the socket is shut, so that the server's list can let it go without its lock.
@@ -69,12 +80,18 @@ struct State {
     tracked: Option<Tracked>,
     link: Link,
     proto: ServerConnection,
-    /// Bytes that the socket hasn't taken yet.
+    /// Bytes that the socket hasn't taken yet, on the wire's terms, in the order they are to go; while a worker
+    /// writes, those it took out are not here, and come back to the front if the socket doesn't take them all.
     unsent: Vec<u8>,
-    /// Since when the socket has taken none of `unsent`.
+    /// Who writes outside the lock, shared with that worker, which looks at it without the lock; while one does, no
+    /// one else writes, and what is added to `unsent` is its to send.
+    writer: Arc<Writer>,
+    /// Since when the socket has taken none of the bytes waiting for it; it means nothing while none wait.
     stalled_since: Option<Instant>,
     /// The token that the connection is armed under while it is parked.
     token: Option<u64>,
+    /// What it was last armed for, so that an answer arms it again only when that changes.
+    armed_for: Interest,
     is_watched: bool,
     /// The connection has sent its last bytes and shut its side; it reads and drops until the client closes, or this.
     linger_until: Option<Instant>,
@@ -90,6 +107,62 @@ pub(crate) struct Job {
 impl Job {
     pub(crate) fn new(conn: Arc<H2Conn>, event: Event) -> Job {
         Job { conn, event }
+    }
+}
+
+/// No worker writes the connection's bytes outside its lock.
+const IDLE: u8 = 0;
+/// A worker does.
+const WRITING: u8 = 1;
+/// A worker does, and others have left it more bytes since it took its own, or the end of the connection to see to.
+const MORE: u8 = 2;
+
+/// Who writes a connection's bytes outside its lock (#69). The writer reads and changes it without the lock as it
+/// finishes a write; everyone else changes it with the lock held, so a writer that finds `WRITING` still there when
+/// its bytes have gone knows that nothing was left for it, and that it may let go without the lock.
+struct Writer(AtomicU8);
+
+impl Writer {
+    fn is_out(&self) -> bool {
+        self.0.load(Ordering::SeqCst) != IDLE
+    }
+
+    /// With the lock held: becomes the writer if no one is, and gives `true`, or tells the one that is that there is
+    /// more for it.
+    fn claim(&self) -> bool {
+        loop {
+            if self.0.compare_exchange(IDLE, WRITING, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                return true;
+            }
+            if self.tell() {
+                return false;
+            }
+        }
+    }
+
+    /// With the lock held: tells the writer that is out, if one is, that there is more for it.
+    fn tell(&self) -> bool {
+        loop {
+            match self.0.load(Ordering::SeqCst) {
+                IDLE => return false,
+                MORE => return true,
+                _ => {
+                    if self.0.compare_exchange(WRITING, MORE, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Without the lock, by the writer whose bytes have all gone: lets go if no one left it more.
+    fn let_go(&self) -> bool {
+        self.0.compare_exchange(WRITING, IDLE, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+
+    /// With the lock held, by the writer.
+    fn set(&self, to: u8) {
+        self.0.store(to, Ordering::SeqCst);
     }
 }
 
@@ -123,6 +196,8 @@ impl H2Conn {
     ) -> (Arc<H2Conn>, Vec<Event>) {
         let now = Instant::now();
         let fd = link.stream.as_raw_fd();
+        let socket = link.stream.clone();
+        let writer = Arc::new(Writer(AtomicU8::new(IDLE)));
         let is_secure = link.is_secure();
         let mut proto = ServerConnection::new(protocol_config(config), now);
         // Its streams' bodies take their room from the server's budget, shared with every other connection.
@@ -134,8 +209,10 @@ impl H2Conn {
             link,
             proto,
             unsent: Vec::new(),
+            writer: writer.clone(),
             stalled_since: None,
             token: None,
+            armed_for: Interest::Once,
             is_watched,
             linger_until: None,
             is_closed: false,
@@ -146,6 +223,8 @@ impl H2Conn {
             peer: peer.to_string(),
             is_secure,
             fd,
+            socket,
+            writer,
             shard,
             is_closed: AtomicBool::new(state.is_closed),
             state: Mutex::new(state),
@@ -169,11 +248,13 @@ impl H2Conn {
     /// What the connection waits for, as it is parked, and whether it is to be parked at all; `None` once it has
     /// closed. The caller holds the server's table, and arms the event under the token it gives back to `armed`.
     pub(crate) fn interest(&self) -> Option<(Interest, bool)> {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if state.is_closed {
             return None;
         }
-        Some((interest_of(&state), state.is_watched))
+        let interest = interest_of(&state);
+        state.armed_for = interest;
+        Some((interest, state.is_watched))
     }
 
     /// Notes that the connection was armed under `token`, or, with `None`, that it was taken out of the table.
@@ -193,7 +274,10 @@ impl H2Conn {
 }
 
 fn interest_of(state: &State) -> Interest {
-    if state.unsent.len() > HIGH_WATER {
+    // A worker that writes outside the lock arms the connection for writing itself if the socket doesn't take it all.
+    if state.writer.is_out() {
+        Interest::Once
+    } else if state.unsent.len() > HIGH_WATER {
         Interest::OnceWriting
     } else if !state.unsent.is_empty() {
         Interest::OnceBoth
@@ -202,18 +286,25 @@ fn interest_of(state: &State) -> Interest {
     }
 }
 
-/// Closes the connection, after close_notify or an alert if the socket takes it at once.
+/// Closes the connection, after close_notify or an alert if the socket takes it at once. While a worker writes
+/// outside the lock, the layer's last bytes could land in the middle of its own, so the socket is only shut.
 fn close(state: &mut State) {
     state.tracked = None;
     if !state.is_closed {
-        state.link.close();
+        if state.writer.is_out() {
+            let _ = state.link.stream.shutdown(Shutdown::Both);
+        } else {
+            state.link.close();
+        }
         state.is_closed = true;
         state.unsent = Vec::new();
     }
 }
 
-/// Writes what the protocol has to send, as far as the socket takes it without waiting.
-fn flush(state: &mut State, now: Instant) {
+/// Takes what the protocol has to send into the bytes that wait for the socket, sealed by the secure layer if there
+/// is one. It runs under the lock, as the encoding does, so the bytes wait in the order that HPACK encoded the header
+/// blocks and TLS numbered the records, and no writer reorders them, since one at a time sends them from the front.
+fn gather(state: &mut State, now: Instant) {
     if state.is_closed {
         return;
     }
@@ -225,45 +316,142 @@ fn flush(state: &mut State, now: Instant) {
             return;
         }
     };
-    if !output.is_empty() {
-        if state.unsent.is_empty() {
+    if output.is_empty() {
+        return;
+    }
+    if state.unsent.is_empty() {
+        if !state.writer.is_out() {
             state.stalled_since = Some(now);
         }
+        // In cleartext the protocol's own buffer, with no copy.
+        state.unsent = output;
+    } else {
         state.unsent.extend_from_slice(&output);
     }
+    // A writer that is out sends them after its own.
+    state.writer.tell();
+}
+
+/// Writes as much of `bytes` as the socket takes without waiting: how many it took, and whether the connection broke.
+fn write_some(socket: &TcpStream, bytes: &[u8]) -> (usize, bool) {
+    let mut writer = socket;
     let mut sent = 0;
-    while sent < state.unsent.len() {
-        let Some(rest) = state.unsent.get(sent..) else { break };
-        match io::Write::write(&mut state.link.stream, rest) {
-            Ok(0) => {
-                close(state);
-                return;
-            }
+    while sent < bytes.len() {
+        let Some(rest) = bytes.get(sent..) else { break };
+        match io::Write::write(&mut writer, rest) {
+            Ok(0) => return (sent, true),
             Ok(count) => sent += count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-            Err(_) => {
-                close(state);
-                return;
-            }
+            Err(_) => return (sent, true),
         }
     }
+    (sent, false)
+}
+
+/// Notes that the socket took `sent` of the bytes at the front of `unsent`, or closes a connection that broke.
+fn took(state: &mut State, sent: usize, broken: bool, now: Instant) {
+    if broken {
+        close(state);
+        return;
+    }
     if sent > 0 {
-        state.unsent.drain(..sent);
         state.stalled_since = Some(now);
     }
-    if state.unsent.is_empty() {
+    if state.unsent.is_empty() && !state.writer.is_out() {
         state.stalled_since = None;
+    }
+}
+
+/// Whether the protocol has nothing left to do but send its last bytes and shut its side, as `finish_if_done` sees.
+fn is_ending(state: &State) -> bool {
+    state.linger_until.is_none() && (state.proto.failure().is_some() || state.proto.is_finished())
+}
+
+/// Gathers what the protocol has to send and writes it, as far as the socket takes it without waiting, with the lock
+/// held; while a worker writes outside the lock, it only gathers, and that worker sends the bytes after its own.
+fn flush(state: &mut State, now: Instant) {
+    gather(state, now);
+    if state.is_closed || state.writer.is_out() || state.unsent.is_empty() {
+        return;
+    }
+    let (sent, broken) = write_some(&state.link.stream, &state.unsent);
+    state.unsent.drain(..sent.min(state.unsent.len()));
+    took(state, sent, broken, now);
+}
+
+/// With the lock held, after an answer was gathered: takes the bytes that wait, to write them outside the lock, if no
+/// other worker is writing; if one is, it sends them after its own.
+fn take_to_write(state: &mut State) -> Option<Vec<u8>> {
+    if state.is_closed || state.unsent.is_empty() || !state.writer.claim() {
+        return None;
+    }
+    // A connection that ends with these bytes is seen to by its writer, under the lock, once they have gone.
+    if is_ending(state) {
+        state.writer.set(MORE);
+    }
+    Some(std::mem::take(&mut state.unsent))
+}
+
+/// Writes `bytes`, taken out of the connection by `take_to_write`, without its lock, and then what others leave for
+/// this worker meanwhile, up to `WRITES_IN_A_ROW` writes; the lock is taken again only when someone left more, when
+/// the socket didn't take it all, or when the connection broke.
+fn write_out(shared: &Shared, conn: &H2Conn, mut bytes: Vec<u8>, now: Instant) {
+    let writer = &conn.writer;
+    let mut writes = 0;
+    loop {
+        writes += 1;
+        let (sent, broken) = write_some(&conn.socket, &bytes);
+        let is_whole = sent >= bytes.len() && !broken;
+        if is_whole && writer.let_go() {
+            return;
+        }
+        let mut state = conn.state.lock().unwrap();
+        if state.is_closed {
+            writer.set(IDLE);
+            return;
+        }
+        if !is_whole {
+            // What the socket didn't take goes back in front of what was added meanwhile.
+            bytes.drain(..sent.min(bytes.len()));
+            bytes.extend_from_slice(&state.unsent);
+            state.unsent = bytes;
+        }
+        writer.set(IDLE);
+        took(&mut state, sent, broken, now);
+        if !state.is_closed && is_whole && !state.unsent.is_empty() && writes < WRITES_IN_A_ROW {
+            writer.set(if is_ending(&state) { MORE } else { WRITING });
+            bytes = std::mem::take(&mut state.unsent);
+            drop(state);
+            continue;
+        }
+        finish_if_done(&mut state, now);
+        if state.is_closed {
+            conn.is_closed.store(true, Ordering::SeqCst);
+            return;
+        }
+        rearm(shared, conn, &mut state);
+        return;
     }
 }
 
 /// Writes what can be written, and once the protocol has nothing left to do, shuts the server's side and lingers.
 fn settle(state: &mut State, now: Instant) {
     flush(state, now);
+    finish_if_done(state, now);
+}
+
+/// Once the protocol has nothing left to do and every byte has gone, shuts the server's side and lingers; a worker
+/// that writes outside the lock does this when it is done.
+fn finish_if_done(state: &mut State, now: Instant) {
     if state.is_closed || state.linger_until.is_some() || !state.unsent.is_empty() {
         return;
     }
     if state.proto.failure().is_some() || state.proto.is_finished() {
+        // The worker that writes outside the lock takes it again, and sees to it, once its bytes have gone.
+        if state.writer.tell() {
+            return;
+        }
         // Over TLS, close_notify goes after the last frames, and the side is shut once it has gone.
         let last = state.link.closing_bytes();
         if !last.is_empty() {
@@ -281,12 +469,26 @@ fn settle(state: &mut State, now: Instant) {
     }
 }
 
-/// Arms a parked connection again for what it now waits for, as when an answer left bytes for the socket.
-fn rearm(shared: &Shared, conn: &H2Conn, state: &State) {
+/// Arms a parked connection again for what it now waits for, as when an answer left bytes for the socket; one armed
+/// for that already is left as it is.
+fn rearm(shared: &Shared, conn: &H2Conn, state: &mut State) {
     if let Some(token) = state.token {
-        if !state.is_closed {
-            rearm_in(shared, conn.fd, interest_of(state), token);
+        let interest = interest_of(state);
+        if !state.is_closed && level(interest) != level(state.armed_for) {
+            rearm_in(shared, conn.fd, interest, token);
+            state.armed_for = interest;
         }
+    }
+}
+
+/// An interest as a number, to compare two.
+fn level(interest: Interest) -> u8 {
+    match interest {
+        Interest::Always => 0,
+        Interest::Once => 1,
+        Interest::OnceBoth => 2,
+        Interest::OnceWriting => 3,
+        Interest::Paused => 4,
     }
 }
 
@@ -437,12 +639,18 @@ fn answer(shared: &Shared, job: Job) {
         // `Connection: close`, so that its client has had one request served before it goes elsewhere (#62).
         state.proto.go_away_soon();
     }
-    settle(&mut state, now);
+    gather(&mut state, now);
+    if let Some(bytes) = take_to_write(&mut state) {
+        drop(state);
+        write_out(shared, &conn, bytes, now);
+        return;
+    }
+    finish_if_done(&mut state, now);
     if state.is_closed {
         conn.is_closed.store(true, Ordering::SeqCst);
         return;
     }
-    rearm(shared, &conn, &state);
+    rearm(shared, &conn, &mut state);
 }
 
 /// Tells the observers of a request that the server refused, and gives the response that says so.
@@ -556,7 +764,9 @@ pub(crate) fn sweep(shared: &Shared, conns: &[Arc<H2Conn>], now: Instant) {
             continue;
         }
         let lingered = state.linger_until.is_some_and(|until| until <= now);
-        let stalled = state.stalled_since.is_some_and(|since| now.saturating_duration_since(since) >= write_timeout);
+        // Bytes wait, in the connection or in the hands of a worker that writes them.
+        let is_waiting = !state.unsent.is_empty() || state.writer.is_out();
+        let stalled = is_waiting && state.stalled_since.is_some_and(|since| now.saturating_duration_since(since) >= write_timeout);
         if lingered || stalled {
             close(&mut state);
             conn.is_closed.store(true, Ordering::SeqCst);
@@ -569,7 +779,7 @@ pub(crate) fn sweep(shared: &Shared, conns: &[Arc<H2Conn>], now: Instant) {
                 timed_out.push((conn.clone(), events));
             }
             settle(&mut state, now);
-            rearm(shared, conn, &state);
+            rearm(shared, conn, &mut state);
         }
     }
     // Outside each connection's lock, which is never held while the ring's is taken.
@@ -594,7 +804,7 @@ pub(crate) fn go_away_all(shared: &Shared, conns: &[Arc<H2Conn>]) {
             conn.is_closed.store(true, Ordering::SeqCst);
             continue;
         }
-        rearm(shared, conn, &state);
+        rearm(shared, conn, &mut state);
     }
 }
 
@@ -614,7 +824,7 @@ pub(crate) fn go_away_soon_all(shared: &Shared, conns: &[Arc<H2Conn>]) {
             conn.is_closed.store(true, Ordering::SeqCst);
             continue;
         }
-        rearm(shared, conn, &state);
+        rearm(shared, conn, &mut state);
     }
 }
 

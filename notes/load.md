@@ -345,6 +345,41 @@ Before, the request that a worker had just read ran at once and the queued ones 
 The rate on `/health` was 8% lower after, 85,317/s against 94,782/s in the middle runs, which is within the noise above but in all three pairs, and may be the ring's lock taken once more for each request; on `/api/todos` the two are within the noise.
 With one stream on each connection a request never waits for another of its connection's, so the two are the same.
 
+## HTTP/2 answers written outside the connection's lock (#69)
+
+Measured on 21 December 2026 from 05:20 to 05:24, on the 8-core machine of "Release and dev builds of the server (#57)" below, after a reboot, while another session measured its own server: the load average was 14 to 35 through the runs.
+The two programs were `example-todo` built by `bazel build --config=release //example-todo:todo` at `c099fa7` (before) and with #69's change on it (after); the client was `keratine-core/bench:load` built with `--config=release`, the same binary for both, with `/health 5 50 10`: 5 seconds over HTTP/1.1 on 50 kept-alive connections, then 5 over HTTP/2 on 50 connections of 10 streams each.
+Each run started a new server with its defaults on a fresh SQLite file, the server and the client both pinned to processors 0 to 5 (`taskset -c 0-5`), after waiting for a second in which the rest of the machine used under one and a half processors; the builds took turns, before, after, after, before, three rounds.
+The server's processor time for each request is from `/proc/PID/stat`, read as each protocol's load ended.
+
+| Round | Before, HTTP/2 x10 | After, HTTP/2 x10 |
+|---|---|---|
+| 1 | 79,086/s, p99 15.84 ms; 112,435/s, p99 9.69 ms | 120,219/s, p99 9.77 ms; 125,202/s, p99 9.15 ms |
+| 2 | 110,858/s, p99 9.98 ms; 126,447/s, p99 8.66 ms | 140,292/s, p99 7.74 ms; 132,117/s, p99 9.03 ms |
+| 3 | 112,397/s, p99 10.88 ms; 125,474/s, p99 8.93 ms | 141,454/s, p99 7.93 ms; 141,101/s, p99 7.84 ms |
+| Mean | 111,116/s; 31.3 to 32.9 µs of the server's processor a request | 133,398/s; 28.2 to 29.0 µs a request |
+
+Every after answered more than both befores of its round, 20% more on the mean, with the p99 a little shorter, and the server spent 12% less processor time on each HTTP/2 request.
+HTTP/1.1, which the change doesn't touch, was the same in both: a mean of 165,051/s before and 162,548/s after, 19.0 to 21.2 µs a request.
+Every one of the 17.2 million requests got a 200, and no server logged an error.
+
+An earlier set, from 05:01 to 05:04 on the same day, before the reboot, compared the change on `9892b1d` with `9892b1d` the same way at a load average of 37 to 54, while another session's load ran beside it in some runs: over HTTP/2 the runs whose HTTP/1.1 kept above 180,000/s answered 187,734 to 209,519/s before, a mean of 203,801/s, and 221,263 to 229,580/s after, a mean of 225,482/s, with the p99 at 5.47 to 6.14 ms before and 4.96 to 5.15 ms after; the server spent 19.1 to 20.9 µs on each HTTP/2 request before and 15.4 to 17.7 µs after.
+
+Rattle's tracer, as #57 took it, on the server on processors 0 to 3 and the client on 4 and 5, 3 seconds a protocol, with each lock wait charged to the function it sat in ("Answers written outside the connection's lock (#69)" in `decisions/http2-server.md` says how), four traces of each build in turn from 05:25 at a load average of 3 to 35:
+
+| | Before | After |
+|---|---|---|
+| Waits in `answer`, the connection's lock | 600, 2,259, 942 and 824 ms | 3,566, 1,040, 2,646 and 239 ms |
+| Waits in `H2Conn::armed`, the connection's lock | 583, 993, 662 and 633 ms | 146, 95, 118 and 47 ms |
+| Waits for the ring's lock | 16.4, 15.5, 16.6 and 16.1 s | 15.3, 16.9, 14.8 and 16.8 s |
+| All waits | 18.7, 19.8, 19.0 and 18.2 s | 20.1, 18.9, 18.7 and 17.8 s |
+| `answer`'s time a call | 24.6, 30.3, 25.2 and 24.7 µs | 34.3, 23.9, 30.6 and 21.7 µs |
+| Writes to the socket | one an answer | 334,439 for 335,561 answers, and the like |
+| `epoll_ctl` to arm a connection again, both protocols | 731,795 to 749,133 | 372,373 to 411,236 |
+
+Traced, the two answered about the same, 111,854 to 124,186/s over HTTP/2, the probes on the new functions costing what the change saved.
+So the lock waits that the traces see are the ring's, before and after, and the connection's are a fifth or less of them; the gain is the system calls that no longer run under the lock, and the `epoll_ctl` that an answer no longer makes.
+
 ## HTTPS: handshakes and kept-alive requests (#39)
 
 Measured on 20 December 2026 on the same 8-core machine, with `example-todo` built by `bazel build //example-todo:todo` (a dev build, not O3) with its default 32 workers, SQLite in a fresh file, and `--cert` and `--key` for the P-256 certificate that `keratine-tls/README.md` makes.

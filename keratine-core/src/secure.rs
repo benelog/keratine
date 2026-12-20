@@ -8,6 +8,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::sync::Arc;
 
 /// A secure layer for a listener's connections, such as `keratine_tls::Tls`.
 pub trait Secure: Send + Sync {
@@ -46,7 +47,9 @@ const PIECE: usize = 64 * 1024;
 
 /// A connection's socket, with the secure layer over it if it came to a secure listener.
 pub(crate) struct Link {
-    pub(crate) stream: TcpStream,
+    /// Shared, so that an HTTP/2 connection's writer can send what it took out of the connection's lock without
+    /// holding it (`h2.rs`); a socket can be read and written by two threads at once.
+    pub(crate) stream: Arc<TcpStream>,
     secure: Option<Box<dyn SecureConnection>>,
 }
 
@@ -64,7 +67,7 @@ pub(crate) enum Arrived {
 
 impl Link {
     pub(crate) fn new(stream: TcpStream, secure: Option<Box<dyn SecureConnection>>) -> Link {
-        Link { stream, secure }
+        Link { stream: Arc::new(stream), secure }
     }
 
     pub(crate) fn is_secure(&self) -> bool {
@@ -89,7 +92,7 @@ impl Link {
     /// Reads the socket once into `raw`.
     pub(crate) fn read_raw(&mut self, raw: &mut [u8]) -> Arrived {
         loop {
-            match self.stream.read(raw) {
+            match (&*self.stream).read(raw) {
                 Ok(0) => return Arrived::Ended,
                 Ok(count) => return Arrived::Bytes(count),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -148,18 +151,18 @@ impl Link {
     /// Sends `bytes` of the application. The socket doesn't block, so what doesn't go at once is finished in blocking
     /// mode within `write_timeout` if `may_wait`, and is an error otherwise.
     pub(crate) fn send(&mut self, bytes: &[u8], may_wait: bool) -> io::Result<()> {
-        let Some(secure) = self.secure.as_mut() else { return send_raw(&mut self.stream, bytes, may_wait) };
+        let Some(secure) = self.secure.as_mut() else { return send_raw(&self.stream, bytes, may_wait) };
         for piece in bytes.chunks(PIECE) {
             secure.write(piece)?;
             let output = secure.take_output();
-            send_raw(&mut self.stream, &output, may_wait)?;
+            send_raw(&self.stream, &output, may_wait)?;
         }
         Ok(())
     }
 
     /// Sends bytes that are already on the wire's terms, such as what `pending` gave.
     pub(crate) fn send_raw(&mut self, bytes: &[u8], may_wait: bool) -> io::Result<()> {
-        send_raw(&mut self.stream, bytes, may_wait)
+        send_raw(&self.stream, bytes, may_wait)
     }
 
     /// Puts the layer's end into what waits to be sent, once the handshake is done, and gives what waits.
@@ -179,7 +182,7 @@ impl Link {
     pub(crate) fn close(&mut self) {
         let last = self.closing_bytes();
         if !last.is_empty() {
-            let _ = send_raw(&mut self.stream, &last, false);
+            let _ = send_raw(&self.stream, &last, false);
         }
         let _ = self.stream.shutdown(Shutdown::Both);
     }
@@ -187,7 +190,8 @@ impl Link {
 
 /// Writes bytes to a socket that doesn't block. What doesn't go at once is finished in blocking mode, within
 /// `write_timeout`, if `may_wait`; otherwise it is an error.
-pub(crate) fn send_raw(stream: &mut TcpStream, bytes: &[u8], may_wait: bool) -> io::Result<()> {
+pub(crate) fn send_raw(stream: &TcpStream, bytes: &[u8], may_wait: bool) -> io::Result<()> {
+    let mut writer = stream;
     let mut sent = 0;
     let mut is_blocking = false;
     let result = loop {
@@ -195,7 +199,7 @@ pub(crate) fn send_raw(stream: &mut TcpStream, bytes: &[u8], may_wait: bool) -> 
         if rest.is_empty() {
             break Ok(());
         }
-        match stream.write(rest) {
+        match writer.write(rest) {
             Ok(0) => break Err(io::Error::new(io::ErrorKind::WriteZero, "the client took no bytes")),
             Ok(count) => sent += count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}

@@ -35,7 +35,7 @@ A connection with many streams could have been served one stream at a time by th
 So the connection is an `Arc<H2Conn>`, its socket and its `ServerConnection` behind one `Mutex`, parked in the same table as an HTTP/1.1 connection, and armed for reading, or for writing too when it has bytes that the socket didn't take.
 The worker that gets its event reads what came, parks it again, puts the whole requests in the connection's own queue of jobs, and runs the one whose turn it is, which is the first of its own when no other connection has a request waiting; an `eventfd` that stays readable is armed once for each job in the same `epoll` set (`EPOLLONESHOT`), so one idle worker wakes per job, and the others go on waiting on sockets.
 The connections take turns for the workers, and one connection's requests take at most all but a quarter of them ("Turns between connections (#60)" below).
-A worker that has run a handler takes the lock only to hand the response to the connection and write what the socket takes at once.
+A worker that has run a handler takes the lock only to hand the response to the connection, and writes the bytes after letting it go ("Answers written outside the connection's lock (#69)" below).
 The lock is never held across a handler or a blocking write, and the connection's lock is never taken while the table's is held, nor the table's while a connection's is.
 `workers` still bounds the requests handled at once in all, and `max_concurrent_streams` (100) those of one connection; a request keeps one thread from its first byte to its last, so the thread-local of a trace's span holds as it did ("Observers, and OpenTelemetry in a crate of its own" in `decisions/observers.md`).
 The client's work found the same difficulty without `Arc<dyn T>`; as there, the shared value is one concrete type.
@@ -107,7 +107,7 @@ Rejected:
 
 - One stream at a time on the worker that holds the connection, as above.
 - A thread per connection that reads, and workers that write: two threads for every connection, where a parked connection holds none now.
-- Blocking writes under the connection's lock, as above.
+- Blocking writes under the connection's lock, as above; since #69 no write is made under it in answering.
 - A separate `ServerConfig` for HTTP/2: the limits that HTTP/1.1 has (`max_head_bytes`, `max_body_bytes`, the timeouts) mean the same for a stream, so only `http2` and `max_concurrent_streams` are new; the rest of `kera_h2::ServerConfig` keeps its defaults.
 
 ### Turns between connections (#60)
@@ -146,3 +146,44 @@ Rejected:
 - Keeping the shared queue and only the limit: it bounds what one connection holds, and the queue would still serve a burst ahead of the next connection's request, and a fresh request ahead of the queued ones.
 - Workers that always empty the ring before they read a socket: a ring that never empties would leave new connections unread, which the turn that a reader takes avoids, since each read still runs one request.
 - One ring entry per request rather than per connection, which is the shared queue again.
+
+### Answers written outside the connection's lock (#69)
+
+Until #69 a worker that had run a handler took the connection's lock, handed the response to `kera-h2`, wrote the frames to the socket with a `sendto`, and armed the connection's event again with an `epoll_ctl`, all before letting it go.
+#57's trace charged about 20 s of a 6-second run to the waits for that lock inside `answer`, an inference from `answer`'s time less its callees'; the issue's comment, from `perf`, found the ring's lock of #60 spinning about as much.
+So the first step was to charge each wait to the function that waited: `tracer json` gives every zone of a trace with its start and length, and a wait (`os::lock::contend`) belongs to the innermost zone around it, which a script found for each.
+In two traces of the O3 build before the change at a load average of 25 and 34, 2 and 3 seconds over HTTP/2 with 10 streams on 50 connections, the waits came to 13.9 and 20.6 s: the connection's lock, in `answer` and in `H2Conn::armed` as a worker took the connection out of the table, had 2.6 and 14.2 s of them, and the ring's, in `take_or_refuse`, `serve` and the worker's loop, where O3 inlined `take_turn`, `job_done` and `take_job`, had 10.7 and 5.0 s.
+In four more, at a load average of 5 to 35, the connection's lock had 1.2 to 3.3 s of 18 to 20 s, and the ring's about 16 s.
+So the diagnosis held only in part: the connection's lock was held across a `sendto` and an `epoll_ctl` for every answer, and its waits were long when Linux took a holder off its processor, which a loaded machine does more, but the ring's lock is where most of the waits are on any machine.
+`notes/load.md` ("HTTP/2 answers written outside the connection's lock (#69)") has the traces and the runs.
+
+How an answer reaches the socket now, in `keratine-core/src/h2.rs`:
+
+- **Under the lock, the response becomes bytes.**
+  `respond` encodes the head with HPACK and frames it, the secure layer seals the frames into records over TLS, and the bytes join those that wait for the socket, all in one hold of the lock.
+  So the bytes wait in the order the header blocks were encoded and the records numbered, which HPACK's table and TLS's sequence numbers need, whoever writes them.
+- **One worker at a time writes, outside the lock.**
+  A three-valued atomic beside the lock says whether a worker is writing and whether others have left it more: a worker that finds no one writing takes the waiting bytes, in cleartext the protocol's own buffer with no copy, lets the lock go, and writes what the socket takes without waiting.
+  A worker that finds one writing adds its bytes, marks that there is more, and goes back to the ring, so its answer goes in the writer's next write.
+- **A writer that finds nothing left lets go without the lock.**
+  It changes the atomic from writing to no one with a compare-and-swap, which fails if someone marked more meanwhile; only then does it take the lock again, take what was added, and write again, up to 16 writes in a row, after which the socket's readiness for writing hands the rest to a worker, as it did.
+  So an answer takes the lock once, where taking it again after each write, to look for more, would take it twice.
+- **What the socket doesn't take goes back in front,** and the connection is armed for writing, as before; `HIGH_WATER`, `write_timeout` and the linger of a closing connection are unchanged, and a connection whose bytes are in a writer's hands counts as having bytes waiting.
+- **No one else writes while a writer is out.**
+  Reading, the poller's sweep, GOAWAY at a drain or a stop, and a refusal add their frames and mark more for the writer, so no bytes pass another's; a connection closed meanwhile is shut without the TLS layer's close_notify, which could land in the middle of the writer's record.
+  A connection whose protocol has finished is closed by the writer once its last bytes have gone, so the writer is made to take the lock again when that is due.
+- **The event is armed again only when what the connection waits for changes,** as when bytes are left for the socket; before, every answer made an `epoll_ctl` under the lock.
+- **The socket is shared,** an `Arc<TcpStream>` in `secure.rs`'s `Link`, which a writer writes to while the worker that reads holds the lock; Linux reads and writes a socket from two threads at once.
+
+The coalescing is there for when writes are slow, such as large responses or a client that reads slowly; under the load of `/health` few answers finished while another's write was in progress, and the traces after the change counted 0.05 to 0.3% fewer writes than answers, 585,339 for 587,230 in one.
+What the change took away is the system calls under the lock, which shows as processor time: untraced, the server spent 12% less of it on each HTTP/2 request and answered 20% more of them, in runs that took turns with the build before.
+The waits it left are short ones and few: `H2Conn::armed`, which only notes a token, waited 0.05 to 0.15 s in four traces after the change against 0.58 to 0.99 s in four before; `answer`'s own waits, now for other workers' handing in of their responses and for the reading worker's decoding, came to 0.2 to 3.6 s against 0.6 to 2.3 s, so the traces don't show those gone, and they are 1 to 18% of all the waits.
+The ring's lock is most of what workers wait for over HTTP/2, about 16 of 18 to 20 s in every trace, before and after, and it is the next thing to take away.
+
+Rejected:
+
+- A second lock for the socket, held across the write: the workers would queue on it as they had on the connection's, only later, where with the atomic a worker leaves its bytes and goes.
+- A flag in the state, under the lock, in place of the atomic: it was built first, and a trace found `answer` still waiting 8.0 µs an answer, since each answer took the lock twice, once to hand in its response and once after its write, to look for more.
+- A thread for each connection that writes: two threads for every connection, as #36 rejected.
+- A copy of the socket's descriptor (`TcpStream::try_clone`) for the writer: a descriptor more for every HTTP/2 connection, where an `Arc` shares the one there is.
+- Reading outside the lock as well: the read is one system call, the frames it brings have to be decoded under the lock in any case, since HPACK's table is the connection's, and a connection is read by one worker at a time, so little would be gained.
