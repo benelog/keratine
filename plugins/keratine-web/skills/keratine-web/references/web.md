@@ -292,7 +292,7 @@ server.join();                            // waits for it; server.stop() ends it
 | `write_timeout` | 30 s | A write of the response waiting for the client |
 | `idle_timeout` | 10 s | A kept-alive connection waiting for its next request |
 | `http2` | `false` | Also serve HTTP/2 with prior knowledge on a cleartext port (a client that opens with the preface), as a proxy or a gRPC client without TLS speaks. A TLS port offers HTTP/2 by ALPN whatever this says |
-| `max_concurrent_streams` | 100 | Streams open at once on one HTTP/2 connection, counting those being handled |
+| `max_concurrent_streams` | 100 | Streams open at once on one HTTP/2 connection, counting those being handled. Of these, one connection's handlers take at most all but a quarter of `workers` at once (24 of 32), and connections with requests waiting take turns for the workers, one request a turn |
 | `stop_timeout` | 5 s | How long `stop` and `stop_on` let the requests in hand finish before they cut what is left |
 
 - Port 0 picks a free port, which `server.port()` tells; a test that needs a real socket uses it.

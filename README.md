@@ -19,7 +19,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   A response gives its trailers over both protocols, where gRPC puts its status.
   `send_streaming` gives a body as an `io::Read` as it comes, as large as it likes or without end, while a reader that falls behind holds an HTTP/2 server at the stream's window.
 * **HTTP/2 behind a proxy.**
-  With `ServerConfig::http2` on, the server also speaks HTTP/2 with prior knowledge on the same port, as Envoy, HAProxy, nginx's `grpc_pass` and gRPC clients without TLS do, and runs a connection's streams on as many workers as are free; its limits answer Rapid Reset, CONTINUATION floods, HPACK bombs and settings floods.
+  With `ServerConfig::http2` on, the server also speaks HTTP/2 with prior knowledge on the same port, as Envoy, HAProxy, nginx's `grpc_pass` and gRPC clients without TLS do, and runs a connection's streams on as many workers as are free, up to all but a quarter of them, with the connections that have requests waiting taking turns; its limits answer Rapid Reset, CONTINUATION floods, HPACK bombs and settings floods.
 * **HTTPS, and HTTP/2 for browsers.**
   `keratine-tls` puts `kera-tls`'s TLS 1.3 under a listener, so one server serves cleartext on one port and HTTPS on another, and a handshake runs on a parked connection that holds no thread.
   The TLS port offers `h2` and `http/1.1` by ALPN, so a browser gets HTTP/2 with no setting; a program that serves no HTTPS builds none of the TLS stack.

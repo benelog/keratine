@@ -225,7 +225,8 @@ After a first request over HTTP/1.1 the preface is a request like any other.
 **How streams meet the workers: at once, on as many workers as are free.**
 A connection with many streams could have been served one stream at a time by the worker that holds it, which is simplest and loses what HTTP/2 is for: a proxy that puts a hundred clients' requests on one connection would get them answered one after another.
 So the connection is an `Arc<H2Conn>`, its socket and its `ServerConnection` behind one `Mutex`, parked in the same table as an HTTP/1.1 connection, and armed for reading, or for writing too when it has bytes that the socket didn't take.
-The worker that gets its event reads what came, parks it again, runs the first whole request itself, and puts the others in a queue of jobs; an `eventfd` that stays readable is armed once for each job in the same `epoll` set (`EPOLLONESHOT`), so one idle worker wakes per job, and the others go on waiting on sockets.
+The worker that gets its event reads what came, parks it again, puts the whole requests in the connection's own queue of jobs, and runs the one whose turn it is, which is the first of its own when no other connection has a request waiting; an `eventfd` that stays readable is armed once for each job in the same `epoll` set (`EPOLLONESHOT`), so one idle worker wakes per job, and the others go on waiting on sockets.
+The connections take turns for the workers, and one connection's requests take at most all but a quarter of them ("Turns between connections (#60)" below).
 A worker that has run a handler takes the lock only to hand the response to the connection and write what the socket takes at once.
 The lock is never held across a handler or a blocking write, and the connection's lock is never taken while the table's is held, nor the table's while a connection's is.
 `workers` still bounds the requests handled at once in all, and `max_concurrent_streams` (100) those of one connection; a request keeps one thread from its first byte to its last, so the thread-local of a trace's span holds as it did ("Observers, and OpenTelemetry in a crate of its own" in `decisions/observers.md`).
@@ -299,3 +300,39 @@ Rejected:
 - A thread per connection that reads, and workers that write: two threads for every connection, where a parked connection holds none now.
 - Blocking writes under the connection's lock, as above.
 - A separate `ServerConfig` for HTTP/2: the limits that HTTP/1.1 has (`max_head_bytes`, `max_body_bytes`, the timeouts) mean the same for a stream, so only `http2` and `max_concurrent_streams` are new; the rest of `kera_h2::ServerConfig` keeps its defaults.
+
+### Turns between connections (#60)
+
+Until #60 the requests that a read gave past its first went into one queue that every connection shared, first in, first out, and `notes/load.md` ("HTTP/2 with prior knowledge against HTTP/1.1 (#36)") measured the cost: with 50 connections of 10 streams each the rate held, and the p99 rose to 87 ms on `/health` and 113 ms on `/api/todos`.
+Two things made it.
+A connection that opened many streams at once put them all ahead of the next connection's requests, so its burst came before everyone else's.
+And a worker that read a request ran it at once, ahead of every request already queued, while the queue's one `eventfd` was a single entry in the `epoll` set's ready list among the sockets, so the queue drained at one job in each round of the sockets that were ready: the first request of a read was fast, which kept the p50 at 0.33 ms, and a queued one waited.
+A third case went with them: a connection of 100 streams whose handlers wait held every worker, so a second connection's one request was never read until one came free.
+
+How jobs are taken now, in `server.rs`:
+
+- **Each connection has a queue of its own,** an `h2::Queue` in the `H2Conn`, which holds its requests in the order they came, how many of them workers hold, and whether it is in the ring.
+- **The connections that have a request waiting take turns in a ring,** the server's `Ring`, a `VecDeque` of connections behind one lock.
+  A worker takes one request from the connection at the front, and the connection goes to the back if it has another waiting, so a connection's burst waits behind the others' requests and not in front of them.
+- **The worker that read requests takes a turn too.**
+  It puts what it read in its connection's queue and runs the request at the front of the ring, so a request that has just come no longer passes those already waiting.
+  When no other connection has one waiting, the request at the front is the first of its own, so it runs on the worker that read it as #36 had it, with no other thread woken.
+- **A connection takes at most all but a quarter of the workers,** rounded so that a quarter of them, at least one, stays for the rest: 24 of the default 32, 3 of 4, 1 of 2 and 1 of 1.
+  A connection at its limit leaves the ring, its other requests wait in its queue, and it comes back at the back once one of its requests has been answered.
+  So one connection, whatever streams it opens and however long its handlers take, leaves workers to read the other connections and run their requests; `one_connection_of_many_streams_leaves_workers_for_another` in `keratine-core/src/h2_tests.rs` holds four workers' worth of handlers on a connection of 100 streams, and another connection's one request is answered within 1 second, where before the change it was never read.
+- The ring's lock is taken before a connection's queue's, and neither while the connection's state is held; no lock is held across a handler, as before.
+- **Stopping is as before.**
+  The workers go on taking turns while the server stops, and once the threads have stopped, or `stop_timeout` has run out, the requests still in the connections' queues are refused with `REFUSED_STREAM`, as the shared queue's were.
+
+The limit is derived from `workers` rather than set on its own: a setting of its own would have to be kept below `workers` by whoever sets the two, and the quarter is a rule that holds for any count.
+Tomcat has the same limit as `maxConcurrentStreamExecution`, 20 of its 200 threads by default (https://tomcat.apache.org/tomcat-10.1-doc/config/http2.html); Keratine's is higher because its HTTP/2 in cleartext is for a proxy that puts many clients on a few connections, which a tenth of the workers would starve when only one connection is open.
+What it costs that proxy is a quarter of the workers while it is the only connection with work, and only for handlers that take long enough for 24 of them to be busy at once.
+
+`notes/load.md` ("Turns between HTTP/2 connections (#60)") has the runs before and after.
+
+Rejected:
+
+- A limit on the requests being handled across the server, as Jetty's `QoSHandler` has (https://jetty.org/docs/jetty/12/programming-guide/server/http.html): `workers` already is one, and it doesn't say whose requests wait.
+- Keeping the shared queue and only the limit: it bounds what one connection holds, and the queue would still serve a burst ahead of the next connection's request, and a fresh request ahead of the queued ones.
+- Workers that always empty the ring before they read a socket: a ring that never empties would leave new connections unread, which the turn that a reader takes avoids, since each read still runs one request.
+- One ring entry per request rather than per connection, which is the shared queue again.

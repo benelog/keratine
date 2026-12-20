@@ -237,9 +237,35 @@ HTTP/1.1 ran first in each pair, so its two figures are its runs beside the one-
 
 For a request that the server answers in a fraction of a millisecond, HTTP/2 is about as fast as HTTP/1.1, and a little slower with one stream: each response is HPACK-encoded and framed, and the connection's lock is taken to answer it.
 Ten streams on a connection keep the rate, and the p99 rises to about 100 ms: 500 requests are open at once against 32 workers, and those queued as jobs wait for a worker, where over HTTP/1.1 only 50 can be in hand at a time.
+#60 made the connections take turns for the workers, which brought it to about 15 ms ("Turns between HTTP/2 connections (#60)" below).
 HTTP/2 pays where requests take time: a proxy that puts many clients on a few connections gets their requests handled at once, which over HTTP/1.1 it would need a connection for each; `keratine-core`'s `answers_several_streams_of_one_connection_at_once` answers four handlers of 300 ms on one connection in under 900 ms.
 
 h2load wasn't installed; the load tool above uses the client of #29 instead.
+
+## Turns between HTTP/2 connections (#60)
+
+Measured on 20 December 2026 on the same 8-core machine, with `example-todo` at `614c54b` built by `bazel build //example-todo:todo` (a dev build, not O3), before and after #60's change to how workers take HTTP/2 jobs ("Turns between connections (#60)" in `decisions/http2.md`), with nothing else different between the two programs.
+Each ran with its default 32 workers, `http2` on, its request log written through `Async`, and SQLite in a fresh file holding two todos.
+The client was `bazel run //keratine-core/bench:load -- 127.0.0.1:PORT PATH 10 50 STREAMS` from `614c54b`, as in #36's runs above; before and after took turns, three times at 10 streams and twice at 1.
+The load average was 18 when the runs began and between 21 and 31 during them, from other builds on the machine, and HTTP/1.1 in the same runs went from 61,219/s to 83,276/s on `/api/todos`, so a rate here moves by a fifth or more from run to run.
+
+| Request | Before, 50 connections of 10 streams | After, 50 connections of 10 streams |
+|---|---|---|
+| `GET /health` | 93,136/s, 94,782/s and 98,221/s; p50 0.31, 0.30 and 0.30 ms; p99 78.0, 74.4 and 71.5 ms | 88,804/s, 75,606/s and 85,317/s; p50 5.28, 6.16 and 5.51 ms; p99 15.4, 18.0 and 15.6 ms |
+| `GET /api/todos` | 34,709/s, 69,797/s and 63,910/s; p50 0.71, 0.42 and 0.46 ms; p99 281, 106 and 111 ms | 64,689/s, 30,722/s and 61,230/s; p50 7.55, 14.55 and 7.88 ms; p99 14.3, 44.7 and 16.3 ms |
+
+| Request | Before, 50 connections of 1 stream | After, 50 connections of 1 stream |
+|---|---|---|
+| `GET /health` | 102,612/s and 99,313/s; p99 4.83 and 5.49 ms | 100,780/s and 98,829/s; p99 6.27 and 5.73 ms |
+| `GET /api/todos` | 72,361/s and 70,489/s; p99 9.05 and 9.10 ms | 69,204/s and 66,636/s; p99 9.07 and 9.43 ms |
+
+Every one of the 18,987,221 requests got a 200, HTTP/1.1's included, and neither server logged an error.
+
+With 10 streams the p99 fell from 70 to 280 ms to 14 to 45 ms, a fifth or less of what it was, and the p50 rose from about 0.3 ms to between 5 and 15 ms.
+Both are what turns do: 500 requests are open at once, so by Little's law their mean wait is 500 divided by the rate, about 5.5 ms at 90,000/s, before as after.
+Before, the request that a worker had just read ran at once and the queued ones waited behind every fresh one, so half the requests took 0.3 ms and the last hundredth up to 280 ms; now each waits for its turn, so the p50 is near that mean and the p99 a few times it.
+The rate on `/health` was 8% lower after, 85,317/s against 94,782/s in the middle runs, which is within the noise above but in all three pairs, and may be the ring's lock taken once more for each request; on `/api/todos` the two are within the noise.
+With one stream on each connection a request never waits for another of its connection's, so the two are the same.
 
 ## HTTPS: handshakes and kept-alive requests (#39)
 

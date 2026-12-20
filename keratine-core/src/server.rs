@@ -11,7 +11,8 @@
 //! reads and writes the socket.
 //!
 //! With `ServerConfig::http2`, a connection whose first bytes are HTTP/2's preface goes to `h2.rs` with every byte
-//! read so far, and is parked in the same table; its requests run on the workers as jobs.
+//! read so far, and is parked in the same table; its requests run on the workers as jobs, which the connections that
+//! have some waiting take in turns, one a turn (`Ring`).
 //!
 //! A listener may put a secure layer, such as TLS from `keratine-tls`, under its connections (`secure.rs`). The
 //! handshake runs as the bytes come, on a parked connection like any other, against `head_timeout`; what the layer
@@ -36,6 +37,7 @@ use kera_log::{error, info, warn};
 
 use crate::date::http_date_now;
 use crate::h2::{self, H2Conn, Job};
+use kera_h2::Event;
 use crate::head::{self, Refusal};
 use crate::poll::{Interest, Poll, Signal};
 use crate::secure::{Arrived, Link, Secure};
@@ -132,12 +134,24 @@ pub(crate) struct Shared {
     /// The connections that are open, which `stop` waits for.
     open: Arc<Open>,
     parked: Mutex<Parked>,
-    /// HTTP/2 requests that wait for a worker, and whether `jobs_signal` is armed to wake one.
-    jobs: Mutex<(VecDeque<Job>, bool)>,
+    /// The HTTP/2 connections whose requests wait for a worker, in the order that they take turns.
+    jobs: Mutex<Ring>,
     /// Stays readable once raised; armed once per job.
     jobs_signal: Signal,
+    /// The most requests of one HTTP/2 connection that workers answer at once (`per_connection`).
+    per_connection: usize,
     /// Every HTTP/2 connection that hasn't closed, for the poller's timeouts and for `stop`.
     h2s: Mutex<Vec<Arc<H2Conn>>>,
+}
+
+/// The HTTP/2 connections that have a request waiting in their queue (`h2::Queue`) and fewer than `per_connection` in
+/// hand, in the order that they take turns, and whether `jobs_signal` is armed to wake a worker. A worker takes one
+/// request from the connection at the front, which goes to the back if it may have another (#60).
+///
+/// Its lock is taken before a connection's queue's, and neither while a connection's state is held.
+struct Ring {
+    turns: VecDeque<Arc<H2Conn>>,
+    is_armed: bool,
 }
 
 /// The connections that wait for bytes, each in a slot whose index and generation make its `epoll` token.
@@ -349,6 +363,7 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
     jobs_signal.raise();
     waiting.add(jobs_signal.fd(), Interest::Paused, JOBS)?;
     let count = app.server_config().workers.max(1);
+    let per_connection = per_connection(count);
     let shared = Arc::new(Shared {
         app,
         accepting,
@@ -359,8 +374,9 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
         quitting: AtomicBool::new(false),
         open: Arc::new(Open::new()),
         parked: Mutex::new(Parked { slots: Vec::new(), free: Vec::new(), earliest: None }),
-        jobs: Mutex::new((VecDeque::new(), false)),
+        jobs: Mutex::new(Ring { turns: VecDeque::new(), is_armed: false }),
         jobs_signal,
+        per_connection,
         h2s: Mutex::new(Vec::new()),
     });
     let mut server = Server { addresses, shared, threads: Vec::with_capacity(count + 1) };
@@ -471,9 +487,9 @@ impl Server {
             }
         }
         // HTTP/2 requests that no worker began are refused, so that their clients may send them again.
-        let jobs: Vec<Job> = shared.jobs.lock().unwrap().0.drain(..).collect();
+        shared.jobs.lock().unwrap().turns.clear();
         let conns = mem::take(&mut *shared.h2s.lock().unwrap());
-        h2::finish(jobs, &conns);
+        h2::finish(&conns);
         Stopped { took: started.elapsed(), cut, signal: None }
     }
 }
@@ -739,27 +755,107 @@ fn unpark(shared: &Shared, token: u64) -> Option<Waiting> {
     Some(waiting)
 }
 
-/// Queues HTTP/2 requests for the workers, and arms the signal that wakes one if it isn't armed.
-pub(crate) fn queue_jobs(shared: &Shared, more: Vec<Job>) {
-    if more.is_empty() {
+/// The most requests of one HTTP/2 connection that workers answer at once: all but a quarter of the workers, the
+/// quarter rounded up, so that one connection's streams leave workers to read the others; with one worker, that one.
+pub(crate) fn per_connection(workers: usize) -> usize {
+    workers.saturating_sub(workers.saturating_add(3) / 4).max(1)
+}
+
+/// Queues requests of `conn` for the workers, behind its earlier ones, and gives it a turn if it may have one.
+pub(crate) fn queue_jobs(shared: &Shared, conn: &Arc<H2Conn>, events: Vec<Event>) {
+    if events.is_empty() {
         return;
     }
-    let mut jobs = shared.jobs.lock().unwrap();
-    jobs.0.extend(more);
-    if !jobs.1 {
-        jobs.1 = shared.waiting.change(shared.jobs_signal.fd(), Interest::Once, JOBS).is_ok();
+    let mut ring = shared.jobs.lock().unwrap();
+    enqueue(shared, &mut ring, conn, events);
+    arm_jobs(shared, &mut ring);
+}
+
+/// For the worker that read `events` from `conn`: queues them as `queue_jobs` does, and takes the request whose turn
+/// it is, which is the first of `events` when no other connection's request waits, as before #60.
+pub(crate) fn take_turn(shared: &Shared, conn: &Arc<H2Conn>, events: Vec<Event>) -> Option<Job> {
+    let mut ring = shared.jobs.lock().unwrap();
+    enqueue(shared, &mut ring, conn, events);
+    let job = next_job(shared, &mut ring);
+    arm_jobs(shared, &mut ring);
+    job
+}
+
+/// Takes the request whose turn it is, after the signal woke this worker, and arms the signal again for the next if
+/// there is one.
+fn take_job(shared: &Shared) -> Option<Job> {
+    let mut ring = shared.jobs.lock().unwrap();
+    ring.is_armed = false;
+    let job = next_job(shared, &mut ring);
+    arm_jobs(shared, &mut ring);
+    job
+}
+
+/// A request of `conn` has been answered: one fewer is in hand, so a connection that was at its limit takes its turn
+/// again if a request of it waits.
+pub(crate) fn job_done(shared: &Shared, conn: &Arc<H2Conn>) {
+    let mut ring = shared.jobs.lock().unwrap();
+    let joins = {
+        let mut queue = conn.queue.lock().unwrap();
+        queue.in_hand = queue.in_hand.saturating_sub(1);
+        let joins = !queue.in_ring && !queue.waiting.is_empty() && queue.in_hand < shared.per_connection;
+        if joins {
+            queue.in_ring = true;
+        }
+        joins
+    };
+    if joins {
+        ring.turns.push_back(conn.clone());
+        arm_jobs(shared, &mut ring);
     }
 }
 
-/// Takes one queued job, after the signal woke this worker, and arms the signal again for the next if there is one.
-fn take_job(shared: &Shared) -> Option<Job> {
-    let mut jobs = shared.jobs.lock().unwrap();
-    jobs.1 = false;
-    let job = jobs.0.pop_front();
-    if !jobs.0.is_empty() {
-        jobs.1 = shared.waiting.change(shared.jobs_signal.fd(), Interest::Once, JOBS).is_ok();
+/// Puts `events` behind `conn`'s waiting requests, and `conn` at the back of the ring if it isn't in it and may take a
+/// turn.
+fn enqueue(shared: &Shared, ring: &mut Ring, conn: &Arc<H2Conn>, events: Vec<Event>) {
+    let joins = {
+        let mut queue = conn.queue.lock().unwrap();
+        queue.waiting.extend(events);
+        let joins = !queue.in_ring && !queue.waiting.is_empty() && queue.in_hand < shared.per_connection;
+        if joins {
+            queue.in_ring = true;
+        }
+        joins
+    };
+    if joins {
+        ring.turns.push_back(conn.clone());
     }
-    job
+}
+
+/// Takes the first waiting request of the connection at the front of the ring, which goes to the back if it may take
+/// another.
+fn next_job(shared: &Shared, ring: &mut Ring) -> Option<Job> {
+    while let Some(conn) = ring.turns.pop_front() {
+        let (event, again) = {
+            let mut queue = conn.queue.lock().unwrap();
+            let event = queue.waiting.pop_front();
+            if event.is_some() {
+                queue.in_hand = queue.in_hand.saturating_add(1);
+            }
+            let again = !queue.waiting.is_empty() && queue.in_hand < shared.per_connection;
+            queue.in_ring = again;
+            (event, again)
+        };
+        if again {
+            ring.turns.push_back(conn.clone());
+        }
+        if let Some(event) = event {
+            return Some(Job::new(conn, event));
+        }
+    }
+    None
+}
+
+/// Arms the signal that wakes one worker, if a connection has a turn waiting and it isn't armed.
+fn arm_jobs(shared: &Shared, ring: &mut Ring) {
+    if !ring.is_armed && !ring.turns.is_empty() {
+        ring.is_armed = shared.waiting.change(shared.jobs_signal.fd(), Interest::Once, JOBS).is_ok();
+    }
 }
 
 /// Closes the parked connections whose deadline has passed: a request that had begun gets a 408, and an idle

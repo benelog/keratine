@@ -9,11 +9,14 @@
 //! connection, which is then armed for writing as well as reading, and `write_timeout` closes a connection whose
 //! client stops reading them.
 //!
-//! A read that gives whole requests parks the connection again, runs the first request on the same worker, and puts
-//! the rest in the server's queue of jobs, which wakes one idle worker per job. So the streams of one connection run
-//! on as many workers at once as are free, `workers` still bounds the requests being handled in all, and
-//! `SETTINGS_MAX_CONCURRENT_STREAMS` bounds those of one connection.
+//! A read that gives whole requests parks the connection again and puts them in the connection's own queue of jobs;
+//! the connections that have jobs waiting take turns in the server's ring, one job a turn, and the worker that read
+//! them runs the job whose turn it is, which is the first of its own when no other connection's waits (`server.rs`).
+//! So the streams of one connection run on as many workers at once as are free, up to all but a quarter of them,
+//! `workers` still bounds the requests being handled in all, and `SETTINGS_MAX_CONCURRENT_STREAMS` bounds those of one
+//! connection.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::{Shutdown, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
@@ -26,7 +29,7 @@ use kera_h2::{ErrorCode, Event, Field, RequestHead, ServerConnection};
 use crate::date::http_date_now;
 use crate::poll::Interest;
 use crate::secure::{Arrived, Link};
-use crate::server::{park_h2, queue_jobs, Shared, Tracked, READS_PER_TURN};
+use crate::server::{job_done, park_h2, queue_jobs, take_turn, Shared, Tracked, READS_PER_TURN};
 use crate::{Method, Refused, Request, Response, ServerConfig, Status};
 
 /// How long a connection that has sent its GOAWAY keeps reading, and dropping, what the client still sends, so that
@@ -44,6 +47,17 @@ pub(crate) struct H2Conn {
     /// Set once the socket is shut, so that the server's list can let it go without its lock.
     is_closed: AtomicBool,
     state: Mutex<State>,
+    /// Its requests that wait for a worker; only the server's ring of jobs looks at it, with the ring's lock held.
+    pub(crate) queue: Mutex<Queue>,
+}
+
+/// A connection's requests that wait for a worker, behind its turn in the server's ring (#60).
+pub(crate) struct Queue {
+    pub(crate) waiting: VecDeque<Event>,
+    /// Its requests that workers have taken and not yet answered.
+    pub(crate) in_hand: usize,
+    /// Whether it is in the ring, which it is while a request waits and fewer than its limit are in hand.
+    pub(crate) in_ring: bool,
 }
 
 struct State {
@@ -67,6 +81,12 @@ struct State {
 pub(crate) struct Job {
     conn: Arc<H2Conn>,
     event: Event,
+}
+
+impl Job {
+    pub(crate) fn new(conn: Arc<H2Conn>, event: Event) -> Job {
+        Job { conn, event }
+    }
 }
 
 pub(crate) fn protocol_config(config: &ServerConfig) -> kera_h2::ServerConfig {
@@ -113,7 +133,15 @@ impl H2Conn {
             is_closed: false,
         };
         settle(&mut state, now);
-        let conn = H2Conn { peer: peer.to_string(), is_secure, fd, is_closed: AtomicBool::new(state.is_closed), state: Mutex::new(state) };
+        let queue = Queue { waiting: VecDeque::new(), in_hand: 0, in_ring: false };
+        let conn = H2Conn {
+            peer: peer.to_string(),
+            is_secure,
+            fd,
+            is_closed: AtomicBool::new(state.is_closed),
+            state: Mutex::new(state),
+            queue: Mutex::new(queue),
+        };
         (Arc::new(conn), events)
     }
 
@@ -250,7 +278,7 @@ fn rearm(shared: &Shared, conn: &H2Conn, state: &State) {
 }
 
 /// A worker got the connection's event: it writes what waits, reads what came, and parks the connection again,
-/// then answers the first whole request itself and queues the others.
+/// then queues the whole requests that came and answers the one whose turn it is.
 pub(crate) fn ready(shared: &Shared, conn: Arc<H2Conn>) {
     let now = Instant::now();
     let mut events = Vec::new();
@@ -303,17 +331,17 @@ pub(crate) fn ready(shared: &Shared, conn: Arc<H2Conn>) {
             return;
         }
     }
-    let mut jobs: Vec<Job> = events.into_iter().map(|event| Job { conn: conn.clone(), event }).collect();
-    park_h2(shared, conn);
-    if jobs.is_empty() {
+    park_h2(shared, conn.clone());
+    if events.is_empty() {
         return;
     }
-    let first = jobs.remove(0);
-    queue_jobs(shared, jobs);
-    serve(shared, first);
+    if let Some(job) = take_turn(shared, &conn, events) {
+        serve(shared, job);
+    }
 }
 
-/// A connection that the HTTP/1.1 path found to start with the preface: it is parked, and its first requests run.
+/// A connection that the HTTP/1.1 path found to start with the preface: it is parked, and its first requests queued,
+/// and this worker answers the one whose turn it is.
 pub(crate) fn begin(shared: &Shared, conn: Arc<H2Conn>, events: Vec<Event>) {
     if conn.is_closed() {
         return;
@@ -327,19 +355,25 @@ pub(crate) fn begin(shared: &Shared, conn: Arc<H2Conn>, events: Vec<Event>) {
             return;
         }
     }
-    let mut jobs: Vec<Job> = events.into_iter().map(|event| Job { conn: conn.clone(), event }).collect();
-    park_h2(shared, conn);
-    if jobs.is_empty() {
+    park_h2(shared, conn.clone());
+    if events.is_empty() {
         return;
     }
-    let first = jobs.remove(0);
-    queue_jobs(shared, jobs);
-    serve(shared, first);
+    if let Some(job) = take_turn(shared, &conn, events) {
+        serve(shared, job);
+    }
 }
 
-/// Answers one stream: runs the app for a whole request, or answers one that the server refuses, and hands the
-/// response to the connection.
+/// Answers one stream, and then lets the connection take its turn again if it was at its limit.
 pub(crate) fn serve(shared: &Shared, job: Job) {
+    let conn = job.conn.clone();
+    answer(shared, job);
+    job_done(shared, &conn);
+}
+
+/// Runs the app for a whole request, or answers one that the server refuses, and hands the response to the
+/// connection.
+fn answer(shared: &Shared, job: Job) {
     let started = Instant::now();
     let Job { conn, event } = job;
     let (id, response, head_only) = match event {
@@ -481,7 +515,7 @@ fn response_parts(mut response: Response, head_only: bool) -> (u16, Vec<Field>, 
 /// and one whose client hasn't taken its bytes in `write_timeout`. Requests that time out are queued for a 408.
 pub(crate) fn sweep(shared: &Shared, conns: &[Arc<H2Conn>], now: Instant) {
     let write_timeout = shared.app.server_config().write_timeout;
-    let mut jobs = Vec::new();
+    let mut timed_out = Vec::new();
     for conn in conns {
         // A connection that a worker holds is looked at next time.
         let Ok(mut state) = conn.state.try_lock() else { continue };
@@ -498,14 +532,18 @@ pub(crate) fn sweep(shared: &Shared, conns: &[Arc<H2Conn>], now: Instant) {
         }
         if state.linger_until.is_none() {
             state.proto.expire(now);
-            for event in state.proto.take_events() {
-                jobs.push(Job { conn: conn.clone(), event });
+            let events = state.proto.take_events();
+            if !events.is_empty() {
+                timed_out.push((conn.clone(), events));
             }
             settle(&mut state, now);
             rearm(shared, conn, &state);
         }
     }
-    queue_jobs(shared, jobs);
+    // Outside each connection's lock, which is never held while the ring's is taken.
+    for (conn, events) in timed_out {
+        queue_jobs(shared, &conn, events);
+    }
 }
 
 /// When the server begins to stop: each connection says GOAWAY, naming the last stream it will answer, and one with
@@ -528,16 +566,22 @@ pub(crate) fn go_away_all(shared: &Shared, conns: &[Arc<H2Conn>]) {
     }
 }
 
-/// When the threads have stopped: the requests that no worker began are refused, so that a client may send them
-/// again, and every connection is closed.
-pub(crate) fn finish(jobs: Vec<Job>, conns: &[Arc<H2Conn>]) {
+/// When the threads have stopped: the requests that no worker began, still in their connections' queues, are refused,
+/// so that a client may send them again, and every connection is closed.
+pub(crate) fn finish(conns: &[Arc<H2Conn>]) {
     let now = Instant::now();
-    for job in jobs {
-        let mut state = job.conn.state.lock().unwrap();
-        let id = match &job.event {
-            Event::Request { stream, .. } | Event::TooLarge { stream, .. } | Event::TimedOut { stream, .. } => *stream,
-        };
-        state.proto.refuse(id, now);
+    for conn in conns {
+        let waiting: Vec<Event> = conn.queue.lock().unwrap().waiting.drain(..).collect();
+        if waiting.is_empty() {
+            continue;
+        }
+        let mut state = conn.state.lock().unwrap();
+        for event in &waiting {
+            let id = match event {
+                Event::Request { stream, .. } | Event::TooLarge { stream, .. } | Event::TimedOut { stream, .. } => *stream,
+            };
+            state.proto.refuse(id, now);
+        }
         flush(&mut state, now);
     }
     for conn in conns {

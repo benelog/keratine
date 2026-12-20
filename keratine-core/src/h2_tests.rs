@@ -204,7 +204,8 @@ fn answers_a_request_as_http1_does() {
 
 #[test]
 fn answers_several_streams_of_one_connection_at_once() {
-    let server = h2_app(quick());
+    // Eight workers, of which one connection may have six.
+    let server = h2_app(ServerConfig { workers: 8, ..ServerConfig::default() });
     let mut client = H2Client::connect(server.port(), &[]);
     let started = Instant::now();
     for id in [1, 3, 5, 7] {
@@ -439,4 +440,125 @@ fn a_response_that_waits_for_windows_is_cut_at_the_deadline() {
         }
     }
     assert_eq!((body, ended, goaway), (65_535, false, Some(ErrorCode::NO_ERROR.0)));
+}
+
+/// A handler that waits until the test opens its gate, and counts the handlers that run at once.
+#[derive(Clone)]
+struct Gate {
+    is_open: Arc<AtomicUsize>,
+    running: Arc<AtomicUsize>,
+    most: Arc<AtomicUsize>,
+    order: Arc<Mutex<Vec<String>>>,
+}
+
+impl Gate {
+    fn new() -> Gate {
+        Gate {
+            is_open: Arc::new(AtomicUsize::new(0)),
+            running: Arc::new(AtomicUsize::new(0)),
+            most: Arc::new(AtomicUsize::new(0)),
+            order: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn app(&self, config: ServerConfig) -> Server {
+        let mut app = App::new();
+        let gate = self.clone();
+        app.get("/held/{name}", move |req: &Request| {
+            gate.order.lock().unwrap().push(req.path_param("name")?.to_string());
+            let now = gate.running.fetch_add(1, Ordering::SeqCst) + 1;
+            gate.most.fetch_max(now, Ordering::SeqCst);
+            let started = Instant::now();
+            while gate.is_open.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(10) {
+                thread::sleep(Duration::from_millis(2));
+            }
+            gate.running.fetch_sub(1, Ordering::SeqCst);
+            Ok(Response::text("held"))
+        });
+        app.get("/hello/{name}", |req: &Request| Ok(Response::text(format!("Hello, {}", req.path_param("name")?))));
+        app.config(ServerConfig { http2: true, ..config });
+        app.start_at("127.0.0.1:0").unwrap()
+    }
+
+    /// Waits up to 2 seconds until at least `count` handlers are held.
+    fn wait_for(&self, count: usize) {
+        let started = Instant::now();
+        while self.running.load(Ordering::SeqCst) < count && started.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(self.running.load(Ordering::SeqCst) >= count);
+    }
+
+    fn open(&self) {
+        self.is_open.store(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn one_connection_of_many_streams_leaves_workers_for_another() {
+    // 100 streams on one connection, whose handlers all wait, against four workers: it gets three of them (#60).
+    let gate = Gate::new();
+    let server = gate.app(quick());
+    let mut busy = H2Client::connect(server.port(), &[]);
+    let ids: Vec<u32> = (0..100).map(|i| 2 * i + 1).collect();
+    for &id in &ids {
+        busy.get(id, &format!("/held/{}", id));
+    }
+    gate.wait_for(3);
+    // Another connection's one request is answered by the fourth, while the first's handlers still wait.
+    let started = Instant::now();
+    let mut other = H2Client::connect(server.port(), &[]);
+    other.get(1, "/hello/other");
+    let (answers, _) = other.answers(&[1]);
+    let took = started.elapsed();
+    assert_eq!((answers[0].status.as_str(), answers[0].body.as_slice()), ("200", &b"Hello, other"[..]));
+    assert!(took < Duration::from_secs(1), "took {:?}", took);
+    assert_eq!(gate.running.load(Ordering::SeqCst), 3);
+    gate.open();
+    let (answers, goaway) = busy.answers(&ids);
+    assert_eq!(goaway, None);
+    assert!(answers.iter().all(|answer| answer.status == "200" && answer.body == b"held"));
+    assert_eq!(gate.most.load(Ordering::SeqCst), 3);
+    server.stop();
+}
+
+#[test]
+fn connections_take_turns_for_the_workers() {
+    // One worker: a connection sends 20 requests, and a second sends 20 while the first's first is held.
+    let gate = Gate::new();
+    let server = gate.app(ServerConfig { workers: 1, ..ServerConfig::default() });
+    let mut first = H2Client::connect(server.port(), &[]);
+    let ids: Vec<u32> = (0..20).map(|i| 2 * i + 1).collect();
+    for &id in &ids {
+        first.get(id, "/held/a");
+    }
+    gate.wait_for(1);
+    let mut second = H2Client::connect(server.port(), &[]);
+    for &id in &ids {
+        second.get(id, "/held/b");
+    }
+    thread::sleep(Duration::from_millis(200));
+    gate.open();
+    let (answers, _) = first.answers(&ids);
+    assert!(answers.iter().all(|answer| answer.status == "200"));
+    let (answers, _) = second.answers(&ids);
+    assert!(answers.iter().all(|answer| answer.status == "200"));
+    // Once the second's first has run, the two take turns: in one queue, the first's other 18 ran before the second's.
+    let order = gate.order.lock().unwrap().clone();
+    let from = order.iter().position(|name| name.as_str() == "b").unwrap();
+    let mut run = 0;
+    let mut longest = 0;
+    for name in &order[from..] {
+        run = if name.as_str() == "a" { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    assert!(longest <= 2, "{:?}", order);
+    server.stop();
+}
+
+#[test]
+fn a_connection_takes_all_but_a_quarter_of_the_workers() {
+    use crate::server::per_connection;
+    let limits: Vec<usize> = [1, 2, 3, 4, 8, 32].iter().map(|&workers| per_connection(workers)).collect();
+    assert_eq!(limits, vec![1, 1, 2, 3, 6, 24]);
 }
