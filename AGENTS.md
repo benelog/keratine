@@ -48,6 +48,16 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
 - `bazel run //kera-aead/bench:bench -- 5` measures how fast each AEAD seals, in turn; `notes/load.md` has the numbers.
 - `tools/constant-time.sh` lists the branches and indices in the machine code of every function that touches a secret; `tools/README.md` says how to compare it with the listing last read.
 
+## Working on issues
+
+Several sessions work here at once, so work on an issue happens in a worktree of its own, on a branch named `issue-N`, which is the claim on that issue.
+
+- `skills/issue/SKILL.md` takes issues from open to closed: `scripts/open.sh` shows what is free, `claim.sh` makes the worktree, and `release.sh` removes it once its commits are in `origin/main`.
+- `skills/file-issues/SKILL.md` is the form of an issue: a title that states the lack and the remedy, then **Where**, **What** and **Done when**.
+- `skills/live-check/SKILL.md` runs the live checks, with `scripts/servers.sh` for the database containers.
+- `skills/tidy/SKILL.md` cleans up worktrees, branches, containers and Bazel output, and asks before removing anything that holds work.
+- `.claude/agents/` has the agents to hand work to: `issue-worker` for one issue in its own worktree, `rattle-prover` for a contract and its proof, and `constant-time-reader` for the machine code of a change to the crypto.
+
 ## Documentation
 
 - **Markdown is one sentence per line.**
