@@ -5,13 +5,17 @@
 //! this side holds no raw pointer.
 //!
 //! Each connection keeps the statements it prepared, by their SQL text, so a statement used again isn't parsed again.
+//!
+//! The connections that one `SqliteOptions` opens on a file take turns to write, in Rattle, before SQLite's own lock:
+//! a writer waits on a condition variable and is woken when the writer before it commits, rather than sleeping in
+//! SQLite's busy handler and trying again.
 
 mod ffi;
 
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use keratine_db::{percent_decode, Connect, Connection, Database, DbError, DbTarget, Driver, ErrorKind, Fetch, PoolConfig, Row, TransactionOptions, Value};
 
@@ -24,13 +28,22 @@ const SQLITE_FLOAT: i32 = 2;
 const SQLITE_TEXT: i32 = 3;
 const SQLITE_BLOB: i32 = 4;
 
+const SQLITE_BUSY: i32 = 5;
+const SQLITE_TXN_WRITE: i32 = 2;
+
 /// Where a database is and how each connection to it is set up.
+///
+/// The connections that these options open on a file, and on their clones, share one turn to write: a pool's
+/// connections take turns, while connections from options made apart, or from another process, wait for each other
+/// in SQLite's busy handler.
 #[derive(Clone, Debug)]
 pub struct SqliteOptions {
     path: String,
     busy_timeout: Duration,
     setup: Vec<String>,
     statement_cache: usize,
+    /// `None` for a private in-memory database, which each connection has to itself.
+    turn: Option<Arc<WriteTurn>>,
 }
 
 impl SqliteOptions {
@@ -41,6 +54,7 @@ impl SqliteOptions {
             busy_timeout: Duration::from_secs(5),
             setup: vec!["PRAGMA journal_mode = WAL".to_string(), "PRAGMA foreign_keys = ON".to_string()],
             statement_cache: 64,
+            turn: Some(Arc::new(WriteTurn::default())),
         }
     }
 
@@ -51,10 +65,13 @@ impl SqliteOptions {
             busy_timeout: Duration::from_secs(5),
             setup: vec!["PRAGMA foreign_keys = ON".to_string()],
             statement_cache: 64,
+            turn: None,
         }
     }
 
-    /// How long a statement waits for another connection's lock before it fails with SQLITE_BUSY.
+    /// How long a statement that writes waits for the turn to write, which another connection of these options holds
+    /// until it commits, and then how long it waits for the lock of a connection from elsewhere, before it fails with
+    /// SQLITE_BUSY, as `ErrorKind::Concurrency`.
     pub fn busy_timeout(mut self, timeout: Duration) -> SqliteOptions {
         self.busy_timeout = timeout;
         self
@@ -85,7 +102,15 @@ impl SqliteOptions {
         }
         let millis = self.busy_timeout.as_millis().min(i32::MAX as u128) as i32;
         ffi::ksq_busy_timeout(handle, millis);
-        let mut connection = SqliteConnection { handle, query_only: false, statements: Statements::new(self.statement_cache), prepares: 0 };
+        let mut connection = SqliteConnection {
+            handle,
+            query_only: false,
+            statements: Statements::new(self.statement_cache),
+            prepares: 0,
+            turn: self.turn.clone(),
+            holds_turn: false,
+            turn_timeout: self.busy_timeout,
+        };
         for sql in &self.setup {
             connection.execute_batch(sql)?;
         }
@@ -153,13 +178,75 @@ pub struct SqliteConnection {
     statements: Statements,
     /// How many times this connection has called `sqlite3_prepare`.
     prepares: u64,
+    /// The turn to write that it shares with the other connections of its options, if the database has one.
+    turn: Option<Arc<WriteTurn>>,
+    /// It holds the turn: from the start of a statement that writes until no write transaction is open.
+    holds_turn: bool,
+    /// How long it waits for the turn: the busy timeout.
+    turn_timeout: Duration,
 }
 
 impl Drop for SqliteConnection {
-    /// Finalizes the statements it keeps, and then closes the connection that they belong to.
+    /// Finalizes the statements it keeps, and then closes the connection that they belong to, which rolls back a
+    /// transaction left open, and then gives back the turn to write if it held it.
     fn drop(&mut self) {
         self.statements.clear();
         ffi::ksq_close(self.handle);
+        if self.holds_turn {
+            self.holds_turn = false;
+            if let Some(turn) = &self.turn {
+                turn.give_back();
+            }
+        }
+    }
+}
+
+/// The turn to write to one database file, which its connections take one at a time (#72).
+///
+/// SQLite lets one connection write at a time, and one that finds the database locked sleeps in its busy handler,
+/// for 1 to 100 ms at a time, before it tries again; so with many connections, a write waited for milliseconds after
+/// the one before it had finished. A connection takes this turn before it runs a statement that writes, holds it until
+/// its write transaction has ended, and the next writer is woken when it gives it back.
+///
+/// SQLite's lock is still the one that keeps the database whole: the turn only orders the writers that share it, so
+/// that they seldom meet that lock held.
+#[derive(Debug, Default)]
+struct WriteTurn {
+    taken: Mutex<bool>,
+    given_back: Condvar,
+}
+
+impl WriteTurn {
+    /// Waits for the turn for at most `timeout`, and takes it; a writer that comes when it is free takes it at once,
+    /// even before one that has been woken, so the turn is fast rather than fair.
+    ///
+    /// The lock's `unwrap`s can't fail: a lock is poisoned only by a panic that unwinds, and Rattle has no unwinding.
+    fn take(&self, timeout: Duration) -> Result<(), DbError> {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut taken = self.taken.lock().unwrap();
+        while *taken {
+            let left = match deadline {
+                Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+                None => Duration::from_secs(3600),
+            };
+            if left.is_zero() {
+                return Err(DbError::from_database(
+                    ErrorKind::Concurrency,
+                    SQLITE_BUSY as i64,
+                    None,
+                    "database is locked: another connection held the turn to write for longer than the busy timeout",
+                ));
+            }
+            taken = self.given_back.wait_timeout(taken, left).unwrap().0;
+        }
+        *taken = true;
+        Ok(())
+    }
+
+    /// Gives the turn back and wakes one writer that waits for it.
+    fn give_back(&self) {
+        *self.taken.lock().unwrap() = false;
+        self.given_back.notify_one();
     }
 }
 
@@ -337,6 +424,64 @@ impl SqliteConnection {
         }
     }
 
+    /// Steps `statement` through its rows to its end, reading none.
+    fn step_to_end(&self, statement: &Statement) -> Result<(), DbError> {
+        while self.step(statement)? {}
+        Ok(())
+    }
+
+    /// Takes the turn to write before `statement` runs, if the database has one, this connection doesn't hold it, and
+    /// the statement may write, as INSERT, UPDATE, DELETE, DDL and `BEGIN IMMEDIATE` may and SELECT, `BEGIN` and
+    /// `COMMIT` don't, by `sqlite3_stmt_readonly`.
+    fn take_turn_for(&mut self, statement: &Statement) -> Result<(), DbError> {
+        if self.holds_turn || ffi::ksq_stmt_readonly(statement.handle) != 0 {
+            return Ok(());
+        }
+        if let Some(turn) = &self.turn {
+            turn.take(self.turn_timeout)?;
+            self.holds_turn = true;
+        }
+        Ok(())
+    }
+
+    /// Gives the turn back once the connection holds no write transaction, as `sqlite3_txn_state` says: after a
+    /// statement that wrote outside a transaction, after COMMIT or ROLLBACK, and after a write that failed before it
+    /// took SQLite's lock. A transaction that wrote keeps it until it ends.
+    fn give_turn_back(&mut self) {
+        if !self.holds_turn || ffi::ksq_txn_state(self.handle) == SQLITE_TXN_WRITE {
+            return;
+        }
+        self.holds_turn = false;
+        if let Some(turn) = &self.turn {
+            turn.give_back();
+        }
+    }
+
+    /// Runs `sql` once with `params`: takes its statement, and the turn if it may write, and hands it to `body`, which
+    /// steps it. A statement that `body` ran to a sound end, `Ok` whatever the caller's result inside, is kept, and
+    /// one whose step failed is finalized; then the turn goes back, unless a write transaction is still open.
+    fn run_statement<T, F>(&mut self, sql: &str, params: &[Value], body: F) -> Result<T, DbError>
+    where
+        F: FnOnce(&mut SqliteConnection, &Statement) -> Result<Result<T, DbError>, DbError>,
+    {
+        let (statement, key) = self.prepare_one(sql, params)?;
+        if let Err(error) = self.take_turn_for(&statement) {
+            self.keep(sql, key, statement);
+            return Err(error);
+        }
+        let ran = body(self, &statement);
+        if ran.is_ok() {
+            self.keep(sql, key, statement);
+        } else {
+            drop(statement);
+        }
+        self.give_turn_back();
+        match ran {
+            Ok(result) => result,
+            Err(error) => Err(error),
+        }
+    }
+
     /// The row that `statement` stands on. The columns' names are read at the first row, once `sqlite3_step` has
     /// prepared a kept statement again if the schema changed, and shared by the rows after it.
     fn row(&self, statement: &Statement, columns: &mut Option<Arc<Vec<String>>>) -> Row {
@@ -409,10 +554,7 @@ impl SqliteConnection {
 
     /// Runs one statement with no parameters and no rows, such as `BEGIN`, keeping it prepared for the next time.
     fn run(&mut self, sql: &str) -> Result<(), DbError> {
-        let (statement, key) = self.prepare_one(sql, &[])?;
-        while self.step(&statement)? {}
-        self.keep(sql, key, statement);
-        Ok(())
+        self.run_statement(sql, &[], |connection, statement| connection.step_to_end(statement).map(Ok))
     }
 
     /// Ends a transaction with `sql`, and lets the connection write again if the transaction was read-only.
@@ -428,9 +570,7 @@ impl SqliteConnection {
 
 impl Connection for SqliteConnection {
     fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64, DbError> {
-        let (statement, key) = self.prepare_one(sql, params)?;
-        while self.step(&statement)? {}
-        self.keep(sql, key, statement);
+        self.run_statement(sql, params, |connection, statement| connection.step_to_end(statement).map(Ok))?;
         Ok(ffi::ksq_changes(self.handle).max(0) as u64)
     }
 
@@ -447,11 +587,16 @@ impl Connection for SqliteConnection {
         Ok(ffi::ksq_last_insert_rowid(self.handle))
     }
 
-    /// SQLite runs every transaction as serializable, so each isolation level is already met. A read-only one turns
-    /// `PRAGMA query_only` on until it ends, which makes SQLite refuse every change on this connection.
+    /// SQLite runs every transaction as serializable, so each isolation level is already met.
+    ///
+    /// One that may write starts with `BEGIN IMMEDIATE`, which takes the turn to write and SQLite's write lock at
+    /// once, and holds both until it ends, so that its first write never finds that another connection wrote since it
+    /// began, which SQLite would refuse with SQLITE_BUSY at once, busy timeout or not.
+    /// A read-only one starts with a plain `BEGIN`, which takes neither, and runs beside the writer in WAL mode; it
+    /// turns `PRAGMA query_only` on until it ends, which makes SQLite refuse every change on this connection.
     fn begin(&mut self, options: &TransactionOptions) -> Result<(), DbError> {
         if !options.read_only {
-            return self.run("BEGIN");
+            return self.run("BEGIN IMMEDIATE");
         }
         self.run("PRAGMA query_only = ON")?;
         self.query_only = true;
@@ -472,40 +617,44 @@ impl Connection for SqliteConnection {
     }
 
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
-        let (statement, key) = self.prepare_one(sql, params)?;
-        let mut columns = None;
-        let mut rows = Vec::new();
-        while self.step(&statement)? {
-            rows.push(self.row(&statement, &mut columns));
-        }
-        self.keep(sql, key, statement);
-        Ok(rows)
+        self.run_statement(sql, params, |connection, statement| {
+            let mut columns = None;
+            let mut rows = Vec::new();
+            while connection.step(statement)? {
+                rows.push(connection.row(statement, &mut columns));
+            }
+            Ok(Ok(rows))
+        })
     }
 
     /// SQLite runs in the process, so every way of fetching is the same: a row is read from the statement when it is
     /// handed over, and none are kept. A callback that stops the rows leaves the statement fit to keep.
     fn query_each(&mut self, sql: &str, params: &[Value], _fetch: Fetch, each: &mut dyn FnMut(&Row) -> Result<(), DbError>) -> Result<u64, DbError> {
-        let (statement, key) = self.prepare_one(sql, params)?;
-        let mut columns = None;
-        let mut rows = 0u64;
-        while self.step(&statement)? {
-            rows += 1;
-            if let Err(error) = each(&self.row(&statement, &mut columns)) {
-                self.keep(sql, key, statement);
-                return Err(error);
+        self.run_statement(sql, params, |connection, statement| {
+            let mut columns = None;
+            let mut rows = 0u64;
+            while connection.step(statement)? {
+                rows += 1;
+                if let Err(error) = each(&connection.row(statement, &mut columns)) {
+                    return Ok(Err(error));
+                }
             }
-        }
-        self.keep(sql, key, statement);
-        Ok(rows)
+            Ok(Ok(rows))
+        })
     }
 
-    /// A script's statements are prepared for one use each, and none is kept.
+    /// A script's statements are prepared for one use each, and none is kept. Each takes the turn to write as it
+    /// comes to it, if it may write, and a transaction that the script opens and writes in holds it until it ends.
     fn execute_batch(&mut self, sql: &str) -> Result<(), DbError> {
         let mut rest = sql;
         while !is_blank(rest) {
             let (statement, consumed) = self.prepare(rest, false)?;
             if let Some(statement) = statement {
-                while self.step(&statement)? {}
+                self.take_turn_for(&statement)?;
+                let stepped = self.step_to_end(&statement);
+                drop(statement);
+                self.give_turn_back();
+                stepped?;
             }
             if consumed == 0 || !rest.is_char_boundary(consumed) {
                 break;

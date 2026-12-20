@@ -266,6 +266,7 @@ The rest of the code is the same for every database:
 - Parameters are `?` everywhere; the PostgreSQL driver numbers them as `$1`, `$2`, … itself.
 - `insert` returns the key that the database generated, from SQLite's, MySQL's and libSQL's last insert id, and from PostgreSQL by `RETURNING`.
 - Each connection to SQLite, MySQL or PostgreSQL keeps up to 64 of the statements it prepared, by their SQL text, so a statement run again isn't parsed again.
+- SQLite's writers take turns in Rattle: a pool's connections wait for one writer to commit and are woken when it does, rather than sleeping in SQLite's busy handler, and a transaction that isn't read-only takes the turn at `BEGIN IMMEDIATE`, so it never fails for another writer; reads don't wait.
 - Values come back alike: integers as `Int`, a boolean as 1 or 0, which `row.get::<bool>` reads, and NUMERIC and dates as text.
 - `db.target().system` says which database it is (`sqlite`, `mysql` or `postgresql`), for the SQL that does differ, such as a table's definition; a libSQL server says `sqlite`, since its SQL is SQLite's.
 
@@ -589,7 +590,7 @@ No module is left out of a proof with `unproved`.
 
 `example-todo` links SQLite, so its verdict is conditional:
 
-- Rattle proves the program's MIR keeps `main`'s contract if each of the 24 functions in `keratine-sqlite/src/ffi.rs` is safe at any arguments, returns a valid value and doesn't exit.
+- Rattle proves the program's MIR keeps `main`'s contract if each of the 26 functions in `keratine-sqlite/src/ffi.rs` is safe at any arguments, returns a valid value and doesn't exit.
 - That is true of the handles that the driver passes, not of any integer: the C side trusts that a handle is one that `ksq_open` or `ksq_prepare` returned and that hasn't been closed, and that one thread uses it at a time.
 - The prover doesn't check that; the code does, by construction, and a reader can check it in one file:
   - `ffi` is private to `keratine-sqlite`.

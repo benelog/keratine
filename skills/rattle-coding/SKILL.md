@@ -207,6 +207,8 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   A `.bazelignore` with the line `.claude` fixes it.
 - **`proved = False` on a library needs it on its `rattle_test` too.**
   With it on `kera_tls` alone, `bazel test //kera-tls:kera_tls_test` failed analysis with `a proved crate can't depend on @@//kera-tls:kera_tls.tests, which isn't proved` (#48), so the unproved loop of a library's tests takes the flag on both rules.
+- **Over a crate that calls C, the unproved loop drops `axioms` from the `rattle_test`.**
+  With `proved = False` beside `axioms = ["keratine_sqlite"]` on `keratine_sqlite_test`, analysis failed with `keratine_sqlite_test_harness calls foreign code, so it needs either foreign `axioms` or `proved = False``, which it had both of (#72); with `axioms` commented out, the tests built and ran in seconds.
 - **`proved = False` on a test over a crate that links C takes its `axioms` away too.**
   With `proved = False` beside `axioms = ["keratine_sqlite"]` on `keratine_sqlite_test` (#71), analysis failed with ``keratine_sqlite_test_harness calls foreign code, so it needs either foreign `axioms` or `proved = False` ``, though both were written; with the `axioms` line dropped for the unproved runs, and put back for the proof, it ran.
 - **`proved = False` on a crate stops the proved crates above it at analysis.**

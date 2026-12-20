@@ -13,11 +13,13 @@ unsafe extern "C" {
     pub safe fn ksq_errmsg(db: usize, out: &mut [u8]) -> usize;
     pub safe fn ksq_changes(db: usize) -> i64;
     pub safe fn ksq_last_insert_rowid(db: usize) -> i64;
+    pub safe fn ksq_txn_state(db: usize) -> i32;
 
     pub safe fn ksq_prepare(db: usize, sql: &[u8], persistent: bool, consumed: &mut usize, code: &mut i32) -> usize;
     pub safe fn ksq_finalize(statement: usize) -> i32;
     pub safe fn ksq_step(statement: usize) -> i32;
     pub safe fn ksq_reset(statement: usize) -> i32;
+    pub safe fn ksq_stmt_readonly(statement: usize) -> i32;
 
     pub safe fn ksq_bind_parameter_count(statement: usize) -> i32;
     pub safe fn ksq_bind_null(statement: usize, index: i32) -> i32;

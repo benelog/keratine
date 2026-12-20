@@ -42,6 +42,41 @@ So each connection keeps the statements it prepared, by their SQL text, as the M
 `SqliteConnection::statements_prepared` counts the connection's calls to `sqlite3_prepare`, which the driver's tests read to show that a second run of the same SQL prepares nothing, and `cached_statements` how many it keeps.
 `notes/load.md` ("SQLite's statements kept (#71)") has what it saved.
 
+## SQLite's writers take turns (#72)
+
+SQLite lets one connection write at a time, and one that finds the database locked waits in the busy handler that `sqlite3_busy_timeout` installs, which sleeps for 1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50 and then 100 ms between tries and has no way to learn that the writer has finished.
+#57 measured `POST /api/todos` at about 20,000/s with a p99 of about 20 ms, and its trace had the workers asleep in `sqlite3_step` for 91 of their 96 busy seconds, so a write waited for milliseconds after the writer before it had finished; since #66 the pool has four connections for each processor, and as many write at once.
+So the connections that one `SqliteOptions` opens take turns to write in Rattle, before SQLite's lock, and the next writer is woken when one commits.
+
+- **The turn** is `WriteTurn`, a `Mutex<bool>` and a `Condvar` in an `Arc` that the options and their clones share, so a pool's connections share it.
+  A connection takes it before it steps a statement that may write, which `sqlite3_stmt_readonly` tells: INSERT, UPDATE, DELETE, DDL, `BEGIN IMMEDIATE` and `PRAGMA journal_mode` may, and SELECT, `BEGIN`, `COMMIT` and `ROLLBACK` don't.
+  It gives it back after a statement has ended, once `sqlite3_txn_state` says that the connection holds no write transaction, and wakes one waiter with `notify_one`.
+  So a write outside a transaction holds it for its one statement, and a transaction from its first write to its COMMIT or ROLLBACK, even one that a script opened with `BEGIN; INSERT …`; a write that failed before it took SQLite's lock gives it back at once, a COMMIT that failed keeps it with the transaction that is still open, and a connection dropped while it holds it gives it back after `sqlite3_close_v2` has rolled its transaction back.
+- **A transaction that may write starts with `BEGIN IMMEDIATE`**, which takes the turn and SQLite's write lock at its start and holds both to its end.
+  A deferred `BEGIN` that read, and then wrote after another connection had committed, fails with `SQLITE_BUSY_SNAPSHOT` (517) at once, whatever the busy timeout, since a read transaction can't be upgraded once another connection has modified the database (SQLite's `lang_transaction.html`); the driver's test of 16 threads that each read a counter and write it back in a transaction failed with 517 when `BEGIN IMMEDIATE` was planted back as `BEGIN`.
+  Taking the turn at a deferred transaction's first write was rejected for that reason: the turn would order the writers, and that transaction would still fail.
+  The cost is that a transaction that only reads, and isn't marked so, keeps the writers out until it ends; `TransactionOptions::read_only()` is still a plain `BEGIN` under `PRAGMA query_only`, which takes no turn and runs beside the writer in WAL mode, as reads outside a transaction do.
+- **The busy timeout bounds the wait for the turn.**
+  `take` waits on the condition variable until the timeout has passed, and then fails with `ErrorKind::Concurrency` and code 5, `SQLITE_BUSY`, as SQLite's own wait does, so `busy_timeout(Duration::ZERO)` fails at once, and a thread that holds the turn in a transaction and writes on another connection of the pool fails after the timeout, as it did, rather than waiting for itself for ever.
+  SQLite's busy handler stays set to the same timeout, for writers that don't share the turn: another process, or connections from options made apart; a write can so wait up to twice the timeout, for the turn and then for SQLite's lock.
+  The pool's `acquire_timeout` is unchanged: a caller waits for a connection, and then the connection for the turn.
+- **SQLite's lock still keeps the database whole.**
+  The turn only orders the writers that share it, and a statement that writes without `sqlite3_stmt_readonly` saying so still meets SQLite's lock and waits in its busy handler, as before; the turn makes that meeting rare, and correctness never depends on it.
+- **Fast rather than fair.**
+  A writer that comes while the turn is free takes it at once, ahead of one that has been woken and not yet run, as the pool's handoff does ("The pool's size, and its handoff (#66)" in `decisions/keratine-db.md`); tickets served in order were rejected, since a condition variable can't wake the one ticket that is next, and waking every waiter at each commit would wake dozens of threads for one to run.
+  The busy timeout bounds how long a writer can lose.
+- **A private in-memory database has no turn,** since each connection has its own.
+
+These were rejected:
+
+- **A busy handler in the shim that waits for a wakeup**, through `sqlite3_busy_handler`: SQLite calls it only after a try for its lock has failed, so the writers would still race for that lock, and the shim would hold a lock, a condition variable and state that Rattle can't see, where it now does one SQLite call in each function.
+- **A writer's lock in `keratine-db`'s pool:** the core knows no database, and MySQL's and PostgreSQL's writers lock rows, not the database, so many write at once.
+- **A connection kept for writes alone**, as many SQLite applications have: the driver would have to know before a transaction starts that it will write, and a second pool would hold it; the turn learns it at the first statement that writes.
+- **A table of turns by the file's path**, so that options made apart would share one: it is a lookup by name at run time, and two paths can name one file; options made apart wait for each other in SQLite's busy handler, as every writer did before.
+
+`ksq_stmt_readonly` and `ksq_txn_state` are the shim's 25th and 26th functions, and like the others each takes a handle that the driver made and does one SQLite call.
+`notes/load.md` ("SQLite's writers take turns (#72)") has what the turn changed.
+
 ## MySQL details
 
 - Parameters always go through server-side prepared statements, so a parameter never becomes SQL text.

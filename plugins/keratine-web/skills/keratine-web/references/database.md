@@ -56,6 +56,8 @@ Options follow `?`, joined by `&`, and an option that the driver does not know i
 A file is created if it is missing, in WAL mode with foreign keys enforced.
 `sqlite::memory:` is a private database for each connection, so its pool has one connection whatever is asked for.
 `SqliteOptions` has `busy_timeout(Duration)`, `setup(sql)` for a statement, such as a PRAGMA, that runs on each new connection, and `statement_cache(n)` for how many prepared statements each connection keeps by their SQL text, 64 by default and 0 for none.
+SQLite has one writer at a time, so a pool's connections take turns to write: a statement that writes waits for the turn, which a transaction that may write holds from its `BEGIN IMMEDIATE` to its end, and fails with `Concurrency` after `busy_timeout`, 5 seconds by default.
+Reads don't wait, outside a transaction or in a read-only one, so a transaction that only reads is started `read_only()`, or it keeps writers out until it ends.
 
 **MySQL.**
 
@@ -277,6 +279,7 @@ let open = db.transaction_with(report, |tx| tx.query("SELECT id FROM todo WHERE 
 
 `Isolation` is `ReadUncommitted`, `ReadCommitted`, `RepeatableRead` or `Serializable`.
 A database without a level gives the next stronger one: PostgreSQL runs `ReadUncommitted` as `ReadCommitted`, and SQLite runs every level as serializable.
+On SQLite, a transaction that isn't read-only takes the turn to write when it begins, so it never loses to another writer; a read-only one doesn't, and runs beside the writer.
 A nested transaction takes no options.
 
 A transaction that lost to another one, as a deadlock's victim, a serialization failure or a lock wait that ran out, fails with `ErrorKind::Concurrency` on every database, and the application runs the whole of it again:

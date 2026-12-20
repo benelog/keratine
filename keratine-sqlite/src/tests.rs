@@ -343,3 +343,163 @@ fn a_kept_statement_holds_no_lock() {
     drop(writer);
     let _ = std::fs::remove_file(&path);
 }
+
+/// A file in the temporary directory, removed with its WAL files when dropped.
+struct TempDb {
+    path: String,
+}
+
+impl TempDb {
+    fn new(name: &str) -> TempDb {
+        let path = std::env::temp_dir().join(format!("keratine-sqlite-{}-{}.db", name, std::process::id())).to_string_lossy().to_string();
+        let db = TempDb { path };
+        db.remove();
+        db
+    }
+
+    fn remove(&self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", self.path, suffix));
+        }
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+#[test]
+fn many_writers_take_turns_and_every_write_succeeds() {
+    use keratine_db::TransactionOptions;
+
+    const THREADS: usize = 16;
+    const ROUNDS: i64 = 40;
+    let file = TempDb::new("turns");
+    let options = SqliteOptions::file(&file.path);
+    let mut connections = Vec::new();
+    for _ in 0..THREADS {
+        connections.push(options.open().unwrap());
+    }
+    connections[0].execute_batch("CREATE TABLE counter (n INTEGER NOT NULL); INSERT INTO counter VALUES (0); CREATE TABLE note (by INTEGER NOT NULL)").unwrap();
+    let mut threads = Vec::new();
+    for (i, mut connection) in connections.into_iter().enumerate() {
+        // SQLite's own busy handler gives up at once, so a write that met another's lock would fail: only the turn
+        // makes the writers wait for each other.
+        crate::ffi::ksq_busy_timeout(connection.handle, 0);
+        threads.push(std::thread::spawn(move || -> Result<(), DbError> {
+            for _ in 0..ROUNDS {
+                // A write on its own, and a transaction that reads and then writes what it read.
+                connection.execute("INSERT INTO note (by) VALUES (?)", params![i as i64])?;
+                connection.begin(&TransactionOptions::new())?;
+                let n = connection.query("SELECT n FROM counter", params![])?[0].get::<i64>("n")?;
+                connection.execute("UPDATE counter SET n = ?", params![n + 1])?;
+                connection.commit()?;
+                assert!(!connection.holds_turn);
+            }
+            Ok(())
+        }));
+    }
+    for thread in threads {
+        thread.join().unwrap().unwrap();
+    }
+    let mut check = options.open().unwrap();
+    let total = THREADS as i64 * ROUNDS;
+    assert_eq!(check.query("SELECT n FROM counter", params![]).unwrap()[0].get::<i64>("n").unwrap(), total);
+    assert_eq!(check.query("SELECT count(*) AS c FROM note", params![]).unwrap()[0].get::<i64>("c").unwrap(), total);
+}
+
+#[test]
+fn a_pool_of_writers_loses_no_write() {
+    use keratine_db::PoolConfig;
+
+    const THREADS: usize = 24;
+    const ROUNDS: i64 = 25;
+    let file = TempDb::new("pool-turns");
+    let db = keratine_db::Database::new(SqliteOptions::file(&file.path), PoolConfig { max_connections: 8, ..PoolConfig::default() });
+    db.execute_batch("CREATE TABLE todo (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL)").unwrap();
+    let mut threads = Vec::new();
+    for _ in 0..THREADS {
+        let db = db.clone();
+        threads.push(std::thread::spawn(move || -> Result<(), DbError> {
+            for round in 0..ROUNDS {
+                // As `example-todo` adds a todo: an insert and a read of the new row, in one transaction.
+                let title = db.transaction(|tx| {
+                    let id = tx.insert("INSERT INTO todo (title) VALUES (?)", params![format!("t{}", round)], "id")?;
+                    tx.query_one("SELECT title FROM todo WHERE id = ?", params![id])?.ok_or(DbError::statement("gone"))?.get::<String>("title")
+                })?;
+                assert_eq!(title, format!("t{}", round));
+            }
+            Ok(())
+        }));
+    }
+    for thread in threads {
+        thread.join().unwrap().unwrap();
+    }
+    let count = db.query("SELECT count(*) AS c FROM todo", params![]).unwrap()[0].get::<i64>("c").unwrap();
+    assert_eq!(count, THREADS as i64 * ROUNDS);
+}
+
+#[test]
+fn a_writer_waits_for_the_turn_no_longer_than_its_busy_timeout() {
+    use keratine_db::TransactionOptions;
+    use std::time::{Duration, Instant};
+
+    let file = TempDb::new("turn-timeout");
+    let options = SqliteOptions::file(&file.path).busy_timeout(Duration::from_millis(200));
+    let mut first = options.open().unwrap();
+    let mut second = options.open().unwrap();
+    first.execute_batch(schema()).unwrap();
+    assert!(!first.holds_turn);
+
+    // A transaction that may write holds the turn from BEGIN IMMEDIATE to its end.
+    first.begin(&TransactionOptions::new()).unwrap();
+    assert!(first.holds_turn);
+    first.execute("INSERT INTO deck (name) VALUES (?)", params!["first"]).unwrap();
+    let started = Instant::now();
+    let busy = second.execute("INSERT INTO deck (name) VALUES (?)", params!["second"]).unwrap_err();
+    let waited = started.elapsed();
+    assert!(busy.is_concurrency_failure(), "{}", busy);
+    assert_eq!(busy.code(), Some(5));
+    assert!(waited >= Duration::from_millis(150), "{:?}", waited);
+    assert!(!second.holds_turn);
+
+    // Readers don't wait for the writer in WAL mode, in a read-only transaction or outside one, and see what was
+    // committed before it.
+    assert_eq!(second.query("SELECT count(*) AS c FROM deck", params![]).unwrap()[0].get::<i64>("c").unwrap(), 0);
+    second.begin(&TransactionOptions::new().read_only()).unwrap();
+    assert!(!second.holds_turn);
+    assert_eq!(second.query("SELECT count(*) AS c FROM deck", params![]).unwrap()[0].get::<i64>("c").unwrap(), 0);
+    second.commit().unwrap();
+
+    // Connections from options made apart don't share the turn, and meet SQLite's lock instead.
+    let mut apart = SqliteOptions::file(&file.path).busy_timeout(Duration::ZERO).open().unwrap();
+    let locked = apart.execute("INSERT INTO deck (name) VALUES (?)", params!["apart"]).unwrap_err();
+    assert!(locked.is_concurrency_failure(), "{}", locked);
+    assert_eq!(locked.code(), Some(5));
+
+    first.commit().unwrap();
+    assert!(!first.holds_turn);
+    assert_eq!(second.execute("INSERT INTO deck (name) VALUES (?)", params!["second"]).unwrap(), 1);
+
+    // A write that fails gives the turn back.
+    assert!(second.execute("INSERT INTO deck (name) VALUES (?)", params!["second"]).unwrap_err().is_unique_violation());
+    assert!(!second.holds_turn);
+    assert_eq!(first.execute("INSERT INTO deck (name) VALUES (?)", params!["third"]).unwrap(), 1);
+
+    // A connection dropped in a transaction gives the turn back, and SQLite rolls the transaction back.
+    first.begin(&TransactionOptions::new()).unwrap();
+    first.execute("INSERT INTO deck (name) VALUES (?)", params!["dropped"]).unwrap();
+    drop(first);
+    assert_eq!(second.execute("INSERT INTO deck (name) VALUES (?)", params!["fourth"]).unwrap(), 1);
+    assert_eq!(second.query("SELECT count(*) AS c FROM deck WHERE name = 'dropped'", params![]).unwrap()[0].get::<i64>("c").unwrap(), 0);
+
+    // A script that opens a transaction and writes in it holds the turn until the script that ends it.
+    second.execute_batch("BEGIN; INSERT INTO deck (name) VALUES ('script')").unwrap();
+    assert!(second.holds_turn);
+    second.execute_batch("COMMIT").unwrap();
+    assert!(!second.holds_turn);
+    drop(second);
+    drop(apart);
+}

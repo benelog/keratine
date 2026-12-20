@@ -67,6 +67,12 @@ int64_t ksq_last_insert_rowid(uintptr_t db) {
     return sqlite3_last_insert_rowid((sqlite3 *)db);
 }
 
+/* What transaction the connection holds: SQLITE_TXN_NONE (0), SQLITE_TXN_READ (1) or SQLITE_TXN_WRITE (2), over all
+ * its schemas. */
+int32_t ksq_txn_state(uintptr_t db) {
+    return sqlite3_txn_state((sqlite3 *)db, NULL);
+}
+
 /* Prepares the first statement of sql. `consumed` is how many bytes it took, so that the caller can go on to the
  * next. The statement is 0 for text with no statement in it, such as a comment. `persistent` says that the caller
  * keeps the statement for many uses, so that SQLite takes its memory from the heap rather than the connection's
@@ -100,6 +106,12 @@ int32_t ksq_step(uintptr_t statement) {
 /* Readies a statement for its next run: ends the run it was in, which lets go of any read of the database that it
  * held, and unbinds its parameters, which frees the copies of text and blobs that it held. It returns what
  * sqlite3_reset does, which repeats the error of the run's last step, if it failed. */
+/* Non-zero if the statement makes no change to the database file itself: true of SELECT and of BEGIN, COMMIT and
+ * ROLLBACK, false of INSERT, UPDATE, DELETE, DDL and BEGIN IMMEDIATE. */
+int32_t ksq_stmt_readonly(uintptr_t statement) {
+    return sqlite3_stmt_readonly((sqlite3_stmt *)statement);
+}
+
 int32_t ksq_reset(uintptr_t statement) {
     int32_t code = sqlite3_reset((sqlite3_stmt *)statement);
     sqlite3_clear_bindings((sqlite3_stmt *)statement);

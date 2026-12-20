@@ -85,6 +85,45 @@ What the cache saves is clearer in the server's own work: 64,400 to 65,900 user-
 
 So the parse that #57 found the largest part of a `GET /api/todos` is gone, and stepping the kept statement is now the driver's largest part.
 
+## SQLite's writers take turns (#72)
+
+Measured on 21 December 2026 from 04:31 to 04:38, on the 8-core machine of "Release and dev builds of the server (#57)" below, while other sessions proved their crates: the load average was between 9 and 61 through the runs, and is given for each.
+Before is `example-todo` at `9bbb9d8`, whose SQLite writers waited for each other in SQLite's busy handler, and after takes turns in Rattle ("SQLite's writers take turns (#72)" in `decisions/drivers.md`); both were built by `bazel build --config=release //example-todo:todo`, and nothing else differed.
+The client was `keratine-core/bench:load` from the same build, with `/api/todos 5 50 10`, and for a `POST` the body `'{"title":"load"}'`: 5 seconds over HTTP/1.1 on 50 kept-alive connections, then 5 over HTTP/2 on 50 connections of 10 streams each.
+Each run started a new server with its defaults on processors 0 to 3 (`taskset -c 0-3`, so 16 workers and a pool of 16), the client on 4 and 5, and two todos in a fresh SQLite file on `/dev/shm`; the two builds took turns, before, after, after and before, and the other way round in the next set.
+`perf stat -e instructions:u,instructions:k -p PID` counted the server's instructions in the last two sets.
+
+`POST /api/todos`, a transaction of an insert and a select:
+
+| Set, at | Build | HTTP/1.1 | HTTP/2 x10 | Instructions a request, user and kernel | Load average |
+|---|---|---|---|---|---|
+| 1, 04:31:24 | before | 53,842/s, p99 9.58 ms | 29,787/s, p99 31.81 ms | | 16 |
+| 1, 04:31:34 | after | 79,984/s, p99 1.00 ms | 78,907/s, p99 9.13 ms | | 14 |
+| 1, 04:31:45 | after | 79,785/s, p99 0.88 ms | 69,641/s, p99 8.59 ms | | 12 |
+| 1, 04:31:55 | before | 52,381/s, p99 11.01 ms | 27,809/s, p99 35.06 ms | | 11 |
+| 2, 04:32:47 | after | 40,525/s, p99 8.51 ms | 36,656/s, p99 22.05 ms | | 31 |
+| 2, 04:32:57 | before | 40,744/s, p99 18.55 ms | 28,688/s, p99 35.68 ms | | 30 |
+| 2, 04:33:07 | before | 34,128/s, p99 18.82 ms | 20,386/s, p99 48.77 ms | | 27 |
+| 2, 04:33:17 | after | 26,410/s, p99 8.92 ms | 26,324/s, p99 32.80 ms | | 32 |
+| 3, 04:34:56 | before | 66,860/s, p99 9.26 ms | 38,614/s, p99 26.04 ms | 98,000 and 44,500 | 50 |
+| 3, 04:35:06 | after | 43,811/s, p99 4.51 ms | 58,850/s, p99 12.43 ms | 115,100 and 61,300 | 44 |
+| 3, 04:35:16 | after | 67,632/s, p99 1.02 ms | 64,180/s, p99 9.03 ms | 114,900 and 61,600 | 39 |
+| 3, 04:35:27 | before | 53,005/s, p99 9.35 ms | 26,183/s, p99 35.75 ms | 97,400 and 44,800 | 33 |
+| 4, 04:35:38 | after | 75,993/s, p99 0.92 ms | 73,370/s, p99 8.56 ms | 115,100 and 61,800 | 28 |
+| 4, 04:35:48 | before | 41,180/s, p99 9.93 ms | 31,535/s, p99 30.37 ms | 100,700 and 46,500 | 25 |
+| 4, 04:35:58 | before | 54,858/s, p99 9.49 ms | 48,269/s, p99 19.03 ms | 101,100 and 44,100 | 24 |
+| 4, 04:36:09 | after | 62,743/s, p99 1.07 ms | 53,513/s, p99 10.62 ms | 114,200 and 61,900 | 21 |
+
+Over HTTP/1.1, the p99 of after was 0.88 to 1.07 ms in five of its eight runs and 4.5 to 8.9 ms in the three at load averages of 31 to 44, and before's was 9.3 to 11.0 ms in six runs and 18.6 and 18.8 ms in set 2, so every run of after had a lower p99 than every run of before.
+The median rose from 0.13 to 0.48 ms to 0.61 to 1.41 ms, since every write now waits its turn in line, rather than most finding the lock free and a few sleeping for milliseconds.
+The mean rate over the eight runs of each was 59,610/s against 49,625/s over HTTP/1.1 (+20%) and 57,680/s against 31,409/s over HTTP/2 (+84%), whose p99 fell from 19 to 49 ms to 8.6 to 33 ms.
+After was faster in all eight neighbouring pairs over HTTP/2, and in five of the eight over HTTP/1.1; of the other three, one was within 0.6%, and two ran at load averages of 27 to 32 and 44 to 50, where the other sessions' work took the server's processors.
+The turn costs the server's processor: about 115,000 user-space instructions a request against 97,000 to 101,000, and 61,000 in the kernel against 44,000; `perf record -F 999 --call-graph lbr` on after put 5.6% of the server's samples under `WriteTurn::take` and 2.0% under `give_back`.
+Every one of the 7.9 million `POST`s got a 201, and no server logged an error or exited with a status other than 0.
+
+`GET /api/todos`, which reads outside a transaction and takes no turn, in seven runs of each taking turns the same way, at load averages of 9 to 56: before 140,729, 99,609, 56,450, 59,811, 59,369, 72,858 and 151,520/s over HTTP/1.1, and after 87,223, 88,885, 85,854, 43,427, 58,047, 76,665 and 61,630/s.
+The rate of one binary moved by two times from run to run with the machine's load, while the server's work for each request, counted in the last ten runs, stayed the same in both: 61,500 to 66,400 user-space instructions, 24,900 to 30,300 in the kernel, and 14.8 to 21.8 µs of processor time; every request got a 200.
+
 ## Stalled clients
 
 40 clients each sent half a request head and stopped.
