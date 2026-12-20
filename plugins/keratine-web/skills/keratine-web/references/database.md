@@ -1,7 +1,7 @@
 # Databases: `keratine_db` and its drivers
 
 `keratine_db` (`@keratine//keratine-db:keratine_db`) has the pool, statements, rows, transactions and errors, and knows no database.
-A driver crate implements it for one: `keratine_sqlite`, `keratine_mysql` (MySQL and MariaDB) and `keratine_postgres`.
+A driver crate implements it for one: `keratine_sqlite`, `keratine_mysql` (MySQL and MariaDB), `keratine_postgres` and `keratine_libsql` (a libSQL server, Turso's or `sqld`).
 The types follow Spring's `JdbcTemplate`, `NamedParameterJdbcTemplate` and `TransactionTemplate`, so that is the analogy to reason by, not sqlx or an ORM.
 SQL is written by hand, and there is no query builder, no migration tool and no mapping by derive.
 
@@ -13,12 +13,13 @@ A program names the drivers it links, and a URL picks one of them by its scheme:
 
 ```rust
 use keratine_db::{Database, DbError, Drivers, PoolConfig};
+use keratine_libsql::LibsqlDriver;
 use keratine_mysql::MySqlDriver;
 use keratine_postgres::PostgresDriver;
 use keratine_sqlite::SqliteDriver;
 
 fn open(url: &str) -> Result<Database, DbError> {
-    let drivers = Drivers::new().with(SqliteDriver).with(MySqlDriver).with(PostgresDriver);
+    let drivers = Drivers::new().with(SqliteDriver).with(MySqlDriver).with(PostgresDriver).with(LibsqlDriver);
     drivers.open(url, PoolConfig::default())
 }
 ```
@@ -32,6 +33,7 @@ A driver can also be used alone, with its options type in place of a URL:
 ```rust
 let db = SqliteOptions::file("todo.db").pool(10);
 let db = PostgresOptions::from_url(&url)?.pool(10);
+let db = LibsqlOptions::from_url("libsql://todo-me.turso.io")?.auth_token(&token)?.pool(10);
 let db = MySqlOptions::new("127.0.0.1", 3306, "kera", "secret").database("todo").pool(10);
 ```
 
@@ -45,6 +47,7 @@ An application that should refuse to start without its database runs a statement
 | SQLite | `sqlite:todo.db`, `sqlite:///var/db/todo.db`, `sqlite::memory:` | |
 | MySQL, MariaDB | `mysql://user:password@host:3306/database`, `mariadb://...` | 3306 |
 | PostgreSQL | `postgres://user:password@host:5432/database`, `postgresql://...` | 5432 |
+| libSQL | `libsql://host?authToken=TOKEN` and `https://host` over TLS, `http://host:8080` in plain text; `wss://` and `ws://` read as `https://` and `http://` | 443, 80 |
 
 The user, the password and the database may be percent-encoded, and a host may be an IPv6 address in brackets.
 Options follow `?`, joined by `&`, and an option that the driver does not know is ignored.
@@ -86,6 +89,23 @@ Authentication is SCRAM-SHA-256, PostgreSQL's default since version 14.
 md5 is refused, and a password in clear is sent only over TLS.
 As of 20 December 2026 the driver's live check has passed over plain TCP; `sslmode` has not been run against a live server yet, so check it against the user's server before relying on it.
 
+**libSQL.**
+The driver speaks Hrana over HTTP through `keratine_client`, with no C, and its target's `system` is `sqlite`, since the SQL is SQLite's: write SQLite's SQL, and a table's definition for SQLite serves it.
+
+| Option | Meaning |
+|---|---|
+| `authToken=TOKEN` | The token, sent as `Authorization: Bearer`; `LibsqlOptions::auth_token(&token)` sets it without a URL. It goes only over TLS, or over `http://` to this machine |
+| `tls_ca=PATH` | A PEM file of the certificates to trust; the system's bundle by default |
+
+What differs from SQLite's driver:
+
+- A connection holds no socket: outside a transaction each statement is one HTTP exchange, and a transaction is a stream on the server, which drops it after about ten seconds of rest, so keep a transaction short.
+- A read-only transaction is refused with a `Usage` error, since the server doesn't enforce one.
+- A transaction that holds the write lock while another statement waits is ended by the server after about five seconds; its next statement and its commit fail with `Concurrency`, and it runs again.
+- `query_each` reads the whole result first, up to 16 MiB, and `Fetch` changes nothing.
+- `execute_many` sends a thousand rows for each exchange, and each commits by itself outside a transaction, so a large batch is much faster inside one.
+- A NaN binds as NULL, as it does on SQLite, and an infinite float is refused.
+
 ## Statements
 
 `Database` is the pool.
@@ -113,7 +133,7 @@ db.execute_batch("CREATE TABLE IF NOT EXISTS a (id INTEGER); CREATE TABLE IF NOT
 | `execute_many(sql, batch)` | The rows changed in all, over one statement run for each element |
 | `execute_batch(sql)` | Nothing; several statements separated by `;`, with no parameters, as a schema script is |
 
-`insert` gets the new row's id the same way on every database: from SQLite's and MySQL's last insert id, and from PostgreSQL by appending `RETURNING key`.
+`insert` gets the new row's id the same way on every database: from SQLite's, MySQL's and libSQL's last insert id, and from PostgreSQL by appending `RETURNING key`.
 So write a plain INSERT, without `RETURNING`, and name the key column.
 A parameter never becomes part of the SQL text on any driver, so values from a request are safe as parameters and never as `format!` into the SQL.
 Table and column names cannot be parameters; pick them from a fixed list in code.
@@ -357,7 +377,7 @@ match users.add(&name) {
 ## SQL that differs
 
 The statements are the same for every database as long as the SQL is common to them.
-Where it is not, as in a table's definition, `db.target().system` says which database the pool is connected to: `sqlite`, `mysql` or `postgresql`.
+Where it is not, as in a table's definition, `db.target().system` says which database the pool is connected to: `sqlite`, `mysql` or `postgresql`, and `sqlite` for a libSQL server.
 
 ```rust
 fn create_table(db: &Database) -> &'static str {

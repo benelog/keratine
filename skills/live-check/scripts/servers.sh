@@ -7,7 +7,7 @@
 #   servers.sh down NAME...    stops each (it stays, with its data, for the next run)
 #   servers.sh status          what exists, and each one's URL
 #
-# NAME is mysql, mysql-native, mariadb or postgres.
+# NAME is mysql, mysql-native, mariadb, postgres or libsql.
 # Stop only what `up` reported as started: one that was already running belongs to whoever started it.
 set -euo pipefail
 
@@ -17,7 +17,8 @@ url() {
         mysql-native) echo "mysql://old:oldpw@127.0.0.1:3308/keratine" ;;
         mariadb) echo "mysql://kera:kerapw@127.0.0.1:3309/keratine" ;;
         postgres) echo "postgres://kera:kerapw@127.0.0.1:5433/keratine" ;;
-        *) echo "unknown server: $1 (mysql, mysql-native, mariadb or postgres)" >&2; exit 2 ;;
+        libsql) echo "http://127.0.0.1:8099" ;;
+        *) echo "unknown server: $1 (mysql, mysql-native, mariadb, postgres or libsql)" >&2; exit 2 ;;
     esac
 }
 
@@ -35,6 +36,8 @@ create() {
         postgres)
             docker run -d --name keratine-postgres -e POSTGRES_USER=kera -e POSTGRES_PASSWORD=kerapw \
                 -e POSTGRES_DB=keratine -p 127.0.0.1:5433:5432 postgres:17 ;;
+        libsql)
+            docker run -d --name keratine-libsql -p 127.0.0.1:8099:8080 ghcr.io/tursodatabase/libsql-server:latest ;;
     esac >/dev/null
 }
 
@@ -44,11 +47,18 @@ ready() {
         mysql|mysql-native) docker exec "keratine-$1" mysqladmin ping -h127.0.0.1 --protocol=tcp -uroot -prootpw --silent ;;
         mariadb) docker exec keratine-mariadb mariadb-admin ping -h127.0.0.1 --protocol=tcp -uroot -prootpw --silent ;;
         postgres) docker exec keratine-postgres pg_isready -q -h 127.0.0.1 -U kera -d keratine ;;
+        # The image has no client of its own, so the check is from this side of the port.
+        libsql) curl -sf http://127.0.0.1:8099/health ;;
     esac >/dev/null 2>&1
 }
 
+# A missing container is asked about apart, since `docker inspect -f` prints an empty line for it before failing.
 state() {
-    docker inspect -f '{{.State.Status}}' "keratine-$1" 2>/dev/null || echo "missing"
+    if docker container inspect "keratine-$1" >/dev/null 2>&1; then
+        docker container inspect -f '{{.State.Status}}' "keratine-$1"
+    else
+        echo "missing"
+    fi
 }
 
 command=${1:-status}
@@ -86,7 +96,7 @@ case "$command" in
             fi
         done ;;
     status)
-        for name in mysql mysql-native mariadb postgres; do
+        for name in mysql mysql-native mariadb postgres libsql; do
             echo "$name  $(state "$name")  $(url "$name")"
         done ;;
     *) echo "usage: servers.sh up|down NAME... | status" >&2; exit 2 ;;

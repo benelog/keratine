@@ -27,7 +27,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
   A crate ported from crates.io under `third_party/`, such as rustls-webpki, counts as one of them: it depends on std alone, and `third_party/rustls-webpki/README.md` says how one is ported.
   Code that is general, such as a hash or a cipher, goes into one of them or a new `kera-*` crate, not into a driver.
 - **A module names what it is tied to.**
-  `keratine-sqlite`, `keratine-mysql` and `keratine-postgres` implement `keratine_db::Connection` and `keratine_db::Driver`; the core of keratine-db knows no database.
+  `keratine-sqlite`, `keratine-mysql`, `keratine-postgres` and `keratine-libsql` implement `keratine_db::Connection` and `keratine_db::Driver`; the core of keratine-db knows no database.
 - **No reflection and no lookup by name at run time.**
   A handler is a closure or a function registered in code, and a type converts to JSON or from a row by code that it writes.
 - **Foreign code is the exception, and it is named.**
@@ -44,6 +44,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
 - `bazel run //keratine-mysql:live_check -- mysql://kera:kerapw@127.0.0.1:3307/keratine?allow_public_key_retrieval=true` checks the MySQL driver against a live server.
   `keratine-mysql/README.md` has the runs that cover each authentication path.
 - `bazel run //keratine-postgres:live_check -- postgres://kera:kerapw@127.0.0.1:5433/keratine` checks the PostgreSQL driver against a live server, such as `docker run -e POSTGRES_USER=kera -e POSTGRES_PASSWORD=kerapw -e POSTGRES_DB=keratine -p 127.0.0.1:5433:5432 postgres:17`.
+- `bazel run //keratine-libsql:live_check -- http://127.0.0.1:8099` checks the libSQL driver against a live server, such as `sqld` from `skills/live-check/scripts/servers.sh up libsql`; a token can follow the URL.
 - `bazel run //kera-tls:live_check -- www.google.com 443` fetches a page over TLS 1.3 with the system's CA bundle.
   It prints how long each part of the handshake took, and `--connections N` repeats it; `notes/load.md` has the numbers.
 - `bazel run //kera-tls:live_server -- CHAIN_PEM KEY_PEM [PORT] [CONNECTIONS] [ALPN]` serves a page over TLS 1.3 on the loopback for `curl --tlsv1.3` and `openssl s_client -tls1_3`; `kera-tls/README.md` has the commands that make a certificate and fetch the page.

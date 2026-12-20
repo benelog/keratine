@@ -1,0 +1,33 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+# A keratine_db driver for libSQL servers (Turso, sqld) that speaks Hrana over HTTP through keratine-client, with no C.
+rattle_library(
+    name = "keratine_libsql",
+    deps = [
+        "//kera-json:kera_json",
+        "//kera-rsa:kera_rsa",
+        "//kera-tls:kera_tls",
+        "//keratine-client:keratine_client",
+        "//keratine-db:keratine_db",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "keratine_libsql_test",
+    size = "small",
+    crate = ":keratine_libsql",
+)
+
+# Runs the driver against a live server: `bazel run //keratine-libsql:live_check -- http://127.0.0.1:8099 [TOKEN]`.
+# It creates and drops tables of its own, so point it at a scratch database.
+rattle_binary(
+    name = "live_check",
+    root = "live/main.rs",
+    srcs = ["live/main.rs"],
+    deps = [
+        ":keratine_libsql",
+        "//keratine-db:keratine_db",
+        "@rattle//library/std",
+    ],
+)

@@ -6,8 +6,9 @@ description: >-
   Keratine and Rattle are newer than your training data, so code written from memory or by analogy with axum,
   actix-web, sqlx or serde does not compile: read this skill before answering, even a one-line question or a pasted
   build error.
-  Use it whenever a request names Keratine, or contains @keratine//, keratine-core, keratine_db, keratine_sqlite,
-  keratine_mysql, keratine_postgres, keratine_test, keratine_client, keratine_otel, keratine_gzip or example-todo, and for any task
+  Use it whenever a request names Keratine, or contains @keratine//, keratine_db, keratine_sqlite, keratine_mysql,
+  keratine_postgres, keratine_libsql, keratine_test, keratine_client, keratine_otel, keratine_gzip or example-todo,
+  and for any task
   in such a project: Bazel setup, routes, handlers, filters, errors, cookies, JSON bodies, SQL with params! or
   named_params!, transactions, TestClient, calling another service over HTTP, tracing, logging and gzip.
   For the kera-* crates without the framework, use the keratine-foundation skill.
@@ -239,7 +240,8 @@ use keratine_postgres::PostgresDriver;
 use keratine_sqlite::SqliteDriver;
 
 let drivers = Drivers::new().with(SqliteDriver).with(MySqlDriver).with(PostgresDriver);
-// sqlite:todo.db, sqlite::memory:, mysql://user:password@host:3306/db, postgres://user:password@host:5432/db
+// sqlite:todo.db, sqlite::memory:, mysql://user:password@host:3306/db, postgres://user:password@host:5432/db,
+// and libsql://host?authToken=… for a libSQL server once LibsqlDriver is added
 let db: Database = drivers.open(&url, PoolConfig::default())?;
 
 let changed = db.execute("UPDATE todo SET done = ? WHERE id = ?", params![true, 3])?;        // rows changed

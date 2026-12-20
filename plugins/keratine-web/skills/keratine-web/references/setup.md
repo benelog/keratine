@@ -92,6 +92,7 @@ A crate is used in code by the name after the colon.
 | Databases | `@keratine//keratine-db:keratine_db`, and each driver the program links |
 | The MySQL driver | `@keratine//keratine-mysql:keratine_mysql` |
 | The PostgreSQL driver | `@keratine//keratine-postgres:keratine_postgres` |
+| The libSQL driver, for Turso and `sqld` | `@keratine//keratine-libsql:keratine_libsql` |
 | The SQLite driver | `@keratine//keratine-sqlite:keratine_sqlite`, and the next section |
 | An HTTP client, for `http` and `https` | `@keratine//keratine-client:keratine_client` |
 | Tracing with OpenTelemetry | `@keratine//keratine-otel:keratine_otel`, `@keratine//kera-otlp:kera_otlp` |

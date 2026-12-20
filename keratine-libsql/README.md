@@ -1,0 +1,39 @@
+# keratine-libsql
+
+A `keratine_db` driver for libSQL servers, Turso's and `sqld`, that speaks Hrana over HTTP (`POST /v2/pipeline`, in JSON) through `keratine-client`, written in Rattle with no C.
+`src/lib.rs` says what it supports, and "libSQL over HTTP" in `notes/decisions/drivers.md` says why.
+It came from til, which wrote it as `til_libsql` to move from Go to Keratine and has served its production database with it since 20 December 2026.
+
+## Checking it against a live server
+
+`live_check` creates two tables, writes every kind of value, reads it back, and checks a unique and a foreign key violation, bad SQL, parameters that don't match, a second statement refused, and `insert` refused for what is not an INSERT.
+Then it checks transactions: a commit, a rollback, a nested one that fails, undone to its savepoint with the outer one committed, a script inside one, and a read-only one refused before it starts.
+One rests for 12 seconds, past the server's limit for a stream (`STREAM_EXPIRED`), and its next statements and its commit fail with `Connection`, with none of its rows kept.
+It sets two connections against each other: one holds the write lock in a transaction while the other's statement waits, the server ends the first after about five seconds and runs the second, and the first gets `ErrorKind::Concurrency`, loses its changes, and passes when it runs again.
+Then it times `execute_many` of 2,500 rows on its own and in a transaction, and 200 statements one at a time, and checks that a batch that fails part way keeps the rows before the error, and none in a transaction, `query_each`, and a callback that stops early.
+It prints `all checks passed`, or the error and exits with 1.
+
+```sh
+skills/live-check/scripts/servers.sh up libsql     # or: docker run -d --name keratine-libsql -p 127.0.0.1:8099:8080 ghcr.io/tursodatabase/libsql-server:latest
+bazel run //keratine-libsql:live_check -- http://127.0.0.1:8099
+bazel run //example-todo:todo -- --db http://127.0.0.1:8099 --port 8090
+```
+
+It passed against `sqld` 0.24.33 (ebdb7b6d, 2026-12-16), from `ghcr.io/tursodatabase/libsql-server:latest`, on 20 December 2026, over plain HTTP, with no token and again with one, which a server without authentication ignores; the same URL with a token and a host other than this machine was refused before connecting.
+`execute_many` took 2,500 rows in 3.4 to 4.6 s on its own, since each step commits by itself, and in 76 to 88 ms in a transaction; 200 statements one at a time took 0.85 to 1.0 s.
+The example served its API on the same server that day: a todo added, changed, listed by `done`, deleted, and the page rendered.
+
+What has not been checked here against a live server: Turso over `libsql://` or `https://` with a token, `tls_ca`, and a server that names a `base_url` for a stream.
+
+## Left out
+
+- **`query_each` as a stream or a cursor.**
+  It reads the whole result, as `/v2/pipeline` sends it, up to the client's 16 MiB for a body; Hrana 3's `/v3/cursor` would let `Fetch::Cursor` mean something.
+- **Read-only transactions.**
+  `sqld` takes `BEGIN TRANSACTION READONLY` and still runs the changes inside it, and refuses `PRAGMA query_only`, so `begin` refuses them with a `Usage` error rather than run one that isn't.
+- **WebSocket.**
+  `wss://` and `ws://` URLs are read as `https://` and `http://`.
+- **A transaction that SQLite rolls back by itself**, as `INSERT OR ROLLBACK` does, is not noticed, so the statements after it run outside a transaction, as they do on `keratine-sqlite`; Hrana 3's `get_autocommit` would let the driver ask.
+  The one that the server ends, `TRANSACTION_TIMEOUT`, is noticed, and what follows is refused.
+- **Contracts.**
+  The crate is proved memory safe with no contracts; the reader of the server's JSON (`src/wire.rs`) is where one would go.

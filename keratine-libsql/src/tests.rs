@@ -1,0 +1,350 @@
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use kera_json::Json;
+use keratine_db::{Connect, Connection, ErrorKind, TransactionOptions, Value};
+
+use crate::{wire, LibsqlConnection, LibsqlOptions};
+
+#[test]
+fn a_pipeline_carries_each_kind_of_argument() {
+    let params = [Value::Null, Value::Int(-9007199254740993), Value::Float(1.5), Value::Text("a \"b\"".to_string()), Value::Blob(vec![0, 255])];
+    let body = wire::pipeline(None, vec![wire::execute("SELECT ?", &params, true).unwrap(), wire::close()]).to_compact();
+    assert_eq!(
+        body,
+        "{\"baton\":null,\"requests\":[{\"type\":\"execute\",\"stmt\":{\"sql\":\"SELECT ?\",\"args\":[{\"type\":\"null\"},\
+         {\"type\":\"integer\",\"value\":\"-9007199254740993\"},{\"type\":\"float\",\"value\":1.5},\
+         {\"type\":\"text\",\"value\":\"a \\\"b\\\"\"},{\"type\":\"blob\",\"base64\":\"AP8=\"}],\"want_rows\":true}},{\"type\":\"close\"}]}"
+    );
+    let next = wire::pipeline(Some("abc"), vec![wire::sequence("BEGIN")]).to_compact();
+    assert_eq!(next, "{\"baton\":\"abc\",\"requests\":[{\"type\":\"sequence\",\"sql\":\"BEGIN\"}]}");
+}
+
+#[test]
+fn a_nan_goes_as_null_and_an_infinity_is_refused() {
+    let nan = wire::execute("SELECT ?", &[Value::Float(f64::NAN)], true).unwrap().to_compact();
+    assert!(nan.contains("\"args\":[{\"type\":\"null\"}]"), "{}", nan);
+    let refused = wire::execute("SELECT ?", &[Value::Float(f64::INFINITY)], true).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage);
+    assert!(wire::batch("SELECT ?", &[vec![Value::Int(1)], vec![Value::Float(f64::NEG_INFINITY)]]).is_err());
+}
+
+#[test]
+fn a_batch_runs_each_step_only_after_the_one_before() {
+    let body = wire::batch("INSERT INTO t (a) VALUES (?)", &[vec![Value::Int(1)], vec![Value::Int(2)], vec![Value::Int(3)]]).unwrap().to_compact();
+    assert_eq!(
+        body,
+        "{\"type\":\"batch\",\"batch\":{\"steps\":[\
+         {\"stmt\":{\"sql\":\"INSERT INTO t (a) VALUES (?)\",\"args\":[{\"type\":\"integer\",\"value\":\"1\"}],\"want_rows\":false}},\
+         {\"condition\":{\"type\":\"ok\",\"step\":0},\"stmt\":{\"sql\":\"INSERT INTO t (a) VALUES (?)\",\"args\":[{\"type\":\"integer\",\"value\":\"2\"}],\"want_rows\":false}},\
+         {\"condition\":{\"type\":\"ok\",\"step\":1},\"stmt\":{\"sql\":\"INSERT INTO t (a) VALUES (?)\",\"args\":[{\"type\":\"integer\",\"value\":\"3\"}],\"want_rows\":false}}]}}"
+    );
+}
+
+// What sqld 0.24.33 answered to a batch of three INSERTs whose second broke a key, on 20 December 2026, shortened.
+const BATCH_REPLY: &str = "{\"type\":\"batch\",\"result\":{\"step_results\":[{\"cols\":[],\"rows\":[],\"affected_row_count\":1,\
+    \"last_insert_rowid\":\"10\",\"replication_index\":null,\"rows_read\":1,\"rows_written\":1,\"query_duration_ms\":5.555},null,null],\
+    \"step_errors\":[null,{\"message\":\"SQLite error: UNIQUE constraint failed: p.id\",\"code\":\"SQLITE_CONSTRAINT\"},null],\
+    \"replication_index\":\"5\"}}";
+
+#[test]
+fn a_batch_stops_at_its_first_error() {
+    let response = Json::parse(BATCH_REPLY).unwrap();
+    let outcome = wire::batch_outcome(&response, 3).unwrap();
+    assert_eq!(outcome.affected, 1);
+    assert_eq!(outcome.failed.unwrap().kind(), ErrorKind::UniqueViolation);
+    assert!(!outcome.ends_transaction);
+    // A batch result for another number of steps than were sent is not believed.
+    assert_eq!(wire::batch_outcome(&response, 2).err().map(|error| error.kind()), Some(ErrorKind::Connection));
+    let whole = Json::parse(
+        "{\"type\":\"batch\",\"result\":{\"step_results\":[{\"affected_row_count\":1},{\"affected_row_count\":2}],\"step_errors\":[null,null]}}",
+    )
+    .unwrap();
+    let outcome = wire::batch_outcome(&whole, 2).unwrap();
+    assert_eq!(outcome.affected, 3);
+    assert!(outcome.failed.is_none());
+    let skipped = Json::parse("{\"result\":{\"step_results\":[null],\"step_errors\":[null]}}").unwrap();
+    assert!(wire::batch_outcome(&skipped, 1).is_err());
+}
+
+// What Turso answered to a SELECT, shortened.
+const REPLY: &str = "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":{\
+    \"cols\":[{\"name\":\"id\",\"decltype\":\"INTEGER\"},{\"name\":\"title\",\"decltype\":\"TEXT\"},{\"name\":\"score\",\"decltype\":null},\
+    {\"name\":\"data\",\"decltype\":\"BLOB\"},{\"name\":\"gone\",\"decltype\":null}],\
+    \"rows\":[[{\"type\":\"integer\",\"value\":\"22\"},{\"type\":\"text\",\"value\":\"한글\"},{\"type\":\"float\",\"value\":0.25},\
+    {\"type\":\"blob\",\"base64\":\"AP8\"},{\"type\":\"null\"}]],\
+    \"affected_row_count\":0,\"last_insert_rowid\":null,\"replication_index\":null,\"rows_read\":1,\"rows_written\":0,\"query_duration_ms\":0.1}}},\
+    {\"type\":\"ok\",\"response\":{\"type\":\"close\"}}]}";
+
+#[test]
+fn a_reply_becomes_rows() {
+    let reply = wire::reply(REPLY).unwrap();
+    assert!(reply.baton.is_none());
+    assert_eq!(reply.results.len(), 2);
+    let rows = wire::outcome(wire::response_of(&reply.results[0]).unwrap()).unwrap().into_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<i64>("id").unwrap(), 22);
+    assert_eq!(rows[0].get::<String>("title").unwrap(), "한글");
+    assert_eq!(rows[0].get::<f64>("score").unwrap(), 0.25);
+    // The server writes base64 without padding.
+    assert_eq!(rows[0].get::<Vec<u8>>("data").unwrap(), vec![0, 255]);
+    assert_eq!(rows[0].get::<Option<String>>("gone").unwrap(), None);
+}
+
+#[test]
+fn a_write_reports_its_rows_and_its_key() {
+    let text = "{\"baton\":\"next\",\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":{\
+        \"cols\":[],\"rows\":[],\"affected_row_count\":1,\"last_insert_rowid\":\"9223372036854775807\"}}}]}";
+    let reply = wire::reply(text).unwrap();
+    assert_eq!(reply.baton.as_deref(), Some("next"));
+    let outcome = wire::outcome(wire::response_of(&reply.results[0]).unwrap()).unwrap();
+    assert_eq!(outcome.affected, 1);
+    assert_eq!(outcome.last_insert_rowid, Some(i64::MAX));
+}
+
+#[test]
+fn a_server_error_has_a_kind() {
+    let text = "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\":\"error\",\"error\":{\"message\":\"UNIQUE constraint failed: t.name\",\
+        \"code\":\"SQLITE_CONSTRAINT_UNIQUE\"}}]}";
+    let reply = wire::reply(text).unwrap();
+    let error = wire::response_of(&reply.results[0]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::UniqueViolation);
+    assert!(error.message().contains("UNIQUE constraint failed"));
+    assert_eq!(wire::kind_of("SQLITE_CONSTRAINT_PRIMARYKEY", ""), ErrorKind::UniqueViolation);
+    assert_eq!(wire::kind_of("SQLITE_CONSTRAINT_FOREIGNKEY", ""), ErrorKind::ForeignKeyViolation);
+    // sqld gives the primary code alone, and SQLite's message tells the constraints apart (sqld 0.24.33).
+    assert_eq!(wire::kind_of("SQLITE_CONSTRAINT", "SQLite error: UNIQUE constraint failed: u.name"), ErrorKind::UniqueViolation);
+    assert_eq!(wire::kind_of("SQLITE_CONSTRAINT", "SQLite error: FOREIGN KEY constraint failed"), ErrorKind::ForeignKeyViolation);
+    assert_eq!(wire::kind_of("SQLITE_CONSTRAINT", "SQLite error: NOT NULL constraint failed: u.name"), ErrorKind::Statement);
+    assert_eq!(wire::kind_of("SQLITE_BUSY_SNAPSHOT", ""), ErrorKind::Concurrency);
+    assert_eq!(wire::kind_of("TRANSACTION_TIMEOUT", "Transaction timed out"), ErrorKind::Concurrency);
+    assert_eq!(wire::kind_of("STREAM_EXPIRED", ""), ErrorKind::Connection);
+    assert_eq!(wire::kind_of("ARGS_INVALID", "Arguments do not match SQL parameters"), ErrorKind::Statement);
+    assert_eq!(wire::kind_of("SQL_PARSE_ERROR", "UNIQUE constraint failed"), ErrorKind::Statement);
+    assert!(wire::ends_transaction("TRANSACTION_TIMEOUT"));
+    assert!(!wire::ends_transaction("SQLITE_CONSTRAINT"));
+}
+
+#[test]
+fn a_malformed_reply_is_an_error_and_not_a_panic() {
+    for text in ["", "[]", "{}", "{\"results\":3}", "{\"results\":[{}]}", "{\"results\":[{\"type\":\"ok\"}]}", "{\"results\":[{\"type\":\"error\"}]}"] {
+        let failed = match wire::reply(text) {
+            Ok(reply) => match reply.results.first() {
+                Some(result) => wire::response_of(result).and_then(wire::outcome).is_err(),
+                None => true,
+            },
+            Err(error) => error.kind() == ErrorKind::Connection,
+        };
+        assert!(failed, "{}", text);
+    }
+    for result in [
+        "{\"cols\":[{\"name\":\"a\"},{\"name\":\"b\"}],\"rows\":[[{\"type\":\"null\"}]]}",
+        "{\"cols\":[{\"name\":\"a\"}],\"rows\":[3]}",
+        "{\"cols\":[{\"name\":\"a\"}],\"rows\":[[{\"type\":\"integer\",\"value\":\"x\"}]]}",
+        "{\"cols\":[{\"name\":\"a\"}],\"rows\":[[{\"type\":\"integer\",\"value\":\"99999999999999999999\"}]]}",
+        "{\"cols\":[{\"name\":\"a\"}],\"rows\":[[{\"type\":\"float\",\"value\":\"1.5\"}]]}",
+        "{\"cols\":[{\"name\":\"a\"}],\"rows\":[[{\"type\":\"text\",\"value\":3}]]}",
+        "{\"cols\":[{\"name\":\"a\"}],\"rows\":[[{\"type\":\"blob\",\"base64\":\"a*bc\"}]]}",
+        "{\"cols\":[{\"name\":\"a\"}],\"rows\":[[{\"type\":\"date\"}]]}",
+    ] {
+        let response = Json::object().with("result", Json::parse(result).unwrap());
+        assert_eq!(wire::outcome(&response).err().map(|error| error.kind()), Some(ErrorKind::Connection), "{}", result);
+    }
+}
+
+#[test]
+fn urls_name_the_server() {
+    let options = LibsqlOptions::from_url("http://127.0.0.1:8099").unwrap();
+    assert_eq!(options.base, "http://127.0.0.1:8099");
+    let target = options.target();
+    assert_eq!(target.system, "sqlite");
+    assert_eq!(target.host.as_deref(), Some("127.0.0.1"));
+    assert_eq!(target.port, Some(8099));
+    assert_eq!(LibsqlOptions::from_url("http://127.0.0.1:8099/").unwrap().base, "http://127.0.0.1:8099");
+    let with_token = LibsqlOptions::from_url("ws://localhost/?authToken=abc.def").unwrap();
+    assert_eq!(with_token.base, "http://localhost");
+    assert_eq!(with_token.token.as_deref(), Some("abc.def"));
+    assert_eq!(format!("{:?}", with_token), "LibsqlOptions { base: \"http://localhost\", token: given }");
+    assert_eq!(LibsqlOptions::from_url("http://[::1]:8080").unwrap().base, "http://[::1]:8080");
+    assert!(LibsqlOptions::from_url("postgres://db.local/x").is_err());
+    assert!(LibsqlOptions::from_url("til.db").is_err());
+    for refused in ["http://db.local/x", "http://user:pw@db.local", "http://db.local?authToken=abc", "http://127.0.0.1?authToken=a%20b"] {
+        assert_eq!(LibsqlOptions::from_url(refused).unwrap_err().kind(), ErrorKind::Usage, "{}", refused);
+    }
+    // A token goes in clear only to this machine.
+    assert!(LibsqlOptions::from_url("http://db.local").unwrap().auth_token("abc").is_err());
+    assert!(LibsqlOptions::from_url("http://db.local").unwrap().auth_token("").is_ok());
+    assert!(LibsqlOptions::from_url("http://[::1]:8080").unwrap().auth_token("abc").is_ok());
+    let missing = LibsqlOptions::from_url("https://db.local?tls_ca=%2Fnowhere%2Fca.pem").unwrap_err();
+    assert_eq!(missing.kind(), ErrorKind::Usage);
+    assert!(missing.message().contains("certificates to trust"), "{}", missing);
+}
+
+// ---- A Hrana server for the tests, which answers each request with the next of its replies
+
+/// Takes one connection for each of `replies`, reads its request, answers with that reply as JSON and closes; the
+/// handle gives back the requests' bodies.
+fn serve(replies: Vec<&'static str>) -> (u16, JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let mut bodies = Vec::new();
+        for reply in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            bodies.push(read_body(&mut stream));
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                reply.len(),
+                reply
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+        bodies
+    });
+    (port, handle)
+}
+
+fn find(bytes: &[u8], needle: &[u8]) -> Option<usize> {
+    if bytes.len() < needle.len() {
+        return None;
+    }
+    (0..=bytes.len() - needle.len()).find(|&i| &bytes[i..i + needle.len()] == needle)
+}
+
+/// A request's body, as long as its `Content-Length` says.
+fn read_body(stream: &mut TcpStream) -> String {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        if let Some(end) = find(&request, b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if request.len() >= end + 4 + length {
+                return String::from_utf8_lossy(&request[end + 4..end + 4 + length]).to_string();
+            }
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return String::new(),
+            Ok(read) => request.extend_from_slice(&buffer[..read]),
+        }
+    }
+}
+
+fn connect(port: u16) -> LibsqlConnection {
+    LibsqlOptions::from_url(&format!("http://127.0.0.1:{}", port)).unwrap().auth_token("secret").unwrap().open()
+}
+
+const BEGUN: &str = "{\"baton\":\"b1\",\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":\
+    {\"cols\":[],\"rows\":[],\"affected_row_count\":0,\"last_insert_rowid\":null}}}]}";
+const INSERTED: &str = "{\"baton\":\"b2\",\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":\
+    {\"cols\":[],\"rows\":[],\"affected_row_count\":1,\"last_insert_rowid\":\"7\"}}}]}";
+const COMMITTED: &str = "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":\
+    {\"cols\":[],\"rows\":[],\"affected_row_count\":0,\"last_insert_rowid\":null}}},{\"type\":\"ok\",\"response\":{\"type\":\"close\"}}]}";
+const TIMED_OUT: &str = "{\"baton\":\"b2\",\"base_url\":null,\"results\":[{\"type\":\"error\",\"error\":\
+    {\"message\":\"Transaction timed out\",\"code\":\"TRANSACTION_TIMEOUT\"}}]}";
+const CLOSED: &str = "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"close\"}}]}";
+
+#[test]
+fn a_transaction_keeps_its_stream_by_the_baton() {
+    let (port, server) = serve(vec![BEGUN, INSERTED, COMMITTED, INSERTED]);
+    let mut connection = connect(port);
+    connection.begin(&TransactionOptions::new()).unwrap();
+    assert_eq!(connection.insert("INSERT INTO t (a) VALUES (?)", &[Value::Int(1)], "id").unwrap(), 7);
+    connection.commit().unwrap();
+    // After the commit, a statement opens a stream of its own and closes it.
+    assert_eq!(connection.execute("INSERT INTO t (a) VALUES (2)", &[]).unwrap(), 1);
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies[0], "{\"baton\":null,\"requests\":[{\"type\":\"execute\",\"stmt\":{\"sql\":\"BEGIN\",\"args\":[],\"want_rows\":false}}]}");
+    assert!(bodies[1].starts_with("{\"baton\":\"b1\",") && !bodies[1].contains("close"), "{}", bodies[1]);
+    assert!(bodies[2].starts_with("{\"baton\":\"b2\",") && bodies[2].contains("COMMIT") && bodies[2].ends_with("{\"type\":\"close\"}]}"), "{}", bodies[2]);
+    assert!(bodies[3].starts_with("{\"baton\":null,") && bodies[3].ends_with("{\"type\":\"close\"}]}"), "{}", bodies[3]);
+}
+
+#[test]
+fn a_transaction_that_the_server_ended_refuses_what_follows() {
+    let (port, server) = serve(vec![BEGUN, TIMED_OUT, CLOSED, INSERTED]);
+    let mut connection = connect(port);
+    connection.begin(&TransactionOptions::new()).unwrap();
+    let timed_out = connection.execute("INSERT INTO t (a) VALUES (1)", &[]).unwrap_err();
+    assert_eq!(timed_out.kind(), ErrorKind::Concurrency);
+    // The stream is in autocommit now, so nothing more is sent on it but its close.
+    assert_eq!(connection.execute("INSERT INTO t (a) VALUES (2)", &[]).unwrap_err().kind(), ErrorKind::Concurrency);
+    assert_eq!(connection.execute_batch("SAVEPOINT keratine_1").unwrap_err().kind(), ErrorKind::Concurrency);
+    assert_eq!(connection.commit().unwrap_err().kind(), ErrorKind::Concurrency);
+    assert_eq!(connection.execute("INSERT INTO t (a) VALUES (3)", &[]).unwrap(), 1);
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies[2], "{\"baton\":\"b2\",\"requests\":[{\"type\":\"close\"}]}");
+    assert!(bodies[3].contains("VALUES (3)"), "{}", bodies[3]);
+}
+
+#[test]
+fn a_rollback_after_the_server_ended_the_transaction_passes() {
+    let (port, server) = serve(vec![BEGUN, TIMED_OUT, CLOSED]);
+    let mut connection = connect(port);
+    connection.begin(&TransactionOptions::new()).unwrap();
+    assert!(connection.execute("DELETE FROM t", &[]).is_err());
+    connection.rollback().unwrap();
+    assert_eq!(server.join().unwrap().len(), 3);
+}
+
+// A reply in a transaction with no baton: the server closed the stream, and the transaction with it.
+const UNBATONED: &str = "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":\
+    {\"cols\":[],\"rows\":[],\"affected_row_count\":1,\"last_insert_rowid\":\"7\"}}}]}";
+
+#[test]
+fn a_transaction_whose_stream_closed_runs_nothing_more_and_cannot_commit() {
+    let (port, server) = serve(vec![BEGUN, UNBATONED, INSERTED]);
+    let mut connection = connect(port);
+    connection.begin(&TransactionOptions::new()).unwrap();
+    assert_eq!(connection.execute("INSERT INTO t (a) VALUES (1)", &[]).unwrap_err().kind(), ErrorKind::Connection);
+    // Sent on a new stream, this would commit by itself, so it is not sent.
+    assert_eq!(connection.execute("INSERT INTO t (a) VALUES (2)", &[]).unwrap_err().kind(), ErrorKind::Connection);
+    assert_eq!(connection.commit().unwrap_err().kind(), ErrorKind::Connection);
+    assert_eq!(connection.execute("INSERT INTO t (a) VALUES (3)", &[]).unwrap(), 1);
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[2].starts_with("{\"baton\":null,") && bodies[2].contains("VALUES (3)"), "{}", bodies[2]);
+}
+
+#[test]
+fn a_transaction_whose_server_went_away_cannot_commit() {
+    let (port, server) = serve(vec![BEGUN]);
+    let mut connection = connect(port);
+    connection.begin(&TransactionOptions::new()).unwrap();
+    assert_eq!(server.join().unwrap().len(), 1);
+    // The server's listener is closed now, so the exchange fails.
+    assert_eq!(connection.execute("INSERT INTO t (a) VALUES (1)", &[]).unwrap_err().kind(), ErrorKind::Connection);
+    assert_eq!(connection.execute("INSERT INTO t (a) VALUES (2)", &[]).unwrap_err().kind(), ErrorKind::Connection);
+    assert_eq!(connection.commit().unwrap_err().kind(), ErrorKind::Connection);
+    // The transaction is over, and a rollback after it has nothing to do.
+    connection.rollback().unwrap();
+}
+
+#[test]
+fn a_request_carries_the_token_and_a_read_only_transaction_is_refused() {
+    let mut connection = connect(1);
+    let refused = connection.begin(&TransactionOptions::new().read_only()).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage);
+    let request = connection.request("{}").unwrap();
+    assert!(request.headers().iter().any(|(name, value)| name == "Authorization" && value == "Bearer secret"));
+    assert_eq!(request.url().target, "/v2/pipeline");
+}
+
+#[test]
+fn a_base_url_that_leaves_tls_is_refused() {
+    let mut options = LibsqlOptions::from_url("http://db.local").unwrap();
+    options.base = "https://db.local".to_string();
+    let connection = options.open();
+    assert_eq!(connection.checked_base("https://other.local/").unwrap(), "https://other.local");
+    assert!(connection.checked_base("http://other.local").is_err());
+    assert!(connection.checked_base("ftp://other.local").is_err());
+    let plain = connect(1);
+    assert_eq!(plain.checked_base("http://other.local:8080").unwrap(), "http://other.local:8080");
+}

@@ -1,7 +1,7 @@
 ---
 name: live-check
-description: Run Keratine's live checks against real servers - the MySQL and PostgreSQL drivers against containers, and kera-tls, keratine-client and kera-otlp against real hosts - starting the database containers they need and stopping only the ones this run started. Use whenever the user asks to check a driver, TLS or the HTTP client against a live server ("live check 돌려줘", "실제 DB로 확인해줘", "MariaDB에서도 확인해줘"), and before landing any change to keratine-mysql, keratine-postgres, keratine-db, keratine-client, kera-otlp, kera-tls or the crypto crates under them, since `bazel test //...` doesn't run these.
-argument-hint: "[all | mysql | mariadb | postgres | tls | client | otlp ...]"
+description: Run Keratine's live checks against real servers - the MySQL, PostgreSQL and libSQL drivers against containers, and kera-tls, keratine-client and kera-otlp against real hosts - starting the database containers they need and stopping only the ones this run started. Use whenever the user asks to check a driver, TLS or the HTTP client against a live server ("live check 돌려줘", "실제 DB로 확인해줘", "MariaDB에서도 확인해줘"), and before landing any change to keratine-mysql, keratine-postgres, keratine-libsql, keratine-db, keratine-client, kera-otlp, kera-tls or the crypto crates under them, since `bazel test //...` doesn't run these.
+argument-hint: "[all | mysql | mariadb | postgres | libsql | tls | client | otlp ...]"
 ---
 
 # Live checks
@@ -36,6 +36,7 @@ Note which were started: at the end, stop those and no others, since one that wa
 | `mariadb` | MariaDB 11, port 3309 | the same; its replies differ from MySQL's |
 | `mysql-native` | MySQL 8.4 with `mysql_native_password`, port 3308 | a change to authentication or to switching plugins |
 | `postgres` | PostgreSQL 17, SCRAM-SHA-256, port 5433 | every change to `keratine-postgres` |
+| `libsql` | `sqld`, libSQL's server, over HTTP with no token, port 8099 | every change to `keratine-libsql`, and to `keratine-client` |
 
 ## 3. Run them
 
@@ -45,6 +46,7 @@ Run each from the worktree that holds the change, one at a time, since Bazel tak
 |---|---|---|
 | `//keratine-mysql:live_check` | `-- URL`, once for each MySQL and MariaDB URL that `servers.sh` printed | `all checks passed` |
 | `//keratine-postgres:live_check` | `-- URL` | `ok` |
+| `//keratine-libsql:live_check` | `-- URL [TOKEN]` | `all checks passed` |
 | `//kera-tls:live_check` | `-- HOST 443`, for `www.google.com`, `github.com`, `example.com` and `www.rfc-editor.org` | `live check passed` |
 | `//keratine-client:live_check` | nothing, or `-- URL...` | `live check passed` |
 | `//kera-otlp:live_check` | `-- URL [CA_FILE]`, the base URL of a collector | the trace that the collector took |
@@ -78,6 +80,6 @@ Stop the containers that this run started:
 skills/live-check/scripts/servers.sh down mariadb
 ```
 
-When the run is part of a change that lands, update the sentence in the crate's `README.md` that says what passed against which server and when, with today's date from `date` and the server's version, such as from `docker exec keratine-postgres postgres --version`.
+When the run is part of a change that lands, update the sentence in the crate's `README.md` that says what passed against which server and when, with today's date from `date` and the server's version, such as from `docker exec keratine-postgres postgres --version`, or `curl -s http://127.0.0.1:8099/version` for `sqld`.
 
 Report a line per check: the target, the server or host, passed, failed or skipped, and the line that says so.

@@ -5,6 +5,7 @@
 //! todo --db /tmp/other.db      # SQLite, in another file
 //! todo --db mysql://user:password@127.0.0.1:3306/todo?allow_public_key_retrieval=true
 //! todo --db postgres://user:password@127.0.0.1:5432/todo
+//! todo --db http://127.0.0.1:8099           # a libSQL server; libsql://db.turso.io?authToken=… for Turso
 //! todo --port 9090
 //! todo --otel http://localhost:4000        # traces to an OTLP/HTTP collector, such as Spider Sense
 //! todo --workers 4               # threads that run handlers; 32 by default
@@ -31,6 +32,7 @@ use kera_log::{error, info, Console, Logger, Pattern, RollingFile};
 use kera_otlp::Endpoint;
 use keratine::ServerConfig;
 use keratine_db::{scheme_of, Database, DbError, Drivers, PoolConfig};
+use keratine_libsql::LibsqlDriver;
 use keratine_mysql::MySqlDriver;
 use keratine_otel::{Otel, OtelConfig};
 use keratine_postgres::PostgresDriver;
@@ -75,7 +77,7 @@ fn read_settings() -> Result<Settings, String> {
 
 /// The pool over the database that the URL names; a bare path is an SQLite file.
 fn open_database(settings: &Settings) -> Result<Database, DbError> {
-    let drivers = Drivers::new().with(SqliteDriver).with(MySqlDriver).with(PostgresDriver);
+    let drivers = Drivers::new().with(SqliteDriver).with(MySqlDriver).with(PostgresDriver).with(LibsqlDriver);
     let url = match scheme_of(&settings.db_url) {
         Some(_) => settings.db_url.clone(),
         None => format!("sqlite:{}", settings.db_url),

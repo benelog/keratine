@@ -130,6 +130,37 @@ libpq would have brought OpenSSL and Kerberos, global state that Rattle's FFI co
 - A NUL in SQL, a statement's name or a startup parameter is refused before anything is sent, since the protocol's C strings would end there and the rest would be read as the message's next fields.
 - The message reader is dialect code; like MySQL's, it is the candidate for `.rt` contracts that say it never reads past a message.
 
+## libSQL over HTTP
+
+libSQL is SQLite as a server, which Turso hosts, and `keratine-libsql` reaches it by Hrana over HTTP: each call is a `POST /v2/pipeline` in JSON, sent by `keratine-client` and read by `kera_json`.
+til wrote it first, as `til_libsql`, to move from Go to Keratine, and it moved here because a driver is "a crate of its own, `keratine-<database>`" (#50).
+
+- **HTTP, not WebSocket and not C.**
+  libSQL's C client would have brought Rust's libsql crate behind a C shim, a second crate whose verdict assumes foreign code; Hrana over HTTP needs nothing that Keratine lacks, so the whole driver is inside what Rattle proves.
+  Hrana over WebSocket was rejected for now: a socket kept per connection would need a ping to find a dead one, and `kera-tls` and `keratine-client` speak HTTP already; `wss://` and `ws://` URLs are read as their HTTP forms.
+- **A connection holds no socket.**
+  Outside a transaction a statement is one exchange that opens a stream, runs and closes it, and `keratine-client`'s pool keeps the TCP or TLS connections; so `is_alive` is the default, and a pool's size bounds only the statements in flight.
+  A transaction is a stream kept open: `begin` sends no `close`, and each reply's baton goes with the next request until `commit` or `rollback`.
+- **`Connect::target` says `sqlite`.**
+  The SQL is SQLite's, and an application branches on the system for a table's definition, as `example-todo` does; a system of its own, such as `libsql`, would have made every such branch name it twice.
+- **What the servers taught, each seen on 20 December 2026.**
+  `sqld` 0.24.33 reports a broken constraint with the primary code `SQLITE_CONSTRAINT` alone, so the kind comes from SQLite's message (`UNIQUE constraint failed`, `FOREIGN KEY constraint failed`); a server that sends the extended code is read by the code.
+  It counts the parameters itself and refuses a mismatch with `ARGS_INVALID`, so the driver doesn't count them, as `keratine-sqlite` has to.
+  It takes `BEGIN TRANSACTION READONLY` and still runs the changes inside it, and refuses `PRAGMA query_only`, so `begin` refuses a read-only transaction with a `Usage` error.
+  A transaction that holds the write lock while another statement waits is ended by the server after about five seconds, and the waiter runs; the holder's next statement gets `TRANSACTION_TIMEOUT`, and the stream is then in autocommit, so the driver answers every later statement of that transaction, and its `commit`, with `Concurrency` without sending it, rather than let it commit by itself.
+  A stream that the server dropped, as `sqld` drops one that rested for 12 seconds with `STREAM_EXPIRED`, or that a failed exchange lost, ends the transaction the same way, with `Connection`: til's driver opened a new stream for the next statement, which ran outside the transaction, and let `commit` pass.
+  Turso closes an HTTP connection that has rested for 4 to 5 seconds (til's measurement), and `keratine-client` doesn't send a POST again, since the server may have run it, so the driver's client keeps an idle connection for 3 seconds only, and sends a statement that starts with SELECT once more if nothing of an answer came.
+- **`execute_many` is one `batch` request for each thousand rows,** whose every step runs only if the one before it succeeded, so it stops at the first error and keeps the rows before it, as SQLite's does.
+  Several `execute` requests in one pipeline were rejected, since the server runs every request of a pipeline even after one fails.
+  Each step commits by itself outside a transaction, so 2,500 rows took 3.4 to 4.6 s against 76 to 88 ms inside one (`notes/load.md`); a job that writes many rows runs its batch in `transaction`.
+- **Values.**
+  An integer travels as text both ways, since a JSON number may be a double elsewhere, and a blob as base64 by `kera-rsa`, which the server writes without padding and reads with it.
+  A NaN goes as NULL, as SQLite binds it, and an infinite float is refused with `Usage`, since JSON has no number for it.
+- **The token is a password.**
+  It comes as `?authToken=`, as libSQL's own clients read it, or through `auth_token`, and goes as `Authorization: Bearer` only over TLS or to this machine; `Debug` leaves it out.
+  A `base_url` that the server names for a stream is followed only within TLS, if the URL was `https://`, so that the token never leaves it.
+  `tls_ca=PATH` trusts a private CA in place of the system's bundle, as the other drivers' option does.
+
 ## Named parameters
 
 `Database` and `PooledConnection` take SQL with `:name` placeholders when the parameters are a `NamedParams`, as Spring's `NamedParameterJdbcTemplate` takes a map, and `named_params! { id: 7, done: true }` builds one.

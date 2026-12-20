@@ -28,6 +28,7 @@ fn create_table(db: &Database) -> &'static str {
                  created_at BIGINT NOT NULL
              )"
         }
+        // SQLite, and a libSQL server, whose driver names its target `sqlite` since it takes SQLite's SQL.
         _ => {
             "CREATE TABLE IF NOT EXISTS todo (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,

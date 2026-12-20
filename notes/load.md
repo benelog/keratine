@@ -240,3 +240,15 @@ Ten streams on a connection keep the rate, and the p99 rises to about 100 ms: 50
 HTTP/2 pays where requests take time: a proxy that puts many clients on a few connections gets their requests handled at once, which over HTTP/1.1 it would need a connection for each; `keratine-core`'s `answers_several_streams_of_one_connection_at_once` answers four handlers of 300 ms on one connection in under 900 ms.
 
 h2load wasn't installed; the load tool above uses the client of #29 instead.
+
+## Batches on a libSQL server
+
+Measured on 20 December 2026 for #50, on the same machine, shared with other builds, against `sqld` 0.24.33 in a container on the loopback, over plain HTTP, by `bazel run //keratine-libsql:live_check`.
+
+| Rows of `INSERT … VALUES (?, ?)` | Time |
+|---|---|
+| 200, one `execute` each | 0.85 to 1.0 s |
+| 2,500, `execute_many`, outside a transaction | 3.4 to 4.6 s |
+| 2,500, `execute_many`, in one transaction | 76 to 88 ms |
+
+`execute_many` sends a thousand rows as the steps of one Hrana `batch`, and outside a transaction each step commits by itself, which is where its time goes: the same rows took a fortieth of it in a transaction, so a job that writes many rows runs its batch in one.

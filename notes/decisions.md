@@ -6,7 +6,7 @@ A section is named by its title, as in `notes/decisions/server.md` ("The server"
 A new decision goes into the file of its subject, or into a new file listed here when it has none.
 A file is meant to be read whole, so one that grows past about 300 lines is split, and a section that a later one overtakes is rewritten to say what holds now.
 
-- `decisions/drivers.md`, the database drivers: "SQLite through C, MySQL in Rattle", "MySQL details", "One URL picks the database", "Large results and batches", "PostgreSQL in Rattle", "Named parameters", "Times in `example-todo`".
+- `decisions/drivers.md`, the database drivers: "SQLite through C, MySQL in Rattle", "MySQL details", "One URL picks the database", "Large results and batches", "PostgreSQL in Rattle", "libSQL over HTTP", "Named parameters", "Times in `example-todo`".
 - `decisions/keratine-db.md`, `keratine-db`: "keratine-db as a whole (#27)".
 - `decisions/server.md`, the server, its observers and logging: "The server", "Observers, and OpenTelemetry in a crate of its own", "Compression where no proxy compresses: `keratine-gzip` (#53)", "Logging: `kera-log`, a logger passed as a value".
 - `decisions/client.md`, the HTTP client: "An HTTP client: `keratine-client`".

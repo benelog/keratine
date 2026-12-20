@@ -1,0 +1,257 @@
+//! Runs the libSQL driver against a live server: `live_check URL [TOKEN]`.
+//!
+//! It creates a table `keratine_check`, uses it and drops it, so give it a scratch database, such as `sqld` in a
+//! container: `docker run -d --name keratine-libsql -p 127.0.0.1:8099:8080 ghcr.io/tursodatabase/libsql-server` at
+//! `http://127.0.0.1:8099`.
+
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use keratine_db::{named_params, params, Database, DbError, Drivers, ErrorKind, Fetch, PoolConfig, TransactionOptions, Value};
+use keratine_libsql::{LibsqlDriver, LibsqlOptions};
+
+fn check(name: &str, passed: bool) -> Result<(), DbError> {
+    if passed {
+        println!("ok   {}", name);
+        Ok(())
+    } else {
+        println!("FAIL {}", name);
+        Err(DbError::statement(name))
+    }
+}
+
+fn count(db: &Database) -> Result<i64, DbError> {
+    match db.query_one("SELECT COUNT(*) AS n FROM keratine_check", params![])? {
+        Some(row) => row.get("n"),
+        None => Err(DbError::statement("COUNT returned no row")),
+    }
+}
+
+fn kind_of<T>(result: &Result<T, DbError>) -> Option<ErrorKind> {
+    result.as_ref().err().map(|error| error.kind())
+}
+
+fn values(db: &Database) -> Result<(), DbError> {
+    db.execute_batch(
+        "DROP TABLE IF EXISTS keratine_child; DROP TABLE IF EXISTS keratine_check;
+         CREATE TABLE keratine_check (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, big INTEGER, ratio REAL,
+             data BLOB, note TEXT);
+         CREATE TABLE keratine_child (id INTEGER PRIMARY KEY, parent INTEGER NOT NULL REFERENCES keratine_check (id))",
+    )?;
+
+    let id = db.insert(
+        "INSERT INTO keratine_check (name, big, ratio, data, note) VALUES (?, ?, ?, ?, ?)",
+        params!["첫 줄 \"quoted\" ? \n second", i64::MIN, 0.1f64, vec![0u8, 1, 2, 255], None::<String>],
+        "id",
+    )?;
+    check("insert returns the new row's id", id == 1)?;
+
+    let row = db.query_one("SELECT * FROM keratine_check WHERE id = ?", params![id])?.ok_or_else(|| DbError::statement("no row"))?;
+    check("text comes back as it went", row.get::<String>("name")? == "첫 줄 \"quoted\" ? \n second")?;
+    check("all 64 bits of an integer arrive", row.get::<i64>("big")? == i64::MIN)?;
+    check("a float arrives", row.get::<f64>("ratio")? == 0.1)?;
+    check("a blob arrives", row.get::<Vec<u8>>("data")? == vec![0u8, 1, 2, 255])?;
+    check("NULL arrives", row.get::<Option<String>>("note")?.is_none())?;
+    for length in 0..5usize {
+        let bytes: Vec<u8> = (0..length as u8).map(|byte| byte.wrapping_mul(97)).collect();
+        let back = db.query_one("SELECT ? AS b", params![bytes.clone()])?.ok_or_else(|| DbError::statement("no row"))?;
+        check(&format!("a blob of {} bytes comes back as it went", length), back.get::<Vec<u8>>("b")? == bytes)?;
+    }
+    let max = db.query_one("SELECT ? AS n, ? + 0 AS m", params![i64::MAX, i64::MAX])?.ok_or_else(|| DbError::statement("no row"))?;
+    check("i64::MAX goes and comes back", max.get::<i64>("n")? == i64::MAX && max.get::<i64>("m")? == i64::MAX)?;
+    let nan = db.query_one("SELECT ? AS x", params![f64::NAN])?.ok_or_else(|| DbError::statement("no row"))?;
+    check("a NaN is NULL, as SQLite binds it", nan.get::<Option<f64>>("x")?.is_none())?;
+    check("an infinity is refused before it is sent", kind_of(&db.query("SELECT ? AS x", params![f64::INFINITY])) == Some(ErrorKind::Usage))?;
+
+    let named = db.query_one("SELECT name FROM keratine_check WHERE id = :id", named_params! { id: id })?;
+    check("named parameters bind by position", named.is_some())?;
+
+    let returned = db.query_one("INSERT INTO keratine_check (name) VALUES (?) RETURNING id, name", params!["second"])?;
+    let returned_id = match returned {
+        Some(row) => row.get::<i64>("id")?,
+        None => 0,
+    };
+    check("RETURNING gives the stored row", returned_id == 2)?;
+
+    let changed = db.execute("UPDATE keratine_check SET note = ? WHERE id > ?", params!["seen", 0])?;
+    check("execute counts the rows it changed", changed == 2)?;
+
+    let twice = db.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["second"]);
+    check("a duplicate is a unique violation", kind_of(&twice) == Some(ErrorKind::UniqueViolation))?;
+    let orphan = db.execute("INSERT INTO keratine_child (parent) VALUES (?)", params![99]);
+    check("a missing parent is a foreign key violation", kind_of(&orphan) == Some(ErrorKind::ForeignKeyViolation))?;
+    let wrong = db.query("SELECT nothing FROM nowhere", params![]);
+    check("bad SQL is a statement error", kind_of(&wrong) == Some(ErrorKind::Statement))?;
+    let short = db.query("SELECT ? AS a, ? AS b", params![1]);
+    check("too few parameters are refused by the server", kind_of(&short) == Some(ErrorKind::Statement))?;
+    let long = db.query("SELECT ? AS a", params![1, 2]);
+    check("too many parameters are refused by the server", kind_of(&long) == Some(ErrorKind::Statement))?;
+    let two = db.execute("DELETE FROM keratine_check WHERE id = 99; DELETE FROM keratine_check", params![]);
+    check("execute refuses a second statement", two.is_err() && count(db)? == 2)?;
+    let not_insert = db.insert("UPDATE keratine_check SET note = NULL", params![], "id");
+    check("insert refuses what is not an INSERT", kind_of(&not_insert) == Some(ErrorKind::Usage))?;
+    Ok(())
+}
+
+fn transactions(db: &Database) -> Result<(), DbError> {
+    db.transaction(|tx| {
+        tx.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["in a transaction"])?;
+        let id = tx.insert("INSERT INTO keratine_check (name) VALUES (?)", params!["and another"], "id")?;
+        check("insert in a transaction returns the id", id == 4)?;
+        Ok::<(), DbError>(())
+    })?;
+    check("a transaction commits", count(db)? == 4)?;
+
+    let undone: Result<(), DbError> = db.transaction(|tx| {
+        tx.execute("DELETE FROM keratine_check", params![])?;
+        Err(DbError::statement("changed my mind"))
+    });
+    check("a transaction rolls back", undone.is_err() && count(db)? == 4)?;
+
+    db.transaction(|tx| {
+        tx.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["outer"])?;
+        let inner: Result<u64, DbError> = tx.transaction(|inner| {
+            inner.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["inner"])?;
+            Err(DbError::statement("only the inner one"))
+        });
+        check("the savepoint's error comes back", inner.is_err())?;
+        tx.execute_batch("CREATE TABLE keratine_scratch (a INTEGER); DROP TABLE keratine_scratch")?;
+        Ok::<(), DbError>(())
+    })?;
+    check("a savepoint undoes only its own statements", count(db)? == 5)?;
+
+    let refused = db.transaction_with(TransactionOptions::new().read_only(), |tx| tx.execute("DELETE FROM keratine_check", params![]));
+    check("a read-only transaction is refused before it starts", kind_of(&refused) == Some(ErrorKind::Usage) && count(db)? == 5)?;
+
+    // The server drops a stream that rests for about ten seconds (STREAM_EXPIRED), and the transaction with it.
+    let rested: Result<(), DbError> = db.transaction(|tx| {
+        tx.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["rested"])?;
+        thread::sleep(Duration::from_secs(12));
+        let late = tx.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["late"]);
+        check("a statement after the stream expired is a connection error", kind_of(&late) == Some(ErrorKind::Connection))?;
+        let later = tx.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["later"]);
+        check("and so is every later one, which no new stream runs", kind_of(&later) == Some(ErrorKind::Connection))?;
+        Ok(())
+    });
+    check("a transaction whose stream expired cannot commit", kind_of(&rested) == Some(ErrorKind::Connection) && count(db)? == 5)?;
+
+    let names: Vec<String> = db.query_map("SELECT name FROM keratine_check ORDER BY id DESC LIMIT 2", params![], |row| row.get("name"))?;
+    check("rows come in order", names == vec!["outer".to_string(), "and another".to_string()])?;
+    Ok(())
+}
+
+/// A transaction that holds the write lock while another connection waits for it is ended by the server after about
+/// five seconds: the waiter's statement then runs, and the holder's next statement fails with `Concurrency`, rolled back,
+/// and passes when it runs again.
+fn concurrency(db: &Database) -> Result<(), DbError> {
+    let (waited, done) = mpsc::channel::<Result<u64, DbError>>();
+    let holder = db.clone();
+    let waiter = db.clone();
+    let started = Instant::now();
+    let first: Result<(), DbError> = holder.transaction(|tx| {
+        tx.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["holder"])?;
+        let waiting = waiter.clone();
+        thread::spawn(move || {
+            let _ = waited.send(waiting.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["waiter"]));
+        });
+        // The waiter's statement blocks on the lock until the server takes it from this transaction.
+        let waited = done.recv_timeout(Duration::from_secs(30)).map_err(|_| DbError::statement("the waiter never finished"))?;
+        check("the waiter's statement runs once the server ends the holder's transaction", waited? == 1)?;
+        tx.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["holder again"])?;
+        Ok(())
+    });
+    println!("the lock went to the waiter after {} ms", started.elapsed().as_millis());
+    check("the holder whose transaction was ended gets Concurrency", kind_of(&first) == Some(ErrorKind::Concurrency))?;
+    let holder_rows = db.query("SELECT id FROM keratine_check WHERE name IN ('holder', 'holder again')", params![])?;
+    check("the ended transaction's changes are gone", holder_rows.is_empty())?;
+    let again = db.transaction(|tx| tx.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["holder"]));
+    check("the holder passes when it runs again", again? == 1 && count(db)? == 7)?;
+    Ok(())
+}
+
+fn large(db: &Database) -> Result<(), DbError> {
+    db.execute_batch("DELETE FROM keratine_check")?;
+    let rows: Vec<Vec<Value>> = (0..2500i64).map(|n| vec![Value::Text(format!("row {}", n)), Value::Int(n)]).collect();
+    let started = Instant::now();
+    let added = db.execute_many("INSERT INTO keratine_check (name, big) VALUES (?, ?)", &rows)?;
+    println!("execute_many: {} rows in {} ms, in batches of a thousand", added, started.elapsed().as_millis());
+    check("execute_many adds every row", added == 2500 && count(db)? == 2500)?;
+    let more: Vec<Vec<Value>> = (0..2500i64).map(|n| vec![Value::Text(format!("more {}", n)), Value::Int(n)]).collect();
+    let started = Instant::now();
+    let added = db.transaction(|tx| tx.execute_many("INSERT INTO keratine_check (name, big) VALUES (?, ?)", &more))?;
+    println!("execute_many: {} rows in {} ms in one transaction", added, started.elapsed().as_millis());
+    check("execute_many in a transaction adds every row", added == 2500 && db.execute("DELETE FROM keratine_check WHERE name LIKE 'more %'", params![])? == 2500)?;
+
+    let started = Instant::now();
+    for n in 0..200i64 {
+        db.execute("INSERT INTO keratine_check (name, big) VALUES (?, ?)", params![format!("one {}", n), n])?;
+    }
+    println!("execute: 200 rows one at a time in {} ms", started.elapsed().as_millis());
+
+    let failing = vec![
+        vec![Value::Text("before".to_string()), Value::Int(1)],
+        vec![Value::Text("row 7".to_string()), Value::Int(2)],
+        vec![Value::Text("after".to_string()), Value::Int(3)],
+    ];
+    let broken = db.execute_many("INSERT INTO keratine_check (name, big) VALUES (?, ?)", &failing);
+    let kept = db.query("SELECT name FROM keratine_check WHERE name IN ('before', 'after')", params![])?;
+    check(
+        "a batch stops at its first error and keeps the rows before it",
+        kind_of(&broken) == Some(ErrorKind::UniqueViolation) && kept.len() == 1 && kept[0].get::<String>("name")? == "before",
+    )?;
+    let undone: Result<u64, DbError> = db.transaction(|tx| tx.execute_many("INSERT INTO keratine_check (name, big) VALUES (?, ?)", &failing));
+    check("in a transaction the failed batch is undone whole", undone.is_err() && count(db)? == 2701)?;
+    let in_tx = db.transaction(|tx| tx.execute_many("INSERT INTO keratine_check (name, big) VALUES (?, ?)", &failing[2..]))?;
+    check("a batch in a transaction commits with it", in_tx == 1 && count(db)? == 2702)?;
+
+    let mut seen = 0u64;
+    let read = db.with_fetch(Fetch::Stream).query_each("SELECT big FROM keratine_check ORDER BY id", params![], |row| {
+        row.get::<i64>("big")?;
+        seen += 1;
+        Ok(())
+    })?;
+    check("query_each hands over every row", read == 2702 && seen == 2702)?;
+    let mut taken = 0;
+    let stopped = db.query_each("SELECT id FROM keratine_check ORDER BY id", params![], |_| {
+        taken += 1;
+        if taken == 250 { Err(DbError::statement("enough")) } else { Ok(()) }
+    });
+    check("a callback that stops early stops the reading", stopped.is_err() && taken == 250 && count(db)? == 2702)?;
+    Ok(())
+}
+
+fn run(url: &str, token: &str) -> Result<(), DbError> {
+    // The URL alone picks the driver, as it would among SQLite, MySQL and PostgreSQL too.
+    let db = if token.is_empty() {
+        Drivers::new().with(LibsqlDriver).open(url, PoolConfig { max_connections: 4, ..PoolConfig::default() })?
+    } else {
+        LibsqlOptions::from_url(url)?.auth_token(token)?.pool(4)
+    };
+    println!("target {:?}", db.target());
+    values(&db)?;
+    transactions(&db)?;
+    concurrency(&db)?;
+    large(&db)?;
+    db.execute_batch("DROP TABLE keratine_child; DROP TABLE keratine_check")?;
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let url = match args.first() {
+        Some(url) => url.clone(),
+        None => {
+            eprintln!("usage: live_check URL [TOKEN]");
+            std::process::exit(2);
+        }
+    };
+    let token = args.get(1).cloned().unwrap_or_default();
+    match run(&url, &token) {
+        Ok(()) => println!("all checks passed"),
+        Err(error) => {
+            eprintln!("failed: {}", error);
+            std::process::exit(1);
+        }
+    }
+}
