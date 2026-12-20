@@ -752,9 +752,16 @@ impl Iterator for OidDecoder<'_> {
             return Some(next);
         }
 
-        let mut cur = 0;
+        // Keratine: typed for the method calls below, as upstream's main has it since 0.104; 0.103 has
+        // `let mut cur = 0;`.
+        let mut cur = 0_usize;
         for (i, &byte) in self.encoded.iter().enumerate() {
-            cur = (cur << 8) + usize::from(byte & 0x7f);
+            // Keratine: an arc takes 7 bits a byte (X.690, 8.19.2), and saturates rather than wraps, as upstream's
+            // main has it since rustls/webpki#401 and #478, which 0.103 lacks; 0.103 has
+            // `cur = (cur << 8) + usize::from(byte & 0x7f);`.
+            cur = cur
+                .saturating_mul(128)
+                .saturating_add(usize::from(byte & 0x7f));
             if byte & 0x80 > 0 {
                 continue;
             }
@@ -1556,5 +1563,81 @@ mod tests {
             Ok(anchor) => Ok(VerifiedPath::new(ee_cert, anchor, path)),
             Err(err) => Err(err),
         }
+    }
+}
+
+// Keratine: the cases of `tests::roundtrip` as upstream's main has them since rustls/webpki#401, where they run, since
+// `tests` needs ring or aws-lc-rs; and arcs longer than a `usize`, which saturate rather than panic; not upstream.
+#[cfg(test)]
+mod keratine_oid_tests {
+    use alloc::format;
+    use alloc::vec::Vec;
+
+    use super::{KeyPurposeId, OidDecoder};
+
+    fn decode(encoded: &[u8]) -> Vec<usize> {
+        OidDecoder::new(encoded).collect()
+    }
+
+    #[test]
+    fn one_byte_arcs() {
+        // 2.39.3 -> [0x77, 0x03], from rustls/webpki#401
+        assert_eq!(decode(&[0x77, 0x03]), [2, 39, 3]);
+    }
+
+    #[test]
+    fn multi_byte_arcs() {
+        // sha256WithRSAEncryption, from rustls/webpki#401
+        assert_eq!(
+            decode(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]),
+            [1, 2, 840, 113549, 1, 1, 11]
+        );
+        // X.690's example in 8.19.5: {2 999 3} is 06 03 88 37 03
+        assert_eq!(decode(&[0x88, 0x37, 0x03]), [2, 999, 3]);
+        // what 0.103's test took for 2.999.3
+        assert_eq!(decode(&[0x84, 0x37, 0x03]), [2, 487, 3]);
+    }
+
+    #[test]
+    fn debug_names_multi_byte_arcs() {
+        // id-kp-serverAuth, and the ISO/IEC 18013-5 EKU that upstream's tests/custom_ekus.rs expects
+        assert_eq!(
+            format!("{:?}", KeyPurposeId::new(&[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01])),
+            "KeyPurposeId(1.3.6.1.5.5.7.3.1)"
+        );
+        assert_eq!(
+            format!("{:?}", KeyPurposeId::new(&[0x28, 0x81, 0x8c, 0x5d, 0x05, 0x01, 0x02])),
+            "KeyPurposeId(1.0.18013.5.1.2)"
+        );
+        assert_eq!(
+            KeyPurposeId::new(&[0x28, 0x81, 0x8c, 0x5d, 0x05, 0x01, 0x02]).to_decoded_oid(),
+            [1, 0, 18013, 5, 1, 2]
+        );
+    }
+
+    #[test]
+    fn long_arcs_saturate() {
+        // a 20-byte arc holds 140 bits: 2^133, which a shift would wrap to 0
+        let mut encoded = Vec::from([0x2a, 0x81]);
+        encoded.extend_from_slice(&[0x80; 18]);
+        encoded.extend_from_slice(&[0x00, 0x03]);
+        assert_eq!(decode(&encoded), [1, 2, usize::MAX, 3]);
+
+        // as the first subidentifier, it falls in arc 2
+        let mut encoded = Vec::from([0x81]);
+        encoded.extend_from_slice(&[0x80; 18]);
+        encoded.push(0x00);
+        assert_eq!(decode(&encoded), [2, usize::MAX - 80]);
+
+        // and all ones
+        let mut encoded = Vec::from([0x2a]);
+        encoded.extend_from_slice(&[0xff; 19]);
+        encoded.push(0x7f);
+        assert_eq!(decode(&encoded), [1, 2, usize::MAX]);
+    }
+
+    #[test]
+    fn unterminated_arc_ends() {
+        assert_eq!(decode(&[0x2a, 0x86, 0x48, 0x86]), [1, 2, 840]);
     }
 }

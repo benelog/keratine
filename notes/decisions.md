@@ -910,7 +910,9 @@ A panic aborts the process, and the dialect checks overflow, so the ported code 
 - Every read of DER goes through untrusted, which bounds its index with `checked_add`, and webpki's path budget (100 signatures, 200,000 path-building calls, 250,000 name-constraint comparisons) counts down with `checked_sub`.
 - The `unwrap`s and `unreachable!`s on the path are behind the checks that their comments name: a path's intermediates are indexed below `MAX_SUB_CA_COUNT`, which `push` checks; a time's month comes from two digits checked for range; a DNS name is skipped by a length checked before.
 - Arithmetic on time is bounded by four-digit years, and the counters of a DNS name by its length.
-- webpki's `OidDecoder` shifts by 8 bits where an OID's arcs have 7, and its test expects the wrong value (`[0x84, 0x37]` as 999 where it is 487); that can't panic, since the shift drops bits and the add fills the zeroed byte, and it only misnames the EKUs that `RequiredEkuNotFoundContext` lists, but it is an upstream bug to report.
+- webpki 0.103's `OidDecoder` shifts by 8 bits where an OID's arcs have 7, and its test expects the wrong value (`[0x84, 0x37]` as 999 where it is 487); that can't panic, since the shift drops bits and the add fills the zeroed byte, and it only misnames the EKUs that `KeyPurposeId`'s `Debug` and `RequiredEkuNotFoundContext` list.
+  The bug was fixed upstream in rustls/webpki#401, which shifts by 7, and rustls/webpki#478 then made a longer arc than a `usize` saturate rather than wrap; both are on main and in 0.104.0-alpha.9 but not in the 0.103 line, whose 0.103.17 is the latest, so the port takes them in place, marked `Keratine:` (#33).
+  A shift by 7 can't panic either, for the same reason, so the saturation is taken for the value: an arc of 2^133 wraps to 0 with the shift, where it saturates to `usize::MAX`, and `keratine_oid_tests` checks both that and 1.2.840.113549.1.1.11.
 - No `HashMap` is keyed by a peer's data; the one `BTreeMap` holds a CRL's serials, which the application loads.
 - `kera-webpki-algs/chains` checks every truncation of a leaf's DER, in a process of its own that a panic would fail.
 

@@ -18,6 +18,9 @@ Every change but the written-out bytes is marked in place by a comment that star
 - **pki-types, `pem.rs`:** `PemObjectFilter` has no `PemObject` supertrait, since the dialect's trait solver went round between it and the blanket impl that already makes every filter a `PemObject`.
 - **pki-types, `base64.rs`:** the test that runs under Valgrind through crabgrind is off.
 - **webpki:** the tests that make certificates with rcgen, which builds on ring or aws-lc-rs, are off (`test_utils`, and the `tests` modules of `end_entity.rs` and `trust_anchor.rs`); one test of `ip_address.rs` concatenates two boxed slices by hand.
+- **webpki, `verify_cert.rs`:** `OidDecoder::next` takes 7 bits of an arc from each byte, where 0.103 takes 8, and saturates a longer arc than a `usize` holds, as upstream's main has it since rustls/webpki#401 and rustls/webpki#478, which the 0.103 line doesn't have.
+  The cases of upstream's `roundtrip`, which sits in the `tests` module that needs ring or aws-lc-rs, run in the module `keratine_oid_tests` that follows it, with arcs too long for a `usize`.
+  Both go when a version that has the fix is taken.
 - **webpki, `src/keratine_alg_tests.rs`:** a file of Keratine's, which runs `alg_tests.rs`, the signature tests that webpki runs against ring and aws-lc-rs, against `//kera-webpki-algs`.
 
 `ring_algs.rs`, `aws_lc_rs_algs.rs` and `test_utils.rs` are not here: nothing compiled needs them.
