@@ -152,6 +152,9 @@ fn kind_of(code: i32) -> ErrorKind {
         2067 | 1555 => ErrorKind::UniqueViolation,
         // SQLITE_CONSTRAINT_FOREIGNKEY
         787 => ErrorKind::ForeignKeyViolation,
+        // SQLITE_BUSY and SQLITE_LOCKED, with their extended codes such as SQLITE_BUSY_SNAPSHOT: another connection
+        // holds the lock, and held it for longer than the busy timeout.
+        _ if code & 0xff == 5 || code & 0xff == 6 => ErrorKind::Concurrency,
         // SQLITE_CANTOPEN, SQLITE_NOTADB, SQLITE_IOERR
         14 | 26 => ErrorKind::Connection,
         _ if code & 0xff == 10 => ErrorKind::Connection,

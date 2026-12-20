@@ -1,6 +1,8 @@
 //! Runs the MySQL driver against a live server, given as a URL: creates a table, writes, reads and drops it.
 //! A second argument names a PEM file with the server's RSA key, for `server_public_key`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use keratine_db::{named_params, params, Connection, Database, DbError, ErrorKind, Fetch, Isolation, PoolConfig, PooledConnection, TransactionOptions, Value};
@@ -99,6 +101,7 @@ fn check(url: &str, key: Option<&str>) -> Result<(), DbError> {
 
     db.execute_batch("DROP TABLE keratine_check")?;
     transactions(&db)?;
+    concurrency(&db)?;
     round_trips(&options)?;
     pool_checks(&options)?;
     large(&options)?;
@@ -159,6 +162,78 @@ fn transactions(db: &Database) -> Result<(), DbError> {
     assert_eq!(db.transaction_with(read_only, |tx| count(tx))?, 4);
     db.execute(insert, params![21, "written after"])?;
     db.execute_batch("DROP TABLE keratine_tx")
+}
+
+/// Transactions that lose to another one, each of which has to come back as `ErrorKind::Concurrency`.
+fn concurrency(db: &Database) -> Result<(), DbError> {
+    db.execute_batch("DROP TABLE IF EXISTS keratine_lock; CREATE TABLE keratine_lock (id BIGINT PRIMARY KEY, n BIGINT NOT NULL)")?;
+    db.execute_many("INSERT INTO keratine_lock (id, n) VALUES (?, ?)", &[vec![Value::Int(1), Value::Int(0)], vec![Value::Int(2), Value::Int(0)]])?;
+    let update = "UPDATE keratine_lock SET n = n + 1 WHERE id = ?";
+
+    // A deadlock: each of two transactions holds one row and wants the other's, and the server ends one of them.
+    let holds_second = Arc::new(AtomicBool::new(false));
+    let other = db.clone();
+    let flag = holds_second.clone();
+    let second = std::thread::spawn(move || -> Result<u64, DbError> {
+        other.transaction(|tx| {
+            tx.execute(update, params![2])?;
+            flag.store(true, Ordering::SeqCst);
+            tx.execute(update, params![1])
+        })
+    });
+    let first: Result<u64, DbError> = db.transaction(|tx| {
+        tx.execute(update, params![1])?;
+        while !holds_second.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        tx.execute(update, params![2])
+    });
+    let second = second.join().unwrap();
+    let victim = match (first, second) {
+        (Err(victim), Ok(_)) | (Ok(_), Err(victim)) => victim,
+        (Ok(_), Ok(_)) => return Err(DbError::statement("both transactions of the deadlock passed")),
+        (Err(first), Err(second)) => return Err(DbError::statement(&format!("both transactions of the deadlock failed: {}; {}", first, second))),
+    };
+    println!("deadlock: one transaction passed, and the other got {:?}: {}", victim.kind(), victim);
+    assert!(victim.is_concurrency_failure());
+    assert_eq!(victim.code(), Some(1213));
+    // The transaction that lost passes when it is run again, as an application's loop would run it.
+    db.transaction(|tx| {
+        tx.execute(update, params![1])?;
+        tx.execute(update, params![2])
+    })?;
+    let counts = db.query_map("SELECT n FROM keratine_lock ORDER BY id", params![], |row| row.get::<i64>("n"))?;
+    assert_eq!(counts, vec![2, 2]);
+    // A lock wait that runs out: the second connection waits a second for the row that the transaction holds.
+    let waited: Result<(), DbError> = db.transaction(|tx| {
+        tx.execute(update, params![2])?;
+        let mut waiting = db.connection()?;
+        waiting.execute_batch("SET SESSION innodb_lock_wait_timeout = 1")?;
+        let timed_out = waiting.execute(update, params![2]).unwrap_err();
+        waiting.execute_batch("SET SESSION innodb_lock_wait_timeout = DEFAULT")?;
+        println!("lock wait timeout: {:?}: {}", timed_out.kind(), timed_out);
+        assert!(timed_out.is_concurrency_failure());
+        assert_eq!(timed_out.code(), Some(1205));
+        Ok(())
+    });
+    waited?;
+
+    // At REPEATABLE READ, a row that another transaction changed since the first read: MySQL lets the later update
+    // through, and MariaDB with innodb_snapshot_isolation refuses it, with 1020.
+    let stale: Result<u64, DbError> = db.transaction_with(TransactionOptions::new().isolation(Isolation::RepeatableRead), |tx| {
+        tx.query("SELECT n FROM keratine_lock WHERE id = ?", params![1])?;
+        db.execute(update, params![1])?;
+        tx.execute(update, params![1])
+    });
+    match stale {
+        Ok(_) => println!("a row changed since it was read: the server let the later update through"),
+        Err(stale) => {
+            println!("a row changed since it was read: {:?}: {}", stale.kind(), stale);
+            assert!(stale.is_concurrency_failure());
+            assert_eq!(stale.code(), Some(1020));
+        }
+    }
+    db.execute_batch("DROP TABLE keratine_lock")
 }
 
 /// What a transaction and a statement cost in round trips, by the session's own counters, on a pool of one.

@@ -176,6 +176,8 @@ pub(crate) fn server_error(body: &[u8]) -> DbError {
     let kind = match code.as_str() {
         "23505" => ErrorKind::UniqueViolation,
         "23503" => ErrorKind::ForeignKeyViolation,
+        // serialization_failure, deadlock_detected, and lock_not_available for NOWAIT and lock_timeout.
+        "40001" | "40P01" | "55P03" => ErrorKind::Concurrency,
         _ if code.starts_with("08") || code.starts_with("28") || code.starts_with("57P") => ErrorKind::Connection,
         _ if severity == "FATAL" || severity == "PANIC" => ErrorKind::Connection,
         _ => ErrorKind::Statement,

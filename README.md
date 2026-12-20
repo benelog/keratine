@@ -190,6 +190,18 @@ let report = TransactionOptions::new().isolation(Isolation::RepeatableRead).read
 let open = db.transaction_with(report, |tx| tx.query("SELECT id FROM todo WHERE done = ?", params![false]))?;
 ```
 
+A transaction that lost to another one, as a deadlock's victim or a serialization failure, fails with an error that says so on every database, and the application runs it again:
+
+```rust
+let mut tries = 0;
+let moved = loop {
+    match db.transaction_with(TransactionOptions::new().isolation(Isolation::Serializable), |tx| transfer(tx, from, to, amount)) {
+        Err(error) if error.is_concurrency_failure() && tries < 3 => tries += 1,
+        other => break other,
+    }
+}?;
+```
+
 A function that takes `&mut Transaction` has to be called in one, and a function that takes `&mut PooledConnection` runs inside a transaction, with `tx`, or outside, with `&mut db.connection()?`.
 
 For batch jobs, a result larger than memory is read a row at a time, and many rows go in a few round trips:

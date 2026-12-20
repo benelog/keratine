@@ -203,6 +203,16 @@ fn reads_an_error_packet() {
     assert_eq!(error.code(), Some(1062));
     assert_eq!(error.sql_state(), Some("23000"));
     assert_eq!(error.message(), "Duplicate entry 'a' for key 'name'");
+
+    // A transaction that lost to another one, in each of the server's ways to say so.
+    for (code, state) in [(1213u16, "40001"), (1205, "HY000"), (3572, "HY000"), (1020, "HY000")] {
+        let mut payload = vec![0xff];
+        payload.extend_from_slice(&code.to_le_bytes());
+        payload.extend_from_slice(format!("#{}try restarting transaction", state).as_bytes());
+        let error = parse_err(&payload);
+        assert!(error.is_concurrency_failure(), "{}", code);
+        assert_eq!(error.code(), Some(code as i64));
+    }
 }
 
 #[test]

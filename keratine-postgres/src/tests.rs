@@ -179,6 +179,11 @@ fn errors_take_their_kind_from_sqlstate() {
     assert_eq!(unique.code(), None);
     assert_eq!(unique.message(), "duplicate key value violates unique constraint \"t_name_key\"; Key (name)=(a) already exists.");
     assert_eq!(server_error(&error_body(&[(b'C', "23503"), (b'M', "fk")])).kind(), ErrorKind::ForeignKeyViolation);
+    for state in ["40001", "40P01", "55P03"] {
+        assert!(server_error(&error_body(&[(b'C', state), (b'M', "could not serialize access")])).is_concurrency_failure(), "{}", state);
+    }
+    // The rest of class 40 says how a transaction ended, not that it lost to another.
+    assert_eq!(server_error(&error_body(&[(b'C', "40002"), (b'M', "constraint")])).kind(), ErrorKind::Statement);
     assert_eq!(server_error(&error_body(&[(b'C', "28P01"), (b'M', "password")])).kind(), ErrorKind::Connection);
     assert_eq!(server_error(&error_body(&[(b'C', "57P01"), (b'M', "shutdown")])).kind(), ErrorKind::Connection);
     assert_eq!(server_error(&error_body(&[(b'V', "FATAL"), (b'C', "XX000"), (b'M', "x")])).kind(), ErrorKind::Connection);

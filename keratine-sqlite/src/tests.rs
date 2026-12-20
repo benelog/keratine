@@ -182,3 +182,40 @@ fn a_read_only_transaction_refuses_changes_and_ends() {
     db.transaction_with(TransactionOptions::new().isolation(Isolation::ReadCommitted), |tx| tx.execute("INSERT INTO deck (name) VALUES (?)", params!["d"])).unwrap();
     assert_eq!(names(&db), vec!["a".to_string(), "c".to_string(), "d".to_string()]);
 }
+
+#[test]
+fn a_busy_database_is_a_concurrency_failure() {
+    use std::time::Duration;
+
+    let path = std::env::temp_dir().join(format!("keratine-sqlite-busy-{}.db", std::process::id()));
+    let path_text = path.to_string_lossy().to_string();
+    let _ = std::fs::remove_file(&path);
+    let options = SqliteOptions::file(&path_text).busy_timeout(Duration::ZERO);
+    let mut first = options.open().unwrap();
+    let mut second = options.open().unwrap();
+    first.execute_batch(schema()).unwrap();
+    // The first connection holds the write lock, and the second doesn't wait for it.
+    first.execute_batch("BEGIN IMMEDIATE").unwrap();
+    first.execute("INSERT INTO deck (name) VALUES (?)", params!["first"]).unwrap();
+    let busy = second.execute("INSERT INTO deck (name) VALUES (?)", params!["second"]).unwrap_err();
+    assert!(busy.is_concurrency_failure(), "{}", busy);
+    // SQLITE_BUSY
+    assert_eq!(busy.code().map(|code| code & 0xff), Some(5));
+    // Once the first is done, the same statement passes.
+    first.execute_batch("COMMIT").unwrap();
+    assert_eq!(second.execute("INSERT INTO deck (name) VALUES (?)", params!["second"]).unwrap(), 1);
+
+    // A transaction that read before another wrote can't write after it: SQLITE_BUSY_SNAPSHOT, which no waiting cures.
+    second.execute_batch("BEGIN").unwrap();
+    assert_eq!(second.query("SELECT name FROM deck", params![]).unwrap().len(), 2);
+    first.execute("INSERT INTO deck (name) VALUES (?)", params!["third"]).unwrap();
+    let stale = second.execute("INSERT INTO deck (name) VALUES (?)", params!["fourth"]).unwrap_err();
+    assert!(stale.is_concurrency_failure(), "{}", stale);
+    assert_eq!(stale.code(), Some(517));
+    second.execute_batch("ROLLBACK").unwrap();
+    drop(first);
+    drop(second);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", path_text, suffix));
+    }
+}

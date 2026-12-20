@@ -299,7 +299,37 @@ A `:name` with no value was an `ErrorKind::Statement`, as a database's refusal i
 `ErrorKind::Usage`, after Spring's `InvalidDataAccessApiUsageException`, is for what the program asked wrongly and no database saw: mistakes in named SQL, a batch whose lists differ, a URL or an option that can't be read, options on a nested transaction or for a driver without them.
 An application treats it as a bug or a bad configuration: it never retries it, and it never comes from a request's input unless the application built SQL from that input.
 
-What is still missing is a kind for a transaction that lost to another one, a deadlock or a serialization failure, which an application at `Serializable` has to retry and can now tell only by each database's codes (#30).
+### A kind for a transaction that lost to another (#30)
+
+With isolation levels came the failures that they cause: a database refuses a transaction that it can't order with another one, and each says so with a code of its own, which reached the application as `ErrorKind::Statement`, as a syntax error does.
+`ErrorKind::Concurrency`, after Spring's `ConcurrencyFailureException`, is the one kind for them, and `DbError::is_concurrency_failure` asks for it.
+It says that nothing is wrong with the statement and that the whole transaction, run again, may pass.
+
+| | Deadlock's victim | Can't be ordered | A lock that isn't free |
+|---|---|---|---|
+| PostgreSQL | 40P01 | 40001 | 55P03, for `NOWAIT` and `lock_timeout` |
+| MySQL | 1213 | | 1205, the lock wait timeout, and 3572, `NOWAIT` |
+| MariaDB | 1213 | 1020, "record has changed since last read" | 1205 |
+| SQLite | | 517, SQLITE_BUSY_SNAPSHOT | SQLITE_BUSY and SQLITE_LOCKED, by the low byte of the code |
+
+- **One kind, not three.**
+  Spring has `CannotAcquireLockException`, `DeadlockLoserDataAccessException` and others below the one; an application does the same with each, so the columns above stay in `code()` and `sql_state()` for whoever wants them.
+- **Not `Connection`.**
+  A connection error is worth another try as well, but the pool closes the connection that reports one, and these leave the connection in step with the server.
+- **The whole transaction is what runs again.**
+  A deadlock's victim and a serialization failure have already lost their transaction; after MySQL's lock wait timeout only the statement is undone and the transaction is still open.
+  Either way the closure returns the error, `transaction` rolls back, and the application starts over, so the two cases need no telling apart.
+- **`keratine-db` has no `transaction` that retries.**
+  The closure's error type is the caller's, so `transaction` can't see whether an `E` is a concurrency failure without asking every `E` for a way back to its `DbError`.
+  How often to try and how long to wait between is a policy, and whether the closure may run twice, with what it does outside the database, only the application knows.
+  Spring leaves the loop out of `TransactionTemplate` too, to `spring-retry`; here it is a `loop` around `transaction`, which `README.md` shows.
+- **SQLite's busy timeout comes first.**
+  A statement waits `busy_timeout`, five seconds by default, before SQLITE_BUSY, so the kind shows only after that; SQLITE_BUSY_SNAPSHOT, a transaction that read before another wrote and then writes, comes at once, since no waiting cures it.
+
+Checked on 20 December 2026 by the live checks, each with two connections: on PostgreSQL 17 a deadlock (40P01), a row changed since it was read at `REPEATABLE READ` (40001) and `FOR UPDATE NOWAIT` on a locked row (55P03); on MySQL 8.4 and MariaDB 11.8 a deadlock (1213) and a lock wait of one second that ran out (1205).
+The row changed since it was read is where the two differ: MySQL let the later update through, and MariaDB, whose `innodb_snapshot_isolation` is on by default, refused it with 1020.
+In each deadlock one transaction passed and the other got the kind, and the one that lost passed when it ran again.
+`keratine-sqlite`'s tests hold the write lock on one connection and see SQLITE_BUSY on another, and SQLITE_BUSY_SNAPSHOT after a read that another connection's write made stale.
 
 ### Rows and values
 

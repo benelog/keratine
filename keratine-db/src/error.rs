@@ -9,6 +9,10 @@ pub enum ErrorKind {
     UniqueViolation,
     /// A FOREIGN KEY constraint refused a change.
     ForeignKeyViolation,
+    /// The transaction lost to another one: the database chose it as a deadlock's victim, couldn't order it with
+    /// the others at its isolation level, or gave up waiting for a lock. Nothing is wrong with the statement, and the
+    /// whole transaction, run again, may pass. Spring's `ConcurrencyFailureException`.
+    Concurrency,
     /// The pool had no connection to give in time.
     PoolTimeout,
     /// A column's value didn't convert to the type asked for, or a named column doesn't exist.
@@ -83,6 +87,11 @@ impl DbError {
 
     pub fn is_unique_violation(&self) -> bool {
         self.kind == ErrorKind::UniqueViolation
+    }
+
+    /// Whether the transaction lost to another one, so that running the whole of it again may pass.
+    pub fn is_concurrency_failure(&self) -> bool {
+        self.kind == ErrorKind::Concurrency
     }
 }
 

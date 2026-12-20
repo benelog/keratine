@@ -116,12 +116,14 @@ Every failure is a `DbError` whose `ErrorKind` the application can act on:
 |---|---|---|---|---|
 | `UniqueViolation` | 2067, 1555 | 1062, 1586 | SQLSTATE 23505 | ORA-00001 |
 | `ForeignKeyViolation` | 787 | 1216, 1217, 1451, 1452 | 23503 | ORA-02291, ORA-02292 |
+| `Concurrency` | SQLITE_BUSY, SQLITE_LOCKED | 1213, 1205, 3572, MariaDB's 1020 | 40001, 40P01, 55P03 | ORA-00060 (deadlock), ORA-08177 (can't serialize), ORA-00054 (`NOWAIT`) |
 | `Connection` | can't open, I/O | 1045 (login), 2006, 2013 (lost) and others | class 08, 28, 57P, FATAL | ORA-01017 (login), ORA-03113, ORA-03114, ORA-12xxx |
 | `Statement` | the rest | the rest | the rest | the rest |
 | `Usage` | a URL that can't be read | a URL or an option that can't be read | the same | the same |
 
 Use `DbError::from_database(kind, code, sql_state, message)` for a database with numeric codes, as Oracle's `ORA-` numbers are, and `DbError::with_sql_state` for one with SQLSTATE alone, as PostgreSQL.
 A `Connection` error marks the pooled connection broken, and the pool closes it instead of handing it out again, so a failure that leaves the connection out of step with the server has to be a `Connection` error.
+`Concurrency` is for a transaction that lost to another one, a deadlock's victim, a serialization failure or a lock that wasn't free in time, which an application runs again; it must leave the connection in step with the server, or it is a `Connection` error.
 `Usage` is for what the program asked wrongly before any server saw it, such as a URL's option with a bad value, so that an application that retries `Connection` errors doesn't retry a typo.
 A method that reads input from the server returns `Err` on anything malformed: a panic aborts the whole process (`AGENTS.md`).
 
@@ -212,7 +214,7 @@ For Oracle, also: `CREATE TABLE IF NOT EXISTS` only from 23ai, `FETCH FIRST n RO
 
 - **Unit tests** in `src/tests.rs`, which need no server: placeholder rewriting with every kind of quote and comment, values from each type, the error mapping, the URL and its options, messages built byte for byte, and the parser on cut and malformed input.
   `keratine-postgres/src/tests.rs` is the model.
-- **A live check**, `live/main.rs`, run with `bazel run //keratine-oracle:live_check -- URL`: every kind of value written and read back, a unique violation, a rollback, a nested transaction undone with the outer one kept, an isolation level seen by what another connection's commit shows, a change refused in a read-only transaction, the statement cache counted by the server's own statistics, `insert`, `query_each` streamed and with a fetch size, a callback that stops early, and `execute_many` with a batch that fails part way.
+- **A live check**, `live/main.rs`, run with `bazel run //keratine-oracle:live_check -- URL`: every kind of value written and read back, a unique violation, a rollback, a nested transaction undone with the outer one kept, an isolation level seen by what another connection's commit shows, a change refused in a read-only transaction, a deadlock between two connections whose victim gets `Concurrency`, the statement cache counted by the server's own statistics, `insert`, `query_each` streamed and with a fetch size, a callback that stops early, and `execute_many` with a batch that fails part way.
   `keratine-postgres/live/main.rs` and `keratine-mysql/live/main.rs` are the models; record each run that passed, with the commands that start the server, in the crate's `README.md`, as `keratine-mysql/README.md` does.
   For Oracle, `docker run -d -p 127.0.0.1:1521:1521 -e ORACLE_PASSWORD=… gvenzl/oracle-free` starts a server.
 - **The example on the new database:** `bazel run //example-todo:todo -- --db oracle://…`, after adding the table's definition for it.

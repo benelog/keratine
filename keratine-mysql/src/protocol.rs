@@ -79,6 +79,9 @@ fn error_of(packet: ErrPacket) -> DbError {
     let kind = match code {
         1062 | 1586 => ErrorKind::UniqueViolation,
         1216 | 1217 | 1451 | 1452 => ErrorKind::ForeignKeyViolation,
+        // A deadlock's victim, a lock wait that ran out, and NOWAIT on a locked row; 1020 is MariaDB's "record has
+        // changed since last read", its serialization failure under innodb_snapshot_isolation.
+        1213 | 1205 | 3572 | 1020 => ErrorKind::Concurrency,
         1040 | 1044 | 1045 | 1049 | 1129 | 1130 | 1251 | 2002 | 2003 | 2006 | 2013 => ErrorKind::Connection,
         _ => ErrorKind::Statement,
     };

@@ -684,6 +684,15 @@ fn a_resting_connection_is_checked_only_after_the_interval() {
 }
 
 #[test]
+fn an_error_says_whether_the_transaction_may_be_run_again() {
+    let lost = DbError::with_sql_state(ErrorKind::Concurrency, "40001", "could not serialize access");
+    assert!(lost.is_concurrency_failure());
+    assert!(!lost.is_unique_violation());
+    assert!(!DbError::statement("syntax").is_concurrency_failure());
+    assert!(!DbError::connection("reset").is_concurrency_failure());
+}
+
+#[test]
 fn integers_convert_when_they_fit() {
     let columns = Arc::new(vec!["n".to_string(), "big".to_string(), "negative".to_string(), "text".to_string()]);
     let row = Row::new(columns, vec![Value::Int(200), Value::Int(i64::MAX), Value::Int(-1), Value::from("7")]);
