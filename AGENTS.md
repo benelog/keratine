@@ -68,3 +68,9 @@ Several sessions work here at once, so work on an issue happens in a worktree of
   `notes/decisions.md` lists the files and their sections, and holds what is true of every crate.
   A reference names the file and the section's title, as in `notes/decisions/server.md` ("The server").
 - `notes/adding-a-database.md` is the checklist for a new database driver, such as Oracle.
+- **`plugins/` holds the skills for people who use Keratine, and `skills/` those for working on it.**
+  `plugins/keratine-web` is for an application on the framework and `plugins/keratine-foundation` for a program that takes the `kera-*` crates alone; `.claude-plugin/marketplace.json` offers both to Claude Code, where the first depends on the second, and `.agents/plugins/marketplace.json` offers both to Codex, which has no dependencies.
+  They describe the public API, so a change to a public name, signature, label, URL option or default changes the skill file that states it, in the same commit, as it changes `README.md`.
+  A `kera-*` crate is described once, in `keratine-foundation`; `keratine-web` shows only how an application wires it in.
+  Each plugin has a manifest for each of the two, `.claude-plugin/plugin.json` and `.codex-plugin/plugin.json`, which say the same.
+  Neither has a `version`, so an installed plugin follows `main`; `claude plugin validate .` and `claude plugin validate plugins/NAME` check Claude Code's manifests.

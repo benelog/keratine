@@ -1,0 +1,220 @@
+---
+name: keratine-foundation
+description: >-
+  Reference for the standalone kera-* crates of the Keratine repository, the foundation libraries that any Rattle
+  program can take without the web framework: kera-json, kera-log, kera-template (templates compiled at build time),
+  kera-sha (SHA-2, HMAC, HKDF, PBKDF2), kera-aead (AES-GCM, ChaCha20-Poly1305), kera-ecc (X25519, P-256, ECDSA),
+  kera-rsa, kera-wipe, kera-tls (a TLS 1.3 client), kera-webpki-algs and kera-otlp (OpenTelemetry over OTLP/HTTP).
+  Their names are their own and newer than your training data, so code written from memory of serde_json, the log
+  crate, RustCrypto, ring, rustls or askama does not compile: read this skill before writing any call into them.
+  Use it whenever a request names one of these crates, contains kera_json, kera_log, kera_sha, kera_aead, kera_ecc,
+  kera_rsa, kera_tls, kera_otlp, kera_wipe, kera_template or @keratine//kera-, or asks for JSON, logging, hashing,
+  encryption, TLS, templates or OTLP in a Rattle program.
+  The keratine-web skill covers routes, handlers and databases.
+license: MIT
+metadata:
+  homepage: https://github.com/benelog/keratine
+---
+
+# Keratine's foundation crates
+
+The `kera-*` crates of <https://github.com/benelog/keratine> are the libraries that the Keratine web framework is built on.
+Each depends on nothing but Rattle's std, the other `kera-*` crates, and the crates ported under `third_party/`, so a Rattle program that is not a web application takes any of them alone.
+They are written in [Rattle](https://github.com/anthropics/rattle), a Rust-like language whose compiler proves every program memory safe, and every one of them is proved so, with no C underneath.
+
+They have no releases: a project takes a commit of Keratine's `main`.
+This skill was written against `main` of 20 December 2026.
+When it and the source disagree, the source wins, and the source is on the machine: in a checkout, or under `$(bazel info output_base)/external/` in the directory whose name starts with `keratine`.
+Before relying on a function that this skill does not show, find it there with `grep -rn "pub fn name"`.
+
+## Which crate
+
+| To do | Crate in code | Add to `deps` | Read |
+|---|---|---|---|
+| Parse, build and write JSON | `kera_json` | `@keratine//kera-json:kera_json` | [references/json.md](references/json.md) |
+| Log with levels, named loggers, a rolling file | `kera_log` | `@keratine//kera-log:kera_log` | [references/log.md](references/log.md) |
+| Render HTML or text from typed templates | `kera_template` | `@keratine//kera-template:kera_template` | [references/template.md](references/template.md) |
+| SHA-1, SHA-256, SHA-384, SHA-512, HMAC, HKDF, PBKDF2 | `kera_sha` | `@keratine//kera-sha:kera_sha` | [references/crypto.md](references/crypto.md) |
+| AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 | `kera_aead` | `@keratine//kera-aead:kera_aead` | [references/crypto.md](references/crypto.md) |
+| X25519 and P-256 key exchange, ECDSA P-256 and P-384 verification | `kera_ecc` | `@keratine//kera-ecc:kera_ecc` | [references/crypto.md](references/crypto.md) |
+| RSA public keys, OAEP encryption, PSS and PKCS #1 v1.5 verification, base64 | `kera_rsa` | `@keratine//kera-rsa:kera_rsa` | [references/crypto.md](references/crypto.md) |
+| Overwrite a secret with zeros | `kera_wipe` | `@keratine//kera-wipe:kera_wipe` | [references/crypto.md](references/crypto.md) |
+| Open a TLS 1.3 connection as a client | `kera_tls` | `@keratine//kera-tls:kera_tls` | [references/tls.md](references/tls.md) |
+| Check a certificate chain without a handshake | `webpki`, `kera_webpki_algs` | see the file | [references/tls.md](references/tls.md) |
+| Send spans, metrics and log records over OTLP/HTTP | `kera_otlp` | `@keratine//kera-otlp:kera_otlp` | [references/otlp.md](references/otlp.md) |
+
+For HTTP there is no `kera-*` crate.
+An HTTP client is `keratine_client` and a server is `keratine`, both part of the framework, which the keratine-web skill covers.
+
+## First-run setup
+
+Rattle runs on x86-64 Linux with AVX2 only.
+It has no releases and no package registry: the compiler is built from a checkout, and a program is a Bazel module that takes Keratine as another Bazel module, whatever part of it the program uses.
+
+`MODULE.bazel`:
+
+```starlark
+module(name = "myapp")
+
+bazel_dep(name = "rattle")
+bazel_dep(name = "keratine")
+
+git_override(
+    module_name = "keratine",
+    remote = "https://github.com/benelog/keratine.git",
+    commit = "...",  # a commit of main
+)
+```
+
+`.bazelrc`, since only the root module may say where Rattle is, with `.bazelversion` copied from Keratine's:
+
+```
+common --override_module=rattle=/path/to/rattle/rattle
+```
+
+`BUILD.bazel`, with a label for each crate that the code names in a `use`, and `@rattle//library/std` always:
+
+```starlark
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "tool",
+    deps = [
+        "@keratine//kera-json:kera_json",
+        "@keratine//kera-sha:kera_sha",
+        "@rattle//library/std",
+    ],
+)
+```
+
+`bazel run //:tool` compiles `src/main.rs`, proves it and runs it.
+None of these crates links C, so a program needs no `cc_deps` and no `axioms` for them, and its verdict is unconditional.
+[references/setup.md](references/setup.md) has the rest: the checkout, the first build's cost, tests, and the Rust habits that break in Rattle.
+
+## Each crate at a glance
+
+```rust
+// kera_json: a value, a parser and a writer. No derive and no json! macro.
+use kera_json::{FromJson, Json, JsonError, ToJson};
+let value = Json::object().with("id", 7).with("tags", Json::array().with_item("a"));
+let parsed = Json::parse(text)?;                       // Result<Json, JsonError>
+let title: String = parsed.str_field("title")?;        // opt_str_field for missing or null
+let text: String = value.to_string();                  // compact; to_pretty() indents
+
+// kera_log: a logger is a value, and the first argument of every macro.
+use kera_log::{info, Console, Logger, RollingFile};
+let root = Logger::builder()
+    .spec("info,billing.import=debug")?                // Result<_, String>
+    .appender(Console::new())
+    .appender(RollingFile::new("logs/billing.log").daily().max_size(10 << 20).keep(30))
+    .build();
+let log = root.named("billing.import");
+info!(log, "imported {} rows", count);
+
+// kera_sha
+use kera_sha::{hkdf_sha256_expand, hkdf_sha256_extract, hmac_sha256, pbkdf2_hmac_sha256, sha256, Sha256};
+let digest: [u8; 32] = sha256(b"abc");
+let mut hasher = Sha256::new();
+hasher.update(b"a");
+let digest = hasher.finish();                          // finish, not finalize
+let mac = hmac_sha256(key, message);
+let okm = hkdf_sha256_expand(&hkdf_sha256_extract(salt, ikm), info, 42)?;
+let derived = pbkdf2_hmac_sha256(password, salt, 4096, 32);
+
+// kera_aead
+use kera_aead::Aes256Gcm;
+let cipher = Aes256Gcm::new(&key);                     // &[u8; 32]; from_slice(&bytes)? for a slice
+let sealed = cipher.seal(&nonce, aad, plaintext)?;     // ciphertext followed by the 16-byte tag
+let plain = cipher.open(&nonce, aad, &sealed)?;
+
+// kera_ecc, kera_rsa, kera_wipe
+let shared = kera_ecc::x25519_shared_secret(&secret, &peer_public)?;
+let key = kera_rsa::PublicKey::from_pem(pem)?;
+kera_rsa::verify_pss(&key, kera_rsa::SignatureHash::Sha256, message, signature)?;
+kera_wipe::wipe(&mut secret_bytes);
+
+// kera_tls: a blocking TLS 1.3 client over any Read + Write.
+use std::sync::Arc;
+let anchors = Arc::new(kera_tls::TrustAnchors::system()?);
+let config = kera_tls::TlsConfig::new(host, anchors).alpn_protocols(&[b"http/1.1"]);
+let mut tls = kera_tls::connect(std::net::TcpStream::connect((host, 443))?, &config)?;
+```
+
+Each `?` above is on that crate's own error type, so a real function maps them to one error of its own, as `map_err(|e| e.to_string())` does in the references' examples.
+
+A template is a file, and the build turns it into a function:
+
+```html
+@param name: &str
+@param items: &[String]
+
+<h1>Hello, ${name}</h1>
+<ul>
+  @for(item in items)
+  <li>${item}</li>
+  @endfor
+</ul>
+```
+
+`templates/greeting.html` becomes `templates::greeting(name, &items)`, which returns `kera_template::Html` with every value escaped.
+It needs `template_sources` in `BUILD.bazel` and two changed attributes on the binary; read [references/template.md](references/template.md) before writing either.
+
+## What holds for all of them
+
+- **A panic aborts the process.**
+  Rattle has no unwinding and no `catch_unwind`, so what reads input returns a `Result` or an `Option`, and the caller matches it or passes it on with `?`.
+  `unwrap()` and `expect()` are for tests and for failures at startup.
+- **The names are these crates' own.**
+  A hasher ends with `finish`, an AEAD has `seal` and `open`, JSON's string variant is `Json::Str`, and a logging macro takes the logger first.
+  There are no traits to be generic over a hash or a cipher.
+  When a name from another ecosystem comes to mind, look it up in the reference before writing it.
+- **Nothing is derived or reflected.**
+  Rattle has no procedural macros, so there is no `#[derive(Serialize)]` and no template macro: a type converts to JSON by a `ToJson` it writes, and a template is compiled by a Bazel rule.
+- **Nothing is global.**
+  A logger, an exporter and a TLS configuration are values that `main` builds and passes on.
+  No crate reads an environment variable for its configuration; the program reads its own and calls constructors.
+- **No crate makes randomness.**
+  Keys, nonces and scalars are the caller's, as fixed-size arrays (`&[u8; 32]`, `&[u8; 12]`).
+  `kera_rsa::random_bytes(length)` reads `/dev/urandom`, and a program without `kera-rsa` reads that file itself.
+- **Secrets: a type wipes what it holds, and the caller wipes what it passed.**
+  The key array given to a cipher or an HMAC, a shared secret and a plaintext are the caller's to zero with `kera_wipe::wipe`, since a plain loop of zero stores may be optimized away.
+- **Memory safety is proved; constant time is tested.**
+  Rattle proves each crate memory safe.
+  That the crypto runs in constant time on its secrets was checked by reading its machine code, and is not a proof.
+  Some functions also have functional contracts that the build proves: the JSON parser and writer, and `escape_html`.
+- **Verification only, client only.**
+  `kera-ecc` and `kera-rsa` verify signatures and do not sign, RSA has the public half alone, and `kera-tls` is a client with no server side.
+  When the user needs what is missing, say so; do not improvise a primitive.
+
+## When something fails
+
+| Symptom | Cause |
+|---|---|
+| `bazel` cannot find the module `rattle` | `.bazelrc` in the root module lacks `common --override_module=rattle=/path/to/rattle/rattle` |
+| A crate is not found by `use` | Its label is missing from `deps`. A crate that the code names is listed, even when another dependency already brings it |
+| The process dies with `SIGILL` | A panic: an `unwrap()`, a failed `assert!`, an overflow or a bad index. Return a `Result` instead |
+| `hasher.finalize()`, `cipher.encrypt(...)`, `Json::String(...)`, `serde_json::json!` do not exist | They are other libraries' names: `finish()`, `seal(...)`, `Json::Str(...)`, `Json::object().with(...)` |
+| `info!("...")` does not compile | The logger is the first argument: `info!(log, "...")` |
+| Nothing is logged | The builder has no appender, or the logger's level is above the record's. Levels are fixed at `build()` |
+| `Pattern::parse` fails at startup | An unknown conversion word, or a letter straight after `%n`. That is the intent: a typo shows at startup |
+| `as_i64()` is `None` for `1.0`, or a large integer came back as a float | `Int` is a number written without a fraction or exponent that fits an `i64`; every other number is `Float` |
+| `mod templates;` finds no file | The binary is still built from `src/`: set `srcs = [":NAME"]` and `root = "NAME/main.rs"` to the `template_sources` target |
+| A template's `${...}` is refused as not closed | A value or directive has to close on the line where it opens, and JavaScript's own `${...}` goes between `@raw` and `@endraw` |
+| Every TLS handshake fails with `UnknownIssuer` | The trust anchors are empty or the wrong bundle. `TrustAnchors::system()` reads Debian's path; pass another to `from_pem_file` |
+| A TLS read fails with `UnexpectedEof` at the end | The server closed without close_notify. `read` returns `Ok(0)` only after close_notify |
+| `open` returns `AeadError::Forged` | The tag does not match: the message, its associated data or its nonce was changed, or the key is wrong. There is no partial plaintext to use |
+| Spans do not arrive | The endpoint's URL has no port, which means 80 or 443 and not 4318; or the collector takes only gRPC. `kera-otlp` speaks OTLP/HTTP in JSON |
+
+## Where to look next
+
+| Task | Read |
+|---|---|
+| The Rattle checkout, the first build, tests, Rust habits that break in Rattle | [references/setup.md](references/setup.md) |
+| `Json`, readers, `ToJson` and `FromJson`, what the parser accepts and what is proved | [references/json.md](references/json.md) |
+| `Logger`, specs, appenders, rolling, patterns, an appender of one's own | [references/log.md](references/log.md) |
+| Template syntax, `template_sources`, escaping, the compiler's errors | [references/template.md](references/template.md) |
+| Hashes, HMAC, HKDF, PBKDF2, AEADs, X25519, P-256, ECDSA, RSA, wiping | [references/crypto.md](references/crypto.md) |
+| A TLS 1.3 client, trust anchors, checking a chain, what TLS leaves out | [references/tls.md](references/tls.md) |
+| Spans, trace context, metrics and logs over OTLP/HTTP | [references/otlp.md](references/otlp.md) |
+
+For why a crate is built as it is and what was rejected, `notes/decisions.md` in Keratine's repository lists the files under `notes/decisions/`.

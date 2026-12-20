@@ -1,0 +1,202 @@
+# Setup: the Bazel module, the crates, and Rattle's dialect
+
+What a project needs before its first handler: Rattle, a Bazel module that takes Keratine, the label of each crate, and the three extra steps for SQLite.
+The last section lists the Rust habits that break in Rattle.
+
+## What has to be on the machine
+
+- **x86-64 Linux with AVX2.**
+  Rattle runs nowhere else, and its programs are x86-64 Linux executables.
+  On Windows use WSL2, and on macOS a Linux virtual machine.
+- **A Rattle checkout with a built compiler.**
+  Rattle has no releases, so the compiler is bootstrapped from source, which takes several hours:
+
+  ```sh
+  git clone git@github.com:anthropics/rattle.git
+  cd rattle/rattle && ./bootstrap.sh
+  ```
+
+  `build/rattle` under `rattle/rattle` is the result.
+  Look for it, and ask the user where their checkout is, before starting a bootstrap.
+- **Bazel**, in the version that Keratine's `.bazelversion` names.
+  `bazelisk` reads that file.
+
+## The project's files
+
+```
+myapp/
+├── MODULE.bazel
+├── .bazelrc
+├── .bazelversion        # a copy of Keratine's
+├── BUILD.bazel
+└── src/
+    └── main.rs
+```
+
+`MODULE.bazel`:
+
+```starlark
+module(name = "myapp")
+
+bazel_dep(name = "rattle")
+bazel_dep(name = "keratine")
+
+git_override(
+    module_name = "keratine",
+    remote = "https://github.com/benelog/keratine.git",
+    commit = "...",  # a commit of main
+)
+# or, for a checkout on this machine:
+# local_path_override(module_name = "keratine", path = "/path/to/keratine")
+```
+
+Keratine has no tags, so the commit is the version.
+To move to a newer Keratine, change the commit, and read what changed in the crates the project uses.
+
+`.bazelrc`:
+
+```
+common --override_module=rattle=/path/to/rattle/rattle
+```
+
+Only the root module may say where Rattle is, so this line is the project's own even though Keratine has the same one.
+A team keeps the path out of git by writing `try-import %workspace%/user.bazelrc` in `.bazelrc` and the line above in `user.bazelrc`, which `.gitignore` names.
+
+`BUILD.bazel`:
+
+```starlark
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "app",
+    deps = [
+        "@keratine//keratine-core:keratine",
+        "@rattle//library/std",
+    ],
+)
+```
+
+- The target's name is the crate's name, so keep it a valid identifier.
+- `@rattle//library/std` goes in every `deps`, even if only a dependency uses it.
+- The crate root is `src/main.rs` unless `root` says otherwise.
+- A crate that only tests use goes in `test_deps`.
+
+## The crates
+
+A crate is used in code by the name after the colon.
+
+| To use | Add to `deps` |
+|---|---|
+| The web framework | `@keratine//keratine-core:keratine` |
+| The test client, in `test_deps` | `@keratine//keratine-test:keratine_test` |
+| Databases | `@keratine//keratine-db:keratine_db`, and each driver the program links |
+| The MySQL driver | `@keratine//keratine-mysql:keratine_mysql` |
+| The PostgreSQL driver | `@keratine//keratine-postgres:keratine_postgres` |
+| The SQLite driver | `@keratine//keratine-sqlite:keratine_sqlite`, and the next section |
+| An HTTP client, for `http` and `https` | `@keratine//keratine-client:keratine_client` |
+| Tracing with OpenTelemetry | `@keratine//keratine-otel:keratine_otel`, `@keratine//kera-otlp:kera_otlp` |
+| JSON types named directly (`kera_json::Json`) | `@keratine//kera-json:kera_json`; `keratine` passes `Json`, `ToJson`, `FromJson` and `JsonError` on, so a handler needs no more |
+| Logging | `@keratine//kera-log:kera_log` |
+| Templates | `@keratine//kera-template:kera_template`, and `template_sources` (see [observability-and-pages.md](observability-and-pages.md)) |
+
+A program lists only what its own code names with `use`.
+
+## SQLite: three more steps
+
+SQLite is C, built from source and linked into the program, so a program that uses `keratine-sqlite` says so in three places.
+
+1. **`BUILD.bazel`**: the C library on the binary, and the crate whose foreign functions the verdict assumes.
+
+   ```starlark
+   rattle_binary(
+       name = "app",
+       cc_deps = ["@keratine//keratine-sqlite:sqlite_shim"],
+       axioms = ["keratine_sqlite"],
+       foreign_stack = 1048576,       # SQLite wants more than the default 100 KiB
+       deps = [
+           "@keratine//keratine-core:keratine",
+           "@keratine//keratine-db:keratine_db",
+           "@keratine//keratine-sqlite:keratine_sqlite",
+           "@rattle//library/std",
+       ],
+   )
+   ```
+
+2. **`MODULE.bazel`**: C is linked with Rust's toolchain, and `rules_rust` reads only the root module's settings.
+   Copy from Keratine's `MODULE.bazel` the `bazel_dep` on `rules_rust` and everything from `rust = use_extension(...)` through `register_toolchains("@rust_toolchains//:all")`.
+   Copy it rather than retyping it: the block pins a nightly toolchain by date and by hash.
+
+3. **`.bazelrc`**:
+
+   ```
+   build --@rules_rust//rust/toolchain/channel=nightly
+   ```
+
+A `rattle_test` over that binary needs the same `cc_deps`, and names the binary's own crate in `axioms` too, since the test's harness is a crate of its own:
+
+```starlark
+rattle_test(
+    name = "app_test",
+    size = "small",
+    cc_deps = ["@keratine//keratine-sqlite:sqlite_shim"],
+    axioms = ["keratine_sqlite", "app"],
+    crate = ":app",
+)
+```
+
+The verdict of such a program is conditional: Rattle proves it memory safe if SQLite's functions are, and `bazel build //:app` writes what it assumed to `bazel-bin/app.verdict.axioms`.
+A program on MySQL or PostgreSQL alone links no C, needs none of these steps, and gets an unconditional verdict.
+When the user wants "no C" or "fully proved", that is the answer: leave `keratine-sqlite` out.
+
+## Building and running
+
+```sh
+bazel build //:app            # compiles and proves
+bazel run //:app              # serves
+bazel run //:app -- --port 9090     # what follows -- goes to the program
+bazel test //...              # every rattle_test
+```
+
+- The first build in a project proves Rattle's standard library in the project's own output base, about a quarter of an hour on 8 cores. Later builds reuse it.
+- Do not start a build while files are still being written: a `mod` whose file does not exist yet fails the build.
+- The executable is `bazel-bin/app`, an x86-64 Linux binary. Rattle's library cannot start a process, and there is no cross-compilation, so the machine that runs it is x86-64 Linux with AVX2 too.
+- The server listens on plain HTTP. In production a proxy in front terminates TLS, compresses, and buffers large uploads.
+- Arguments and the environment are read with `std::env::args()` and `std::env::var(...)`, as `example-todo` does for `--port`, `--db` and `DATABASE_URL`.
+
+## Rust habits that break in Rattle
+
+Application code is written in Rattle's Rust dialect, as `.rs` files.
+The dialect accepts most Rust and checks overflow and bounds at run time, and Rattle proves the result memory safe with no contracts to write.
+It is still not Rust.
+
+**A panic kills the process.**
+There is no unwinding and no `catch_unwind`.
+A panic, a failed `assert!`, `unwrap()` on `None`, an overflow and a bad index all end the whole process with `SIGILL`, without running destructors.
+In a server:
+
+- Return `Result` from every function that can fail on input, and use `?`.
+- Use `get(i)`, `checked_add`, `split_once`, `parse` and friends where input decides the index or the size.
+- Bound recursion on input, such as a parser's nesting depth: a stack overflow ends the process too.
+- Keep `assert!` and `unwrap()` for what shows at startup, such as bad configuration.
+
+**What does not exist.**
+
+- No procedural macros, so no derive beyond the built-in ones (`Clone`, `Debug`, `PartialEq`, `Default` and their kind), no serde, no `#[tokio::main]`.
+- No `async`, no crates.io, no build scripts, no `include_bytes!`.
+- No `static mut`, `union`, `asm!` or `core::arch`.
+- The library cannot start a process, and has only some system calls.
+- `env!` and `option_env!` read only the rule's `crate_env`, never the build's environment.
+
+**What differs.**
+
+- `HashMap::new()` has a fixed seed. If a client picks the keys, use `RandomState` or a `Vec` of pairs, as `Headers` does.
+- Do not glob-import library modules (`use std::io::*`): the globs bring unchecked functions that hide your own. Import names one by one.
+- The library's extra methods come first in method lookup. When a call has to reach your trait's method of the same name, write `Trait::method(&value)`.
+- Dropping a `JoinHandle` detaches the thread.
+- A constant or static that calls into the library, such as `static COUNT: AtomicUsize = AtomicUsize::new(0)`, or `thread_local!`, needs `const_eval = True` on the crate's rule.
+- Elided lifetimes follow Rust's rules strictly: a function with two reference parameters that returns a reference names the lifetime.
+- Not every rare method of Rust's std is there. Before relying on one, find it: `grep -rn "fn name" /path/to/rattle/rattle/library --include=*.rt --include=*.rs`.
+
+**When the prover refuses code that compiles**, it is usually a call to a library function that has a `requires`, a function so large that it hits the prover's step limit (split it), or a construct the proof generator does not support yet.
+`skills/rattle-coding/SKILL.md` in Keratine's repository records each refusal that Keratine's own builds met, with the error text and the fix.
+Contracts and proofs (`.rt` files, `requires`, `ensures`) are another subject, with a skill of their own in the Rattle repository; an application does not need them.

@@ -1,0 +1,340 @@
+# The web tier: `keratine`
+
+Everything here is in the crate `keratine`, whose label is `@keratine//keratine-core:keratine`.
+
+Contents: [Routing](#routing), [Handlers and state](#handlers-and-state), [Request](#request), [Response](#response), [Errors](#errors), [Filters](#filters), [Cookies and a login](#cookies-and-a-login), [The server](#the-server), [Observers](#observers), [What core leaves out](#what-core-leaves-out).
+
+## Routing
+
+```rust
+use keratine::{App, Method, Request, Response};
+
+let mut app = App::new();
+app.get("/todos", list);                                   // a function name
+app.post("/todos", |req: &Request| create(req));           // or a closure
+app.put("/todos/{id}", replace);
+app.patch("/todos/{id}", update);
+app.delete("/todos/{id}", remove);
+app.route(Method::Options, "/todos", |_: &Request| Ok(Response::no_content()));   // any method
+```
+
+Each of these returns `&mut App`, so calls chain.
+`Method` is `Get`, `Head`, `Post`, `Put`, `Patch`, `Delete` or `Options`; a request with another method is answered 501 by the server.
+
+**Patterns.**
+A pattern starts with `/`, and each segment is a literal, `{name}`, or a final `*`.
+`{name}` fills a whole segment and matches one that is not empty.
+`*` matches one segment or more, and the handler reads the rest of the path as `req.path_param("*")`.
+A pattern that breaks these rules panics when it is registered, which is at startup.
+
+**Which route runs.**
+The most specific one, compared segment by segment: a literal beats `{name}`, which beats `*`.
+So `/todos/new` and `/todos/{id}` can both be registered, in either order.
+Among patterns that are equally specific, the first registered runs.
+A trailing slash is a segment: `/todos/` does not match `/todos`.
+Segments are percent-decoded before they are compared and before they become parameters.
+
+**Methods.**
+HEAD runs the GET route, and the server sends the head without the body.
+A path that matches only under other methods answers 405 with an `Allow` header, and OPTIONS on such a path answers 204 with `Allow`.
+
+**Prefixes.**
+
+```rust
+app.path("/api", |api| {
+    api.get("/", |_: &Request| Ok(Response::text("root")));            // GET /api
+    api.path("/v1", |v1| {
+        v1.get("/ping", |_: &Request| Ok(Response::text("pong")));     // GET /api/v1/ping
+    });
+});
+```
+
+The closure gets the same `App`, with the prefix in force until it returns.
+Inside a group, the pattern `"/"` is the prefix itself.
+
+## Handlers and state
+
+A handler is `Fn(&Request) -> Result<Response, HttpError> + Send + Sync + 'static`, and `HandlerResult` names that result.
+It owns what it uses, so each closure takes its own clone:
+
+```rust
+pub fn build(todos: TodoRepository) -> App {
+    let mut app = App::new();
+
+    let list = todos.clone();
+    app.get("/todos", move |_: &Request| Ok(Response::json(&list.list()?)));
+
+    let find = todos.clone();
+    app.get("/todos/{id}", move |req: &Request| {
+        let id = req.path_param_i64("id")?;
+        match find.find(id)? {
+            Some(todo) => Ok(Response::json(&todo)),
+            None => Err(HttpError::not_found(&format!("no todo {}", id))),
+        }
+    });
+    app
+}
+```
+
+A `Database` is a pool behind a cheap clone, and a repository that holds one derives `Clone`.
+State that handlers change, such as a counter, is an `Arc<Mutex<...>>` or an atomic, as in any threaded program.
+Building the app in a function of its dependencies, as above, lets a test build the same routes over a database of its own.
+
+## Request
+
+The body has been read in full before the handler runs.
+
+| Read | Method | When the input is wrong |
+|---|---|---|
+| The method, the decoded path, the raw query string | `method()`, `path()`, `query_string()` | |
+| A header, in any case | `header(name) -> Option<&str>`, `headers()`, `content_type()` | |
+| The peer's address | `remote_addr() -> Option<&str>` | `None` for a request that a test built |
+| Whether `Accept` names JSON | `accepts_json()` | |
+| `{name}` of the route | `path_param(name) -> Result<&str, HttpError>` | 500 if the pattern has no such name |
+| `{name}` as an integer | `path_param_i64(name) -> Result<i64, HttpError>` | 404 |
+| A query parameter | `query_param(name) -> Option<String>`, `query_params(name) -> Vec<String>` | |
+| A form field (`application/x-www-form-urlencoded`) | `form_param(name)`, `form_params(name)` | |
+| Either, the query string first | `param(name) -> Option<String>` | |
+| One that has to be there | `require_param(name) -> Result<String, HttpError>` | 400 naming it |
+| One as an integer | `param_i64(name) -> Result<Option<i64>, HttpError>` | `None` if missing, 400 if not a number |
+| A cookie | `cookie(name) -> Option<String>` | |
+| The body | `body() -> &[u8]`, `body_text() -> Result<&str, HttpError>` | 400 if not UTF-8 |
+| The body as JSON | `body_json() -> Result<Json, HttpError>` | 400 saying why |
+| The body as a type | `body_as::<T>() -> Result<T, HttpError>`, for `T: FromJson` | 400 with the `JsonError`'s message |
+
+A parameter of another type is parsed by the handler, with the failure turned into a 400:
+
+```rust
+let done = match req.query_param("done").as_deref() {
+    None => None,
+    Some("true") => Some(true),
+    Some("false") => Some(false),
+    Some(_) => return Err(HttpError::bad_request("done is true or false")),
+};
+```
+
+Validation is ordinary code that returns an `HttpError`, and 422 is `HttpError::new(Status::UNPROCESSABLE_ENTITY, "the title is empty")`.
+
+A request is also a value that a test or a filter's test builds:
+
+```rust
+let request = Request::new(Method::Post, "/todos?draft=1")
+    .with_header("Authorization", "Bearer abc")
+    .with_json(&Json::object().with("title", "write"));      // sets Content-Type
+// also: with_body(bytes or text), with_form(&[("q", "a b")])
+let response = app.handle(request);
+```
+
+`percent_decode`, `percent_encode` and `parse_query` are public for code that handles a URL itself.
+
+## Response
+
+The constructors set the content type, and the `with_` methods return the changed response.
+
+```rust
+Response::text("ok")                                  // text/plain; charset=utf-8
+Response::html(page)                                  // text/html; charset=utf-8
+Response::json(&todo)                                 // through ToJson
+Response::json_value(&Json::object().with("ok", true))
+Response::raw_json(text)                              // JSON that is already text
+Response::bytes("image/png", bytes)
+Response::no_content()                                // 204
+Response::empty(Status::ACCEPTED)
+Response::redirect("/login")                          // 302
+Response::redirect_with("/todos", Status::SEE_OTHER)  // 303 after a form's POST
+```
+
+```rust
+Response::json(&todo)
+    .with_status(Status::CREATED)
+    .with_header("Location", "/todos/7")      // replaces a field of that name
+    .add_header("Link", "</a>; rel=next")     // keeps the others of that name
+    .with_cookie(&Cookie::new("seen", "1"))
+    .attachment("todo.json")                  // Content-Disposition: attachment
+```
+
+Also `with_content_type`, `with_body(Vec<u8>)`, `without_header(name)` and `expire_cookie(name)`.
+A filter or a test reads a response with `status()`, `header(name)`, `headers()`, `body()` and `body_text()`.
+
+`Status` is a `u16` in a struct with constants: `Status::OK`, `CREATED`, `ACCEPTED`, `NO_CONTENT`, `MOVED_PERMANENTLY`, `FOUND`, `SEE_OTHER`, `NOT_MODIFIED`, `TEMPORARY_REDIRECT`, `PERMANENT_REDIRECT`, `BAD_REQUEST`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `METHOD_NOT_ALLOWED`, `NOT_ACCEPTABLE`, `REQUEST_TIMEOUT`, `CONFLICT`, `GONE`, `LENGTH_REQUIRED`, `PAYLOAD_TOO_LARGE`, `UNSUPPORTED_MEDIA_TYPE`, `UNPROCESSABLE_ENTITY`, `TOO_MANY_REQUESTS`, `REQUEST_HEADER_FIELDS_TOO_LARGE`, `INTERNAL_SERVER_ERROR`, `NOT_IMPLEMENTED`, `BAD_GATEWAY`, `SERVICE_UNAVAILABLE`, `HTTP_VERSION_NOT_SUPPORTED`.
+Another code is `Status(418)`.
+It has `code()`, `reason()`, `is_success()`, `is_client_error()` and `is_server_error()`.
+
+What the server does with a response:
+
+- It writes `Content-Length`, `Date` and `Connection` itself, and drops those and `Transfer-Encoding` if a handler set them.
+- It leaves out a header whose name is not a token or whose line holds a CR, an LF or a NUL. No value taken from input can add a header to a response; the build proves it.
+- A status that forbids a body (1xx, 204, 304) is sent without one.
+
+## Errors
+
+`HttpError` is a status and a message, and a handler returns one to answer with an error.
+
+```rust
+HttpError::bad_request("done is true or false")       // 400
+HttpError::unauthorized("log in first")               // 401
+HttpError::forbidden("not yours")                     // 403
+HttpError::not_found(&format!("no todo {}", id))      // 404
+HttpError::conflict("that name is taken")             // 409
+HttpError::new(Status::UNPROCESSABLE_ENTITY, "the title is empty")
+HttpError::internal(cause)                            // 500, from anything that is Display
+```
+
+- **Any `std::error::Error` converts with `?`,** as a 500. That covers `DbError`, `JsonError` and `std::io::Error`.
+  `HttpError` itself is not a `std::error::Error`, which is what lets that conversion exist.
+- **What is not such an error needs `map_err`:** a `String`, a `&str`, `keratine_client::ClientError`.
+  `.map_err(HttpError::internal)?` makes a 500 of anything that prints.
+- **A 4xx's message is shown to the client.** Say what was wrong with the request, and nothing about the server.
+- **A 5xx's message is logged and hidden.** It goes to the logger `keratine.app` at `ERROR`, with the method and the path, and the client sees the reason phrase.
+- **An error that the client caused is the handler's to name.** A unique violation on insert is a 409, not a 500:
+
+  ```rust
+  match users.add(&name) {
+      Ok(user) => Ok(Response::json(&user).with_status(Status::CREATED)),
+      Err(error) if error.is_unique_violation() => Err(HttpError::conflict("that name is taken")),
+      Err(error) => Err(error.into()),
+  }
+  ```
+
+The default page for an `HttpError`, and for the router's own 404 and 405, is `{"status":404,"error":"no route for /x"}` when the request's `Accept` contains `application/json`, and the message as plain text otherwise.
+`on_error` replaces it for every error:
+
+```rust
+app.on_error(|req: &Request, error: &HttpError| {
+    let status = error.status();
+    let shown = if status.is_server_error() { status.reason() } else { error.message() };
+    if req.path().starts_with("/api/") {
+        Response::json_value(&Json::object().with("status", status.code() as i64).with("error", shown)).with_status(status)
+    } else {
+        Response::html(templates::error(status.code(), shown)).with_status(status)
+    }
+});
+```
+
+The page function gets the whole message, so hiding a 5xx's is its job, as above.
+A 5xx is logged whether or not `on_error` is set.
+
+## Filters
+
+```rust
+// Before routing, for every request. Some(response) answers in place of the handler; None goes on.
+app.before(|req: &Request| {
+    if req.header("X-Api-Key") == Some("secret") { None } else { Some(Response::text("no key").with_status(Status::UNAUTHORIZED)) }
+});
+
+// The same, for paths that match a pattern.
+app.before_path("/admin/*", |req: &Request| match req.cookie("session") {
+    Some(_) => None,
+    None => Some(Response::redirect("/login")),
+});
+
+// After the handler, an error page or a before filter's answer. It returns the response to send.
+app.after(|_: &Request, response: Response| {
+    response.with_header("X-Content-Type-Options", "nosniff").with_header("Referrer-Policy", "same-origin")
+});
+```
+
+- Filters run in the order they were registered.
+- A `before` filter runs before the router looks, so it guards a path with no route too, and it cannot read path parameters.
+- `before_path` inside `app.path(prefix, ...)` takes the prefix. `before` and `after` are for every request wherever they are registered.
+- `/admin/*` does not match `/admin` itself; register the filter for both if both need it.
+- A filter gets `&Request` and cannot change it. What a filter works out for a handler, such as the user behind a token, the handler works out again by calling the same function:
+
+  ```rust
+  fn current_user(req: &Request, users: &Users) -> Result<User, HttpError> {
+      let token = req.cookie("session").ok_or_else(|| HttpError::unauthorized("log in first"))?;
+      users.by_session(&token)?.ok_or_else(|| HttpError::unauthorized("log in again"))
+  }
+  ```
+
+- A header that every response carries goes in `after`. Responses that the server sends before a request is whole (a 400 for a head it cannot parse, 408, 413, 431, 501) pass no filter.
+
+CORS is a `before` that answers the preflight and an `after` that adds the headers; core has no helper for it.
+
+## Cookies and a login
+
+```rust
+use keratine::{Cookie, SameSite};
+
+app.post("/login", move |req: &Request| {
+    let name = req.require_param("user")?;
+    let token = sessions.start(&name)?;                    // the application's own store
+    Ok(Response::redirect_with("/", Status::SEE_OTHER).with_cookie(&Cookie::new("session", &token).secure(true).max_age(86400)))
+});
+app.post("/logout", |_: &Request| Ok(Response::redirect_with("/", Status::SEE_OTHER).expire_cookie("session")));
+```
+
+A `Cookie` starts as `Path=/; HttpOnly; SameSite=Lax`, and `path`, `domain`, `max_age`, `http_only`, `secure` and `same_site(Option<SameSite>)` change it.
+`SameSite::None` adds `Secure` by itself, since a browser drops the cookie otherwise.
+Core has no session store and no CSRF token: a session is a random token in a cookie and a row or a map on the server, which the application writes.
+A cookie's value is sent as given, so keep it to a token; encode anything else.
+
+## The server
+
+```rust
+use std::time::Duration;
+use keratine::ServerConfig;
+
+app.config(ServerConfig { workers: 8, max_body_bytes: 1 << 20, ..ServerConfig::default() });
+let server = app.start(8080)?;            // every interface; start_at("127.0.0.1:8080") for one
+println!("http://localhost:{}", server.port());
+server.join();                            // waits for it; server.stop() ends it instead
+```
+
+| Field | Default | What it bounds |
+|---|---|---|
+| `workers` | 32 | Requests being read, handled and answered at once. A connection that waits for bytes holds no worker |
+| `max_head_bytes` | 16 KiB | The request line and header fields together; 431 beyond |
+| `max_body_bytes` | 10 MiB | The body; 413 beyond |
+| `head_timeout` | 10 s | The whole head; 408 when it runs out |
+| `body_timeout` | 60 s | The whole body; 408 |
+| `write_timeout` | 30 s | A write of the response waiting for the client |
+| `idle_timeout` | 10 s | A kept-alive connection waiting for its next request |
+
+- Port 0 picks a free port, which `server.port()` tells; a test that needs a real socket uses it.
+- `stop` stops accepting, closes idle connections, lets requests in flight finish, and waits for the threads.
+- A handler blocks its worker, so `workers` is also the most handlers running at once. A handler that waits on a slow service holds one for that long.
+- The parser refuses what two HTTP implementations could read two ways: `Content-Length` with `Transfer-Encoding`, conflicting lengths, whitespace before a header's colon, folded lines, and HTTP/1.1 without `Host`. Those get a 400 before any filter runs.
+- `app.log_requests()` logs each request's method, path, status and time at `INFO` to `keratine.requests`, and `app.logger(logger)` says where Keratine's own messages go; see [observability-and-pages.md](observability-and-pages.md).
+
+## Observers
+
+`RequestObserver` sees each request start and finish without changing it, as a tracer or a metrics counter does.
+`keratine_otel::Otel` is one, and most applications need no other.
+
+```rust
+use keratine::{Outcome, Request, RequestObserver};
+
+struct Slow;
+
+impl RequestObserver for Slow {
+    fn finished(&self, request: &Request, outcome: &Outcome<'_>) {
+        if outcome.elapsed.as_millis() > 500 {
+            eprintln!("slow: {} {} took {} ms", request.method(), outcome.route.unwrap_or("(no route)"), outcome.elapsed.as_millis());
+        }
+    }
+}
+
+app.observe(Slow);
+```
+
+`Outcome` has `response`, `route` (the pattern that ran, such as `/api/todos/{id}`, or `None`), `error` and `elapsed`.
+`started(&self, &Request)` and `refused(&self, &Refused)` have empty defaults; `refused` is called for a request that the server answered before it was whole.
+`started` and `finished` come on the thread that runs the request, with nothing else on it in between.
+An observer must not panic.
+
+## What core leaves out
+
+None of these has a method in `keratine`, so do not write one from memory of another framework.
+
+| Wanted | What to do |
+|---|---|
+| TLS on the server, HTTP/2, compression | A proxy in front (nginx, Caddy, a load balancer) |
+| Static files | The proxy, or a `/static/*` route that reads the file with `std::fs` and answers `Response::bytes(content_type, bytes)`; refuse a path with `..` |
+| Sessions, CSRF tokens | Application code over `Cookie` and a store |
+| Multipart forms, file uploads | Not parsed. Take the file as the request's body (`req.body()`), up to `max_body_bytes` |
+| Streaming responses, SSE, WebSocket | Not offered: a response's body is in memory |
+| CORS | A `before` filter and an `after` filter |
+| Request attributes set by a filter | A function that the handler calls |
+| `async` handlers | None. A handler blocks a worker |
+| Dates and time zones | Rattle's std has no calendar type. `example-todo` keeps times as milliseconds since the Unix epoch, an `i64` that every database stores alike |

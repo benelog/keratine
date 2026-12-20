@@ -1,0 +1,237 @@
+# TLS and certificates
+
+This file covers `kera-tls`, a TLS 1.3 client with the trust anchors that it checks a server against, and `kera-webpki-algs`, the signature algorithms that the ported rustls-webpki checks certificates with.
+For HTTP over TLS, `keratine-client` already wraps all of this; take `kera-tls` alone for another protocol, such as a database's or SMTP's.
+
+Contents: [Labels](#labels) · [Connecting](#connecting) · [TlsConfig](#tlsconfig) · [TlsStream](#tlsstream) · [Trust anchors](#trust-anchors) · [Errors](#errors) · [What it speaks](#what-it-speaks) · [Checking a chain without a handshake](#checking-a-chain-without-a-handshake) · [Not rustls](#not-rustls)
+
+## Labels
+
+| To do | Add to `deps` | In code |
+|---|---|---|
+| Open a TLS connection | `@keratine//kera-tls:kera_tls` | `kera_tls` |
+| Name `CertificateDer` or webpki's `Error` in your own code | `@keratine//third_party/rustls-pki-types:pki_types`, `@keratine//third_party/rustls-webpki:webpki` | `pki_types`, `webpki` |
+| Check a certificate chain yourself | the two above and `@keratine//kera-webpki-algs:kera_webpki_algs` | `kera_webpki_algs` |
+
+```starlark
+rattle_binary(
+    name = "app",
+    deps = [
+        "@keratine//kera-tls:kera_tls",
+        "@rattle//library/std",
+    ],
+)
+```
+
+`kera_tls` brings the crypto crates, webpki and pki-types with it.
+A crate is listed when a `use` names it, so the two ported crates are listed only by code that names their types.
+The crates are pure Rattle, with no C, so a program needs no `cc_deps` and no `axioms` for them.
+
+## Connecting
+
+```rust
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::time::Duration;
+
+use kera_tls::{connect, TlsConfig, TrustAnchors};
+
+fn fetch(host: &str) -> Result<Vec<u8>, String> {
+    let anchors = Arc::new(TrustAnchors::system().map_err(|e| e.to_string())?);   // /etc/ssl/certs/ca-certificates.crt
+    let config = TlsConfig::new(host, anchors);              // checks the chain and the host name
+
+    let socket = TcpStream::connect((host, 443)).map_err(|e| e.to_string())?;
+    let _ = socket.set_read_timeout(Some(Duration::from_secs(30)));   // timeouts are the socket's
+    let mut tls = connect(socket, &config).map_err(|e| e.to_string())?;   // the handshake; Err(TlsError) if it fails
+
+    let request = format!("GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", host);
+    tls.write_all(request.as_bytes()).map_err(|e| e.to_string())?;
+    let mut response = Vec::new();
+    let mut buffer = [0u8; 16384];
+    loop {
+        match tls.read(&mut buffer) {
+            Ok(0) => break,                                  // the server sent close_notify
+            Ok(count) => response.extend_from_slice(&buffer[..count]),
+            Err(_) => break,                                 // closed without close_notify: see TlsStream
+        }
+    }
+    let _ = tls.close();                                     // sends close_notify; drop sends nothing
+    Ok(response)
+}
+```
+
+`connect` takes any `S: Read + Write` by value, so a Unix socket or a test's in-memory pipe works as a `TcpStream` does.
+In a checkout of Keratine, `bazel run //kera-tls:live_check -- www.google.com 443` runs this against a real server, and `kera-tls/live/main.rs` is its source.
+
+## TlsConfig
+
+`TlsConfig::new(server_name, anchors)` is the only constructor, and each option is a method that takes and returns the configuration.
+
+| Method | What it does |
+|---|---|
+| `new(&str, Arc<TrustAnchors>)` | The name is a DNS name or an IP address, checked against the certificate; a DNS name is also sent as SNI, an address never is. |
+| `verify_host_name(false)` | Still checks the chain, not the name; for a private CA whose certificates name no host, as MySQL's generated ones don't. |
+| `insecure_skip_verification()` | Checks neither chain nor name, so anyone on the path can read the connection; for tests only. |
+| `cipher_suites(&[CipherSuite])` | The suites offered, in order; an empty list keeps the default. |
+| `alpn_protocols(&[&[u8]])` | Offers protocols by ALPN, such as `&[b"http/1.1"]`; none by default. A name of 0 or more than 255 bytes fails the handshake before anything is sent. |
+| `time(unix_seconds)` | Checks certificates' dates at this time, not the clock's; for tests with fixed certificates. |
+| `server_name()`, `trust_anchor_count()` | Read back the name, and how many anchors webpki took. |
+
+`CipherSuite` is `Aes128GcmSha256`, `ChaCha20Poly1305Sha256` or `Aes256GcmSha384`, offered in that order by default, with `name()`, `code()` and `from_code(u16)`.
+
+A configuration belongs to one server name and has no setter for it.
+`new` takes the anchors as they are, so read the bundle once into an `Arc<TrustAnchors>`, build one `TlsConfig` for each host from clones of that `Arc`, and `clone()` the configuration for further connections.
+
+## TlsStream
+
+`TlsStream<S>` implements `std::io::Read` and `std::io::Write`, and what it adds is:
+
+| Method | Gives |
+|---|---|
+| `cipher_suite()` | The suite that the server chose. |
+| `alpn_protocol()` | `Option<&[u8]>`: the server's choice, or `None` if none was offered or the server chose none. Going on without one is the caller's decision. |
+| `peer_certificates()` | `&[CertificateDer<'static>]`, the server's own first; `as_ref()` gives each one's DER. |
+| `buffered()` | Bytes decrypted and not yet read, which tells a pooled connection that the peer sent more than expected. |
+| `get_ref()`, `get_mut()` | The stream underneath, to change a timeout. |
+| `close()` | Sends close_notify, once. |
+
+- **`read` returns `Ok(0)` only after the server's close_notify.**
+  A connection that ends without it is an `io::Error` of kind `UnexpectedEof`, since the data could have been cut short.
+  Many servers, `www.google.com` among them, close that way after `Connection: close`, so frame messages by the protocol's own lengths and don't treat that error as proof of failure once the message is whole.
+- **`write` sends at most four records' worth a call,** so use `write_all`.
+  `flush` flushes the stream underneath; records are written as they are made.
+- **Dropping a stream sends nothing.**
+  Call `close()` when the peer should know that the data is complete.
+- **A failed stream stays failed.**
+  After a fatal error every `read` and `write` returns it again, and after `close()` a `write` is `NotConnected`.
+- **There are no timeouts of its own.**
+  Set `set_read_timeout` and `set_write_timeout` on the `TcpStream`, and use `TcpStream::connect_timeout`, before `connect`.
+- **One thread at a time.**
+  Reading and writing both take `&mut self`, and the stream can't be split into halves.
+
+## Trust anchors
+
+`kera_tls::TrustAnchors` is the set of certificates that a chain has to lead to.
+
+```rust
+use kera_tls::TrustAnchors;
+use pki_types::pem::PemObject;
+use pki_types::CertificateDer;
+
+let system = TrustAnchors::system()?;                        // kera_tls::SYSTEM_BUNDLE
+let private = TrustAnchors::from_pem_file("/etc/app/ca.pem")?;
+let inline = TrustAnchors::from_pem(pem_text)?;              // every CERTIFICATE block of a text
+
+let mut pinned = TrustAnchors::new();
+let certificate = CertificateDer::from_pem_slice(server_pem.as_bytes()).map_err(|e| format!("{}", e))?;
+pinned.add(&certificate)?;                                   // one certificate, given in DER
+```
+
+- Each returns `Result<_, AnchorsError>`, which is a `std::error::Error`: `Io` for a file that can't be read, `Pem` for a text that isn't PEM, and `Certificate` for one that `add` was given and webpki can't read.
+- `add` takes a `&CertificateDer`, so code that calls it lists `@keratine//third_party/rustls-pki-types:pki_types` in `deps`. The other constructors need `kera_tls` alone.
+- `SYSTEM_BUNDLE` is `/etc/ssl/certs/ca-certificates.crt`, where Debian and Ubuntu keep it.
+  On another distribution pass the path to `from_pem_file`, such as `/etc/pki/tls/certs/ca-bundle.crt`.
+- A `CERTIFICATE` block that webpki can't read is skipped and counted: `len()` and `skipped()` say how it went.
+  Other blocks, and text between blocks, are passed over.
+  An empty set is not an error, and every handshake against it fails with `UnknownIssuer`, so check `config.trust_anchor_count()` at startup.
+- An anchor's own dates and signature are not checked, as RFC 5280 treats anchors.
+- There is no bundle compiled into the binary, so a container image needs its `ca-certificates`.
+
+## Errors
+
+`connect` and `close` return `TlsError`, and `read` and `write` wrap it in an `io::Error` whose text is the same message.
+
+| `TlsError` | Meaning | `io::ErrorKind` from `read` and `write` |
+|---|---|---|
+| `Io(String)` | The stream underneath failed or ended early. | `UnexpectedEof` |
+| `AlertReceived(u8)` | The server sent this fatal alert. | `InvalidData` |
+| `Protocol { alert, reason }` | The server broke the protocol or offered nothing in common; `alert` was sent. | `InvalidData` |
+| `Certificate(webpki::Error)` | webpki refused the certificate: expired, unknown issuer, wrong name and so on. | `InvalidData` |
+| `Closed` | The connection was already closed. | `NotConnected` |
+
+`error.alert()` gives the alert that was sent, if one was, and `kera_tls::alert_name(code)` its name, such as `handshake_failure`.
+A server that speaks only TLS 1.2 fails with a `Protocol` error of `protocol_version`, or with the server's own alert; there is no fallback to offer.
+`TlsError` implements `std::error::Error`, `Display`, `Clone` and `PartialEq`; the examples in Keratine turn it into a message with `map_err(|e| e.to_string())` or `format!("{}", e)`.
+
+## What it speaks
+
+- TLS 1.3 only, as a client only.
+- Key exchange by X25519, or P-256 if the server asks with a HelloRetryRequest, which costs one more round trip.
+- TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256 and TLS_AES_256_GCM_SHA384.
+- Server certificates with RSA keys of 2048 to 8192 bits, P-256 or P-384, signed with RSA PKCS #1 v1.5, RSASSA-PSS or ECDSA; the handshake itself is signed with ECDSA or RSASSA-PSS.
+- SNI, ALPN, KeyUpdate and alerts both ways.
+
+It does not do TLS 1.2 or older, session resumption or 0-RTT, client certificates (a server that asks gets an empty one, so mutual TLS fails), revocation by CRL or OCSP, Ed25519 or P-521 certificates, or the server side.
+A server that needs one of these needs a proxy in front, or another client; say so, and don't work around it with `insecure_skip_verification`.
+
+Secrets are wiped when the handshake and the stream drop them, and the key exchange and record protection aim at constant time, which is tested by reading the machine code and not proved.
+Rattle proves the crate memory safe.
+
+## Checking a chain without a handshake
+
+webpki checks a chain that came some other way, such as a signed document's, with `kera_webpki_algs` as its algorithms.
+`kera-webpki-algs/bench/main.rs` is the working example, and this is its core.
+
+```rust
+use std::time::Duration;
+
+use pki_types::pem::PemObject;
+use pki_types::{CertificateDer, ServerName, TrustAnchor, UnixTime};
+use webpki::{EndEntityCert, KeyUsage};
+
+fn read_pem(path: &str) -> Result<Vec<CertificateDer<'static>>, String> {
+    let text = std::fs::read(path).map_err(|e| format!("cannot read {}: {}", path, e))?;
+    let mut certificates = Vec::new();
+    for block in CertificateDer::pem_slice_iter(&text) {
+        certificates.push(block.map_err(|e| format!("{}: {}", path, e))?);
+    }
+    Ok(certificates)
+}
+
+fn check(chain: &[CertificateDer<'static>], bundle: &[CertificateDer<'static>], host: &str, unix_seconds: u64) -> Result<(), String> {
+    let mut roots: Vec<TrustAnchor<'static>> = Vec::new();
+    for certificate in bundle {
+        if let Ok(anchor) = webpki::anchor_from_trusted_cert(certificate) {
+            roots.push(anchor.to_owned());
+        }
+    }
+    let algorithms = kera_webpki_algs::all_verification_algs();
+    let now = UnixTime::since_unix_epoch(Duration::from_secs(unix_seconds));
+    let leaf = match chain.first() {
+        Some(leaf) => EndEntityCert::try_from(leaf).map_err(|e| format!("{}", e))?,
+        None => return Err("the chain is empty".to_string()),
+    };
+    leaf.verify_for_usage(&algorithms, &roots, &chain[1..], now, KeyUsage::server_auth(), None, None)
+        .map_err(|e| format!("{}", e))?;
+    let name = ServerName::try_from(host).map_err(|e| format!("{:?}", e))?;
+    leaf.verify_is_valid_for_subject_name(&name).map_err(|e| format!("{}", e))
+}
+```
+
+- The API is rustls-webpki 0.103's, with the features `alloc` and `std`.
+  `webpki::ring` and `webpki::aws_lc_rs` are not compiled, so an algorithm is a function of `kera_webpki_algs`, in lower case: `ecdsa_p256_sha256()` where rustls code writes `webpki::ring::ECDSA_P256_SHA256`.
+- `all_verification_algs()` returns a new `Vec<&'static dyn SignatureVerificationAlgorithm>` at each call, for `verify_for_usage`.
+  One algorithm, for `EndEntityCert::verify_signature`, is `ecdsa_p256_sha256()`, `ecdsa_p384_sha384()`, `rsa_pss_2048_8192_sha256_legacy_key()`, `rsa_pkcs1_2048_8192_sha256()` and their kin; the crate's `lib.rs` lists all fourteen.
+- RSA keys under 2048 bits are refused, and so is an even exponent or one above 2^33 - 1, as ring does.
+  Ed25519, P-521 and ECDSA with SHA-512 are missing, since `kera-ecc` has none of them.
+- `kera_tls::TrustAnchors` holds its anchors for a handshake and does not hand them out, so a chain checked by hand reads the bundle itself, as `read_pem` does.
+  pki-types' `PemObject` gives `from_pem_slice`, `pem_slice_iter`, `from_pem_file` and `pem_file_iter` on `CertificateDer`.
+- The two `None`s are the revocation options and a verifier for the path; webpki checks CRLs that the caller gives, and nothing here fetches one.
+
+## Not rustls
+
+Code written from memory of rustls doesn't compile here.
+
+| rustls | Here |
+|---|---|
+| `ClientConfig::builder()...`, `ClientConnection`, `StreamOwned` | `TlsConfig::new(host, anchors)`, `kera_tls::connect(stream, &config)`, `TlsStream<S>` |
+| `RootCertStore`, `webpki-roots`, `rustls-native-certs` | `kera_tls::TrustAnchors::system()` or `from_pem_file` |
+| `ServerName::try_from(host)` passed to the connection | the `&str` given to `TlsConfig::new` |
+| a config shared by every host | one `TlsConfig` for each server name |
+| `complete_io`, `read_tls`, `process_new_packets` | none: `connect` blocks through the handshake, and `read` and `write` block on the stream |
+| a server, `ServerConfig`, client certificates | not offered |
+
+Keratine once had a `kera-x509` crate that held `TrustAnchors` and a chain checker of its own.
+It was deleted on 20 December 2026: the type is `kera_tls::TrustAnchors` now, and webpki is the only X.509 parser.
+Code or notes that name `kera_x509` are from before that.

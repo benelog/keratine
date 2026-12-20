@@ -27,6 +27,8 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   `keratine-otel` turns each request and each SQL statement into OpenTelemetry spans and sends them over OTLP/HTTP, so any collector, or [Spider Sense](https://spider-sense.benelog.net) on a developer's machine, shows what was slow and which request ran which queries.
 * **Standalone pieces.**
   JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH and ECDSA P-256 and P-384 (`kera-ecc`), signature algorithms for rustls-webpki (`kera-webpki-algs`), a TLS 1.3 client (`kera-tls`), a wipe for secrets (`kera-wipe`) and templates compiled to Rust (`kera-template`) depend on nothing but std, each other and the crates ported under `third_party/`, so any Rattle program can take them alone.
+* **Skills for coding agents.**
+  Two Agent Skills, for the framework and for the standalone crates, install into Claude Code and Codex from this repository as a plugin marketplace ("AI coding agents" below).
 
 ## Modules
 
@@ -344,6 +346,46 @@ A failing appender, such as a file on a full disk, never panics: it says so once
 `log.log_with(Level::Error, &message, &[("exception.type", "HttpError")])` adds key-values to one record, for appenders such as OpenTelemetry's ("Tracing").
 `example-todo` reads its levels from `TODO_LOG` and writes to the console and to `logs/todo.log`, and with `--otel` to the collector too.
 
+## AI coding agents
+
+Rattle and Keratine are newer than what a coding agent was trained on, so an agent that writes from memory writes Rust and another framework's API.
+`plugins/` holds two [Agent Skills](https://agentskills.io) that tell it what is here instead, and the repository is a plugin marketplace for both Claude Code and Codex, which install them.
+
+| Plugin | For | What its skill covers |
+|---|---|---|
+| `keratine-web` | A web application or an API on Keratine | The Bazel setup, routes, handlers, filters and errors, the database layer and its drivers, the test client, the HTTP client, tracing and logging |
+| `keratine-foundation` | A Rattle program that takes only the `kera-*` crates | JSON, logging, templates, hashes and HMAC, AEAD ciphers, X25519 and P-256, RSA, the TLS 1.3 client, and OpenTelemetry over OTLP/HTTP |
+
+Claude Code installs one with two commands inside a session:
+
+```
+/plugin marketplace add benelog/keratine
+/plugin install keratine-web@keratine
+```
+
+`keratine-web` depends on `keratine-foundation`, since a web application also uses JSON, logging and templates, so installing it installs both.
+A program that uses the `kera-*` crates without the framework takes the second alone:
+
+```
+/plugin install keratine-foundation@keratine
+```
+
+The same from a shell is `claude plugin marketplace add benelog/keratine` and `claude plugin install keratine-web@keratine`.
+
+Codex installs them from a shell, and has no dependencies between plugins, so a web application takes both by name:
+
+```sh
+codex plugin marketplace add benelog/keratine
+codex plugin add keratine-web@keratine
+codex plugin add keratine-foundation@keratine
+```
+
+Keratine has no releases, so the plugins have no version and follow `main`, as a project's `git_override` does.
+In Claude Code, `/plugin marketplace update keratine` and then `claude plugin update keratine-web@keratine` bring an installed skill up to it, and in Codex, `codex plugin marketplace upgrade keratine` followed by `codex plugin add` for each plugin again.
+A project pinned to an older commit may meet an API that the skill no longer describes; the skill tells the agent to check the source that Bazel fetched in that case.
+
+A skill is a directory of Markdown, so another agent takes a copy: `plugins/keratine-web/skills/keratine-web/` and `plugins/keratine-foundation/skills/keratine-foundation/` go into the directory that the agent reads skills from, such as `.claude/skills/` in a project.
+
 ## Working on Keratine
 
 Clone this repository, and tell Bazel where Rattle's checkout is in `user.bazelrc` at its root, which git ignores:
@@ -398,3 +440,8 @@ Its live check also passes against `github.com`, `example.com` and `www.rfc-edit
 `keratine-client`'s live check (`bazel run //keratine-client:live_check`) fetches `http://example.com/` and `https://www.google.com/`, both chunked, and pages framed by `Content-Length` over both, each twice, the second time over the connection that the first one kept.
 
 `notes/decisions.md` and the files under `notes/decisions/` explain each piece and what was rejected.
+
+## License
+
+Keratine is under the MIT License, in `LICENSE`.
+The crates ported under `third_party/` keep the licenses they came with, each in its own directory.

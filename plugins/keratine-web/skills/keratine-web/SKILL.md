@@ -1,0 +1,333 @@
+---
+name: keratine-web
+description: >-
+  Reference for Keratine, a web framework written in Rattle (a Rust-like language whose compiler proves memory
+  safety), with its database layer, HTTP client, test client and OpenTelemetry tracing.
+  Keratine and Rattle are newer than your training data, so code written from memory or by analogy with axum,
+  actix-web, sqlx or serde does not compile: read this skill before answering, even a one-line question or a pasted
+  build error.
+  Use it whenever a request names Keratine, or contains @keratine//, keratine-core, keratine_db, keratine_sqlite,
+  keratine_mysql, keratine_postgres, keratine_test, keratine_client, keratine_otel or example-todo, and for any task
+  in such a project: Bazel setup, routes, handlers, filters, errors, cookies, JSON bodies, SQL with params! or
+  named_params!, transactions, TestClient, calling another service over HTTP, tracing and logging.
+  For the kera-* crates without the framework, use the keratine-foundation skill.
+  Not for Rust web frameworks, or keratin the protein.
+license: MIT
+metadata:
+  homepage: https://github.com/benelog/keratine
+---
+
+# Keratine
+
+A web framework written in [Rattle](https://github.com/anthropics/rattle), a Rust-like language whose compiler proves every program memory safe.
+A handler is a plain function from `&Request` to `Result<Response, HttpError>`, and the application registers each one in code.
+The same repository has a database layer with drivers for SQLite, MySQL and PostgreSQL, an HTTP client, a test client, and OpenTelemetry tracing.
+
+Keratine has no releases: a project takes a commit of `main` from <https://github.com/benelog/keratine>.
+This skill was written against `main` of 20 December 2026.
+When it and the source disagree, the source wins, and the source is on the machine: in a checkout, or under `$(bazel info output_base)/external/` in the directory whose name starts with `keratine`.
+Before relying on a method that this skill does not show, find it there with `grep -rn "pub fn name"`.
+
+## Principles the code you write must respect
+
+1. **A panic aborts the process.**
+   Rattle has no unwinding, so a panic in one handler kills the server and every request in flight.
+   Every method that reads a request's input returns a `Result` or an `Option`, and a handler passes failures on with `?`.
+   Never write `unwrap()`, `expect()`, an unchecked index, or arithmetic that can overflow on a path that input can reach.
+   `assert!` and `unwrap()` are for bugs that show at startup, such as a malformed route pattern.
+2. **A handler is a function, registered in code.**
+   `Fn(&Request) -> Result<Response, HttpError>`, as a closure or a function name.
+   There are no attribute macros, no extractors as parameters, and no scanning: what runs is what `app.get(...)` and its neighbours registered.
+3. **No reflection and no derive for data.**
+   A type becomes JSON by a `ToJson` it writes, is read from JSON by a `FromJson` it writes, and is read from a row by a function it writes.
+   There is no serde, and Rattle has no procedural macros to add one.
+4. **No DI container and no global state.**
+   `main` builds the object graph by calling constructors, and handlers are closures over clones of what they need (a `Database`, a repository, a `Logger`).
+5. **No `async`.**
+   A handler is ordinary blocking code that runs on one of the server's worker threads from the request's first byte to its last.
+6. **The web tier and the database tier are separate crates.**
+   `keratine` (the crate of `keratine-core`) knows no database, and `keratine_db` knows no HTTP.
+   The application joins them: a `DbError` returned with `?` from a handler becomes a 500.
+7. **C is the exception.**
+   Only `keratine-sqlite` links C, and a program that uses it gets a verdict that assumes SQLite's functions.
+   The MySQL and PostgreSQL drivers, TLS and the crypto under it are all Rattle.
+
+## First-run setup
+
+Rattle runs on x86-64 Linux with AVX2 only (WSL2 on Windows, a Linux virtual machine on macOS).
+It has no releases and no package registry: the compiler is built from a checkout (`cd rattle/rattle && ./bootstrap.sh`, several hours), and a program is a Bazel module that takes Keratine as another Bazel module.
+Check for `rattle/rattle/build/rattle` before starting a bootstrap, and ask the user where their Rattle checkout is rather than cloning another.
+
+`MODULE.bazel`:
+
+```starlark
+module(name = "myapp")
+
+bazel_dep(name = "rattle")
+bazel_dep(name = "keratine")
+
+git_override(
+    module_name = "keratine",
+    remote = "https://github.com/benelog/keratine.git",
+    commit = "...",  # a commit of main
+)
+# or, for a checkout on this machine:
+# local_path_override(module_name = "keratine", path = "/path/to/keratine")
+```
+
+`.bazelrc` says where Rattle's checkout is, since only the root module may, and `.bazelversion` is a copy of Keratine's:
+
+```
+common --override_module=rattle=/path/to/rattle/rattle
+```
+
+`BUILD.bazel` lists each crate the program uses by its label, with `@rattle//library/std` always among them:
+
+```starlark
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "app",
+    deps = [
+        "@keratine//keratine-core:keratine",
+        "@rattle//library/std",
+    ],
+)
+```
+
+The crate root is `src/main.rs`, and `bazel run //:app` builds the program, proves it and serves.
+The first build proves Rattle's standard library and takes about a quarter of an hour on 8 cores; later builds reuse it.
+
+The labels for the database, the test client, the HTTP client and tracing, and the three extra steps for SQLite, are in [references/setup.md](references/setup.md).
+Read it before adding `keratine-sqlite`: without `cc_deps`, `axioms` and the `rules_rust` block in the root module, the build fails.
+
+## Hello, world
+
+```rust
+use keratine::{App, Request, Response};
+
+fn main() {
+    let mut app = App::new();
+    app.get("/hello/{name}", |req: &Request| Ok(Response::text(format!("Hello, {}", req.path_param("name")?))));
+    app.start(8080).unwrap().join();
+}
+```
+
+`start` returns a `Server` once the port is bound, and `join` waits for it, which for most programs is forever.
+`unwrap()` is right here and only here: a port that cannot be bound is a failure at startup.
+
+## The core API at a glance
+
+```rust
+use keratine::{App, Cookie, HttpError, Json, Request, Response, ServerConfig, Status};
+
+let mut app = App::new();
+
+// A path parameter as an integer: a value that is not one answers 404.
+let find = todos.clone();                      // a clone for each closure that needs it
+app.get("/todos/{id}", move |req: &Request| {
+    let id = req.path_param_i64("id")?;
+    match find.find(id)? {                     // a DbError becomes a 500 with `?`
+        Some(todo) => Ok(Response::json(&todo)),        // through the type's own ToJson
+        None => Err(HttpError::not_found(&format!("no todo {}", id))),
+    }
+});
+
+// A JSON body read through the type's own FromJson: a body that does not fit answers 400.
+let add = todos.clone();
+app.post("/todos", move |req: &Request| {
+    let input: TodoInput = req.body_as()?;
+    let todo = add.add(&input.title)?;
+    Ok(Response::json(&todo).with_status(Status::CREATED).with_header("Location", &format!("/todos/{}", todo.id)))
+});
+
+// Query and form parameters: Option for one that may be missing, a 400 for one that must be there.
+app.get("/search", |req: &Request| {
+    let q = req.require_param("q")?;                   // 400 "missing parameter 'q'"
+    let page = req.param_i64("page")?.unwrap_or(1);    // None if missing, 400 if not a number
+    Ok(Response::json_value(&Json::object().with("q", q).with("page", page)))
+});
+
+// Routes under a prefix: the group is the same App, handed to the closure.
+app.path("/api", |api| {
+    api.get("/", |_: &Request| Ok(Response::text("root")));       // GET /api
+    api.get("/files/*", |req: &Request| Ok(Response::text(req.path_param("*")?)));   // the rest of the path
+});
+
+// Filters: a `before` answers in place of the handler by returning Some, and an `after` sees every response.
+app.before_path("/admin/*", |req: &Request| match req.cookie("session") {
+    Some(_) => None,
+    None => Some(Response::redirect("/login")),
+});
+app.after(|_: &Request, response: Response| response.with_header("X-Content-Type-Options", "nosniff"));
+
+// One shape for every error response, in place of the default.
+app.on_error(|_: &Request, error: &HttpError| {
+    let shown = if error.status().is_server_error() { error.status().reason() } else { error.message() };
+    Response::json_value(&Json::object().with("error", shown)).with_status(error.status())
+});
+
+app.config(ServerConfig { workers: 8, ..ServerConfig::default() });
+app.log_requests();
+app.start(8080)?.join();
+```
+
+The crate of `keratine-core` is `keratine`: `App`, `Request`, `Response`, `HttpError`, `Status`, `Method`, `Headers`, `Cookie`, `SameSite`, `Server`, `ServerConfig`, `HandlerResult`, `RequestObserver`, and `Json`, `ToJson`, `FromJson`, `JsonError` passed on from `kera_json`.
+[references/web.md](references/web.md) has every method.
+
+JSON is code that the type writes:
+
+```rust
+use keratine::{FromJson, Json, JsonError, ToJson};
+
+impl ToJson for Todo {
+    fn to_json(&self) -> Json {
+        Json::object().with("id", self.id).with("title", &self.title).with("done", self.done)
+    }
+}
+
+impl FromJson for TodoInput {
+    fn from_json(json: &Json) -> Result<TodoInput, JsonError> {
+        if json.as_object().is_none() {
+            return Err(JsonError::new("expected an object"));
+        }
+        Ok(TodoInput { title: json.opt_str_field("title")?, done: json.opt_bool_field("done")? })
+    }
+}
+```
+
+`Vec<T>` and `Option<T>` are `ToJson` and `FromJson` when `T` is, so `Response::json(&todos)` writes an array.
+The readers are `str_field`, `i64_field`, `f64_field`, `bool_field` for a field that must be there, and `opt_str_field`, `opt_i64_field`, `opt_bool_field` for one that may be missing or null.
+The keratine-foundation skill has the rest of `kera_json`.
+
+## Contracts that hold everywhere
+
+- Write the parameter's type on a handler or filter closure, `|req: &Request|`, as every example does.
+- `HttpError` converts from any `std::error::Error` with `?`, as a 500. `DbError`, `JsonError` and `std::io::Error` are such errors. A `String`, a `&str` and `keratine_client::ClientError` are not: write `.map_err(HttpError::internal)?`.
+- A 4xx's message is sent to the client, so it says what was wrong with the request. A 5xx's message goes to the log (`keratine.app`), and the client sees only the reason phrase, `Internal Server Error`.
+- The default error body is `{"status":404,"error":"..."}` for a client whose `Accept` contains `application/json`, and plain text otherwise. `on_error` replaces both.
+- `Json::parse(text)?` in a handler is a 500, since a `JsonError` is an error like any other. For a request's body use `req.body_json()?` or `req.body_as::<T>()?`, which answer 400.
+- `path_param_i64` answers 404 for a value that is not an integer (it names no resource), and `param_i64` answers 400. `path_param` for a name the route's pattern lacks is a bug, so it answers 500.
+- `query_param`, `form_param`, `param` and `cookie` return `Option<String>`, owned. `param` reads the query string first and then a form body.
+- A pattern's segment is a literal, `{name}`, or a final `*`, and the pattern starts with `/`. Anything else panics at registration, which is startup. The rest of a `*` route is `req.path_param("*")`.
+- The most specific route wins, segment by segment: a literal beats `{name}`, which beats `*`. Among equals the first registered wins, so order rarely matters.
+- A trailing slash is another path: `/todos/` does not match a route registered as `/todos`. Inside `app.path("/todos", ...)`, the pattern `"/"` is the prefix itself, `/todos`.
+- `/admin/*` needs at least one segment after `/admin`, in a route and in `before_path` alike. A filter that must cover `/admin` too is registered for both.
+- HEAD is answered by the GET route. A path that matches under other methods answers 405 with `Allow`, and OPTIONS on it answers 204 with `Allow`.
+- `before` and `before_path` run before routing, so they guard paths with no route too. `before_path` inside `app.path` takes the prefix; `before` is for every request wherever it is registered.
+- `after` sees every response that `App::handle` makes: a handler's, a `before` filter's, an error page's. It has to return a response.
+- `Response` is a value: each `with_` method returns the changed response, so a call whose result is dropped changes nothing.
+- `with_header` replaces a field of that name and `add_header` keeps it, as two `Set-Cookie` lines need; `with_cookie` adds.
+- The server writes `Content-Length`, `Date` and `Connection` itself and drops a handler's. A header whose name is not a token, or whose line holds a CR, an LF or a NUL, is left out, so a value from input cannot add a header.
+- A `Cookie` starts as `Path=/; HttpOnly; SameSite=Lax`. `expire_cookie(name)` tells the client to drop one.
+- A request's body is read whole before the handler runs, up to `ServerConfig::max_body_bytes` (10 MiB by default, 413 beyond), and a response's body is held in memory. There is no streaming either way.
+- The server speaks HTTP/1.1 over plain TCP. TLS, compression and large uploads from many clients belong to a proxy in front.
+- Core has no static files, sessions, multipart forms, CORS or WebSocket. Each is application code over `Request` and `Response`, or a proxy's job; do not invent a method for one.
+- Statuses are `Status` constants (`Status::CREATED`), or `Status(418)` for one without a constant.
+- Register everything before `start`: it takes the `App` by value, and nothing changes after.
+- A handler has to be `Send + Sync + 'static`, so it owns what it uses: `move` a clone of the `Database` or the repository into each closure.
+
+## A database
+
+A program names the drivers it links, and a URL from its configuration picks one, as a JDBC URL does:
+
+```rust
+use keratine_db::{named_params, params, Database, DbError, Drivers, PoolConfig, Row};
+use keratine_mysql::MySqlDriver;
+use keratine_postgres::PostgresDriver;
+use keratine_sqlite::SqliteDriver;
+
+let drivers = Drivers::new().with(SqliteDriver).with(MySqlDriver).with(PostgresDriver);
+// sqlite:todo.db, sqlite::memory:, mysql://user:password@host:3306/db, postgres://user:password@host:5432/db
+let db: Database = drivers.open(&url, PoolConfig::default())?;
+
+let changed = db.execute("UPDATE todo SET done = ? WHERE id = ?", params![true, 3])?;        // rows changed
+let id = db.insert("INSERT INTO todo (title) VALUES (:title)", named_params! { title: title }, "id")?;   // the generated key
+let titles: Vec<String> = db.query_map("SELECT title FROM todo ORDER BY id", params![], |row| row.get("title"))?;
+let one: Option<Row> = db.query_one("SELECT id, title FROM todo WHERE id = ?", params![id])?;
+
+db.transaction(|tx| {
+    tx.execute("UPDATE account SET balance = balance - ? WHERE id = ?", params![amount, from])?;
+    tx.execute("UPDATE account SET balance = balance + ? WHERE id = ?", params![amount, to])?;
+    Ok::<(), DbError>(())                      // COMMIT on Ok, ROLLBACK on Err
+})?;
+```
+
+- `Database` is the pool and is shared by cloning, as a `JdbcTemplate` is passed around.
+- Placeholders are `?` on every database with `params![...]`, or `:name` with `named_params! { ... }`; never both in one statement.
+- Inside `transaction`, run statements on `tx`. One run on `db` from inside takes another connection and is outside the transaction.
+- A row is read by column name with `row.get::<T>("name")?`, strictly: an integer column does not become a `String`, and a NULL becomes only an `Option`.
+- Values are `Null`, `Int`, `Float`, `Text` and `Blob`. A boolean is 1 or 0 and reads as `bool`; NUMERIC and dates come back as text.
+
+[references/database.md](references/database.md) has URLs and their options, TLS, named parameters and `IN` lists, savepoints, isolation levels, retries, streaming results, batches, and errors.
+
+## Testing
+
+`keratine_test::TestClient` calls an `App` without opening a socket, and keeps cookies between calls:
+
+```rust
+use keratine::Json;
+use keratine_test::TestClient;
+
+#[test]
+fn creates_a_todo() {
+    let app = routes::build(repository());     // the same function that main calls
+    let mut client = TestClient::new(&app);
+    let created = client.post_json("/api/todos", &Json::object().with("title", "write tests"));
+    created.assert_status(201).assert_header("Location", "/api/todos/1");
+    assert_eq!(created.json().str_field("title").unwrap(), "write tests");
+    client.get("/api/todos/abc").assert_status(404);
+}
+```
+
+Build the app in a function that takes its dependencies, so a test builds the same routes over `SqliteOptions::memory().pool(1)`.
+Each test runs in its own process, so a panic fails that test alone, and `unwrap()` is fine in tests.
+[references/testing.md](references/testing.md) has the client's methods and the `BUILD.bazel` that a test needs.
+
+## Verify a change before calling it done
+
+```sh
+bazel build //:app            # compiles and proves
+bazel test //...              # runs the tests, each in its own process
+bazel run //:app              # serves; then curl it
+```
+
+A build that passes has been proved memory safe, which says nothing about whether a route answers what it should, so cover a new route with a `TestClient` test.
+Before finishing, look over the paths that input can reach for `unwrap()`, `expect()`, `[index]` and unchecked arithmetic: each is a way for one request to abort the server.
+Rattle's Rust dialect differs from Rust in places that matter; [references/setup.md](references/setup.md) lists the habits that break.
+
+## When something fails
+
+| Symptom | Cause |
+|---|---|
+| `bazel` cannot find the module `rattle` | `.bazelrc` in the root module lacks `common --override_module=rattle=/path/to/rattle/rattle`. Only the root module may point at Rattle |
+| A crate of Keratine is not found by `use` | Its label is missing from `deps`. The crate of `keratine-core` is `keratine`, and the others are their directory's name with underscores |
+| The link fails, or analysis says the program adds foreign code, once `keratine-sqlite` is a dependency | The binary needs `cc_deps = ["@keratine//keratine-sqlite:sqlite_shim"]` and `axioms = ["keratine_sqlite"]`, and the root module the `rules_rust` block. See [references/setup.md](references/setup.md) |
+| A `rattle_test` over a binary that links SQLite fails analysis naming `axioms` | The test's harness is a crate of its own: `axioms = ["keratine_sqlite", "<the binary's crate>"]`, with the same `cc_deps` |
+| `?` does not compile on a `Result<_, String>` or a `ClientError` in a handler | They are not `std::error::Error`. `.map_err(HttpError::internal)?` |
+| The server process dies with `SIGILL` under a request | A panic: an `unwrap()`, a failed `assert!`, an overflow or a bad index in the dialect. Return a `Result` instead |
+| A panic at startup naming a path pattern | The pattern does not start with `/`, has `*` before its end, or a `{name}` that does not fill its segment |
+| A 404 for `/todos/` | A trailing slash is another path. Register it too, or redirect |
+| A `before_path("/admin/*", ...)` filter does not run for `/admin` | `*` is one segment or more. Register the filter for `/admin` as well |
+| A 500 where a 400 was meant | An error passed on with `?` is a 500. Return `HttpError::bad_request(...)` or another 4xx for what the client got wrong |
+| A 400 or 404 body is text where JSON was expected | The default page writes JSON only for `Accept: application/json`. Register `on_error` |
+| A header set by a handler is missing | `Content-Length`, `Date`, `Connection` and `Transfer-Encoding` are the server's, and a header with a CR, LF or NUL is dropped |
+| A statement inside `transaction` is not rolled back | It ran on the `Database` and not on `tx` |
+| `DbError` of kind `Usage` naming a parameter | A `:name` in the SQL has no value, a `list` is empty, or the SQL mixes `?` and `:name` |
+| A request waits and then fails with a pool timeout | Every connection is in use for `acquire_timeout` (30 seconds). A transaction that calls the `Database` on a pool of one waits for itself |
+| `https` requests fail with `NoTrustAnchors` | `Client::new()` is for `http` alone. Use `Client::with_system_anchors()?` |
+
+## Where to look next
+
+| Task | Read |
+|---|---|
+| Labels for every crate, SQLite's extra steps, running and shipping the binary, Rust habits that break in Rattle | [references/setup.md](references/setup.md) |
+| Routing, `Request`, `Response`, errors, filters, cookies, the server's limits and timeouts, observers | [references/web.md](references/web.md) |
+| Drivers and URLs, parameters, rows, transactions, large results, batches, pools, errors | [references/database.md](references/database.md) |
+| `TestClient`, a handler alone, a database in tests, the test's `BUILD.bazel` | [references/testing.md](references/testing.md) |
+| Calling another service: `keratine_client` over HTTP and HTTPS | [references/client.md](references/client.md) |
+| Tracing with `keratine_otel`, logging through `kera_log`, pages from `kera_template` | [references/observability-and-pages.md](references/observability-and-pages.md) |
+| JSON, logging, templates, hashes, ciphers and TLS in full | the keratine-foundation skill, from the plugin of the same name in this marketplace |
+
+The worked example is <https://github.com/benelog/keratine/tree/main/example-todo>: a JSON API and one page, on SQLite, MySQL or PostgreSQL by a URL.
+For why a piece is built as it is, `notes/decisions.md` in the repository lists the files under `notes/decisions/`.

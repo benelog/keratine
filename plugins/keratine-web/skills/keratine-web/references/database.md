@@ -1,0 +1,371 @@
+# Databases: `keratine_db` and its drivers
+
+`keratine_db` (`@keratine//keratine-db:keratine_db`) has the pool, statements, rows, transactions and errors, and knows no database.
+A driver crate implements it for one: `keratine_sqlite`, `keratine_mysql` (MySQL and MariaDB) and `keratine_postgres`.
+The types follow Spring's `JdbcTemplate`, `NamedParameterJdbcTemplate` and `TransactionTemplate`, so that is the analogy to reason by, not sqlx or an ORM.
+SQL is written by hand, and there is no query builder, no migration tool and no mapping by derive.
+
+Contents: [Opening a database](#opening-a-database), [URLs and their options](#urls-and-their-options), [Statements](#statements), [Parameters](#parameters), [Rows and values](#rows-and-values), [A repository](#a-repository), [Transactions](#transactions), [Large results and batches](#large-results-and-batches), [The pool](#the-pool), [Errors](#errors), [SQL that differs](#sql-that-differs).
+
+## Opening a database
+
+A program names the drivers it links, and a URL picks one of them by its scheme:
+
+```rust
+use keratine_db::{Database, DbError, Drivers, PoolConfig};
+use keratine_mysql::MySqlDriver;
+use keratine_postgres::PostgresDriver;
+use keratine_sqlite::SqliteDriver;
+
+fn open(url: &str) -> Result<Database, DbError> {
+    let drivers = Drivers::new().with(SqliteDriver).with(MySqlDriver).with(PostgresDriver);
+    drivers.open(url, PoolConfig::default())
+}
+```
+
+Moving to another database then changes the URL in the configuration and not the code.
+Link only the drivers the program can use: each one is a `deps` entry, and `SqliteDriver` brings C and its extra build steps ([setup.md](setup.md)).
+A URL whose scheme no linked driver reads fails with a `Usage` error.
+
+A driver can also be used alone, with its options type in place of a URL:
+
+```rust
+let db = SqliteOptions::file("todo.db").pool(10);
+let db = PostgresOptions::from_url(&url)?.pool(10);
+let db = MySqlOptions::new("127.0.0.1", 3306, "kera", "secret").database("todo").pool(10);
+```
+
+Connections are opened as callers need them, so `open` and `pool` succeed with a server that is down; the first statement reports it.
+An application that should refuse to start without its database runs a statement at startup, as `example-todo` does by creating its table.
+
+## URLs and their options
+
+| Database | URL | Default port |
+|---|---|---|
+| SQLite | `sqlite:todo.db`, `sqlite:///var/db/todo.db`, `sqlite::memory:` | |
+| MySQL, MariaDB | `mysql://user:password@host:3306/database`, `mariadb://...` | 3306 |
+| PostgreSQL | `postgres://user:password@host:5432/database`, `postgresql://...` | 5432 |
+
+The user, the password and the database may be percent-encoded, and a host may be an IPv6 address in brackets.
+Options follow `?`, joined by `&`, and an option that the driver does not know is ignored.
+
+**SQLite.**
+A file is created if it is missing, in WAL mode with foreign keys enforced.
+`sqlite::memory:` is a private database for each connection, so its pool has one connection whatever is asked for.
+`SqliteOptions` has `busy_timeout(Duration)` and `setup(sql)` for a statement, such as a PRAGMA, that runs on each new connection.
+
+**MySQL.**
+
+| Option | Meaning |
+|---|---|
+| `tls=off`, `preferred`, `required` | Whether to use TLS 1.3; `off` by default |
+| `tls_ca=PATH` | A PEM file of the certificates to trust; the system's bundle by default |
+| `tls_verify_host=false` | Check the chain but not the host name. MySQL's self-generated certificates name no host |
+| `allow_public_key_retrieval=true` | Without TLS, ask the server for its RSA key to send the password under. It trusts whoever answers, so it is for a local container |
+| `statement_cache=N` | Prepared statements kept on each connection; 64 by default |
+| `fetch_size=N` | `query_each` reads from a server-side cursor, N rows at a time; without it, it streams |
+| `rewrite_batched_statements=true` | `execute_many` sends an INSERT's rows as statements of many rows |
+
+MySQL 8's default authentication (`caching_sha2_password`) needs the password itself on a connection's first login after the server restarts.
+Over TLS it goes inside the encrypted connection.
+Without TLS the driver needs the server's RSA key, from `MySqlOptions::server_public_key(pem)` or from `allow_public_key_retrieval=true`; with neither, the login is refused with an error that names both.
+
+**PostgreSQL.**
+
+| Option | Meaning |
+|---|---|
+| `sslmode=disable`, `prefer`, `require`, `verify-ca`, `verify-full` | Whether to use TLS 1.3; `disable` by default. Every mode that uses TLS checks the chain, and all but `verify-ca` check the host name too |
+| `sslrootcert=PATH` | A PEM file of the certificates to trust; the system's bundle by default |
+| `application_name=NAME` | What `pg_stat_activity` shows; `keratine` by default |
+| `connect_timeout=SECONDS` | 10 by default |
+| `statement_cache=N` | Parsed statements kept on each connection; 64 by default |
+| `fetch_size=N` | `query_each` asks for N rows at a time |
+| `rewrite_batched_inserts=true` | `execute_many` sends an INSERT's rows as statements of up to 128 rows |
+
+Authentication is SCRAM-SHA-256, PostgreSQL's default since version 14.
+md5 is refused, and a password in clear is sent only over TLS.
+As of 20 December 2026 the driver's live check has passed over plain TCP; `sslmode` has not been run against a live server yet, so check it against the user's server before relying on it.
+
+## Statements
+
+`Database` is the pool.
+Each of its methods takes a connection, runs one statement on it, and gives it back.
+
+```rust
+use keratine_db::{named_params, params};
+
+let changed: u64 = db.execute("UPDATE todo SET done = ? WHERE id = ?", params![true, 3])?;
+let id: i64 = db.insert("INSERT INTO todo (title) VALUES (?)", params!["write the manual"], "id")?;
+let rows: Vec<Row> = db.query("SELECT id, title FROM todo", params![])?;
+let row: Option<Row> = db.query_one("SELECT id, title FROM todo WHERE id = ?", params![id])?;
+let titles: Vec<String> = db.query_map("SELECT title FROM todo ORDER BY id", params![], |row| row.get("title"))?;
+db.execute_batch("CREATE TABLE IF NOT EXISTS a (id INTEGER); CREATE TABLE IF NOT EXISTS b (id INTEGER)")?;
+```
+
+| Method | Returns |
+|---|---|
+| `execute(sql, params)` | How many rows it changed |
+| `insert(sql, params, key)` | The key that the database generated for the column `key` |
+| `query(sql, params)` | Every row |
+| `query_one(sql, params)` | The first row, or `None` |
+| `query_map(sql, params, map)` | Each row turned into a `T` by `map: FnMut(&Row) -> Result<T, DbError>` |
+| `query_each(sql, params, each)` | The count; rows are handed over one at a time and not kept |
+| `execute_many(sql, batch)` | The rows changed in all, over one statement run for each element |
+| `execute_batch(sql)` | Nothing; several statements separated by `;`, with no parameters, as a schema script is |
+
+`insert` gets the new row's id the same way on every database: from SQLite's and MySQL's last insert id, and from PostgreSQL by appending `RETURNING key`.
+So write a plain INSERT, without `RETURNING`, and name the key column.
+A parameter never becomes part of the SQL text on any driver, so values from a request are safe as parameters and never as `format!` into the SQL.
+Table and column names cannot be parameters; pick them from a fixed list in code.
+
+## Parameters
+
+**By position**, with `?` on every database:
+
+```rust
+db.query("SELECT id FROM todo WHERE done = ? AND title LIKE ?", params![false, format!("{}%", prefix)])?;
+```
+
+The PostgreSQL driver numbers the `?`s as `$1`, `$2` itself, outside strings, quoted identifiers, comments and dollar quotes.
+PostgreSQL's own `?` operator is written `??`.
+Do not write `$1` in application SQL.
+
+**By name**, with `:name`, as `NamedParameterJdbcTemplate` takes them:
+
+```rust
+use keratine_db::{list, named_params, NamedParams};
+
+db.execute("UPDATE todo SET done = :done WHERE id = :id", named_params! { id: 7, done: true })?;
+let open = db.query_map(
+    "SELECT title FROM todo WHERE done = :done AND id IN (:ids)",
+    named_params! { done: false, ids: list(vec![1, 2, 3]) },
+    |row| row.get::<String>("title"),
+)?;
+let params = NamedParams::new().add("type", "note").add("id", 7);     // a name that is not an identifier in Rust
+db.execute("UPDATE item SET type = :type WHERE id = :id", &params)?;
+```
+
+- The parameters say which form the SQL has. One statement has `?` or `:name`, never both, and one transaction can run statements of each form.
+- A name used twice binds its value twice, and names are compared as written: `:userId` and `:userid` are two names.
+- `list(values)` becomes one `?` for each element, for `IN (:ids)`. An empty list is an error, since `IN ()` is not SQL: check for it and skip the query.
+- `::` is left alone, so PostgreSQL's cast `x::int` works. Nothing inside quotes or comments is a placeholder.
+- A quote inside a string is doubled, `'it''s'`; a backslash does not escape one.
+- A name with no value, an empty list, or `?` mixed with `:name` fails with a `Usage` error before anything is sent.
+
+**What a value can be.**
+`params!` and `named_params!` convert each value with `Value::from`: the integer types that fit an `i64`, `bool`, `f64`, `&str`, `String`, `&String`, `Vec<u8>`, `&[u8]`, and an `Option` of any of them, where `None` is NULL.
+A `u64`, a `usize` and an `isize` have no conversion, since one above `i64::MAX` has no integer to be: write `i64::try_from(n)` and decide what such a value means.
+
+## Rows and values
+
+A `Value` is `Null`, `Int(i64)`, `Float(f64)`, `Text(String)` or `Blob(Vec<u8>)`, on every database.
+
+```rust
+let id: i64 = row.get("id")?;
+let title: String = row.get("title")?;
+let done: bool = row.get("done")?;                 // an integer 1 or 0, as every driver returns a boolean
+let note: Option<String> = row.get("note")?;       // NULL reads only as an Option
+let count: usize = row.get_at(0)?;                 // by position, for SELECT COUNT(*)
+```
+
+- Column names are compared without regard to ASCII case. If two columns share a name, as `a.id` and `b.id` of a join do, the first is read: give one an alias.
+- Conversions are strict. A text column does not become a number, a NULL does not become a `String`, and an integer that does not fit the type asked for is an error. Each is a `Conversion` error, not a panic.
+- Booleans come back as `Int` 1 or 0. NUMERIC, DECIMAL, dates and timestamps come back as `Text`, so no precision is lost to a float or a time zone; read them as `String` and parse them.
+- Rattle's std has no calendar type. `example-todo` stores a time as milliseconds since the Unix epoch in a BIGINT, which every database stores and returns alike.
+- `row.value(name)` and `row.value_at(i)` give the `&Value` itself, and `row.columns()` the names.
+
+## A repository
+
+The mapping from a row to a type is a function, and a repository is a struct over the `Database`:
+
+```rust
+use keratine_db::{named_params, Database, DbError, Row};
+
+fn todo_from_row(row: &Row) -> Result<Todo, DbError> {
+    Ok(Todo { id: row.get("id")?, title: row.get("title")?, done: row.get("done")? })
+}
+
+const COLUMNS: &str = "SELECT id, title, done FROM todo";
+
+#[derive(Clone)]
+pub struct TodoRepository {
+    db: Database,
+}
+
+impl TodoRepository {
+    pub fn list(&self) -> Result<Vec<Todo>, DbError> {
+        self.db.query_map(&format!("{} ORDER BY id", COLUMNS), named_params!(), todo_from_row)
+    }
+
+    pub fn find(&self, id: i64) -> Result<Option<Todo>, DbError> {
+        match self.db.query_one(&format!("{} WHERE id = :id", COLUMNS), named_params! { id: id })? {
+            Some(row) => Ok(Some(todo_from_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn delete(&self, id: i64) -> Result<bool, DbError> {
+        Ok(self.db.execute("DELETE FROM todo WHERE id = :id", named_params! { id: id })? > 0)
+    }
+}
+```
+
+`format!` here joins constant SQL with constant SQL.
+A handler calls `todos.find(id)?`, and the `DbError` becomes a 500 by `?`.
+
+## Transactions
+
+Statements that belong together run in a closure on one connection: COMMIT if it returns `Ok`, ROLLBACK if it returns `Err`, as `TransactionTemplate::execute` does.
+
+```rust
+let todo = db.transaction(|tx| {
+    let id = tx.insert("INSERT INTO todo (title) VALUES (:title)", named_params! { title: title }, "id")?;
+    match tx.query_one("SELECT id, title, done FROM todo WHERE id = :id", named_params! { id: id })? {
+        Some(row) => todo_from_row(&row),
+        None => Err(DbError::statement("the new todo vanished")),
+    }
+})?;
+```
+
+- **Run the statements on `tx`.** It has every method that `Database` has. A statement run on `db` from inside the closure takes another connection, is outside the transaction, and on a pool of one waits for the connection that the transaction holds.
+- **The error type is the caller's**, as long as a `DbError` converts into it. When the compiler cannot tell, say it: `Ok::<i64, DbError>(id)`. A closure that returns `HttpError` lets a handler refuse from inside, and the transaction rolls back.
+- **A transaction inside one is a savepoint.** `tx.transaction(|inner| ...)` that returns `Err` undoes only its own statements, and the outer one goes on if its closure handles that error:
+
+  ```rust
+  db.transaction(|tx| {
+      let id = tx.insert("INSERT INTO todo (title) VALUES (?)", params![title], "id")?;
+      let noted: Result<u64, DbError> = tx.transaction(|inner| inner.execute("INSERT INTO note (todo_id) VALUES (?)", params![id]));
+      Ok::<i64, DbError>(id)          // kept even if the note failed
+  })?;
+  ```
+
+- **`tx.set_rollback_only()`** rolls back even if the closure returns `Ok`, for a dry run or a test that leaves nothing behind.
+- **Who may be called where.** A function that takes `&mut Transaction` has to be called in one. A function that takes `&mut PooledConnection` runs inside one, with `tx`, or outside, with `&mut db.connection()?`.
+
+An isolation level or read-only is asked for with `transaction_with`:
+
+```rust
+use keratine_db::{Isolation, TransactionOptions};
+
+let report = TransactionOptions::new().isolation(Isolation::RepeatableRead).read_only();
+let open = db.transaction_with(report, |tx| tx.query("SELECT id FROM todo WHERE done = ?", params![false]))?;
+```
+
+`Isolation` is `ReadUncommitted`, `ReadCommitted`, `RepeatableRead` or `Serializable`.
+A database without a level gives the next stronger one: PostgreSQL runs `ReadUncommitted` as `ReadCommitted`, and SQLite runs every level as serializable.
+A nested transaction takes no options.
+
+A transaction that lost to another one, as a deadlock's victim, a serialization failure or a lock wait that ran out, fails with `ErrorKind::Concurrency` on every database, and the application runs the whole of it again:
+
+```rust
+let mut tries = 0;
+let moved = loop {
+    match db.transaction_with(TransactionOptions::new().isolation(Isolation::Serializable), |tx| transfer(tx, from, to, amount)) {
+        Err(error) if error.is_concurrency_failure() && tries < 3 => tries += 1,
+        other => break other,
+    }
+}?;
+```
+
+Nothing retries by itself.
+
+## Large results and batches
+
+`query` and `query_map` hold every row in memory.
+A batch job reads a result larger than memory a row at a time:
+
+```rust
+use keratine_db::Fetch;
+
+let count = db.query_each("SELECT id, title FROM todo WHERE done = ?", params![false], |row| {
+    export(row.get::<i64>("id")?, &row.get::<String>("title")?)
+})?;
+let count = db.with_fetch(Fetch::Cursor(1000)).query_each("SELECT id FROM todo", params![], |row| visit(row))?;
+```
+
+- Without a fetch size the result is streamed: the server sends it whole and the driver keeps no row. The connection can run nothing else until the last row is read, and on MySQL the server holds the result's locks until then.
+- `Fetch::Cursor(n)`, or `fetch_size=n` in the URL, reads n rows for each round trip from a cursor on the server.
+- An `Err` from the callback stops the reading and is returned.
+- The callback gets no connection, by design: a statement cannot run on the connection whose result is still open.
+
+Many rows go in a few round trips with `execute_many`:
+
+```rust
+use keratine_db::Value;
+
+let rows: Vec<Vec<Value>> = titles.iter().map(|title| vec![Value::from(title)]).collect();
+db.execute_many("INSERT INTO todo (title) VALUES (?)", &rows)?;
+```
+
+It takes a list of value lists, or a list of `NamedParams` for SQL with `:name`.
+It stops at the first error, so run it in a transaction when the batch must be all or nothing on every database.
+`rewrite_batched_statements=true` (MySQL) and `rewrite_batched_inserts=true` (PostgreSQL) in the URL also turn an INSERT's rows into statements of many rows.
+
+## The pool
+
+```rust
+use std::time::Duration;
+use keratine_db::PoolConfig;
+
+let config = PoolConfig { max_connections: 20, acquire_timeout: Duration::from_secs(5), ..PoolConfig::default() };
+let db = drivers.open(&url, config)?;
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `max_connections` | 10 | The most connections the pool opens |
+| `acquire_timeout` | 30 s | How long a caller waits for one before a `PoolTimeout` error |
+| `validation_interval` | 500 ms | A connection that came back less than this ago is handed out without asking whether it is alive |
+
+- Each worker that runs a handler uses at most one connection at a time unless the handler nests calls on `db` inside a transaction. With `ServerConfig::workers` at 32 and a pool of 10, the eleventh handler at once waits; size the two together.
+- `db.connection()?` borrows one connection for several statements outside a transaction, and gives it back when dropped.
+- `db.state()` tells `used`, `idle`, `max` and `waiting`, and `db.target()` what the pool is connected to (`system`, `namespace`, `host`, `port`), never the password.
+- A connection that fails with a connection error is closed and not returned to the pool.
+- `db.observed(observer)` shows every statement to a `StatementObserver`, as `keratine_otel::Otel` is; see [observability-and-pages.md](observability-and-pages.md).
+
+## Errors
+
+Every method returns `Result<_, DbError>`, and a `DbError` has a kind that is the same on every database.
+
+| `ErrorKind` | Meaning | Usual answer |
+|---|---|---|
+| `Connection` | The connection could not be made, or broke | 500 or 503; the same call may work later |
+| `UniqueViolation` | A UNIQUE or PRIMARY KEY constraint refused a row | 409 |
+| `ForeignKeyViolation` | A FOREIGN KEY constraint refused a change | 409 or 422 |
+| `Concurrency` | The transaction lost to another one | Run the transaction again |
+| `PoolTimeout` | No connection came free in time | 503 |
+| `Conversion` | A column did not convert to the type asked for, or no column has that name | A bug |
+| `Statement` | The database refused the statement for another reason | A bug |
+| `Usage` | Nothing was sent: a `:name` without a value, a URL no driver reads, a bad option | A bug or bad configuration |
+
+`error.kind()`, `error.is_unique_violation()`, `error.is_concurrency_failure()`, `error.message()`, `error.code()` (the database's own number) and `error.sql_state()` read one.
+An application makes its own with `DbError::statement(message)`, `DbError::conversion(message)` or `DbError::new(kind, message)`.
+In a handler, `?` turns any `DbError` into a 500 whose message is logged and not shown, so match the kinds that the client caused before `?`:
+
+```rust
+match users.add(&name) {
+    Ok(user) => Ok(Response::json(&user).with_status(Status::CREATED)),
+    Err(error) if error.is_unique_violation() => Err(HttpError::conflict("that name is taken")),
+    Err(error) => Err(error.into()),
+}
+```
+
+## SQL that differs
+
+The statements are the same for every database as long as the SQL is common to them.
+Where it is not, as in a table's definition, `db.target().system` says which database the pool is connected to: `sqlite`, `mysql` or `postgresql`.
+
+```rust
+fn create_table(db: &Database) -> &'static str {
+    match db.target().system.as_str() {
+        "mysql" => "CREATE TABLE IF NOT EXISTS todo (id BIGINT AUTO_INCREMENT PRIMARY KEY, title VARCHAR(200) NOT NULL, done BOOLEAN NOT NULL DEFAULT FALSE)",
+        "postgresql" => "CREATE TABLE IF NOT EXISTS todo (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, title VARCHAR(200) NOT NULL, done BOOLEAN NOT NULL DEFAULT FALSE)",
+        _ => "CREATE TABLE IF NOT EXISTS todo (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)",
+    }
+}
+
+db.execute_batch(create_table(&db))?;
+```
+
+There is no migration tool: a schema is SQL that the application runs with `execute_batch`, at startup or from a command of its own.
+A new driver, such as one for Oracle, implements `keratine_db::Connection`, `Connect` and `Driver`; `notes/adding-a-database.md` in the repository is the checklist.

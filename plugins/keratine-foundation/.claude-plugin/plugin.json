@@ -1,0 +1,12 @@
+{
+  "name": "keratine-foundation",
+  "description": "Use Keratine's standalone kera-* crates in any Rattle program, without the web framework: JSON, logging, templates, SHA-2 and HMAC, AEAD ciphers, X25519 and P-256, RSA, a TLS 1.3 client, and OpenTelemetry over OTLP/HTTP.",
+  "author": {
+    "name": "Sanghyuk Jung",
+    "url": "https://github.com/benelog"
+  },
+  "homepage": "https://github.com/benelog/keratine",
+  "repository": "https://github.com/benelog/keratine",
+  "license": "MIT",
+  "keywords": ["rattle", "keratine", "json", "tls", "cryptography", "bazel"]
+}

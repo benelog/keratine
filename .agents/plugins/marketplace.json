@@ -1,0 +1,32 @@
+{
+  "name": "keratine",
+  "interface": {
+    "displayName": "Keratine"
+  },
+  "plugins": [
+    {
+      "name": "keratine-web",
+      "source": {
+        "source": "local",
+        "path": "./plugins/keratine-web"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    },
+    {
+      "name": "keratine-foundation",
+      "source": {
+        "source": "local",
+        "path": "./plugins/keratine-foundation"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

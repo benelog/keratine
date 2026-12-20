@@ -1,0 +1,20 @@
+{
+  "name": "keratine-web",
+  "description": "Build web applications and JSON APIs with Keratine, the web framework written in Rattle: Bazel setup, routes, handlers, filters, errors, databases (SQLite, MySQL, PostgreSQL), the test client, the HTTP client, tracing and logging.",
+  "author": {
+    "name": "Sanghyuk Jung",
+    "url": "https://github.com/benelog"
+  },
+  "homepage": "https://github.com/benelog/keratine",
+  "repository": "https://github.com/benelog/keratine",
+  "license": "MIT",
+  "keywords": ["rattle", "web-framework", "keratine", "bazel"],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Keratine Web",
+    "shortDescription": "Agent skill for the Keratine web framework",
+    "developerName": "Sanghyuk Jung",
+    "category": "Developer Tools",
+    "websiteURL": "https://github.com/benelog/keratine"
+  }
+}
