@@ -1,5 +1,6 @@
 //! Fetches each URL with `keratine_client`, trusting the system's CA bundle, and prints the status, the framing of
 //! the body and its length: `live_check [URL...]`, by default `http://example.com/` and `https://www.google.com/`.
+//! Each URL is fetched twice, and the second fetch says whether it used the first one's connection again.
 //! It exits with 1 if any fetch fails or doesn't answer 2xx.
 
 use std::time::Instant;
@@ -11,14 +12,15 @@ fn fetch(client: &Client, url: &str) -> Result<(), String> {
     let started = Instant::now();
     let response = client.send(&request).map_err(|e| format!("{}", e))?;
     println!(
-        "{}: HTTP/{} {} {}, {:?} body of {} bytes, in {} ms",
+        "{}: HTTP/{} {} {}, {:?} body of {} bytes, in {} ms over a {} connection",
         url,
         if response.is_http10() { "1.0" } else { "1.1" },
         response.status(),
         response.reason(),
         response.framing(),
         response.body().len(),
-        started.elapsed().as_millis()
+        started.elapsed().as_millis(),
+        if response.reused_connection() { "kept" } else { "new" }
     );
     if let Some(kind) = response.header("content-type") {
         println!("  content-type: {}", kind);
@@ -47,9 +49,11 @@ fn main() {
     };
     let mut failed = false;
     for url in &urls {
-        if let Err(error) = fetch(&client, url) {
-            println!("{}: failed: {}", url, error);
-            failed = true;
+        for _ in 0..2 {
+            if let Err(error) = fetch(&client, url) {
+                println!("{}: failed: {}", url, error);
+                failed = true;
+            }
         }
     }
     if failed {

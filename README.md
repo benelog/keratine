@@ -15,6 +15,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   The code that frames requests, parses their heads and writes response heads has contracts that the build proves: no request can panic it, a head ends at its first empty line, an accepted head can't be read two ways, and no header value can add a header to a response.
 * **An HTTP client with the same proofs.**
   `keratine-client` calls other services over HTTP and HTTPS, and reads their responses with the server's proved framing and a response-head parser whose contracts the build proves too.
+  It keeps connections alive in a pool for the next request to the same origin, and offers `http/1.1` by ALPN over TLS.
 * **Plain functions.**
   A handler is `Fn(&Request) -> Result<Response, HttpError>`, registered as a closure or a function name, and what runs is what the code registers.
 * **Failures are values.**
@@ -360,6 +361,6 @@ The MySQL driver passes its live check against MySQL 8.4, with both of `caching_
 The PostgreSQL driver passes its live check against PostgreSQL 17, with SCRAM-SHA-256, streamed and fetched results, and batches pipelined and rewritten; `keratine-postgres/README.md` lists the runs.
 `kera-tls` replays RFC 8448's 1-RTT and HelloRetryRequest traces byte for byte, and its live check fetches `https://www.google.com/` with each of its three suites.
 Its live check also passes against `github.com`, `example.com` and `www.rfc-editor.org`, whose chains need P-384 keys.
-`keratine-client`'s live check (`bazel run //keratine-client:live_check`) fetches `http://example.com/` and `https://www.google.com/`, both chunked, and pages framed by `Content-Length` over both.
+`keratine-client`'s live check (`bazel run //keratine-client:live_check`) fetches `http://example.com/` and `https://www.google.com/`, both chunked, and pages framed by `Content-Length` over both, each twice, the second time over the connection that the first one kept.
 
 `notes/decisions.md` explains each piece and what was rejected.

@@ -6,7 +6,9 @@
 //! let created = client.send(&Request::post("http://127.0.0.1:8080/todos")?.header("Content-Type", "application/json").text("{}"))?;
 //! ```
 //!
-//! Each request has a connection of its own, which sends `Connection: close` and is closed after the response.
+//! A connection whose response leaves it open goes back to a pool, and the next request to the same origin takes it;
+//! `ClientConfig::max_idle_per_origin` and `idle_timeout` bound the pool, and 0 turns it off. Over TLS, the client
+//! offers `http/1.1` by ALPN.
 //! A response's head is parsed by `parse_response_head`, and its body framed by `keratine::wire`'s `Inbox`, which are
 //! plain Rattle with contracts that the build proves, since a response comes from the network: the same proofs that
 //! keep the server's request parser from being read two ways keep a response from being read two ways.

@@ -164,9 +164,9 @@ pub fn any_named(fields: &[Field], name: &[u8]) -> bool
     false
 }
 
-/// Whether a field called `name` lists `token`.
+/// Whether a field called `name` lists `token`, in any case, as `Connection` lists `close`.
 #[total]
-fn lists_token(fields: &[Field], name: &[u8], token: &[u8]) -> bool {
+pub fn lists_token(fields: &[Field], name: &[u8], token: &[u8]) -> bool {
     let mut i = 0;
     while i < fields.len() {
         if same_name(&fields[i].name, name) && has_token(&fields[i].value, token) {

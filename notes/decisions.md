@@ -685,7 +685,8 @@ What a port gains is review that ours never had; what it costs is that a port is
 
 `keratine-client` sends HTTP/1.1 requests over TCP, and over `kera-tls` for `https`, and reads whole responses.
 It is a crate of its own beside `keratine-core`, so that the server doesn't take TLS, and it depends on `keratine-core` for the framing and the field parsing that are already proved there.
-Each request has a connection of its own: the client sends `Connection: close`, reads one response, and closes; a pool of kept-alive connections is a later step.
+A connection whose response leaves it open waits in a pool for the next request to the same origin ("Kept-alive connections").
+Over TLS, the client offers `http/1.1` by ALPN, since that is all it speaks; HTTP/2 waits for the reasons in "Why HTTP/1.1 alone, for now".
 
 ### Sharing the proved framing
 
@@ -715,7 +716,7 @@ Planting four bugs at once made the build refuse the clauses they guard, and no 
 ### Ends, timeouts and cut bodies
 
 A body is framed by its length, by chunks, or by the end of the connection.
-A TLS stream that ends without close_notify is an `UnexpectedEof` error in `kera-tls`, and `www.google.com` closes that way after `Connection: close`, so the client never reads past a body that its length or its last chunk frames; it closes the connection once the body is whole.
+A TLS stream that ends without close_notify is an `UnexpectedEof` error in `kera-tls`, and `www.google.com` closes that way after `Connection: close`, so the client never reads past a body that its length or its last chunk frames; it is done with the connection once the body is whole.
 A body that ends before its length or its last chunk is `ClientError::BodyCut`, with the bytes that came and the length that was expected, and so is a body that only the end frames when the end over TLS had no close_notify, since anyone on the path can end a TCP stream.
 Over plain TCP the end of the stream is the end of such a body, as RFC 9112 says.
 
@@ -727,7 +728,7 @@ A request's method has to be a token, its header names tokens and its values fre
 A URL with user information is refused rather than sent in the clear, and so is one with a byte that isn't visible ASCII, which the caller percent-encodes.
 Interim 1xx responses are read and skipped, and 101 is refused, since the client never asks to switch protocols.
 
-Rejected, for the first version: redirects, cookies, compression, proxies, and kept-alive connections, each of which a caller can add above `send` or which needs a pool; and reading `Transfer-Encoding` codings other than `chunked`, which the client doesn't ask for.
+Rejected, for the first version: redirects, cookies, compression and proxies, each of which a caller can add above `send`; and reading `Transfer-Encoding` codings other than `chunked`, which the client doesn't ask for.
 
 The tests run each against a server on an ephemeral port of the loopback, in the test's own process: a body by `Content-Length` arriving in two writes, a chunked body split inside a size line and inside its data, with an extension and a trailer, a body until the end of an HTTP/1.0 response, no body after 204 or for HEAD, interim 100 and 103 heads, a length body and a chunked body cut short, a connection closed before or inside a head, the head and the body timing out, a closed port, and the bytes of a POST request.
 A scripted source stands in for a TLS stream that ends without close_notify: a body that only the end frames is then `BodyCut`, while a body framed by its length or its chunks is whole and no error, as `www.google.com` needs.
@@ -735,6 +736,47 @@ Thirteen heads are refused, among them `Content-Length` with `Transfer-Encoding`
 
 `bazel run //keratine-client:live_check` fetched `http://example.com/` (200, a chunked body of 577 bytes) and `https://www.google.com/` (200, a chunked body of 91,064 bytes) on 20 December 2026, and `http://www.google.com/robots.txt`, `https://www.google.com/robots.txt`, `http://neverssl.com/` and `https://www.google.com/favicon.ico`, each framed by `Content-Length`.
 Once `kera-ecc` had P-384, it fetched `https://github.com/` and `https://example.com/` too, both chunked.
+
+### Kept-alive connections
+
+A `Client` holds a pool of idle connections behind a `Mutex`, so that one client can serve several threads, each request taking a connection of its own from the pool or opening one.
+A connection is kept by origin, the scheme, the host in lower case and the port, and is kept after a response only if all of these hold:
+
+- the response is HTTP/1.1, and its `Connection` field doesn't list `close` (RFC 9112, 9.3), read by `keratine::head::lists_token`, which the server's parser uses for requests and which became `pub`;
+- its body isn't framed by the connection's end;
+- the request was sent whole, so a server that answered early and stopped reading, as with 413, doesn't get a connection whose next bytes it would misread;
+- nothing came after the response, in the `Inbox` or in TLS's decrypted records, since such bytes would be read as the next response.
+
+`max_idle_per_origin` (4) bounds the idle connections of an origin, and the oldest is closed for a newer one; `idle_timeout` (30 seconds) closes one that waited too long, checked when the pool is used, since there is no thread to sweep it.
+`max_idle_per_origin = 0` turns the pool off, and then every request sends `Connection: close`, as every request did before.
+Closing the client, or `close_idle`, sends close_notify on each idle TLS connection.
+
+A kept connection may have been closed by the server while it idled, and HTTP/1.1 gives no way to know but to look.
+Before a connection is used again, the client peeks at its socket without blocking: an end, an error, or any byte means it is not used, since a server that closes may first send a 408 or close_notify, and neither belongs to the next request.
+That finds a close that came before the request, and not one that crosses it on the way.
+For that, a request over a kept connection that fails with nothing of a response read, by an end or an error and not by a timeout, is sent again over a new connection if its method is idempotent by RFC 9110 (9.2.2): GET, HEAD, OPTIONS, TRACE, PUT and DELETE.
+Any other request fails instead, since the server may have acted on it before it closed (RFC 9112, 9.3.1).
+Go's client leaves PUT and DELETE out of this; we follow the RFC, since a PUT or a DELETE that isn't idempotent breaks its method's meaning anyway.
+
+Rejected: a thread that sweeps expired connections, which every client would carry for little gain; pipelining, which few servers handle and which HTTP/2 replaces; and a limit on the connections open at once, which belongs to the caller as long as each request has its own.
+
+The tests run against servers on the loopback that serve a plan per connection: three requests over one connection, with lengths, chunks and no body; responses that close it (`Connection: keep-alive, Close`, HTTP/1.0, a body until the end) and one with bytes after its body, none of which is kept; a connection that the server closed while idle, which is passed over before a POST goes out; a GET sent again after a kept connection closed without answering, and a POST that isn't; expiry; two threads at once over a pool of one; and `Connection: close` when the pool is off.
+On 20 December 2026, `live_check` fetched each URL twice: the second fetch went over the kept connection, in 120 ms against 468 ms for `https://www.google.com/`, 30 ms against 141 ms for `https://github.com/` and 154 ms against 293 ms for `http://example.com/`.
+
+### Why HTTP/1.1 alone, for now
+
+HTTP/2 (RFC 9113) is what a client is asked about first, and it is #29.
+It waits because what it brings is not what this client lacked, and what it costs is large:
+
+- Every public server that this client has met answers HTTP/1.1, and so do the APIs that a web application calls; HTTP/2 is needed for gRPC and APNs, and gains most for many requests at once to one host.
+  Many clients in wide use still speak HTTP/1.1 alone, such as Python's `requests`.
+- The cost of a new connection per request, a TCP and a TLS handshake each, was the larger loss, and kept-alive connections remove most of it.
+- HTTP/2 brings HPACK, whose dynamic table is state that a peer drives, frames, flow control on the connection and each stream, and a state machine per stream; each is a place where implementations have been attacked, by Rapid Reset (CVE-2023-44487), CONTINUATION floods and HPACK bombs.
+  The HTTP/1.1 framing is proved, and a large unproved layer in front of it would undo what that is for.
+- Streams over one connection from several threads need a reader that hands each stream its frames, and the dialect has no `Arc<dyn T>` yet.
+
+So it goes in steps: kept-alive connections and ALPN, which are here; HPACK as `kera-hpack`, a crate of its own with contracts, in #28; then frames and streams in #29.
+HTTP/3 needs QUIC, a transport of its own over UDP, and is not planned.
 
 ## Templates: `kera-template`
 

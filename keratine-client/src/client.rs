@@ -1,17 +1,17 @@
-//! The client: connecting over TCP or TLS, sending a request, and reading its response with `keratine::wire`'s
-//! framing and `parse_response_head`.
+//! The client: connecting over TCP or TLS, sending a request, reading its response with `keratine::wire`'s framing
+//! and `parse_response_head`, and keeping the connection for the next request to the same origin.
 //!
 //! This is dialect code that moves bytes between the socket and the proved functions; what it does with them is
 //! checked by its tests, not proved.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kera_tls::{TlsConfig, TlsError, TlsStream};
 use kera_x509::TrustAnchors;
-use keratine::head::is_token;
+use keratine::head::{is_token, lists_token};
 use keratine::wire::{head_bytes, is_clean, Chunk, Inbox};
 
 use crate::response_head::{framing, parse_response_head, Framing, HeadError, ResponseHead};
@@ -33,6 +33,11 @@ pub struct ClientConfig {
     pub max_body_bytes: usize,
     /// Sent as `User-Agent` unless the request has its own; empty sends none.
     pub user_agent: String,
+    /// How many idle connections to one origin (scheme, host and port) are kept for later requests. 0 keeps none,
+    /// and then every request sends `Connection: close` and has a connection of its own.
+    pub max_idle_per_origin: usize,
+    /// How long an idle connection is kept before it is closed, rather than used again.
+    pub idle_timeout: Duration,
 }
 
 impl Default for ClientConfig {
@@ -45,6 +50,8 @@ impl Default for ClientConfig {
             max_head_bytes: 64 * 1024,
             max_body_bytes: 16 * 1024 * 1024,
             user_agent: "keratine-client".to_string(),
+            max_idle_per_origin: 4,
+            idle_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -107,8 +114,15 @@ impl Request {
         &self.url
     }
 
-    /// The request line and the header fields, through the empty line.
-    pub(crate) fn head_bytes(&self, user_agent: &str) -> Result<Vec<u8>, ClientError> {
+    /// Whether the method is idempotent (RFC 9110, 9.2.2): GET, HEAD, OPTIONS, TRACE, PUT or DELETE. Only such a
+    /// request is sent again when a kept connection turns out to have been closed before it answered.
+    pub fn is_idempotent(&self) -> bool {
+        matches!(self.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE" | "PUT" | "DELETE")
+    }
+
+    /// The request line and the header fields, through the empty line. `Connection: close` is sent unless the
+    /// connection is to be kept.
+    pub(crate) fn head_bytes(&self, user_agent: &str, keeps_alive: bool) -> Result<Vec<u8>, ClientError> {
         if !is_token(self.method.as_bytes()) {
             return Err(ClientError::Request(format!("the method {:?} is not a token", self.method)));
         }
@@ -143,7 +157,9 @@ impl Request {
         if sends_length {
             lines.push(format!("Content-Length: {}", self.body.len()).into_bytes());
         }
-        lines.push(b"Connection: close".to_vec());
+        if !keeps_alive {
+            lines.push(b"Connection: close".to_vec());
+        }
         // `head_bytes` leaves out a line with a CR, an LF or a NUL, and its contract says that no value can end a line
         // early; every line here was checked above, so none is left out.
         Ok(head_bytes(&lines))
@@ -159,6 +175,7 @@ pub struct Response {
     headers: Vec<(String, String)>,
     framing: Framing,
     body: Vec<u8>,
+    reused: bool,
 }
 
 impl Response {
@@ -169,7 +186,7 @@ impl Response {
             // The parser has checked the bytes; a value that isn't UTF-8, such as Latin-1 text, is kept as near as it goes.
             headers.push((String::from_utf8_lossy(&field.name).to_string(), String::from_utf8_lossy(&field.value).to_string()));
         }
-        Response { status, reason: String::from_utf8_lossy(&reason).to_string(), is_http10, headers, framing, body }
+        Response { status, reason: String::from_utf8_lossy(&reason).to_string(), is_http10, headers, framing, body, reused: false }
     }
 
     pub fn status(&self) -> u16 {
@@ -204,6 +221,11 @@ impl Response {
         self.framing
     }
 
+    /// Whether the response came over a connection that an earlier request had opened.
+    pub fn reused_connection(&self) -> bool {
+        self.reused
+    }
+
     pub fn body(&self) -> &[u8] {
         &self.body
     }
@@ -217,16 +239,47 @@ impl Response {
     }
 }
 
-/// Sends requests, each over a connection of its own that it closes after the response.
+/// Sends requests, and keeps each connection whose response leaves it open for the next request to the same origin.
+///
+/// A `Client` can be shared between threads; each request takes a connection of its own from the pool, or opens one.
 pub struct Client {
     config: ClientConfig,
     anchors: Option<Arc<TrustAnchors>>,
+    idle: Mutex<Vec<Idle>>,
+}
+
+/// A connection that waits in the pool for its origin's next request.
+struct Idle {
+    connection: Connection,
+    since: Instant,
+}
+
+/// Where a connection goes: the scheme, the host in lower case, and the port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Origin {
+    is_https: bool,
+    host: String,
+    port: u16,
+}
+
+impl Origin {
+    fn of(url: &Url) -> Origin {
+        Origin { is_https: url.is_https, host: url.host.to_ascii_lowercase(), port: url.port }
+    }
+}
+
+/// How an exchange over one connection failed.
+enum Failure {
+    /// Nothing of a response came before the connection failed or ended, so the server may have closed it while it
+    /// was idle, before it read the request.
+    Unanswered(ClientError),
+    Other(ClientError),
 }
 
 impl Client {
     /// A client for `http` URLs. An `https` request needs trust anchors, from `with_anchors` or `with_system_anchors`.
     pub fn new() -> Client {
-        Client { config: ClientConfig::default(), anchors: None }
+        Client { config: ClientConfig::default(), anchors: None, idle: Mutex::new(Vec::new()) }
     }
 
     /// A client that trusts the certificates of the system's CA bundle.
@@ -236,7 +289,7 @@ impl Client {
     }
 
     pub fn with_anchors(anchors: Arc<TrustAnchors>) -> Client {
-        Client { config: ClientConfig::default(), anchors: Some(anchors) }
+        Client { config: ClientConfig::default(), anchors: Some(anchors), idle: Mutex::new(Vec::new()) }
     }
 
     pub fn with_config(mut self, config: ClientConfig) -> Client {
@@ -252,24 +305,147 @@ impl Client {
         self.send(&Request::get(url)?)
     }
 
-    /// Connects, sends `request`, reads the whole response, and closes the connection.
+    /// Sends `request` and reads the whole response, over an idle connection to its origin if the pool has one, and
+    /// over a new one otherwise. The connection goes back to the pool if the response leaves it open.
+    ///
+    /// A kept connection that the server closed while it was idle is found before it is used, if the server's end
+    /// has come by then. If it comes later, and nothing of a response came, an idempotent request is sent again
+    /// over a new connection; any other request fails, since the server may have acted on it.
     pub fn send(&self, request: &Request) -> Result<Response, ClientError> {
-        let head = request.head_bytes(&self.config.user_agent)?;
-        let mut connection = connect(&request.url, &self.config, self.anchors.as_ref())?;
-        let sent = write_request(&mut connection, &head, &request.body);
+        let keeps_alive = self.config.max_idle_per_origin > 0;
+        let head = request.head_bytes(&self.config.user_agent, keeps_alive)?;
+        let origin = Origin::of(&request.url);
+        if let Some(connection) = self.take_idle(&origin) {
+            match self.exchange(connection, request, &head, keeps_alive) {
+                Ok(mut response) => {
+                    response.reused = true;
+                    return Ok(response);
+                }
+                Err(Failure::Unanswered(_)) if request.is_idempotent() => {}
+                Err(Failure::Unanswered(error)) | Err(Failure::Other(error)) => return Err(error),
+            }
+        }
+        let connection = connect(&request.url, origin, &self.config, self.anchors.as_ref())?;
+        match self.exchange(connection, request, &head, keeps_alive) {
+            Ok(response) => Ok(response),
+            Err(Failure::Unanswered(error)) | Err(Failure::Other(error)) => Err(error),
+        }
+    }
+
+    /// Sends the request over `connection` and reads its response; then keeps the connection, or closes it.
+    fn exchange(&self, mut connection: Connection, request: &Request, head: &[u8], keeps_alive: bool) -> Result<Response, Failure> {
+        let sent = write_request(&mut connection, head, &request.body);
         let answers_head = request.method == "HEAD";
+        let mut inbox = Inbox::new();
         let result = match sent {
-            Ok(()) => read_response(&mut connection, answers_head, &self.config),
+            Ok(()) => read_message(&mut connection, &mut inbox, answers_head, &self.config),
             // A server may answer before it has read the whole body, as with 413, and close; its answer is worth more
             // than the failed write.
-            Err(ClientError::Io(reason)) => match read_response(&mut connection, answers_head, &self.config) {
-                Ok(response) => Ok(response),
+            Err(ClientError::Io(reason)) => match read_message(&mut connection, &mut inbox, answers_head, &self.config) {
+                Ok((response, _)) => Ok((response, false)),
                 Err(_) => Err(ClientError::Io(reason)),
             },
             Err(error) => Err(error),
         };
-        connection.close();
-        result
+        match result {
+            Ok((response, stays_open)) => {
+                if keeps_alive && stays_open && inbox.len() == 0 && connection.buffered() == 0 {
+                    self.put_idle(connection);
+                } else {
+                    connection.close();
+                }
+                Ok(response)
+            }
+            Err(error) => {
+                connection.close();
+                // A timeout is no sign of a closed connection: the server may be acting on the request.
+                if !connection.answered && matches!(error, ClientError::Io(_)) {
+                    Err(Failure::Unanswered(error))
+                } else {
+                    Err(Failure::Other(error))
+                }
+            }
+        }
+    }
+
+    /// The idle connection to `origin` that was used last, if one is still open; those that expired or that the
+    /// server closed are closed and dropped on the way.
+    fn take_idle(&self, origin: &Origin) -> Option<Connection> {
+        if self.config.max_idle_per_origin == 0 {
+            return None;
+        }
+        let mut dropped = Vec::new();
+        let mut found = None;
+        if let Ok(mut idle) = self.idle.lock() {
+            while let Some(at) = idle.iter().rposition(|entry| entry.connection.origin == *origin) {
+                let entry = idle.remove(at);
+                if entry.since.elapsed() < self.config.idle_timeout && entry.connection.is_quiet() {
+                    found = Some(entry.connection);
+                    break;
+                }
+                dropped.push(entry.connection);
+            }
+        }
+        for mut connection in dropped {
+            connection.close();
+        }
+        let mut connection = found?;
+        connection.prepare_for_reuse();
+        Some(connection)
+    }
+
+    /// Puts a connection in the pool, closing those that expired, and the oldest of its origin's if there are too many.
+    fn put_idle(&self, connection: Connection) {
+        let mut dropped = Vec::new();
+        match self.idle.lock() {
+            Ok(mut idle) => {
+                let mut i = 0;
+                while i < idle.len() {
+                    if idle[i].since.elapsed() >= self.config.idle_timeout {
+                        dropped.push(idle.remove(i).connection);
+                    } else {
+                        i += 1;
+                    }
+                }
+                let same = idle.iter().filter(|entry| entry.connection.origin == connection.origin).count();
+                if same >= self.config.max_idle_per_origin {
+                    if let Some(oldest) = idle.iter().position(|entry| entry.connection.origin == connection.origin) {
+                        dropped.push(idle.remove(oldest).connection);
+                    }
+                }
+                idle.push(Idle { connection, since: Instant::now() });
+            }
+            Err(_) => dropped.push(connection),
+        }
+        for mut connection in dropped {
+            connection.close();
+        }
+    }
+
+    /// How many idle connections the pool holds, for every origin.
+    pub fn idle_connections(&self) -> usize {
+        match self.idle.lock() {
+            Ok(idle) => idle.len(),
+            Err(_) => 0,
+        }
+    }
+
+    /// Closes every idle connection, sending close_notify over TLS.
+    pub fn close_idle(&self) {
+        let dropped: Vec<Idle> = match self.idle.lock() {
+            Ok(mut idle) => idle.drain(..).collect(),
+            Err(_) => Vec::new(),
+        };
+        for mut entry in dropped {
+            entry.connection.close();
+        }
+    }
+}
+
+/// The idle connections are closed with the client.
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.close_idle();
     }
 }
 
@@ -352,36 +528,77 @@ impl Write for Socket {
     }
 }
 
-enum Connection {
+enum Stream {
     Plain(Socket),
     Tls(Box<TlsStream<Socket>>),
 }
 
+/// A connection to an origin, over TCP or TLS.
+struct Connection {
+    stream: Stream,
+    origin: Origin,
+    /// Whether any byte of a response has come over it since it was taken for the current request.
+    answered: bool,
+}
+
 impl Connection {
     fn socket(&self) -> &Socket {
-        match self {
-            Connection::Plain(socket) => socket,
-            Connection::Tls(tls) => tls.get_ref(),
+        match &self.stream {
+            Stream::Plain(socket) => socket,
+            Stream::Tls(tls) => tls.get_ref(),
         }
     }
 
     fn socket_mut(&mut self) -> &mut Socket {
-        match self {
-            Connection::Plain(socket) => socket,
-            Connection::Tls(tls) => tls.get_mut(),
+        match &mut self.stream {
+            Stream::Plain(socket) => socket,
+            Stream::Tls(tls) => tls.get_mut(),
         }
     }
 
     fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
-        match self {
-            Connection::Plain(socket) => socket.write_all(data),
-            Connection::Tls(tls) => tls.write_all(data),
+        match &mut self.stream {
+            Stream::Plain(socket) => socket.write_all(data),
+            Stream::Tls(tls) => tls.write_all(data),
         }
+    }
+
+    /// Bytes that TLS has decrypted and the client hasn't read; after a whole response, any is more than it held.
+    fn buffered(&self) -> usize {
+        match &self.stream {
+            Stream::Plain(_) => 0,
+            Stream::Tls(tls) => tls.buffered(),
+        }
+    }
+
+    /// Whether an idle connection is still open and the server has sent nothing on it. A server that closed it has
+    /// sent its end, or close_notify and its end over TLS; one that sent anything else, such as a 408 before it
+    /// closes, has nothing that belongs to the next request, so the connection is not used again either way.
+    fn is_quiet(&self) -> bool {
+        let tcp = &self.socket().tcp;
+        if tcp.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let mut byte = [0u8; 1];
+        let quiet = match tcp.peek(&mut byte) {
+            Err(error) => error.kind() == io::ErrorKind::WouldBlock,
+            Ok(_) => false,
+        };
+        tcp.set_nonblocking(false).is_ok() && quiet
+    }
+
+    /// Clears what the last exchange left in the socket's state.
+    fn prepare_for_reuse(&mut self) {
+        self.answered = false;
+        let socket = self.socket_mut();
+        socket.deadline = None;
+        socket.timed_out = false;
+        socket.ended = false;
     }
 
     /// Sends close_notify over TLS, and ends the TCP stream. A failure here changes nothing for the response.
     fn close(&mut self) {
-        if let Connection::Tls(tls) = self {
+        if let Stream::Tls(tls) = &mut self.stream {
             let _ = tls.close();
         }
         let _ = self.socket().tcp.shutdown(Shutdown::Both);
@@ -390,12 +607,17 @@ impl Connection {
 
 impl Source for Connection {
     fn read_some(&mut self, buffer: &mut [u8]) -> Result<usize, ReadFailure> {
-        let result = match self {
-            Connection::Plain(socket) => socket.read(buffer),
-            Connection::Tls(tls) => tls.read(buffer),
+        let result = match &mut self.stream {
+            Stream::Plain(socket) => socket.read(buffer),
+            Stream::Tls(tls) => tls.read(buffer),
         };
         match result {
-            Ok(count) => Ok(count),
+            Ok(count) => {
+                if count > 0 {
+                    self.answered = true;
+                }
+                Ok(count)
+            }
             Err(error) => {
                 let socket = self.socket();
                 if socket.timed_out {
@@ -416,7 +638,7 @@ impl Source for Connection {
 
 /// Connects to the URL's host, trying each of its addresses in turn, and runs the TLS handshake for `https`, all
 /// within `connect_timeout`.
-fn connect(url: &Url, config: &ClientConfig, anchors: Option<&Arc<TrustAnchors>>) -> Result<Connection, ClientError> {
+fn connect(url: &Url, origin: Origin, config: &ClientConfig, anchors: Option<&Arc<TrustAnchors>>) -> Result<Connection, ClientError> {
     if url.is_https && anchors.is_none() {
         return Err(ClientError::NoTrustAnchors);
     }
@@ -461,12 +683,14 @@ fn connect(url: &Url, config: &ClientConfig, anchors: Option<&Arc<TrustAnchors>>
     }
     let socket = Socket { tcp, deadline: Some(deadline), timed_out: false, ended: false };
     if !url.is_https {
-        return Ok(Connection::Plain(socket));
+        return Ok(Connection { stream: Stream::Plain(socket), origin, answered: false });
     }
     let Some(anchors) = anchors else { return Err(ClientError::NoTrustAnchors) };
-    let tls_config = TlsConfig::new(host, anchors.clone());
+    // ALPN names HTTP/1.1, which is all this client speaks; a server that chose anything else would be refused by
+    // kera-tls, since it wasn't offered.
+    let tls_config = TlsConfig::new(host, anchors.clone()).alpn_protocols(&[b"http/1.1"]);
     match kera_tls::connect(socket, &tls_config) {
-        Ok(tls) => Ok(Connection::Tls(Box::new(tls))),
+        Ok(tls) => Ok(Connection { stream: Stream::Tls(Box::new(tls)), origin, answered: false }),
         Err(TlsError::Io(_)) if Instant::now() >= deadline => Err(ClientError::TimedOut(Phase::Connect)),
         Err(error) => Err(ClientError::Tls(error)),
     }
@@ -496,9 +720,16 @@ fn write_request(connection: &mut Connection, head: &[u8], body: &[u8]) -> Resul
 /// Reads a response: interim 1xx heads are skipped, then the head and the body that its framing gives.
 pub(crate) fn read_response<S: Source>(source: &mut S, answers_head: bool, config: &ClientConfig) -> Result<Response, ClientError> {
     let mut inbox = Inbox::new();
+    read_message(source, &mut inbox, answers_head, config).map(|(response, _)| response)
+}
+
+/// Reads a response as `read_response` does, and says whether it leaves the connection open for another request:
+/// it is HTTP/1.1, its `Connection` field doesn't list `close`, and its body isn't framed by the connection's end
+/// (RFC 9112, 9.3). What is left in `inbox` came after the response.
+fn read_message<S: Source>(source: &mut S, inbox: &mut Inbox, answers_head: bool, config: &ClientConfig) -> Result<(Response, bool), ClientError> {
     source.set_deadline(Instant::now() + config.head_timeout);
     let head = loop {
-        let raw = read_head(source, &mut inbox, config.max_head_bytes)?;
+        let raw = read_head(source, inbox, config.max_head_bytes)?;
         let head = match parse_response_head(&raw) {
             Ok(head) => head,
             Err(HeadError::Malformed) => return Err(ClientError::BadResponse("the head is malformed or ambiguous")),
@@ -514,8 +745,9 @@ pub(crate) fn read_response<S: Source>(source: &mut S, answers_head: bool, confi
     };
     source.set_deadline(Instant::now() + config.body_timeout);
     let framing = framing(&head, answers_head);
-    let body = read_body(source, &mut inbox, framing, config.max_body_bytes)?;
-    Ok(Response::from_head(head, framing, body))
+    let stays_open = !head.is_http10 && !lists_token(&head.fields, b"connection", b"close") && framing != Framing::UntilClose;
+    let body = read_body(source, inbox, framing, config.max_body_bytes)?;
+    Ok((Response::from_head(head, framing, body), stays_open))
 }
 
 fn read_more<S: Source>(source: &mut S, inbox: &mut Inbox) -> Result<usize, ReadFailure> {

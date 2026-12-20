@@ -66,12 +66,12 @@ fn url(port: u16, path: &str) -> String {
     format!("http://127.0.0.1:{}{}", port, path)
 }
 
+fn quick_config() -> ClientConfig {
+    ClientConfig { head_timeout: Duration::from_millis(300), body_timeout: Duration::from_millis(300), ..ClientConfig::default() }
+}
+
 fn quick() -> Client {
-    Client::new().with_config(ClientConfig {
-        head_timeout: Duration::from_millis(300),
-        body_timeout: Duration::from_millis(300),
-        ..ClientConfig::default()
-    })
+    Client::new().with_config(quick_config())
 }
 
 fn fetch(parts: &[&'static [u8]]) -> Result<Response, ClientError> {
@@ -242,7 +242,7 @@ fn a_request_has_its_method_headers_and_body() {
     assert_eq!(
         sent,
         format!(
-            "POST /todos?x=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUser-Agent: keratine-client\r\nContent-Type: application/json\r\nContent-Length: 7\r\nConnection: close\r\n\r\n{{\"a\":1}}",
+            "POST /todos?x=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUser-Agent: keratine-client\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n{{\"a\":1}}",
             port
         )
     );
@@ -354,5 +354,201 @@ fn urls() {
 
     for bad in ["ftp://a/", "http://", "http://user:pw@host/", "http://a b/", "http://host:99999/", "http://host:x/", "http://[::1/", "http://h/é"] {
         assert!(matches!(Url::parse(bad), Err(ClientError::Url(_))), "{}", bad);
+    }
+}
+
+// ---- Kept-alive connections
+
+/// What a test server does on one connection: for each step, it reads a request and writes the answer after
+/// `pause`, or with `None` closes without answering; after the last step it reads until the client closes, or
+/// `close` says to close.
+struct Plan {
+    answers: Vec<Option<&'static [u8]>>,
+    close: bool,
+    pause: Duration,
+}
+
+fn keep(answers: &[&'static [u8]]) -> Plan {
+    Plan { answers: answers.iter().map(|answer| Some(*answer)).collect(), close: false, pause: Duration::ZERO }
+}
+
+fn closing(answers: &[Option<&'static [u8]>]) -> Plan {
+    Plan { answers: answers.to_vec(), close: true, pause: Duration::ZERO }
+}
+
+/// Takes one connection for each plan, in turn, and serves it on a thread of its own; the handle gives back the
+/// requests that each connection read.
+fn serve_plans(plans: Vec<Plan>) -> (u16, JoinHandle<Vec<Vec<Vec<u8>>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let mut served = Vec::new();
+        for plan in plans {
+            let (mut stream, _) = listener.accept().unwrap();
+            served.push(thread::spawn(move || {
+                let mut requests = Vec::new();
+                for answer in plan.answers {
+                    let request = read_request(&mut stream);
+                    if request.is_empty() {
+                        return requests;
+                    }
+                    requests.push(request);
+                    match answer {
+                        Some(bytes) => {
+                            thread::sleep(plan.pause);
+                            let _ = stream.write_all(bytes);
+                            let _ = stream.flush();
+                        }
+                        None => return requests,
+                    }
+                }
+                if !plan.close {
+                    let request = read_request(&mut stream);
+                    if !request.is_empty() {
+                        requests.push(request);
+                    }
+                }
+                requests
+            }));
+        }
+        served.into_iter().map(|handle| handle.join().unwrap()).collect()
+    });
+    (port, handle)
+}
+
+const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+const CHUNKED_OK: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+
+#[test]
+fn requests_to_one_origin_share_a_connection() {
+    let (port, server) = serve_plans(vec![keep(&[OK, CHUNKED_OK, b"HTTP/1.1 204 No Content\r\n\r\n"])]);
+    let client = quick();
+    let first = client.get(&url(port, "/a")).unwrap();
+    assert!(!first.reused_connection());
+    assert_eq!(client.idle_connections(), 1);
+    let second = client.get(&url(port, "/b")).unwrap();
+    assert!(second.reused_connection());
+    assert_eq!(second.text().unwrap(), "ok");
+    let third = client.send(&Request::delete(&url(port, "/c")).unwrap()).unwrap();
+    assert_eq!(third.status(), 204);
+    assert!(third.reused_connection());
+    drop(client);
+    let connections = server.join().unwrap();
+    assert_eq!(connections.len(), 1);
+    assert_eq!(connections[0].len(), 3);
+    let first_request = String::from_utf8_lossy(&connections[0][0]).to_string();
+    assert!(first_request.starts_with("GET /a HTTP/1.1\r\n"));
+    assert!(!first_request.to_ascii_lowercase().contains("connection:"));
+}
+
+#[test]
+fn a_response_that_closes_is_not_kept() {
+    let (port, server) = serve_plans(vec![
+        closing(&[Some(b"HTTP/1.1 200 OK\r\nConnection: keep-alive, Close\r\nContent-Length: 0\r\n\r\n")]),
+        closing(&[Some(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")]),
+        closing(&[Some(b"HTTP/1.1 200 OK\r\n\r\nuntil the end")]),
+        keep(&[b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA"]),
+        keep(&[OK]),
+    ]);
+    let client = quick();
+    for _ in 0..4 {
+        let response = client.get(&url(port, "/")).unwrap();
+        assert!(!response.reused_connection());
+        assert_eq!(client.idle_connections(), 0);
+    }
+    assert_eq!(client.get(&url(port, "/")).unwrap().text().unwrap(), "ok");
+    drop(client);
+    let connections = server.join().unwrap();
+    assert_eq!(connections.iter().map(|requests| requests.len()).collect::<Vec<_>>(), vec![1, 1, 1, 1, 1]);
+}
+
+#[test]
+fn a_connection_that_the_server_closed_while_idle_is_not_used() {
+    let (port, server) = serve_plans(vec![closing(&[Some(OK)]), keep(&[OK])]);
+    let client = quick();
+    client.get(&url(port, "/")).unwrap();
+    // The server's end has come by now, so the pool finds it before it sends anything.
+    thread::sleep(Duration::from_millis(100));
+    let response = client.send(&Request::post(&url(port, "/")).unwrap()).unwrap();
+    assert!(!response.reused_connection());
+    drop(client);
+    assert_eq!(server.join().unwrap().iter().map(|requests| requests.len()).collect::<Vec<_>>(), vec![1, 1]);
+}
+
+#[test]
+fn an_idempotent_request_is_sent_again_when_a_kept_connection_fails_unanswered() {
+    let (port, server) = serve_plans(vec![closing(&[Some(OK), None]), keep(&[OK])]);
+    let client = quick();
+    client.get(&url(port, "/first")).unwrap();
+    let response = client.get(&url(port, "/again")).unwrap();
+    assert!(!response.reused_connection());
+    drop(client);
+    let connections = server.join().unwrap();
+    assert_eq!(connections[0].len(), 2);
+    assert!(connections[1][0].starts_with(b"GET /again "));
+}
+
+#[test]
+fn a_post_is_not_sent_again() {
+    // Only the first connection is served: a second one would mean the POST was sent twice.
+    let (port, _server) = serve_plans(vec![closing(&[Some(OK), None])]);
+    let client = quick();
+    client.get(&url(port, "/")).unwrap();
+    let error = client.send(&Request::post(&url(port, "/")).unwrap().text("once")).unwrap_err();
+    assert!(matches!(error, ClientError::Io(_)), "{:?}", error);
+}
+
+#[test]
+fn connections_expire_and_the_pool_is_bounded() {
+    let config = ClientConfig { idle_timeout: Duration::from_millis(50), ..quick_config() };
+    let (port, server) = serve_plans(vec![keep(&[OK]), keep(&[OK])]);
+    let client = Client::new().with_config(config);
+    client.get(&url(port, "/")).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    assert!(!client.get(&url(port, "/")).unwrap().reused_connection());
+    drop(client);
+    assert_eq!(server.join().unwrap().len(), 2);
+
+    // Two requests at once from two threads open two connections, since each answer waits; a pool of one keeps one.
+    let config = ClientConfig { max_idle_per_origin: 1, ..quick_config() };
+    let slow = || Plan { pause: Duration::from_millis(150), ..keep(&[OK]) };
+    let (port, server) = serve_plans(vec![slow(), slow()]);
+    let client = std::sync::Arc::new(Client::new().with_config(config));
+    let threads: Vec<_> = (0..2)
+        .map(|_| {
+            let client = client.clone();
+            let target = url(port, "/");
+            thread::spawn(move || client.get(&target).unwrap().status())
+        })
+        .collect();
+    for thread in threads {
+        assert_eq!(thread.join().unwrap(), 200);
+    }
+    assert!(client.idle_connections() <= 1);
+    client.close_idle();
+    assert_eq!(client.idle_connections(), 0);
+    drop(client);
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+fn no_pool_sends_connection_close() {
+    let config = ClientConfig { max_idle_per_origin: 0, ..quick_config() };
+    let (port, server) = serve_plans(vec![keep(&[OK]), keep(&[OK])]);
+    let client = Client::new().with_config(config);
+    client.get(&url(port, "/")).unwrap();
+    assert_eq!(client.idle_connections(), 0);
+    assert!(!client.get(&url(port, "/")).unwrap().reused_connection());
+    let connections = server.join().unwrap();
+    assert!(String::from_utf8_lossy(&connections[0][0]).contains("\r\nConnection: close\r\n"));
+}
+
+#[test]
+fn which_methods_are_idempotent() {
+    for method in ["GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"] {
+        assert!(Request::new(method, "http://a/").unwrap().is_idempotent(), "{}", method);
+    }
+    for method in ["POST", "PATCH", "CONNECT", "get"] {
+        assert!(!Request::new(method, "http://a/").unwrap().is_idempotent(), "{}", method);
     }
 }
