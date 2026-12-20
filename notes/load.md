@@ -113,6 +113,19 @@ The table gives each run's first round, but the second for the first O3 run, who
 The machine's speed changed by more than twice between runs, so only rates from the same round compare: in a dev build AES-128-GCM sealed 1.36 to 1.52 times as fast as ChaCha20-Poly1305 in each of the 15 rounds, and at O3 0.97 to 1.02 times in all but that first round, at 0.86.
 The issue's 1.7 and 44 MB/s came from the test harness, by a method that wasn't recorded; the dev rows before show the same ratio of about 25.
 
+## Hashing: kera-sha and RustCrypto's sha2
+
+Measured on 20 December 2026 for #24, on the same machine, under load from other builds.
+`bazel run //third_party/rustcrypto-sha2:bench` hashes 64 MiB with `kera-sha` and with the port of sha2's unrolled rounds, in a build like the test harnesses', and `bench_o3` does the same with `o3 = True`; each figure is the best of six rounds.
+
+| `o3 = True` | kera-sha | sha2's unrolled rounds |
+|---|---|---|
+| SHA-256 | 239 MiB/s | 287 MiB/s |
+| SHA-512 | 299 MiB/s | 422 MiB/s |
+
+So the port was 1.2 and 1.4 times as fast at O3.
+In the build like the test harnesses' it was about as fast as kera-sha for SHA-256 and 1.1 times as fast for SHA-512; only those ratios were written down, not the rates.
+
 ## Checking a certificate chain: kera-x509 and rustls-webpki
 
 Measured on 20 December 2026 for #25, on the same machine, shared with other builds: the load average was 20 to 40.

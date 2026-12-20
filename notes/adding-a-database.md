@@ -185,7 +185,7 @@ Say in the docs whether a batch that fails part way keeps the rows before the er
 - The URL is `scheme://user:password@host:port/database?option=value&…`, and `keratine_db::DbUrl::parse` takes it apart, with percent-decoding and IPv6 hosts in brackets.
   Oracle's would be `oracle://user:password@host:1521/service_name`.
 - Options are in snake_case, as the other drivers' are, and keep the names they already have where they mean the same: `statement_cache`, `fetch_size`, and TLS options in the database's own words where it has them (`sslmode` for PostgreSQL); an unknown option is ignored, and a bad value is an error.
-- TLS is off by default, as MySQL's is, and every mode that uses it checks the server's chain with `kera-x509` and, unless it is turned off, the host name; there is no mode that encrypts without checking (see "MySQL details" in `notes/decisions/drivers.md`).
+- TLS is off by default, as MySQL's is, and every mode that uses it checks the server's chain, as `kera-tls` does with rustls-webpki, and, unless it is turned off, the host name; there is no mode that encrypts without checking (see "MySQL details" in `notes/decisions/drivers.md`).
   `kera-tls` speaks TLS 1.3 only, which Oracle's TCPS supports from 23ai; Oracle's own network encryption (not TLS) would be a new piece of work.
 - The `Debug` of the options leaves out the password.
 - A password goes in clear only over TLS; a login that proves the password without sending it, as SCRAM does, is preferred, and one that is broken, as md5 is in PostgreSQL, is refused.

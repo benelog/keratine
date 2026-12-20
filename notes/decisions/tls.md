@@ -5,32 +5,31 @@ The primitives under these two crates are in `crypto.md`.
 
 ## `kera-x509`
 
-`kera-x509` reads a certificate's DER into what server authentication needs: names as their encoded bytes, validity as Unix seconds, the key (RSA, P-256 or P-384), basicConstraints, keyUsage, extKeyUsage and subjectAltName's dNSNames and iPAddresses.
-It knows RSA PKCS #1 v1.5 and RSASSA-PSS with SHA-256 or SHA-384, and ECDSA with SHA-256 or SHA-384 by a P-256 or P-384 key, since X.509's ECDSA identifiers name the hash and the curve is the key's; any other algorithm or key, such as P-521 or Ed25519, is read and then refused when a signature by it is checked, so a bundle's anchors with other keys are kept and do no harm.
-The DER reader is strict: one-byte tags, definite lengths in their shortest form, nothing left over, and a certificate of at most 64 KiB.
-The parser doesn't recurse; the path search recurses at most eight intermediates deep, takes at most 16 certificates from a server, and checks at most 64 signatures, so a server that sends many certificates with the same names can't make it slow.
+`kera-tls` no longer checks a chain, a host or a signature with `kera-x509`: rustls-webpki does, as "rustls-webpki in place of kera-x509" says.
+What `kera-tls` still takes from the crate is `TrustAnchors`, which reads a PEM bundle, the system's or a file's, and `TlsConfig::new` turns each of its certificates into an anchor of webpki's.
+#32 moves `TrustAnchors` into `kera-tls` and deletes the crate.
+Until then its own checker, `verify_server` and what it calls, is still in the crate, run by the crate's tests and by `kera-webpki-algs:bench`, which times it against webpki, and by nothing else.
 
-The search goes from the leaf through any intermediate whose subject is the issuer wanted, so the order the server sends and an extra or cross-signed certificate don't matter, and it stops at the first anchor whose subject matches and whose key verifies.
-Each certificate on the path has to be within its dates and have no critical extension that the crate doesn't read; each intermediate has to be a CA by basicConstraints, have keyCertSign if it has keyUsage, and allow the intermediates below it by its pathLenConstraint.
-An anchor is a name and a key, as RFC 5280 treats it: its dates and its own signature aren't checked, but one that says it isn't a CA signs nothing.
-A leaf that is itself an anchor, byte for byte, is trusted as it is, which is how a test or a private server pins one self-signed certificate.
+The bundle is read with the crate's own parser, so an anchor still has to pass it: one-byte tags, definite lengths in their shortest form, nothing left over, and a certificate of at most 64 KiB.
+A block that it can't read is skipped and counted, since a system bundle may hold some, and an anchor whose key it doesn't know, such as P-521 or Ed25519, is read and kept; `TlsConfig::new` then leaves out any that webpki can't read.
 
-Host names follow RFC 6125: a dNSName matches exactly, ignoring ASCII case and a trailing dot, or by a wildcard that is the whole leftmost label and stands for one label, with at least two labels after it.
-An IP address matches only an iPAddress, and the subject's common name is never used.
-Rejected: the common-name fallback, which RFC 6125 discourages and browsers dropped, and which would let `MySQL_Server_..._Certificate` look like a host name.
-Names are compared as bytes, not by RFC 5280's normalization, since issuers encode a child's issuer name by copying their own subject, and normalization brings Unicode case folding into the trusted path.
-Revocation (CRL and OCSP) was left out: it needs network fetches during a handshake, and a client that ignores a fetch that fails, as most do, gains little; nameConstraints and certificate policies were left out too, so an intermediate with critical nameConstraints is refused rather than half-checked.
+The rules of the check are webpki's now, and "What changes in kera-tls" lists what a server meets that it didn't.
+The crate's checker searched from the leaf through any intermediate whose subject was the issuer wanted, at most eight intermediates deep, over at most 16 certificates from a server and 64 signatures, and matched a host by RFC 6125 against subjectAltName alone.
+Rejected there: the common-name fallback, which RFC 6125 discourages and browsers dropped, and which would let `MySQL_Server_..._Certificate` look like a host name; and comparing names by RFC 5280's normalization and not as bytes, since issuers encode a child's issuer name by copying their own subject, and normalization brings Unicode case folding into the trusted path.
+
+Revocation (CRL and OCSP) is left out, as it was: it needs network fetches during a handshake, and a client that ignores a fetch that fails, as most do, gains little.
 
 Many public chains need a P-384 key: `github.com`, `example.com` and `www.rfc-editor.org` failed with "an issuer's key is of an unsupported kind", while `www.google.com`, whose chain is RSA up to a P-256 leaf, passed.
-So `kera-ecc` gained ECDSA P-384 verification (issue #9), and all four now pass the live check.
+So `kera-ecc` gained ECDSA P-384 verification (issue #9), which `kera-webpki-algs` now gives to webpki, and all four pass the live check.
 A P-384 signature still fits DER's short length form: its SEQUENCE holds at most 2 + 49 + 2 + 49 = 102 bytes, and DER forbids the long form below 128, so the reader stays as strict as for P-256 and refuses Wycheproof's long-form cases; only P-521 would need the long form.
 P-384 is tested against 60 cases of Wycheproof's `ecdsa_secp384r1_sha384_test.json`, up to three of each kind by result and flags and the cases about lengths in the long form, overflowing lengths, padded integers and non-minimal tags.
 All 504 of that file's cases passed once in a scratch program, which isn't kept, since the tests can't read the file.
 P-384 ECDH as a key-exchange group was left out: no server met so far asks for it, and a constant-time six-limb field would need its own reading of the disassembly.
 
-The tests use a small PKI made with OpenSSL 3.5 for them (an RSA root with a GeneralizedTime notAfter, a P-256 intermediate signed with RSA-PSS and a path length of 0, leaves signed with ECDSA SHA-256 and SHA-384), pasted in as PEM constants with the script in a comment, and RFC 8448's self-signed RSA certificate.
+The crate's tests use a small PKI made with OpenSSL 3.5 for them (an RSA root with a GeneralizedTime notAfter, a P-256 intermediate signed with RSA-PSS and a path length of 0, leaves signed with ECDSA SHA-256 and SHA-384), pasted in as PEM constants with the script in a comment, and RFC 8448's self-signed RSA certificate.
 A second PKI, made the same way, has a P-384 root and intermediate that sign with SHA-384, a P-256 leaf that the intermediate signs with SHA-384, a P-384 leaf that it signs with SHA-256, and a self-signed P-521 root whose key is read as unsupported.
 They cover the good chains and each refusal: expired and not yet valid, wrong host, a changed signature and a changed name, an intermediate that isn't a CA, an unknown algorithm (ECDSA with SHA-512), a path too long for pathLenConstraint, a missing intermediate or anchor, and every truncation of a certificate's DER.
+`kera-webpki-algs/chains` runs the same chains through webpki, with what each test expects in webpki's terms, so they stay when the crate goes.
 
 ## `kera-tls`
 
@@ -126,7 +125,7 @@ A panic aborts the process, and the dialect checks overflow, so the ported code 
 
 ### What changes in kera-tls
 
-`TlsConfig::new` still takes `kera_x509::TrustAnchors`, and turns each anchor into webpki's `TrustAnchor` once, which took 0.7 to 3 ms for the system's 112.
+`TlsConfig::new` still takes `kera_x509::TrustAnchors`, and turns each anchor into webpki's `TrustAnchor` once, when the configuration is made.
 The handshake parses the leaf with `EndEntityCert`, checks the chain with `verify_for_usage` for serverAuth at the configuration's time, the host with `verify_is_valid_for_subject_name`, and CertificateVerify with `EndEntityCert::verify_signature` and the algorithm of its scheme; a scheme whose key doesn't fit the leaf's, a curve or an RSA scheme with an ECDSA key, is illegal_parameter.
 `TlsError::Certificate` holds webpki's `Error`, mapped to the same alerts as before; `peer_certificates` gives `CertificateDer`s; `keratine-client` reports a bundle it can't read as `ClientError::Io`, since that is no TLS error.
 
@@ -141,7 +140,7 @@ What a server now meets that it didn't:
 
 Revocation stays out: webpki checks CRLs that the caller gives, and kera-tls gives none, for the reason "`kera-x509`" gives.
 
-Speed is the same: `bazel run //kera-webpki-algs:bench -- CHAIN_PEM HOST` checks www.google.com's chain, a P-256 leaf under an RSA-2048 intermediate under GTS Root R1's RSA-4096 key, against the system's bundle, and on a machine whose load average was 20 to 40 the best of six runs was 63 ms for kera-x509 and 72 ms for webpki, nearly all of it in `kera-rsa`'s two verifications.
+Speed is the same: on www.google.com's chain, a P-256 leaf under an RSA-2048 intermediate under GTS Root R1's RSA-4096 key, kera-x509 and webpki were within the machine's noise of each other, since nearly all of a check is `kera-rsa`'s two verifications, which both use; `notes/load.md` ("Checking a certificate chain: kera-x509 and rustls-webpki") has the runs.
 The live check passed against `www.google.com`, `github.com`, `example.com` and `www.rfc-editor.org`, and `keratine-client`'s against `example.com` and `www.google.com`.
 
 ### Whether kera-x509 goes
@@ -149,5 +148,5 @@ The live check passed against `www.google.com`, `github.com`, `example.com` and 
 It goes.
 Nothing checks a chain, a host or a signature with it any more, and webpki does all that it did, and nameConstraints, CRLs and the review that comes with rustls.
 What is left is `TrustAnchors`, which reads a PEM bundle for `kera-tls`'s configuration, and `X509Error`, its errors; `keratine-client`, `kera-otlp`, `keratine-mysql` and `keratine-postgres` name the type.
-Moving `TrustAnchors` into `kera-tls` over pki-types' PEM reader, and then deleting `kera-x509`, is the next step; it wasn't taken here because `keratine-mysql` and `keratine-postgres` were being rewritten for #27 at the same time.
+Moving `TrustAnchors` into `kera-tls` over pki-types' PEM reader, and then deleting `kera-x509`, is the next step, #32; it wasn't taken here because `keratine-mysql` and `keratine-postgres` were being rewritten for #27 at the same time.
 Its test chains already live on in `kera-webpki-algs/chains`, with what each test expects in webpki's terms.

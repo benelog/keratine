@@ -33,7 +33,14 @@ The u128 product, `core::ops::mul::impl-Mul-for-u128::mul`, does all three of it
 That holds for this compiler and these builds; another optimizer could change it, so the check has to be repeated when the compiler changes.
 A test of timing was left out, since on a shared machine it would fail at random or prove nothing.
 
-#### AES-GCM's speed
+ECDSA verification and the RSA signatures work on public values only, the key, the hash and the signature, so they branch freely.
+ECDSA reads uncompressed SEC1 points, checks that they lie on the curve, and reads DER signatures strictly: shortest lengths, positive minimal integers, nothing left over.
+P-256 and P-384 share one implementation over a field of `L` 64-bit limbs, by const generics: Montgomery arithmetic in `montgomery.rs`, and the Jacobian formulas and Shamir's trick in `ecdsa.rs`, with four limbs for P-256 and six for P-384, so that each curve adds only its constants and its key type.
+Rejected: a copy of the P-256 code with six limbs, which would have doubled the code that a reader checks for the same formulas.
+PKCS #1 v1.5 builds the one encoding a message has and compares it whole, so it refuses a DigestInfo without its NULL, which Wycheproof calls acceptable.
+PSS takes the salt as long as the hash, as TLS 1.3 requires.
+
+### AES-GCM's speed
 
 The first AES computed its S-box as x^254 in GF(2^8), eight bytes at a time, and GHASH multiplied bit by bit; in the test harness AES-128-GCM sealed about 1.7 MB a second against ChaCha20-Poly1305's 44, so `kera-tls` preferred ChaCha20.
 Now AES is bitsliced as BearSSL's `aes_ct64` is: four blocks spread over eight `u64`s so that word `i` holds bit `i` of every byte, the S-box as Boyar and Peralta's circuit of 113 XORs, ANDs and NOTs, and ShiftRows and MixColumns as shifts and rotations (`kera-aead/src/bitsliced.rs`).
@@ -53,13 +60,6 @@ Rejected:
 - The bitsliced rounds on `u64` alone: in a dev build they did about as well, 1.35 to 1.5 times ChaCha20-Poly1305, but at O3 only about 0.55 times, against even with the vectors.
 - Fixslicing (Adomnicai and Peyrin, 2020), which would drop ShiftRows from three rounds in four: about a tenth faster, for round keys and MixColumns in four variants that would need their own derivation and tests.
 - Tables, which leak through the cache.
-
-ECDSA verification and the RSA signatures work on public values only, the key, the hash and the signature, so they branch freely.
-ECDSA reads uncompressed SEC1 points, checks that they lie on the curve, and reads DER signatures strictly: shortest lengths, positive minimal integers, nothing left over.
-P-256 and P-384 share one implementation over a field of `L` 64-bit limbs, by const generics: Montgomery arithmetic in `montgomery.rs`, and the Jacobian formulas and Shamir's trick in `ecdsa.rs`, with four limbs for P-256 and six for P-384, so that each curve adds only its constants and its key type.
-Rejected: a copy of the P-256 code with six limbs, which would have doubled the code that a reader checks for the same formulas.
-PKCS #1 v1.5 builds the one encoding a message has and compares it whole, so it refuses a DigestInfo without its NULL, which Wycheproof calls acceptable.
-PSS takes the salt as long as the hash, as TLS 1.3 requires.
 
 ### Constant time and wiping
 
@@ -109,7 +109,7 @@ Each was compiled from its crates.io source with the compiler bootstrapped on 19
   sha2's other backends need `core::arch`, `asm!` and `cpufeatures`, which the dialect has none of.
   It is proved memory safe, passes the FIPS 180-4 vectors that kera-sha passes, and agrees with kera-sha at every length up to 300 bytes, whole and in pieces.
   `tools/constant-time.sh` lists it: the compression functions jump only on the count of blocks and index nothing, and the hashers jump only on lengths and bounds of constant indices.
-  `bench` hashes 64 MiB with each; on a machine under load, best of six, sha2's unrolled rounds were about as fast as kera-sha for SHA-256 and 1.1 times as fast for SHA-512 in a build like the test harness's, and 1.2 and 1.4 times as fast with `o3 = True` (287 against 239 MiB/s, and 422 against 299).
+  `bench` hashes 64 MiB with each: sha2's unrolled rounds were about as fast as kera-sha for SHA-256 and 1.1 times as fast for SHA-512 in a build like the test harness's, and 1.2 and 1.4 times as fast with `o3 = True`; `notes/load.md` ("Hashing: kera-sha and RustCrypto's sha2") has the rates.
   Rattle's dev build doesn't inline sha2's `#[inline(always)]` scheduled rounds, which stay a call each, and still kept pace.
   Keep kera-sha: the gain is in speed, which the hashes don't limit here, and kera-sha also wipes its state and buffer when they are dropped, which the port's hashers, Keratine's own, don't; its unrolled rounds are the thing to borrow if hashing ever shows in a profile.
 - **AES-GCM and ChaCha20-Poly1305 → kera-aead: blocked by `typenum`.**
