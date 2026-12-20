@@ -229,6 +229,9 @@ let id = db.insert("INSERT INTO todo (title) VALUES (?)", params!["write the man
 let titles = db.query_map("SELECT title FROM todo ORDER BY id", params![], |row| row.get::<String>("title"))?;
 ```
 
+`PoolConfig::default()` opens up to four connections for each processor, at least 10 and at most 64, which on up to 16 processors is at least the server's default count of workers, so that no handler waits for one; a program that sets its workers sets `max_connections` to match, as `example-todo` does.
+`notes/decisions/keratine-db.md` ("The pool's size, and its handoff (#66)") says why.
+
 The rest of the code is the same for every database:
 
 - Parameters are `?` everywhere; the PostgreSQL driver numbers them as `$1`, `$2`, … itself.

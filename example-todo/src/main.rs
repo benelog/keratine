@@ -112,13 +112,16 @@ fn read_settings() -> Result<Settings, String> {
 }
 
 /// The pool over the database that the URL names; a bare path is an SQLite file.
+///
+/// It has a connection for each worker, so that no handler waits for one, whatever `--workers` says (#66).
 fn open_database(settings: &Settings) -> Result<Database, DbError> {
     let drivers = Drivers::new().with(SqliteDriver).with(MySqlDriver).with(PostgresDriver).with(LibsqlDriver);
     let url = match scheme_of(&settings.db_url) {
         Some(_) => settings.db_url.clone(),
         None => format!("sqlite:{}", settings.db_url),
     };
-    drivers.open(&url, PoolConfig::default())
+    let workers = settings.workers.unwrap_or(ServerConfig::default().workers);
+    drivers.open(&url, PoolConfig { max_connections: workers, ..PoolConfig::default() })
 }
 
 /// Where to listen: HTTP on `--port`, and HTTPS on `--https-port` with `--cert` and `--key`, whose mistakes are

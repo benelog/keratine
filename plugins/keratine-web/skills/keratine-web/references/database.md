@@ -337,11 +337,11 @@ let db = drivers.open(&url, config)?;
 
 | Field | Default | Meaning |
 |---|---|---|
-| `max_connections` | 10 | The most connections the pool opens |
+| `max_connections` | 4 for each processor, from 10 to 64 | The most connections the pool opens |
 | `acquire_timeout` | 30 s | How long a caller waits for one before a `PoolTimeout` error |
 | `validation_interval` | 500 ms | A connection that came back less than this ago is handed out without asking whether it is alive |
 
-- Each worker that runs a handler uses at most one connection at a time unless the handler nests calls on `db` inside a transaction. With `ServerConfig::workers` at 32 and a pool of 10, the eleventh handler at once waits; size the two together.
+- Each worker that runs a handler uses at most one connection at a time unless the handler nests calls on `db` inside a transaction. The default pool has 4 connections for each processor, as the server has workers by default, so with both defaults no handler waits for one on up to 16 processors, where the pool's 64 stop; an application that sets `ServerConfig::workers` sets `max_connections` to the same count, as `PoolConfig { max_connections: workers, ..PoolConfig::default() }`.
 - `db.connection()?` borrows one connection for several statements outside a transaction, and gives it back when dropped.
 - `db.state()` tells `used`, `idle`, `max` and `waiting`, and `db.target()` what the pool is connected to (`system`, `namespace`, `host`, `port`), never the password.
 - A connection that fails with a connection error is closed and not returned to the pool.

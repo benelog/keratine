@@ -7,7 +7,7 @@ A new decision goes into the file of its subject, or into a new file listed here
 A file is meant to be read whole, so one that grows past about 300 lines is split, and a section that a later one overtakes is rewritten to say what holds now.
 
 - `decisions/drivers.md`, the database drivers: "SQLite through C, MySQL in Rattle", "MySQL details", "One URL picks the database", "Large results and batches", "PostgreSQL in Rattle", "libSQL over HTTP", "Named parameters", "Times in `example-todo`".
-- `decisions/keratine-db.md`, `keratine-db`: "keratine-db as a whole (#27)".
+- `decisions/keratine-db.md`, `keratine-db`: "keratine-db as a whole (#27)", "The pool's size, and its handoff (#66)".
 - `decisions/server.md`, the server: "The server", "Shards of workers, and how many (#59)", "Stopping on a signal, within a deadline (#56)", "Draining before stopping, for Kubernetes (#62)", "HTTPS: TLS from a crate beside the server (#39)".
 - `decisions/observers.md`, observers and OpenTelemetry: "Observers, and OpenTelemetry in a crate of its own".
 - `decisions/logging.md`, logging: "Logging: `kera-log`, a logger passed as a value", "Writing logs from a thread of their own (#58)".

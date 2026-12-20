@@ -13,9 +13,25 @@ pub struct PoolConfig {
     pub validation_interval: Duration,
 }
 
+/// The default connections for each processor, and the bounds of that default (#66).
+const CONNECTIONS_PER_CORE: usize = 4;
+const MIN_DEFAULT_CONNECTIONS: usize = 10;
+/// Under PostgreSQL's default `max_connections` of 100 and MySQL's of 151, with room for another client.
+const MAX_DEFAULT_CONNECTIONS: usize = 64;
+
+/// The default of `PoolConfig::max_connections`: four for each processor that the process may run on, as the server
+/// has workers by default, so that with both defaults no handler waits for a connection on up to 16 processors; at
+/// least 10, which it was before, and at most 64; 32 if Linux doesn't say.
+fn default_max_connections() -> usize {
+    match std::thread::available_parallelism() {
+        Ok(cores) => cores.get().saturating_mul(CONNECTIONS_PER_CORE).clamp(MIN_DEFAULT_CONNECTIONS, MAX_DEFAULT_CONNECTIONS),
+        Err(_) => 32,
+    }
+}
+
 impl Default for PoolConfig {
     fn default() -> PoolConfig {
-        PoolConfig { max_connections: 10, acquire_timeout: Duration::from_secs(30), validation_interval: Duration::from_millis(500) }
+        PoolConfig { max_connections: default_max_connections(), acquire_timeout: Duration::from_secs(30), validation_interval: Duration::from_millis(500) }
     }
 }
 

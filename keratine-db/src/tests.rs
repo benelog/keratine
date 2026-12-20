@@ -203,6 +203,86 @@ fn the_pool_reports_its_state() {
     assert_eq!(view.target(), &DbTarget::new("other_sql"));
 }
 
+/// A connection whose statements take a while, as a round trip to a server does, and that counts how many callers
+/// hold a connection at once: `held` is (now, most).
+struct Slow {
+    held: Arc<Mutex<(usize, usize)>>,
+}
+
+impl Connection for Slow {
+    fn execute(&mut self, _sql: &str, _params: &[Value]) -> Result<u64, DbError> {
+        {
+            let mut held = self.held.lock().unwrap();
+            held.0 += 1;
+            held.1 = held.1.max(held.0);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        self.held.lock().unwrap().0 -= 1;
+        Ok(1)
+    }
+
+    fn insert(&mut self, sql: &str, params: &[Value], _key: &str) -> Result<i64, DbError> {
+        self.execute(sql, params).map(|_| 1)
+    }
+
+    fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
+        self.execute(sql, params).map(|_| Vec::new())
+    }
+
+    fn execute_batch(&mut self, sql: &str) -> Result<(), DbError> {
+        self.execute(sql, &[]).map(|_| ())
+    }
+}
+
+struct SlowOpener {
+    held: Arc<Mutex<(usize, usize)>>,
+    opened: Arc<AtomicUsize>,
+}
+
+impl Connect for SlowOpener {
+    fn connect(&self) -> Result<Box<dyn Connection>, DbError> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(Slow { held: self.held.clone() }))
+    }
+}
+
+#[test]
+fn a_pool_of_n_serves_4n_callers_within_the_timeout() {
+    let held = Arc::new(Mutex::new((0, 0)));
+    let opened = Arc::new(AtomicUsize::new(0));
+    let config = PoolConfig { max_connections: 4, acquire_timeout: Duration::from_secs(10), ..PoolConfig::default() };
+    let db = Database::new(SlowOpener { held: held.clone(), opened: opened.clone() }, config);
+    let mut callers = Vec::new();
+    for _ in 0..16 {
+        let db = db.clone();
+        callers.push(std::thread::spawn(move || {
+            let mut done = 0;
+            for _ in 0..25 {
+                if db.execute("UPDATE", params![]).is_ok() {
+                    done += 1;
+                }
+            }
+            done
+        }));
+    }
+    let mut done = 0;
+    for caller in callers {
+        done += caller.join().unwrap();
+    }
+    // Every statement got a connection before `acquire_timeout`, every connection was out at once at some point, and
+    // the pool opened no more than its four.
+    assert_eq!(done, 16 * 25);
+    assert_eq!(held.lock().unwrap().1, 4);
+    assert_eq!(opened.load(Ordering::SeqCst), 4);
+    assert_eq!(db.state(), PoolState { used: 0, idle: 4, max: 4, waiting: 0 });
+}
+
+#[test]
+fn the_default_pool_follows_the_processors() {
+    let cores = std::thread::available_parallelism().map(|cores| cores.get()).unwrap_or(8);
+    assert_eq!(PoolConfig::default().max_connections, (4 * cores).clamp(10, 64));
+}
+
 #[test]
 fn insert_returns_the_generated_key() {
     let (db, log, _) = database(1);

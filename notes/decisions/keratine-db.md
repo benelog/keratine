@@ -182,3 +182,64 @@ A connection that dies inside the interval fails its statement with a `Connectio
 - **`NamedParams::expand` copies the values** into the list that a driver takes, at each call; a statement has a few, and the copy is small beside the statement.
 - **The pool never closes a connection for being idle or old.**
   A server that closes one first is found by the check, after the rest that made the server close it.
+
+## The pool's size, and its handoff (#66)
+
+`PoolConfig::max_connections` was 10 by default, which is HikariCP's default, while since #59 the server's default is four workers for each processor, 32 on 8 cores.
+#59 found 64 workers answering `/api/todos` up to a fifth fewer than 32 with that pool, and as many with a pool of 64 ("Shards of workers, and how many (#59)" in `server.md`).
+The question was whether the size was the cost, or the way a returned connection reaches a caller who waits.
+
+### What the pool's time goes to
+
+A scratch build, not kept, counted in the pool as #59 counted in the server, since `perf` isn't allowed on the machine: each lock of the pool's `Mutex` tried first with `try_lock`, how long each `acquire` that had to wait waited, how often a caller woken by `notify_one` found no connection and waited again, how long each connection was out, and how long a connection given back while a caller waited rested before someone took it.
+`notes/load.md` ("The pool's size, and its handoff (#66)") has the runs.
+
+- **On MySQL the size was the bound.**
+  With a pool of 10, 9.1 of the 10 connections were out on average, every connection given back found a caller waiting, and the rate was what Little's law gives, 10 connections over 340 µs each, about 29,000 a second, at 32 workers and at 64 alike.
+  The handoff cost a returned connection about 22 µs of rest before a caller took it, 0.65 of the 10 connections on average, so a perfect handoff could have won 7% at most.
+- **On SQLite it was neither.**
+  With a pool of 10, 5.5 connections were out on average and 4 rested, and pools of 16 and 32 ran at the same rate within the noise, since every query runs on the server's own processors.
+- **The pool's lock was not contended:** 2 to 6% of its locks found it taken, at every size.
+
+### The handoff stays as it was
+
+A connection given back goes on top of the stack of resting ones, `notify_one` wakes one caller that waits, and a caller that comes in the meantime takes the connection first, so a woken one finds none 25 to 50% of the time and waits again.
+That is unfair to the one that waited, and two remedies were tried in the scratch build:
+
+- **Handing the connection straight to the longest waiter,** in a queue that newcomers join behind, was rejected.
+  It made every `acquire` wait while anyone did, and a connection then rested until its one owner was scheduled: 116,080 requests a second against 152,847 with 32 workers on SQLite, and 28,617 against 73,614 with 64.
+  It is the lock convoy that a fair lock makes on a loaded machine.
+- **Yielding the processor four times before sleeping** was rejected.
+  On SQLite it won 5 to 7% and made a wait rarer but longer, up to 5 ms where it had been under 1, and the p99 a third to a half longer; on MySQL it changed nothing.
+
+What the waiting costs is the waiting itself, which the size removes.
+
+### Four connections for each processor, from 10 to 64
+
+`PoolConfig::default()` now opens up to four connections for each processor that the process may run on, at least 10 and at most 64; 32 if Linux doesn't say.
+With a pool of 32 and 32 workers on MySQL the rate was 36,200 a second against 28,900 with 10, and the p99 3.1 ms against 4.7 ms; with 16 it was 31,600.
+What was weighed:
+
+- **HikariCP's advice** is a pool of `cores × 2 + effective spindles`, counting the database's cores, since a database serves few queries at once well, and a larger pool only moves the queue into it.
+  The numbers bear out the second half: from 10 connections to 32 each query took 780 µs in place of 340.
+  But the rate still rose by a quarter, because what a connection waits for across a socket is the round trip as much as the server, and that wait is what the formula's spindles count; a server on another machine, with its own processors, has more room still.
+- **A fixed size** caps every server at that many round trips at once, whatever its workers and processors.
+- **Twice the processors,** HikariCP's formula with the app's processors for the database's, gave a third of the gain of four times on MySQL.
+- **A size for each driver** had nothing to win: SQLite ran the same with 10, 16 or 32, and a driver that must cap the pool already does, through `Connect::connection_limit`, as `sqlite::memory:` caps it at one.
+  What more connections cost on SQLite is memory, a page cache each of up to 2 MB by default, and the pool opens one only when a caller finds none free.
+- **Following the server's workers by asking the server** would make `keratine-db` know `keratine-core`, which `AGENTS.md` forbids, so the default computes the server's count from the processors, as the server does, and `example-todo`, which knows both, passes its workers.
+- **At most 64,** because PostgreSQL allows 100 connections by default and MySQL 151, across every client together, and a pool that opens one past the server's limit fails that request instead of waiting; 4 × 64 processors would be 256.
+  So past 16 processors the pool is smaller than the server's default workers, and the handlers beyond it wait.
+- **At least 10,** the old default, so no machine gets fewer than before; on one or two processors the server's default is 8 workers.
+
+### `example-todo` sizes the pool from its workers
+
+With 64 workers and a pool of 32, 9 to 14% of `acquire`s waited on MySQL, and 64 workers answered 32,900 a second against 36,200 for 32.
+So `example-todo` passes `max_connections` equal to its workers, `--workers` or the server's default.
+With that, 64 workers answered as many requests as 32 on MySQL within the noise, more in 9 rounds of 16 and 4% more on average, where with the pool of 10 they had answered more in 1 of 6; on SQLite they had already, before and after.
+
+### No URL option for the size
+
+A pool's size belongs to the program, in `PoolConfig`, as HikariCP's `maximumPoolSize` belongs to the `DataSource` and not to the JDBC URL.
+A URL's options are the driver's to read, and an SQLite URL has none, since `?` may be part of a file's name.
+A program that wants the size in its configuration reads it there, beside the URL.

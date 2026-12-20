@@ -388,3 +388,48 @@ So the fall came where the workers outnumbered the requests in hand, not where t
 
 The number of shards, with `KERATINE_SHARDS` read by a scratch build, not kept, at a load average of 21 to 69: at 64 workers, one shard answered `/health` at 91,476/s, two at 129,602/s, four at 194,219/s and eight at 222,632/s; at 128 workers, eight at 198,948/s and 205,641/s, sixteen at 221,367/s and thirty-two at 220,314/s.
 So one shard for each processor, the default, takes nearly all of the gain.
+
+## The pool's size, and its handoff (#66)
+
+Measured on 20 December 2026 on the same 8-core machine as #59, shared with other sessions' builds, with `example-todo` built by `bazel build //example-todo:todo`, `/api/todos` loaded as in "Workers past the core count, and shards (#59)": `keratine-core/bench:load` with `PATH 5 50 1`, three todos in a fresh SQLite file or in MySQL 8.4 in Docker on the loopback (a database of its own, the table dropped before each run), the request log on, and the HTTP/1.1 rate counted.
+
+How the pool's time went, with counters in a scratch build of `keratine-db`, not kept, whose pool's size came from an environment variable, from 20:33 to 20:41 at a load average of 12 to 54; each cell is three runs, taken in turn with the other sizes:
+
+| Pool of 10 | SQLite, 32 workers | SQLite, 64 workers | MySQL, 32 workers | MySQL, 64 workers |
+|---|---|---|---|---|
+| Rate | 167,557, 91,058 and 91,373/s | 160,538, 91,025 and 92,046/s | 28,113, 28,805 and 29,793/s | 28,244, 28,353 and 28,065/s |
+| `acquire`s that waited | 8 to 10% | 7 to 10% | 56% | 62% |
+| How long one waited, on average | 0.40 to 0.63 ms | 0.62 to 0.90 ms | 1.22 to 1.30 ms | 2.03 to 2.05 ms |
+| Woken callers that found no connection | 29% | 24% | 44% | 38% |
+| Connections out, on average | 5.5 to 5.7 | 5.1 to 5.4 | 9.1 | 9.0 |
+| How long one was out, on average | 37 to 70 µs | 39 to 66 µs | 325 to 340 µs | 340 to 342 µs |
+| Returns that found a caller waiting | 79% | 76 to 79% | 100% | 100% |
+| How long such a return rested before a caller took it | 25 to 44 µs | 33 to 51 µs | 21 to 22 µs | 26 µs |
+| Locks of the pool that found it taken | 5 to 6% | 5% | 3% | 3% |
+
+The rate at other sizes, in the same runs:
+
+| `GET /api/todos` | Pool of 10 | Pool of 16 | Pool of 32 |
+|---|---|---|---|
+| SQLite, 32 workers | 167,557, 91,058 and 91,373/s | 169,528, 96,856 and 95,226/s | 163,342, 99,908 and 95,515/s |
+| SQLite, 64 workers | 160,538, 91,025 and 92,046/s | 149,896, 99,315 and 94,984/s | 139,383, 95,729 and 95,002/s |
+| MySQL, 32 workers | 28,113, 28,805 and 29,793/s; p99 4.45 to 5.05 ms | 32,119, 30,883 and 31,682/s | 36,237, 36,313 and 36,045/s; p99 3.05 to 3.20 ms |
+| MySQL, 64 workers | 28,244, 28,353 and 28,065/s | 30,293, 31,163 and 30,795/s | 30,141, 34,516 and 34,083/s |
+
+With a pool of 32, a MySQL connection was out 780 µs on average, against 340 with 10, and 26 of the 32 were out; with 64 workers, 9 to 14% of `acquire`s still waited.
+Two handoffs were tried in the same build: a queue that gave each returned connection to the longest waiter ran SQLite at 116,080/s against 152,847/s with 32 workers and at 28,617/s against 73,614/s with 64, one run each at 20:26 and 20:27 at a load average of 21 to 47, with every `acquire` waiting; yielding the processor four times before sleeping ran SQLite at 176,649, 98,044 and 98,131/s with 32 workers and 160,816, 98,852 and 101,383/s with 64, with a p99 of 6.5 to 9.5 ms against 4.3 to 6.5 at 64, and MySQL at 28,782, 29,032 and 30,232/s and 28,143, 28,070 and 27,698/s.
+
+Before, at `a237a67`, with the pool of 10, and after, with `PoolConfig::default()` at 32 connections on these 8 processors and `example-todo` passing its workers as the pool's size, so 32 or 64; nothing else differed.
+Before and after took turns at each count, the order turned around each round, and 32 and 64 workers ran next to each other, from 20:50 to 21:08; the load average was 1.3 when the runs began and 37 to 84 for most of them, so a rate moved by half or more from run to run, and a cell gives the mean and median of its runs:
+
+| `GET /api/todos`, HTTP/1.1 | Before, 32 workers | Before, 64 workers | After, 32 workers | After, 64 workers |
+|---|---|---|---|---|
+| SQLite, 10 runs each | mean 88,922/s, median 87,395/s; p99 5.47 ms | mean 100,731/s, median 97,562/s; p99 6.39 ms | mean 88,765/s, median 94,768/s; p99 5.74 ms | mean 102,451/s, median 90,480/s; p99 6.72 ms |
+| MySQL, 6 runs before and 16 after | mean 24,534/s, median 18,536/s; p99 12.32 ms | mean 21,829/s, median 22,084/s; p99 13.20 ms | mean 36,614/s, median 33,669/s; p99 5.59 ms | mean 38,093/s, median 36,104/s; p99 7.43 ms |
+
+The p99 is the median of the runs'.
+Every one of the 47.4 million requests got a 200, HTTP/2's included, and no server logged an error.
+
+On MySQL every run after answered more than the run before it in the same round at the same count, 12 of 12, by 18 to 220%, and the median p99 fell from 12.3 to 5.6 ms at 32 workers and from 13.2 to 7.4 at 64.
+With the pool of 10, 64 workers answered more than 32 in 1 of 6 rounds; after, in 9 of 16, with a mean 4% higher and a median 7% higher, and a p99 a third longer, since all 50 requests in hand are in MySQL at once.
+On SQLite the pool was never the bound, and the change made no difference beyond the noise: before and after alike, 64 workers answered at least as many as 32, in 8 and 7 rounds of 10.
