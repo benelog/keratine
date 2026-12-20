@@ -259,6 +259,10 @@ These came from proving rustls-webpki, rustls-pki-types and untrusted as the dia
   Keep the static private, hold plain bytes in it, and hand out `&'static dyn Trait` from a function.
 - **A public associated constant of such a type fails in its own crate, even if nothing uses it.**
   webpki 0.104's `pub const SERVER_AUTH: Self = Self::required_if_present(EKU_SERVER_AUTH);`, whose value holds untrusted's `Input`, was refused at its definition with `no proof can be generated yet for a constant or a static with another crate's private field that holds a pointer, a cell, or a private or generic type with an invariant` and `prove the function as `verify_cert-impl-ExtendedKeyUsage-SERVER_AUTH-by_hand` in proofs/`; making it a `const fn server_auth()` ended it (#34).
+- **`Arc<dyn T>` works, but not through an alias whose parameter is `Sized`.**
+  rustls 0.23's `pub(crate) type Arc<T> = alloc::sync::Arc<T>` made every `Arc<dyn TimeProvider>` and the like fail with `this has no size, so it has to be behind a reference, or in a type such as `Box``, which #24 had taken for a lack of `Arc<dyn T>`; `pub(crate) use alloc::sync::Arc` in its place ended it (#38).
+- **A returned `impl Trait` captures every lifetime in scope, as in edition 2024, whatever `--edition` says.**
+  rustls' `fragment_payload(&self, …, payload: OutboundChunks<'a>) -> impl ExactSizeIterator<Item = OutboundPlainMessage<'a>>`, returned by a caller that promised `+ 'a` alone, was refused with `a lifetime may not live long enough`; `+ use<'a>` on the callee's return type ended it.
 - **A crate's tests can't take a crate that takes the crate.**
   `rattle_library` builds `NAME` with `NAME.tests`, so `test_deps` that lead back to it are `cycle in dependency graph`; put such tests in a crate of tests alone.
 - **A dependency renamed in `Cargo.toml` is a target of that name.**

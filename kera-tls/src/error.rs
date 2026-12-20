@@ -22,6 +22,7 @@ pub const INTERNAL_ERROR: u8 = 80;
 pub const USER_CANCELED: u8 = 90;
 pub const MISSING_EXTENSION: u8 = 109;
 pub const UNSUPPORTED_EXTENSION: u8 = 110;
+pub const NO_APPLICATION_PROTOCOL: u8 = 120;
 
 /// Why a connection failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,12 +31,14 @@ pub enum TlsError {
     Io(String),
     /// The peer sent this fatal alert.
     AlertReceived(u8),
-    /// The peer broke the protocol, or offered nothing that this client supports; the client sent `alert`.
+    /// The peer broke the protocol, or offered nothing that this side supports; this side sent `alert`.
     Protocol { alert: u8, reason: &'static str },
     /// webpki refused the server's certificate; the client sent the alert that `alert()` gives.
     Certificate(CertificateError),
     /// The connection was already closed, or failed before.
     Closed,
+    /// A server's connection was given data to send before its handshake was over; nothing was sent.
+    Handshaking,
 }
 
 impl TlsError {
@@ -51,10 +54,10 @@ impl TlsError {
         TlsError::Protocol { alert: INTERNAL_ERROR, reason }
     }
 
-    /// The alert that this client sends for the error, if it sends one.
+    /// The alert that this side sends for the error, if it sends one.
     pub fn alert(&self) -> Option<u8> {
         match self {
-            TlsError::Io(_) | TlsError::AlertReceived(_) | TlsError::Closed => None,
+            TlsError::Io(_) | TlsError::AlertReceived(_) | TlsError::Closed | TlsError::Handshaking => None,
             TlsError::Protocol { alert, .. } => Some(*alert),
             TlsError::Certificate(error) => Some(certificate_alert(error)),
         }
@@ -98,6 +101,7 @@ pub fn alert_name(alert: u8) -> &'static str {
         USER_CANCELED => "user_canceled",
         MISSING_EXTENSION => "missing_extension",
         UNSUPPORTED_EXTENSION => "unsupported_extension",
+        NO_APPLICATION_PROTOCOL => "no_application_protocol",
         _ => "an alert",
     }
 }
@@ -110,6 +114,7 @@ impl fmt::Display for TlsError {
             TlsError::Protocol { alert, reason } => write!(f, "TLS: {} (sent {})", reason, alert_name(*alert)),
             TlsError::Certificate(error) => write!(f, "TLS: the server's certificate: {}", error),
             TlsError::Closed => write!(f, "the TLS connection is closed"),
+            TlsError::Handshaking => write!(f, "the TLS handshake is not over"),
         }
     }
 }

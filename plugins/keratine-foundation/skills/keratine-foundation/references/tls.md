@@ -1,15 +1,15 @@
 # TLS and certificates
 
-This file covers `kera-tls`, a TLS 1.3 client with the trust anchors that it checks a server against, and `kera-webpki-algs`, the signature algorithms that the ported rustls-webpki checks certificates with.
+This file covers `kera-tls`, a TLS 1.3 client with the trust anchors that it checks a server against and a TLS 1.3 server, and `kera-webpki-algs`, the signature algorithms that the ported rustls-webpki checks certificates with.
 For HTTP over TLS, `keratine-client` already wraps all of this; take `kera-tls` alone for another protocol, such as a database's or SMTP's.
 
-Contents: [Labels](#labels) · [Connecting](#connecting) · [TlsConfig](#tlsconfig) · [TlsStream](#tlsstream) · [Trust anchors](#trust-anchors) · [Errors](#errors) · [What it speaks](#what-it-speaks) · [Checking a chain without a handshake](#checking-a-chain-without-a-handshake) · [Not rustls](#not-rustls)
+Contents: [Labels](#labels) · [Connecting](#connecting) · [TlsConfig](#tlsconfig) · [TlsStream](#tlsstream) · [Trust anchors](#trust-anchors) · [Serving](#serving) · [Errors](#errors) · [What it speaks](#what-it-speaks) · [Checking a chain without a handshake](#checking-a-chain-without-a-handshake) · [Not rustls](#not-rustls)
 
 ## Labels
 
 | To do | Add to `deps` | In code |
 |---|---|---|
-| Open a TLS connection | `@keratine//kera-tls:kera_tls` | `kera_tls` |
+| Open or serve a TLS connection | `@keratine//kera-tls:kera_tls` | `kera_tls` |
 | Name `CertificateDer` or webpki's `Error` in your own code | `@keratine//third_party/rustls-pki-types:pki_types`, `@keratine//third_party/rustls-webpki:webpki` | `pki_types`, `webpki` |
 | Check a certificate chain yourself | the two above and `@keratine//kera-webpki-algs:kera_webpki_algs` | `kera_webpki_algs` |
 
@@ -142,6 +142,48 @@ pinned.add(&certificate)?;                                   // one certificate,
 - An anchor's own dates and signature are not checked, as RFC 5280 treats anchors.
 - There is no bundle compiled into the binary, so a container image needs its `ca-certificates`.
 
+## Serving
+
+`ServerConfig` holds the certificate chain, the server's own first, and its P-256 key, read from PEM: the key may be PKCS #8 (`PRIVATE KEY`, from `openssl genpkey`) or SEC 1 (`EC PRIVATE KEY`, from `openssl ecparam -genkey`).
+It fails when it is made, with `ServerConfigError`, if the chain is empty, the key isn't P-256 or isn't the first certificate's, or the certificate's key usage forbids signatures, so check it at startup.
+
+```rust
+use std::sync::Arc;
+use kera_tls::{accept, NamedGroup, ServerConfig};
+
+let config = ServerConfig::from_pem(&std::fs::read("chain.pem")?, &std::fs::read("key.pem")?)
+    .and_then(|config| config.alpn_protocols(&[b"h2", b"http/1.1"]))   // the server's order; a Result
+    .map_err(|e| e.to_string())?;
+let config = Arc::new(config);                                       // shared by every connection
+
+let (socket, _) = listener.accept()?;
+socket.set_read_timeout(Some(Duration::from_secs(10)))?;             // accept blocks until the client's Finished
+let mut tls = accept(socket, &config).map_err(|e| e.to_string())?;
+tls.alpn_protocol();                                                 // Option<&[u8]>, the first of the server's that the client offered
+tls.server_name();                                                   // Option<&str>, the client's SNI, which chooses nothing
+// then read, write_all and close, as on a TlsStream
+```
+
+`ServerConfig::cipher_suites(&[..])` and `key_exchange_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])` set the server's order, and return the configuration; `alpn_protocols` returns a `Result`, since a name has to have 1 to 255 bytes.
+A client that offers ALPN protocols and none of the server's gets the alert no_application_protocol; a client that offers none, or a server with none, goes on with `alpn_protocol()` as `None`.
+
+`ServerConnection` is the same server with no stream, for a server that parks connections waiting for bytes: it never reads, writes or waits.
+
+```rust
+let mut connection = kera_tls::ServerConnection::new(&config)?;
+connection.received(&bytes_that_came)?;          // on Err, the alert is in the output: send it, then close
+socket.write_all(connection.output())?;           // or write what the socket takes, then output_sent(count)
+connection.output_sent(connection.output().len());
+if !connection.is_handshaking() {
+    let count = connection.read(&mut buffer);     // application data that has come; 0 if none
+    connection.write(b"response")?;               // sealed into the output; TlsError::Handshaking before the end
+}
+```
+
+`key_update(request_peer)` sends a KeyUpdate, `close()` puts close_notify into the output, and `received_close()` says the client sent its own.
+`ServerStream::read` returns `WouldBlock` from the stream without failing the connection, as `TlsStream::read` does.
+A deadline for a handshake that stalls, and a bound on how many handshakes run at once, are the caller's: each ClientHello costs a key exchange and an ECDSA signature.
+
 ## Errors
 
 `connect` and `close` return `TlsError`, and `read` and `write` wrap it in an `io::Error` whose text is the same message.
@@ -153,6 +195,7 @@ pinned.add(&certificate)?;                                   // one certificate,
 | `Protocol { alert, reason }` | The server broke the protocol or offered nothing in common; `alert` was sent. | `InvalidData` |
 | `Certificate(webpki::Error)` | webpki refused the certificate: expired, unknown issuer, wrong name and so on. | `InvalidData` |
 | `Closed` | The connection was already closed. | `NotConnected` |
+| `Handshaking` | A server's connection was given data to write before its handshake was over; nothing was sent. | `InvalidData` |
 
 `error.alert()` gives the alert that was sent, if one was, and `kera_tls::alert_name(code)` its name, such as `handshake_failure`.
 A server that speaks only TLS 1.2 fails with a `Protocol` error of `protocol_version`, or with the server's own alert; there is no fallback to offer.
@@ -160,13 +203,14 @@ A server that speaks only TLS 1.2 fails with a `Protocol` error of `protocol_ver
 
 ## What it speaks
 
-- TLS 1.3 only, as a client only.
+- TLS 1.3 only, as a client and as a server.
 - Key exchange by X25519, or P-256 if the server asks with a HelloRetryRequest, which costs one more round trip.
 - TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256 and TLS_AES_256_GCM_SHA384.
 - Server certificates with RSA keys of 2048 to 8192 bits, P-256 or P-384, signed with RSA PKCS #1 v1.5, RSASSA-PSS or ECDSA; the handshake itself is signed with ECDSA or RSASSA-PSS.
 - SNI, ALPN, KeyUpdate and alerts both ways.
 
-It does not do TLS 1.2 or older, session resumption or 0-RTT, client certificates (a server that asks gets an empty one, so mutual TLS fails), revocation by CRL or OCSP, Ed25519 or P-521 certificates, or the server side.
+It does not do TLS 1.2 or older, session resumption or 0-RTT, client certificates (a server that asks gets an empty one, so mutual TLS fails), revocation by CRL or OCSP, or Ed25519 or P-521 certificates.
+As a server it does no resumption or tickets, 0-RTT, client certificates, RSA or P-384 keys, several certificates by SNI, OCSP stapling or TLS 1.2.
 A server that needs one of these needs a proxy in front, or another client; say so, and don't work around it with `insecure_skip_verification`.
 
 Secrets are wiped when the handshake and the stream drop them, and the key exchange and record protection aim at constant time, which is tested by reading the machine code and not proved.
@@ -238,7 +282,10 @@ Code written from memory of rustls doesn't compile here.
 | `ServerName::try_from(host)` passed to the connection | the `&str` given to `TlsConfig::new` |
 | a config shared by every host | one `TlsConfig` for each server name |
 | `complete_io`, `read_tls`, `process_new_packets` | none: `connect` blocks through the handshake, and `read` and `write` block on the stream |
-| a server, `ServerConfig`, client certificates | not offered |
+| `ServerConfig::builder().with_single_cert(chain, key)` | `kera_tls::ServerConfig::from_pem(chain_pem, key_pem)?`, with a P-256 key |
+| `ServerConnection` with `read_tls`, `process_new_packets`, `write_tls` | `kera_tls::ServerConnection` with `received(bytes)`, `output()` and `output_sent(count)` |
+| `ServerConnection` over a stream, `StreamOwned` | `kera_tls::accept(stream, &config)`, `ServerStream<S>` |
+| client certificates, a `ResolvesServerCert` that picks by SNI | not offered |
 
 Keratine once had a `kera-x509` crate that held `TrustAnchors` and a chain checker of its own.
 It was deleted on 20 December 2026: the type is `kera_tls::TrustAnchors` now, and webpki is the only X.509 parser.

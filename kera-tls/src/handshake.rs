@@ -16,28 +16,28 @@ use crate::schedule::{derive_secret, finished_data, Hash, Schedule, Secret};
 use crate::config::Algorithms;
 use crate::TlsConfig;
 
-const CLIENT_HELLO: u8 = 1;
-const SERVER_HELLO: u8 = 2;
+pub(crate) const CLIENT_HELLO: u8 = 1;
+pub(crate) const SERVER_HELLO: u8 = 2;
 pub(crate) const NEW_SESSION_TICKET: u8 = 4;
-const ENCRYPTED_EXTENSIONS: u8 = 8;
-const CERTIFICATE: u8 = 11;
-const CERTIFICATE_REQUEST: u8 = 13;
-const CERTIFICATE_VERIFY: u8 = 15;
-const FINISHED: u8 = 20;
+pub(crate) const ENCRYPTED_EXTENSIONS: u8 = 8;
+pub(crate) const CERTIFICATE: u8 = 11;
+pub(crate) const CERTIFICATE_REQUEST: u8 = 13;
+pub(crate) const CERTIFICATE_VERIFY: u8 = 15;
+pub(crate) const FINISHED: u8 = 20;
 pub(crate) const KEY_UPDATE: u8 = 24;
-const MESSAGE_HASH: u8 = 254;
+pub(crate) const MESSAGE_HASH: u8 = 254;
 
-const SERVER_NAME: u16 = 0;
-const SUPPORTED_GROUPS: u16 = 10;
-const SIGNATURE_ALGORITHMS: u16 = 13;
-const ALPN: u16 = 16;
-const SUPPORTED_VERSIONS: u16 = 43;
-const COOKIE: u16 = 44;
-const KEY_SHARE: u16 = 51;
+pub(crate) const SERVER_NAME: u16 = 0;
+pub(crate) const SUPPORTED_GROUPS: u16 = 10;
+pub(crate) const SIGNATURE_ALGORITHMS: u16 = 13;
+pub(crate) const ALPN: u16 = 16;
+pub(crate) const SUPPORTED_VERSIONS: u16 = 43;
+pub(crate) const COOKIE: u16 = 44;
+pub(crate) const KEY_SHARE: u16 = 51;
 
-const X25519: u16 = 0x001d;
-const SECP256R1: u16 = 0x0017;
-const TLS13: u16 = 0x0304;
+pub(crate) const X25519: u16 = 0x001d;
+pub(crate) const SECP256R1: u16 = 0x0017;
+pub(crate) const TLS13: u16 = 0x0304;
 
 pub(crate) const ECDSA_SECP256R1_SHA256: u16 = 0x0403;
 pub(crate) const ECDSA_SECP384R1_SHA384: u16 = 0x0503;
@@ -61,7 +61,7 @@ const OFFERED_SCHEMES: [u16; 6] = [
 ];
 
 /// ServerHello.random of a HelloRetryRequest: SHA-256 of "HelloRetryRequest" (RFC 8446, 4.1.3).
-const RETRY_RANDOM: [u8; 32] = [
+pub(crate) const RETRY_RANDOM: [u8; 32] = [
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16,
     0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
 ];
@@ -80,7 +80,7 @@ pub(crate) struct ClientSecrets {
     pub(crate) hellos: Vec<Vec<u8>>,
 }
 
-fn random_bytes(out: &mut [u8]) -> Result<(), TlsError> {
+pub(crate) fn random_bytes(out: &mut [u8]) -> Result<(), TlsError> {
     let mut source = File::open("/dev/urandom").map_err(|_| TlsError::internal("cannot open /dev/urandom"))?;
     source.read_exact(out).map_err(|_| TlsError::internal("cannot read /dev/urandom"))
 }
@@ -231,7 +231,7 @@ fn bad_share(_error: kera_ecc::EccError) -> TlsError {
 }
 
 /// A message's type and body, with the four-byte header checked.
-fn body_of<'m>(message: &'m [u8], expected: u8, name: &'static str) -> Result<&'m [u8], TlsError> {
+pub(crate) fn body_of<'m>(message: &'m [u8], expected: u8, name: &'static str) -> Result<&'m [u8], TlsError> {
     if message.len() < 4 || message[0] != expected {
         return Err(TlsError::protocol(UNEXPECTED_MESSAGE, name));
     }
@@ -452,10 +452,10 @@ impl<'a> Client<'a> {
         if records.has_partial_handshake() {
             return Err(TlsError::protocol(UNEXPECTED_MESSAGE, "a handshake message spans the change of keys"));
         }
-        records.read = Some(Protection::new(hello.suite, schedule.server_handshake.bytes())?);
+        records.layer.read = Some(Protection::new(hello.suite, schedule.server_handshake.bytes())?);
         // From here the client's records, an alert or its Finished, are under its handshake key; ChangeCipherSpec
         // alone goes unprotected.
-        records.write = Some(Protection::new(hello.suite, schedule.client_handshake.bytes())?);
+        records.layer.write = Some(Protection::new(hello.suite, schedule.client_handshake.bytes())?);
         Ok(schedule)
     }
 
@@ -553,7 +553,7 @@ impl<'a> Client<'a> {
         let hello_to_server_finished = self.transcript_hash();
         let client_secret = Secret::new(derive_secret(self.hash, master.bytes(), b"c ap traffic", &hello_to_server_finished)?);
         let server_secret = Secret::new(derive_secret(self.hash, master.bytes(), b"s ap traffic", &hello_to_server_finished)?);
-        records.read = Some(Protection::new(suite, server_secret.bytes())?);
+        records.layer.read = Some(Protection::new(suite, server_secret.bytes())?);
 
         self.send_change_cipher_spec(records)?;
         let mut flight = Vec::new();
@@ -571,7 +571,7 @@ impl<'a> Client<'a> {
         self.transcript.extend_from_slice(&finished);
         flight.extend_from_slice(&finished);
         records.write_records(HANDSHAKE, &flight)?;
-        records.write = Some(Protection::new(suite, client_secret.bytes())?);
+        records.layer.write = Some(Protection::new(suite, client_secret.bytes())?);
         let alpn_protocol = self.alpn_protocol.take();
         Ok(Established { suite, client_secret, server_secret, certificates, alpn_protocol })
     }

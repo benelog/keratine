@@ -5,7 +5,7 @@ use kera_aead::{Aes128Gcm, Aes256Gcm, ChaCha20Poly1305};
 use crate::error::{TlsError, BAD_RECORD_MAC};
 use crate::schedule::{expand_label, Hash, Secret};
 
-/// The TLS 1.3 cipher suites that this client offers.
+/// The TLS 1.3 cipher suites that this crate's client offers and its server chooses from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CipherSuite {
     /// TLS_AES_128_GCM_SHA256, 0x1301, the one that RFC 8446 makes mandatory.
@@ -101,8 +101,10 @@ impl Protection {
         Ok(Protection { aead, iv, sequence: 0 })
     }
 
-    /// The per-record nonce: the IV XOR the sequence number, big-endian in its last eight bytes.
-    fn next_nonce(&mut self) -> Result<[u8; 12], TlsError> {
+    /// The nonce of the next record: the IV XOR the sequence number, big-endian in its last eight bytes. The number
+    /// goes up only once the record is sealed or opened, so that a record that fails to open, which a server skips
+    /// while it skips early data, leaves it as it was.
+    fn nonce(&self) -> Result<[u8; 12], TlsError> {
         if self.sequence == u64::MAX {
             return Err(TlsError::internal("the record sequence number would wrap"));
         }
@@ -111,7 +113,6 @@ impl Protection {
         for i in 0..8 {
             nonce[4 + i] ^= sequence[i];
         }
-        self.sequence += 1;
         Ok(nonce)
     }
 
@@ -122,13 +123,14 @@ impl Protection {
         inner.push(content_type);
         let length = inner.len() + kera_aead::TAG_LENGTH;
         let header = [23u8, 0x03, 0x03, (length >> 8) as u8, length as u8];
-        let nonce = self.next_nonce()?;
+        let nonce = self.nonce()?;
         let sealed = match &self.aead {
             Aead::Aes128(key) => key.seal(&nonce, &header, &inner),
             Aead::Aes256(key) => key.seal(&nonce, &header, &inner),
             Aead::ChaCha(key) => key.seal(&nonce, &header, &inner),
         };
         let sealed = sealed.map_err(|_| TlsError::internal("a record is too long to seal"))?;
+        self.sequence += 1;
         let mut record = Vec::with_capacity(5 + sealed.len());
         record.extend_from_slice(&header);
         record.extend_from_slice(&sealed);
@@ -138,13 +140,14 @@ impl Protection {
     /// Opens a record's body under its header, and gives the real content type and the content, with the padding
     /// removed.
     pub(crate) fn open(&mut self, header: &[u8], body: &[u8]) -> Result<(u8, Vec<u8>), TlsError> {
-        let nonce = self.next_nonce()?;
+        let nonce = self.nonce()?;
         let opened = match &self.aead {
             Aead::Aes128(key) => key.open(&nonce, header, body),
             Aead::Aes256(key) => key.open(&nonce, header, body),
             Aead::ChaCha(key) => key.open(&nonce, header, body),
         };
         let mut inner = opened.map_err(|_| TlsError::protocol(BAD_RECORD_MAC, "a record failed authentication"))?;
+        self.sequence += 1;
         if inner.len() > MAX_PLAINTEXT + 1 {
             return Err(TlsError::protocol(crate::error::RECORD_OVERFLOW, "a record's plaintext is too long"));
         }

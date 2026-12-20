@@ -28,7 +28,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 * **Traced with OpenTelemetry, if asked.**
   `keratine-otel` turns each request and each SQL statement into OpenTelemetry spans and sends them over OTLP/HTTP, so any collector, or [Spider Sense](https://spider-sense.benelog.net) on a developer's machine, shows what was slow and which request ran which queries.
 * **Standalone pieces.**
-  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH, ECDSA P-256 and P-384 verification and ECDSA P-256 signing (`kera-ecc`), signature algorithms for rustls-webpki (`kera-webpki-algs`), a TLS 1.3 client (`kera-tls`), HPACK for HTTP/2 (`kera-hpack`), HTTP/2's frames, streams and flow control without I/O (`kera-h2`), a wipe for secrets (`kera-wipe`), gzip compression (`kera-gzip`) and templates compiled to Rust (`kera-template`) depend on nothing but std, each other and the crates ported under `third_party/`, so any Rattle program can take them alone.
+  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH, ECDSA P-256 and P-384 verification and ECDSA P-256 signing (`kera-ecc`), signature algorithms for rustls-webpki (`kera-webpki-algs`), a TLS 1.3 client and server (`kera-tls`), HPACK for HTTP/2 (`kera-hpack`), HTTP/2's frames, streams and flow control without I/O (`kera-h2`), a wipe for secrets (`kera-wipe`), gzip compression (`kera-gzip`) and templates compiled to Rust (`kera-template`) depend on nothing but std, each other and the crates ported under `third_party/`, so any Rattle program can take them alone.
 * **Skills for coding agents.**
   Two Agent Skills, for the framework and for the standalone crates, install into Claude Code and Codex from this repository as a plugin marketplace ("AI coding agents" below).
 
@@ -51,7 +51,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `kera-aead` | `kera_aead` | AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 |
 | `kera-ecc` | `kera_ecc` | X25519 and P-256 ECDH key exchange, ECDSA P-256 and P-384 signature verification, and ECDSA P-256 signing with SHA-256 and RFC 6979's nonces, with its private key read from PKCS #8 or SEC 1 |
 | `kera-webpki-algs` | `kera_webpki_algs` | ECDSA P-256 and P-384, RSA PKCS #1 v1.5 and RSASSA-PSS over `kera-ecc` and `kera-rsa`, as rustls-webpki's signature algorithms |
-| `kera-tls` | `kera_tls` | A TLS 1.3 client over any `Read + Write`, whose server certificates rustls-webpki 0.104.0-alpha.9 checks against the trust anchors of a PEM bundle, KeyUsage included |
+| `kera-tls` | `kera_tls` | A TLS 1.3 client over any `Read + Write`, whose server certificates rustls-webpki 0.104.0-alpha.9 checks against the trust anchors of a PEM bundle, KeyUsage included, and a TLS 1.3 server with ALPN and a P-256 certificate, as a state machine fed bytes (`ServerConnection`) or over a stream (`accept`) |
 | `kera-otlp` | `kera_otlp` | OpenTelemetry spans, W3C trace context, and an exporter over OTLP/HTTP in JSON |
 | `kera-hpack` | `kera_hpack` | HPACK, HTTP/2's header compression: a decoder with a proved reader of what a peer sends, and an encoder |
 | `kera-h2` | `kera_h2` | HTTP/2 for a client, without I/O: a proved frame parser, the stream states, flow control both ways, and limits against floods |
@@ -124,7 +124,7 @@ The first build proves Rattle's standard library and the crates it uses, which t
 | Databases, and the MySQL and PostgreSQL drivers | `@keratine//keratine-db:keratine_db`, `@keratine//keratine-mysql:keratine_mysql`, `@keratine//keratine-postgres:keratine_postgres` |
 | The SQLite driver | `@keratine//keratine-sqlite:keratine_sqlite`, and see below |
 | JSON, hashes, RSA, ciphers or X25519 and P-256 alone | `@keratine//kera-json:kera_json`, `@keratine//kera-sha:kera_sha`, `@keratine//kera-rsa:kera_rsa`, `@keratine//kera-aead:kera_aead`, `@keratine//kera-ecc:kera_ecc` |
-| A TLS 1.3 client | `@keratine//kera-tls:kera_tls` |
+| A TLS 1.3 client or server | `@keratine//kera-tls:kera_tls` |
 | HTTP/2's protocol, or HPACK, alone | `@keratine//kera-h2:kera_h2`, `@keratine//kera-hpack:kera_hpack` |
 | Tracing with OpenTelemetry | `@keratine//keratine-otel:keratine_otel`, `@keratine//kera-otlp:kera_otlp` |
 | Templates | `@keratine//kera-template:kera_template`, and see "Templates" below |
@@ -383,7 +383,7 @@ Rattle and Keratine are newer than what a coding agent was trained on, so an age
 | Plugin | For | What its skill covers |
 |---|---|---|
 | `keratine-web` | A web application or an API on Keratine | The Bazel setup, routes, handlers, filters and errors, the database layer and its drivers, the test client, the HTTP client, tracing and logging |
-| `keratine-foundation` | A Rattle program that takes only the `kera-*` crates | JSON, logging, templates, hashes and HMAC, AEAD ciphers, X25519 and P-256, RSA, the TLS 1.3 client, and OpenTelemetry over OTLP/HTTP |
+| `keratine-foundation` | A Rattle program that takes only the `kera-*` crates | JSON, logging, templates, hashes and HMAC, AEAD ciphers, X25519 and P-256, RSA, the TLS 1.3 client and server, and OpenTelemetry over OTLP/HTTP |
 
 Claude Code installs one with two commands inside a session:
 
@@ -440,7 +440,7 @@ Every crate builds, and every test passes, with the compiler bootstrapped from R
 | `kera-json`, `kera-log`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-webpki-algs`, `kera-tls`, `kera-wipe`, `kera-gzip`, `kera-otlp`, `kera-hpack`, `kera-h2`, `kera-template` and its compiler, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-sqlite`, `keratine-otel`, `keratine-test` | Proved memory safe, every module, with their tests |
 | `third_party/rustcrypto-sha2` and `third_party/cfg-if`, RustCrypto's SHA-2 compression ported to weigh against `kera-sha` (#24), which nothing else uses | Proved memory safe, with their tests |
 | `third_party/rustls-webpki` 0.104.0-alpha.9 (#34), `third_party/rustls-pki-types` 1.16.0 and `third_party/untrusted` 0.9.0, ported for `kera-tls` (#25), and the shims `third_party/zeroize` and `third_party/base64` | Proved memory safe, with their tests; pki-types' one unsafe call, whose `requires` its `proofs/` proves |
-| `keratine-mysql`'s, `keratine-postgres`'s, `kera-tls`'s and `keratine-client`'s `live_check` | Executables with an unconditional verdict |
+| `keratine-mysql`'s, `keratine-postgres`'s, `kera-tls`'s and `keratine-client`'s `live_check`, and `kera-tls`'s `live_server` | Executables with an unconditional verdict |
 | `example-todo`, and `keratine-sqlite`'s tests | An executable with a verdict that assumes `keratine_sqlite`'s C functions as axioms |
 
 No module is left out of a proof with `unproved`.
@@ -467,6 +467,7 @@ The MySQL driver passes its live check against MySQL 8.4, with both of `caching_
 The PostgreSQL driver passes its live check against PostgreSQL 17, with SCRAM-SHA-256, streamed and fetched results, and batches pipelined and rewritten; `keratine-postgres/README.md` lists the runs.
 Both live checks also run nested transactions, isolation levels and read-only transactions against their servers, and `keratine-sqlite`'s tests do on SQLite.
 `kera-tls` replays RFC 8448's 1-RTT and HelloRetryRequest traces byte for byte, and its live check fetches `https://www.google.com/` with each of its three suites.
+Its server answers RFC 8448's ClientHello with the trace's ServerHello and handshake keys, serves its own client over each suite and both groups, and serves `curl --tlsv1.3` and `openssl s_client -tls1_3`, which reports the ALPN protocol that it chose.
 Its live check also passes against `github.com`, `example.com` and `www.rfc-editor.org`, whose chains need P-384 keys.
 `keratine-client`'s live check (`bazel run //keratine-client:live_check`) fetches `http://example.com/` and `https://www.google.com/`, and pages framed by `Content-Length` over both, each twice, the second time over the connection that the first one kept.
 `https://www.google.com/`, `https://github.com/` and `https://example.com/` choose HTTP/2, and four fetches at once from four threads share the origin's one connection.

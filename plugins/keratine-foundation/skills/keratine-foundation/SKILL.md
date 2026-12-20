@@ -4,7 +4,7 @@ description: >-
   Reference for the standalone kera-* crates of the Keratine repository, the foundation libraries that any Rattle
   program can take without the web framework: kera-json, kera-log, kera-template (templates compiled at build time),
   kera-sha (SHA-2, HMAC, HKDF, PBKDF2), kera-aead (AES-GCM, ChaCha20-Poly1305), kera-ecc (X25519, P-256, ECDSA),
-  kera-rsa, kera-wipe, kera-tls (a TLS 1.3 client), kera-webpki-algs, kera-otlp (OpenTelemetry over OTLP/HTTP)
+  kera-rsa, kera-wipe, kera-tls (a TLS 1.3 client and server), kera-webpki-algs, kera-otlp (OpenTelemetry over OTLP/HTTP)
   kera-hpack (HPACK, HTTP/2's header compression), kera-h2 (HTTP/2's frames, streams and flow control) and kera-gzip
   (gzip compression, with no decompression).
   Their names are their own and newer than your training data, so code written from memory of serde_json, the log
@@ -42,6 +42,7 @@ Before relying on a function that this skill does not show, find it there with `
 | RSA public keys, OAEP encryption, PSS and PKCS #1 v1.5 verification, base64 | `kera_rsa` | `@keratine//kera-rsa:kera_rsa` | [references/crypto.md](references/crypto.md) |
 | Overwrite a secret with zeros | `kera_wipe` | `@keratine//kera-wipe:kera_wipe` | [references/crypto.md](references/crypto.md) |
 | Open a TLS 1.3 connection as a client | `kera_tls` | `@keratine//kera-tls:kera_tls` | [references/tls.md](references/tls.md) |
+| Serve TLS 1.3 with a P-256 certificate and ALPN | `kera_tls` | `@keratine//kera-tls:kera_tls` | [references/tls.md](references/tls.md) |
 | Check a certificate chain without a handshake | `webpki`, `kera_webpki_algs` | see the file | [references/tls.md](references/tls.md) |
 | Send spans, metrics and log records over OTLP/HTTP | `kera_otlp` | `@keratine//kera-otlp:kera_otlp` | [references/otlp.md](references/otlp.md) |
 | Encode and decode HTTP/2 header blocks (HPACK) | `kera_hpack` | `@keratine//kera-hpack:kera_hpack` | [references/hpack.md](references/hpack.md) |
@@ -143,6 +144,9 @@ use std::sync::Arc;
 let anchors = Arc::new(kera_tls::TrustAnchors::system()?);
 let config = kera_tls::TlsConfig::new(host, anchors).alpn_protocols(&[b"http/1.1"]);
 let mut tls = kera_tls::connect(std::net::TcpStream::connect((host, 443))?, &config)?;
+// and a TLS 1.3 server, over a stream or fed bytes by kera_tls::ServerConnection.
+let server = Arc::new(kera_tls::ServerConfig::from_pem(&chain_pem, &key_pem)?.alpn_protocols(&[b"http/1.1"])?);
+let mut served = kera_tls::accept(socket, &server)?;
 
 // kera_gzip: compression only, and nothing in it fails.
 let packed: Vec<u8> = kera_gzip::gzip(body);           // one gzip member, the same bytes for the same input

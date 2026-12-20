@@ -37,6 +37,7 @@ They cover the good chains and each refusal: expired and not yet valid, wrong ho
 ## `kera-tls`
 
 `kera-tls` is a TLS 1.3 client over any `Read + Write`: `connect(stream, &config)` runs the handshake and gives a `TlsStream`, which reads and writes application data.
+It is a server too since #38, as "The server's side (#38)" below says; what follows here is the client's.
 It offers TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256 and TLS_AES_256_GCM_SHA384, in that order, since RFC 8446 makes the first mandatory and `kera-aead` seals it at least as fast as ChaCha20 ("AES-GCM's speed" in `crypto.md`); the groups X25519 and secp256r1, with a share for X25519 only; and the signature schemes ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, rsa_pss_rsae_sha256 and rsa_pss_rsae_sha384, plus rsa_pkcs1_sha256 and rsa_pkcs1_sha384, which RFC 8446 lets a client list for certificates and which CertificateVerify may not use.
 A TLS 1.3 ECDSA scheme names the curve as well as the hash, so a CertificateVerify whose scheme's curve isn't the leaf key's is refused with illegal_parameter, even where the signature would verify as X.509's ECDSA does.
 It sends server_name for a DNS name and never for an address, and uses middlebox compatibility mode: a random 32-byte session id and a ChangeCipherSpec before its second flight.
@@ -69,7 +70,8 @@ Before, any error failed the stream for good, so a reader could not take only wh
 Any other error still fails the stream, and so does a `WouldBlock` in the handshake or in a write, where a record can't be taken back.
 A test replays RFC 8448's trace with `WouldBlock` in the middle of the NewSessionTicket, after it, and in the middle of the data record, and reads the data whole.
 
-Rejected, for the first version: TLS 1.2 and older, whose CBC suites and RSA key exchange are the parts that broke; session resumption and 0-RTT, whose early data can be replayed and which a pooled connection gains little from; client certificates, so a CertificateRequest gets an empty Certificate; record padding on send; and server-side TLS, which a reverse proxy does better for now.
+Rejected, for the first version: TLS 1.2 and older, whose CBC suites and RSA key exchange are the parts that broke; session resumption and 0-RTT, whose early data can be replayed and which a pooled connection gains little from; client certificates, so a CertificateRequest gets an empty Certificate; and record padding on send.
+Server-side TLS was rejected here too, as what a reverse proxy did better; a browser speaks HTTP/2 only over TLS, so a server without a proxy needed it, and #38 added it.
 `TlsConfig::insecure_skip_verification` turns off the chain and host checks, but CertificateVerify is still checked against the leaf's key; it exists for tests.
 
 Secrets are the X25519 and P-256 scalars, the key schedule's secrets and the traffic keys.
@@ -83,6 +85,82 @@ Section 5, the HelloRetryRequest to P-256, is replayed whole in the same way.
 Hand-made servers cover the rest: a changed record, a wrong Finished, a forged CertificateVerify, an untrusted, expired or misnamed certificate, a server without TLS 1.3, a retry for a group not offered, a retry with only a cookie, an oversized record, an alert from the server, and messages split across records after a ChangeCipherSpec; each checks the alert that the client sends.
 A CertificateVerify by a P-384 leaf, signed with OpenSSL, is accepted under ecdsa_secp384r1_sha384 and refused under ecdsa_secp256r1_sha256.
 `bazel run //kera-tls:live_check -- www.google.com 443` fetches a page with the system's bundle, and so do runs that offer each suite alone, and runs against `github.com`, `example.com` and `www.rfc-editor.org`, whose chains need P-384.
+
+## The server's side (#38)
+
+`kera-tls` answers a TLS 1.3 handshake as well as making one.
+`ServerConnection` is the server's side of one connection as a state machine that holds no stream: `received(bytes)` takes what arrived, in pieces of any size, and handles every record that they make whole; `output()` and `output_sent(count)`, or `take_output()`, give what to send; `read` and `write` move application data once `is_handshaking()` is false.
+`keratine-core`'s server parks a connection that waits for bytes and gives its thread away (#39), so nothing in the state machine reads or writes, and nothing in it waits.
+`accept(stream, &config)` wraps it over a stream that blocks, as `connect` does for the client, and gives a `ServerStream`, whose `read` keeps a connection usable after a `WouldBlock`, as `TlsStream`'s does since #45, and whose `is_mid_record` says whether part of a record waits.
+`record.rs` is split for it: `RecordLayer` frames, protects and reassembles with no stream under it, and `Records` puts it over a stream for the client and `accept`, so both sides share one record layer, one key schedule and one record protection.
+The client was not reshaped into a state machine of its own, which the issue left to the work: nothing needs it yet, and #45's `WouldBlock` lets a reader of the client take only what has come.
+
+**Ours, not a port of rustls.**
+"rustls → kera-tls: not yet" in `crypto.md` stopped the port at `Arc<dyn Trait>` and named server-side TLS as the reason to try again, so on 20 December 2026 rustls 0.23.49 was compiled again with the compiler bootstrapped on 19 December, unproved, with the shims that #24 used and rustls-webpki 0.103.17, which 0.23 needs.
+The dialect has `Arc<dyn T>` now: a small program that keeps an `Arc<dyn Trait>` in a struct and calls it from another thread compiled and ran.
+What stopped rustls was its own alias, `pub(crate) type Arc<T> = alloc::sync::Arc<T>`, whose parameter is `Sized`; with `pub(crate) use alloc::sync::Arc` in its place, and one `+ use<'a>` on a returned `impl Iterator`, the next run stopped at 23 errors of the dialect, 12 of them `a type parameter can't be str, a slice or a dyn`, from `subtle`'s `ConstantTimeEq` on slices and from `Borrow<[u8]>` lookups, and the rest from `Deref` on pointers, `AsRef` taken as a path, and `type_name`.
+Those look fixable, but they are the first pass of a crate of about 50,000 lines, and behind them are a `CryptoProvider` over the `kera-*` crates to write, rustls-webpki 0.103 beside the 0.104 that #34 took for the keyCertSign check (or rustls 0.24, which is still a development release), a memory-safety proof of the whole port, and a key schedule and record protection to read again in machine code.
+Our server is about 1,250 lines on the client's record layer, key schedule and protection, which are tested against RFC 8448 and whose machine code has been read, so it was taken.
+What a port would bring is what is left out below, resumption, client certificates and TLS 1.2 above all, and review that ours never had; when those are wanted, the port is the thing to weigh again, starting from the errors above.
+
+**The ClientHello** (RFC 8446, 4.1.2) has to offer TLS 1.3 in supported_versions, or the answer is protocol_version.
+The suite is the first of `ServerConfig::cipher_suites`, in the server's order, that the client offers, by default AES-128-GCM, ChaCha20-Poly1305 and AES-256-GCM, as the client's; none in common is handshake_failure.
+signature_algorithms has to hold ecdsa_secp256r1_sha256, since the server signs with a P-256 key alone, or the answer is handshake_failure; a ClientHello without signature_algorithms, supported_groups or key_share is missing_extension, as RFC 8446 (9.2) has it for a handshake without a PSK.
+The group is the first of `ServerConfig::key_exchange_groups`, X25519 then secp256r1 by default, that the client sent a share in; if it sent none in them, a HelloRetryRequest asks for the first of them that it supports, once, and with none in common the answer is handshake_failure.
+The second ClientHello has to be the first but for its key share, which has to be one, in the group asked for, and for the extensions that RFC 8446 lets change (early_data, cookie, pre_shared_key and padding); anything else is illegal_parameter.
+server_name's host name is kept for the caller, `ServerConnection::server_name`, and chooses nothing: there is one certificate.
+Compression other than null alone, an extension twice, pre_shared_key not last, and two shares in one group are illegal_parameter, and malformed fields decode_error.
+A client in middlebox compatibility mode, which a session id shows, gets a ChangeCipherSpec after the server's first handshake message, and may send its own until its Finished; one before the ClientHello or after the Finished is unexpected_message.
+
+**ALPN** (RFC 7301): `ServerConfig::alpn_protocols` lists protocols in the server's order, and the first of them that the client offered is chosen and named in EncryptedExtensions.
+A client that offers some and none of them gets no_application_protocol; a client that offers none, or a server with none, gets no extension, and `alpn_protocol()` is `None`.
+`alpn_protocols` returns a `Result`, where the client's builder doesn't, since a server's configuration is built once at startup and its errors are all reported there.
+
+**The flight** is ServerHello, then under the server's handshake key EncryptedExtensions, Certificate with the configured chain and no extensions, CertificateVerify, and Finished.
+CertificateVerify is ecdsa_secp256r1_sha256 over 64 spaces, "TLS 1.3, server CertificateVerify", a zero byte and the transcript hash (4.4.3), signed by `kera-ecc`'s `P256PrivateKey` (#37).
+The server writes under its application key once its Finished has gone, and reads under the client's handshake key until the client's Finished, which is compared in constant time with `equal_in_constant_time`, as the client compares the server's; a wrong one is decrypt_error, sent under the server's application key.
+The server sends no application data before the client's Finished: `write` before then is `TlsError::Handshaking`, which sends nothing.
+A ClientHello that offers early_data gets a 1-RTT handshake, and the records that the client sends under its early keys before its Finished, which can't be opened, are dropped, up to 64 KiB, until one opens (4.2.10); for that, a record's sequence number now goes up only once it is opened.
+
+**The configuration**, `ServerConfig::from_pem(chain, key)`, reads every `CERTIFICATE` block of the chain and the first private key, PKCS #8 or SEC 1, with pki-types' PEM reader, and fails when it is built: an empty chain, a key that isn't P-256, a first certificate that webpki can't read, a key usage that forbids signatures, a chain too long for a Certificate message, and a key that isn't the first certificate's.
+Whether the key is the certificate's is checked by signing a fixed message and verifying it with webpki against the certificate, so the curve and the point are compared as a client will compare them, with no parser of SubjectPublicKeyInfo of our own.
+`ServerConfig::new(chain, key)` takes the DER and a `P256PrivateKey` that a caller read otherwise.
+Connections share a configuration through an `Arc`.
+
+**After the handshake**, KeyUpdate goes both ways: a client's changes its key and, if it asks, the server's, and `key_update(request_peer)` sends the server's own.
+close_notify from the client makes `received_close()` true, and `close()` sends the server's; a client sends no other handshake message after its Finished, since the server asks for no certificate, and one is unexpected_message.
+The record limits are the client's: 2^14 + 256 bytes of ciphertext and 2^14 of plaintext, refused with record_overflow as soon as a header says more, before the body is waited for.
+Every error that the server detects puts its alert into the output under the keys of the moment, and every call after it gives the error again.
+
+**Limits, and what a caller bounds.**
+A ClientHello, and any handshake message from a client, is at most 64 KiB, where the client allows 256 KiB for certificate chains; a ClientHello is a few hundred bytes, and a few kilobytes with post-quantum shares and padding.
+A handshake that never ends is the caller's to end: `accept` blocks until the client's Finished, so its stream needs a read timeout, and a caller of `ServerConnection` keeps a deadline of its own.
+A flood of handshakes costs the server a key exchange and an ECDSA signature for each ClientHello, a few milliseconds of one core; a caller bounds how many handshakes run at once and how many a peer may start.
+Application data that arrives is kept until `read` takes it, so a caller reads before it feeds more.
+
+**Secrets.**
+The configuration's key lives as long as the configuration, is wiped when it is dropped, through `P256PrivateKey`'s own `Drop`, and is never printed: `ServerConfig`'s `Debug` shows the public key, and `ServerConfigError` says nothing of a key's PEM but that it isn't PEM.
+The DER that pki-types reads out of the PEM is wiped once the key is made, with `zeroize` over `kera-wipe`; the PEM text itself is the caller's.
+`ServerSecrets` holds the server random and the two scalars, wiped when the connection is dropped; the shared secret is wiped once it is in a `Secret`, and the schedule's secrets are `Secret`s, as the client's are.
+`tools/constant-time.sh` lists the server's functions that touch a secret, and the listing was read on 20 December 2026, function by function: no jump, index or division in them depends on a secret.
+`ServerSecrets::generate` branches on the verdicts of the kernel's reads, `key_exchange` on the group, the share's length, the verdicts of the curve functions and the count of draws, `answer`, `post_handshake` and `send_key_update` on `Result`s, lengths and the suite, and `certificate_verify` on lengths around `sign_sha256`; `client_finished` branches after `equal_in_constant_time` only on its verdict.
+`ServerConfig::new` and `from_pem` branch on lengths, PEM results, the key's form and webpki's verdict, and pki-types' base64 decoder, in the copy that decodes keys, indexes nothing but the text by position and branches on a character only to tell whitespace, padding and a bad character, which upstream treats as public.
+The record nonce's change moved the overflow check of the sequence number after the seal or the open, on the number, which is public.
+The configuration's key is wiped in the connection's drop, once the `Arc`'s count reaches zero, and in `ServerConfig::new`'s and `alpn_protocols`' failures, where the key is dropped; the scalars and each `Secret` are wiped as they die or are replaced.
+What isn't, as for the rest of the crypto ("Constant time and wiping" in `crypto.md`), are the copies that moves leave: `ServerSecrets` on its way from `generate` into the connection, the key's `Result` in `from_pem` and its copy in `new`, the builders that take the configuration by value, the scalar multiplication's result in `key_exchange`, and `Protection`s in `answer`'s frame; and pki-types' PEM reader leaves the key's base64 text in a buffer that it drops unwiped.
+
+**Left out**: session tickets and resumption, 0-RTT, client certificates, RSA and P-384 server keys, several certificates chosen by server_name, OCSP stapling, and TLS 1.2, which a client without TLS 1.3 would need.
+Resumption and tickets need a key for tickets and a store, and a server that serves browsers through HTTP/2 keeps connections long enough that a full handshake per connection is cheap; P-256 certificates serve every browser; and TLS 1.2 would bring back the suites that 1.3 removed.
+
+**Tests.**
+RFC 8448's server signs with RSA, so its trace checks the server's side but for CertificateVerify: given the trace's ClientHello, server random and X25519 key, the server writes the trace's ServerHello byte for byte, its flight opens under the trace's server handshake key, its Finished is the one that key's secret gives over its own transcript, its CertificateVerify verifies against its certificate, and it takes a Finished made with the trace's client handshake secret.
+This crate's client runs against this server, through a stream that feeds the server at once, over each suite with X25519, over each suite with P-256 through a HelloRetryRequest, with the suite in the server's order, with ALPN chosen in the server's order, not chosen when one side has none, and refused with no_application_protocol, with data both ways, KeyUpdate both ways, and close_notify both ways; and over a pipe between two threads with `accept`.
+Hand-made clients cover the refusals, each with its alert: no TLS 1.3, no common suite, group or signature scheme, missing extensions, a malformed ClientHello, records out of place, a record too long, a ClientHello too long, a second ClientHello that differs from the first or brings a share in another group, a message that spans the change of keys, a wrong Finished, and a record under unknown keys without early_data; and one that offers early_data, whose unopened records are dropped.
+A `WouldBlock` in the middle of a record, between records, and in the middle of the next leaves `ServerStream` usable, and the configuration's refusals each have a test.
+
+**Against other clients**, on 20 December 2026, with OpenSSL 3.5.5 and curl 8.18.0 on the loopback, `live_server` served a page with a P-256 certificate made by `openssl` for `localhost` and `127.0.0.1`, signed by a CA made the same way; `kera-tls/README.md` has the commands.
+`openssl s_client -tls1_3 -alpn h2,http/1.1` reported `ALPN protocol: h2` from a server that prefers it and `http/1.1` from one that offers it alone, `Peer signature type: ecdsa_secp256r1_sha256` and `Verify return code: 0 (ok)`, with X25519 by default and with `-groups P-256`; `curl --tlsv1.3 --cacert` fetched the page over each of the three suites and printed `HTTP/1.1 200`; and `openssl s_client -tls1_2` got protocol_version.
+A curl offered `h2` by a server that prefers it speaks HTTP/2, which `live_server`'s page doesn't; serving HTTP/2 is #39's.
 
 ## rustls-webpki in place of kera-x509 (#25)
 

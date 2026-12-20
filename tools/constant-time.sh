@@ -58,6 +58,13 @@ list "$bin/kera-ecc/kera_ecc_test_harness" \
 # schedule; the key exchange, the new key share after a HelloRetryRequest, and Finished both ways, with the comparison
 # of the server's; KeyUpdate; the drops that wipe a connection's secrets and IVs; and the forms of HKDF and of
 # ChaCha20-Poly1305's key that this harness links. Generic functions show once for each stream type.
+# The server (#38): its scalars, its key exchange and schedule, CertificateVerify, which signs with the configuration's
+# key, the client's Finished, KeyUpdate both ways, the configuration's reading and check of the key, the wipe of the
+# key's DER, and the connection's drop, where the drops of the scalars, the secrets and, through the `Arc`, the
+# configuration's key are inlined; `alpn_protocols`, whose error drops the configuration and so wipes the key; and
+# pki-types' base64 decoder, which has two copies under one name: the longer, whose one index is the position in the
+# text, decodes the key's PEM, and the shorter, which also indexes a table by the character, is `decode_public`, for
+# certificates.
 list "$bin/kera-tls/kera_tls_test_harness" \
     '^kera_tls::schedule::' \
     '^kera_tls::cipher::impl-Protection::' \
@@ -68,7 +75,13 @@ list "$bin/kera-tls/kera_tls_test_harness" \
     '^kera_tls::handshake::impl-Client-a::retry$' \
     '^kera_tls::handshake::impl-Client-a::(read_server_finished|send_client_finished)$' \
     '^kera_tls::stream::impl-TlsStream-S::post_handshake$' \
-    '^kera_tls::(record::Records|stream::TlsStream)::impl-Drop::drop$' \
+    '^kera_tls::(record::RecordLayer|stream::TlsStream|server::ServerConnection)::impl-Drop::drop$' \
+    '^kera_tls::server::impl-ServerSecrets::generate$' \
+    '^kera_tls::server::impl-ServerConnection::(new|with_secrets|key_exchange|answer|certificate_verify)$' \
+    '^kera_tls::server::impl-ServerConnection::(client_finished|post_handshake|send_key_update)$' \
+    '^kera_tls::server_config::impl-ServerConfig::(new|from_pem|alpn_protocols)$' \
+    '^pki_types::base64::decode$' \
+    '^pki_types::impl-zeroize-Zeroize-for-PrivateKeyDer-static::zeroize$' \
     '^kera_aead::equal_in_constant_time$' \
     '^kera_aead::chacha20poly1305::impl-ChaCha20Poly1305::from_slice$' \
     '^kera_sha::hkdf::'

@@ -45,6 +45,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
   `keratine-mysql/README.md` has the runs that cover each authentication path.
 - `bazel run //keratine-postgres:live_check -- postgres://kera:kerapw@127.0.0.1:5433/keratine` checks the PostgreSQL driver against a live server, such as `docker run -e POSTGRES_USER=kera -e POSTGRES_PASSWORD=kerapw -e POSTGRES_DB=keratine -p 127.0.0.1:5433:5432 postgres:17`.
 - `bazel run //kera-tls:live_check -- www.google.com 443` fetches a page over TLS 1.3 with the system's CA bundle.
+- `bazel run //kera-tls:live_server -- CHAIN_PEM KEY_PEM [PORT] [CONNECTIONS] [ALPN]` serves a page over TLS 1.3 on the loopback for `curl --tlsv1.3` and `openssl s_client -tls1_3`; `kera-tls/README.md` has the commands that make a certificate and fetch the page.
 - `bazel run //keratine-client:live_check` fetches `http://example.com/` and `https://www.google.com/` with the HTTP client, the second over HTTP/2 and four times at once over one connection, then four times at once on a new client, which opens one, and reads each as it comes with `send_streaming`, to its end and dropped halfway; other URLs can follow `--`.
 - `bazel run //kera-aead/bench:bench -- 5` measures how fast each AEAD seals, in turn; `notes/load.md` has the numbers.
 - `bazel run //kera-webpki-algs:bench -- CHAIN_PEM HOST` times rustls-webpki checking a chain with Keratine's signature algorithms; `notes/load.md` has the numbers.

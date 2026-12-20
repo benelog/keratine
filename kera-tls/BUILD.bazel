@@ -1,6 +1,6 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
 
-# A TLS 1.3 client over any Read + Write.
+# A TLS 1.3 client over any Read + Write, and a TLS 1.3 server as a state machine that doesn't block.
 # It needs only std, the other kera-* crates and the ported rustls-webpki, which checks the server's certificate, so
 # any Rattle program can take it alone.
 rattle_library(
@@ -14,6 +14,7 @@ rattle_library(
         "//kera-wipe:kera_wipe",
         "//third_party/rustls-pki-types:pki_types",
         "//third_party/rustls-webpki:webpki",
+        "//third_party/zeroize",
         "@rattle//library/std",
     ],
 )
@@ -30,6 +31,18 @@ rattle_binary(
     name = "live_check",
     root = "live/main.rs",
     srcs = ["live/main.rs"],
+    deps = [
+        ":kera_tls",
+        "@rattle//library/std",
+    ],
+)
+
+# Serves a page over TLS 1.3 on the loopback with a certificate and key in PEM, for `openssl s_client` and `curl`:
+# `bazel run //kera-tls:live_server -- CHAIN_PEM KEY_PEM [PORT] [CONNECTIONS] [ALPN]`.
+rattle_binary(
+    name = "live_server",
+    root = "live/server.rs",
+    srcs = ["live/server.rs"],
     deps = [
         ":kera_tls",
         "@rattle//library/std",

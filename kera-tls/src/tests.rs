@@ -1213,3 +1213,76 @@ fn connect_sends_a_client_hello_of_its_own_secrets() {
     assert_ne!(hellos[0][..32].to_vec(), hellos[1][..32].to_vec());
     assert_ne!(hellos[0][33..].to_vec(), hellos[1][33..].to_vec());
 }
+
+// server: create an ephemeral x25519 key pair: private key
+const SERVER_PRIVATE_KEY: &str = "b1580eeadf6dd589b8ef4f2d5652578cc810e9980191ec8d058308cea216a21e";
+
+/// The handshake messages in the server's records after its ServerHello, opened with the RFC's server handshake key.
+fn server_flight_messages(records: &[u8]) -> Vec<Vec<u8>> {
+    let mut protection = Protection::new(CipherSuite::Aes128GcmSha256, &from_hex(SERVER_HANDSHAKE_SECRET)).unwrap();
+    let mut content = Vec::new();
+    let mut at = 0;
+    while at < records.len() {
+        let length = (records[at + 3] as usize) << 8 | records[at + 4] as usize;
+        let (content_type, opened) = protection.open(&records[at..at + 5], &records[at + 5..at + 5 + length]).unwrap();
+        assert_eq!(content_type, 22);
+        content.extend_from_slice(&opened);
+        at += 5 + length;
+    }
+    let mut messages = Vec::new();
+    let mut at = 0;
+    while at < content.len() {
+        let length = (content[at + 1] as usize) << 16 | (content[at + 2] as usize) << 8 | content[at + 3] as usize;
+        messages.push(content[at..at + 4 + length].to_vec());
+        at += 4 + length;
+    }
+    messages
+}
+
+#[test]
+fn serves_rfc8448s_client_hello() {
+    // With the trace's server random and X25519 key, the server answers the trace's ClientHello with the trace's
+    // ServerHello, byte for byte, and its key schedule gives the trace's handshake secrets: its flight opens under
+    // the RFC's server handshake key, its Finished is the one that key's secret gives, and it takes a Finished made
+    // with the RFC's client handshake secret. The flight itself is this server's: its certificate is P-256, where
+    // the trace's is RSA.
+    let server_hello = from_hex(SERVER_HELLO);
+    let mut random = [0u8; 32];
+    random.copy_from_slice(&server_hello[6..38]);
+    let secrets = crate::server::ServerSecrets {
+        random,
+        x25519_secret: array(SERVER_PRIVATE_KEY),
+        p256_secret: array(RETRY_CLIENT_P256_KEY),
+    };
+    let config = Arc::new(crate::tests_server::server_config());
+    let mut server = ServerConnection::with_secrets(&config, secrets);
+    server.received(&from_hex(CLIENT_HELLO_RECORD)).unwrap();
+    assert_eq!(server.server_name(), Some("server"));
+    let output = server.take_output();
+    let hello_record = from_hex(SERVER_HELLO_RECORD);
+    assert_eq!(&output[..hello_record.len()], &hello_record[..]);
+
+    let messages = server_flight_messages(&output[hello_record.len()..]);
+    let types: Vec<u8> = messages.iter().map(|message| message[0]).collect();
+    assert_eq!(types, vec![8, 11, 15, 20]);
+    let mut transcript = from_hex(CLIENT_HELLO);
+    transcript.extend_from_slice(&server_hello);
+    transcript.extend_from_slice(&messages[0]);
+    transcript.extend_from_slice(&messages[1]);
+    let leaf_der = config.certificate_chain()[0].clone();
+    let leaf = EndEntityCert::try_from(&leaf_der).unwrap();
+    let mut reader = Reader::new(&messages[2][4..]);
+    let scheme = reader.u16().unwrap();
+    let signature = reader.vec16().unwrap();
+    verify_certificate_verify(&leaf, &Algorithms::keratine(), scheme, signature, &Hash::Sha256.digest(&transcript)).unwrap();
+    transcript.extend_from_slice(&messages[2]);
+    let expected = finished_data(Hash::Sha256, &from_hex(SERVER_HANDSHAKE_SECRET), &Hash::Sha256.digest(&transcript)).unwrap();
+    assert_eq!(&messages[3][4..], &expected[..]);
+    transcript.extend_from_slice(&messages[3]);
+
+    let verify_data = finished_data(Hash::Sha256, &from_hex(CLIENT_HANDSHAKE_SECRET), &Hash::Sha256.digest(&transcript)).unwrap();
+    let mut client = Protection::new(CipherSuite::Aes128GcmSha256, &from_hex(CLIENT_HANDSHAKE_SECRET)).unwrap();
+    let finished = client.seal(22, &crate::codec::handshake_message(20, &verify_data)).unwrap();
+    server.received(&finished).unwrap();
+    assert!(!server.is_handshaking());
+}

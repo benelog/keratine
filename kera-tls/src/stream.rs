@@ -67,7 +67,7 @@ pub(crate) fn connect_with<S: Read + Write>(stream: S, config: &TlsConfig, secre
     }
 }
 
-fn io_error(error: &TlsError) -> io::Error {
+pub(crate) fn io_error(error: &TlsError) -> io::Error {
     let kind = match error {
         TlsError::Io(_) => io::ErrorKind::UnexpectedEof,
         TlsError::Closed => io::ErrorKind::NotConnected,
@@ -190,11 +190,11 @@ impl<S: Read + Write> TlsStream<S> {
                 }
                 let hash = self.suite.hash();
                 self.server_secret = next_traffic_secret(hash, self.server_secret.bytes())?;
-                self.records.read = Some(Protection::new(self.suite, self.server_secret.bytes())?);
+                self.records.layer.read = Some(Protection::new(self.suite, self.server_secret.bytes())?);
                 if request == 1 && !self.sent_close {
                     self.records.write_records(HANDSHAKE, &handshake_message(KEY_UPDATE, &[0]))?;
                     self.client_secret = next_traffic_secret(hash, self.client_secret.bytes())?;
-                    self.records.write = Some(Protection::new(self.suite, self.client_secret.bytes())?);
+                    self.records.layer.write = Some(Protection::new(self.suite, self.client_secret.bytes())?);
                 }
                 Ok(())
             }
