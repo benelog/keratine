@@ -1,17 +1,3 @@
-// Copyright 2022 Rafael Fernández López.
-//
-// Permission to use, copy, modify, and/or distribute this software for any
-// purpose with or without fee is hereby granted, provided that the above
-// copyright notice and this permission notice appear in all copies.
-//
-// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES
-// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
-// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
-// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-
 #[cfg(feature = "alloc")]
 use alloc::string::String;
 #[cfg(feature = "alloc")]
@@ -28,15 +14,14 @@ pub(crate) use dns_name::{WildcardDnsNameRef, verify_dns_names};
 mod ip_address;
 pub(crate) use ip_address::verify_ip_address_names;
 
-// https://tools.ietf.org/html/rfc5280#section-4.2.1.10
+// https://www.rfc-editor.org/info/rfc5280/#section-4.2.1.10
 pub(crate) fn check_name_constraints(
     constraints: Option<&mut untrusted::Reader<'_>>,
     path: &PathNode<'_>,
     budget: &mut Budget,
 ) -> Result<(), Error> {
-    let constraints = match constraints {
-        Some(input) => input,
-        None => return Ok(()),
+    let Some(constraints) = constraints else {
+        return Ok(());
     };
 
     fn parse_subtrees<'b>(
@@ -46,11 +31,22 @@ pub(crate) fn check_name_constraints(
         if !inner.peek(subtrees_tag.into()) {
             return Ok(None);
         }
-        der::expect_tag(inner, subtrees_tag).map(Some)
+
+        let subtrees = der::expect_tag(inner, subtrees_tag)?;
+        // GeneralSubtrees is defined as a SEQUENCE SIZE (1..MAX).
+        if subtrees.is_empty() {
+            return Err(Error::MalformedNameConstraint);
+        }
+
+        Ok(Some(subtrees))
     }
 
     let permitted_subtrees = parse_subtrees(constraints, der::Tag::ContextSpecificConstructed0)?;
     let excluded_subtrees = parse_subtrees(constraints, der::Tag::ContextSpecificConstructed1)?;
+    // At least one of permittedSubtrees or excludedSubtrees must be present.
+    if permitted_subtrees.is_none() && excluded_subtrees.is_none() {
+        return Err(Error::MalformedNameConstraint);
+    }
 
     for path in path.iter() {
         let result = NameIterator::new(path.cert.subject_alt_name).find_map(|result| {
@@ -114,13 +110,13 @@ fn check_presented_id_conforms_to_constraints(
                 return Some(Err(e));
             }
 
-            // http://tools.ietf.org/html/rfc5280#section-4.2.1.10: "Within this
+            // https://www.rfc-editor.org/info/rfc5280/#section-4.2.1.10: "Within this
             // profile, the minimum and maximum fields are not used with any name
             // forms, thus, the minimum MUST be zero, and maximum MUST be absent."
             //
             // Since the default value isn't allowed to be encoded according to the
             // DER encoding rules for DEFAULT, this is equivalent to saying that
-            // neither minimum or maximum must be encoded.
+            // neither minimum nor maximum must be encoded.
             let base = match general_subtree(&mut constraints) {
                 Ok(base) => base,
                 Err(err) => return Some(Err(err)),
@@ -140,7 +136,7 @@ fn check_presented_id_conforms_to_constraints(
                 (GeneralName::DirectoryName, GeneralName::DirectoryName) => Ok(
                     // Reject any uses of directory name constraints; we don't implement this.
                     //
-                    // Rejecting everything technically confirms to RFC5280:
+                    // Rejecting everything technically conforms to RFC5280:
                     //
                     //   "If a name constraints extension that is marked as critical imposes constraints
                     //    on a particular name form, and an instance of that name form appears in the
@@ -176,14 +172,14 @@ fn check_presented_id_conforms_to_constraints(
                 }),
                 (GeneralName::UniformResourceIdentifier(_), _) => continue,
 
-                // RFC 4280 says "If a name constraints extension that is marked as
+                // RFC 5280 says "If a name constraints extension that is marked as
                 // critical imposes constraints on a particular name form, and an
                 // instance of that name form appears in the subject field or
                 // subjectAltName extension of a subsequent certificate, then the
                 // application MUST either process the constraint or reject the
                 // certificate." Later, the CABForum agreed to support non-critical
                 // constraints, so it is important to reject the cert without
-                // considering whether the name constraint it critical.
+                // considering whether the name constraint is critical.
                 (GeneralName::Unsupported(name_tag), GeneralName::Unsupported(base_tag))
                     if name_tag == base_tag =>
                 {
@@ -290,7 +286,7 @@ impl<'a> FromDer<'a> for GeneralName<'a> {
         use GeneralName::*;
         use der::{CONSTRUCTED, CONTEXT_SPECIFIC};
 
-        #[allow(clippy::identity_op)]
+        #[expect(clippy::identity_op)]
         const OTHER_NAME_TAG: u8 = CONTEXT_SPECIFIC | CONSTRUCTED | 0;
         const RFC822_NAME_TAG: u8 = CONTEXT_SPECIFIC | 1;
         const DNS_NAME_TAG: u8 = CONTEXT_SPECIFIC | 2;
@@ -324,7 +320,7 @@ impl fmt::Debug for GeneralName<'_> {
         match self {
             GeneralName::DnsName(name) => write!(
                 f,
-                "DnsName(\"{}\")",
+                "DnsName({:?})",
                 String::from_utf8_lossy(name.as_slice_less_safe())
             ),
             GeneralName::DirectoryName => write!(f, "DirectoryName"),
@@ -333,7 +329,7 @@ impl fmt::Debug for GeneralName<'_> {
             }
             GeneralName::UniformResourceIdentifier(uri) => write!(
                 f,
-                "UniformResourceIdentifier(\"{}\")",
+                "UniformResourceIdentifier({:?})",
                 String::from_utf8_lossy(uri.as_slice_less_safe())
             ),
             GeneralName::Unsupported(tag) => write!(f, "Unsupported(0x{tag:02x})"),
@@ -459,6 +455,30 @@ mod tests {
         assert_eq!(
             format!("{:?}", GeneralName::Unsupported(0x66)),
             "Unsupported(0x66)"
+        );
+    }
+
+    #[test]
+    fn debug_names_are_escaped() {
+        // `InvalidNameContext::presented` is built from these strings, and a
+        // certificate can put anything in a SAN, so control characters must not
+        // survive into whatever the caller does with them.
+        assert_eq!(
+            format!(
+                "{:?}",
+                GeneralName::DnsName(untrusted::Input::from(
+                    b"a\r\nSet-Cookie: x=y\x1b[31m\"quoted\""
+                ))
+            ),
+            r#"DnsName("a\r\nSet-Cookie: x=y\u{1b}[31m\"quoted\"")"#
+        );
+
+        assert_eq!(
+            format!(
+                "{:?}",
+                GeneralName::UniformResourceIdentifier(untrusted::Input::from(b"https://a\nb"))
+            ),
+            r#"UniformResourceIdentifier("https://a\nb")"#
         );
     }
 

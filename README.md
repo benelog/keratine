@@ -49,7 +49,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `kera-aead` | `kera_aead` | AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 |
 | `kera-ecc` | `kera_ecc` | X25519 and P-256 ECDH key exchange, and ECDSA P-256 and P-384 signature verification |
 | `kera-webpki-algs` | `kera_webpki_algs` | ECDSA P-256 and P-384, RSA PKCS #1 v1.5 and RSASSA-PSS over `kera-ecc` and `kera-rsa`, as rustls-webpki's signature algorithms |
-| `kera-tls` | `kera_tls` | A TLS 1.3 client over any `Read + Write`, whose server certificates rustls-webpki checks against the trust anchors of a PEM bundle |
+| `kera-tls` | `kera_tls` | A TLS 1.3 client over any `Read + Write`, whose server certificates rustls-webpki 0.104.0-alpha.9 checks against the trust anchors of a PEM bundle, KeyUsage included |
 | `kera-otlp` | `kera_otlp` | OpenTelemetry spans, W3C trace context, and an exporter over OTLP/HTTP in JSON |
 | `kera-hpack` | `kera_hpack` | HPACK, HTTP/2's header compression: a decoder with a proved reader of what a peer sends, and an encoder |
 | `kera-wipe` | `kera_wipe` | Overwrites secrets with zeros, in calls that the optimizer keeps |
@@ -411,7 +411,7 @@ Every crate builds, and every test passes, with the compiler bootstrapped from R
 |---|---|
 | `kera-json`, `kera-log`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-webpki-algs`, `kera-tls`, `kera-wipe`, `kera-otlp`, `kera-hpack`, `kera-template` and its compiler, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-sqlite`, `keratine-otel`, `keratine-test` | Proved memory safe, every module, with their tests |
 | `third_party/rustcrypto-sha2` and `third_party/cfg-if`, RustCrypto's SHA-2 compression ported to weigh against `kera-sha` (#24), which nothing else uses | Proved memory safe, with their tests |
-| `third_party/rustls-webpki`, `third_party/rustls-pki-types` and `third_party/untrusted`, ported for `kera-tls` (#25), and the shims `third_party/zeroize` and `third_party/base64` | Proved memory safe, with their tests; pki-types' one unsafe call, whose `requires` its `proofs/` proves |
+| `third_party/rustls-webpki` 0.104.0-alpha.9 (#34), `third_party/rustls-pki-types` 1.16.0 and `third_party/untrusted` 0.9.0, ported for `kera-tls` (#25), and the shims `third_party/zeroize` and `third_party/base64` | Proved memory safe, with their tests; pki-types' one unsafe call, whose `requires` its `proofs/` proves |
 | `keratine-mysql`'s, `keratine-postgres`'s, `kera-tls`'s and `keratine-client`'s `live_check` | Executables with an unconditional verdict |
 | `example-todo`, and `keratine-sqlite`'s tests | An executable with a verdict that assumes `keratine_sqlite`'s C functions as axioms |
 

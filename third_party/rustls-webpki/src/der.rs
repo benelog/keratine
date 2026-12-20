@@ -1,22 +1,9 @@
-// Copyright 2015 Brian Smith.
-//
-// Permission to use, copy, modify, and/or distribute this software for any
-// purpose with or without fee is hereby granted, provided that the above
-// copyright notice and this permission notice appear in all copies.
-//
-// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES
-// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
-// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
-// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 
-use crate::{Error, error::DerTypeId};
+use crate::Error;
+use crate::error::DerTypeId;
 
 /// Iterator to parse a sequence of DER-encoded values of type `T`.
 #[derive(Debug)]
@@ -55,7 +42,7 @@ pub(crate) fn read_all<'a, T: FromDer<'a>>(input: untrusted::Input<'a>) -> Resul
 }
 
 // Copied (and extended) from ring's src/der.rs
-#[allow(clippy::upper_case_acronyms)]
+#[expect(clippy::upper_case_acronyms)]
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(u8)]
 pub(crate) enum Tag {
@@ -69,27 +56,30 @@ pub(crate) enum Tag {
     UTCTime = 0x17,
     GeneralizedTime = 0x18,
 
-    #[allow(clippy::identity_op)]
+    #[expect(clippy::identity_op)]
     ContextSpecificConstructed0 = CONTEXT_SPECIFIC | CONSTRUCTED | 0,
     ContextSpecificConstructed1 = CONTEXT_SPECIFIC | CONSTRUCTED | 1,
     ContextSpecificConstructed3 = CONTEXT_SPECIFIC | CONSTRUCTED | 3,
+
+    ContextSpecificPrimitive1 = CONTEXT_SPECIFIC | 1,
+    ContextSpecificPrimitive2 = CONTEXT_SPECIFIC | 2,
 }
 
 pub(crate) const CONSTRUCTED: u8 = 0x20;
 pub(crate) const CONTEXT_SPECIFIC: u8 = 0x80;
 
 impl From<Tag> for usize {
-    #[allow(clippy::as_conversions)]
+    #[expect(clippy::as_conversions)]
     fn from(tag: Tag) -> Self {
         tag as Self
     }
 }
 
 impl From<Tag> for u8 {
-    #[allow(clippy::as_conversions)]
+    #[expect(clippy::as_conversions)]
     fn from(tag: Tag) -> Self {
         tag as Self
-    } // XXX: narrowing conversion.
+    }
 }
 
 #[inline(always)]
@@ -219,7 +209,7 @@ pub(crate) fn read_tag_and_get_value_limited<'a>(
 /// Prepend `bytes` with the given ASN.1 [`Tag`] and appropriately encoded length byte(s).
 /// Useful for "adding back" ASN.1 bytes to parsed content.
 #[cfg(feature = "alloc")]
-#[allow(clippy::as_conversions)]
+#[expect(clippy::as_conversions)]
 pub(crate) fn asn1_wrap(tag: Tag, bytes: &[u8]) -> Vec<u8> {
     let len = bytes.len();
     // The length is encoded differently depending on how many bytes there are
@@ -354,11 +344,9 @@ impl BitStringFlags<'_> {
     pub(crate) fn bit_set(&self, bit: usize) -> bool {
         let byte_index = bit / 8;
         let bit_shift = 7 - (bit % 8);
-
-        if self.raw_bits.len() < (byte_index + 1) {
-            false
-        } else {
-            ((self.raw_bits[byte_index] >> bit_shift) & 1) != 0
+        match self.raw_bits.get(byte_index) {
+            Some(byte) => ((byte >> bit_shift) & 1) != 0,
+            None => false,
         }
     }
 }
@@ -376,22 +364,29 @@ pub(crate) fn bit_string_flags(input: untrusted::Input<'_>) -> Result<BitStringF
         //   "The initial octet shall encode, as an unsigned binary integer with bit 1 as the least
         //   significant bit, the number of unused bits in the final subsequent octet.
         //   The number shall be in the range zero to seven"
-        let padding_bits = bit_string.read_byte().map_err(|_| Error::BadDer)?;
+        let padding_bit_len = bit_string.read_byte().map_err(|_| Error::BadDer)?;
         let raw_bits = bit_string.read_bytes_to_end().as_slice_less_safe();
 
-        match (padding_bits, raw_bits.last()) {
-            // It's illegal to have more than 7 bits of padding.
-            (8.., _) => Err(Error::BadDer),
+        match (padding_bit_len, raw_bits) {
+            (0..=7, [.., last]) => {
+                // ITU X690-0207 11.2.1: The padding must be zero.
+                let padding = *last & ((1 << padding_bit_len) - 1);
+                if padding != 0 {
+                    return Err(Error::BadDer);
+                }
 
-            // If the raw bitflags are empty there should be no padding.
-            (0, None) => Ok(BitStringFlags { raw_bits }),
-            (_, None) => Err(Error::BadDer),
+                // ITU X690-0207 11.2.2: Trailing zero bytes aren't allowed.
+                if *last == 0 {
+                    return Err(Error::BadDer);
+                }
 
-            // If there are padding bits then the last bit of the last raw byte must be 0 or the
-            // distinguished encoding rules are not being followed.
-            (1..=7, Some(last)) if last & ((1 << padding_bits) - 1) != 0 => Err(Error::BadDer),
+                Ok(BitStringFlags { raw_bits })
+            }
 
-            (_, Some(_)) => Ok(BitStringFlags { raw_bits }),
+            // ITU X690-0207 11.2.2 Note 2: All bits set to zero.
+            (0, []) => Ok(BitStringFlags { raw_bits }),
+
+            _ => Err(Error::BadDer),
         }
     })
 }
@@ -470,15 +465,16 @@ macro_rules! oid {
 
 #[cfg(test)]
 mod tests {
-    use super::DerTypeId;
     #[cfg(feature = "alloc")]
     use alloc::vec::Vec;
+
+    use super::*;
 
     #[cfg(feature = "alloc")]
     #[test]
     fn test_asn1_wrap() {
         // Prepend stuff to `bytes` to put it in a DER SEQUENCE.
-        let wrap_in_sequence = |bytes: &[u8]| super::asn1_wrap(super::Tag::Sequence, bytes);
+        let wrap_in_sequence = |bytes: &[u8]| asn1_wrap(Tag::Sequence, bytes);
 
         // Empty slice
         assert_eq!(vec![0x30, 0x00], wrap_in_sequence(&[]));
@@ -533,8 +529,6 @@ mod tests {
 
     #[test]
     fn test_optional_boolean() {
-        use super::{Error, FromDer};
-
         // Empty input results in false
         assert!(!bool::from_der(&mut bytes_reader(&[])).unwrap());
 
@@ -556,8 +550,6 @@ mod tests {
 
     #[test]
     fn test_bit_string_with_no_unused_bits() {
-        use super::{Error, bit_string_with_no_unused_bits};
-
         // Unexpected type
         assert_eq!(
             bit_string_with_no_unused_bits(&mut bytes_reader(&[0x01, 0x01, 0xff])).unwrap_err(),
@@ -598,8 +590,6 @@ mod tests {
 
     #[test]
     fn read_tag_and_get_value_default_limit() {
-        use super::{Error, read_tag_and_get_value};
-
         let inputs = &[
             // DER with short-form length encoded as three bytes.
             &[EXAMPLE_TAG, 0x83, 0xFF, 0xFF, 0xFF].as_slice(),
@@ -608,11 +598,10 @@ mod tests {
         ];
 
         for input in inputs {
-            let mut bytes = untrusted::Reader::new(untrusted::Input::from(input));
             // read_tag_and_get_value should reject DER with encoded lengths larger than two
             // bytes as BadDer.
             assert!(matches!(
-                read_tag_and_get_value(&mut bytes),
+                read_tag_and_get_value(&mut bytes_reader(input)),
                 Err(Error::BadDer)
             ));
         }
@@ -620,20 +609,15 @@ mod tests {
 
     #[test]
     fn read_tag_and_get_value_limited_high_form() {
-        use super::{Error, LONG_FORM_LEN_TWO_BYTES_MAX, read_tag_and_get_value_limited};
-
-        let mut bytes = untrusted::Reader::new(untrusted::Input::from(&[0xFF]));
         // read_tag_and_get_value_limited_high_form should reject DER with "high tag number form" tags.
         assert!(matches!(
-            read_tag_and_get_value_limited(&mut bytes, LONG_FORM_LEN_TWO_BYTES_MAX),
+            read_tag_and_get_value_limited(&mut bytes_reader(&[0xFF]), LONG_FORM_LEN_TWO_BYTES_MAX),
             Err(Error::BadDer)
         ));
     }
 
     #[test]
     fn read_tag_and_get_value_limited_non_canonical() {
-        use super::{Error, LONG_FORM_LEN_TWO_BYTES_MAX, read_tag_and_get_value_limited};
-
         let inputs = &[
             // Two byte length, with expressed length < 128.
             &[EXAMPLE_TAG, 0x81, 0x01].as_slice(),
@@ -646,10 +630,12 @@ mod tests {
         ];
 
         for input in inputs {
-            let mut bytes = untrusted::Reader::new(untrusted::Input::from(input));
             // read_tag_and_get_value_limited should reject DER with non-canonical lengths.
             assert!(matches!(
-                read_tag_and_get_value_limited(&mut bytes, LONG_FORM_LEN_TWO_BYTES_MAX),
+                read_tag_and_get_value_limited(
+                    &mut bytes_reader(input),
+                    LONG_FORM_LEN_TWO_BYTES_MAX
+                ),
                 Err(Error::BadDer)
             ));
         }
@@ -658,8 +644,6 @@ mod tests {
     #[test]
     #[cfg(feature = "alloc")]
     fn read_tag_and_get_value_limited_limits() {
-        use super::{Error, read_tag_and_get_value_limited};
-
         let short_input = &[0xFF];
         let short_input_encoded = &[
             &[EXAMPLE_TAG],
@@ -706,9 +690,7 @@ mod tests {
         ];
 
         for tc in testcases {
-            let mut bytes = untrusted::Reader::new(untrusted::Input::from(tc.input));
-
-            let res = read_tag_and_get_value_limited(&mut bytes, tc.limit);
+            let res = read_tag_and_get_value_limited(&mut bytes_reader(tc.input), tc.limit);
             match &tc.err {
                 None => assert!(res.is_ok()),
                 Some(e) => {
@@ -719,11 +701,11 @@ mod tests {
         }
     }
 
-    #[allow(clippy::as_conversions)] // infallible.
-    const EXAMPLE_TAG: u8 = super::Tag::Sequence as u8;
+    #[expect(clippy::as_conversions)] // infallible.
+    const EXAMPLE_TAG: u8 = Tag::Sequence as u8;
 
     #[cfg(feature = "alloc")]
-    #[allow(clippy::as_conversions)] // test code.
+    #[expect(clippy::as_conversions)] // test code.
     fn der_encode_length(length: usize) -> Vec<u8> {
         if length < 128 {
             vec![length as u8]
@@ -746,8 +728,6 @@ mod tests {
 
     #[test]
     fn misencoded_bit_string_flags() {
-        use super::{Error, bit_string_flags};
-
         let bad_padding_example = untrusted::Input::from(&[
             0x08, // 8 bit of padding (illegal!).
             0x06, // 1 byte of bit flags asserting bits 5 and 6.
@@ -766,6 +746,18 @@ mod tests {
             Err(Error::BadDer)
         ));
 
+        // Zero bits must be stripped before encoding.
+        for pad in 0..=7 {
+            assert_eq!(
+                bit_string_flags(untrusted::Input::from(&[pad, 0])).err(),
+                Some(Error::BadDer)
+            );
+            assert_eq!(
+                bit_string_flags(untrusted::Input::from(&[pad, 1, 0])).err(),
+                Some(Error::BadDer),
+            );
+        }
+
         // invalid padding for empty set
         for pad in 1..=255 {
             assert_eq!(
@@ -777,8 +769,6 @@ mod tests {
 
     #[test]
     fn valid_bit_string_flags() {
-        use super::bit_string_flags;
-
         let example_key_usage = untrusted::Input::from(&[
             0x01, // 1 bit of padding.
             0x06, // 1 byte of bit flags asserting bits 5 and 6.
@@ -801,7 +791,7 @@ mod tests {
 
     #[test]
     fn empty_bit_string_flags() {
-        let bs = super::bit_string_flags(untrusted::Input::from(&[0x00])).unwrap();
+        let bs = bit_string_flags(untrusted::Input::from(&[0x00])).unwrap();
 
         // all bits are unset
         for b in 0..256 {
@@ -811,97 +801,78 @@ mod tests {
 
     #[test]
     fn mispadded_bit_string_flags() {
+        // All padding bits set.
         assert_eq!(
-            super::bit_string_flags(untrusted::Input::from(&[0x04, 0xff])).err(),
-            Some(super::Error::BadDer)
+            bit_string_flags(untrusted::Input::from(&[0x04, 0xff])).err(),
+            Some(Error::BadDer)
         );
+
+        // Only one padding bit set.
+        for i in 0..7 {
+            let invalid_padding_with_a_single_bit_set = 1 << i;
+            let value = 1 << 7;
+            let padded_value = value | invalid_padding_with_a_single_bit_set;
+            assert_eq!(
+                bit_string_flags(untrusted::Input::from(&[0x07, padded_value])).err(),
+                Some(Error::BadDer),
+                "{i}"
+            );
+        }
     }
 
     #[test]
     fn test_small_nonnegative_integer() {
-        use super::{Error, FromDer, Tag};
-
         for value in 0..=127 {
             let data = [Tag::Integer.into(), 1, value];
-            let mut rd = untrusted::Reader::new(untrusted::Input::from(&data));
+            let mut rd = bytes_reader(&data);
             assert_eq!(u8::from_der(&mut rd), Ok(value),);
         }
 
         for value in 128..=255 {
             let data = [Tag::Integer.into(), 2, 0x00, value];
-            let mut rd = untrusted::Reader::new(untrusted::Input::from(&data));
+            let mut rd = bytes_reader(&data);
             assert_eq!(u8::from_der(&mut rd), Ok(value),);
         }
 
         // not an integer
         assert_eq!(
-            u8::from_der(&mut untrusted::Reader::new(untrusted::Input::from(&[
-                Tag::Sequence.into(),
-                1,
-                1
-            ]))),
+            u8::from_der(&mut bytes_reader(&[Tag::Sequence.into(), 1, 1])),
             Err(Error::BadDer)
         );
 
         // negative
         assert_eq!(
-            u8::from_der(&mut untrusted::Reader::new(untrusted::Input::from(&[
-                Tag::Integer.into(),
-                1,
-                0xff
-            ]))),
+            u8::from_der(&mut bytes_reader(&[Tag::Integer.into(), 1, 0xff])),
             Err(Error::BadDer)
         );
 
         // positive but too large
         assert_eq!(
-            u8::from_der(&mut untrusted::Reader::new(untrusted::Input::from(&[
-                Tag::Integer.into(),
-                2,
-                0x01,
-                0x00
-            ]))),
+            u8::from_der(&mut bytes_reader(&[Tag::Integer.into(), 2, 0x01, 0x00])),
             Err(Error::BadDer)
         );
 
         // unnecessary leading zero
         assert_eq!(
-            u8::from_der(&mut untrusted::Reader::new(untrusted::Input::from(&[
-                Tag::Integer.into(),
-                2,
-                0x00,
-                0x05
-            ]))),
+            u8::from_der(&mut bytes_reader(&[Tag::Integer.into(), 2, 0x00, 0x05])),
             Err(Error::BadDer)
         );
 
         // truncations
+        assert_eq!(u8::from_der(&mut bytes_reader(&[])), Err(Error::BadDer));
+
         assert_eq!(
-            u8::from_der(&mut untrusted::Reader::new(untrusted::Input::from(&[]))),
+            u8::from_der(&mut bytes_reader(&[Tag::Integer.into()])),
             Err(Error::BadDer)
         );
 
         assert_eq!(
-            u8::from_der(&mut untrusted::Reader::new(untrusted::Input::from(&[
-                Tag::Integer.into(),
-            ]))),
+            u8::from_der(&mut bytes_reader(&[Tag::Integer.into(), 1])),
             Err(Error::BadDer)
         );
 
         assert_eq!(
-            u8::from_der(&mut untrusted::Reader::new(untrusted::Input::from(&[
-                Tag::Integer.into(),
-                1,
-            ]))),
-            Err(Error::BadDer)
-        );
-
-        assert_eq!(
-            u8::from_der(&mut untrusted::Reader::new(untrusted::Input::from(&[
-                Tag::Integer.into(),
-                2,
-                0
-            ]))),
+            u8::from_der(&mut bytes_reader(&[Tag::Integer.into(), 2, 0])),
             Err(Error::BadDer)
         );
     }

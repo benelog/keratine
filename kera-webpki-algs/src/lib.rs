@@ -1,8 +1,9 @@
 //! Keratine's signature algorithms for rustls-webpki: `pki_types::SignatureVerificationAlgorithm` over `kera_ecc`
 //! and `kera_rsa`, in place of the `ring` and `aws-lc-rs` ones that webpki has built in.
 //!
-//! Each algorithm is a function named after the static that `webpki::ring` gives it, in lower case, such as
-//! `ecdsa_p256_sha256()` for `webpki::ring::ECDSA_P256_SHA256`, and does what ring's does:
+//! Each algorithm is a function named after the static that ring's gets in rustls, in lower case, such as
+//! `ecdsa_p256_sha256()` for `rustls_ring::ECDSA_P256_SHA256` (`webpki::ring::ECDSA_P256_SHA256` before webpki 0.104),
+//! and does what ring's does:
 //!
 //! - ECDSA on P-256 and P-384 with SHA-256 or SHA-384, the signature in ASN.1 DER and the key an uncompressed point;
 //! - RSA PKCS #1 v1.5 with SHA-256, SHA-384 or SHA-512, with the algorithm's NULL parameters or without them, for
@@ -14,7 +15,7 @@
 //! INTEGERs, and an odd public exponent from 3 to 2^33 - 1, as ring requires. Ed25519, P-521 and ECDSA with SHA-512
 //! are not here, since kera-ecc has none of them.
 //!
-//! `all_verification_algs()` lists them all, for `webpki::EndEntityCert::verify_for_usage`; a TLS client picks one
+//! `all_verification_algs()` lists them all, for `webpki::PathBuilder`; a TLS client picks one
 //! by the signature scheme for CertificateVerify. Everything here works on public values, so nothing needs constant
 //! time.
 //!

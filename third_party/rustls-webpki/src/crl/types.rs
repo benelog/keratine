@@ -2,6 +2,7 @@
 use alloc::collections::BTreeMap;
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 use core::fmt::Debug;
 
 use pki_types::{SignatureVerificationAlgorithm, UnixTime};
@@ -11,7 +12,9 @@ use crate::crl::crl_signature_err;
 use crate::der::{self, CONSTRUCTED, CONTEXT_SPECIFIC, DerIterator, FromDer, Tag};
 use crate::error::{DerTypeId, Error};
 use crate::public_values_eq;
-use crate::signed_data::{self, SignedData};
+#[cfg(feature = "alloc")]
+use crate::signed_data::OwnedSignedData;
+use crate::signed_data::SignedData;
 use crate::subject_name::GeneralName;
 use crate::verify_cert::{Budget, PathNode, Role};
 use crate::x509::{
@@ -24,7 +27,7 @@ use crate::x509::{
 /// May be either an owned, or a borrowed representation.
 ///
 /// [^1]: <https://www.rfc-editor.org/rfc/rfc5280#section-5>
-#[derive(Debug)]
+#[derive(Debug, Hash)]
 pub enum CertRevocationList<'a> {
     /// An owned representation of a CRL.
     #[cfg(feature = "alloc")]
@@ -83,7 +86,7 @@ impl CertRevocationList<'_> {
     ///   * The certificate issuer matches the CRL issuer and,
     ///     * The certificate has no CRL distribution points, and the CRL has no issuing distribution
     ///       point extension.
-    ///     * Or, the certificate has no CRL distribution points, but the the CRL has an issuing
+    ///     * Or, the certificate has no CRL distribution points, but the CRL has an issuing
     ///       distribution point extension with a scope that includes the certificate.
     ///     * Or, the certificate has CRL distribution points, and the CRL has an issuing
     ///       distribution point extension with a scope that includes the certificate, and at least
@@ -127,30 +130,30 @@ impl CertRevocationList<'_> {
         issuer_spki: untrusted::Input<'_>,
         budget: &mut Budget,
     ) -> Result<(), Error> {
-        signed_data::verify_signed_data(
-            supported_sig_algs,
-            issuer_spki,
-            &match self {
-                #[cfg(feature = "alloc")]
-                CertRevocationList::Owned(crl) => crl.signed_data.borrow(),
-                CertRevocationList::Borrowed(crl) => SignedData {
-                    data: crl.signed_data.data,
-                    algorithm: crl.signed_data.algorithm,
-                    signature: crl.signed_data.signature,
-                },
+        match self {
+            #[cfg(feature = "alloc")]
+            CertRevocationList::Owned(crl) => crl.signed_data.borrow(),
+            CertRevocationList::Borrowed(crl) => SignedData {
+                data: crl.signed_data.data,
+                algorithm: crl.signed_data.algorithm,
+                signature: crl.signed_data.signature,
             },
-            budget,
-        )
+        }
+        .verify(supported_sig_algs, issuer_spki, budget)
         .map_err(crl_signature_err)
     }
 
-    /// Checks the verification time is before the time in the CRL nextUpdate field.
+    /// Checks `time` against the CRL `thisUpdate` and `nextUpdate` fields.
     pub(crate) fn check_expiration(&self, time: UnixTime) -> Result<(), Error> {
-        let next_update = match self {
+        let (this_update, next_update) = match self {
             #[cfg(feature = "alloc")]
-            CertRevocationList::Owned(crl) => crl.next_update,
-            CertRevocationList::Borrowed(crl) => crl.next_update,
+            CertRevocationList::Owned(crl) => (crl.this_update, crl.next_update),
+            CertRevocationList::Borrowed(crl) => (crl.this_update, crl.next_update),
         };
+
+        if time < this_update {
+            return Err(Error::CrlNotValidYet { time, this_update });
+        }
 
         if time >= next_update {
             return Err(Error::CrlExpired { time, next_update });
@@ -158,15 +161,45 @@ impl CertRevocationList<'_> {
 
         Ok(())
     }
+
+    pub(crate) fn crl_number(&self) -> CrlNumber<'_> {
+        match self {
+            #[cfg(feature = "alloc")]
+            CertRevocationList::Owned(crl) => CrlNumber {
+                value: &crl.crl_number,
+            },
+            CertRevocationList::Borrowed(crl) => CrlNumber {
+                value: crl.crl_number.as_slice_less_safe(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct CrlNumber<'a> {
+    /// Parsed nonnegative INTEGER bytes.
+    /// It has no DER sign padding, and no unnecessary leading zeroes.
+    value: &'a [u8],
+}
+
+impl PartialOrd for CrlNumber<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(
+            self.value
+                .len()
+                .cmp(&other.value.len())
+                .then_with(|| self.value.cmp(other.value)),
+        )
+    }
 }
 
 /// Owned representation of a RFC 5280[^1] profile Certificate Revocation List (CRL).
 ///
 /// [^1]: <https://www.rfc-editor.org/rfc/rfc5280#section-5>
 #[cfg(feature = "alloc")]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 pub struct OwnedCertRevocationList {
-    /// A map of the revoked certificates contained in then CRL, keyed by the DER encoding
+    /// A map of the revoked certificates contained in the CRL, keyed by the DER encoding
     /// of the revoked cert's serial number.
     revoked_certs: BTreeMap<Vec<u8>, OwnedRevokedCert>,
 
@@ -174,9 +207,13 @@ pub struct OwnedCertRevocationList {
 
     issuing_distribution_point: Option<Vec<u8>>,
 
-    signed_data: signed_data::OwnedSignedData,
+    signed_data: OwnedSignedData,
+
+    this_update: UnixTime,
 
     next_update: UnixTime,
+
+    crl_number: Vec<u8>,
 }
 
 #[cfg(feature = "alloc")]
@@ -226,7 +263,11 @@ pub struct BorrowedCertRevocationList<'a> {
     /// List of certificates revoked by the issuer in this CRL.
     revoked_certs: untrusted::Input<'a>,
 
+    this_update: UnixTime,
+
     next_update: UnixTime,
+
+    crl_number: untrusted::Input<'a>,
 }
 
 impl<'a> BorrowedCertRevocationList<'a> {
@@ -264,47 +305,55 @@ impl<'a> BorrowedCertRevocationList<'a> {
                 .issuing_distribution_point
                 .map(|idp| idp.as_slice_less_safe().to_vec()),
             revoked_certs,
+            this_update: self.this_update,
             next_update: self.next_update,
+            crl_number: self.crl_number.as_slice_less_safe().to_vec(),
         })
     }
 
     fn remember_extension(&mut self, extension: &Extension<'a>) -> Result<(), Error> {
+        use crate::x509::ExtensionOid::*;
+
         remember_extension(extension, UnknownExtensionPolicy::default(), |id| {
             match id {
                 // id-ce-cRLNumber 2.5.29.20 - RFC 5280 §5.2.3
-                20 => {
+                Standard(20) => {
+                    // Duplicate cRLNumber extensions are invalid.
+                    if !self.crl_number.is_empty() {
+                        return Err(Error::ExtensionValueInvalid);
+                    }
+
                     // RFC 5280 §5.2.3:
                     //   CRL verifiers MUST be able to handle CRLNumber values
                     //   up to 20 octets.  Conforming CRL issuers MUST NOT use CRLNumber
                     //   values longer than 20 octets.
                     //
-                    extension.value.read_all(Error::InvalidCrlNumber, |der| {
-                        let crl_number = der::nonnegative_integer(der)
-                            .map_err(|_| Error::InvalidCrlNumber)?
-                            .as_slice_less_safe();
+                    self.crl_number = extension.value.read_all(Error::InvalidCrlNumber, |der| {
+                        let crl_number =
+                            der::nonnegative_integer(der).map_err(|_| Error::InvalidCrlNumber)?;
                         if crl_number.len() <= 20 {
                             Ok(crl_number)
                         } else {
                             Err(Error::InvalidCrlNumber)
                         }
                     })?;
-                    // We enforce the cRLNumber is sensible, but don't retain the value for use.
+
                     Ok(())
                 }
 
                 // id-ce-deltaCRLIndicator 2.5.29.27 - RFC 5280 §5.2.4
                 // We explicitly do not support delta CRLs.
-                27 => Err(Error::UnsupportedDeltaCrl),
+                Standard(27) => Err(Error::UnsupportedDeltaCrl),
 
-                // id-ce-issuingDistributionPoint 2.5.29.28 - RFC 5280 §5.2.4
+                // id-ce-issuingDistributionPoint 2.5.29.28 - RFC 5280 §5.2.5
                 // We recognize the extension and retain its value for use.
-                28 => {
+                Standard(28) => {
                     set_extension_once(&mut self.issuing_distribution_point, || Ok(extension.value))
                 }
 
                 // id-ce-authorityKeyIdentifier 2.5.29.35 - RFC 5280 §5.2.1, §4.2.1.1
                 // We recognize the extension but don't retain its value for use.
-                35 => Ok(()),
+                Standard(35) => Ok(()),
 
                 // Unsupported extension
                 _ => extension.unsupported(UnknownExtensionPolicy::default()),
@@ -376,7 +425,7 @@ impl<'a> FromDer<'a> for BorrowedCertRevocationList<'a> {
             //    encoded as UTCTime or GeneralizedTime.
             // We do not presently enforce the correct choice of UTCTime or GeneralizedTime based on
             // whether the date is post 2050.
-            UnixTime::from_der(tbs_cert_list)?;
+            let this_update = UnixTime::from_der(tbs_cert_list)?;
 
             // While OPTIONAL in the ASN.1 module, RFC 5280 §5.1.2.5 says:
             //   Conforming CRL issuers MUST include the nextUpdate field in all CRLs.
@@ -403,7 +452,9 @@ impl<'a> FromDer<'a> for BorrowedCertRevocationList<'a> {
                 issuer,
                 revoked_certs,
                 issuing_distribution_point: None,
+                this_update,
                 next_update,
+                crl_number: untrusted::Input::from(&[]),
             };
 
             // RFC 5280 §5.1.2.7:
@@ -437,6 +488,13 @@ impl<'a> FromDer<'a> for BorrowedCertRevocationList<'a> {
                 },
             )?;
 
+            // From RFC 5280, Section 5.2.3:
+            //    CRL issuers conforming to this profile MUST include this extension in all
+            //    CRLs and MUST mark this extension as non-critical.
+            if crl.crl_number.is_empty() {
+                return Err(Error::MissingCrlNumber);
+            }
+
             Ok(crl)
         })?;
 
@@ -458,6 +516,29 @@ impl<'a> IntoIterator for &'a BorrowedCertRevocationList<'a> {
 
     fn into_iter(self) -> Self::IntoIter {
         DerIterator::new(self.revoked_certs)
+    }
+}
+
+impl core::hash::Hash for BorrowedCertRevocationList<'_> {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        let Self {
+            signed_data,
+            issuer,
+            issuing_distribution_point,
+            revoked_certs,
+            this_update,
+            next_update,
+            crl_number,
+        } = self;
+        signed_data.hash(state);
+        issuer.as_slice_less_safe().hash(state);
+        issuing_distribution_point
+            .map(|i| i.as_slice_less_safe())
+            .hash(state);
+        revoked_certs.as_slice_less_safe().hash(state);
+        this_update.hash(state);
+        next_update.hash(state);
+        crl_number.as_slice_less_safe().hash(state);
     }
 }
 
@@ -504,7 +585,7 @@ impl<'a> IssuingDistributionPoint<'a> {
             }
         }
 
-        // RFC 5280 section §4.2.1.13:
+        // RFC 5280 §5.2.5:
         der::nested(
             &mut untrusted::Reader::new(der),
             Tag::Sequence,
@@ -539,7 +620,7 @@ impl<'a> IssuingDistributionPoint<'a> {
             },
         )?;
 
-        // RFC 5280 4.2.1.10:
+        // RFC 5280 §5.2.5:
         //   Conforming CRLs issuers MUST set the onlyContainsAttributeCerts boolean to FALSE.
         if result.only_contains_attribute_certs {
             return Err(Error::MalformedExtensions);
@@ -568,9 +649,17 @@ impl<'a> IssuingDistributionPoint<'a> {
 
     /// Return the distribution point names (if any).
     pub(crate) fn names(&self) -> Result<Option<DistributionPointName<'a>>, Error> {
-        self.distribution_point
-            .map(|input| DistributionPointName::from_der(&mut untrusted::Reader::new(input)))
-            .transpose()
+        untrusted::read_all_optional(
+            self.distribution_point,
+            Error::TrailingData(DerTypeId::DistributionPointName),
+            |reader| {
+                let Some(reader) = reader else {
+                    return Ok(None);
+                };
+
+                Ok(Some(DistributionPointName::from_der(reader)?))
+            },
+        )
     }
 
     /// Returns true if the CRL can be considered authoritative for the given certificate. We make
@@ -597,11 +686,10 @@ impl<'a> IssuingDistributionPoint<'a> {
             return false; // CRL scope excludes this cert's role.
         }
 
-        let cert_dps = match node.cert.crl_distribution_points() {
+        let Some(cert_dps) = node.cert.crl_distribution_points() else {
             // If the certificate has no distribution points, then the CRL can be authoritative
             // based on the issuer matching and the scope including the cert.
-            None => return true,
-            Some(cert_dps) => cert_dps,
+            return true;
         };
 
         for cert_dp in cert_dps {
@@ -658,7 +746,7 @@ impl<'a> IssuingDistributionPoint<'a> {
 ///
 /// [^1]: <https://www.rfc-editor.org/rfc/rfc5280#section-5>
 #[cfg(feature = "alloc")]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct OwnedRevokedCert {
     /// Serial number of the revoked certificate.
     pub serial_number: Vec<u8>,
@@ -728,13 +816,17 @@ impl<'a> BorrowedRevokedCert<'a> {
     }
 
     fn remember_extension(&mut self, extension: &Extension<'a>) -> Result<(), Error> {
+        use crate::x509::ExtensionOid::*;
+
         remember_extension(extension, UnknownExtensionPolicy::default(), |id| {
             match id {
                 // id-ce-cRLReasons 2.5.29.21 - RFC 5280 §5.3.1.
-                21 => set_extension_once(&mut self.reason_code, || der::read_all(extension.value)),
+                Standard(21) => {
+                    set_extension_once(&mut self.reason_code, || der::read_all(extension.value))
+                }
 
                 // id-ce-invalidityDate 2.5.29.24 - RFC 5280 §5.3.2.
-                24 => set_extension_once(&mut self.invalidity_date, || {
+                Standard(24) => set_extension_once(&mut self.invalidity_date, || {
                     extension.value.read_all(Error::BadDer, UnixTime::from_der)
                 }),
 
@@ -745,7 +837,7 @@ impl<'a> BorrowedRevokedCert<'a> {
                 //   extension.
                 // We choose not to support indirect CRLs and so turn this into a more specific
                 // error rather than simply letting it fail as an unsupported critical extension.
-                29 => Err(Error::UnsupportedIndirectCrl),
+                Standard(29) => Err(Error::UnsupportedIndirectCrl),
 
                 // Unsupported extension
                 _ => extension.unsupported(UnknownExtensionPolicy::default()),
@@ -832,8 +924,8 @@ impl<'a> FromDer<'a> for BorrowedRevokedCert<'a> {
 /// See [RFC 5280 §5.3.1][1]
 ///
 /// [1]: <https://www.rfc-editor.org/rfc/rfc5280#section-5.3.1>
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-#[allow(missing_docs)] // Not much to add above the code name.
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
+#[expect(missing_docs)] // Not much to add above the code name.
 pub enum RevocationReason {
     /// Unspecified should not be used, and is instead assumed by the absence of a RevocationReason
     /// extension.
@@ -908,10 +1000,12 @@ impl TryFrom<u8> for RevocationReason {
 #[cfg(feature = "alloc")]
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use core::hash::{Hash, Hasher};
+    use core::time::Duration;
+    use std::collections::hash_map::DefaultHasher;
+    use std::println;
 
     use pki_types::CertificateDer;
-    use std::println;
 
     use super::*;
     use crate::cert::Cert;
@@ -955,7 +1049,6 @@ mod tests {
             .issuing_distribution_point
             .expect("missing crl distribution point DER");
 
-        #[cfg(feature = "alloc")]
         {
             // We should also be able to find the distribution point extensions bytes from
             // an owned representation of the CRL.
@@ -1316,7 +1409,6 @@ mod tests {
             let actual = <u8 as TryInto<RevocationReason>>::try_into(*id)
                 .expect("unexpected reason code conversion error");
             assert_eq!(actual, *expected);
-            #[cfg(feature = "alloc")]
             {
                 // revocation reasons should be Debug.
                 println!("{actual:?}");
@@ -1338,7 +1430,7 @@ mod tests {
 
     #[test]
     // redundant clone, clone_on_copy allowed to verify derived traits.
-    #[allow(clippy::redundant_clone, clippy::clone_on_copy)]
+    #[expect(clippy::redundant_clone)]
     fn test_derived_traits() {
         let crl =
             BorrowedCertRevocationList::from_der(/* bytes of ../../tests/crls/crl.valid.der */ b"0\x82\x01\x980\x82\x01\x1f\x02\x01\x010\n\
@@ -1370,6 +1462,48 @@ mod tests {
         let owned_revoked_cert = revoked_cert.to_owned();
         println!("{owned_revoked_cert:?}"); // OwnedRevokedCert should be debug.
         let _ = owned_revoked_cert.clone(); // OwnedRevokedCert should be clone.
+    }
+
+    #[test]
+    fn test_borrowed_crl_hash() {
+        fn hash(crl: &BorrowedCertRevocationList<'_>) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            crl.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        let crl =
+            BorrowedCertRevocationList::from_der(/* bytes of ../../tests/crls/crl.valid.der */ b"0\x82\x01\x980\x82\x01\x1f\x02\x01\x010\n\
+                \x06\x08*\x86H\xce=\x04\x03\x030I1\x0b0\x09\x06\x03U\x04\x06\x13\x02XX1\x150\x13\x06\x03U\x04\n\
+                \x13\x0cBoulder Test1#0!\x06\x03U\x04\x03\x13\x1a(TEST) Elegant Elephant E1\x17\x0d221010201207Z\x17\
+                \x0d221019201206Z0)0'\x02\x08\x03\xaeQ\xdbQ\x15Z<\x17\x0d221010191207Z0\x0c0\n\
+                \x06\x03U\x1d\x15\x04\x03\n\
+                \x01\x01\xa0z0x0\x1f\x06\x03U\x1d#\x04\x180\x16\x80\x14\x01\xda\xbbz\xcb% \x8e^y\xd6\xf9\x96B/\x02A)\
+                \x07\xbe0\x11\x06\x03U\x1d\x14\x04\n\
+                \x02\x08\x17\x1c\xce=\xe4\x82\xbaa0B\x06\x03U\x1d\x1c\x01\x01\xff\x04806\xa01\xa0/\x86-http://c.boul\
+                der.test/66283756913588288/0.crl\x81\x01\xff0\n\
+                \x06\x08*\x86H\xce=\x04\x03\x03\x03g\x000d\x020/\x0eB\x14\x9d6\x1a\xbc\x9e\xa1\xf3\xad:0<\x85\x87k\xb0\
+                \xfd\xc1~9Y\xcc\xe2\xc1<\x9dGF\xcbE\xd8\x83HF}\xb4x1\x8f\xa4G\x14Pk\"\x020W\x90>\x97)\"\xbd3\x81zO\xea\
+                U\x17SJ\xdc-+\xda\xb6\xe6\x9eA%k\xdb\x89\xc6\x8d\x9e\xcf\xcbK\xdc\xf7\x8c4\x9f\xb8\x9dg\xcc#{\x9f\xbf\
+                3")
+                .unwrap();
+        let same_crl =
+            BorrowedCertRevocationList::from_der(/* bytes of ../../tests/crls/crl.valid.der */ b"0\x82\x01\x980\x82\x01\x1f\x02\x01\x010\n\
+                \x06\x08*\x86H\xce=\x04\x03\x030I1\x0b0\x09\x06\x03U\x04\x06\x13\x02XX1\x150\x13\x06\x03U\x04\n\
+                \x13\x0cBoulder Test1#0!\x06\x03U\x04\x03\x13\x1a(TEST) Elegant Elephant E1\x17\x0d221010201207Z\x17\
+                \x0d221019201206Z0)0'\x02\x08\x03\xaeQ\xdbQ\x15Z<\x17\x0d221010191207Z0\x0c0\n\
+                \x06\x03U\x1d\x15\x04\x03\n\
+                \x01\x01\xa0z0x0\x1f\x06\x03U\x1d#\x04\x180\x16\x80\x14\x01\xda\xbbz\xcb% \x8e^y\xd6\xf9\x96B/\x02A)\
+                \x07\xbe0\x11\x06\x03U\x1d\x14\x04\n\
+                \x02\x08\x17\x1c\xce=\xe4\x82\xbaa0B\x06\x03U\x1d\x1c\x01\x01\xff\x04806\xa01\xa0/\x86-http://c.boul\
+                der.test/66283756913588288/0.crl\x81\x01\xff0\n\
+                \x06\x08*\x86H\xce=\x04\x03\x03\x03g\x000d\x020/\x0eB\x14\x9d6\x1a\xbc\x9e\xa1\xf3\xad:0<\x85\x87k\xb0\
+                \xfd\xc1~9Y\xcc\xe2\xc1<\x9dGF\xcbE\xd8\x83HF}\xb4x1\x8f\xa4G\x14Pk\"\x020W\x90>\x97)\"\xbd3\x81zO\xea\
+                U\x17SJ\xdc-+\xda\xb6\xe6\x9eA%k\xdb\x89\xc6\x8d\x9e\xcf\xcbK\xdc\xf7\x8c4\x9f\xb8\x9dg\xcc#{\x9f\xbf\
+                3")
+                .unwrap();
+
+        assert_eq!(hash(&crl), hash(&same_crl));
     }
 
     #[test]
@@ -1536,6 +1670,35 @@ mod tests {
     }
 
     #[test]
+    fn test_crl_not_valid_yet() {
+        let crl = /* bytes of ../../tests/crls/crl.valid.der */ b"0\x82\x01\x980\x82\x01\x1f\x02\x01\x010\n\
+            \x06\x08*\x86H\xce=\x04\x03\x030I1\x0b0\x09\x06\x03U\x04\x06\x13\x02XX1\x150\x13\x06\x03U\x04\n\
+            \x13\x0cBoulder Test1#0!\x06\x03U\x04\x03\x13\x1a(TEST) Elegant Elephant E1\x17\x0d221010201207Z\x17\
+            \x0d221019201206Z0)0'\x02\x08\x03\xaeQ\xdbQ\x15Z<\x17\x0d221010191207Z0\x0c0\n\
+            \x06\x03U\x1d\x15\x04\x03\n\
+            \x01\x01\xa0z0x0\x1f\x06\x03U\x1d#\x04\x180\x16\x80\x14\x01\xda\xbbz\xcb% \x8e^y\xd6\xf9\x96B/\x02A)\
+            \x07\xbe0\x11\x06\x03U\x1d\x14\x04\n\
+            \x02\x08\x17\x1c\xce=\xe4\x82\xbaa0B\x06\x03U\x1d\x1c\x01\x01\xff\x04806\xa01\xa0/\x86-http://c.boul\
+            der.test/66283756913588288/0.crl\x81\x01\xff0\n\
+            \x06\x08*\x86H\xce=\x04\x03\x03\x03g\x000d\x020/\x0eB\x14\x9d6\x1a\xbc\x9e\xa1\xf3\xad:0<\x85\x87k\xb0\
+            \xfd\xc1~9Y\xcc\xe2\xc1<\x9dGF\xcbE\xd8\x83HF}\xb4x1\x8f\xa4G\x14Pk\"\x020W\x90>\x97)\"\xbd3\x81zO\xea\
+            U\x17SJ\xdc-+\xda\xb6\xe6\x9eA%k\xdb\x89\xc6\x8d\x9e\xcf\xcbK\xdc\xf7\x8c4\x9f\xb8\x9dg\xcc#{\x9f\xbf\
+            3";
+        let crl = BorrowedCertRevocationList::from_der(&crl[..]).unwrap();
+        let this_update = crl.this_update;
+        let crl = CertRevocationList::from(crl);
+
+        let time = UnixTime::since_unix_epoch(Duration::from_secs(this_update.as_secs() - 1));
+        assert_eq!(
+            crl.check_expiration(time),
+            Err(Error::CrlNotValidYet { time, this_update })
+        );
+
+        // Exactly at thisUpdate is valid.
+        assert_eq!(crl.check_expiration(this_update), Ok(()));
+    }
+
+    #[test]
     fn test_construct_owned_crl() {
         // It should be possible to construct an owned CRL directly from DER without needing
         // to build a borrowed representation first.
@@ -1555,20 +1718,66 @@ mod tests {
     }
 
     #[test]
-    fn test_crl_issuing_distribution_point_illegal_bit_string() {
-        let crl = &[
-            0x30, 0x65, 0x30, 0x50, 0x02, 0x01, 0x01, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48,
-            0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00, 0x30, 0x0c, 0x31, 0x0a, 0x30, 0x08,
-            0x06, 0x03, 0x55, 0x04, 0x03, 0x13, 0x01, 0x41, 0x17, 0x0d, 0x32, 0x30, 0x30, 0x31,
-            0x30, 0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x17, 0x0d, 0x32, 0x31, 0x30,
-            0x31, 0x30, 0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0xa0, 0x10, 0x30, 0x0e,
-            0x30, 0x0c, 0x06, 0x03, 0x55, 0x1d, 0x1c, 0x04, 0x05, 0x30, 0x03, 0x83, 0x01, 0x00,
-            0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05,
-            0x00, 0x03, 0x02, 0x00, 0x00,
-        ];
+    fn test_crl_missing_crl_number() {
         assert_eq!(
-            BorrowedCertRevocationList::from_der(crl).err(),
+            BorrowedCertRevocationList::from_der(CRL_MISSING_CRL_NUMBER).err(),
+            Some(Error::MissingCrlNumber)
+        );
+    }
+
+    #[test]
+    fn test_crl_duplicate_crl_number() {
+        assert_eq!(
+            BorrowedCertRevocationList::from_der(CRL_DUPLICATE_CRL_NUMBER).err(),
+            Some(Error::ExtensionValueInvalid)
+        );
+    }
+
+    #[test]
+    fn test_crl_issuing_distribution_point_illegal_bit_string() {
+        assert_eq!(
+            BorrowedCertRevocationList::from_der(CRL_WITH_REASON_PARTITIONED_IDP).err(),
             Some(Error::UnsupportedRevocationReasonsPartitioning)
         );
     }
+
+    const CRL_MISSING_CRL_NUMBER: &[u8] = &[
+        0x30, 0x81, 0xd0, 0x30, 0x79, 0x02, 0x01, 0x01, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48,
+        0xce, 0x3d, 0x04, 0x03, 0x02, 0x30, 0x25, 0x31, 0x23, 0x30, 0x21, 0x06, 0x03, 0x55, 0x04,
+        0x03, 0x0c, 0x1a, 0x63, 0x72, 0x6c, 0x2d, 0x6d, 0x69, 0x73, 0x73, 0x69, 0x6e, 0x67, 0x2d,
+        0x6e, 0x75, 0x6d, 0x62, 0x65, 0x72, 0x2e, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x17,
+        0x0d, 0x32, 0x30, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x17,
+        0x0d, 0x32, 0x31, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0xa0,
+        0x23, 0x30, 0x21, 0x30, 0x1f, 0x06, 0x03, 0x55, 0x1d, 0x23, 0x04, 0x18, 0x30, 0x16, 0x80,
+        0x14, 0x40, 0x0e, 0x46, 0x72, 0x43, 0xeb, 0x8b, 0xac, 0x02, 0xdd, 0x09, 0xb6, 0xcc, 0x9d,
+        0x98, 0xe9, 0x5c, 0x34, 0xdc, 0xee, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+        0x04, 0x03, 0x02, 0x03, 0x47, 0x00, 0x30, 0x44, 0x02, 0x20, 0x44, 0xdb, 0x2f, 0x86, 0xb9,
+        0x9e, 0xb8, 0x9d, 0x4a, 0x4b, 0x42, 0xe3, 0x37, 0x97, 0xb5, 0x7a, 0x1f, 0x50, 0x8a, 0xae,
+        0x8a, 0x5c, 0x55, 0x29, 0xba, 0x5a, 0x5c, 0x4d, 0x53, 0x1d, 0x44, 0xce, 0x02, 0x20, 0x10,
+        0x13, 0x77, 0x62, 0x16, 0x7a, 0x89, 0x69, 0x2e, 0x76, 0xed, 0xb7, 0xde, 0x62, 0x03, 0x78,
+        0xc9, 0x50, 0xfb, 0xe7, 0xcd, 0xb8, 0x12, 0xa3, 0x83, 0x40, 0x2f, 0xd6, 0xf0, 0x5c, 0xc1,
+        0xb6,
+    ];
+
+    const CRL_DUPLICATE_CRL_NUMBER: &[u8] = &[
+        0x30, 0x6f, 0x30, 0x5a, 0x02, 0x01, 0x01, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86,
+        0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00, 0x30, 0x0c, 0x31, 0x0a, 0x30, 0x08, 0x06, 0x03,
+        0x55, 0x04, 0x03, 0x13, 0x01, 0x41, 0x17, 0x0d, 0x32, 0x30, 0x30, 0x31, 0x30, 0x31, 0x30,
+        0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x17, 0x0d, 0x32, 0x31, 0x30, 0x31, 0x30, 0x31, 0x30,
+        0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0xa0, 0x1a, 0x30, 0x18, 0x30, 0x0a, 0x06, 0x03, 0x55,
+        0x1d, 0x14, 0x04, 0x03, 0x02, 0x01, 0x01, 0x30, 0x0a, 0x06, 0x03, 0x55, 0x1d, 0x14, 0x04,
+        0x03, 0x02, 0x01, 0x01, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01,
+        0x01, 0x0b, 0x05, 0x00, 0x03, 0x02, 0x00, 0x00,
+    ];
+
+    const CRL_WITH_REASON_PARTITIONED_IDP: &[u8] = &[
+        0x30, 0x71, 0x30, 0x5c, 0x02, 0x01, 0x01, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86,
+        0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00, 0x30, 0x0c, 0x31, 0x0a, 0x30, 0x08, 0x06, 0x03,
+        0x55, 0x04, 0x03, 0x13, 0x01, 0x41, 0x17, 0x0d, 0x32, 0x30, 0x30, 0x31, 0x30, 0x31, 0x30,
+        0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x17, 0x0d, 0x32, 0x31, 0x30, 0x31, 0x30, 0x31, 0x30,
+        0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0xa0, 0x1c, 0x30, 0x1a, 0x30, 0x0c, 0x06, 0x03, 0x55,
+        0x1d, 0x1c, 0x04, 0x05, 0x30, 0x03, 0x83, 0x01, 0x00, 0x30, 0x0a, 0x06, 0x03, 0x55, 0x1d,
+        0x14, 0x04, 0x03, 0x02, 0x01, 0x01, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7,
+        0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00, 0x03, 0x02, 0x00, 0x00,
+    ];
 }

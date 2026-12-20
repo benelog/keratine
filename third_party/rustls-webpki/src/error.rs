@@ -1,17 +1,3 @@
-// Copyright 2015 Brian Smith.
-//
-// Permission to use, copy, modify, and/or distribute this software for any
-// purpose with or without fee is hereby granted, provided that the above
-// copyright notice and this permission notice appear in all copies.
-//
-// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES
-// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
-// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
-// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-
 #[cfg(feature = "alloc")]
 use alloc::string::String;
 #[cfg(feature = "alloc")]
@@ -65,8 +51,9 @@ pub enum Error {
     /// The certificate, or one of its issuers, has been revoked.
     CertRevoked,
 
-    /// The CRL is expired; i.e. the verification time is not before the time
-    /// in the CRL nextUpdate field.
+    /// The CRL is expired.
+    ///
+    /// i.e. the verification time is not before the time in the CRL nextUpdate field.
     CrlExpired {
         /// The validation time.
         time: UnixTime,
@@ -74,11 +61,24 @@ pub enum Error {
         next_update: UnixTime,
     },
 
+    /// The CRL is not yet valid.
+    ///
+    /// i.e. the verification time is before the time in the CRL thisUpdate field.
+    CrlNotValidYet {
+        /// The validation time.
+        time: UnixTime,
+        /// The thisUpdate time of the CRL.
+        this_update: UnixTime,
+    },
+
     /// The certificate has an Extended Key Usage extension without any EKU values.
     EmptyEkuExtension,
 
     /// An end-entity certificate is being used as a CA certificate.
     EndEntityUsedAsCa,
+
+    /// An end-entity certificate has the keyCertSign bit set in its KeyUsage extension.
+    EndEntityCertHasCertSignKeyUsage,
 
     /// An X.509 extension is invalid.
     ExtensionValueInvalid,
@@ -93,7 +93,10 @@ pub enum Error {
     ///  - it was too long
     InvalidCrlNumber,
 
-    /// A iPAddress name constraint was invalid:
+    /// A CRL number extension was missing from a CRL.
+    MissingCrlNumber,
+
+    /// An iPAddress name constraint was invalid:
     /// - it had a sparse network mask (ie, cannot be written in CIDR form).
     /// - it was too long or short
     InvalidNetworkMaskConstraint,
@@ -110,9 +113,28 @@ pub enum Error {
     /// The signature is invalid for the given public key.
     InvalidSignatureForPublicKey,
 
+    /// An intermediate certificate was missing the keyCertSign bit in its KeyUsage extension.
+    ///
+    /// See [RFC 5280 section 4.2.1.3] and [RFC 5280 section 6.1.4] step (n). Note that this is
+    /// only enforced for intermediate certificates, not for trust anchors.
+    ///
+    /// [RFC 5280 section 4.2.1.3]: https://datatracker.ietf.org/doc/html/rfc5280#section-4.2.1.3
+    /// [RFC 5280 section 6.1.4]: https://datatracker.ietf.org/doc/html/rfc5280#section-6.1.4
+    IssuerNotCertSigner,
+
     /// A CRL was signed by an issuer that has a KeyUsage bitstring that does not include
     /// the cRLSign key usage bit.
     IssuerNotCrlSigner,
+
+    /// An end-entity certificate's KeyUsage extension does not assert the digitalSignature bit.
+    ///
+    /// This bit is required to use the certificate's public key to verify a signature with
+    /// [`EndEntityCert::verify_signature()`]. See [RFC 5280 section 4.2.1.3]. Note that this is
+    /// only enforced when a KeyUsage extension is present.
+    ///
+    /// [`EndEntityCert::verify_signature()`]: crate::EndEntityCert::verify_signature
+    /// [RFC 5280 section 4.2.1.3]: https://datatracker.ietf.org/doc/html/rfc5280#section-4.2.1.3
+    KeyUsageMissingDigitalSignature,
 
     /// A presented or reference DNS identifier was malformed, potentially
     /// containing invalid characters or invalid labels.
@@ -125,9 +147,12 @@ pub enum Error {
     /// and as recommended by RFC6125.
     MalformedExtensions,
 
-    /// A name constraint was malformed, potentially containing invalid characters or
-    /// invalid labels.
+    /// A name constraint was malformed, potentially containing invalid characters,
+    /// invalid labels, or an empty sequence where at least one item is required.
     MalformedNameConstraint,
+
+    /// The maximum number of intermediate certificates examined during path building.
+    MaximumIntermediatesExamined,
 
     /// The maximum number of name constraint comparisons has been reached.
     MaximumNameConstraintComparisonsExceeded,
@@ -149,12 +174,7 @@ pub enum Error {
 
     /// The certificate is not valid for the Extended Key Usage for which it is
     /// being validated.
-    #[deprecated(since = "0.103.2", note = "use RequiredEkuNotFoundContext instead")]
-    RequiredEkuNotFound,
-
-    /// The certificate is not valid for the Extended Key Usage for which it is
-    /// being validated.
-    RequiredEkuNotFoundContext(RequiredEkuNotFoundContext),
+    RequiredEkuNotFound(RequiredEkuNotFoundContext),
 
     /// The algorithm in the TBSCertificate "signature" field of a certificate
     /// does not match the algorithm in the signature of the certificate.
@@ -205,42 +225,13 @@ pub enum Error {
     /// The CRL is partitioned by revocation reasons.
     UnsupportedRevocationReasonsPartitioning,
 
-    /// The signature algorithm for a signature over a CRL is not in the set of supported
+    /// The signature algorithm for a signature is not in the set of supported
     /// signature algorithms given.
-    #[deprecated(
-        since = "0.103.4",
-        note = "use UnsupportedCrlSignatureAlgorithmContext instead"
-    )]
-    UnsupportedCrlSignatureAlgorithm,
+    UnsupportedCrlSignatureAlgorithm(UnsupportedSignatureAlgorithmContext),
 
     /// The signature algorithm for a signature is not in the set of supported
     /// signature algorithms given.
-    UnsupportedCrlSignatureAlgorithmContext(UnsupportedSignatureAlgorithmContext),
-
-    /// The signature algorithm for a signature is not in the set of supported
-    /// signature algorithms given.
-    #[deprecated(
-        since = "0.103.4",
-        note = "use UnsupportedSignatureAlgorithmContext instead"
-    )]
-    UnsupportedSignatureAlgorithm,
-
-    /// The signature algorithm for a signature is not in the set of supported
-    /// signature algorithms given.
-    UnsupportedSignatureAlgorithmContext(UnsupportedSignatureAlgorithmContext),
-
-    /// The CRL signature's algorithm does not match the algorithm of the issuer
-    /// public key it is being validated for. This may be because the public key
-    /// algorithm's OID isn't recognized (e.g. DSA), or the public key
-    /// algorithm's parameters don't match the supported parameters for that
-    /// algorithm (e.g. ECC keys for unsupported curves), or the public key
-    /// algorithm and the signature algorithm simply don't match (e.g.
-    /// verifying an RSA signature with an ECC public key).
-    #[deprecated(
-        since = "0.103.4",
-        note = "use UnsupportedCrlSignatureAlgorithmForPublicKeyContext instead"
-    )]
-    UnsupportedCrlSignatureAlgorithmForPublicKey,
+    UnsupportedSignatureAlgorithm(UnsupportedSignatureAlgorithmContext),
 
     /// The signature's algorithm does not match the algorithm of the public
     /// key it is being validated for. This may be because the public key
@@ -249,9 +240,7 @@ pub enum Error {
     /// algorithm (e.g. ECC keys for unsupported curves), or the public key
     /// algorithm and the signature algorithm simply don't match (e.g.
     /// verifying an RSA signature with an ECC public key).
-    UnsupportedCrlSignatureAlgorithmForPublicKeyContext(
-        UnsupportedSignatureAlgorithmForPublicKeyContext,
-    ),
+    UnsupportedCrlSignatureAlgorithmForPublicKey(UnsupportedSignatureAlgorithmForPublicKeyContext),
 
     /// The signature's algorithm does not match the algorithm of the public
     /// key it is being validated for. This may be because the public key
@@ -260,22 +249,7 @@ pub enum Error {
     /// algorithm (e.g. ECC keys for unsupported curves), or the public key
     /// algorithm and the signature algorithm simply don't match (e.g.
     /// verifying an RSA signature with an ECC public key).
-    #[deprecated(
-        since = "0.103.4",
-        note = "use UnsupportedSignatureAlgorithmForPublicKeyContext instead"
-    )]
-    UnsupportedSignatureAlgorithmForPublicKey,
-
-    /// The signature's algorithm does not match the algorithm of the public
-    /// key it is being validated for. This may be because the public key
-    /// algorithm's OID isn't recognized (e.g. DSA), or the public key
-    /// algorithm's parameters don't match the supported parameters for that
-    /// algorithm (e.g. ECC keys for unsupported curves), or the public key
-    /// algorithm and the signature algorithm simply don't match (e.g.
-    /// verifying an RSA signature with an ECC public key).
-    UnsupportedSignatureAlgorithmForPublicKeyContext(
-        UnsupportedSignatureAlgorithmForPublicKeyContext,
-    ),
+    UnsupportedSignatureAlgorithmForPublicKey(UnsupportedSignatureAlgorithmForPublicKeyContext),
 }
 
 impl Error {
@@ -289,7 +263,6 @@ impl Error {
     // Return a numeric indication of how specific the error is, where an error with a higher rank
     // is considered more useful to an end user than an error with a lower rank. This is used by
     // Error::most_specific to compare two errors in order to return which is more specific.
-    #[allow(clippy::as_conversions)] // We won't exceed u32 errors.
     pub(crate) fn rank(&self) -> u32 {
         match &self {
             // Errors related to certificate validity
@@ -298,34 +271,32 @@ impl Error {
             Self::CertDistrusted
             | Self::CertRevoked
             | Self::UnknownRevocationStatus
-            | Self::CrlExpired { .. } => 270,
+            | Self::CrlExpired { .. }
+            | Self::CrlNotValidYet { .. } => 270,
             Self::InvalidCrlSignatureForPublicKey | Self::InvalidSignatureForPublicKey => 260,
             Self::SignatureAlgorithmMismatch => 250,
             Self::EmptyEkuExtension => 245,
-            #[allow(deprecated)]
-            Self::RequiredEkuNotFound | Self::RequiredEkuNotFoundContext(_) => 240,
+            Self::RequiredEkuNotFound(_) => 240,
             Self::NameConstraintViolation => 230,
             Self::PathLenConstraintViolated => 220,
+            Self::IssuerNotCertSigner => 215,
             Self::CaUsedAsEndEntity | Self::EndEntityUsedAsCa => 210,
+            Self::EndEntityCertHasCertSignKeyUsage => 205,
+            Self::KeyUsageMissingDigitalSignature => 202,
             Self::IssuerNotCrlSigner => 200,
 
             // Errors related to supported features used in an invalid way.
             Self::InvalidCertValidity => 190,
             Self::InvalidNetworkMaskConstraint => 180,
             Self::InvalidSerialNumber => 170,
-            Self::InvalidCrlNumber => 160,
+            Self::InvalidCrlNumber | Self::MissingCrlNumber => 160,
 
             // Errors related to unsupported features.
-            #[allow(deprecated)]
-            Self::UnsupportedCrlSignatureAlgorithmForPublicKey
-            | Self::UnsupportedCrlSignatureAlgorithmForPublicKeyContext(_)
-            | Self::UnsupportedSignatureAlgorithmForPublicKey
-            | Self::UnsupportedSignatureAlgorithmForPublicKeyContext(_) => 150,
-            #[allow(deprecated)]
-            Self::UnsupportedCrlSignatureAlgorithm
-            | Self::UnsupportedCrlSignatureAlgorithmContext(_)
-            | Self::UnsupportedSignatureAlgorithm
-            | Self::UnsupportedSignatureAlgorithmContext(_) => 140,
+            Self::UnsupportedCrlSignatureAlgorithmForPublicKey(_)
+            | Self::UnsupportedSignatureAlgorithmForPublicKey(_) => 150,
+            Self::UnsupportedCrlSignatureAlgorithm(_) | Self::UnsupportedSignatureAlgorithm(_) => {
+                140
+            }
             Self::UnsupportedCriticalExtension => 130,
             Self::UnsupportedCertVersion => 130,
             Self::UnsupportedCrlVersion => 120,
@@ -351,6 +322,7 @@ impl Error {
             Self::MaximumSignatureChecksExceeded => 0,
             Self::MaximumPathBuildCallsExceeded => 0,
             Self::MaximumNameConstraintComparisonsExceeded => 0,
+            Self::MaximumIntermediatesExamined => 0,
 
             // Default catch all error - should be renamed in the future.
             Self::UnknownIssuer => 0,
@@ -366,6 +338,7 @@ impl Error {
             Self::MaximumSignatureChecksExceeded
                 | Self::MaximumPathBuildCallsExceeded
                 | Self::MaximumNameConstraintComparisonsExceeded
+                | Self::MaximumIntermediatesExamined
         )
     }
 }
@@ -387,6 +360,8 @@ impl fmt::Display for Error {
     }
 }
 
+// Keratine: Rattle's core has no `error` module, so the impl is std's, as 0.103 had it; upstream has
+// `impl core::error::Error for Error {}`.
 #[cfg(feature = "std")]
 impl ::std::error::Error for Error {}
 
@@ -433,7 +408,7 @@ pub struct UnsupportedSignatureAlgorithmContext {
 }
 
 /// Trailing data was found while parsing DER-encoded input for the named type.
-#[allow(missing_docs)]
+#[expect(missing_docs)]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DerTypeId {
@@ -463,4 +438,7 @@ pub enum DerTypeId {
     RevokedCertificateExtension,
     RevokedCertEntry,
     IssuingDistributionPoint,
+    IssuerUniqueId,
+    SubjectUniqueId,
+    KeyUsageExtension,
 }

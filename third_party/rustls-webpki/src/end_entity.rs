@@ -1,37 +1,19 @@
-// Copyright 2015-2021 Brian Smith.
-//
-// Permission to use, copy, modify, and/or distribute this software for any
-// purpose with or without fee is hereby granted, provided that the above
-// copyright notice and this permission notice appear in all copies.
-//
-// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES
-// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
-// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
-// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-
 use core::ops::Deref;
 
-use pki_types::{
-    CertificateDer, ServerName, SignatureVerificationAlgorithm, TrustAnchor, UnixTime,
-};
+use pki_types::{CertificateDer, ServerName, SignatureVerificationAlgorithm};
 
-use crate::crl::RevocationOptions;
 use crate::error::Error;
 use crate::subject_name::{verify_dns_names, verify_ip_address_names};
-use crate::verify_cert::{self, ExtendedKeyUsageValidator, VerifiedPath};
-use crate::{cert, sct, signed_data};
+use crate::{DerTypeId, cert, der, sct, signed_data};
 
 /// An end-entity certificate.
 ///
 /// Server certificate processing in a TLS connection consists of several
 /// steps. All of these steps are necessary:
 ///
-/// * [`EndEntityCert::verify_for_usage()`]: Verify that the peer's certificate
-///   is valid for the current usage scenario. For server authentication, use
-///   [`crate::KeyUsage::server_auth()`].
+/// * Build a [`VerifiedPath`][crate::VerifiedPath] using a [PathBuilder][crate::PathBuilder]:
+///   verify that the peer's certificate is valid for the current usage scenario. For server
+///   authentication, use [`crate::ExtendedKeyUsage::SERVER_AUTH`].
 /// * [`EndEntityCert::verify_is_valid_for_subject_name()`]: Verify that the server's
 ///   certificate is valid for the host or IP address that is being connected to.
 /// * [`EndEntityCert::verify_signature()`]: Verify that the signature of server's
@@ -40,9 +22,9 @@ use crate::{cert, sct, signed_data};
 /// Client certificate processing in a TLS connection consists of analogous
 /// steps. All of these steps are necessary:
 ///
-/// * [`EndEntityCert::verify_for_usage()`]: Verify that the peer's certificate
-///   is valid for the current usage scenario. For client authentication, use
-///   [`crate::KeyUsage::client_auth()`].
+/// * Build a [`VerifiedPath`][crate::VerifiedPath] using a [PathBuilder][crate::PathBuilder]:
+///   verify that the peer's certificate is valid for the current usage scenario. For client
+///   authentication, use [`crate::ExtendedKeyUsage::CLIENT_AUTH`].
 /// * [`EndEntityCert::verify_signature()`]: Verify that the signature of client's
 ///   `CertificateVerify` message is valid using the public key from the
 ///   client's certificate.
@@ -50,7 +32,7 @@ use crate::{cert, sct, signed_data};
 /// Although it would be less error-prone to combine all these steps into a
 /// single function call, some significant optimizations are possible if the
 /// three steps are processed separately (in parallel). It does not matter much
-/// which order the steps are done in, but **all of these steps must completed
+/// which order the steps are done in, but **all of these steps must be completed
 /// before application data is sent and before received application data is
 /// processed**. The [`TryFrom`] conversion from `&CertificateDer<'_>` is an
 /// inexpensive operation and is deterministic, so if these tasks are done in
@@ -73,54 +55,6 @@ impl<'a> TryFrom<&'a CertificateDer<'a>> for EndEntityCert<'a> {
 }
 
 impl EndEntityCert<'_> {
-    /// Verifies that the end-entity certificate is valid for use against the
-    /// specified Extended Key Usage (EKU).
-    ///
-    /// * `supported_sig_algs` is the list of signature algorithms that are
-    ///   trusted for use in certificate signatures; the end-entity certificate's
-    ///   public key is not validated against this list.
-    /// * `trust_anchors` is the list of root CAs to trust in the built path.
-    /// * `intermediate_certs` is the sequence of intermediate certificates that
-    ///   a peer sent for the purpose of path building.
-    /// * `time` is the time for which the validation is effective (usually the
-    ///   current time).
-    /// * `usage` is the intended usage of the certificate, indicating what kind
-    ///   of usage we're verifying the certificate for. The default [`ExtendedKeyUsageValidator`]
-    ///   implementation is [`KeyUsage`](crate::KeyUsage).
-    /// * `crls` is the list of certificate revocation lists to check
-    ///   the certificate against.
-    /// * `verify_path` is an optional verification function for path candidates.
-    ///
-    /// If successful, yields a `VerifiedPath` type that can be used to inspect a verified chain
-    /// of certificates that leads from the `end_entity` to one of the `self.trust_anchors`.
-    ///
-    /// `verify_path` will only be called for potentially verified paths, that is, paths that
-    /// have been verified up to the trust anchor. As such, `verify_path()` cannot be used to
-    /// verify a path that doesn't satisfy the constraints listed above; it can only be used to
-    /// reject a path that does satisfy the aforementioned constraints. If `verify_path` returns
-    /// an error, path building will continue in order to try other options.
-    #[allow(clippy::too_many_arguments)]
-    pub fn verify_for_usage<'p>(
-        &'p self,
-        supported_sig_algs: &[&dyn SignatureVerificationAlgorithm],
-        trust_anchors: &'p [TrustAnchor<'_>],
-        intermediate_certs: &'p [CertificateDer<'p>],
-        time: UnixTime,
-        usage: impl ExtendedKeyUsageValidator,
-        revocation: Option<RevocationOptions<'_>>,
-        verify_path: Option<&dyn Fn(&VerifiedPath<'_>) -> Result<(), Error>>,
-    ) -> Result<VerifiedPath<'p>, Error> {
-        verify_cert::ChainOptions {
-            eku: usage,
-            supported_sig_algs,
-            trust_anchors,
-            intermediate_certs,
-            revocation,
-            distrusted_spkis: verify_cert::DISTRUSTED_SPKIS,
-        }
-        .build_chain(self, time, verify_path)
-    }
-
     /// Verifies that the certificate is valid for the given Subject Name.
     pub fn verify_is_valid_for_subject_name(
         &self,
@@ -151,8 +85,8 @@ impl EndEntityCert<'_> {
     /// of {`ECDSA_P256_SHA256`, `ECDSA_P384_SHA256`}, depending on how the TLS
     /// implementation is configured.
     ///
-    /// For current TLS 1.3 drafts, `signature_alg` corresponds to TLS's
-    /// `algorithm` fields of type `SignatureScheme`. There is (currently) a
+    /// For TLS 1.3 (RFC 8446), `signature_alg` corresponds to TLS's
+    /// `algorithm` field of type `SignatureScheme`. There is (currently) a
     /// one-to-one correspondence between TLS 1.3's `SignatureScheme` and
     /// `SignatureVerificationAlgorithm`.
     pub fn verify_signature(
@@ -161,6 +95,14 @@ impl EndEntityCert<'_> {
         msg: &[u8],
         signature: &[u8],
     ) -> Result<(), Error> {
+        // RFC 5280 section 4.2.1.3 requires the digitalSignature bit to be asserted before the
+        // certificate's public key may be used to verify signatures. Historically the absence of
+        // a KeyUsage extension has been tolerated and treated as if all usages were asserted, so
+        // we only enforce digitalSignature when a KeyUsage extension is present.
+        if let Some(key_usage) = self.inner.key_usage {
+            check_key_usage_digital_signature(key_usage)?;
+        }
+
         signed_data::verify_signature(
             signature_alg,
             self.inner.spki,
@@ -183,6 +125,22 @@ impl EndEntityCert<'_> {
     }
 }
 
+/// Check that an end-entity certificate asserts the digitalSignature bit in its KeyUsage extension.
+///
+/// <https://www.rfc-editor.org/info/rfc5280/#section-4.2.1.3>
+fn check_key_usage_digital_signature(key_usage: untrusted::Input<'_>) -> Result<(), Error> {
+    let bit_string = key_usage.read_all(Error::TrailingData(DerTypeId::BitString), |reader| {
+        der::expect_tag(reader, der::Tag::BitString)
+    })?;
+
+    // The KeyUsage extension is a BIT STRING; digitalSignature is bit 0.
+    const DIGITAL_SIGNATURE: usize = 0;
+    match der::bit_string_flags(bit_string)?.bit_set(DIGITAL_SIGNATURE) {
+        true => Ok(()),
+        false => Err(Error::KeyUsageMissingDigitalSignature),
+    }
+}
+
 impl<'a> Deref for EndEntityCert<'a> {
     type Target = cert::Cert<'a>;
 
@@ -191,7 +149,6 @@ impl<'a> Deref for EndEntityCert<'a> {
     }
 }
 
-#[cfg(feature = "alloc")]
 // Keratine: off, since these tests make certificates with rcgen, which builds on ring or aws-lc-rs; upstream has
 // `#[cfg(test)]`.
 #[cfg(all(test, feature = "rcgen"))]

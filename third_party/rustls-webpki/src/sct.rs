@@ -1,3 +1,4 @@
+use core::error::Error as StdError;
 use core::fmt;
 use core::marker::PhantomData;
 
@@ -151,8 +152,7 @@ impl fmt::Display for Error {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for Error {}
+impl StdError for Error {}
 
 #[cfg(test)]
 mod tests {

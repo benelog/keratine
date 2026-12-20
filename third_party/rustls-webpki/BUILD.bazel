@@ -1,8 +1,8 @@
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
-# rustls-webpki 0.103.17 from crates.io, under its ISC licence, with `alloc` and `std` and neither `ring` nor
-# `aws-lc-rs`: X.509 path building and checking for the Web PKI. Its signature algorithms come from the caller, such as
-# //kera-webpki-algs. README.md says what was changed and how the sources were made.
+# rustls-webpki 0.104.0-alpha.9 from crates.io, under its ISC licence, with `alloc` and `std`: X.509 path building and
+# checking for the Web PKI. Its signature algorithms come from the caller, such as //kera-webpki-algs, since 0.104 has
+# none of its own. README.md says what was changed and how the sources were made.
 rattle_library(
     name = "webpki",
     # time.rs has a constant range of digits.

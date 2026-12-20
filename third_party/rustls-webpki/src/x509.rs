@@ -1,17 +1,3 @@
-// Copyright 2015 Brian Smith.
-//
-// Permission to use, copy, modify, and/or distribute this software for any
-// purpose with or without fee is hereby granted, provided that the above
-// copyright notice and this permission notice appear in all copies.
-//
-// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES
-// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
-// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
-// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-
 use crate::der::{self, CONSTRUCTED, CONTEXT_SPECIFIC, DerIterator, FromDer};
 use crate::error::{DerTypeId, Error};
 use crate::subject_name::GeneralName;
@@ -64,21 +50,12 @@ pub(crate) fn set_extension_once<T>(
 pub(crate) fn remember_extension(
     extension: &Extension<'_>,
     ext_policy: UnknownExtensionPolicy,
-    mut handler: impl FnMut(u8) -> Result<(), Error>,
+    mut handler: impl FnMut(ExtensionOid) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    // ISO arc for standard certificate and CRL extensions.
-    // https://www.rfc-editor.org/rfc/rfc5280#appendix-A.2
-    static ID_CE: [u8; 2] = oid![2, 5, 29];
-
-    if extension.id.len() != ID_CE.len() + 1
-        || !extension.id.as_slice_less_safe().starts_with(&ID_CE)
-    {
-        return extension.unsupported(ext_policy);
+    match ExtensionOid::lookup(extension.id) {
+        Some(oid) => handler(oid),
+        None => extension.unsupported(ext_policy),
     }
-
-    // safety: we verify len is non-zero and has the correct prefix above.
-    let last_octet = *extension.id.as_slice_less_safe().last().unwrap();
-    handler(last_octet)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -89,7 +66,7 @@ pub(crate) enum UnknownExtensionPolicy {
 }
 
 /// A certificate revocation list (CRL) distribution point name, describing a source of
-/// CRL information for a given certificate as described in RFC 5280 section 4.2.3.13[^1].
+/// CRL information for a given certificate as described in RFC 5280 section 4.2.1.13[^1].
 ///
 /// [^1]: <https://datatracker.ietf.org/doc/html/rfc5280#section-4.2.1.13>
 pub(crate) enum DistributionPointName<'a> {
@@ -118,6 +95,25 @@ impl<'a> FromDer<'a> for DistributionPointName<'a> {
     const TYPE_ID: DerTypeId = DerTypeId::DistributionPointName;
 }
 
+/// Simplified representation of supported extension OIDs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExtensionOid {
+    /// Extensions whose OID is under `id-ce` arc.
+    Standard(u8),
+    /// The OID given by `SCT_LIST_OID`.
+    SignedCertificateTimestampList,
+}
+
+impl ExtensionOid {
+    fn lookup(id: untrusted::Input<'_>) -> Option<Self> {
+        match id.as_slice_less_safe() {
+            v if v == SCT_LIST_OID => Some(Self::SignedCertificateTimestampList),
+            [first, second, x] if [*first, *second] == ID_CE => Some(Self::Standard(*x)),
+            _ => None,
+        }
+    }
+}
+
 /// This is 1.3.6.1.4.1.11129.2.4.2, as defined in RFC6962
 ///
 /// In full this is:
@@ -131,4 +127,13 @@ impl<'a> FromDer<'a> for DistributionPointName<'a> {
 /// limb greater than 7 bits, so this is a manual expansion.
 ///
 /// <https://datatracker.ietf.org/doc/html/rfc6962#section-3.3>
-pub(crate) const SCT_LIST_OID: [u8; 10] = [40 + 3, 6, 1, 4, 1, 214, 121, 2, 4, 2];
+const SCT_LIST_OID: [u8; 10] = [40 + 3, 6, 1, 4, 1, 214, 121, 2, 4, 2];
+
+/// ISO arc for standard certificate and CRL extensions.
+///
+/// ```text
+/// id-ce OBJECT IDENTIFIER  ::=  {joint-iso-ccitt(2) ds(5) 29}
+/// ```
+///
+/// <https://www.rfc-editor.org/rfc/rfc5280#appendix-A.2>
+const ID_CE: [u8; 2] = oid!(2, 5, 29);

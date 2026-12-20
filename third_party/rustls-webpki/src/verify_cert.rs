@@ -1,21 +1,8 @@
-// Copyright 2015 Brian Smith.
-//
-// Permission to use, copy, modify, and/or distribute this software for any
-// purpose with or without fee is hereby granted, provided that the above
-// copyright notice and this permission notice appear in all copies.
-//
-// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES
-// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
-// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
-// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 use core::fmt;
 use core::ops::ControlFlow;
+use core::time::Duration;
 
 #[cfg(feature = "alloc")]
 use pki_types::SubjectPublicKeyInfoDer;
@@ -28,28 +15,83 @@ use crate::end_entity::EndEntityCert;
 use crate::error::Error;
 #[cfg(feature = "alloc")]
 use crate::spki_for_anchor;
-use crate::{public_values_eq, signed_data, subject_name};
+use crate::{DerTypeId, public_values_eq, subject_name};
 
+/// Build a [`VerifiedPath`] for an end-entity certificate from the given trust anchors.
 // Use `'a` for lifetimes that we don't care about, `'p` for lifetimes that become a part of
 // the `VerifiedPath`.
-pub(crate) struct ChainOptions<'a, 'p, V> {
-    pub(crate) eku: V,
+pub struct PathBuilder<'a, 'p> {
+    pub(crate) eku: &'a dyn ExtendedKeyUsageValidator,
     pub(crate) supported_sig_algs: &'a [&'a dyn SignatureVerificationAlgorithm],
     pub(crate) trust_anchors: &'p [TrustAnchor<'p>],
-    pub(crate) intermediate_certs: &'p [CertificateDer<'p>],
+    pub(crate) intermediate_certs: &'a [&'p [CertificateDer<'p>]],
     pub(crate) revocation: Option<RevocationOptions<'a>>,
-    pub(crate) distrusted_spkis: &'a [&'a [u8]],
+    #[expect(clippy::type_complexity)]
+    pub(crate) verify_path: Option<&'a dyn Fn(&VerifiedPath<'_>) -> Result<(), Error>>,
+    distrusted_spkis: &'a [&'a [u8]],
 }
 
-impl<'a, 'p: 'a, V: ExtendedKeyUsageValidator> ChainOptions<'a, 'p, V> {
-    pub(crate) fn build_chain(
+impl<'a, 'p: 'a> PathBuilder<'a, 'p> {
+    /// Build a new [`PathBuilder`] with the given parameters.
+    ///
+    /// * `intermediate_certs` is a list of lists of intermediate certificates to use for path
+    ///   building. These are typically sent by the peer, and may be supplemented by other
+    ///   sources. They are not trusted, but can be used to build a path to a trusted root.
+    /// * `revocation` provides the revocation options to use for path building. If `None`, no
+    ///   revocation checks will be performed.
+    /// * `eku` is the intended usage of the certificate, indicating what kind
+    ///   of usage we're verifying the certificate for. The default [`ExtendedKeyUsageValidator`]
+    ///   implementation is [`ExtendedKeyUsage`].
+    /// * `supported_sig_algs` is the list of signature algorithms that are
+    ///   trusted for use in certificate signatures; the end-entity certificate's
+    ///   public key is not validated against this list.
+    /// * `trust_anchors` is the list of root CAs to trust in the built path.
+    pub fn new(
+        intermediate_certs: &'a [&'p [CertificateDer<'p>]],
+        revocation: Option<RevocationOptions<'a>>,
+        eku: &'p dyn ExtendedKeyUsageValidator,
+        supported_sig_algs: &'a [&'a dyn SignatureVerificationAlgorithm],
+        trust_anchors: &'p [TrustAnchor<'p>],
+    ) -> Self {
+        Self {
+            eku,
+            supported_sig_algs,
+            trust_anchors,
+            intermediate_certs,
+            revocation,
+            verify_path: None,
+            distrusted_spkis: DISTRUSTED_SPKIS,
+        }
+    }
+
+    /// Set a path verification function to use for path building.
+    ///
+    /// `verify()` will only be called for potentially verified paths, that is, paths that
+    /// have been verified up to the trust anchor. As such, `verify()` cannot be used to
+    /// verify a path that doesn't satisfy the constraints listed above; it can only be used to
+    /// reject a path that does satisfy the aforementioned constraints. If `verify()` returns
+    /// an error, path building will continue in order to try other options.
+    ///
+    /// By default, no additional path verification is done.
+    pub fn with_path_verification(
+        mut self,
+        verify: &'a dyn Fn(&VerifiedPath<'_>) -> Result<(), Error>,
+    ) -> Self {
+        self.verify_path = Some(verify);
+        self
+    }
+
+    /// Build a [`VerifiedPath`] for `end_entity` at the given `time`.
+    ///
+    /// If successful, yields a `VerifiedPath` type that can be used to inspect a verified chain
+    /// of certificates that leads from the `end_entity` to one of the `self.trust_anchors`.
+    pub fn build(
         &self,
         end_entity: &'p EndEntityCert<'p>,
         time: UnixTime,
-        verify_path: Option<&dyn Fn(&VerifiedPath<'_>) -> Result<(), Error>>,
     ) -> Result<VerifiedPath<'p>, Error> {
         let mut path = PartialPath::new(end_entity);
-        match self.build_chain_inner(&mut path, time, verify_path, 0, &mut Budget::default()) {
+        match self.build_chain_inner(&mut path, time, 0, &mut Budget::default()) {
             Ok(anchor) => Ok(VerifiedPath::new(end_entity, anchor, path)),
             Err(ControlFlow::Break(err)) | Err(ControlFlow::Continue(err)) => Err(err),
         }
@@ -59,7 +101,6 @@ impl<'a, 'p: 'a, V: ExtendedKeyUsageValidator> ChainOptions<'a, 'p, V> {
         &self,
         path: &mut PartialPath<'p>,
         time: UnixTime,
-        verify_path: Option<&dyn Fn(&VerifiedPath<'_>) -> Result<(), Error>>,
         sub_ca_count: usize,
         budget: &mut Budget,
     ) -> Result<&'p TrustAnchor<'p>, ControlFlow<Error, Error>> {
@@ -72,7 +113,7 @@ impl<'a, 'p: 'a, V: ExtendedKeyUsageValidator> ChainOptions<'a, 'p, V> {
 
         let role = path.node().role();
 
-        check_issuer_independent_properties(path.head(), time, role, sub_ca_count, &self.eku)?;
+        check_issuer_independent_properties(path.head(), time, role, sub_ca_count, self.eku)?;
 
         // TODO: HPKP checks.
 
@@ -94,9 +135,8 @@ impl<'a, 'p: 'a, V: ExtendedKeyUsageValidator> ChainOptions<'a, 'p, V> {
                 self.check_signed_chain(&node, time, trust_anchor, budget)?;
                 check_signed_chain_name_constraints(&node, trust_anchor, budget)?;
 
-                let verify = match verify_path {
-                    Some(verify) => verify,
-                    None => return Ok(trust_anchor),
+                let Some(verify) = self.verify_path else {
+                    return Ok(trust_anchor);
                 };
 
                 let candidate = VerifiedPath {
@@ -121,11 +161,11 @@ impl<'a, 'p: 'a, V: ExtendedKeyUsageValidator> ChainOptions<'a, 'p, V> {
             Err(ControlFlow::Continue(err)) => err,
         };
 
-        loop_while_non_fatal_error(err, self.intermediate_certs, |cert_der| {
-            let potential_issuer = Cert::from_der(untrusted::Input::from(cert_der))?;
-            if !public_values_eq(potential_issuer.subject, path.head().issuer) {
-                return Err(Error::UnknownIssuer.into());
-            }
+        let candidates = self.intermediate_certs.iter().copied().flatten();
+        loop_while_non_fatal_error(err, candidates, |cert_der| {
+            budget.consume_intermediate_examination()?;
+            let potential_issuer =
+                Cert::from_der_for_subject(untrusted::Input::from(cert_der), path.head().issuer)?;
 
             // Prevent loops; see RFC 4158 section 5.2.
             if path.node().iter().any(|prev| {
@@ -142,7 +182,7 @@ impl<'a, 'p: 'a, V: ExtendedKeyUsageValidator> ChainOptions<'a, 'p, V> {
 
             budget.consume_build_chain_call()?;
             path.push(potential_issuer)?;
-            let result = self.build_chain_inner(path, time, verify_path, next_sub_ca_count, budget);
+            let result = self.build_chain_inner(path, time, next_sub_ca_count, budget);
             if result.is_err() {
                 path.pop();
             }
@@ -162,12 +202,9 @@ impl<'a, 'p: 'a, V: ExtendedKeyUsageValidator> ChainOptions<'a, 'p, V> {
         let mut issuer_subject = untrusted::Input::from(trust_anchor.subject.as_ref());
         let mut issuer_key_usage = None; // TODO(XXX): Consider whether to track TrustAnchor KU.
         for path in path.iter() {
-            signed_data::verify_signed_data(
-                self.supported_sig_algs,
-                spki_value,
-                &path.cert.signed_data,
-                budget,
-            )?;
+            path.cert
+                .signed_data
+                .verify(self.supported_sig_algs, spki_value, budget)?;
 
             if let Some(revocation_opts) = &self.revocation {
                 revocation_opts.check(
@@ -190,9 +227,7 @@ impl<'a, 'p: 'a, V: ExtendedKeyUsageValidator> ChainOptions<'a, 'p, V> {
     }
 }
 
-/// Path from end-entity certificate to trust anchor that's been verified.
-///
-/// See [`EndEntityCert::verify_for_usage()`] for more details on what verification entails.
+/// Path from end-entity certificate to trust anchor that's been verified by a [`PathBuilder`].
 pub struct VerifiedPath<'p> {
     end_entity: &'p EndEntityCert<'p>,
     intermediates: Intermediates<'p>,
@@ -213,6 +248,25 @@ impl<'p> VerifiedPath<'p> {
             },
             anchor,
         }
+    }
+
+    /// Yields the last moment at which this path is valid.
+    ///
+    /// This is the earliest `notAfter` of the end-entity and intermediate certificates in
+    /// the path: the path is valid up to and including this time, and invalid afterwards.
+    /// Trust anchors carry no validity period, so do not contribute.
+    ///
+    /// There is no guarantee that the same verification after this time will fail, as
+    /// there may be other valid paths that could be found instead.
+    ///
+    /// This only considers certificate validity periods: it does not account for the
+    /// freshness of any revocation information that was used during verification.
+    pub fn not_after(&self) -> UnixTime {
+        let mut earliest = cert_not_after(self.end_entity);
+        for cert in self.intermediate_certificates() {
+            earliest = earliest.min(cert_not_after(cert));
+        }
+        earliest
     }
 
     /// Yields a (double-ended) iterator over the intermediate certificates in this path.
@@ -240,6 +294,20 @@ impl<'p> VerifiedPath<'p> {
             None => spki_for_anchor(self.anchor),
         }
     }
+}
+
+/// Returns the `notAfter` of `cert`.
+///
+/// The validity of every certificate in a [`VerifiedPath`] has already been checked
+/// by [`check_validity()`], so parsing cannot fail here; if it somehow did, we
+/// conservatively treat the certificate as already expired.
+fn cert_not_after(cert: &Cert<'_>) -> UnixTime {
+    cert.validity
+        .read_all(Error::BadDer, |input| {
+            let _not_before = UnixTime::from_der(input)?;
+            UnixTime::from_der(input)
+        })
+        .unwrap_or(UnixTime::since_unix_epoch(Duration::ZERO))
 }
 
 /// Iterator over a path's intermediate certificates.
@@ -276,7 +344,7 @@ impl DoubleEndedIterator for IntermediateIterator<'_> {
     }
 }
 
-#[allow(clippy::large_enum_variant)]
+#[expect(clippy::large_enum_variant)]
 enum Intermediates<'a> {
     Owned {
         certs: [Option<Cert<'a>>; MAX_SUB_CA_COUNT],
@@ -319,6 +387,7 @@ pub(crate) struct Budget {
     signatures: usize,
     build_chain_calls: usize,
     name_constraint_comparisons: usize,
+    intermediates: usize,
 }
 
 impl Budget {
@@ -337,6 +406,15 @@ impl Budget {
             .build_chain_calls
             .checked_sub(1)
             .ok_or(Error::MaximumPathBuildCallsExceeded)?;
+        Ok(())
+    }
+
+    #[inline]
+    fn consume_intermediate_examination(&mut self) -> Result<(), Error> {
+        self.intermediates = self
+            .intermediates
+            .checked_sub(1)
+            .ok_or(Error::MaximumIntermediatesExamined)?;
         Ok(())
     }
 
@@ -366,6 +444,20 @@ impl Default for Budget {
             // This limit is taken from golang crypto/x509's default, see:
             // <https://github.com/golang/go/blob/ac17bb6f13979f2ab9fcd45f0758b43ed72d0973/src/crypto/x509/verify.go#L588-L592>
             name_constraint_comparisons: 250_000,
+
+            // This bounds the total number of intermediates examined (and at least partly
+            // parsed) across the whole search.  Without it, the cost of a search is up to
+            // `build_chain_calls * (number of intermediates)`, and the intermediates may be
+            // attacker-supplied padding that matches nothing.
+            //
+            // A search that finds a path without backtracking scans the list at most once per
+            // issuer it adds, so examines at most `MAX_SUB_CA_COUNT * (number of intermediates)`.
+            // This limit therefore allows a direct path through about 80,000 intermediates, or
+            // through 10,000 intermediates while abandoning about 40 dead-end branches.
+            //
+            // An examination costs roughly 60ns (subject mismatch) to 160ns (full parse) on a
+            // 2023 laptop CPU, so exhausting this budget takes under 100ms.
+            intermediates: 500_000,
         }
     }
 }
@@ -375,7 +467,7 @@ fn check_issuer_independent_properties(
     time: UnixTime,
     role: Role,
     sub_ca_count: usize,
-    eku: &impl ExtendedKeyUsageValidator,
+    eku: &dyn ExtendedKeyUsageValidator,
 ) -> Result<(), Error> {
     // TODO: check_distrust(trust_anchor_subject, trust_anchor_spki)?;
     // TODO: Check signature algorithm like mozilla::pkix.
@@ -395,12 +487,44 @@ fn check_issuer_independent_properties(
     })?;
     untrusted::read_all_optional(cert.eku, Error::BadDer, |input| check_eku(input, eku))?;
 
+    if let Some(key_usage) = cert.key_usage {
+        // RFC 5280 requires the KeyUsage extension be present in CA certificates, but historically
+        // its absence has been tolerated and treated as if all usages were asserted. We follow that
+        // convention here and only enforce keyCertSign when a KeyUsage extension is present.
+        check_key_usage_cert_sign(key_usage, role)?;
+    }
+
     Ok(())
+}
+
+/// Check that issuer certificate have the keyCertSign bit set in their KeyUsage extension.
+///
+/// <https://www.rfc-editor.org/info/rfc5280/#section-4.2.1.3>
+/// <https://www.rfc-editor.org/info/rfc5280/#section-6.1.4> step (n)
+fn check_key_usage_cert_sign(key_usage: untrusted::Input<'_>, role: Role) -> Result<(), Error> {
+    // The KeyUsage extension is a BIT STRING; keyCertSign is bit 5.
+    const KEY_CERT_SIGN: usize = 5;
+
+    key_usage.read_all(
+        Error::TrailingData(DerTypeId::KeyUsageExtension),
+        |reader| {
+            let bit_string = der::expect_tag(reader, der::Tag::BitString)?;
+            match (
+                role,
+                der::bit_string_flags(bit_string)?.bit_set(KEY_CERT_SIGN),
+            ) {
+                (Role::Issuer, true) | (Role::EndEntity, false) => Ok(()),
+                (Role::Issuer, false) => Err(Error::IssuerNotCertSigner),
+                // Disallowed per https://datatracker.ietf.org/doc/html/rfc5280#section-4.2.1.9
+                (Role::EndEntity, true) => Err(Error::EndEntityCertHasCertSignKeyUsage),
+            }
+        },
+    )
 }
 
 fn check_eku(
     input: Option<&mut untrusted::Reader<'_>>,
-    eku: &impl ExtendedKeyUsageValidator,
+    eku: &dyn ExtendedKeyUsageValidator,
 ) -> Result<(), Error> {
     match input {
         Some(input) if input.at_end() => Err(Error::EmptyEkuExtension),
@@ -411,7 +535,7 @@ fn check_eku(
     }
 }
 
-// https://tools.ietf.org/html/rfc5280#section-4.1.2.5
+// https://www.rfc-editor.org/info/rfc5280/#section-4.1.2.5
 fn check_validity(input: &mut untrusted::Reader<'_>, time: UnixTime) -> Result<(), Error> {
     let not_before = UnixTime::from_der(input)?;
     let not_after = UnixTime::from_der(input)?;
@@ -433,7 +557,7 @@ fn check_validity(input: &mut untrusted::Reader<'_>, time: UnixTime) -> Result<(
     Ok(())
 }
 
-// https://tools.ietf.org/html/rfc5280#section-4.2.1.9
+// https://www.rfc-editor.org/info/rfc5280/#section-4.2.1.9
 fn check_basic_constraints(
     input: Option<&mut untrusted::Reader<'_>>,
     role: Role,
@@ -468,14 +592,14 @@ fn check_basic_constraints(
     }
 }
 
-/// Additional context for the `RequiredEkuNotFoundContext` error variant.
+/// Additional context for the [`Error::RequiredEkuNotFound`] error variant.
 ///
 /// The contents of this type depend on whether the `alloc` feature is enabled.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RequiredEkuNotFoundContext {
     /// The required ExtendedKeyUsage.
     #[cfg(feature = "alloc")]
-    pub required: KeyUsage,
+    pub required: ExtendedKeyUsage,
     /// The ExtendedKeyUsage OIDs present in the certificate.
     #[cfg(feature = "alloc")]
     pub present: Vec<Vec<usize>>,
@@ -488,8 +612,8 @@ impl fmt::Debug for RequiredEkuNotFoundContext {
         builder.field(
             "required",
             match &self.required.inner {
-                ExtendedKeyUsage::Required(inner) => inner,
-                ExtendedKeyUsage::RequiredIfPresent(inner) => inner,
+                EkuValidationMode::Required(inner) => inner,
+                EkuValidationMode::RequiredIfPresent(inner) => inner,
             },
         );
         #[cfg(feature = "alloc")]
@@ -532,36 +656,22 @@ impl fmt::Debug for EkuListDebug<'_> {
 ///
 /// <https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12>
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct KeyUsage {
-    inner: ExtendedKeyUsage,
+pub struct ExtendedKeyUsage {
+    inner: EkuValidationMode,
 }
 
-impl KeyUsage {
-    /// Construct a new [`KeyUsage`] as appropriate for server certificate authentication.
-    ///
-    /// As specified in <https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12>, this does not require the certificate to specify the eKU extension.
-    pub const fn server_auth() -> Self {
-        Self::required_if_present(EKU_SERVER_AUTH)
-    }
-
-    /// Construct a new [`KeyUsage`] as appropriate for client certificate authentication.
-    ///
-    /// As specified in <>, this does not require the certificate to specify the eKU extension.
-    pub const fn client_auth() -> Self {
-        Self::required_if_present(EKU_CLIENT_AUTH)
-    }
-
-    /// Construct a new [`KeyUsage`] requiring a certificate to support the specified OID.
+impl ExtendedKeyUsage {
+    /// Construct a new [`ExtendedKeyUsage`] requiring a certificate to support the specified OID.
     pub const fn required(oid: &'static [u8]) -> Self {
         Self {
-            inner: ExtendedKeyUsage::Required(KeyPurposeId::new(oid)),
+            inner: EkuValidationMode::Required(KeyPurposeId::new(oid)),
         }
     }
 
-    /// Construct a new [`KeyUsage`] requiring a certificate to support the specified OID, if the certificate has EKUs.
+    /// Construct a new [`ExtendedKeyUsage`] requiring a certificate to support the specified OID, if the certificate has EKUs.
     pub const fn required_if_present(oid: &'static [u8]) -> Self {
         Self {
-            inner: ExtendedKeyUsage::RequiredIfPresent(KeyPurposeId::new(oid)),
+            inner: EkuValidationMode::RequiredIfPresent(KeyPurposeId::new(oid)),
         }
     }
 
@@ -569,12 +679,32 @@ impl KeyUsage {
     pub fn oid_values(&self) -> impl Iterator<Item = usize> + '_ {
         OidDecoder::new(
             match &self.inner {
-                ExtendedKeyUsage::Required(eku) => eku,
-                ExtendedKeyUsage::RequiredIfPresent(eku) => eku,
+                EkuValidationMode::Required(eku) => eku,
+                EkuValidationMode::RequiredIfPresent(eku) => eku,
             }
             .oid_value
             .as_slice_less_safe(),
         )
+    }
+
+    /// An [`ExtendedKeyUsage`] for server certificate authentication.
+    ///
+    /// As specified in <https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12>, this does not
+    /// require the certificate to specify the eKU extension.
+    // Keratine: a function, as 0.103's `KeyUsage::server_auth()` was, since the prover can't yet take a constant
+    // that holds untrusted's `Input`, a private field that holds a pointer; upstream has
+    // `pub const SERVER_AUTH: Self = Self::required_if_present(EKU_SERVER_AUTH);`.
+    pub const fn server_auth() -> Self {
+        Self::required_if_present(EKU_SERVER_AUTH)
+    }
+
+    /// An [`ExtendedKeyUsage`] as appropriate for client certificate authentication.
+    ///
+    /// As specified in <https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12>, this does not require the certificate to specify the eKU extension.
+    // Keratine: a function, for the reason `server_auth` gives; upstream has
+    // `pub const CLIENT_AUTH: Self = Self::required_if_present(EKU_CLIENT_AUTH);`.
+    pub const fn client_auth() -> Self {
+        Self::required_if_present(EKU_CLIENT_AUTH)
     }
 
     /// Human-readable representation of the server authentication OID.
@@ -583,8 +713,8 @@ impl KeyUsage {
     pub const CLIENT_AUTH_REPR: &[usize] = &[1, 3, 6, 1, 5, 5, 7, 3, 2];
 }
 
-impl ExtendedKeyUsageValidator for KeyUsage {
-    // https://tools.ietf.org/html/rfc5280#section-4.2.1.12
+impl ExtendedKeyUsageValidator for ExtendedKeyUsage {
+    // https://www.rfc-editor.org/info/rfc5280/#section-4.2.1.12
     fn validate(&self, iter: KeyPurposeIdIter<'_, '_>) -> Result<(), Error> {
         let mut empty = true;
         #[cfg(feature = "alloc")]
@@ -602,22 +732,14 @@ impl ExtendedKeyUsageValidator for KeyUsage {
         }
 
         match (empty, self.inner) {
-            (true, ExtendedKeyUsage::RequiredIfPresent(_)) => Ok(()),
-            _ => Err(Error::RequiredEkuNotFoundContext(
-                RequiredEkuNotFoundContext {
-                    #[cfg(feature = "alloc")]
-                    required: Self { inner: self.inner },
-                    #[cfg(feature = "alloc")]
-                    present,
-                },
-            )),
+            (true, EkuValidationMode::RequiredIfPresent(_)) => Ok(()),
+            _ => Err(Error::RequiredEkuNotFound(RequiredEkuNotFoundContext {
+                #[cfg(feature = "alloc")]
+                required: Self { inner: self.inner },
+                #[cfg(feature = "alloc")]
+                present,
+            })),
         }
-    }
-}
-
-impl<V: ExtendedKeyUsageValidator> ExtendedKeyUsageValidator for &V {
-    fn validate(&self, iter: KeyPurposeIdIter<'_, '_>) -> Result<(), Error> {
-        (*self).validate(iter)
     }
 }
 
@@ -628,13 +750,13 @@ pub trait ExtendedKeyUsageValidator {
     /// `iter` yields the EKU OIDs in the certificate, or an error if the EKU extension
     /// is malformed. `validate()` should yield `Ok(())` if the EKU values match the
     /// required policy, or an `Error` if they do not. Ideally the `Error` should be
-    /// `Error::RequiredEkuNotFoundContext` if the policy is not met.
+    /// `Error::RequiredEkuNotFound` if the policy is not met.
     fn validate(&self, iter: KeyPurposeIdIter<'_, '_>) -> Result<(), Error>;
 }
 
 /// Extended Key Usage (EKU) of a certificate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ExtendedKeyUsage {
+enum EkuValidationMode {
     /// The certificate must contain the specified [`KeyPurposeId`] as EKU.
     Required(KeyPurposeId<'static>),
 
@@ -642,7 +764,7 @@ enum ExtendedKeyUsage {
     RequiredIfPresent(KeyPurposeId<'static>),
 }
 
-impl ExtendedKeyUsage {
+impl EkuValidationMode {
     fn id(&self) -> KeyPurposeId<'static> {
         match self {
             Self::Required(id) => *id,
@@ -728,14 +850,14 @@ const EKU_SERVER_AUTH: &[u8] = &oid!(1, 3, 6, 1, 5, 5, 7, 3, 1);
 // id-kp-clientAuth   OBJECT IDENTIFIER ::= { id-kp 2 }
 const EKU_CLIENT_AUTH: &[u8] = &oid!(1, 3, 6, 1, 5, 5, 7, 3, 2);
 
-struct OidDecoder<'a> {
+pub(crate) struct OidDecoder<'a> {
     encoded: &'a [u8],
     left: Option<usize>,
     first: bool,
 }
 
 impl<'a> OidDecoder<'a> {
-    fn new(encoded: &'a [u8]) -> Self {
+    pub(crate) fn new(encoded: &'a [u8]) -> Self {
         Self {
             encoded,
             left: None,
@@ -752,13 +874,8 @@ impl Iterator for OidDecoder<'_> {
             return Some(next);
         }
 
-        // Keratine: typed for the method calls below, as upstream's main has it since 0.104; 0.103 has
-        // `let mut cur = 0;`.
         let mut cur = 0_usize;
         for (i, &byte) in self.encoded.iter().enumerate() {
-            // Keratine: an arc takes 7 bits a byte (X.690, 8.19.2), and saturates rather than wraps, as upstream's
-            // main has it since rustls/webpki#401 and #478, which 0.103 lacks; 0.103 has
-            // `cur = (cur << 8) + usize::from(byte & 0x7f);`.
             cur = cur
                 .saturating_mul(128)
                 .saturating_add(usize::from(byte & 0x7f));
@@ -787,7 +904,7 @@ impl Iterator for OidDecoder<'_> {
     }
 }
 
-fn loop_while_non_fatal_error<'a, V: IntoIterator + 'a>(
+fn loop_while_non_fatal_error<'a, V: IntoIterator>(
     default_error: Error,
     values: V,
     mut f: impl FnMut(V::Item) -> Result<&'a TrustAnchor<'a>, ControlFlow<Error, Error>>,
@@ -934,7 +1051,7 @@ pub(crate) enum Role {
 }
 
 // SPKI SEQUENCE contents (without tag/length) that should invalidate any path containing them.
-pub(crate) const DISTRUSTED_SPKIS: &[&[u8]] = &[
+const DISTRUSTED_SPKIS: &[&[u8]] = &[
     /* bytes of data/distrusted/EMDVTLSCAG3B.spki.der */ b"0\x10\x06\x07*\x86H\xce=\x02\x01\x06\x05+\x81\x04\x00\"\x03b\x00\x04\xe7\x9e\xd9\xc0J\x97s\xc4s^Q\x11\
         \x1d\xa8Z\xc2\xbd^d\xab7K\x80\xe1,\xbc 8\xec\x1eO\x0e;\x81/\xc9\x85\x9e\x1eg\xaf\xb0N/\x8b\xc9\x7ft\x85\
         \xbae\xaa\x91\x1e\xe8\xa4\xe4[b\xd5\xcc\x03\xd5k\xe6x\xb3\xc3\x8c\xb4\xdc\x93|\xa2F\x0e#\x84S\xc8\x92\
@@ -969,52 +1086,62 @@ pub(crate) const DISTRUSTED_SPKIS: &[&[u8]] = &[
         \xe4\xb8\xfa\xef",
 ];
 
-#[cfg(all(test, feature = "alloc", any(feature = "ring", feature = "aws-lc-rs")))]
+// Keratine: off, since these tests make certificates with rcgen, which builds on ring or aws-lc-rs, and verify them
+// with aws-lc-rs; upstream has `#[cfg(all(test, feature = "alloc"))]`.
+#[cfg(all(test, feature = "alloc", feature = "rcgen"))]
 mod tests {
     use alloc::borrow::ToOwned;
     use alloc::string::{String, ToString};
-    use std::dbg;
-    use std::slice;
+    use std::{dbg, slice};
+
+    use rcgen::{CertifiedIssuer, Issuer, KeyPair, SigningKey};
 
     use super::*;
     use crate::test_utils;
     use crate::test_utils::{issuer_params, make_end_entity, make_issuer};
     use crate::trust_anchor::anchor_from_trusted_cert;
-    use rcgen::{CertifiedIssuer, Issuer, KeyPair, SigningKey};
 
     #[test]
     fn roundtrip() {
-        // 2.999.3 -> 1079.3 -> [0x84, 0x37, 0x3]
-        const ENCODED: &[u8] = &[0x84, 0x37, 0x3];
+        // 2.39.3 -> [0x77, 0x3]
+        const ENCODED: &[u8] = &[0x77, 0x3];
         let decoded = OidDecoder::new(ENCODED);
-        assert_eq!(decoded.collect::<Vec<_>>(), [2, 999, 3]);
+        assert_eq!(decoded.collect::<Vec<_>>(), [2, 39, 3]);
+
+        // 1.2.840.113549.1.1.11 -> [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]
+        // (checks OID paths needing more than one byte per element)
+        const ENCODED_LARGE: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+        let decoded = OidDecoder::new(ENCODED_LARGE);
+        assert_eq!(decoded.collect::<Vec<_>>(), [1, 2, 840, 113549, 1, 1, 11]);
     }
 
     #[test]
     fn oid_decoding() {
         assert_eq!(
-            KeyUsage::server_auth().oid_values().collect::<Vec<_>>(),
-            KeyUsage::SERVER_AUTH_REPR
+            ExtendedKeyUsage::SERVER_AUTH
+                .oid_values()
+                .collect::<Vec<_>>(),
+            ExtendedKeyUsage::SERVER_AUTH_REPR
         );
         assert_eq!(
-            KeyUsage::client_auth().oid_values().collect::<Vec<_>>(),
-            KeyUsage::CLIENT_AUTH_REPR
+            ExtendedKeyUsage::CLIENT_AUTH
+                .oid_values()
+                .collect::<Vec<_>>(),
+            ExtendedKeyUsage::CLIENT_AUTH_REPR
         );
     }
 
     #[test]
     fn eku_fail_empty() {
-        let err = KeyUsage::required(EKU_SERVER_AUTH)
+        let err = ExtendedKeyUsage::required(EKU_SERVER_AUTH)
             .validate(KeyPurposeIdIter {
                 input: &mut untrusted::Reader::new(untrusted::Input::from(&[])),
             })
             .unwrap_err();
         assert_eq!(
             err,
-            Error::RequiredEkuNotFoundContext(RequiredEkuNotFoundContext {
-                #[cfg(feature = "alloc")]
-                required: dbg!(KeyUsage::required(EKU_SERVER_AUTH)), // Cover Debug impl
-                #[cfg(feature = "alloc")]
+            Error::RequiredEkuNotFound(RequiredEkuNotFoundContext {
+                required: dbg!(ExtendedKeyUsage::required(EKU_SERVER_AUTH)), // Cover Debug impl
                 present: Vec::new(),
             })
         );
@@ -1023,7 +1150,7 @@ mod tests {
     #[test]
     fn eku_fail_empty_with_optional() {
         let mut empty_eku = untrusted::Reader::new(untrusted::Input::from(&[]));
-        let validator = KeyUsage::required_if_present(EKU_SERVER_AUTH);
+        let validator = ExtendedKeyUsage::required_if_present(EKU_SERVER_AUTH);
         assert_eq!(
             check_eku(Some(&mut empty_eku), &validator).unwrap_err(),
             Error::EmptyEkuExtension,
@@ -1033,7 +1160,7 @@ mod tests {
     #[test]
     fn eku_key_purpose_id() {
         assert!(
-            ExtendedKeyUsage::RequiredIfPresent(KeyPurposeId::new(EKU_SERVER_AUTH)).id()
+            EkuValidationMode::RequiredIfPresent(KeyPurposeId::new(EKU_SERVER_AUTH)).id()
                 == KeyPurposeId::new(EKU_SERVER_AUTH)
         )
     }
@@ -1041,7 +1168,7 @@ mod tests {
     #[test]
     fn test_too_many_signatures() {
         assert!(matches!(
-            build_and_verify_degenerate_chain(5, ChainTrustAnchor::NotInChain),
+            build_and_verify_degenerate_chain(5, ChainTrustAnchor::NotInChain, None),
             ControlFlow::Break(Error::MaximumSignatureChecksExceeded)
         ));
     }
@@ -1051,9 +1178,22 @@ mod tests {
         assert!(matches!(
             dbg!(build_and_verify_degenerate_chain(
                 10,
-                ChainTrustAnchor::InChain
+                ChainTrustAnchor::InChain,
+                // Isolate the build chain call budget from the memory bandwidth budget.
+                Some(Budget {
+                    intermediates: usize::MAX,
+                    ..Budget::default()
+                }),
             )),
             ControlFlow::Break(Error::MaximumPathBuildCallsExceeded)
+        ));
+    }
+
+    #[test]
+    fn test_too_many_intermediates_examined() {
+        assert!(matches!(
+            build_and_verify_degenerate_chain(10, ChainTrustAnchor::InChain, None),
+            ControlFlow::Break(Error::MaximumIntermediatesExamined)
         ));
     }
 
@@ -1275,6 +1415,47 @@ mod tests {
     }
 
     #[test]
+    fn intermediates_from_multiple_lists() {
+        let root = make_issuer("Root");
+        let trust_anchors = &[anchor_from_trusted_cert(root.der()).unwrap()];
+        let upper = make_intermediate("Upper", &root);
+        let lower = make_intermediate("Lower", &upper);
+        let ee = make_end_entity(&lower);
+        let ee_cert = EndEntityCert::try_from(ee.cert.der()).unwrap();
+
+        // The path needs one certificate from each list, and lists may be empty.
+        let sources: [&[CertificateDer<'_>]; 3] = [
+            slice::from_ref(lower.der()),
+            &[],
+            slice::from_ref(upper.der()),
+        ];
+        let path = PathBuilder::new(
+            &sources,
+            None,
+            &ExtendedKeyUsage::SERVER_AUTH,
+            rustls_aws_lc_rs::ALL_VERIFICATION_ALGS,
+            trust_anchors,
+        )
+        .build(
+            &ee_cert,
+            UnixTime::since_unix_epoch(Duration::from_secs(0x1fed_f00d)),
+        )
+        .unwrap();
+
+        let subjects = path
+            .intermediate_certificates()
+            .map(|cert| cert.subject().to_vec())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            subjects,
+            [lower.der(), upper.der()].map(|der| Cert::from_der(untrusted::Input::from(der))
+                .unwrap()
+                .subject()
+                .to_vec())
+        );
+    }
+
+    #[test]
     fn distrusted_spki() {
         fn verify(
             ee_cert: &EndEntityCert<'_>,
@@ -1282,22 +1463,21 @@ mod tests {
             trust_anchors: &[TrustAnchor<'_>],
             distrusted_spkis: &[&[u8]],
         ) -> Result<usize, Error> {
-            use core::time::Duration;
-
-            ChainOptions {
-                eku: KeyUsage::server_auth(),
-                supported_sig_algs: crate::ALL_VERIFICATION_ALGS,
-                trust_anchors,
-                intermediate_certs: intermediates,
-                revocation: None,
-                distrusted_spkis,
-            }
-            .build_chain(
-                ee_cert,
-                UnixTime::since_unix_epoch(Duration::from_secs(0x1fed_f00d)),
+            let sources = [intermediates];
+            let mut builder = PathBuilder::new(
+                &sources,
                 None,
-            )
-            .map(|path| path.intermediate_certificates().count())
+                &ExtendedKeyUsage::SERVER_AUTH,
+                rustls_aws_lc_rs::ALL_VERIFICATION_ALGS,
+                trust_anchors,
+            );
+            builder.distrusted_spkis = distrusted_spkis;
+            builder
+                .build(
+                    ee_cert,
+                    UnixTime::since_unix_epoch(Duration::from_secs(0x1fed_f00d)),
+                )
+                .map(|path| path.intermediate_certificates().count())
         }
 
         let root = make_issuer("Root");
@@ -1407,9 +1587,70 @@ mod tests {
         CertifiedIssuer::signed_by(params, key, issuer).unwrap()
     }
 
+    #[test]
+    fn intermediate_without_key_cert_sign_rejected() {
+        // An intermediate that carries a KeyUsage extension which does not assert keyCertSign
+        // must not be usable as a CA certificate during path building.
+        let trust_anchor = make_issuer("Trust Anchor");
+        let trust_anchors = &[anchor_from_trusted_cert(trust_anchor.der()).unwrap()];
+
+        let mut params = issuer_params("Intermediate");
+        params.key_usages = vec![rcgen::KeyUsagePurpose::CrlSign];
+        let key = KeyPair::generate_for(test_utils::RCGEN_SIGNATURE_ALG).unwrap();
+        let intermediate = CertifiedIssuer::signed_by(params, key, &trust_anchor).unwrap();
+        let intermediates = &[intermediate.der().clone()];
+
+        let ee = make_end_entity(&intermediate);
+        let ee_cert = &EndEntityCert::try_from(ee.cert.der()).unwrap();
+
+        assert!(matches!(
+            verify_chain(trust_anchors, intermediates, ee_cert, None, None),
+            Err(ControlFlow::Continue(Error::IssuerNotCertSigner))
+        ));
+    }
+
+    #[test]
+    fn intermediate_without_key_usage_accepted() {
+        // An intermediate without any KeyUsage extension is treated as if all usages are asserted,
+        // so it remains usable as a CA certificate.
+        let trust_anchor = make_issuer("Trust Anchor");
+        let trust_anchors = &[anchor_from_trusted_cert(trust_anchor.der()).unwrap()];
+
+        let mut params = issuer_params("Intermediate");
+        params.key_usages = vec![];
+        let key = KeyPair::generate_for(test_utils::RCGEN_SIGNATURE_ALG).unwrap();
+        let intermediate = CertifiedIssuer::signed_by(params, key, &trust_anchor).unwrap();
+        let intermediates = &[intermediate.der().clone()];
+
+        let ee = make_end_entity(&intermediate);
+        let ee_cert = &EndEntityCert::try_from(ee.cert.der()).unwrap();
+
+        assert!(verify_chain(trust_anchors, intermediates, ee_cert, None, None).is_ok());
+    }
+
+    #[test]
+    fn trust_anchor_without_key_cert_sign_accepted() {
+        // The keyCertSign check applies only to intermediate certificates, not trust anchors.
+        // A trust anchor whose KeyUsage omits keyCertSign must still be usable.
+        let mut ta_params = issuer_params("Trust Anchor");
+        ta_params.key_usages = vec![rcgen::KeyUsagePurpose::CrlSign];
+        let ta_key = KeyPair::generate_for(test_utils::RCGEN_SIGNATURE_ALG).unwrap();
+        let trust_anchor = CertifiedIssuer::self_signed(ta_params, ta_key).unwrap();
+        let trust_anchors = &[anchor_from_trusted_cert(trust_anchor.der()).unwrap()];
+
+        let intermediate = make_intermediate("Intermediate", &trust_anchor);
+        let intermediates = &[intermediate.der().clone()];
+
+        let ee = make_end_entity(&intermediate);
+        let ee_cert = &EndEntityCert::try_from(ee.cert.der()).unwrap();
+
+        assert!(verify_chain(trust_anchors, intermediates, ee_cert, None, None).is_ok());
+    }
+
     fn build_and_verify_degenerate_chain(
         intermediate_count: usize,
         trust_anchor: ChainTrustAnchor,
+        budget: Option<Budget>,
     ) -> ControlFlow<Error, Error> {
         let ca = make_issuer("Bogus Subject");
         let mut intermediate_chain = IntermediateChain::new(intermediate_count, true, &ca);
@@ -1435,13 +1676,12 @@ mod tests {
             &intermediate_chain.chain,
             &ee_cert,
             None,
-            None,
+            budget,
         )
         .map(|_| ())
         .unwrap_err()
     }
 
-    #[cfg(feature = "alloc")]
     enum ChainTrustAnchor {
         NotInChain,
         InChain,
@@ -1533,6 +1773,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn verified_path_not_after() {
+        // 2025-01-01T00:00:00Z
+        const NOW: u64 = 1_735_689_600;
+        const DAY: u64 = 86_400;
+        let time = UnixTime::since_unix_epoch(Duration::from_secs(NOW));
+
+        let check = |intermediate_days: u64, ee_days: u64| -> UnixTime {
+            // Trust anchor validity is irrelevant, so use a short one to prove that.
+            let mut root_params = issuer_params("Root");
+            root_params.not_before = rcgen::date_time_ymd(2024, 1, 1);
+            root_params.not_after = rcgen::date_time_ymd(2025, 1, 2);
+            let root_key = KeyPair::generate_for(test_utils::RCGEN_SIGNATURE_ALG).unwrap();
+            let root = CertifiedIssuer::self_signed(root_params, root_key).unwrap();
+
+            let mut int_params = issuer_params("Intermediate");
+            int_params.not_before = rcgen::date_time_ymd(2024, 1, 1);
+            int_params.not_after =
+                rcgen::date_time_ymd(2025, 1, 1) + Duration::from_secs(intermediate_days * DAY);
+            let int_key = KeyPair::generate_for(test_utils::RCGEN_SIGNATURE_ALG).unwrap();
+            let int_cert = int_params.signed_by(&int_key, &root).unwrap();
+            let intermediate = Issuer::new(int_params, int_key);
+
+            let mut ee_params = test_utils::end_entity_params(vec!["example.com".into()]);
+            ee_params.not_before = rcgen::date_time_ymd(2024, 1, 1);
+            ee_params.not_after =
+                rcgen::date_time_ymd(2025, 1, 1) + Duration::from_secs(ee_days * DAY);
+            let ee_key = KeyPair::generate_for(test_utils::RCGEN_SIGNATURE_ALG).unwrap();
+            let ee = ee_params.signed_by(&ee_key, &intermediate).unwrap();
+
+            let trust_anchors = &[anchor_from_trusted_cert(root.der()).unwrap()];
+            let intermediates = &[&[int_cert.der().clone()][..]];
+            let ee_cert = EndEntityCert::try_from(ee.der()).unwrap();
+            PathBuilder::new(
+                intermediates,
+                None,
+                &ExtendedKeyUsage::SERVER_AUTH,
+                rustls_aws_lc_rs::ALL_VERIFICATION_ALGS,
+                trust_anchors,
+            )
+            .build(&ee_cert, time)
+            .unwrap()
+            .not_after()
+        };
+        let days_from_now =
+            |days: u64| UnixTime::since_unix_epoch(Duration::from_secs(NOW + days * DAY));
+
+        // End-entity expires first.
+        assert_eq!(check(200, 90), days_from_now(90));
+        // Intermediate expires first.
+        assert_eq!(check(30, 90), days_from_now(30));
+        // Expires exactly at the verification time.
+        assert_eq!(check(30, 0), days_from_now(0));
+    }
+
+    #[expect(clippy::type_complexity)]
     fn verify_chain<'a>(
         trust_anchors: &'a [TrustAnchor<'a>],
         intermediate_certs: &'a [CertificateDer<'a>],
@@ -1540,34 +1836,33 @@ mod tests {
         verify_path: Option<&dyn Fn(&VerifiedPath<'_>) -> Result<(), Error>>,
         budget: Option<Budget>,
     ) -> Result<VerifiedPath<'a>, ControlFlow<Error, Error>> {
-        use core::time::Duration;
-
         let time = UnixTime::since_unix_epoch(Duration::from_secs(0x1fed_f00d));
         let mut path = PartialPath::new(ee_cert);
-        let opts = ChainOptions {
-            eku: KeyUsage::server_auth(),
-            supported_sig_algs: crate::ALL_VERIFICATION_ALGS,
+
+        let sources = [intermediate_certs];
+        let builder = PathBuilder::new(
+            &sources,
+            None,
+            &ExtendedKeyUsage::SERVER_AUTH,
+            rustls_aws_lc_rs::ALL_VERIFICATION_ALGS,
             trust_anchors,
-            intermediate_certs,
-            revocation: None,
-            distrusted_spkis: DISTRUSTED_SPKIS,
+        );
+        let builder = match verify_path {
+            Some(verify) => builder.with_path_verification(verify),
+            None => builder,
         };
 
-        match opts.build_chain_inner(
-            &mut path,
-            time,
-            verify_path,
-            0,
-            &mut budget.unwrap_or_default(),
-        ) {
+        match builder.build_chain_inner(&mut path, time, 0, &mut budget.unwrap_or_default()) {
             Ok(anchor) => Ok(VerifiedPath::new(ee_cert, anchor, path)),
             Err(err) => Err(err),
         }
     }
+
+    //const EKU_SERVER_AUTH: ExtendedKeyUsage = ExtendedKeyUsage::server_auth();
 }
 
-// Keratine: the cases of `tests::roundtrip` as upstream's main has them since rustls/webpki#401, where they run, since
-// `tests` needs ring or aws-lc-rs; and arcs longer than a `usize`, which saturate rather than panic; not upstream.
+// Keratine: the cases of `tests::roundtrip`, which sit in the `tests` module that needs rcgen, run here; and arcs longer
+// than a `usize`, which saturate rather than panic, and X.690's example of a multi-byte arc; not upstream.
 #[cfg(test)]
 mod keratine_oid_tests {
     use alloc::format;
@@ -1594,7 +1889,7 @@ mod keratine_oid_tests {
         );
         // X.690's example in 8.19.5: {2 999 3} is 06 03 88 37 03
         assert_eq!(decode(&[0x88, 0x37, 0x03]), [2, 999, 3]);
-        // what 0.103's test took for 2.999.3
+        // what 0.103 took for 2.999.3, since it shifted by 8 bits an arc
         assert_eq!(decode(&[0x84, 0x37, 0x03]), [2, 487, 3]);
     }
 

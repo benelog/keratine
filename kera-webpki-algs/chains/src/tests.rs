@@ -64,12 +64,46 @@
 //!
 //! where `leaf`'s subjectAltName is `DNS:p384.kera.example`, and `[leaf384]` is `[leaf]` with
 //! `subjectAltName = DNS:leaf384.kera.example`. `openssl verify` accepts `leaf` and `leaf384` under `root384`.
+//!
+//! A third PKI, for KeyUsage (#34), all P-256 and SHA-256, was made with OpenSSL 3.5.5 on 20 December 2026 by these
+//! commands, under other file names, and is kept as the hex of each certificate's DER. One intermediate key is
+//! certified twice under the same name, once with a KeyUsage of `cRLSign` alone and once with `keyCertSign` too, so
+//! that the one leaf it signs has a path through each, which differ in KeyUsage alone:
+//!
+//! ```sh
+//! openssl ecparam -name prime256v1 -genkey -noout -out kuroot.key   # likewise kuinter.key, kuleaf.key
+//! openssl req -x509 -new -key kuroot.key -subj "/O=Keratine Test/CN=Kera Test KU Root" -sha256 \
+//!     -not_before 20250101000000Z -not_after 20550101000000Z \
+//!     -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out kuroot.pem
+//! sign crlonly kuinter.key "/O=Keratine Test/CN=Kera Test KU Intermediate" kuroot.pem kuroot.key crlonly \
+//!     2025.. 2035.. sha256
+//! sign signer kuinter.key "/O=Keratine Test/CN=Kera Test KU Intermediate" kuroot.pem kuroot.key signer \
+//!     2025.. 2035.. sha256
+//! sign kuleaf kuleaf.key "/CN=ku.kera.example" signer.pem kuinter.key kuleaf 2025.. 2035.. sha256
+//! sign kuleafcertsign kuleaf.key "/CN=ku.kera.example" signer.pem kuinter.key kuleafcertsign 2025.. 2035.. sha256
+//! sign kuleafagree kuleaf.key "/CN=ku.kera.example" signer.pem kuinter.key kuleafagree 2025.. 2035.. sha256
+//! ```
+//!
+//! with these sections:
+//!
+//! ```text
+//! [crlonly]        basicConstraints = critical, CA:TRUE, pathlen:0; keyUsage = critical, cRLSign
+//! [signer]         basicConstraints = critical, CA:TRUE, pathlen:0; keyUsage = critical, keyCertSign, cRLSign
+//! [kuleaf]         basicConstraints = critical, CA:FALSE; keyUsage = critical, digitalSignature
+//!                  extendedKeyUsage = serverAuth; subjectAltName = DNS:ku.kera.example
+//! [kuleafcertsign] [kuleaf] with keyUsage = critical, digitalSignature, keyCertSign
+//! [kuleafagree]    [kuleaf] with keyUsage = critical, keyAgreement
+//! ```
+//!
+//! `openssl verify` refuses `kuleaf` through `crlonly` ("key usage does not include certificate signing") and accepts
+//! it through `signer`; it accepts `kuleafcertsign` and `kuleafagree` with `-purpose sslserver`, where webpki refuses
+//! the first and RFC 8446 (4.4.2.2) the second's CertificateVerify.
 
 use core::time::Duration;
 
 use pki_types::pem::PemObject;
 use pki_types::{CertificateDer, ServerName, SignatureVerificationAlgorithm, TrustAnchor, UnixTime};
-use webpki::{anchor_from_trusted_cert, EndEntityCert, Error, KeyUsage};
+use webpki::{anchor_from_trusted_cert, EndEntityCert, Error, ExtendedKeyUsage, PathBuilder};
 
 use kera_webpki_algs::*;
 
@@ -340,12 +374,86 @@ rvMOcMZqjvBjrU0BaHIm/BvEIwCoiSsymfRA4g48aL7eaBHfbmdZ+t0I5HOIfdNX\n\
 4ADGaNkwd4u3Kc8V8DL3nRWuTTlIuxDID2oVbkZ789X8\n\
 -----END CERTIFICATE-----\n";
 
+const KU_ROOT: &str = "\
+308201cf30820175a003020102021402084def6a686de2a427af89053f9a914500f993300a06082a8648ce3d040302303431163014060355\
+040a0c0d4b65726174696e652054657374311a301806035504030c114b6572612054657374204b5520526f6f743020170d32353031303130\
+30303030305a180f32303535303130313030303030305a303431163014060355040a0c0d4b65726174696e652054657374311a3018060355\
+04030c114b6572612054657374204b5520526f6f743059301306072a8648ce3d020106082a8648ce3d0301070342000434c3a287405bc780\
+c2408ce6c334482fc481a19ea61490f4163fe35cf38f6b5f09a34d45e6c5ce87f8ddce6a671ede135b8b3259b95a11519e66185e2b87f228\
+a3633061301d0603551d0e04160414431142759fbf2df2325b85385d8a16ae0831b763301f0603551d23041830168014431142759fbf2df2\
+325b85385d8a16ae0831b763300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300a06082a8648ce3d0403\
+020348003045022002b51c3b441400ce63939cb5946af1eeb311506dc11dda7a7c23b2ab2d8c9058022100ce70211641a23327c163bfaa4c\
+8f85591f8e359c331a0588b8245663135e2a57";
+
+const KU_INTERMEDIATE_CRL_SIGN_ONLY: &str = "\
+308201d73082017ea00302010202140ee2a2250a66cc4541d8392164666bdf2deefcef300a06082a8648ce3d040302303431163014060355\
+040a0c0d4b65726174696e652054657374311a301806035504030c114b6572612054657374204b5520526f6f74301e170d32353031303130\
+30303030305a170d3335303130313030303030305a303c31163014060355040a0c0d4b65726174696e652054657374312230200603550403\
+0c194b6572612054657374204b5520496e7465726d6564696174653059301306072a8648ce3d020106082a8648ce3d030107034200046fba\
+3ec152f59ba3811c5422d5b824f06a9b1306322f4237f4450c2987c3ed6d43c6abd853ce077f65597f5122a6369978c3a2b44ec4de238ea5\
+9d9a77df3f4ea366306430120603551d130101ff040830060101ff020100300e0603551d0f0101ff040403020102301d0603551d0e041604\
+14d77f22e6023bc313890d7f662f1b00407ec6b419301f0603551d23041830168014431142759fbf2df2325b85385d8a16ae0831b763300a\
+06082a8648ce3d040302034700304402207bcaf2720da80d07b708e9387c67f890143dd1036e54f9943b043dcde8e75cab02200a20d300a3\
+fbbb9463f71cfab60e576fa54c7996204c48ad7ccf7f5e7ea6ff68";
+
+const KU_INTERMEDIATE: &str = "\
+308201d83082017ea00302010202145f0f0806ec9e8b471275afc11a4a3816ea6f84ec300a06082a8648ce3d040302303431163014060355\
+040a0c0d4b65726174696e652054657374311a301806035504030c114b6572612054657374204b5520526f6f74301e170d32353031303130\
+30303030305a170d3335303130313030303030305a303c31163014060355040a0c0d4b65726174696e652054657374312230200603550403\
+0c194b6572612054657374204b5520496e7465726d6564696174653059301306072a8648ce3d020106082a8648ce3d030107034200046fba\
+3ec152f59ba3811c5422d5b824f06a9b1306322f4237f4450c2987c3ed6d43c6abd853ce077f65597f5122a6369978c3a2b44ec4de238ea5\
+9d9a77df3f4ea366306430120603551d130101ff040830060101ff020100300e0603551d0f0101ff040403020106301d0603551d0e041604\
+14d77f22e6023bc313890d7f662f1b00407ec6b419301f0603551d23041830168014431142759fbf2df2325b85385d8a16ae0831b763300a\
+06082a8648ce3d0403020348003045022100dcdb7542d413c564ddefec8e519e05f7bb9012eeba31edbff7a50718739cadda022070ba87bb\
+ce0289ed80f8b0bec79c62bb45bb313b67ebf380edabdf028d6725de";
+
+const KU_LEAF: &str = "\
+308201eb30820191a003020102021417bca467211a638f12343f6259c04e747eeb21fa300a06082a8648ce3d040302303c31163014060355\
+040a0c0d4b65726174696e6520546573743122302006035504030c194b6572612054657374204b5520496e7465726d656469617465301e17\
+0d3235303130313030303030305a170d3335303130313030303030305a301a3118301606035504030c0f6b752e6b6572612e6578616d706c\
+653059301306072a8648ce3d020106082a8648ce3d03010703420004dc11a296f838ae5b413505154e48f78e4cd3ff571fa196e088826af8\
+6f87c1b2ae08e6d3ac26a12dedde6a6cd250c4f9a5ceecf9c80b9df35b1837b9327ae49fa3819230818f300c0603551d130101ff04023000\
+300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301a0603551d1104133011820f6b752e6b6572\
+612e6578616d706c65301d0603551d0e04160414e73c2184b15cdb890fd7c45759789ec2bc9a1a09301f0603551d23041830168014d77f22\
+e6023bc313890d7f662f1b00407ec6b419300a06082a8648ce3d04030203480030450221008ee01e7d01e8b531b126c8c2166b39cb43e603\
+dfaf75921bca1116e00d7a38e7022041b813eef69879f1068565468d51a0989bef1e80b1fef186734693439f9bf02b";
+
+const KU_LEAF_CERT_SIGN: &str = "\
+308201ea30820191a003020102021469f2d2f44d521ee7cb28ae3e26f6878c6baaf479300a06082a8648ce3d040302303c31163014060355\
+040a0c0d4b65726174696e6520546573743122302006035504030c194b6572612054657374204b5520496e7465726d656469617465301e17\
+0d3235303130313030303030305a170d3335303130313030303030305a301a3118301606035504030c0f6b752e6b6572612e6578616d706c\
+653059301306072a8648ce3d020106082a8648ce3d03010703420004dc11a296f838ae5b413505154e48f78e4cd3ff571fa196e088826af8\
+6f87c1b2ae08e6d3ac26a12dedde6a6cd250c4f9a5ceecf9c80b9df35b1837b9327ae49fa3819230818f300c0603551d130101ff04023000\
+300e0603551d0f0101ff04040302028430130603551d25040c300a06082b06010505070301301a0603551d1104133011820f6b752e6b6572\
+612e6578616d706c65301d0603551d0e04160414e73c2184b15cdb890fd7c45759789ec2bc9a1a09301f0603551d23041830168014d77f22\
+e6023bc313890d7f662f1b00407ec6b419300a06082a8648ce3d04030203470030440220648ab44ee843f414095e2537dbb8c892666114c2\
+ae22f534b2968e01ceb1a1b202201a45f2e4c9ac39016299ca1e29cd270d9ff74e51d6d754ee9d5bbcf686f124b8";
+
+const KU_LEAF_KEY_AGREEMENT: &str = "\
+308201eb30820191a0030201020214424216ac92a6d68673559b6b4874040ba6eae307300a06082a8648ce3d040302303c31163014060355\
+040a0c0d4b65726174696e6520546573743122302006035504030c194b6572612054657374204b5520496e7465726d656469617465301e17\
+0d3235303130313030303030305a170d3335303130313030303030305a301a3118301606035504030c0f6b752e6b6572612e6578616d706c\
+653059301306072a8648ce3d020106082a8648ce3d03010703420004dc11a296f838ae5b413505154e48f78e4cd3ff571fa196e088826af8\
+6f87c1b2ae08e6d3ac26a12dedde6a6cd250c4f9a5ceecf9c80b9df35b1837b9327ae49fa3819230818f300c0603551d130101ff04023000\
+300e0603551d0f0101ff04040302030830130603551d25040c300a06082b06010505070301301a0603551d1104133011820f6b752e6b6572\
+612e6578616d706c65301d0603551d0e04160414e73c2184b15cdb890fd7c45759789ec2bc9a1a09301f0603551d23041830168014d77f22\
+e6023bc313890d7f662f1b00407ec6b419300a06082a8648ce3d040302034800304502206c059219d93c0dfe8d438c6bd29120b9eb4b96c2\
+b248dc065097b9da10436f04022100e808a0274c36563f03ec73aa85e73c8fac910f76f2f8915150af22b5e07662e2";
+
 const JAN_2025: i64 = 1735689600;
 const JAN_2035: i64 = 2051222400;
 const JAN_2055: i64 = 2682374400;
 const DEC_2026: i64 = 1797724800;
 const JAN_2018: i64 = 1514764800;
 const JAN_2027: i64 = 1798761600;
+
+/// The bytes that `text`, pairs of hex digits, spells.
+fn from_hex(text: &str) -> Vec<u8> {
+    let digits = text.as_bytes();
+    assert!(digits.len() % 2 == 0, "an odd number of hex digits");
+    let value = |digit: u8| (digit as char).to_digit(16).unwrap() as u8;
+    digits.chunks(2).map(|pair| value(pair[0]) * 16 + value(pair[1])).collect()
+}
 
 fn der(pem: &str) -> CertificateDer<'static> {
     CertificateDer::from_pem_slice(pem.as_bytes()).unwrap()
@@ -360,9 +468,22 @@ fn at(unix_seconds: i64) -> UnixTime {
 fn verify_der(leaf: &CertificateDer<'_>, intermediates: &[&str], roots: &[&str], host: Option<&str>, now: i64) -> Result<(), Error> {
     let intermediates: Vec<CertificateDer<'static>> = intermediates.iter().map(|pem| der(pem)).collect();
     let roots: Vec<CertificateDer<'static>> = roots.iter().map(|pem| der(pem)).collect();
+    verify_ders(leaf, &intermediates, &roots, host, now)
+}
+
+/// `verify_der` with every certificate as DER, as the KeyUsage PKI's hex gives them.
+fn verify_ders(
+    leaf: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+    roots: &[CertificateDer<'_>],
+    host: Option<&str>,
+    now: i64,
+) -> Result<(), Error> {
     let anchors: Vec<TrustAnchor<'_>> = roots.iter().map(|root| anchor_from_trusted_cert(root).unwrap()).collect();
     let end_entity = EndEntityCert::try_from(leaf)?;
-    end_entity.verify_for_usage(&all_verification_algs(), &anchors, &intermediates, at(now), KeyUsage::server_auth(), None, None)?;
+    let sources = [intermediates];
+    let algorithms = all_verification_algs();
+    PathBuilder::new(&sources, None, &ExtendedKeyUsage::server_auth(), &algorithms, &anchors).build(&end_entity, at(now))?;
     if let Some(host) = host {
         let name = ServerName::try_from(host).unwrap();
         end_entity.verify_is_valid_for_subject_name(&name)?;
@@ -446,7 +567,7 @@ fn refuses_an_intermediate_that_is_not_a_ca() {
 fn refuses_an_unknown_algorithm() {
     // ECDSA with SHA-512, which neither kera-x509 nor these algorithms verify.
     let result = verify(UNKNOWN_ALGORITHM, &[INTERMEDIATE], &[ROOT], Some("test.kera.example"), DEC_2026);
-    assert!(matches!(result, Err(Error::UnsupportedSignatureAlgorithmContext(_))), "{:?}", result);
+    assert!(matches!(result, Err(Error::UnsupportedSignatureAlgorithm(_))), "{:?}", result);
 }
 
 #[test]
@@ -507,8 +628,10 @@ fn refuses_a_changed_p384_signature() {
     let root = der(P384_ROOT);
     let anchors = [anchor_from_trusted_cert(&root).unwrap()];
     let end_entity = EndEntityCert::try_from(&leaf).unwrap();
-    let result = end_entity
-        .verify_for_usage(&all_verification_algs(), &anchors, &intermediates, at(DEC_2026), KeyUsage::server_auth(), None, None)
+    let sources = [intermediates.as_slice()];
+    let algorithms = all_verification_algs();
+    let result = PathBuilder::new(&sources, None, &ExtendedKeyUsage::server_auth(), &algorithms, &anchors)
+        .build(&end_entity, at(DEC_2026))
         .map(|_| ());
     assert_eq!(result, Err(Error::InvalidSignatureForPublicKey));
 }
@@ -529,10 +652,52 @@ fn verifies_directly_and_refuses_what_does_not_fit() {
     let end_entity = EndEntityCert::try_from(&leaf).unwrap();
     // The leaf's key is P-384, so a P-256 algorithm doesn't fit it.
     let result = end_entity.verify_signature(ecdsa_p256_sha256(), b"message", &[0x30, 0x00]);
-    assert!(matches!(result, Err(Error::UnsupportedSignatureAlgorithmForPublicKeyContext(_))), "{:?}", result);
+    assert!(matches!(result, Err(Error::UnsupportedSignatureAlgorithmForPublicKey(_))), "{:?}", result);
     let result = end_entity.verify_signature(ecdsa_p384_sha384(), b"message", &[0x30, 0x00]);
     assert_eq!(result, Err(Error::InvalidSignatureForPublicKey));
     for algorithm in all_verification_algs() {
         assert!(algorithm.verify_signature(&[], b"message", &[]).is_err(), "{:?} took an empty key", algorithm);
     }
+}
+
+/// Checks the KeyUsage PKI's `leaf` through the intermediates named, to its root, for `ku.kera.example`.
+fn verify_ku(leaf: &str, intermediates: &[&str]) -> Result<(), Error> {
+    let intermediates: Vec<CertificateDer<'static>> = intermediates.iter().map(|hex| CertificateDer::from(from_hex(hex))).collect();
+    let roots = [CertificateDer::from(from_hex(KU_ROOT))];
+    verify_ders(&CertificateDer::from(from_hex(leaf)), &intermediates, &roots, Some("ku.kera.example"), DEC_2026)
+}
+
+/// RFC 5280 (4.2.1.3, and 6.1.4 step (n)): a CA whose KeyUsage leaves out keyCertSign signs no certificate, as
+/// upstream's `intermediate_without_key_cert_sign_rejected` checks with rcgen. webpki 0.103 took the path.
+#[test]
+fn refuses_an_intermediate_without_key_cert_sign() {
+    let result = verify_ku(KU_LEAF, &[KU_INTERMEDIATE_CRL_SIGN_ONLY]);
+    assert_eq!(result, Err(Error::IssuerNotCertSigner));
+    // The same key and name with keyCertSign as well: the leaf's path differs in KeyUsage alone, and is taken.
+    verify_ku(KU_LEAF, &[KU_INTERMEDIATE]).unwrap();
+    // The refusal ends that path, not the search, so a server that sends both still gets the good one.
+    verify_ku(KU_LEAF, &[KU_INTERMEDIATE_CRL_SIGN_ONLY, KU_INTERMEDIATE]).unwrap();
+}
+
+/// RFC 5280 (4.2.1.9): keyCertSign is for CAs, so a leaf that asserts it is refused.
+#[test]
+fn refuses_a_leaf_with_key_cert_sign() {
+    let result = verify_ku(KU_LEAF_CERT_SIGN, &[KU_INTERMEDIATE]);
+    assert_eq!(result, Err(Error::EndEntityCertHasCertSignKeyUsage));
+}
+
+/// RFC 8446 (4.4.2.2): a leaf whose KeyUsage leaves out digitalSignature has a good path, but its key signs nothing
+/// that `verify_signature` takes, as kera-tls checks CertificateVerify.
+#[test]
+fn refuses_a_signature_by_a_leaf_without_digital_signature() {
+    verify_ku(KU_LEAF_KEY_AGREEMENT, &[KU_INTERMEDIATE]).unwrap();
+    let leaf = CertificateDer::from(from_hex(KU_LEAF_KEY_AGREEMENT));
+    let end_entity = EndEntityCert::try_from(&leaf).unwrap();
+    let result = end_entity.verify_signature(ecdsa_p256_sha256(), b"message", &[0x30, 0x00]);
+    assert_eq!(result, Err(Error::KeyUsageMissingDigitalSignature));
+    // KU_LEAF has the same key and asserts digitalSignature, so the same call reaches the signature itself.
+    let leaf = CertificateDer::from(from_hex(KU_LEAF));
+    let end_entity = EndEntityCert::try_from(&leaf).unwrap();
+    let result = end_entity.verify_signature(ecdsa_p256_sha256(), b"message", &[0x30, 0x00]);
+    assert_eq!(result, Err(Error::InvalidSignatureForPublicKey));
 }

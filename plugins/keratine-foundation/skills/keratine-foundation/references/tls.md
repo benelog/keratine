@@ -178,7 +178,7 @@ use std::time::Duration;
 
 use pki_types::pem::PemObject;
 use pki_types::{CertificateDer, ServerName, TrustAnchor, UnixTime};
-use webpki::{EndEntityCert, KeyUsage};
+use webpki::{EndEntityCert, ExtendedKeyUsage, PathBuilder};
 
 fn read_pem(path: &str) -> Result<Vec<CertificateDer<'static>>, String> {
     let text = std::fs::read(path).map_err(|e| format!("cannot read {}: {}", path, e))?;
@@ -202,22 +202,26 @@ fn check(chain: &[CertificateDer<'static>], bundle: &[CertificateDer<'static>], 
         Some(leaf) => EndEntityCert::try_from(leaf).map_err(|e| format!("{}", e))?,
         None => return Err("the chain is empty".to_string()),
     };
-    leaf.verify_for_usage(&algorithms, &roots, &chain[1..], now, KeyUsage::server_auth(), None, None)
+    let sources = [&chain[1..]];
+    PathBuilder::new(&sources, None, &ExtendedKeyUsage::server_auth(), &algorithms, &roots)
+        .build(&leaf, now)
         .map_err(|e| format!("{}", e))?;
     let name = ServerName::try_from(host).map_err(|e| format!("{:?}", e))?;
     leaf.verify_is_valid_for_subject_name(&name).map_err(|e| format!("{}", e))
 }
 ```
 
-- The API is rustls-webpki 0.103's, with the features `alloc` and `std`.
-  `webpki::ring` and `webpki::aws_lc_rs` are not compiled, so an algorithm is a function of `kera_webpki_algs`, in lower case: `ecdsa_p256_sha256()` where rustls code writes `webpki::ring::ECDSA_P256_SHA256`.
-- `all_verification_algs()` returns a new `Vec<&'static dyn SignatureVerificationAlgorithm>` at each call, for `verify_for_usage`.
+- The API is rustls-webpki 0.104.0-alpha.9's, with the features `alloc` and `std`, so code written from memory of 0.103's `EndEntityCert::verify_for_usage` and `KeyUsage` doesn't compile: a chain is checked by `PathBuilder::new(intermediates, revocation, eku, algorithms, anchors).build(leaf, now)`, and the intermediates are a slice of slices.
+  `ExtendedKeyUsage::server_auth()` and `client_auth()` are functions here, where upstream has the constants `SERVER_AUTH` and `CLIENT_AUTH`.
+  webpki has no algorithms of its own, so an algorithm is a function of `kera_webpki_algs`, in lower case: `ecdsa_p256_sha256()` where rustls code writes `rustls_ring::ECDSA_P256_SHA256`.
+- `all_verification_algs()` returns a new `Vec<&'static dyn SignatureVerificationAlgorithm>` at each call, for `PathBuilder::new`.
   One algorithm, for `EndEntityCert::verify_signature`, is `ecdsa_p256_sha256()`, `ecdsa_p384_sha384()`, `rsa_pss_2048_8192_sha256_legacy_key()`, `rsa_pkcs1_2048_8192_sha256()` and their kin; the crate's `lib.rs` lists all fourteen.
 - RSA keys under 2048 bits are refused, and so is an even exponent or one above 2^33 - 1, as ring does.
   Ed25519, P-521 and ECDSA with SHA-512 are missing, since `kera-ecc` has none of them.
 - `kera_tls::TrustAnchors` holds its anchors for a handshake and does not hand them out, so a chain checked by hand reads the bundle itself, as `read_pem` does.
   pki-types' `PemObject` gives `from_pem_slice`, `pem_slice_iter`, `from_pem_file` and `pem_file_iter` on `CertificateDer`.
-- The two `None`s are the revocation options and a verifier for the path; webpki checks CRLs that the caller gives, and nothing here fetches one.
+- The `None` is the revocation options, and `with_path_verification` adds a check of the path; webpki checks CRLs that the caller gives, and nothing here fetches one.
+- A CA whose KeyUsage leaves out `keyCertSign` issues nothing, as RFC 5280 says: a path through it fails with `IssuerNotCertSigner`, and webpki tries another path if there is one.
 
 ## Not rustls
 

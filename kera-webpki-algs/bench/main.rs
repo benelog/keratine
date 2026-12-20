@@ -6,14 +6,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pki_types::pem::PemObject;
 use pki_types::{CertificateDer, ServerName, TrustAnchor, UnixTime};
-use webpki::{EndEntityCert, KeyUsage};
+use webpki::{EndEntityCert, ExtendedKeyUsage, PathBuilder};
 
 const SYSTEM_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 
 fn with_webpki(chain: &[CertificateDer<'static>], roots: &[TrustAnchor<'static>], host: &str, now: UnixTime) -> Result<(), String> {
     let algorithms = kera_webpki_algs::all_verification_algs();
     let leaf = EndEntityCert::try_from(&chain[0]).map_err(|e| format!("{}", e))?;
-    leaf.verify_for_usage(&algorithms, roots, &chain[1..], now, KeyUsage::server_auth(), None, None)
+    let sources = [&chain[1..]];
+    PathBuilder::new(&sources, None, &ExtendedKeyUsage::server_auth(), &algorithms, roots)
+        .build(&leaf, now)
         .map_err(|e| format!("{}", e))?;
     let name = ServerName::try_from(host).map_err(|e| format!("{:?}", e))?;
     leaf.verify_is_valid_for_subject_name(&name).map_err(|e| format!("{}", e))

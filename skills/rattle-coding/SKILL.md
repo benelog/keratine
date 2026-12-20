@@ -253,6 +253,8 @@ These came from proving rustls-webpki, rustls-pki-types and untrusted as the dia
 - **Another crate's static of a `dyn`, or a static with another crate's private pointer, can't be read in a proof.**
   `pub static X: &dyn Trait` used from another crate gave `no proof can be generated yet for a pointer to a static that Invariants.antt describes, or whose value another crate doesn't show`, and a static that held pki-types' `AlgorithmIdentifier(&'static [u8])` gave `... a constant or a static with another crate's private field that holds a pointer ...`, even in its own crate once it was borrowed.
   Keep the static private, hold plain bytes in it, and hand out `&'static dyn Trait` from a function.
+- **A public associated constant of such a type fails in its own crate, even if nothing uses it.**
+  webpki 0.104's `pub const SERVER_AUTH: Self = Self::required_if_present(EKU_SERVER_AUTH);`, whose value holds untrusted's `Input`, was refused at its definition with `no proof can be generated yet for a constant or a static with another crate's private field that holds a pointer, a cell, or a private or generic type with an invariant` and `prove the function as `verify_cert-impl-ExtendedKeyUsage-SERVER_AUTH-by_hand` in proofs/`; making it a `const fn server_auth()` ended it (#34).
 - **A crate's tests can't take a crate that takes the crate.**
   `rattle_library` builds `NAME` with `NAME.tests`, so `test_deps` that lead back to it are `cycle in dependency graph`; put such tests in a crate of tests alone.
 - **A dependency renamed in `Cargo.toml` is a target of that name.**

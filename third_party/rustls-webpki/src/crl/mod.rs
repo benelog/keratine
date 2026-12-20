@@ -1,24 +1,10 @@
-// Copyright 2023 Daniel McCarney.
-//
-// Permission to use, copy, modify, and/or distribute this software for any
-// purpose with or without fee is hereby granted, provided that the above
-// copyright notice and this permission notice appear in all copies.
-//
-// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES
-// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
-// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
-// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use core::fmt::Debug;
 
 use pki_types::{SignatureVerificationAlgorithm, UnixTime};
 
 use crate::error::Error;
 use crate::verify_cert::{Budget, PathNode, Role};
-use crate::{der, public_values_eq};
-
-use core::fmt::Debug;
+use crate::{DerTypeId, der, public_values_eq};
 
 mod types;
 pub use types::{
@@ -111,7 +97,7 @@ pub struct RevocationOptions<'a> {
 }
 
 impl RevocationOptions<'_> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn check(
         &self,
         path: &PathNode<'_>,
@@ -130,13 +116,31 @@ impl RevocationOptions<'_> {
             return Ok(None);
         }
 
-        let crl = self
-            .crls
-            .iter()
-            .find(|candidate_crl| candidate_crl.authoritative(path));
+        let mut best_crl: Option<&CertRevocationList<'_>> = None;
+
+        for crl in self.crls.iter().copied() {
+            if !crl.authoritative(path) {
+                continue;
+            }
+
+            let best_so_far = best_crl.get_or_insert(crl);
+
+            // Now check if `crl` supersedes `best_so_far`.
+            // First, check if the scope is the same
+            if crl.issuer() != best_so_far.issuer()
+                || crl.issuing_distribution_point() != best_so_far.issuing_distribution_point()
+            {
+                continue;
+            }
+
+            // Then, check if it has newer CRL number.
+            if crl.crl_number() > best_so_far.crl_number() {
+                best_crl = Some(crl);
+            }
+        }
 
         use UnknownStatusPolicy::*;
-        let crl = match (crl, self.status_policy) {
+        let crl = match (best_crl, self.status_policy) {
             (Some(crl), _) => crl,
             // If the policy allows unknown, return Ok(None) to indicate that the certificate
             // was not confirmed as CertNotRevoked, but that this isn't an error condition.
@@ -186,22 +190,26 @@ enum KeyUsageMode {
 impl KeyUsageMode {
     // https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.3
     fn check(self, input: Option<untrusted::Input<'_>>) -> Result<(), Error> {
-        let bit_string = match input {
-            Some(input) => {
-                der::expect_tag(&mut untrusted::Reader::new(input), der::Tag::BitString)?
-            }
-            // While RFC 5280 requires KeyUsage be present, historically the absence of a KeyUsage
-            // has been treated as "Any Usage". We follow that convention here and assume the absence
-            // of KeyUsage implies the required_ku_bit_if_present we're checking for.
-            None => return Ok(()),
-        };
+        untrusted::read_all_optional(
+            input,
+            Error::TrailingData(DerTypeId::KeyUsageExtension),
+            |reader| {
+                let Some(reader) = reader else {
+                    // While RFC 5280 requires KeyUsage be present, historically the absence of a KeyUsage
+                    // has been treated as "Any Usage". We follow that convention here and assume the absence
+                    // of KeyUsage implies the required_ku_bit_if_present we're checking for.
+                    return Ok(());
+                };
 
-        let flags = der::bit_string_flags(bit_string)?;
-        #[allow(clippy::as_conversions)] // u8 always fits in usize.
-        match flags.bit_set(self as usize) {
-            true => Ok(()),
-            false => Err(Error::IssuerNotCrlSigner),
-        }
+                let bit_string = der::expect_tag(reader, der::Tag::BitString)?;
+                let flags = der::bit_string_flags(bit_string)?;
+                #[expect(clippy::as_conversions)] // u8 always fits in usize.
+                match flags.bit_set(self as usize) {
+                    true => Ok(()),
+                    false => Err(Error::IssuerNotCrlSigner),
+                }
+            },
+        )
     }
 }
 
@@ -210,17 +218,9 @@ impl KeyUsageMode {
 // signature, not a certificate.
 fn crl_signature_err(err: Error) -> Error {
     match err {
-        #[allow(deprecated)]
-        Error::UnsupportedSignatureAlgorithm => Error::UnsupportedCrlSignatureAlgorithm,
-        Error::UnsupportedSignatureAlgorithmContext(cx) => {
-            Error::UnsupportedCrlSignatureAlgorithmContext(cx)
-        }
-        #[allow(deprecated)]
-        Error::UnsupportedSignatureAlgorithmForPublicKey => {
-            Error::UnsupportedCrlSignatureAlgorithmForPublicKey
-        }
-        Error::UnsupportedSignatureAlgorithmForPublicKeyContext(cx) => {
-            Error::UnsupportedCrlSignatureAlgorithmForPublicKeyContext(cx)
+        Error::UnsupportedSignatureAlgorithm(cx) => Error::UnsupportedCrlSignatureAlgorithm(cx),
+        Error::UnsupportedSignatureAlgorithmForPublicKey(cx) => {
+            Error::UnsupportedCrlSignatureAlgorithmForPublicKey(cx)
         }
         Error::InvalidSignatureForPublicKey => Error::InvalidCrlSignatureForPublicKey,
         _ => err,
@@ -228,7 +228,7 @@ fn crl_signature_err(err: Error) -> Error {
 }
 
 /// Describes how much of a certificate chain is checked for revocation status.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum RevocationCheckDepth {
     /// Only check the end entity (leaf) certificate's revocation status.
     EndEntity,
@@ -237,7 +237,7 @@ pub enum RevocationCheckDepth {
 }
 
 /// Describes how to handle the case where a certificate's revocation status is unknown.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum UnknownStatusPolicy {
     /// Treat unknown revocation status permissively, acting as if the certificate were
     /// not revoked.
@@ -247,13 +247,18 @@ pub enum UnknownStatusPolicy {
     Deny,
 }
 
-/// Describes how to handle the nextUpdate field of the CRL (i.e. expiration).
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+/// Describes how to handle the validity period of a CRL (`thisUpdate` and `nextUpdate`)
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum ExpirationPolicy {
-    /// Enforce the verification time is before the time in the nextUpdate field.
-    /// Treats an expired CRL as an error condition yielding [Error::CrlExpired].
+    /// Enforce the CRL `thisUpdate` and `nextUpdate` fields.
+    ///
+    /// This ensures verification time is not before the time in the `thisUpdate` field,
+    /// and is before the time in the `nextUpdate` field.
+    ///
+    /// Treats an expired CRL as an error condition yielding [`Error::CrlExpired`], and
+    /// a CRL that is not yet valid as an error condition yielding [`Error::CrlNotValidYet`].
     Enforce,
-    /// Ignore the CRL nextUpdate field.
+    /// Ignore the CRL `thisUpdate` and `nextUpdate` fields.
     Ignore,
 }
 
@@ -278,19 +283,14 @@ mod tests {
     use super::*;
 
     #[test]
-    // redundant clone, clone_on_copy allowed to verify derived traits.
-    #[allow(clippy::redundant_clone, clippy::clone_on_copy)]
     fn test_revocation_opts_builder() {
         // Trying to build a RevocationOptionsBuilder w/o CRLs should err.
         let result = RevocationOptionsBuilder::new(&[]);
         assert!(matches!(result, Err(CrlsRequired(_))));
 
-        // The CrlsRequired error should be debug and clone when alloc is enabled.
-        #[cfg(feature = "alloc")]
-        {
-            let err = result.unwrap_err();
-            std::println!("{:?}", err.clone());
-        }
+        // The CrlsRequired error should be debug and clone.
+        let err = result.unwrap_err();
+        std::println!("{:?}", err.clone());
 
         // It should be possible to build a revocation options builder with defaults.
         let crl = /* bytes of ../../tests/crls/crl.valid.der */ b"0\x82\x01\x980\x82\x01\x1f\x02\x01\x010\n\
@@ -311,12 +311,13 @@ mod tests {
             .into();
         let crls = [&crl];
         let builder = RevocationOptionsBuilder::new(&crls).unwrap();
-        #[cfg(feature = "alloc")]
+        #[allow(clippy::clone_on_copy)]
         {
-            // The builder should be debug, and clone when alloc is enabled
+            // The builder should be debug, and clone
             std::println!("{builder:?}");
             _ = builder.clone();
         }
+
         let opts = builder.build();
         assert_eq!(opts.depth, RevocationCheckDepth::Chain);
         assert_eq!(opts.status_policy, UnknownStatusPolicy::Deny);
@@ -377,10 +378,7 @@ mod tests {
         assert_eq!(opts.expiration_policy, ExpirationPolicy::Enforce);
         assert_eq!(opts.crls.len(), 1);
 
-        // Built revocation options should be debug and clone when alloc is enabled.
-        #[cfg(feature = "alloc")]
-        {
-            std::println!("{:?}", opts.clone());
-        }
+        // Built revocation options should be debug and clone.
+        std::println!("{:?}", opts.clone());
     }
 }

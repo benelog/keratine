@@ -925,6 +925,52 @@ fn verifies_an_ecdsa_p384_certificate_verify() {
     assert_eq!(error.alert(), Some(ILLEGAL_PARAMETER));
 }
 
+/// A P-256 leaf whose KeyUsage is keyAgreement alone, and the same key's leaf with digitalSignature, from the KeyUsage
+/// PKI of `kera-webpki-algs/chains` (#34), as the hex of their DER.
+const KEY_AGREEMENT_LEAF: &str = concat!(
+    "308201eb30820191a0030201020214424216ac92a6d68673559b6b4874040ba6eae307300a06082a8648ce3d040302303c311630140603",
+    "55040a0c0d4b65726174696e6520546573743122302006035504030c194b6572612054657374204b5520496e7465726d65646961746530",
+    "1e170d3235303130313030303030305a170d3335303130313030303030305a301a3118301606035504030c0f6b752e6b6572612e657861",
+    "6d706c653059301306072a8648ce3d020106082a8648ce3d03010703420004dc11a296f838ae5b413505154e48f78e4cd3ff571fa196e0",
+    "88826af86f87c1b2ae08e6d3ac26a12dedde6a6cd250c4f9a5ceecf9c80b9df35b1837b9327ae49fa3819230818f300c0603551d130101",
+    "ff04023000300e0603551d0f0101ff04040302030830130603551d25040c300a06082b06010505070301301a0603551d1104133011820f",
+    "6b752e6b6572612e6578616d706c65301d0603551d0e04160414e73c2184b15cdb890fd7c45759789ec2bc9a1a09301f0603551d230418",
+    "30168014d77f22e6023bc313890d7f662f1b00407ec6b419300a06082a8648ce3d040302034800304502206c059219d93c0dfe8d438c6b",
+    "d29120b9eb4b96c2b248dc065097b9da10436f04022100e808a0274c36563f03ec73aa85e73c8fac910f76f2f8915150af22b5e07662e2",
+);
+const DIGITAL_SIGNATURE_LEAF: &str = concat!(
+    "308201eb30820191a003020102021417bca467211a638f12343f6259c04e747eeb21fa300a06082a8648ce3d040302303c311630140603",
+    "55040a0c0d4b65726174696e6520546573743122302006035504030c194b6572612054657374204b5520496e7465726d65646961746530",
+    "1e170d3235303130313030303030305a170d3335303130313030303030305a301a3118301606035504030c0f6b752e6b6572612e657861",
+    "6d706c653059301306072a8648ce3d020106082a8648ce3d03010703420004dc11a296f838ae5b413505154e48f78e4cd3ff571fa196e0",
+    "88826af86f87c1b2ae08e6d3ac26a12dedde6a6cd250c4f9a5ceecf9c80b9df35b1837b9327ae49fa3819230818f300c0603551d130101",
+    "ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301a0603551d1104133011820f",
+    "6b752e6b6572612e6578616d706c65301d0603551d0e04160414e73c2184b15cdb890fd7c45759789ec2bc9a1a09301f0603551d230418",
+    "30168014d77f22e6023bc313890d7f662f1b00407ec6b419300a06082a8648ce3d04030203480030450221008ee01e7d01e8b531b126c8",
+    "c2166b39cb43e603dfaf75921bca1116e00d7a38e7022041b813eef69879f1068565468d51a0989bef1e80b1fef186734693439f9bf02b",
+);
+/// CertificateVerify's signed content for the transcript hash SHA-256("Keratine CertificateVerify test"), signed with
+/// those leaves' key by `openssl dgst -sha256 -sign`.
+const KEY_USAGE_CERTIFICATE_VERIFY: &str = "3045022100fa585f4d63f585e34a990bbb8e361c6c26f7c8beebf64d177f77297cef712d250220690af63ee057cc1c7833275f0a7458a355474a33cca599e38d3a57ae00385df2";
+
+/// RFC 8446 (4.4.2.2): a leaf's KeyUsage, if it has one, allows digitalSignature. A good signature by a leaf whose
+/// KeyUsage doesn't is refused as a certificate error, with bad_certificate, and the same key's signature is taken
+/// from a leaf that allows it.
+#[test]
+fn refuses_certificate_verify_by_a_leaf_without_digital_signature() {
+    let algorithms = Algorithms::keratine();
+    let transcript_hash = kera_sha::sha256(b"Keratine CertificateVerify test");
+    let signature = from_hex(KEY_USAGE_CERTIFICATE_VERIFY);
+    let der = CertificateDer::from(from_hex(DIGITAL_SIGNATURE_LEAF));
+    let leaf = EndEntityCert::try_from(&der).unwrap();
+    verify_certificate_verify(&leaf, &algorithms, 0x0403, &signature, &transcript_hash).unwrap();
+    let der = CertificateDer::from(from_hex(KEY_AGREEMENT_LEAF));
+    let leaf = EndEntityCert::try_from(&der).unwrap();
+    let error = verify_certificate_verify(&leaf, &algorithms, 0x0403, &signature, &transcript_hash).err().unwrap();
+    assert_eq!(error, TlsError::Certificate(CertificateError::KeyUsageMissingDigitalSignature));
+    assert_eq!(error.alert(), Some(BAD_CERTIFICATE));
+}
+
 // ---- ALPN (RFC 7301)
 
 #[test]

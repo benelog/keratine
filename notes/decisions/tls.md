@@ -83,6 +83,7 @@ A CertificateVerify by a P-384 leaf, signed with OpenSSL, is accepted under ecds
 ## rustls-webpki in place of kera-x509 (#25)
 
 On 20 December 2026 rustls-webpki 0.103.17 was ported as the Rust dialect, with rustls-pki-types 1.16.0 and untrusted 0.9.0, under `third_party/`, and `kera-tls` checks a server's chain with it.
+The same day it was taken again at 0.104.0-alpha.9, for the keyCertSign check, as "rustls-webpki 0.104.0-alpha.9 (#34)" below says.
 `third_party/rustls-webpki/README.md` lists every change; each is marked `Keratine:` in place.
 
 ### What the port needed
@@ -117,19 +118,19 @@ Each algorithm is a function, `ecdsa_p256_sha256()` for ring's `ECDSA_P256_SHA25
 
 A panic aborts the process, and the dialect checks overflow, so the ported code was read for what a peer's certificate can reach.
 
-- Every read of DER goes through untrusted, which bounds its index with `checked_add`, and webpki's path budget (100 signatures, 200,000 path-building calls, 250,000 name-constraint comparisons) counts down with `checked_sub`.
+- Every read of DER goes through untrusted, which bounds its index with `checked_add`, and webpki's path budget (100 signatures, 200,000 path-building calls, 250,000 name-constraint comparisons, and since 0.104 500,000 intermediates examined) counts down with `checked_sub`.
 - The `unwrap`s and `unreachable!`s on the path are behind the checks that their comments name: a path's intermediates are indexed below `MAX_SUB_CA_COUNT`, which `push` checks; a time's month comes from two digits checked for range; a DNS name is skipped by a length checked before.
 - Arithmetic on time is bounded by four-digit years, and the counters of a DNS name by its length.
 - webpki 0.103's `OidDecoder` shifts by 8 bits where an OID's arcs have 7, and its test expects the wrong value (`[0x84, 0x37]` as 999 where it is 487); that can't panic, since the shift drops bits and the add fills the zeroed byte, and it only misnames the EKUs that `KeyPurposeId`'s `Debug` and `RequiredEkuNotFoundContext` list.
-  The bug was fixed upstream in rustls/webpki#401, which shifts by 7, and rustls/webpki#478 then made a longer arc than a `usize` saturate rather than wrap; both are on main and in 0.104.0-alpha.9 but not in the 0.103 line, whose 0.103.17 is the latest, so the port takes them in place, marked `Keratine:` (#33).
-  A shift by 7 can't panic either, for the same reason, so the saturation is taken for the value: an arc of 2^133 wraps to 0 with the shift, where it saturates to `usize::MAX`, and `keratine_oid_tests` checks both that and 1.2.840.113549.1.1.11.
+  The bug was fixed upstream in rustls/webpki#401, which shifts by 7, and rustls/webpki#478 then made a longer arc than a `usize` saturate rather than wrap; both are on main and in 0.104.0-alpha.9 but not in the 0.103 line, whose 0.103.17 is the latest, so the port took them in place, marked `Keratine:` (#33), until 0.104.0-alpha.9 brought them itself (#34).
+  A shift by 7 can't panic either, for the same reason, so the saturation is taken for the value: an arc of 2^133 wraps to 0 with the shift, where it saturates to `usize::MAX`, and `keratine_oid_tests` checks both that and 1.2.840.113549.1.1.11, against upstream's decoder now.
 - No `HashMap` is keyed by a peer's data; the one `BTreeMap` holds a CRL's serials, which the application loads.
 - `kera-webpki-algs/chains` checks every truncation of a leaf's DER, in a process of its own that a panic would fail.
 
 ### What changes in kera-tls
 
 `TlsConfig::new` took `kera_x509::TrustAnchors` at first, and turned each anchor into webpki's `TrustAnchor` once, when the configuration was made; since #32 it takes `kera_tls::TrustAnchors`, which holds them as webpki's already ("`kera-x509`").
-The handshake parses the leaf with `EndEntityCert`, checks the chain with `verify_for_usage` for serverAuth at the configuration's time, the host with `verify_is_valid_for_subject_name`, and CertificateVerify with `EndEntityCert::verify_signature` and the algorithm of its scheme; a scheme whose key doesn't fit the leaf's, a curve or an RSA scheme with an ECDSA key, is illegal_parameter.
+The handshake parses the leaf with `EndEntityCert`, checks the chain with `PathBuilder` (`verify_for_usage` before 0.104) for serverAuth at the configuration's time, the host with `verify_is_valid_for_subject_name`, and CertificateVerify with `EndEntityCert::verify_signature` and the algorithm of its scheme; a scheme whose key doesn't fit the leaf's, a curve or an RSA scheme with an ECDSA key, is illegal_parameter.
 `TlsError::Certificate` holds webpki's `Error`, mapped to the same alerts as before; `peer_certificates` gives `CertificateDer`s; `keratine-client` reports a bundle it can't read as `ClientError::Io`, since that is no TLS error.
 
 What a server now meets that it didn't:
@@ -139,7 +140,11 @@ What a server now meets that it didn't:
 - a leaf that is itself an anchor is no longer trusted as it is: webpki checks its signature with the anchor's key, so a pinned self-signed certificate still works if it is valid and its key is one these algorithms take;
 - an anchor that says it isn't a CA signs as one, as RFC 5280 treats anchors and webpki does;
 - webpki's list of eight distrusted CA keys, the `src/data/distrusted/*.spki.der` that its 0.103.17 added, ends any path through them;
-- an EKU list without serverAuth is refused, as before, with webpki's reason.
+- an EKU list without serverAuth is refused, as before, with webpki's reason;
+- since 0.104 (#34), an intermediate whose KeyUsage leaves out keyCertSign is refused with `IssuerNotCertSigner`, as RFC 5280 (4.2.1.3, and 6.1.4 step (n)) asks and OpenSSL, Go and NSS do, where 0.103 ignored KeyUsage and built the path; an anchor is not checked, and a CA with no KeyUsage at all is still taken;
+- a leaf whose KeyUsage asserts keyCertSign is refused with `EndEntityCertHasCertSignKeyUsage`;
+- a leaf whose KeyUsage leaves out digitalSignature fails CertificateVerify with `KeyUsageMissingDigitalSignature`, which RFC 8446 (4.4.2.2) asks, sent as bad_certificate;
+- and the smaller changes of "rustls-webpki 0.104.0-alpha.9 (#34)".
 
 Revocation stays out: webpki checks CRLs that the caller gives, and kera-tls gives none, for the reason "`kera-x509`" gives.
 
@@ -154,3 +159,32 @@ What was left was `TrustAnchors`, which read a PEM bundle for `kera-tls`'s confi
 Moving `TrustAnchors` into `kera-tls` over pki-types' PEM reader, and then deleting `kera-x509`, was the next step; it wasn't taken here because `keratine-mysql` and `keratine-postgres` were being rewritten for #27 at the same time, and #32 took it.
 `kera-webpki-algs:bench` times webpki alone since then; `notes/load.md` keeps the comparison.
 Its test chains already live on in `kera-webpki-algs/chains`, with what each test expects in webpki's terms.
+
+### rustls-webpki 0.104.0-alpha.9 (#34)
+
+On 20 December 2026 webpki was taken again at 0.104.0-alpha.9, of 29 November 2026, in place of 0.103.17.
+0.104.0 isn't out, and no date for it has been announced: rustls/webpki#377 has been open since September 2025, and rustls's main pins `=0.104.0-alpha.9`, so 0.104.0 is likely to come with rustls 0.24.
+Waiting for it would have cost less, since an alpha's API may change before 0.104.0 and each change means taking the port again.
+The user chose the alpha now, because the keyCertSign check (rustls/webpki#510), which the 0.103 line doesn't have and rustls/webpki#579 asks for without an answer, changes which chains `kera-tls` accepts, and that shouldn't wait; 0.104.0 may need the port taken again, as `third_party/rustls-webpki/README.md` ("Taking a new version") says.
+pki-types stays at 1.16.0, since 0.104.0-alpha.9 asks for 1.13.
+
+What changed in the port is in that README: the patch to `OidDecoder` went, since 0.104 has its fix; the test modules `ring_algs` and `aws_lc_rs_algs` are off, since they run against the crates rustls-ring and rustls-aws-lc-rs now that webpki has no `ring` or `aws-lc-rs` feature; `Error` implements std's `Error`, since Rattle's core has no `error` module; and `ExtendedKeyUsage::SERVER_AUTH` and `CLIENT_AUTH` are functions, `server_auth()` and `client_auth()`, since the prover refused the constants: "no proof can be generated yet for a constant or a static with another crate's private field that holds a pointer", untrusted's `Input` inside `KeyPurposeId`.
+Everything else proved unchanged, every module and the tests.
+
+The API: `EndEntityCert::verify_for_usage(algorithms, anchors, intermediates, time, usage, revocation, verify_path)` became `PathBuilder::new(intermediates, revocation, usage, algorithms, anchors).build(leaf, time)`, whose intermediates are a slice of slices, so that several sources can be searched without copying; `KeyUsage` became `ExtendedKeyUsage`; and the variants with `Context` lost the suffix, as `UnsupportedSignatureAlgorithm(context)`, where 0.103 kept both forms.
+`kera-tls`, `kera-webpki-algs/chains` and `kera-webpki-algs/bench` call the new one.
+
+Read against 0.103.17, what a server meets besides the KeyUsage checks listed in "What changes in kera-tls":
+
+- the budget counts the intermediates examined, 500,000 in all, so a server that sends a long list of padding can't make the search cost path-building calls times certificates; and an intermediate's subject is compared before the rest of it is parsed;
+- a BIT STRING whose last byte is zero is refused as DER requires, which reaches KeyUsage;
+- nameConstraints with neither permitted nor excluded subtrees, or with an empty list of either, are refused as `MalformedNameConstraint`, and a wildcard name is no longer taken as matching a constraint that starts with a dot when its label would have to stand for the dot;
+- an empty cRLDistributionPoints is refused, and an extension with bytes after its value is refused as `TrailingData(Extension)` where it was `BadDer`;
+- issuerUniqueID and subjectUniqueID are skipped, where 0.103 refused a certificate that had them;
+- the distrusted SPKIs are the same eight.
+
+The tests: a third PKI in `kera-webpki-algs/chains`, made with OpenSSL 3.5.5 and kept as hex, has one intermediate key certified twice under one name, with a KeyUsage of `cRLSign` alone and with `keyCertSign` too.
+The leaf under it is refused through the first with `IssuerNotCertSigner`, as upstream's `intermediate_without_key_cert_sign_rejected` does with rcgen, and accepted through the second, and through both offered at once, since the refusal ends the path and not the search; `openssl verify` refuses the first with "key usage does not include certificate signing".
+With the check turned off in `check_key_usage_cert_sign`, that test alone failed, with `Ok(())` where `IssuerNotCertSigner` was expected.
+Two leaves of the same PKI check `EndEntityCertHasCertSignKeyUsage` and `KeyUsageMissingDigitalSignature`, and `kera-tls`'s tests refuse a good CertificateVerify signature by the second with bad_certificate and take the same key's from a leaf that allows digitalSignature; and `test_signature_algorithms`, new in `alg_tests.rs`, checks the identifiers of every algorithm of `kera-webpki-algs`.
+The live checks passed again on 20 December 2026: `kera-tls`'s against `www.google.com`, `github.com`, `example.com` and `www.rfc-editor.org`, `keratine-client`'s against `example.com` and `www.google.com`, and `keratine-mysql`'s over TLS 1.3 against MySQL 8.4.11 with the container's CA, whose certificates carry no KeyUsage.

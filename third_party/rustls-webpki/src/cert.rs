@@ -1,17 +1,3 @@
-// Copyright 2015 Brian Smith.
-//
-// Permission to use, copy, modify, and/or distribute this software for any
-// purpose with or without fee is hereby granted, provided that the above
-// copyright notice and this permission notice appear in all copies.
-//
-// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES
-// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
-// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
-// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-
 #[cfg(feature = "alloc")]
 use pki_types::SubjectPublicKeyInfoDer;
 use pki_types::{CertificateDer, DnsName};
@@ -22,7 +8,7 @@ use crate::public_values_eq;
 use crate::signed_data::SignedData;
 use crate::subject_name::{GeneralName, NameIterator, WildcardDnsNameRef};
 use crate::x509::{
-    DistributionPointName, Extension, SCT_LIST_OID, UnknownExtensionPolicy, remember_extension,
+    DistributionPointName, Extension, ExtensionOid, UnknownExtensionPolicy, remember_extension,
     set_extension_once,
 };
 
@@ -52,22 +38,30 @@ pub struct Cert<'a> {
 
 impl<'a> Cert<'a> {
     pub(crate) fn for_trust_anchor(cert_der: untrusted::Input<'a>) -> Result<Self, Error> {
-        Self::from_input(cert_der, UnknownExtensionPolicy::IgnoreCritical)
+        Self::from_input(cert_der, UnknownExtensionPolicy::IgnoreCritical, None)
     }
 
     pub(crate) fn from_der(cert_der: untrusted::Input<'a>) -> Result<Self, Error> {
-        Self::from_input(cert_der, UnknownExtensionPolicy::default())
+        Self::from_input(cert_der, UnknownExtensionPolicy::default(), None)
+    }
+
+    pub(crate) fn from_der_for_subject(
+        cert_der: untrusted::Input<'a>,
+        subject: untrusted::Input<'_>,
+    ) -> Result<Self, Error> {
+        Self::from_input(cert_der, UnknownExtensionPolicy::default(), Some(subject))
     }
 
     fn from_input(
         cert_der: untrusted::Input<'a>,
         ext_policy: UnknownExtensionPolicy,
+        desired_subject: Option<untrusted::Input<'_>>,
     ) -> Result<Self, Error> {
         let (tbs, signed_data) =
             cert_der.read_all(Error::TrailingData(DerTypeId::Certificate), |cert_der| {
                 der::nested(
                     cert_der,
-                    der::Tag::Sequence,
+                    Tag::Sequence,
                     Error::TrailingData(DerTypeId::SignedData),
                     |der| {
                         // limited to SEQUENCEs of size 2^16 or less.
@@ -83,7 +77,7 @@ impl<'a> Cert<'a> {
 
                 let serial = lenient_certificate_serial_number(tbs)?;
 
-                let signature = der::expect_tag(tbs, der::Tag::Sequence)?;
+                let signature = der::expect_tag(tbs, Tag::Sequence)?;
                 // TODO: In mozilla::pkix, the comparison is done based on the
                 // normalized value (ignoring whether or not there is an optional NULL
                 // parameter for RSA-based algorithms), so this may be too strict.
@@ -91,10 +85,16 @@ impl<'a> Cert<'a> {
                     return Err(Error::SignatureAlgorithmMismatch);
                 }
 
-                let issuer = der::expect_tag(tbs, der::Tag::Sequence)?;
-                let validity = der::expect_tag(tbs, der::Tag::Sequence)?;
-                let subject = der::expect_tag(tbs, der::Tag::Sequence)?;
-                let spki = der::expect_tag(tbs, der::Tag::Sequence)?;
+                let issuer = der::expect_tag(tbs, Tag::Sequence)?;
+                let validity = der::expect_tag(tbs, Tag::Sequence)?;
+                let subject = der::expect_tag(tbs, Tag::Sequence)?;
+                if let Some(desired_subject) = desired_subject {
+                    if !public_values_eq(subject, desired_subject) {
+                        return Err(Error::UnknownIssuer);
+                    }
+                }
+
+                let spki = der::expect_tag(tbs, Tag::Sequence)?;
 
                 // In theory there could be fields [1] issuerUniqueID and [2]
                 // subjectUniqueID, but in practice there never are, and to keep the
@@ -120,6 +120,24 @@ impl<'a> Cert<'a> {
                     der: CertificateDer::from(cert_der.as_slice_less_safe()),
                 };
 
+                // Skip over optional and unhandled:
+                //
+                // issuerUniqueID  [1]  IMPLICIT UniqueIdentifier OPTIONAL,
+                //                      -- If present, version MUST be v2 or v3
+                // subjectUniqueID [2]  IMPLICIT UniqueIdentifier OPTIONAL,
+                //                      -- If present, version MUST be v2 or v3
+                for (tag, id) in [
+                    (Tag::ContextSpecificPrimitive1, DerTypeId::IssuerUniqueId),
+                    (Tag::ContextSpecificPrimitive2, DerTypeId::SubjectUniqueId),
+                ] {
+                    if tbs.peek(tag.into()) {
+                        der::nested(tbs, tag, Error::TrailingData(id), |tagged| {
+                            tagged.skip_to_end();
+                            Ok(())
+                        })?;
+                    }
+                }
+
                 // When used to read X509v3 Certificate.tbsCertificate.extensions, we allow
                 // the extensions to be empty.  This is in spite of RFC5280:
                 //
@@ -133,13 +151,13 @@ impl<'a> Cert<'a> {
                 if !tbs.at_end() {
                     der::nested(
                         tbs,
-                        der::Tag::ContextSpecificConstructed3,
+                        Tag::ContextSpecificConstructed3,
                         Error::TrailingData(DerTypeId::CertificateExtensions),
                         |tagged| {
                             der::nested_of_mut(
                                 tagged,
-                                der::Tag::Sequence,
-                                der::Tag::Sequence,
+                                Tag::Sequence,
+                                Tag::Sequence,
                                 Error::TrailingData(DerTypeId::Extension),
                                 ALLOW_EMPTY,
                                 |extension| {
@@ -168,9 +186,8 @@ impl<'a> Cert<'a> {
     /// [EndEntityCert::verify_is_valid_for_subject_name]: crate::EndEntityCert::verify_is_valid_for_subject_name
     pub fn valid_dns_names(&self) -> impl Iterator<Item = &'a str> {
         NameIterator::new(self.subject_alt_name).filter_map(|result| {
-            let presented_id = match result.ok()? {
-                GeneralName::DnsName(presented) => presented,
-                _ => return None,
+            let GeneralName::DnsName(presented_id) = result.ok()? else {
+                return None;
             };
 
             // if the name could be converted to a DNS name, return it; otherwise,
@@ -194,9 +211,8 @@ impl<'a> Cert<'a> {
     /// they are valid UTF-8.
     pub fn valid_uri_names(&self) -> impl Iterator<Item = &'a str> {
         NameIterator::new(self.subject_alt_name).filter_map(|result| {
-            let presented_id = match result.ok()? {
-                GeneralName::UniformResourceIdentifier(presented) => presented,
-                _ => return None,
+            let GeneralName::UniformResourceIdentifier(presented_id) = result.ok()? else {
+                return None;
             };
 
             // if the URI can be converted to a valid UTF-8 string, return it; otherwise,
@@ -260,7 +276,7 @@ impl<'a> Cert<'a> {
 fn version3(input: &mut untrusted::Reader<'_>) -> Result<(), Error> {
     der::nested(
         input,
-        der::Tag::ContextSpecificConstructed0,
+        Tag::ContextSpecificConstructed0,
         Error::UnsupportedCertVersion,
         |input| {
             let version = u8::from_der(input)?;
@@ -276,7 +292,7 @@ fn version3(input: &mut untrusted::Reader<'_>) -> Result<(), Error> {
 pub(crate) fn lenient_certificate_serial_number<'a>(
     input: &mut untrusted::Reader<'a>,
 ) -> Result<untrusted::Input<'a>, Error> {
-    // https://tools.ietf.org/html/rfc5280#section-4.1.2.2:
+    // https://www.rfc-editor.org/info/rfc5280/#section-4.1.2.2:
     // * Conforming CAs MUST NOT use serialNumber values longer than 20 octets."
     // * "The serial number MUST be a positive integer [...]"
     //
@@ -298,52 +314,65 @@ fn remember_cert_extension<'a>(
     // all policy-related stuff. We assume that the policy-related extensions
     // are not marked critical.
 
-    if extension.id.as_slice_less_safe() == SCT_LIST_OID {
-        return set_extension_once(&mut cert.scts, || {
-            extension.value.read_all(Error::BadDer, |value| {
-                der::expect_tag(value, Tag::OctetString)
-            })
-        });
-    }
+    use ExtensionOid::*;
 
     remember_extension(extension, ext_policy, |id| {
         let out = match id {
             // id-ce-keyUsage 2.5.29.15.
-            15 => &mut cert.key_usage,
+            Standard(15) => &mut cert.key_usage,
 
             // id-ce-subjectAltName 2.5.29.17
-            17 => &mut cert.subject_alt_name,
+            Standard(17) => &mut cert.subject_alt_name,
 
             // id-ce-basicConstraints 2.5.29.19
-            19 => &mut cert.basic_constraints,
+            Standard(19) => &mut cert.basic_constraints,
 
             // id-ce-nameConstraints 2.5.29.30
-            30 => &mut cert.name_constraints,
+            Standard(30) => &mut cert.name_constraints,
 
             // id-ce-cRLDistributionPoints 2.5.29.31
-            31 => &mut cert.crl_distribution_points,
+            Standard(31) => &mut cert.crl_distribution_points,
 
             // id-ce-extKeyUsage 2.5.29.37
-            37 => &mut cert.eku,
+            Standard(37) => &mut cert.eku,
+
+            // signedCertificateTimestampList 1.3.6.1.4.1.11129.2.4.2
+            SignedCertificateTimestampList => &mut cert.scts,
 
             // Unsupported extension
             _ => return extension.unsupported(ext_policy),
         };
 
         set_extension_once(out, || {
-            extension.value.read_all(Error::BadDer, |value| match id {
-                // Unlike the other extensions we remember KU is a BitString and not a Sequence. We
-                // read the raw bytes here and parse at the time of use.
-                15 => Ok(value.read_bytes_to_end()),
-                // All other remembered certificate extensions are wrapped in a Sequence.
-                _ => der::expect_tag(value, Tag::Sequence),
-            })
+            extension.value.read_all(
+                Error::TrailingData(DerTypeId::Extension),
+                |value| match id {
+                    // Unlike the other extensions we remember KU is a BitString and not a Sequence. We
+                    // read the raw bytes here and parse at the time of use.
+                    Standard(15) => Ok(value.read_bytes_to_end()),
+
+                    // signedCertificateTimestampList is an OCTET STRING
+                    SignedCertificateTimestampList => der::expect_tag(value, Tag::OctetString),
+
+                    // CRLDistributionPoints is defined as a SEQUENCE SIZE (1..MAX).
+                    Standard(31) => {
+                        let dps = der::expect_tag(value, Tag::Sequence)?;
+                        if dps.is_empty() {
+                            return Err(Error::MalformedExtensions);
+                        }
+                        Ok(dps)
+                    }
+
+                    // All other remembered certificate extensions are wrapped in a Sequence.
+                    _ => der::expect_tag(value, Tag::Sequence),
+                },
+            )
         })
     })
 }
 
 /// A certificate revocation list (CRL) distribution point, describing a source of
-/// CRL information for a given certificate as described in RFC 5280 section 4.2.3.13[^1].
+/// CRL information for a given certificate as described in RFC 5280 section 4.2.1.13[^1].
 ///
 /// [^1]: <https://datatracker.ietf.org/doc/html/rfc5280#section-4.2.1.13>
 pub(crate) struct CrlDistributionPoint<'a> {
@@ -362,9 +391,17 @@ pub(crate) struct CrlDistributionPoint<'a> {
 impl<'a> CrlDistributionPoint<'a> {
     /// Return the distribution point names (if any).
     pub(crate) fn names(&self) -> Result<Option<DistributionPointName<'a>>, Error> {
-        self.distribution_point
-            .map(|input| DistributionPointName::from_der(&mut untrusted::Reader::new(input)))
-            .transpose()
+        untrusted::read_all_optional(
+            self.distribution_point,
+            Error::TrailingData(DerTypeId::DistributionPointName),
+            |reader| {
+                let Some(reader) = reader else {
+                    return Ok(None);
+                };
+
+                Ok(Some(DistributionPointName::from_der(reader)?))
+            },
+        )
     }
 }
 
@@ -715,7 +752,7 @@ mod tests {
             RevocationReason::AffiliationChanged,
         ];
         for reason in RevocationReason::iter() {
-            #[allow(clippy::as_conversions)]
+            #[expect(clippy::as_conversions)]
             // revocation reason is u8, infallible to convert to usize.
             match expected.contains(&reason) {
                 true => assert!(reasons.bit_set(reason as usize)),
@@ -904,7 +941,7 @@ mod tests {
             .first()
             .expect("missing distribution point");
 
-        // Parsing the distrubition point names should fail due to the unknown name tag.
+        // Parsing the distribution point names should fail due to the unknown name tag.
         let result = crl_distribution_point.names();
         assert!(matches!(result, Err(Error::BadDer)))
     }

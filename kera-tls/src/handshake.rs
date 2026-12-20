@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use pki_types::{CertificateDer, ServerName, UnixTime};
-use webpki::{EndEntityCert, KeyUsage};
+use webpki::{EndEntityCert, ExtendedKeyUsage, PathBuilder};
 
 use crate::cipher::{CipherSuite, Protection};
 use crate::codec::{handshake_message, put_extension, put_u16, put_u24, put_vec16, put_vec8, Reader};
@@ -623,7 +623,10 @@ pub(crate) fn read_encrypted_extensions(body: &[u8], offered: &[Vec<u8>]) -> Res
 fn verify_chain(leaf: &EndEntityCert<'_>, intermediates: &[CertificateDer<'static>], config: &TlsConfig) -> Result<(), TlsError> {
     let now = UnixTime::since_unix_epoch(Duration::from_secs(config.now().max(0) as u64));
     let algorithms = (config.algorithms.all)();
-    leaf.verify_for_usage(&algorithms, config.anchors.as_slice(), intermediates, now, KeyUsage::server_auth(), None, None)
+    let sources = [intermediates];
+    let usage = ExtendedKeyUsage::server_auth();
+    PathBuilder::new(&sources, None, &usage, &algorithms, config.anchors.as_slice())
+        .build(leaf, now)
         .map_err(TlsError::Certificate)?;
     if config.verifies_host {
         let name = match ServerName::try_from(config.server_name.trim_end_matches('.')) {
@@ -656,9 +659,11 @@ pub(crate) fn verify_certificate_verify(
     content.extend_from_slice(transcript_hash);
     match leaf.verify_signature(algorithm, &content, signature) {
         Ok(()) => Ok(()),
-        Err(webpki::Error::UnsupportedSignatureAlgorithmForPublicKeyContext(_)) => {
+        Err(webpki::Error::UnsupportedSignatureAlgorithmForPublicKey(_)) => {
             Err(TlsError::protocol(ILLEGAL_PARAMETER, "CertificateVerify's scheme doesn't fit the leaf's key"))
         }
+        // RFC 8446 (4.4.2.2): a leaf's KeyUsage, if it has one, allows digitalSignature, which webpki checks here.
+        Err(error @ webpki::Error::KeyUsageMissingDigitalSignature) => Err(TlsError::Certificate(error)),
         Err(_) => Err(TlsError::protocol(DECRYPT_ERROR, "the server's CertificateVerify does not verify")),
     }
 }

@@ -29,6 +29,7 @@ These runs cover each authentication path, and all passed on 19 December 2026; t
 After the parsing moved into proved modules (`frame.rt`, `fields.rt`, `rows.rt` and `replies.rt`), the runs with the key from the server, with the key given, over TLS and on MariaDB 11 passed again on 20 December 2026.
 After `kera-tls` moved its certificate checks to rustls-webpki (#25), the runs over TLS against MySQL 8.4.11 gave the same results on 20 December 2026: `tls=required` and `tls=preferred` with the container's CA passed over TLS 1.3, and the host checked and the system bundle were refused, as `CertNotValidForName` and `UnknownIssuer`.
 After the trust anchors moved from `kera-x509` into `kera-tls` (#32), the same runs against MySQL 8.4.11 gave the same results on 20 December 2026, with the full path and the fast path over TLS 1.3 and the wrong password refused with code 1045; a `tls_ca` that doesn't exist is refused before connecting, with `cannot read the certificates to trust`.
+After webpki was taken again at 0.104.0-alpha.9, which checks KeyUsage (#34), the runs over TLS against MySQL 8.4.11 gave the same results on 20 December 2026: the full path and the fast path with the container's CA and `tls=preferred` passed over TLS 1.3, the host checked and the system bundle were refused as `CertNotValidForName` and `UnknownIssuer`, and the wrong password with code 1045; the container's CA and server certificate carry no KeyUsage, so the new checks pass them by.
 
 ### MySQL 8.4, `caching_sha2_password`
 

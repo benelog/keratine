@@ -67,11 +67,11 @@ fn certificate_alert(error: &CertificateError) -> u8 {
     match error {
         CertificateError::CertExpired { .. } | CertificateError::CertNotValidYet { .. } => CERTIFICATE_EXPIRED,
         CertificateError::UnknownIssuer => UNKNOWN_CA,
-        CertificateError::UnsupportedSignatureAlgorithmContext(_)
-        | CertificateError::UnsupportedSignatureAlgorithmForPublicKeyContext(_)
+        CertificateError::UnsupportedSignatureAlgorithm(_)
+        | CertificateError::UnsupportedSignatureAlgorithmForPublicKey(_)
         | CertificateError::UnsupportedCertVersion => UNSUPPORTED_CERTIFICATE,
         CertificateError::CertNotValidForName(_)
-        | CertificateError::RequiredEkuNotFoundContext(_)
+        | CertificateError::RequiredEkuNotFound(_)
         | CertificateError::CaUsedAsEndEntity => CERTIFICATE_UNKNOWN,
         _ => BAD_CERTIFICATE,
     }

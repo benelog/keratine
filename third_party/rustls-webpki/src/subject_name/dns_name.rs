@@ -1,17 +1,3 @@
-// Copyright 2015-2020 Brian Smith.
-//
-// Permission to use, copy, modify, and/or distribute this software for any
-// purpose with or without fee is hereby granted, provided that the above
-// copyright notice and this permission notice appear in all copies.
-//
-// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES
-// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
-// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
-// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-
 #[cfg(feature = "alloc")]
 use alloc::format;
 use core::fmt::Write;
@@ -33,9 +19,8 @@ pub(crate) fn verify_dns_names(reference: &DnsName<'_>, cert: &Cert<'_>) -> Resu
             Err(err) => return Some(Err(err)),
         };
 
-        let presented_id = match name {
-            GeneralName::DnsName(presented) => presented,
-            _ => return None,
+        let GeneralName::DnsName(presented_id) = name else {
+            return None;
         };
 
         match presented_id_matches_reference_id(presented_id, IdRole::Reference, dns_name) {
@@ -46,6 +31,7 @@ pub(crate) fn verify_dns_names(reference: &DnsName<'_>, cert: &Cert<'_>) -> Resu
     });
 
     match result {
+        #[cfg_attr(not(feature = "alloc"), expect(clippy::needless_return))]
         Some(result) => return result,
         #[cfg(feature = "alloc")]
         None => {}
@@ -76,8 +62,8 @@ pub(crate) fn verify_dns_names(reference: &DnsName<'_>, cert: &Cert<'_>) -> Resu
 /// `<x>*<y>.<DNSID>`, where `<x>` and/or `<y>` may be empty, we follow a stricter policy common
 /// to most validation libraries (e.g. NSS) and only accept wildcard labels that are exactly `*`.
 ///
-/// [RFC 5280 Section 7.2]: https://tools.ietf.org/html/rfc5280#section-7.2
-/// [RFC 6125 Section 4.1]: https://www.rfc-editor.org/rfc/rfc6125#section-4.1
+/// [RFC 5280 Section 7.2]: https://www.rfc-editor.org/info/rfc5280/#section-7.2
+/// [RFC 6125 Section 4.1]: https://www.rfc-editor.org/info/rfc6125/#section-4.1
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub(crate) struct WildcardDnsNameRef<'a>(&'a [u8]);
 
@@ -125,11 +111,11 @@ impl core::fmt::Debug for WildcardDnsNameRef<'_> {
 // 0-127. For example, UTF-8 is OK but UTF-16 is not.
 //
 // RFC6125 says that a wildcard label may be of the form <x>*<y>.<DNSID>, where
-// <x> and/or <y> may be empty. However, NSS requires <y> to be empty, and we
-// follow NSS's stricter policy by accepting wildcards only of the form
-// <x>*.<DNSID>, where <x> may be empty.
+// <x> and/or <y> may be empty. However, we are stricter than NSS and accept
+// wildcards only of the form *.<DNSID>, i.e. a wildcard label that consists
+// solely of '*' (both <x> and <y> empty).
 //
-// An relative presented DNS ID matches both an absolute reference ID and a
+// A relative presented DNS ID matches both an absolute reference ID and a
 // relative reference ID. Absolute presented DNS IDs are not supported:
 //
 //      Presented ID   Reference ID  Result
@@ -232,7 +218,7 @@ impl core::fmt::Debug for WildcardDnsNameRef<'_> {
 // [3] Proposal to add such support to OpenSSL:
 //     http://www.mail-archive.com/openssl-dev%40openssl.org/msg36204.html
 //     https://rt.openssl.org/Ticket/Display.html?id=3562
-// [4] Feedback on the lack of clarify in the definition that never got
+// [4] Feedback on the lack of clarity in the definition that never got
 //     incorporated into the spec:
 //     https://www.ietf.org/mail-archive/web/pkix/current/msg21192.html
 pub(super) fn presented_id_matches_reference_id(
@@ -321,6 +307,14 @@ pub(super) fn presented_id_matches_reference_id(
     // reach into an excluded subtree is rejected (see CVE-2025-61727).
     if presented.peek(b'*') && reference_dns_id_role != IdRole::NameConstraint(Subtrees::Permitted)
     {
+        // A wildcard `*.T` can only intersect a leading-dot constraint `.C` if `C` is a suffix
+        // of `T`, in which case the presented ID is longer than the constraint and the
+        // prefix-skipping logic above has already moved us past the wildcard label. If we get
+        // here, the wildcard label can't expand to cover the leading-dot label(s) in `.C`.
+        if reference.peek(b'.') {
+            return Ok(false);
+        }
+
         if presented.skip(1).is_err() {
             unreachable!();
         }
@@ -337,7 +331,7 @@ pub(super) fn presented_id_matches_reference_id(
 
     loop {
         let presented_byte = match (presented.read_byte(), reference.read_byte()) {
-            (Ok(p), Ok(r)) if ascii_lower(p) == ascii_lower(r) => p,
+            (Ok(p), Ok(r)) if p.eq_ignore_ascii_case(&r) => p,
             _ => {
                 return Ok(false);
             }
@@ -374,14 +368,6 @@ pub(super) fn presented_id_matches_reference_id(
     Ok(true)
 }
 
-#[inline]
-fn ascii_lower(b: u8) -> u8 {
-    match b {
-        b'A'..=b'Z' => b + b'a' - b'A',
-        _ => b,
-    }
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Wildcards {
     Deny,
@@ -395,7 +381,7 @@ pub(super) enum IdRole {
     NameConstraint(Subtrees),
 }
 
-// https://tools.ietf.org/html/rfc5280#section-4.2.1.6:
+// https://www.rfc-editor.org/info/rfc5280/#section-4.2.1.6:
 //
 //   When the subjectAltName extension contains a domain name system
 //   label, the domain name MUST be stored in the dNSName (an IA5String).
@@ -535,7 +521,7 @@ fn is_valid_dns_id(
 mod tests {
     use super::*;
 
-    #[allow(clippy::type_complexity)]
+    #[expect(clippy::type_complexity)]
     const PRESENTED_MATCHES_REFERENCE: &[(&[u8], &[u8], Result<bool, Error>)] = &[
         (b"", b"a", Err(Error::MalformedDnsIdentifier)),
         (b"a", b"a", Ok(true)),
@@ -912,7 +898,7 @@ mod tests {
     }
 
     // (presented_name, constraint, expected_matches)
-    #[allow(clippy::type_complexity)]
+    #[expect(clippy::type_complexity)]
     const PRESENTED_MATCHES_CONSTRAINT: &[(&[u8], &[u8], Result<bool, Error>)] = &[
         // No absolute presented IDs allowed
         (b".", b"", Err(Error::MalformedDnsIdentifier)),
@@ -1053,6 +1039,14 @@ mod tests {
         // The wildcard cannot reach two labels deep, so it does not
         // intersect a more specific excluded subtree.
         (b"*.example.com", b"a.b.example.com", Ok(false)),
+        // `.admin.example.com` only matches strict subdomains of `admin.example.com`,
+        // which a single-label wildcard `*.example.com` cannot reach.
+        (b"*.example.com", b".admin.example.com", Ok(false)),
+        (b"*.example.com", b".a.example.com", Ok(false)),
+        (b"*.example.com", b".www.other.com", Ok(false)),
+        // Leading-dot constraints at or above the wildcard's parent do intersect.
+        (b"*.a.example.com", b".a.example.com", Ok(true)),
+        (b"*.a.example.com", b".example.com", Ok(true)),
         // Disjoint parent labels never intersect.
         (b"*.example.com", b"www.other.com", Ok(false)),
     ];
