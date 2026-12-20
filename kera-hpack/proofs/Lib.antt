@@ -180,8 +180,8 @@ table-impl-Table-insert-invariant_of-self-2 known =
           | inr way ↦ absurd (grind_qf (way.fits-is, known.if-not-fits.is))
         ] in
     let evicted = known.evict-2.ensures.value in
-    let grown : sizes known.borrow-push.new ≡ sizes known.borrow-evict-2.new + (32 + length known.args.name + length known.args.value) =
-        ap sizes known.push.ensures.value ∙ sizes-snoc known.borrow-evict-2.new (known.args.name, known.args.value) in
+    let grown : sizes known.borrow-push_back.new ≡ sizes known.borrow-evict-2.new + (32 + length known.args.name + length known.args.value) =
+        ap sizes known.push_back.ensures.value ∙ sizes-snoc known.borrow-evict-2.new (known.args.name, known.args.value) in
     record {
       fits =
         ( grind_qf (grown, evicted.0, known.size.is, known.len-2.ensures.value, known.len-3.ensures.value)

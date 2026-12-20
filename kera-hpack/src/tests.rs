@@ -366,6 +366,37 @@ fn evicts_to_fit_a_smaller_table() {
     assert_eq!(decoder.table_len(), 0);
 }
 
+#[test]
+fn fills_a_table_of_64_kib_and_evicts_through_it() {
+    // Each entry is the name `x` and a value of four digits, 37 bytes with its 32, so 64 KiB holds 1771 of them.
+    const HELD: usize = 65536 / 37;
+    const ADDED: usize = 4000;
+    let mut decoder = Decoder::with_max_table_size(65536);
+    let mut number = 0;
+    while number < ADDED {
+        // A block of 100 literals with incremental indexing and a new name (RFC 7541, 6.2.1).
+        let mut block = Vec::new();
+        for _ in 0..100 {
+            block.extend_from_slice(&[0x40, 0x01, b'x', 0x04]);
+            block.extend_from_slice(format!("{number:04}").as_bytes());
+            number += 1;
+        }
+        assert_eq!(decoder.decode(&block).unwrap().len(), 100);
+        assert_eq!(decoder.table_len(), number.min(HELD));
+        assert_eq!(decoder.table_size(), 37 * number.min(HELD));
+    }
+    // Every entry of the first full table has been evicted, the oldest first, and index 62 + k is the k-th newest.
+    for k in 0..HELD {
+        let value = format!("{:04}", ADDED - 1 - k);
+        assert_eq!(decoder.entry(62 + k), Some((&b"x"[..], value.as_bytes())));
+    }
+    assert_eq!(decoder.entry(62 + HELD), None);
+    // A size update to 0 evicts all that are left.
+    decoder.decode(&[0x20]).unwrap();
+    assert_eq!(decoder.table_len(), 0);
+    assert_eq!(decoder.table_size(), 0);
+}
+
 /// A decoder that has decoded C.3.1 and then had its limit lowered to 100.
 fn lowered() -> Decoder {
     let mut decoder = Decoder::new();

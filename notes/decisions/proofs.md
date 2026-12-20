@@ -153,6 +153,7 @@ What each contract says, in the words of `specs/Hpack.antt`:
   `decode_block` returns fields only if their sizes, each 32 bytes more than its name and value, add up to at most the limit it was given (`list_size`).
 
 A bug planted in each place was refused by the clause it breaks: padding left unchecked, or allowed 8 bits; a symbol taken without checking its code, or its code's length; an integer that keeps the continuation bit, or takes a sixth byte; a size update one above the limit; an insert that evicts too little; an index one past its entry, and index 62 answered from the static table; the list's limit check weakened to leave out the field's own size; and eviction that stops a byte early.
+Once the dynamic table became a `VecDeque` (#42), `fits` and `Names` proved again with their text unchanged, and the two plants were refused again: an eviction that stops a byte early by `evict`'s `returns` clause, and an index one past its entry by `get`'s.
 
 What these claims assume, and what they leave out:
 

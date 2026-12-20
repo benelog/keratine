@@ -19,6 +19,11 @@ The decoder:
   If it falls below the table's capacity, the table shrinks at once, and the next block has to start with a size update (4.2), or it is refused.
   A size update after a field is refused too.
   No limit is above 2^32 - 1, the largest value that SETTINGS can carry, so a table's size can't overflow.
+- **The dynamic table is a ring buffer, std's `VecDeque` (#42).**
+  RFC 7541, 2.3.2 describes the table as a FIFO: an entry is added at one end and evicted from the other, and an index counts from the newest.
+  With a `Vec`, evicting the oldest by `remove(0)` moved every other entry, so a peer that made each field evict one, in a table that a server set large, made the decoder do work quadratic in the number of entries.
+  `push_back`, `pop_front` and `get` on a `VecDeque` each take constant time, and the library's contracts see it as the list of its elements from the front, as they see a `Vec`, so `fits` and `Names` read the same and were proved again unchanged.
+  A test fills a table of 64 KiB with 1771 entries of 37 bytes and adds 4000 in all, so each of the first 1771 is evicted, the oldest first.
 - **A limit on the decoded list, 64 KiB until the caller sets one.**
   `set_max_header_list_size` takes `SETTINGS_MAX_HEADER_LIST_SIZE`, counted as HTTP/2 counts it, 32 bytes more than each name and value.
   HTTP/2 has no limit until that setting sets one, but an index of one byte can repeat an entry of 4 KiB, so a decoder without one could be made to hold thousands of times what it was sent.
@@ -45,6 +50,8 @@ Rejected:
 - A Huffman decoder by a table of states, 4 or 8 bits at a time, as nghttp2 and h2 do.
   It is faster, but the table would be generated and unproved, and proving it equal to Appendix B takes a lemma about every state.
   Strings in headers are short, and the lookup above takes at most 26 steps a symbol.
+- A ring buffer of our own over a `Vec`, with a head and indices modulo its length, as most implementations keep the table.
+  Its contracts would see slots and a head, so `Names` would need a lemma from a position in the ring to the k-th newest entry, which `VecDeque` already proves in the library.
 - An encoder that picks the table's entries, or Huffman code, by what it saves.
   The decoder has to read every form, and an encoder that always does the same thing is easier to check against the RFC.
 

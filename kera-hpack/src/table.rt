@@ -5,6 +5,7 @@
 //! `get`'s contract is that an index it accepts names an entry. Every function is total.
 
 use crate::reader::HpackError;
+use std::collections::VecDeque;
 
 ghost { use Rattle.kera_hpack.specs.Hpack as spec };
 
@@ -83,7 +84,8 @@ const STATIC: [(&[u8], &[u8]); 61] = [
 #[derive(Drop)]
 pub struct Table {
     /// Each entry's name and value, the oldest first, so the newest has index 62.
-    entries: Vec<(Vec<u8>, Vec<u8>)>,
+    /// A ring buffer, so that evicting the oldest and adding the newest move no other entry.
+    entries: VecDeque<(Vec<u8>, Vec<u8>)>,
     /// The sum of the entries' sizes, each 32 bytes more than its name and value (RFC 7541, 4.1).
     size: usize,
     /// The table's maximum size (RFC 7541, 4.2), which a dynamic table size update sets.
@@ -98,7 +100,7 @@ impl Table {
     #[total]
     pub fn new(limit: usize) -> Table {
         let limit = if limit > MAX_LIMIT { MAX_LIMIT } else { limit };
-        Table { entries: Vec::new(), size: 0, capacity: limit, limit }
+        Table { entries: VecDeque::new(), size: 0, capacity: limit, limit }
     }
 
     /// How many entries the dynamic table has.
@@ -168,7 +170,7 @@ impl Table {
         }
         let size = 32 + name.len() + value.len();
         evict(&mut self.entries, &mut self.size, self.capacity - size);
-        self.entries.push((name, value));
+        self.entries.push_back((name, value));
         self.size += size;
     }
 
@@ -199,14 +201,17 @@ impl Table {
     }
 }
 
-/// Evicts the oldest entries until their sizes add up to at most `target`.
+/// Evicts the oldest entries until their sizes add up to at most `target`, each in constant time.
 #[total]
-fn evict(entries: &mut Vec<(Vec<u8>, Vec<u8>)>, size: &mut usize, target: usize)
+fn evict(entries: &mut VecDeque<(Vec<u8>, Vec<u8>)>, size: &mut usize, target: usize)
     requires { size.old ≡ spec.sizes entries.old }
     ensures { (size.new ≡ spec.sizes entries.new) × (size.new ≤ target) × (size.new ≤ size.old) }
 {
     while *size > target {
-        let (name, value) = entries.remove(0);
-        *size -= 32 + name.len() + value.len();
+        match entries.pop_front() {
+            Some((name, value)) => *size -= 32 + name.len() + value.len(),
+            // Not reached: a size above `target` is above 0, so the table has an entry.
+            None => return,
+        }
     }
 }
