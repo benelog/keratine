@@ -5,10 +5,14 @@
 //! An `.html` template escapes every value it prints unless the value is already `Html`; a `.txt` template prints
 //! values as they are.
 
+#![targets("x86_64-linux")]
+
+mod escape;
 mod html;
 mod render;
 
-pub use html::{escape_html, Html};
+pub use escape::escape_html;
+pub use html::Html;
 pub use render::Render;
 
 #[cfg(test)]

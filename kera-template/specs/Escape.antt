@@ -1,0 +1,85 @@
+-- What `src/escape.rt` writes, and what a reader of HTML reads back, as functions on lists of bytes.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, ltb, not, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌, ◌++◌, ◌≡◌
+from Rattle.core.specs.Text.Utf8 use encode
+
+-- `&`, `<`, `>`, `"` and `'`: the characters that end text or a quoted attribute value, or begin a reference.
+abbrev pub is_special : ℕ → Bool
+is_special b = eqb b 38 || eqb b 60 || eqb b 62 || eqb b 34 || eqb b 39
+
+abbrev pub amp : List ℕ
+amp = [ 38, 97, 109, 112, 59 ]
+
+abbrev pub lt : List ℕ
+lt = [ 38, 108, 116, 59 ]
+
+abbrev pub gt : List ℕ
+gt = [ 38, 103, 116, 59 ]
+
+abbrev pub quot : List ℕ
+quot = [ 38, 113, 117, 111, 116, 59 ]
+
+abbrev pub apos : List ℕ
+apos = [ 38, 35, 51, 57, 59 ]
+
+-- How one byte is written: a special one as its reference, any other as it is.
+abbrev pub reference : ℕ → List ℕ
+reference b =
+    cond (eqb b 38) amp (cond (eqb b 60) lt (cond (eqb b 62) gt (cond (eqb b 34) quot (cond (eqb b 39) apos [ b ]))))
+
+-- The escaped text, a byte at a time: escaping needs no decoding of UTF-8, since every byte of a character beyond
+-- ASCII is 128 or more.
+abbrev pub escape : List ℕ → List ℕ
+escape [] = []
+escape (b ∷ rest) = reference b ++ escape rest
+
+-- How the code writes one character.
+abbrev pub escape_char : ℕ → List ℕ
+escape_char c =
+    cond (eqb c 38) amp (cond (eqb c 60) lt (cond (eqb c 62) gt (cond (eqb c 34) quot (cond (eqb c 39) apos (encode c)))))
+
+-- ---- Reading back
+
+abbrev pub is_prefix : List ℕ → List ℕ → Bool
+is_prefix [] _ = true
+is_prefix (w ∷ ws) [] = false
+is_prefix (w ∷ ws) (b ∷ bs) = eqb w b && is_prefix ws bs
+
+-- Which of the five references the bytes after a `&` complete, as the character it stands for and the number of bytes
+-- it takes after the `&`; a length of 0 if none.
+abbrev pub ref_char : List ℕ → ℕ
+ref_char rest =
+    cond (is_prefix [ 97, 109, 112, 59 ] rest) 38 (cond (is_prefix [ 108, 116, 59 ] rest) 60
+      (cond (is_prefix [ 103, 116, 59 ] rest) 62 (cond (is_prefix [ 113, 117, 111, 116, 59 ] rest) 34
+        (cond (is_prefix [ 35, 51, 57, 59 ] rest) 39 38))))
+
+abbrev pub ref_len : List ℕ → ℕ
+ref_len rest =
+    cond (is_prefix [ 97, 109, 112, 59 ] rest) 4 (cond (is_prefix [ 108, 116, 59 ] rest) 3
+      (cond (is_prefix [ 103, 116, 59 ] rest) 3 (cond (is_prefix [ 113, 117, 111, 116, 59 ] rest) 5
+        (cond (is_prefix [ 35, 51, 57, 59 ] rest) 4 0))))
+
+-- Decoding, after skipping `k` bytes of a reference already read: each of the five references becomes its character,
+-- and every other byte, a `&` that begins none of them included, stands for itself.
+abbrev pub decode_from : ℕ → List ℕ → List ℕ
+decode_from k [] = []
+decode_from zero (b ∷ rest) = cond (eqb b 38) (ref_char rest ∷ decode_from (ref_len rest) rest) (b ∷ decode_from zero rest)
+decode_from (suc k) (b ∷ rest) = decode_from k rest
+
+abbrev pub decode : List ℕ → List ℕ
+decode bytes = decode_from zero bytes
+
+-- Read from the start, after skipping `k` bytes of a reference: every `&` begins one of the five references, and no
+-- other special byte stands outside one.
+abbrev pub safe_from : ℕ → List ℕ → Bool
+safe_from k [] = true
+safe_from zero (b ∷ rest) =
+    cond (eqb b 38) (ltb 0 (ref_len rest) && safe_from (ref_len rest) rest) (not (is_special b) && safe_from zero rest)
+safe_from (suc k) (b ∷ rest) = safe_from k rest
+
+-- Markup where none of `&`, `<`, `>`, `"` and `'` appears except as the first character of a reference that the
+-- escaping writes. A reader of HTML takes such text as characters only, whatever references it knows besides these.
+abbrev pub Safe : List ℕ → Type 0
+Safe bytes = safe_from zero bytes ≡ true

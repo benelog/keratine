@@ -316,6 +316,7 @@ The prover doesn't check that; the code does, by construction, and a reader can 
 The verdict also trusts SQLite and the shim in `keratine-sqlite/c/`, the backend, the link and libc, and `bazel build //example-todo:todo` writes the full list to `bazel-bin/example-todo/todo.verdict.axioms`.
 
 `keratine-core`'s HTTP framing, head parser, response heads and percent-encoding are plain Rattle with functional contracts, which the build proves.
+So is `kera-template`'s `escape_html`: its output holds none of `&`, `<`, `>`, `"` and `'` except as the first character of the five references it writes, and decodes back to its input; the rest of `kera-template` is dialect code, proved memory safe.
 The crypto crates' constant time, and that their secrets are wiped, are checked by reading their machine code, which `tools/constant-time.sh` lists (`tools/README.md`).
 "What is proved about HTTP" in `notes/decisions.md` lists each claim and what it assumes.
 `keratine-client` reuses that framing, and its response-head parser is plain Rattle with contracts that the build proves as well; "An HTTP client" in `notes/decisions.md` lists them.

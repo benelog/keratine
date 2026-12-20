@@ -1,4 +1,5 @@
-use crate::html::{escape_html, Html};
+use crate::escape::escape_html;
+use crate::html::Html;
 
 /// A value that a template can print with `${...}`.
 ///

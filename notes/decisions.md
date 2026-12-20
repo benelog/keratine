@@ -666,7 +666,27 @@ The compiler's errors then name the copy, whose path after the macro's name is t
 The compiler is in the genrule's `srcs`, not its `tools`: as a tool, Bazel built it in the exec configuration and proved Rattle's standard library again there, for more than ten minutes; Rattle builds only for x86-64 Linux, where the build runs too, so the target's build serves.
 
 The compiler's tests cover the syntax and the code it writes, and `kera-template/check` compiles two templates with the macro and tests what they print.
-The escaping is dialect code proved memory safe, with no functional contract yet; a contract that the output holds none of the five characters except in the references it writes is the next thing worth proving.
+### What is proved about escaping
+
+A page is safe only as far as `escape_html` is right, so it is plain Rattle with contracts, in `kera-template/src/escape.rt`, which the build proves (#22).
+The rest of the crate, `Html`, `Render` and the compiler, is dialect code, proved memory safe with no functional contract.
+
+- **It writes what its twin says.**
+  `out.new ≡ out.old ++ escape text`, where `escape` in `specs/Escape.antt` replaces each of the five bytes by its reference and keeps every other byte.
+  The twin works on bytes, not characters, since every byte of a character beyond ASCII is 128 or more; the code goes a character at a time, and a lemma shows that the two agree for any character.
+- **The output is safe, for any text.**
+  `Safe (escape text)`: read from the start, every `&` begins one of `&amp;`, `&lt;`, `&gt;`, `&quot;` and `&#39;`, and none of `<`, `>`, `"` and `'` stands outside them.
+  A reader of HTML then takes the output as characters only, whichever references it knows besides these five.
+- **The output decodes back.**
+  `decode (escape text) ≡ text`, where `decode` turns the five references into their characters and keeps every other byte, a `&` that begins none of them included.
+  Both clauses hold of any bytes, UTF-8 or not, so they need no `requires`, and `Html::escape` and `Render::render_html`, which are dialect code, call it as before.
+- **What it doesn't say.**
+  That the output is safe in an unquoted attribute, a `<script>`, a `<style>` or a URL: it isn't, and a template has to keep values out of them.
+- **Planted bugs were refused.**
+  With the `'` case dropped from the code alone, the build refused `escape_char`'s contract; dropped from the code and from the twin alike, so that the first clause still held, it refused the `'` case of the lemma that `Safe` rests on.
+- **The proof is short.**
+  `proofs/Escape.antt` has four lemmas by induction and six by cases: one splits a byte into the five and the rest, and the others use it.
+  `decode` and `Safe` skip the bytes of a reference with a count, so they recur on the list and need no measure.
 
 ## Times in `example-todo`
 

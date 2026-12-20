@@ -1,21 +1,6 @@
 use std::fmt;
 
-/// Appends `text` to `out` with the five characters that HTML gives a meaning replaced by references.
-///
-/// The result is safe in an element's text and inside a quoted attribute value.
-/// It is not safe in an unquoted attribute, inside `<script>` or `<style>`, or as a URL, which could still be `javascript:`.
-pub fn escape_html(text: &str, out: &mut String) {
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-}
+use crate::escape::escape_html;
 
 /// Markup that is safe to send as it is: escaped text, a template's output, or what a caller vouches for.
 #[derive(Clone, Debug, Default, PartialEq)]

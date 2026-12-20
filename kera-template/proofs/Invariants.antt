@@ -1,0 +1,17 @@
+-- What each loop keeps.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kera_template.crate.given as given
+from Rattle.kera_template.specs.Escape use escape
+from Rattle.core.specs.Text.Utf8 use encode_all
+from RattleGenerated.Prelude use List, ◌++◌, ℕ, ◌≡◌
+
+-- The characters taken so far are escaped onto `out`.
+abbrev pub escape-escape_html {𝓁} : given.escape-escape_html-given {𝓁, _}
+escape-escape_html = record {
+  characters = λ now.
+      (done : List ℕ) × (now.text.now ≡ encode_all done ++ now.characters-iterator)
+      × (now.out.old ≡ now.args.out.old ++ escape (encode_all done));
+}

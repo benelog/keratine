@@ -1,0 +1,137 @@
+-- Why the escaped text is safe and decodes back, for any bytes, and why writing it a character at a time gives it.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Escape ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kera_template.crate.needs as needs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, ltb, true, ℕ, ◌+◌, ◌/◌, ◌%◌, ◌++◌, ◌∷◌, ◌≤◌, ◌≡◌
+from std.List use append-nil, append_assoc
+from std.Path use ap, refl, subst, sym, ◌∙◌
+from Rattle.core.specs.Text.Utf8 use encode, encode_all, last_bits
+from Rattle.kera_template.specs.Escape use
+    decode, decode_from, escape, escape_char, reference, safe_from
+
+-- ---- One byte
+
+-- A property of a byte holds of each of the five, and of any other.
+pub by_byte : (P : ℕ → Type 0) (b : ℕ) → P 38 → P 60 → P 62 → P 34 → P 39
+    → (eqb b 38 ≡ false → eqb b 60 ≡ false → eqb b 62 ≡ false → eqb b 34 ≡ false → eqb b 39 ≡ false → P b) → P b
+by_byte P b p38 p60 p62 p34 p39 plain =
+    elim (eqb b 38) as (λ z. eqb b 38 ≡ z → P b) [
+    | true ↦ λ hit. let same : b ≡ 38 = grind (hit) in subst P (sym same) p38
+    | false ↦ λ e38. elim (eqb b 60) as (λ z. eqb b 60 ≡ z → P b) [
+    | true ↦ λ hit. let same : b ≡ 60 = grind (hit) in subst P (sym same) p60
+    | false ↦ λ e60. elim (eqb b 62) as (λ z. eqb b 62 ≡ z → P b) [
+    | true ↦ λ hit. let same : b ≡ 62 = grind (hit) in subst P (sym same) p62
+    | false ↦ λ e62. elim (eqb b 34) as (λ z. eqb b 34 ≡ z → P b) [
+    | true ↦ λ hit. let same : b ≡ 34 = grind (hit) in subst P (sym same) p34
+    | false ↦ λ e34. elim (eqb b 39) as (λ z. eqb b 39 ≡ z → P b) [
+    | true ↦ λ hit. let same : b ≡ 39 = grind (hit) in subst P (sym same) p39
+    | false ↦ λ e39. plain e38 e60 e62 e34 e39
+    ] refl ] refl ] refl ] refl ] refl
+
+pub decode-reference : (b : ℕ) (after : List ℕ) → decode (reference b ++ after) ≡ b ∷ decode after
+decode-reference b after =
+    by_byte (λ x. decode (reference x ++ after) ≡ x ∷ decode after) b refl refl refl refl refl
+      (λ e38 e60 e62 e34 e39.
+        let plain : reference b ≡ [ b ] = rw (e38, e60, e62, e34, e39) refl in
+        let step : decode (b ∷ after) ≡ b ∷ decode after = rw e38 refl in
+        ap (λ t. decode (t ++ after)) plain ∙ step)
+
+pub safe-reference : (b : ℕ) (after : List ℕ) → safe_from zero (reference b ++ after) ≡ safe_from zero after
+safe-reference b after =
+    by_byte (λ x. safe_from zero (reference x ++ after) ≡ safe_from zero after) b refl refl refl refl refl
+      (λ e38 e60 e62 e34 e39.
+        let plain : reference b ≡ [ b ] = rw (e38, e60, e62, e34, e39) refl in
+        let step : safe_from zero (b ∷ after) ≡ safe_from zero after = rw (e38, e60, e62, e34, e39) refl in
+        ap (λ t. safe_from zero (t ++ after)) plain ∙ step)
+
+-- ---- Any bytes
+
+pub decode-escape : (bytes : List ℕ) → decode (escape bytes) ≡ bytes
+decode-escape [] = refl
+decode-escape (b ∷ rest) = decode-reference b (escape rest) ∙ ap (λ t. b ∷ t) (decode-escape rest)
+
+pub safe-escape : (bytes : List ℕ) → safe_from zero (escape bytes) ≡ true
+safe-escape [] = refl
+safe-escape (b ∷ rest) = safe-reference b (escape rest) ∙ safe-escape rest
+
+pub escape-append : (xs ys : List ℕ) → escape (xs ++ ys) ≡ escape xs ++ escape ys
+escape-append [] ys = refl
+escape-append (x ∷ xs) ys =
+    ap (λ t. reference x ++ t) (escape-append xs ys) ∙ sym (append_assoc (reference x) (escape xs) (escape ys))
+
+-- ---- A character at a time
+
+-- Every byte of a character beyond ASCII is 128 or more, so it is none of the five.
+pub reference-high : (x : ℕ) → 128 ≤ x → reference x ≡ [ x ]
+reference-high x big =
+    let e38 : eqb x 38 ≡ false = grind (big) in
+    let e60 : eqb x 60 ≡ false = grind (big) in
+    let e62 : eqb x 62 ≡ false = grind (big) in
+    let e34 : eqb x 34 ≡ false = grind (big) in
+    let e39 : eqb x 39 ≡ false = grind (big) in
+    rw (e38, e60, e62, e34, e39) refl
+
+pub last-high : (n : ℕ) → 128 ≤ last_bits n
+last-high n = omega
+
+pub escape-encode-high : (c : ℕ) → ltb c 0x80 ≡ false → escape (encode c) ≡ encode c
+escape-encode-high c big =
+    let Goal = escape (encode c) ≡ encode c in
+    let r0 = reference-high (last_bits c) (last-high c) in
+    let r1 = reference-high (last_bits (c / 0x40)) (last-high (c / 0x40)) in
+    let r2 = reference-high (last_bits (c / 0x1000)) (last-high (c / 0x1000)) in
+    elim (ltb c 0x800) as (λ z. ltb c 0x800 ≡ z → Goal) [
+    | true ↦ λ two. rw (big, two, reference-high (0xc0 + c / 0x40) omega, r0) refl
+    | false ↦ λ not_two. elim (ltb c 0x1_0000) as (λ z. ltb c 0x1_0000 ≡ z → Goal) [
+    | true ↦ λ three. rw (big, not_two, three, reference-high (0xe0 + c / 0x1000) omega, r1, r0) refl
+    | false ↦ λ four. rw (big, not_two, four, reference-high (0xf0 + c / 0x4_0000) omega, r2, r1, r0) refl
+    ] refl ] refl
+
+pub char-escape : (c : ℕ) → escape_char c ≡ escape (encode c)
+char-escape c =
+    by_byte (λ x. escape_char x ≡ escape (encode x)) c refl refl refl refl refl
+      (λ e38 e60 e62 e34 e39.
+        elim (ltb c 0x80) as (λ z. ltb c 0x80 ≡ z → escape_char c ≡ escape (encode c)) [
+        | true ↦ λ one. rw (one, e38, e60, e62, e34, e39) refl
+        | false ↦ λ big. rw (e38, e60, e62, e34, e39) (sym (escape-encode-high c big))
+        ] refl)
+
+pub encode_all-snoc : (done : List ℕ) (c : ℕ) → encode_all (done ++ [ c ]) ≡ encode_all done ++ encode c
+encode_all-snoc [] c = append-nil (encode c)
+encode_all-snoc (x ∷ rest) c =
+    ap (λ tail. encode x ++ tail) (encode_all-snoc rest c) ∙ sym (append_assoc (encode x) (encode_all rest) (encode c))
+
+-- What the loop has escaped, one character more.
+pub escaped-snoc : (done : List ℕ) (c : ℕ)
+    → escape (encode_all done) ++ escape_char c ≡ escape (encode_all (done ++ [ c ]))
+escaped-snoc done c =
+    ap (λ t. escape (encode_all done) ++ t) (char-escape c)
+      ∙ sym (escape-append (encode_all done) (encode c))
+      ∙ ap escape (sym (encode_all-snoc done c))
+
+-- ---- The answers
+
+pub escape-escape_html-characters-preserved {𝓁} : needs.escape-escape_html-characters-preserved-goal {𝓁}
+escape-escape_html-characters-preserved known =
+    let kept = known.characters.invariant in
+    let done = kept.0 in
+    let c = known.in-Some.field-0 in
+    let step = (rw known.in-Some.is at known.next.ensures.value).lower in
+    ( done ++ [ c ]
+    , kept.1 ∙ ap (λ rest. encode_all done ++ rest) step.1
+        ∙ sym (append_assoc (encode_all done) (encode c) known.borrow-next.new)
+        ∙ ap (λ front. front ++ known.borrow-next.new) (sym (encode_all-snoc done c))
+    , known.escape_char.ensures.value
+        ∙ ap (λ front. front ++ escape_char c) kept.2
+        ∙ append_assoc known.args.out.old (escape (encode_all done)) (escape_char c)
+        ∙ ap (λ tail. known.args.out.old ++ tail) (escaped-snoc done c) )
+
+pub escape-escape_html-returns-clause-safe {𝓁} : needs.escape-escape_html-returns-clause-safe-goal {𝓁}
+escape-escape_html-returns-clause-safe known = safe-escape known.args.text.now
+
+pub escape-escape_html-returns-clause-decodes {𝓁} : needs.escape-escape_html-returns-clause-decodes-goal {𝓁}
+escape-escape_html-returns-clause-decodes known = decode-escape known.args.text.now

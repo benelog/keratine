@@ -1,0 +1,47 @@
+//! Escaping text for HTML, with contracts that the build proves.
+//!
+//! `escape_html` appends what its twin in `specs/Escape.antt` gives: each byte of the text, with `&`, `<`, `>`, `"` and
+//! `'` replaced by the references `&amp;`, `&lt;`, `&gt;`, `&quot;` and `&#39;`.
+//! Two more clauses say why that is safe, for any text: every `&` in the output begins one of those five references
+//! and none of the other four characters is left, and the output decodes back to the text.
+
+ghost { use Rattle.kera_template.specs.Escape as twin };
+
+const AMP: &str = "&amp;";
+const LT: &str = "&lt;";
+const GT: &str = "&gt;";
+const QUOT: &str = "&quot;";
+const APOS: &str = "&#39;";
+
+/// Appends `text` to `out` with the five characters that HTML gives a meaning replaced by references.
+///
+/// The result is safe in an element's text and inside a quoted attribute value.
+/// It is not safe in an unquoted attribute, inside `<script>` or `<style>`, or as a URL, which could still be `javascript:`.
+pub fn escape_html(text: &str, out: &mut String)
+    ensures { out.new ≡ out.old ++ twin.escape text.now }
+    ensures safe { twin.Safe (twin.escape text.now) }
+    ensures decodes { twin.decode (twin.escape text.now) ≡ text.now }
+{
+    'characters: for c in text.chars() {
+        escape_char(c, out);
+    }
+}
+
+#[total]
+fn escape_char(c: char, out: &mut String)
+    ensures { out.new ≡ out.old ++ twin.escape_char c }
+{
+    if c == '&' {
+        out.push_str(AMP);
+    } else if c == '<' {
+        out.push_str(LT);
+    } else if c == '>' {
+        out.push_str(GT);
+    } else if c == '"' {
+        out.push_str(QUOT);
+    } else if c == '\'' {
+        out.push_str(APOS);
+    } else {
+        out.push(c);
+    }
+}
