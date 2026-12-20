@@ -253,6 +253,11 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **A `&mut self` call can't take an argument that borrows the same value.**
   Rust's two-phase borrows don't exist: `random.bytes(random.below(90))`, with both methods on `&mut self`, was refused with `this is mutably borrowed while it is already borrowed` (#47).
   Compute the argument into a local first, or give the type a method that does both.
+- **Under gVisor, `UdpSocket::recv` and `TcpStream::peek` can fail, and every lookup by name did.**
+  They call `recvfrom` with five of its six arguments set, which Linux allows and gVisor doesn't: under `docker run --runtime=runsc`, `recv` failed with `Bad address (os error 14)` once the answer came, and `to_socket_addrs` with `failed to lookup address information: no name server answered` (#49).
+  Whether `recv` fails depends on what the code before it left in `r9`, so a probe that works proves nothing; `recv_from` sets all six, and `notes/decisions/client.md` ("Names on Cloud Run's first generation (#49)") has the rest.
+- **std's DNS steps can be called one at a time.**
+  `std::net::dns::Resolver::of_system()` gives what `/etc/resolv.conf` says, and `std::net::dns::message::{Name, answer_to}` build a question and read an answer, so a probe of a few dozen lines in the dialect found the failing call above with no copy of std.
 
 ### Porting a crate from crates.io
 

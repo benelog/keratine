@@ -164,6 +164,7 @@ bazel test //...              # every rattle_test
 - The executable is `bazel-bin/app`, an x86-64 Linux binary. Rattle's library cannot start a process, and there is no cross-compilation, so the machine that runs it is x86-64 Linux with AVX2 too.
 - The server listens on plain HTTP. In production a proxy in front terminates TLS, compresses, and buffers large uploads. Where the one in front doesn't compress, as Cloud Run's doesn't, `app.after(keratine_gzip::filter)` does (see [web.md](web.md#compression)).
 - Arguments and the environment are read with `std::env::args()` and `std::env::var(...)`, as `example-todo` does for `--port`, `--db` and `DATABASE_URL`.
+- On Cloud Run, a program that looks up a host by name (a database, an API through `keratine_client`, an OpenTelemetry collector) needs the second-generation execution environment: `gcloud run deploy --execution-environment gen2`. The first generation, the default, runs containers under gVisor, where Rattle's std loses every name server's answer, and the program fails at its first lookup with `failed to lookup address information: no name server answered`, often after `cannot resolve HOST:`. A server that calls nothing by name runs on either.
 
 ## Rust habits that break in Rattle
 

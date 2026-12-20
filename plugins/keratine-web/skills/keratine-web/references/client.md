@@ -203,7 +203,7 @@ Over HTTP/2, the request's `Host` becomes `:authority`, names go in lower case, 
 |---|---|
 | `Url(String)` | Not an absolute `http` or `https` URL that the client can use |
 | `Request(String)` | A method, header or body that cannot be sent as it is |
-| `Connect(String)` | The name did not resolve, or no address took the connection |
+| `Connect(String)` | The name did not resolve, or no address took the connection. `failed to lookup address information: no name server answered` on Cloud Run's first generation means the program needs the second (see [setup.md](setup.md#building-and-running)) |
 | `NoTrustAnchors` | An `https` request from a client built with `Client::new()` |
 | `Tls(TlsError)` | The handshake failed, as for a certificate that does not name the host |
 | `TimedOut(Phase)` | `Phase::Connect`, `Write`, `Head` or `Body` ran out of time |

@@ -319,6 +319,7 @@ Rattle's Rust dialect differs from Rust in places that matter; [references/setup
 | `DbError` of kind `Usage` naming a parameter | A `:name` in the SQL has no value, a `list` is empty, or the SQL mixes `?` and `:name` |
 | A request waits and then fails with a pool timeout | Every connection is in use for `acquire_timeout` (30 seconds). A transaction that calls the `Database` on a pool of one waits for itself |
 | `https` requests fail with `NoTrustAnchors` | `Client::new()` is for `http` alone. Use `Client::with_system_anchors()?` |
+| `cannot resolve HOST: failed to lookup address information: no name server answered` on Cloud Run, though the name resolves elsewhere | Cloud Run's first generation runs the container under gVisor, where Rattle's resolver gets no answer. Deploy with `--execution-environment gen2`. See [references/setup.md](references/setup.md) |
 
 ## Where to look next
 

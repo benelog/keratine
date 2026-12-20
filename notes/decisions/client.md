@@ -144,3 +144,57 @@ HTTP/2 (RFC 9113) is what a client is asked about first, and it came last, in #2
 So it went in steps: kept-alive connections and ALPN; HPACK as `kera-hpack`, a crate of its own whose decoder is proved, in #28; then frames, streams and flow control as `kera-h2`, whose frame parser is proved, in #29.
 Streams from several threads share a connection through one lock and a reader's turn that the waiting threads pass among them, with no `Arc<dyn T>` (`decisions/http2.md`, "Streams from several threads").
 HTTP/3 needs QUIC, a transport of its own over UDP, and is not planned.
+
+## Names on Cloud Run's first generation (#49)
+
+A Keratine program that looks up a host by name fails under gVisor, which runs the containers of Cloud Run's first-generation execution environment, and so it needs the second generation (`gcloud run deploy --execution-environment gen2`), a Linux kernel in a micro-VM.
+[til](https://github.com/benelog/til) met it on 20 December 2026, 0.3 seconds after its instance started, with `cannot connect: cannot resolve HOST: failed to lookup address information: no name server answered`, and the same image served on the second generation.
+
+### What fails
+
+The call is `recvfrom`, made by `UdpSocket::recv` in Rattle's std, which its stub resolver (`library/std/src/net/dns/exchange.rt`, `receive`) uses for every answer.
+`UdpSocket::recv` calls `linux::recvfrom_no_address(fd, buffer, flags, 0)`, whose system call takes six arguments, and the wrapper sets five: `objdump -d` of any program that resolves a name shows `_recvfrom_no_address` setting `rdi`, `rsi`, `rdx`, `r10` and `r8`, then `syscall`, so `r9`, the sixth argument `addrlen`, holds whatever the caller left there.
+Linux reads `addrlen` only when the fifth argument, the sender's buffer, isn't null, so on Linux the stray value does nothing.
+gVisor tests the sixth instead: `recvFrom` in its `pkg/sentry/syscalls/linux/sys_socket.go` calls `writeAddress` whenever `nameLenPtr` isn't 0, which reads 4 bytes at that address and writes the sender's length there.
+Where `r9` holds no mapped address, the call fails with `EFAULT` (os error 14), after the datagram has been taken off the socket's queue.
+The resolver's `receive` takes any error but `EINTR` as no answer, so each server counts as silent at once, without waiting for its timeout, and the lookup ends as "no name server answered".
+
+Where `r9` happens to hold the address of writable memory, gVisor writes 4 bytes into the program there and the call succeeds.
+Rattle's proof of memory safety models the call as Linux does, so nothing covers such a write; it wasn't seen, but it can't be ruled out for any call of `recvfrom_no_address` that takes data under gVisor.
+
+### The reproduction
+
+On 20 December 2026, with Docker 29.10.1 and gVisor's `runsc` release-20261214.0 as a Docker runtime, which keeps gVisor's own network stack as Cloud Run's first generation does, and Rattle at 3237c1496:
+
+```sh
+bazel build //example-todo:todo
+cp -L bazel-bin/example-todo/todo /tmp/todo
+docker run --rm --runtime=runsc -v /tmp/todo:/todo:ro -w /tmp ubuntu:24.04 \
+    /todo --db postgres://kera:kerapw@example.com:5432/keratine --log /tmp/todo.log
+# cannot open the database: cannot resolve example.com: failed to lookup address information: no name server answered
+objdump -d --no-show-raw-insn /tmp/todo | grep -A5 '<_recvfrom_no_address>:'
+```
+
+With `--runtime=runc` in place of `runsc`, the same command resolves `example.com` and waits on its port 5432.
+A program built for the purpose went through the resolver's steps one at a time, with `std::net::dns::Resolver::of_system` and `std::net::dns::message`'s `Name` and `answer_to`, under `runsc` with the name servers that Docker gave: `bind`, `connect`, `send` and `set_read_timeout` succeeded, and `recv` failed with `EFAULT` 3 ms after the question went out, which is when the answer came.
+A `recv_from` on the same socket then found nothing queued, and after the question was sent again, `recv_from`, which passes a buffer for the sender and its length, so that both arguments are set, got 61 bytes that `answer_to` read as `example.com`'s two addresses.
+Under `runc` the same program's `recv` got the answer.
+A shorter program, whose `recv` the compiler inlined into `main` just after a `send` that had set `r9` to 0 for `sendto`, got its answers under `runsc` too, which is how a stray sixth argument behaves: whether a call fails depends on the code that runs before it.
+With no name server in `/etc/resolv.conf`, the resolver asks `127.0.0.1`, and `recv` failed with `ECONNREFUSED` under both runtimes alike, so that path isn't where gVisor differs.
+
+### What else it touches
+
+Everything that resolves a name goes through that resolver: `keratine-client`, the MySQL, PostgreSQL and libSQL drivers given a host's name, `kera-otlp`'s exporter, and `kera-tls`'s live check.
+An IP address in a URL, or a name listed in `/etc/hosts`, skips the resolver, but an `https` request still needs the name for the certificate.
+In Keratine, `TcpStream::peek` is the other caller: `keratine-client` peeks before it takes a kept connection (`is_quiet`) and while an HTTP/2 connection waits (`wait_readable`).
+A peek that finds nothing fails with `EAGAIN` before gVisor looks at the sixth argument, and one that finds data is read the same whether it gives the byte or `EFAULT`, so neither changes what the client does; under `runsc`, with `--add-host` putting `example.com` and `www.google.com` in `/etc/hosts`, `keratine-client`'s live check passed, kept connections and HTTP/2 included.
+A write through a stray `r9` stays possible there too.
+
+The server alone makes no such call: `objdump` of `example-todo` finds `_recvfrom_no_address` called only from the resolver's `receive` and from those two peeks.
+Under `runsc`, `example-todo` on SQLite served `/`, created a todo through `POST /api/todos` and listed it, answered 40 requests to `/health` at once, and answered HTTP/2 with prior knowledge, so `epoll` and the worker threads work there, as til's start on the first generation had shown; an application that calls nothing by name can stay on it.
+
+### What was done, and not
+
+The fix belongs to std, where the wrapper should pass 0 as the sixth argument too, and Rattle doesn't take issue reports, so none was made (decided on 20 December 2026).
+Until std changes, `README.md` and the keratine-web skill say that a program which resolves names needs the second generation, with the error's text, so that a search finds it.
+Rejected: a resolver of Keratine's own over `recv_from`, which would duplicate std's for one environment and leave the peeks as they are; and telling applications to use IP addresses, which `https` can't, and which a managed database may change.

@@ -84,6 +84,10 @@ git clone git@github.com:anthropics/rattle.git
 cd rattle/rattle && ./bootstrap.sh
 ```
 
+On Cloud Run, a program that looks up a host by name, as one that calls another service or a database by its name does, needs the second-generation execution environment (`gcloud run deploy --execution-environment gen2`).
+The first generation, Cloud Run's default, runs containers under gVisor, where Rattle's std can't receive a name server's answer, and the program fails with `failed to lookup address information: no name server answered`.
+A server that calls nothing by name runs on either; `notes/decisions/client.md` ("Names on Cloud Run's first generation (#49)") has what fails and how to reproduce it.
+
 ## Using Keratine in your project
 
 Rattle has no package registry: a program is a Bazel module, and it takes Keratine as another Bazel module.
