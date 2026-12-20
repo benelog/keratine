@@ -944,6 +944,19 @@ fn p256_ecdh_rfc8448_vector() {
 }
 
 #[test]
+fn p256_secret_is_valid_takes_one_to_n_minus_one() {
+    let mut one = [0u8; 32];
+    one[31] = 1;
+    let n = array("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
+    let n_minus_1 = array("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550");
+    let rfc5903 = array("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433");
+    for (secret, valid) in [([0u8; 32], false), (one, true), (rfc5903, true), (n_minus_1, true), (n, false), ([0xff; 32], false)] {
+        assert_eq!(p256_secret_is_valid(&secret), valid);
+        assert_eq!(p256_public_key(&secret).is_ok(), valid);
+    }
+}
+
+#[test]
 fn p256_ecdh_edges() {
     let generator = p256::generator_sec1();
     let mut one = [0u8; 32];

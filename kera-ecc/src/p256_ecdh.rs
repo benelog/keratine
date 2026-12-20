@@ -246,6 +246,19 @@ fn multiply(secret: &[u8; 32], x: &[u8; 32], y: &[u8; 32]) -> Result<([u8; 32], 
     Ok((to_be_bytes(&affine_x), to_be_bytes(&affine_y)))
 }
 
+/// Whether a secret scalar, 32 big-endian bytes, is in [1, n - 1], as `p256_public_key` and `p256_shared_secret`
+/// need it to be, so that a caller that draws one at random can check it without a scalar multiplication. The
+/// comparison is made by masks, and only its verdict branches.
+pub fn p256_secret_is_valid(secret: &[u8; 32]) -> bool {
+    match scalar(secret) {
+        Ok(mut limbs) => {
+            kera_wipe::wipe_u64(&mut limbs);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// The public key of a secret scalar, 32 big-endian bytes in [1, n - 1], as an uncompressed SEC1 point
 /// `04 || x || y`. A scalar out of range is refused; a caller that draws one at random draws again.
 pub fn p256_public_key(secret: &[u8; 32]) -> Result<[u8; 65], EccError> {

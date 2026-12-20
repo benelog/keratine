@@ -1,6 +1,7 @@
 //! A connection after its handshake: application data both ways, post-handshake messages, and closure.
 
 use std::io::{self, Read, Write};
+use std::time::Instant;
 
 use pki_types::CertificateDer;
 
@@ -10,7 +11,7 @@ use crate::error::*;
 use crate::handshake::{alert_error, handshake, ClientSecrets, KEY_UPDATE, NEW_SESSION_TICKET};
 use crate::record::{Records, ALERT, APPLICATION_DATA, CHANGE_CIPHER_SPEC, HANDSHAKE};
 use crate::schedule::{next_traffic_secret, Secret};
-use crate::TlsConfig;
+use crate::{HandshakeTimes, TlsConfig};
 
 /// A TLS 1.3 connection over a stream, which reads and writes application data.
 ///
@@ -28,6 +29,7 @@ pub struct TlsStream<S> {
     server_secret: Secret,
     certificates: Vec<CertificateDer<'static>>,
     alpn_protocol: Option<Vec<u8>>,
+    times: HandshakeTimes,
     plaintext: Vec<u8>,
     taken: usize,
     received_close: bool,
@@ -39,7 +41,13 @@ pub struct TlsStream<S> {
 ///
 /// On failure, the alert for the error is sent to the server, if the stream still works.
 pub fn connect<S: Read + Write>(stream: S, config: &TlsConfig) -> Result<TlsStream<S>, TlsError> {
-    connect_with(stream, config, &ClientSecrets::generate()?)
+    let started = Instant::now();
+    let secrets = ClientSecrets::generate()?;
+    let generated = started.elapsed();
+    let mut tls = connect_with(stream, config, &secrets)?;
+    tls.times.key_exchange += generated;
+    tls.times.total += generated;
+    Ok(tls)
 }
 
 pub(crate) fn connect_with<S: Read + Write>(stream: S, config: &TlsConfig, secrets: &ClientSecrets) -> Result<TlsStream<S>, TlsError> {
@@ -52,6 +60,7 @@ pub(crate) fn connect_with<S: Read + Write>(stream: S, config: &TlsConfig, secre
             server_secret: established.server_secret,
             certificates: established.certificates,
             alpn_protocol: established.alpn_protocol,
+            times: established.times,
             plaintext: Vec::new(),
             taken: 0,
             received_close: false,
@@ -94,6 +103,11 @@ impl<S: Read + Write> TlsStream<S> {
             Some(protocol) => Some(protocol.as_slice()),
             None => None,
         }
+    }
+
+    /// How long the parts of the handshake took.
+    pub fn handshake_times(&self) -> HandshakeTimes {
+        self.times
     }
 
     /// How many bytes of application data have been decrypted and not yet read. A caller that reuses the connection

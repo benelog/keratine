@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pki_types::{CertificateDer, ServerName, UnixTime};
 use webpki::{EndEntityCert, ExtendedKeyUsage, PathBuilder};
@@ -14,7 +14,7 @@ use crate::error::*;
 use crate::record::{Records, ALERT, APPLICATION_DATA, CHANGE_CIPHER_SPEC, HANDSHAKE};
 use crate::schedule::{derive_secret, finished_data, Hash, Schedule, Secret};
 use crate::config::Algorithms;
-use crate::TlsConfig;
+use crate::{HandshakeTimes, TlsConfig};
 
 pub(crate) const CLIENT_HELLO: u8 = 1;
 pub(crate) const SERVER_HELLO: u8 = 2;
@@ -107,10 +107,11 @@ impl ClientSecrets {
         random_bytes(&mut secrets.random)?;
         random_bytes(&mut secrets.session_id)?;
         random_bytes(&mut secrets.key_share_secret)?;
-        // A random 256-bit number is at least P-256's order with a chance of about 2^-32, and then drawn again.
+        // A random 256-bit number is at least P-256's order with a chance of about 2^-32, and then drawn again. The
+        // range is checked by comparison alone: the public key is computed only if a HelloRetryRequest asks for it.
         for _ in 0..8 {
             random_bytes(&mut secrets.p256_secret)?;
-            if kera_ecc::p256_public_key(&secrets.p256_secret).is_ok() {
+            if kera_ecc::p256_secret_is_valid(&secrets.p256_secret) {
                 return Ok(secrets);
             }
         }
@@ -126,6 +127,7 @@ pub(crate) struct Established {
     pub(crate) certificates: Vec<CertificateDer<'static>>,
     /// The application protocol that the server chose by ALPN, one of those offered.
     pub(crate) alpn_protocol: Option<Vec<u8>>,
+    pub(crate) times: HandshakeTimes,
 }
 
 /// ServerHello or HelloRetryRequest, read.
@@ -152,6 +154,7 @@ struct Client<'a> {
     hash: Hash,
     sent_change_cipher_spec: bool,
     alpn_protocol: Option<Vec<u8>>,
+    times: HandshakeTimes,
 }
 
 /// Runs the handshake over `records`, from ClientHello to the client's Finished.
@@ -163,17 +166,21 @@ pub(crate) fn handshake<S: Read + Write>(records: &mut Records<S>, config: &TlsC
     if config.alpn_protocols.iter().any(|protocol| protocol.is_empty() || protocol.len() > 255) || names > 0xff00 {
         return Err(TlsError::internal("an ALPN protocol name is empty or longer than 255 bytes, or there are too many"));
     }
+    let started = Instant::now();
+    let public_key = kera_ecc::x25519_public_key(&secrets.key_share_secret).to_vec();
     let mut client = Client {
         config,
         secrets,
         group: X25519,
-        public_key: kera_ecc::x25519_public_key(&secrets.key_share_secret).to_vec(),
+        public_key,
         hellos_sent: 0,
         transcript: Vec::new(),
         hash: Hash::Sha256,
         sent_change_cipher_spec: false,
         alpn_protocol: None,
+        times: HandshakeTimes::default(),
     };
+    client.times.key_exchange = started.elapsed();
     let first_hello = client.client_hello(None)?;
     client.transcript.extend_from_slice(&first_hello);
     records.write_records(HANDSHAKE, &first_hello)?;
@@ -192,7 +199,9 @@ pub(crate) fn handshake<S: Read + Write>(records: &mut Records<S>, config: &TlsC
     let (certificate_request, next) = client.read_server_parameters(records)?;
     let certificates = client.read_server_certificate(records, next)?;
     client.read_server_finished(records, &schedule)?;
-    client.send_client_finished(records, hello.suite, &schedule, certificate_request, certificates)
+    let mut established = client.send_client_finished(records, hello.suite, &schedule, certificate_request, certificates)?;
+    established.times.total = started.elapsed();
+    Ok(established)
 }
 /// Reads records until a whole handshake message has come, skipping middlebox ChangeCipherSpec records.
 pub(crate) fn next_message<S: Read + Write>(records: &mut Records<S>) -> Result<Vec<u8>, TlsError> {
@@ -377,9 +386,11 @@ impl<'a> Client<'a> {
         match retry.group {
             Some(SECP256R1) if self.group == X25519 => {
                 self.group = SECP256R1;
+                let started = Instant::now();
                 let public_key = kera_ecc::p256_public_key(&self.secrets.p256_secret)
                     .map_err(|_| TlsError::internal("the P-256 scalar is out of range"))?;
                 self.public_key = public_key.to_vec();
+                self.times.key_exchange += started.elapsed();
             }
             Some(_) => return Err(TlsError::protocol(ILLEGAL_PARAMETER, "the HelloRetryRequest asks for a group that wasn't offered, or that has a share")),
             None if retry.cookie.is_none() => {
@@ -447,7 +458,10 @@ impl<'a> Client<'a> {
 
     /// (EC)DHE with the server's share, the handshake secrets, and protection of what the server sends next.
     fn key_exchange<S: Read + Write>(&mut self, records: &mut Records<S>, hello: &ServerHello) -> Result<Schedule, TlsError> {
+        let started = Instant::now();
         let shared = self.shared_secret(&hello.share)?;
+        let exchanged = Instant::now();
+        self.times.key_exchange += exchanged - started;
         let schedule = Schedule::handshake(self.hash, shared.bytes(), &self.transcript_hash())?;
         if records.has_partial_handshake() {
             return Err(TlsError::protocol(UNEXPECTED_MESSAGE, "a handshake message spans the change of keys"));
@@ -456,6 +470,7 @@ impl<'a> Client<'a> {
         // From here the client's records, an alert or its Finished, are under its handshake key; ChangeCipherSpec
         // alone goes unprotected.
         records.layer.write = Some(Protection::new(hello.suite, schedule.client_handshake.bytes())?);
+        self.times.key_schedule += exchanged.elapsed();
         Ok(schedule)
     }
 
@@ -488,6 +503,7 @@ impl<'a> Client<'a> {
         records: &mut Records<S>,
         message: Vec<u8>,
     ) -> Result<Vec<CertificateDer<'static>>, TlsError> {
+        let started = Instant::now();
         let mut reader = Reader::new(body_of(&message, CERTIFICATE, "the server sent no Certificate")?);
         if !reader.vec8()?.is_empty() {
             return Err(TlsError::protocol(ILLEGAL_PARAMETER, "the server's Certificate has a request context"));
@@ -512,14 +528,17 @@ impl<'a> Client<'a> {
             verify_chain(&leaf, intermediates, self.config)?;
         }
         self.transcript.extend_from_slice(&message);
+        self.times.certificate_chain += started.elapsed();
 
         let message = next_message(records)?;
+        let started = Instant::now();
         let mut reader = Reader::new(body_of(&message, CERTIFICATE_VERIFY, "the server sent no CertificateVerify")?);
         let scheme = reader.u16()?;
         let signature = reader.vec16()?;
         reader.finish()?;
         verify_certificate_verify(&leaf, &self.config.algorithms, scheme, signature, &self.transcript_hash())?;
         self.transcript.extend_from_slice(&message);
+        self.times.certificate_verify += started.elapsed();
         Ok(certificates)
     }
 
@@ -528,7 +547,9 @@ impl<'a> Client<'a> {
     fn read_server_finished<S: Read + Write>(&mut self, records: &mut Records<S>, schedule: &Schedule) -> Result<(), TlsError> {
         let message = next_message(records)?;
         let verify_data = body_of(&message, FINISHED, "the server sent no Finished")?;
+        let started = Instant::now();
         let expected = finished_data(self.hash, schedule.server_handshake.bytes(), &self.transcript_hash())?;
+        self.times.key_schedule += started.elapsed();
         if !kera_aead::equal_in_constant_time(verify_data, &expected) {
             return Err(TlsError::protocol(DECRYPT_ERROR, "the server's Finished is wrong"));
         }
@@ -549,11 +570,13 @@ impl<'a> Client<'a> {
         certificate_request: Option<Vec<u8>>,
         certificates: Vec<CertificateDer<'static>>,
     ) -> Result<Established, TlsError> {
+        let started = Instant::now();
         let master = schedule.master()?;
         let hello_to_server_finished = self.transcript_hash();
         let client_secret = Secret::new(derive_secret(self.hash, master.bytes(), b"c ap traffic", &hello_to_server_finished)?);
         let server_secret = Secret::new(derive_secret(self.hash, master.bytes(), b"s ap traffic", &hello_to_server_finished)?);
         records.layer.read = Some(Protection::new(suite, server_secret.bytes())?);
+        self.times.key_schedule += started.elapsed();
 
         self.send_change_cipher_spec(records)?;
         let mut flight = Vec::new();
@@ -566,14 +589,18 @@ impl<'a> Client<'a> {
             self.transcript.extend_from_slice(&message);
             flight.extend_from_slice(&message);
         }
+        let started = Instant::now();
         let verify_data = finished_data(self.hash, schedule.client_handshake.bytes(), &self.transcript_hash())?;
+        self.times.key_schedule += started.elapsed();
         let finished = handshake_message(FINISHED, &verify_data);
         self.transcript.extend_from_slice(&finished);
         flight.extend_from_slice(&finished);
         records.write_records(HANDSHAKE, &flight)?;
+        let started = Instant::now();
         records.layer.write = Some(Protection::new(suite, client_secret.bytes())?);
+        self.times.key_schedule += started.elapsed();
         let alpn_protocol = self.alpn_protocol.take();
-        Ok(Established { suite, client_secret, server_secret, certificates, alpn_protocol })
+        Ok(Established { suite, client_secret, server_secret, certificates, alpn_protocol, times: self.times })
     }
 }
 

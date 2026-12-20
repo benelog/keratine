@@ -34,7 +34,7 @@ mod x25519;
 use std::fmt;
 
 pub use p256::P256PublicKey;
-pub use p256_ecdh::{p256_public_key, p256_shared_secret};
+pub use p256_ecdh::{p256_public_key, p256_secret_is_valid, p256_shared_secret};
 pub use p256_sign::{P256PrivateKey, P256Signature};
 pub use p384::P384PublicKey;
 pub use x25519::{x25519, x25519_public_key, x25519_shared_secret};

@@ -142,6 +142,20 @@ Reading the bundle took kera-x509 4.6 and 9.4 ms, and turning its anchors into w
 Once `kera-x509` was gone (#32), the bench timed webpki alone, and reading the bundle with pki-types' PEM reader and `webpki::anchor_from_trusted_cert`, as `kera_tls::TrustAnchors` does.
 On 20 December 2026, at a load average of 7 to 20, two runs of 50 checks on the same chain of `www.google.com` read the 112 anchors in 1.52 and 1.68 ms, and checked the chain in 76.8 to 78.5 ms.
 
+## A TLS client's handshake, by part
+
+Measured on 20 December 2026 for #48, on the same machine at a load average under 1, with `kera-rsa` as `origin/main` had it at 57ded04, before #47.
+`bazel run //kera-tls:live_check -- HOST 443 --connections 7` made seven connections one after another and printed `TlsStream::handshake_times` for each, in a build like the test harnesses'; each figure is the median of the seven, in ms, and the range follows it.
+
+| Host, chain | Key exchange | Chain | CertificateVerify | Key schedule | Handshake, network included |
+|---|---|---|---|---|---|
+| `api.turso.tech`, RSA-2048 throughout | 0.76 (0.59–1.36) | 36.7 (35.3–57.7) | 17.1 (16.6–17.3) | 0.40 | 261 (187–290) |
+| `www.google.com`, P-256 under RSA-2048 under RSA-4096 | 1.07 (0.61–1.63) | 86.5 (83.3–97.9) | 0.89 | 0.38 | 153 (137–161) |
+| `github.com`, P-256 under P-256 under P-384 | 0.57 (0.54–0.89) | 3.26 (3.09–8.42) | 0.90 | 0.29 | 10.4 (9.1–16.9) |
+
+An RSA-2048 verification takes about 17 ms and an RSA-4096 one about 67, and ECDSA on P-256 about 0.9.
+Before `ClientSecrets::generate` stopped computing a P-256 public key on every connection, the key exchange took 1.47 to 1.71 ms against Turso, over five connections, and 1.47 to 3.57 against the other two; the multiplication was about 0.9 ms of it.
+
 
 ## gzip: kera-gzip
 

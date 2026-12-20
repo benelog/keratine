@@ -135,8 +135,9 @@ let shared: [u8; 32] = x25519_shared_secret(&secret, &peer_public)?;   // Err(We
 ```
 
 ```rust
-use kera_ecc::{p256_public_key, p256_shared_secret, P256PublicKey};
+use kera_ecc::{p256_public_key, p256_secret_is_valid, p256_shared_secret, P256PublicKey};
 
+let usable: bool = p256_secret_is_valid(&secret);           // in [1, n - 1], with no multiplication
 let public: [u8; 65] = p256_public_key(&secret)?;          // 04 || x || y; Err(InvalidSecretKey) for 0 or >= n
 let peer = P256PublicKey::from_sec1(&peer_bytes)?;         // checks that the point is on the curve
 let shared: [u8; 32] = p256_shared_secret(&secret, &peer)?;     // the x-coordinate
@@ -157,7 +158,7 @@ key.verify_sha384(message, der_signature)?;                // verify_prehashed a
 - Verification returns `Result<(), EccError>`, not a `bool`: `Ok(())` is the only pass, so don't drop the result.
 - `x25519(scalar, u)` is the bare function of RFC 7748 and accepts a point of small order; a key exchange calls `x25519_shared_secret`, which refuses the all-zero result.
 - A P-256 secret is 32 big-endian bytes in [1, n - 1].
-  A random draw is out of range about once in 2^32, so draw again on `InvalidSecretKey`, as `kera-tls` does.
+  A random draw is out of range about once in 2^32, so draw again while `p256_secret_is_valid` says no, as `kera-tls` does; it compares and doesn't multiply, so it is cheap where the public key isn't needed yet.
 - Only uncompressed SEC1 points are read; a compressed one (33 or 49 bytes) is `InvalidPublicKey`.
   A key from a certificate's SubjectPublicKeyInfo is the BIT STRING's contents, not the whole DER.
 - A DER signature is read strictly: shortest lengths, positive minimal integers, nothing left over.

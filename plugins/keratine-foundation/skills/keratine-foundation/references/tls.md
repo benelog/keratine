@@ -93,6 +93,7 @@ A configuration belongs to one server name and has no setter for it.
 | `alpn_protocol()` | `Option<&[u8]>`: the server's choice, or `None` if none was offered or the server chose none. Going on without one is the caller's decision. |
 | `peer_certificates()` | `&[CertificateDer<'static>]`, the server's own first; `as_ref()` gives each one's DER. |
 | `buffered()` | Bytes decrypted and not yet read, which tells a pooled connection that the peer sent more than expected. |
+| `handshake_times()` | A `HandshakeTimes` of `Duration`s: `key_exchange`, `certificate_chain`, `certificate_verify` and `key_schedule`, each the computation alone, and `total`, the network included. |
 | `is_mid_record()` | Whether part of a record has come and the rest hasn't, after a `read` that stopped with `WouldBlock`. |
 | `get_ref()`, `get_mut()` | The stream underneath, to change a timeout. |
 | `close()` | Sends close_notify, once. |

@@ -8,6 +8,7 @@
 
 use std::io::{Read, Write};
 use std::sync::Arc;
+use std::time::Duration;
 
 use kera_rsa::SignatureHash;
 use pki_types::pem::PemObject;
@@ -559,6 +560,12 @@ fn replays_the_rfc8448_handshake() {
     let mut sent = from_hex(CLIENT_HELLO_RECORD);
     sent.extend_from_slice(&from_hex(CLIENT_FINISHED_RECORD));
     assert_eq!(tls.get_ref().output, sent);
+
+    // Each part was timed, within the whole; the chain and CertificateVerify are RSA, which takes milliseconds.
+    let times = tls.handshake_times();
+    assert!(times.certificate_chain > Duration::ZERO && times.certificate_verify > Duration::ZERO);
+    assert!(times.key_exchange > Duration::ZERO && times.key_schedule > Duration::ZERO);
+    assert!(times.key_exchange + times.certificate_chain + times.certificate_verify + times.key_schedule <= times.total);
 
     tls.write_all(&from_hex(CLIENT_DATA)).unwrap();
     sent.extend_from_slice(&from_hex(CLIENT_DATA_RECORD));

@@ -86,6 +86,40 @@ Hand-made servers cover the rest: a changed record, a wrong Finished, a forged C
 A CertificateVerify by a P-384 leaf, signed with OpenSSL, is accepted under ecdsa_secp384r1_sha384 and refused under ecdsa_secp256r1_sha256.
 `bazel run //kera-tls:live_check -- www.google.com 443` fetches a page with the system's bundle, and so do runs that offer each suite alone, and runs against `github.com`, `example.com` and `www.rfc-editor.org`, whose chains need P-384.
 
+## A handshake's cost, and why it is neither cached nor resumed (#48)
+
+Every connection of the client is a full handshake, which til felt: its database, Turso, closes a connection that has rested for 4 to 5 seconds, and a page over a new one took about 45 ms more than the Go version it replaced.
+Two remedies were weighed: remembering a chain that was verified, keyed by the Certificate message and the host name, and resuming with a PSK from a NewSessionTicket (RFC 8446, 2.2).
+Neither was built.
+
+`TlsStream::handshake_times` gives how long the parts of the handshake took, by the clock as it ran: the key exchange (drawing the scalars, the key share and ECDH), the chain (reading the certificates and webpki's check of path, signatures and name), CertificateVerify, the key schedule (HKDF, both Finished and the traffic keys), and the whole, network included.
+It costs a few readings of the clock a handshake, and `live_check` prints it for each of `--connections N`.
+On 20 December 2026, with `kera-rsa` as it was before #47 (its `rem` still reduces one bit at a time), the medians of seven connections each were, in ms:
+
+| Host, chain | Key exchange | Chain | CertificateVerify | Key schedule |
+|---|---|---|---|---|
+| `api.turso.tech`, RSA-2048 throughout | 0.8 | 36.7 | 17.1 | 0.4 |
+| `www.google.com`, a P-256 leaf under RSA-2048 and RSA-4096 | 1.1 | 86.5 | 0.9 | 0.4 |
+| `github.com`, P-256 and P-384 throughout | 0.6 | 3.3 | 0.9 | 0.3 |
+
+So today RSA is nearly all of a handshake's computation: Turso's 55 ms is two RSA-2048 verifications in the chain and a third in CertificateVerify, about 17 ms each, which is the size of til's 45 ms.
+The remedy for that is #47, which makes RSA itself fast and so speeds the first connection and CertificateVerify too, which a cache can't.
+Its target, Google's chain in under 5 ms, is 17 times faster than the 86.5 ms here; at that ratio Turso's chain would take about 2 ms and its CertificateVerify 1, and the whole computation about 4 ms, the same as `github.com`'s, whose signatures are ECDSA and already fast, at 5 ms.
+That is a few milliseconds against a handshake's round trip of tens to hundreds, so by the issue's own rule neither remedy pays for itself.
+
+Rejected:
+
+- **A cache of verified chains** would save the chain's 2 to 3 ms, after #47.
+  It would hold a decision of trust in memory, which has to end with the chain's earliest `notAfter`, a bound of its own and a change of anchors, and be shared by every `TlsConfig`, since `keratine-client` and the drivers make one for each connection; that is code to get wrong, for little.
+- **PSK resumption** would save the chain and CertificateVerify, 3 to 4 ms after #47, and no round trip, since `psk_dhe_ke` still needs one and 0-RTT stays rejected for its replays.
+  It is the larger change: tickets kept across connections are secrets to wipe and to list in `tools/constant-time.txt`, and the binder, the early secret, a ticket's age and the fallback to a full handshake all need tests against RFC 8448's resumed trace.
+  A ticket also links a client's connections to each other, which a full handshake doesn't.
+
+Should #47 fall well short of its target, `live_check api.turso.tech 443 --connections 5` shows it in one command, and the cache is the remedy to take first, being the smaller.
+
+One part was taken: `ClientSecrets::generate` computed a P-256 public key on every connection only to check that the scalar was in range, a multiplication that only a HelloRetryRequest for secp256r1 needs.
+It now checks the range with `kera_ecc::p256_secret_is_valid`, which compares by masks as the scalar's reader does, and the key exchange went from about 1.5 ms to 0.6.
+
 ## The server's side (#38)
 
 `kera-tls` answers a TLS 1.3 handshake as well as making one.

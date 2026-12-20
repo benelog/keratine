@@ -205,6 +205,8 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **Keep `.claude/` and other checkouts out of `//...`.**
   With git worktrees under `.claude/worktrees/`, `bazel test //...` stopped with `error loading package '.claude/worktrees/.../external/rules_shell+/tests/runfiles'`.
   A `.bazelignore` with the line `.claude` fixes it.
+- **`proved = False` on a library needs it on its `rattle_test` too.**
+  With it on `kera_tls` alone, `bazel test //kera-tls:kera_tls_test` failed analysis with `a proved crate can't depend on @@//kera-tls:kera_tls.tests, which isn't proved` (#48), so the unproved loop of a library's tests takes the flag on both rules.
 - **Don't start a build while files are being written.**
   A build picked up a `mod` whose file didn't exist yet and stopped with `can't read kera-sha/src/hkdf.rt: No such file or directory`.
 

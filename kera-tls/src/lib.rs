@@ -13,8 +13,9 @@
 //! rsa_pss_rsae_sha384 over a certificate chain that rustls-webpki checks with `kera_webpki_algs`' signature
 //! algorithms, which take RSA keys of 2048 bits or more; HelloRetryRequest with a cookie; middlebox
 //! compatibility mode; ALPN (RFC 7301), when the configuration offers protocols; KeyUpdate; and alerts both ways.
-//! NewSessionTicket is read and ignored. What it doesn't: TLS 1.2 and older, resumption and 0-RTT, client
-//! certificates (a CertificateRequest gets an empty Certificate), and other groups.
+//! `TlsStream::handshake_times` says how long the handshake's parts took. NewSessionTicket is read and ignored, for
+//! the reasons that `notes/decisions/tls.md` gives (#48). What it doesn't: TLS 1.2 and older, resumption and 0-RTT,
+//! client certificates (a CertificateRequest gets an empty Certificate), and other groups.
 //!
 //! The server (`ServerConfig`, `ServerConnection`, `accept`) presents a certificate chain with a P-256 key, which
 //! signs CertificateVerify with ecdsa_secp256r1_sha256, and chooses a suite, an X25519 or P-256 share (asking for one
@@ -46,6 +47,7 @@ mod server;
 mod server_config;
 mod server_stream;
 mod stream;
+mod times;
 
 pub use anchors::{AnchorsError, TrustAnchors, SYSTEM_BUNDLE};
 pub use cipher::CipherSuite;
@@ -55,6 +57,7 @@ pub use server::ServerConnection;
 pub use server_config::{NamedGroup, ServerConfig, ServerConfigError};
 pub use server_stream::{accept, ServerStream};
 pub use stream::{connect, TlsStream};
+pub use times::HandshakeTimes;
 
 #[cfg(test)]
 mod tests;
