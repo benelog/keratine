@@ -64,8 +64,11 @@ pub struct Progress {
     pub head: Option<Head>,
     /// The body's bytes that came since the last poll.
     pub data: Vec<u8>,
-    /// Whether the response has ended; its trailers, if it had any, were checked and dropped.
+    /// Whether the response has ended.
     pub ended: bool,
+    /// The trailers, in the order they came, in the poll that first gives `ended`; empty when there are none, and in
+    /// every other poll. They have no pseudo-field and only the fields that HTTP/2 allows (8.1).
+    pub trailers: Vec<Field>,
 }
 
 /// One of this side's streams.
@@ -91,6 +94,8 @@ struct Stream {
     /// DATA's bytes so far, without padding.
     received: u64,
     data: Vec<u8>,
+    /// The trailers, kept until `poll` takes them.
+    trailers: Vec<Field>,
     /// Why the stream failed, which closes it.
     failure: Option<H2Error>,
 }
@@ -279,6 +284,7 @@ impl Connection {
             content_length: None,
             received: 0,
             data: Vec::new(),
+            trailers: Vec::new(),
             failure: None,
         });
         Ok(id)
@@ -370,8 +376,9 @@ impl Connection {
         let head = stream.head.take();
         let data = std::mem::take(&mut stream.data);
         let ended = stream.received_end;
+        let trailers = std::mem::take(&mut stream.trailers);
         self.give_back(Some(at), data.len());
-        Ok(Progress { head, data, ended })
+        Ok(Progress { head, data, ended, trailers })
     }
 
     /// Resets the stream with `code`, unless it has closed, and forgets it, as a caller does when it gives up on a
@@ -696,6 +703,7 @@ impl Connection {
                 return Ok(());
             }
             self.idle_frames = 0;
+            self.streams[at].trailers = fields;
             self.end_of_response(at);
             return Ok(());
         }

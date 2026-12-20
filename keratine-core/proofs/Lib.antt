@@ -293,6 +293,7 @@ wire-trailer_end-returns-then-end-start known stop found =
     rw (← same)
       ( omega only (kept.0, known.if-end-start.is)
       , omega only (known.if-end-len.is, known.len-2.ensures.value)
+      , omega only (kept.0, known.if-end-start.is, known.if-end-max.is)
       , trailer-end bytes known.args.from end (omega only (kept.0, known.if-end-start.is)) cr lf lines
       )
 
@@ -324,9 +325,9 @@ wire-trailer_end-line-init known =
 
 -- ---- wire: chunks
 
-pub wire-impl-Inbox-take_chunk-returns-then-size-eq0-clause-last {𝓁}
-    : needs.wire-impl-Inbox-take_chunk-returns-then-size-eq0-clause-last-goal {𝓁}
-wire-impl-Inbox-take_chunk-returns-then-size-eq0-clause-last known found =
+pub wire-impl-Inbox-take_chunk_keeping-returns-then-size-eq0-clause-last {𝓁}
+    : needs.wire-impl-Inbox-take_chunk_keeping-returns-then-size-eq0-clause-last-goal {𝓁}
+wire-impl-Inbox-take_chunk_keeping-returns-then-size-eq0-clause-last known found =
     elim known.match-trailer_end.branch [
       | inl way ↦
           let bytes = known.as_slice-bytes.result.now in
@@ -345,19 +346,26 @@ wire-impl-Inbox-take_chunk-returns-then-size-eq0-clause-last known found =
           let taken : take stop bytes ≡ take start bytes ++ slice bytes start stop = take-split bytes start stop section.0 in
           let whole : known.args.self.old ≡ (take start bytes ++ slice bytes start stop) ++ known.args.self.new =
               way.drop_front.ensures.value ∙ ap (λ front. front ++ known.args.self.new) (ap (take stop) old ∙ taken) in
+          let kept : known.args.trailers.new ≡ known.args.trailers.old ++ slice bytes start stop =
+              equal_appends way.extend_from_slice.ensures.value
+                ∙ ap (λ added. known.args.trailers.old ++ added) way.index.ensures.value in
           ( take start bytes
           , slice bytes start stop
           , whole
           , rw known.start.is (chunk-line bytes end 0 cr lf is_clean size)
-          , section.2
+          , section.3
           , known.end-body
+          , kept
+          , rw (length-slice bytes start stop section.1) (omega only (section.2))
           )
       | inr (inl way) ↦ absurd (grind_qf (found, way.value-is))
-      | inr (inr way) ↦ absurd (grind_qf (found, way.value-is))
+      | inr (inr (inl way)) ↦ absurd (grind_qf (found, way.value-is))
+      | inr (inr (inr way)) ↦ absurd (grind_qf (found, way.value-is))
     ]
 
-pub wire-impl-Inbox-take_chunk-returns-clause-took {𝓁} : needs.wire-impl-Inbox-take_chunk-returns-clause-took-goal {𝓁}
-wire-impl-Inbox-take_chunk-returns-clause-took known _ =
+pub wire-impl-Inbox-take_chunk_keeping-returns-clause-took {𝓁}
+    : needs.wire-impl-Inbox-take_chunk_keeping-returns-clause-took-goal {𝓁}
+wire-impl-Inbox-take_chunk_keeping-returns-clause-took known _ =
     let bytes = known.as_slice-bytes.result.now in
     let end = known.in-Some.field-0 in
     let start = known.start.result in
@@ -390,7 +398,7 @@ wire-impl-Inbox-take_chunk-returns-clause-took known _ =
     , chunk
     , whole
     , subst (λ s. ChunkLine (take s bytes) (length chunk)) (sym known.start.is) (chunk-line bytes end (length chunk) cr lf is_clean size_text)
-    , equal_appends known.extend_from_slice.ensures.value ∙ ap (λ added. known.args.body.old ++ added) known.index.ensures.value
+    , equal_appends known.extend_from_slice-2.ensures.value ∙ ap (λ added. known.args.body.old ++ added) known.index-2.ensures.value
     )
 
 -- ---- head: names

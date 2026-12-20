@@ -47,10 +47,25 @@ fn place(order: &Order, token: &str) -> Result<u16, ClientError> {
 | `status() -> u16`, `is_success()`, `reason()` | |
 | `header(name) -> Option<&str>`, `headers() -> &[(String, String)]` | Names in any case |
 | `body() -> &[u8]`, `into_body() -> Vec<u8>`, `text() -> Result<&str, ClientError>` | The whole body |
+| `trailer(name) -> Option<&str>`, `trailers() -> &[(String, String)]` | The fields after the body: HTTP/2's last field block, or a chunked HTTP/1.1 body's trailer section. Empty when there are none |
 | `reused_connection()`, `framing()`, `is_http10()`, `is_http2()` | How it came. Over HTTP/2, `reason()` is empty, names are in lower case, and `framing()` is `Length` of the body, or `Empty` |
 
 A response with a 4xx or 5xx status is `Ok`: only a failure of the exchange is an `Err`.
 Check `is_success()` or `status()`.
+
+Trailers are where gRPC puts its status, so a call reads them after the body:
+
+```rust
+let reply = client.send(&Request::post("https://api.example.com/pkg.Service/Get")?
+    .header("Content-Type", "application/grpc")
+    .header("TE", "trailers")
+    .body(frame))?;
+let ok = reply.trailer("grpc-status") == Some("0");  // reply.body() holds the message
+let why: Option<&str> = reply.trailer("grpc-message");
+```
+
+A gRPC reply with no message sends its status in its only field block, which is the head, so read `header("grpc-status")` when the trailer is missing.
+A trailer is never merged into `headers()`, and one that RFC 9110 (6.5.1) says cannot be a trailer, since a reader needs it before the body, is dropped: `Content-Length`, `Transfer-Encoding`, `Content-Type`, `Content-Encoding`, `Host`, `Set-Cookie`, `Cache-Control` and the like.
 
 JSON goes out as text and comes back through `Json::parse`:
 
@@ -119,7 +134,7 @@ let client = Client::with_system_anchors()?.with_config(ClientConfig {
 | `write_timeout` | 30 s | Each write of the request |
 | `head_timeout` | 30 s | The whole response head, from the end of the request |
 | `body_timeout` | 60 s | The whole body, from the end of its head |
-| `max_head_bytes` | 64 KiB | The response's head |
+| `max_head_bytes` | 64 KiB | The response's head and its trailers together |
 | `max_body_bytes` | 16 MiB | The response's body |
 | `user_agent` | `keratine-client` | Sent unless the request has its own; empty sends none |
 | `max_idle_per_origin` | 4 | Idle connections kept for each scheme, host and port; 0 keeps none |
@@ -149,9 +164,9 @@ Over HTTP/2, the request's `Host` becomes `:authority`, names go in lower case, 
 | `Tls(TlsError)` | The handshake failed, as for a certificate that does not name the host |
 | `TimedOut(Phase)` | `Phase::Connect`, `Write`, `Head` or `Body` ran out of time |
 | `Io(String)` | Reading or writing failed, or the connection ended before the head was whole |
-| `BadResponse(&'static str)` | The head breaks HTTP/1.1's grammar, could be read two ways, or uses what the client does not read |
+| `BadResponse(&'static str)` | The head or the trailers break HTTP/1.1's grammar, could be read two ways, or use what the client does not read |
 | `BodyCut { received, expected }` | The connection ended before the body its framing gives |
-| `TooLarge(&'static str)` | The head or the body is over the limit |
+| `TooLarge(&'static str)` | The head, the body or the trailers are over the limit: `"head"`, `"body"` or `"trailers"` |
 | `Http2(H2Error)` | The HTTP/2 connection or the stream failed: the server broke the protocol, reset the stream, or went away. A malformed HTTP/2 response is `BadResponse` |
 
 ## What it does not do
@@ -160,7 +175,8 @@ Do not write calls for these from memory of reqwest or `HttpClient`; each is the
 
 - **Redirects are not followed.** A 301 or 302 is a response; read `Location` and send again if the application wants to.
 - **No cookie jar, no compression, no proxy.** It sends no `Accept-Encoding`, so servers answer uncompressed.
-- **No h2c, no server push, no trailers in `Response`, no HTTP/3.** HTTP/2 is over TLS only, by ALPN; trailers are checked and dropped, so gRPC's status can't be read.
+- **No h2c, no server push, no HTTP/3.** HTTP/2 is over TLS only, by ALPN.
+- **No gRPC framing.** `trailers()` gives gRPC's status, but the length-prefixed messages in the body and their protobuf are the caller's.
 - **No JSON helper.** Set `Content-Type` and pass text, and parse the body with `Json::parse`.
 - **No streaming.** A response is read whole, up to `max_body_bytes`.
 - **`Content-Length`, `Transfer-Encoding` and `Connection` are the client's own.** A request that sets one is refused when it is sent, as is a header name that is not a token or a value with a CR, an LF or a NUL.

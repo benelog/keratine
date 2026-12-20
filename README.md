@@ -16,6 +16,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 * **An HTTP client with the same proofs.**
   `keratine-client` calls other services over HTTP and HTTPS, and reads their responses with the server's proved framing and a response-head parser whose contracts the build proves too.
   It keeps connections alive in a pool for the next request to the same origin, and speaks HTTP/2 to a server that chooses `h2` by ALPN, with the requests of every thread sharing one connection as streams.
+  A response gives its trailers over both protocols, where gRPC puts its status.
 * **Plain functions.**
   A handler is `Fn(&Request) -> Result<Response, HttpError>`, registered as a closure or a function name, and what runs is what the code registers.
 * **Failures are values.**

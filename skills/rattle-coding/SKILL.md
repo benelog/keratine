@@ -299,6 +299,9 @@ These came from proving rustls-webpki, rustls-pki-types and untrusted as the dia
 - **A parser of fixed layouts can prove with no answer at all.**
   `kera-h2`'s `frame.rt` reads each big-endian field a byte at a time, as `(b0 * 256 + b1) * 256 + b2`, against a spec that names each byte `or_zero (get_elem? bytes i)`, and splits SETTINGS' entries off the front with `split_at(6)` under an invariant over what is left (`settings payload ≡ entries ++ settings rest`); all ten functions proved from that invariant alone.
   Five bugs planted at once were each refused by their own clause, so an easy pass there was still a real one.
+- **A new call above an old one renames the old one's facts, and the answers that name them.**
+  Moving `take_chunk`'s body into `take_chunk_keeping` (#43), whose last-chunk branch gained a `trailers.extend_from_slice`, made the data branch's answer fail with ``record `needs.wire-impl-Inbox-take_chunk_keeping-known-63` has no field `extend_from_slice` (did you mean `extend_from_slice-2`?)``; the facts of a call in a match's arm are `way.NAME`, and a `&mut` argument that only that arm changes has no `end-NAME` fact at all.
+  A new `if` gets its name from what it tests, as `if-end-max` for `end - from > max`, so read the list that the error prints.
 - **`tt` is built in, and importing it is an error:** ``module `RattleGenerated.Prelude` has no `tt` that can be named from here``.
 - **`omega only ()` doesn't parse** (``expected an expression, found `)` ``); state the fact first, as `let positive : 0 < 128 = omega in`.
 - **`way.zzz` lists an arm's facts,** as `known.zzz` lists a goal's, in `elim known.after-if-x.branch [ inl way ↦ way.zzz | … ]`.

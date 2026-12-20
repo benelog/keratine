@@ -288,6 +288,7 @@ impl H2Connection {
         let mut phase = Phase::Head;
         let mut head = None;
         let mut data: Vec<u8> = Vec::new();
+        let mut trailers: Vec<Field> = Vec::new();
         loop {
             match shared.h2.poll(id) {
                 Ok(progress) => {
@@ -303,6 +304,7 @@ impl H2Connection {
                     // The data that was taken gives the windows back.
                     shared.flush().map_err(|error| connection_failure(error, head.is_some()))?;
                     if progress.ended {
+                        trailers = progress.trailers;
                         break;
                     }
                 }
@@ -315,10 +317,25 @@ impl H2Connection {
         let Some(head) = head else {
             return Err(Failure::Other(ClientError::BadResponse("the stream ended without a response")));
         };
+        // HPACK has held each field list to `max_head_bytes`; the head and the trailers together are held to it too, as
+        // over HTTP/1.1.
+        if list_size(&head.fields).saturating_add(list_size(&trailers)) > config.max_head_bytes {
+            return Err(Failure::Other(ClientError::TooLarge("trailers")));
+        }
         let bodiless = request.method == "HEAD" || head.status == 204 || head.status == 304;
         let framing = if bodiless { Framing::Empty } else { Framing::Length(data.len()) };
-        Ok(Response::from_h2(head.status, head.fields, framing, data))
+        Ok(Response::from_h2(head.status, head.fields, framing, data, trailers))
     }
+}
+
+/// The size of a field list as RFC 9113 (6.5.2) counts it for `SETTINGS_MAX_HEADER_LIST_SIZE`: each field's name and
+/// value, and 32 more.
+fn list_size(fields: &[Field]) -> usize {
+    let mut size: usize = 0;
+    for field in fields {
+        size = size.saturating_add(field.name.len()).saturating_add(field.value.len()).saturating_add(32);
+    }
+    size
 }
 
 /// The field list of `request` for HTTP/2: the pseudo-fields, then the request's own fields in lower case, without

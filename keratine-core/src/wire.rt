@@ -2,7 +2,7 @@
 //!
 //! `server.rs` reads and writes the socket, and everything that looks at the bytes is here, with a contract that the
 //! build proves against `specs/Wire.antt`. Every function is total, so no input can panic the server here.
-//! `keratine-client` frames responses with the same `Inbox`, `take_head`, `take` and `take_chunk`.
+//! `keratine-client` frames responses with the same `Inbox`, `take_head`, `take` and `take_chunk_keeping`.
 
 use core::marker::Model;
 use core::mem;
@@ -12,7 +12,8 @@ use crate::percent::hex_value;
 ghost { use Rattle.keratine.specs.Wire as spec };
 ghost { from native.List use drop, take };
 
-/// The longest line that a chunked body may have before its data, and the most bytes its trailer section may have.
+/// The longest line that a chunked body may have before its data, and the most bytes that the field lines of its
+/// trailer section may have when `take_chunk` reads it.
 const MAX_CHUNK_LINE: usize = 4096;
 const MAX_TRAILERS: usize = 16384;
 
@@ -98,7 +99,7 @@ impl Inbox {
     }
 
     /// Takes one chunk of a chunked body (RFC 9112, 7.1) and adds its data to `body`, or takes nothing.
-    /// Its extensions and the trailer section are read and dropped.
+    /// Its extensions and the trailer section are read and dropped; `take_chunk_keeping` keeps the trailer section.
     #[total]
     pub fn take_chunk(&mut self, body: &mut Vec<u8>, limit: usize) -> Chunk
         ensures took {
@@ -112,6 +113,30 @@ impl Inbox {
                   × spec.ChunkLine line 0 × spec.Section trailers × (body.new ≡ body.old)
         }
         ensures held { result ≢ types.Data → result ≢ types.Last → (self.new ≡ self.old) × (body.new ≡ body.old) }
+        ensures bounded { length body.old ≤ limit → length body.new ≤ limit }
+    {
+        let mut trailers: Vec<u8> = Vec::new();
+        self.take_chunk_keeping(body, limit, &mut trailers, MAX_TRAILERS)
+    }
+
+    /// Takes one chunk as `take_chunk` does, and keeps the trailer section that follows the last one: `Last` adds
+    /// the section to `trailers`, its empty line included, which `head::parse_fields` reads from its start.
+    /// A section whose field lines would pass `max_trailers` bytes is `TrailersTooLarge`, and takes nothing.
+    #[total]
+    pub fn take_chunk_keeping(&mut self, body: &mut Vec<u8>, limit: usize, trailers: &mut Vec<u8>, max_trailers: usize) -> Chunk
+        ensures took {
+            result ≡ types.Data
+              → (line chunk : List ℕ) × (self.old ≡ line ++ chunk ++ [ 13, 10 ] ++ self.new)
+                  × spec.ChunkLine line (length chunk) × (body.new ≡ body.old ++ chunk)
+        }
+        ensures last {
+            result ≡ types.Last
+              → (line section : List ℕ) × (self.old ≡ line ++ section ++ self.new)
+                  × spec.ChunkLine line 0 × spec.Section section × (body.new ≡ body.old)
+                  × (trailers.new ≡ trailers.old ++ section) × (length section ≤ max_trailers + 2)
+        }
+        ensures held { result ≢ types.Data → result ≢ types.Last → (self.new ≡ self.old) × (body.new ≡ body.old) }
+        ensures kept { result ≢ types.Last → trailers.new ≡ trailers.old }
         ensures bounded { length body.old ≤ limit → length body.new ≤ limit }
     {
         let bytes = self.bytes.as_slice();
@@ -128,13 +153,15 @@ impl Inbox {
         let Some(size) = chunk_size(text) else { return Chunk::Bad };
         let start = end + 2;
         if size == 0 {
-            return match trailer_end(bytes, start) {
+            return match trailer_end(bytes, start, max_trailers) {
                 Found::At(stop) => {
+                    trailers.extend_from_slice(&bytes[start..stop]);
                     self.drop_front(stop);
                     Chunk::Last
                 }
                 Found::More => Chunk::More,
                 Found::Bad => Chunk::Bad,
+                Found::TooLarge => Chunk::TrailersTooLarge,
             };
         }
         if size > limit || body.len() > limit - size {
@@ -186,6 +213,8 @@ pub enum Chunk {
     Bad,
     /// The chunk would take the body past its limit. It took nothing.
     TooLarge,
+    /// The trailer section's field lines would pass their limit. It took nothing.
+    TrailersTooLarge,
 }
 
 /// Where a line ends, if it has.
@@ -193,6 +222,7 @@ enum Found {
     At(usize),
     More,
     Bad,
+    TooLarge,
 }
 
 /// Where the first CR or LF from `from` is.
@@ -250,16 +280,24 @@ fn chunk_size(text: &[u8]) -> Option<usize>
 }
 
 /// Where the trailer section that starts at `from` ends: after lines with no CR, LF or NUL, at an empty line.
+/// Lines of more than `max` bytes in all, with their CR LFs and without the empty line, are `TooLarge`.
 #[total]
-fn trailer_end(bytes: &[u8], from: usize) -> Found
+fn trailer_end(bytes: &[u8], from: usize, max: usize) -> Found
     requires { from ≤ length bytes.now }
-    ensures { (stop : ℕ) → result ≡ types.At stop → (from ≤ stop) × (stop ≤ length bytes.now) × spec.Section (spec.slice bytes.now from stop) }
+    ensures {
+        (stop : ℕ) → result ≡ types.At stop
+          → (from ≤ stop) × (stop ≤ length bytes.now) × (stop ≤ from + max + 2)
+              × spec.Section (spec.slice bytes.now from stop)
+    }
 {
     let mut start = from;
     'line: loop {
         let Some(end) = find_break(bytes, start) else {
-            return if bytes.len() - from > MAX_TRAILERS { Found::Bad } else { Found::More };
+            return if bytes.len() - from > max { Found::TooLarge } else { Found::More };
         };
+        if end - from > max {
+            return Found::TooLarge;
+        }
         if end + 1 >= bytes.len() {
             return Found::More;
         }

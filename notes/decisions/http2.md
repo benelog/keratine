@@ -75,7 +75,8 @@ That keeps the protocol free of sockets, threads and timeouts, which are the cli
   A request's body goes out as the peer's windows on the connection and the stream allow, in frames that fit its frame size, and waits for WINDOW_UPDATE.
   What the server sends holds the windows until the caller takes it by `poll`, and only then does WINDOW_UPDATE give it back, once half a window has been taken, so a caller that reads slowly stops the server instead of filling memory: a stream holds at most its window, 256 KiB by default, and the connection 1 MiB.
 - **A response is read as the HTTP/1.1 parser reads one** (8.1 to 8.3): `:status` first and once, three digits from 100 to 599 but 101; names that are tokens in lower case; values with no CR, LF or NUL and no space at either end; none of `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding` and `upgrade`, and `te` only as `trailers`; every `content-length` the same decimal number, and the DATA exactly that long, unless the response answers HEAD or is 204 or 304, which may have no DATA.
-  Interim 1xx heads are skipped, and trailers are checked and dropped.
+  Interim 1xx heads are skipped, and trailers are checked by the head's rules, with no pseudo-field at all, not even `:status`; `poll` gives them in `Progress::trailers` in the poll that first gives `ended`, and empty in every other (#43).
+  They come with the end because a trailer block has to end the stream, so a caller that reads the body as it comes gets them when it ends.
   A response that breaks any of these is malformed, and its stream is reset with `PROTOCOL_ERROR` while the connection goes on; the request fails with `ClientError::BadResponse`, as an HTTP/1.1 one does.
 - **Push is off.**
   The first SETTINGS sends `SETTINGS_ENABLE_PUSH` = 0, and a PUSH_PROMISE ends the connection with `PROTOCOL_ERROR`, since its field block could not be skipped without decoding it.
@@ -109,7 +110,7 @@ Before a request takes an idle HTTP/2 connection, the client reads whatever came
 The timeouts are those of HTTP/1.1: `head_timeout` for a free stream and then for the head after the request is sent, `write_timeout` for each wait for a window while sending, and `body_timeout` for the body; a stream whose time runs out is reset with `CANCEL`, and the connection goes on.
 `max_body_bytes` resets a stream whose body grows past it.
 
-The tests run in `kera-h2` against frames written by hand: a response in pieces, padded frames, interim heads and trailers, SETTINGS and PING answered, and each refusal above, from a first frame other than SETTINGS to a window that would pass 2^31 - 1; and in `keratine-client` against a server on the loopback that speaks HTTP/2 with kera-hpack and kera-h2's writers.
+The tests run in `kera-h2` against frames written by hand: a response in pieces, padded frames, interim heads and trailers, trailers given once and with the end, a trailer block past the list limit, SETTINGS and PING answered, and each refusal above, from a first frame other than SETTINGS to a window that would pass 2^31 - 1; and in `keratine-client` against a server on the loopback that speaks HTTP/2 with kera-hpack and kera-h2's writers.
 Its main test sends four requests from four threads, a POST among them, to a server that answers none until all four have come on its one connection, then sends the heads, and then each body in two halves with the streams' frames interleaved; each thread gets its own body, the server saw streams 1, 3, 5 and 7 and no second connection, and the client holds one HTTP/2 connection.
 Others send a second request over the first one's connection with a body of 100,000 bytes, more than a stream's first window, which waits for the server's WINDOW_UPDATEs; fail one request with a body shorter than its `content-length` and another with `transfer-encoding` while a third goes on over the same connection; and send a POST again on a new connection after `REFUSED_STREAM` and GOAWAY.
 
@@ -120,7 +121,6 @@ Left out, for now:
 - h2c, by Upgrade or by prior knowledge, outside the tests.
 - Server push, and the priority scheme of RFC 9218.
 - Contracts on the stream states and on flow control; they are dialect code with tests, and the frames under them are proved.
-- Trailers in `Response`; they are checked and dropped, which is enough for every service this client has called, but gRPC sends its status in them.
 - Responses read as they come rather than whole, which would let a caller stream a body as large as it likes; the windows already stop a server at the caller's pace inside `send`.
 - CONNECT, and the extended CONNECT of RFC 8441.
 - A server side; `kera-h2`'s frame layer and writers would serve one, but the connection's states are a client's.

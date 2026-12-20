@@ -5,8 +5,9 @@
 //! `keratine::head::parse_head` does for requests, and it reads the header fields with the same functions, whose
 //! contracts it takes. `parse_response_head`'s contract states what an accepted head can't have: a folded line, a
 //! status outside 100 to 599, a reason or a value with a CR, an LF or a NUL, a header name that isn't a token,
-//! `Content-Length` with `Transfer-Encoding`, or two different lengths. `framing`'s contract states which framing
-//! each head gets. Every function is total, so no response can panic the client here.
+//! `Content-Length` with `Transfer-Encoding`, or two different lengths. `parse_trailers` reads a chunked body's
+//! trailer section by the same rules. `framing`'s contract states which framing each head gets. Every function is
+//! total, so no response can panic the client here.
 
 use keratine::head::{find_coding, find_length, is_unfolded, line_end, parse_fields, Field};
 use keratine::wire::is_clean;
@@ -100,6 +101,22 @@ pub fn parse_response_head(raw: &[u8]) -> Result<ResponseHead, HeadError>
         Some(false) => return Err(HeadError::Coding),
     };
     Ok(ResponseHead { is_http10, status, reason, fields, content_length, is_chunked })
+}
+
+/// Parses the trailer section of a chunked body, as `Inbox::take_chunk_keeping` kept it: field lines and the empty
+/// line that ends them, read by the same rules as the head's fields.
+#[total]
+pub fn parse_trailers(section: &[u8]) -> Result<Vec<Field>, HeadError>
+    ensures unfolded { (fields : _) → result ≡ Ok fields → spec.unfolded section.now ≡ true }
+    ensures fields { (fields : _) → result ≡ Ok fields → spec.AllFields fields }
+{
+    if !is_unfolded(section) {
+        return Err(HeadError::Malformed);
+    }
+    match parse_fields(section, 0) {
+        Ok(fields) => Ok(fields),
+        Err(_) => Err(HeadError::Malformed),
+    }
 }
 
 /// How the body after `head` is framed, when it answers a request whose method was HEAD if `answers_head` holds.

@@ -12,11 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kera_tls::{TlsConfig, TlsError, TlsStream, TrustAnchors};
-use keratine::head::{is_token, lists_token};
+use keratine::head::{is_token, lists_token, Field};
 use keratine::wire::{head_bytes, is_clean, Chunk, Inbox};
 
 use crate::h2::{self, H2Connection};
-use crate::response_head::{framing, parse_response_head, Framing, HeadError, ResponseHead};
+use crate::response_head::{framing, parse_response_head, parse_trailers, Framing, HeadError, ResponseHead};
 use crate::url::Url;
 use crate::{ClientError, Phase};
 
@@ -31,6 +31,8 @@ pub struct ClientConfig {
     pub head_timeout: Duration,
     /// For the response's body, from the end of its head.
     pub body_timeout: Duration,
+    /// For the response's head and its trailers together: over HTTP/1.1 the bytes of the final head and of the
+    /// trailer section's field lines, and over HTTP/2 the size of both field lists, as RFC 9113 (6.5.2) counts it.
     pub max_head_bytes: usize,
     pub max_body_bytes: usize,
     /// Sent as `User-Agent` unless the request has its own; empty sends none.
@@ -195,28 +197,102 @@ pub struct Response {
     headers: Vec<(String, String)>,
     framing: Framing,
     body: Vec<u8>,
+    trailers: Vec<(String, String)>,
     reused: bool,
     http2: bool,
 }
 
+/// A field as a pair of strings. The parsers have checked the bytes; a value that isn't UTF-8, such as Latin-1 text,
+/// is kept as near as it goes.
+fn field_pair(name: &[u8], value: &[u8]) -> (String, String) {
+    (String::from_utf8_lossy(name).to_string(), String::from_utf8_lossy(value).to_string())
+}
+
+/// Whether a field of this name may be a trailer. RFC 9110 (6.5.1) says that a field a recipient needs before the
+/// content can't be: framing, routing, authentication, request modifiers, response controls and the content's
+/// format, which RFC 7230 (4.1.2) named one by one, and the fields of HTTP/1.1's connections. Such a trailer is
+/// dropped, not merged into the head.
+fn may_be_trailer(name: &[u8]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !matches!(
+        lower.as_slice(),
+        b"age"
+            | b"authorization"
+            | b"cache-control"
+            | b"connection"
+            | b"content-encoding"
+            | b"content-length"
+            | b"content-range"
+            | b"content-type"
+            | b"cookie"
+            | b"date"
+            | b"expect"
+            | b"expires"
+            | b"host"
+            | b"if-match"
+            | b"if-modified-since"
+            | b"if-none-match"
+            | b"if-range"
+            | b"if-unmodified-since"
+            | b"keep-alive"
+            | b"location"
+            | b"max-forwards"
+            | b"pragma"
+            | b"proxy-authenticate"
+            | b"proxy-authorization"
+            | b"proxy-connection"
+            | b"range"
+            | b"retry-after"
+            | b"set-cookie"
+            | b"te"
+            | b"trailer"
+            | b"transfer-encoding"
+            | b"upgrade"
+            | b"vary"
+            | b"warning"
+            | b"www-authenticate"
+    )
+}
+
 impl Response {
-    fn from_head(head: ResponseHead, framing: Framing, body: Vec<u8>) -> Response {
+    fn from_head(head: ResponseHead, framing: Framing, body: Vec<u8>, trailers: Vec<Field>) -> Response {
         let ResponseHead { is_http10, status, reason, fields, .. } = head;
         let mut headers = Vec::with_capacity(fields.len());
         for field in fields {
-            // The parser has checked the bytes; a value that isn't UTF-8, such as Latin-1 text, is kept as near as it goes.
-            headers.push((String::from_utf8_lossy(&field.name).to_string(), String::from_utf8_lossy(&field.value).to_string()));
+            headers.push(field_pair(&field.name, &field.value));
         }
-        Response { status, reason: String::from_utf8_lossy(&reason).to_string(), is_http10, headers, framing, body, reused: false, http2: false }
+        let mut kept = Vec::with_capacity(trailers.len());
+        for field in trailers {
+            if may_be_trailer(&field.name) {
+                kept.push(field_pair(&field.name, &field.value));
+            }
+        }
+        Response {
+            status,
+            reason: String::from_utf8_lossy(&reason).to_string(),
+            is_http10,
+            headers,
+            framing,
+            body,
+            trailers: kept,
+            reused: false,
+            http2: false,
+        }
     }
 
     /// A response that came over HTTP/2, which has no reason phrase, and whose field names are in lower case.
-    pub(crate) fn from_h2(status: u16, fields: Vec<kera_h2::Field>, framing: Framing, body: Vec<u8>) -> Response {
+    pub(crate) fn from_h2(status: u16, fields: Vec<kera_h2::Field>, framing: Framing, body: Vec<u8>, trailers: Vec<kera_h2::Field>) -> Response {
         let mut headers = Vec::with_capacity(fields.len());
         for field in fields {
-            headers.push((String::from_utf8_lossy(&field.name).to_string(), String::from_utf8_lossy(&field.value).to_string()));
+            headers.push(field_pair(&field.name, &field.value));
         }
-        Response { status, reason: String::new(), is_http10: false, headers, framing, body, reused: false, http2: true }
+        let mut kept = Vec::with_capacity(trailers.len());
+        for field in trailers {
+            if may_be_trailer(&field.name) {
+                kept.push(field_pair(&field.name, &field.value));
+            }
+        }
+        Response { status, reason: String::new(), is_http10: false, headers, framing, body, trailers: kept, reused: false, http2: true }
     }
 
     pub fn status(&self) -> u16 {
@@ -249,6 +325,18 @@ impl Response {
     /// The first field called `name`, in any case.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(field, _)| field.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
+    }
+
+    /// The trailer fields in the order they came, after the body: those of HTTP/2's last field block, or of the
+    /// trailer section of a chunked HTTP/1.1 body. Empty when there are none. A field that can't be a trailer, such
+    /// as `Content-Length` or `Set-Cookie`, is dropped (RFC 9110, 6.5.1); none is merged into `headers()`.
+    pub fn trailers(&self) -> &[(String, String)] {
+        &self.trailers
+    }
+
+    /// The first trailer called `name`, in any case, such as gRPC's `grpc-status`.
+    pub fn trailer(&self, name: &str) -> Option<&str> {
+        self.trailers.iter().find(|(field, _)| field.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
     }
 
     /// How the body was framed. Over HTTP/2, the DATA frames frame it, and this is `Length` of what they carried, or
@@ -888,8 +976,10 @@ pub(crate) fn read_response<S: Source>(source: &mut S, answers_head: bool, confi
 /// (RFC 9112, 9.3). What is left in `inbox` came after the response.
 fn read_message<S: Source>(source: &mut S, inbox: &mut Inbox, answers_head: bool, config: &ClientConfig) -> Result<(Response, bool), ClientError> {
     source.set_deadline(Instant::now() + config.head_timeout);
+    let mut head_length = 0;
     let head = loop {
         let raw = read_head(source, inbox, config.max_head_bytes)?;
+        head_length = raw.len();
         let head = match parse_response_head(&raw) {
             Ok(head) => head,
             Err(HeadError::Malformed) => return Err(ClientError::BadResponse("the head is malformed or ambiguous")),
@@ -906,8 +996,10 @@ fn read_message<S: Source>(source: &mut S, inbox: &mut Inbox, answers_head: bool
     source.set_deadline(Instant::now() + config.body_timeout);
     let framing = framing(&head, answers_head);
     let stays_open = !head.is_http10 && !lists_token(&head.fields, b"connection", b"close") && framing != Framing::UntilClose;
-    let body = read_body(source, inbox, framing, config.max_body_bytes)?;
-    Ok((Response::from_head(head, framing, body), stays_open))
+    // The trailers count against the same limit as the head, so that the two together stay within it.
+    let max_trailers = config.max_head_bytes.saturating_sub(head_length);
+    let (body, trailers) = read_body(source, inbox, framing, config.max_body_bytes, max_trailers)?;
+    Ok((Response::from_head(head, framing, body, trailers), stays_open))
 }
 
 fn read_more<S: Source>(source: &mut S, inbox: &mut Inbox) -> Result<usize, ReadFailure> {
@@ -944,17 +1036,18 @@ fn read_head<S: Source>(source: &mut S, inbox: &mut Inbox, limit: usize) -> Resu
     }
 }
 
-/// The body, framed as `framing` says.
-fn read_body<S: Source>(source: &mut S, inbox: &mut Inbox, framing: Framing, limit: usize) -> Result<Vec<u8>, ClientError> {
+/// The body, framed as `framing` says, and the trailers of a chunked one, whose field lines may take at most
+/// `max_trailers` bytes.
+fn read_body<S: Source>(source: &mut S, inbox: &mut Inbox, framing: Framing, limit: usize, max_trailers: usize) -> Result<(Vec<u8>, Vec<Field>), ClientError> {
     match framing {
-        Framing::Empty => Ok(Vec::new()),
+        Framing::Empty => Ok((Vec::new(), Vec::new())),
         Framing::Length(count) => {
             if count > limit {
                 return Err(ClientError::TooLarge("body"));
             }
             loop {
                 if let Some(body) = inbox.take(count) {
-                    return Ok(body);
+                    return Ok((body, Vec::new()));
                 }
                 match read_more(source, inbox) {
                     Ok(0) | Err(ReadFailure::Cut) => {
@@ -968,12 +1061,19 @@ fn read_body<S: Source>(source: &mut S, inbox: &mut Inbox, framing: Framing, lim
         }
         Framing::Chunked => {
             let mut body = Vec::new();
+            let mut section = Vec::new();
             loop {
-                match inbox.take_chunk(&mut body, limit) {
+                match inbox.take_chunk_keeping(&mut body, limit, &mut section, max_trailers) {
                     Chunk::Data => {}
-                    Chunk::Last => return Ok(body),
+                    Chunk::Last => {
+                        return match parse_trailers(&section) {
+                            Ok(trailers) => Ok((body, trailers)),
+                            Err(_) => Err(ClientError::BadResponse("the trailers are malformed")),
+                        };
+                    }
                     Chunk::Bad => return Err(ClientError::BadResponse("a chunk of the body is malformed")),
                     Chunk::TooLarge => return Err(ClientError::TooLarge("body")),
+                    Chunk::TrailersTooLarge => return Err(ClientError::TooLarge("trailers")),
                     Chunk::More => match read_more(source, inbox) {
                         Ok(0) | Err(ReadFailure::Cut) => {
                             return Err(ClientError::BodyCut { received: body.len(), expected: None });
@@ -1001,10 +1101,11 @@ fn read_body<S: Source>(source: &mut S, inbox: &mut Inbox, framing: Framing, lim
                 }
             }
             let count = inbox.len();
-            Ok(match inbox.take(count) {
+            let body = match inbox.take(count) {
                 Some(body) => body,
                 None => Vec::new(),
-            })
+            };
+            Ok((body, Vec::new()))
         }
     }
 }

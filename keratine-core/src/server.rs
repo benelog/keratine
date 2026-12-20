@@ -521,7 +521,7 @@ fn advance(conn: &mut Conn, config: &ServerConfig) -> Step {
             match conn.inbox.take_chunk(&mut body, config.max_body_bytes) {
                 Chunk::Data => {}
                 Chunk::Last => return Step::Ready(head, body),
-                Chunk::Bad => return Step::Refuse(Failure::Answer(Status::BAD_REQUEST), Some(Asked::of(&head))),
+                Chunk::Bad | Chunk::TrailersTooLarge => return Step::Refuse(Failure::Answer(Status::BAD_REQUEST), Some(Asked::of(&head))),
                 Chunk::TooLarge => return Step::Refuse(Failure::Answer(Status::PAYLOAD_TOO_LARGE), Some(Asked::of(&head))),
                 Chunk::More => break,
             }

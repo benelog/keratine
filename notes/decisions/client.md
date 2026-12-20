@@ -13,7 +13,7 @@ Over TLS, the client offers `h2` and then `http/1.1` by ALPN, and speaks HTTP/2 
 
 The response's bytes come from the network, so they get the same treatment as a request's.
 `keratine-core`'s `wire` and `head` modules became public, and the functions that `head.rt` used privately to read header fields (`parse_fields`, `find_length`, `find_coding`, `line_end`, `is_unfolded`, `is_token` and a few more) became `pub`, with their contracts unchanged.
-The client frames a response's head with `Inbox::take_head`, a `Content-Length` body with `Inbox::take`, and a chunked one with `Inbox::take_chunk`, and it writes its request's head with `head_bytes`, so every claim of "What is proved about HTTP" in `proofs.md` about those functions holds for the client too.
+The client frames a response's head with `Inbox::take_head`, a `Content-Length` body with `Inbox::take`, and a chunked one with `Inbox::take_chunk_keeping`, and it writes its request's head with `head_bytes`, so every claim of "What is proved about HTTP" in `proofs.md` about those functions holds for the client too.
 Moving `wire.rt` and the field functions into a crate of their own, which both `keratine-core` and the client would take, was rejected for now: `server.rs` uses them, and a move while the server is being rewritten for readiness I/O would collide with that work.
 The cost is that the client takes `keratine-core` and `kera-json` with it; once the server settles, the bytes-only modules can move into a `kera-http1` crate with no change to their contracts.
 
@@ -57,6 +57,25 @@ Thirteen heads are refused, among them `Content-Length` with `Transfer-Encoding`
 
 `bazel run //keratine-client:live_check` fetched `http://example.com/` (200, a chunked body of 577 bytes) and `https://www.google.com/` (200, a chunked body of 91,064 bytes) on 20 December 2026, and `http://www.google.com/robots.txt`, `https://www.google.com/robots.txt`, `http://neverssl.com/` and `https://www.google.com/favicon.ico`, each framed by `Content-Length`.
 Once `kera-ecc` had P-384, it fetched `https://github.com/` and `https://example.com/` too, both chunked.
+
+### Trailers (#43)
+
+`Response::trailers()` gives the fields that come after the body, as pairs of strings like `headers()`, and `trailer(name)` the first of a name; gRPC sends its status there (`grpc-status`, `grpc-message`).
+Over HTTP/2 they are the last field block, which `kera-h2` checks as RFC 9113 (8.1) says and gives with the end of the stream.
+Over HTTP/1.1 they are the trailer section of a chunked body (RFC 9112, 7.1.2), which `wire.rt`'s `Inbox::take_chunk_keeping` keeps where `take_chunk` drops it; its contract says that the section it adds to the caller's buffer is the one it took, lines with no CR, LF or NUL and then an empty line, and that its field lines are at most the limit it was given.
+`response_head.rt`'s `parse_trailers` then reads the section with the head's own `is_unfolded` and `parse_fields`, so a trailer's name is a token and its value has no CR, LF or NUL, which its contract states as it does for the head (`AllFields`).
+The trailers count against `max_head_bytes` together with the final head: over HTTP/1.1 the field lines may take what the head's bytes leave, and past that the response fails with `ClientError::TooLarge("trailers")` as soon as the section passes it, without waiting for its end; over HTTP/2 the two field lists, counted as `SETTINGS_MAX_HEADER_LIST_SIZE` counts them (6.5.2), are held to it, on top of HPACK's limit on each block.
+One limit for both keeps what a response can make the client hold to one number that a caller already sets; a limit of its own was rejected as a knob that no caller would tune apart.
+
+A field that RFC 9110 (6.5.1) says can't be a trailer, since a recipient needs it before the content, is dropped rather than merged into the head or given: the framing fields, `Host`, authentication and cookies, request modifiers, response controls such as `Cache-Control`, `Date` and `Location`, the content's format, and the fields of HTTP/1.1's connections, the list that RFC 7230 (4.1.2) gave by category and Go's `net/http` keeps.
+The same list applies over both protocols, since the rule is about what the fields mean.
+Trailers are never merged into `headers()`: a caller that wants one asks for it by name, so a server can't change what the head said by sending a field again at the end.
+
+The server's `take_chunk` is now `take_chunk_keeping` with its trailers thrown away and its limit of 16 KiB, which is exact now: a section whose lines pass 16 KiB is refused even when it arrives whole, where before only one that hadn't ended was.
+`Chunk::TrailersTooLarge` is new, and the server answers it with 400, as it answered such a section before.
+
+The tests read trailers over both protocols: a chunked body whose trailer section comes in two reads, one with fields that can't be trailers, responses of every framing with none, four malformed sections and a bare LF and a NUL in one, and limits met exactly, passed by one byte, passed by a section that hasn't ended, and 40,000 and 70,000 bytes of one value under the default; over HTTP/2, gRPC's head, message and status, a response without trailers, a status in the only field block, a head and trailers that pass the limit together but not alone, after which the connection serves the next request, and a trailer block past the limit alone, which HPACK refuses with `COMPRESSION_ERROR`.
+On 20 December 2026, with trailers kept, `bazel run //keratine-client:live_check` still fetched `http://example.com/` over HTTP/1.1 (a chunked body of 577 bytes, whose empty trailer section now goes through `take_chunk_keeping`) and `https://www.google.com/` over HTTP/2, twice and then four times at once over one connection.
 
 ### Kept-alive connections
 

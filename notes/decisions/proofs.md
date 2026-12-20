@@ -20,6 +20,7 @@ What each contract says, in the words of `specs/`:
   Each `Data` step took a size line, the data and a CR LF, and nothing else, and the body grew by exactly that data (`ChunkLine`).
   The size line has one to fifteen hexadecimal digits whose value is the data's length, then nothing or an extension after `;`, and no CR, LF or NUL but its CR LF.
   The `Last` step took a size line of 0 and a trailer section: lines with no CR, LF or NUL, then an empty line (`Section`).
+  `take_chunk_keeping`, which the client uses, also adds exactly that section to the caller's buffer, and the section's field lines take at most the limit it was given; `take_chunk` is it with the section dropped and a limit of 16 KiB.
   Every other step took nothing, and the body never grows past its limit.
 - **An accepted head has no ambiguity.**
   If `parse_head` accepts a head, no LF in it is followed by a space or a tab (`unfolded`), the method is a token, the target starts with `/`, every field's name is a token and its value has no CR, LF or NUL (`AllFields`).

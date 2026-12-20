@@ -128,6 +128,134 @@ fn a_chunked_body_split_anywhere() {
     .unwrap();
     assert_eq!(response.framing(), Framing::Chunked);
     assert_eq!(response.text().unwrap(), "hello world");
+    assert_eq!(response.trailers(), pairs(&[("Trailer-Field", "x")]).as_slice());
+    assert_eq!(response.header("trailer-field"), None);
+}
+
+// ---- Trailers over HTTP/1.1
+
+fn pairs(fields: &[(&str, &str)]) -> Vec<(String, String)> {
+    fields.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect()
+}
+
+fn read_with(parts: &[&'static [u8]], config: &ClientConfig) -> Result<Response, ClientError> {
+    read_response(&mut Script { parts: parts.to_vec(), end: Ok(()) }, false, config)
+}
+
+/// A source that gives `bytes` in reads as large as the reader's buffer, and then ends cleanly.
+struct Pieces {
+    bytes: Vec<u8>,
+    at: usize,
+}
+
+impl Source for Pieces {
+    fn read_some(&mut self, buffer: &mut [u8]) -> Result<usize, ReadFailure> {
+        let count = (self.bytes.len() - self.at).min(buffer.len());
+        buffer[..count].copy_from_slice(&self.bytes[self.at..self.at + count]);
+        self.at += count;
+        Ok(count)
+    }
+
+    fn set_deadline(&mut self, _: Instant) {}
+}
+
+/// A chunked response with no data, whose trailer section is one field of `length` bytes of value.
+fn long_trailer(length: usize) -> Result<Response, ClientError> {
+    let mut bytes = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Long: ".to_vec();
+    bytes.extend_from_slice(&vec![b'a'; length]);
+    bytes.extend_from_slice(b"\r\n\r\n");
+    read_response(&mut Pieces { bytes, at: 0 }, false, &ClientConfig::default())
+}
+
+#[test]
+fn a_chunked_body_keeps_its_trailers() {
+    let response = read_script(
+        &[
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: grpc-status, grpc-message\r\n\r\n2\r\nok\r\n0\r\n",
+            b"grpc-status: 0\r\nGrpc-Message:  all  well \r\n",
+            b"\r\n",
+        ],
+        Ok(()),
+    )
+    .unwrap();
+    assert_eq!(response.text().unwrap(), "ok");
+    assert_eq!(response.trailers(), pairs(&[("grpc-status", "0"), ("Grpc-Message", "all  well")]).as_slice());
+    assert_eq!(response.trailer("GRPC-STATUS"), Some("0"));
+    assert_eq!(response.headers().len(), 2);
+}
+
+#[test]
+fn responses_without_trailers_have_none() {
+    let bodies: [&'static [u8]; 4] = [
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        b"HTTP/1.1 204 No Content\r\n\r\n",
+        b"HTTP/1.0 200 OK\r\n\r\nok",
+    ];
+    for bytes in bodies {
+        let response = read_script(&[bytes], Ok(())).unwrap();
+        assert!(response.trailers().is_empty(), "{:?}", String::from_utf8_lossy(bytes));
+    }
+}
+
+#[test]
+fn fields_that_cannot_be_trailers_are_dropped_not_merged() {
+    let response = read_script(
+        &[b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nContent-Length: 9\r\nX-Sum: 1\r\nSet-Cookie: a=b\r\nTransfer-Encoding: gzip\r\nHost: evil\r\nContent-Type: text/html\r\n\r\n"],
+        Ok(()),
+    )
+    .unwrap();
+    assert_eq!(response.trailers(), pairs(&[("X-Sum", "1")]).as_slice());
+    assert_eq!(response.header("content-length"), None);
+    assert_eq!(response.header("content-type"), None);
+    assert_eq!(response.framing(), Framing::Chunked);
+    assert_eq!(response.text().unwrap(), "ok");
+}
+
+#[test]
+fn malformed_trailers_are_refused() {
+    let bodies: [&'static [u8]; 4] = [
+        // a line that isn't a field
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nno colon\r\n\r\n",
+        // a folded line
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nA: b\r\n c\r\n\r\n",
+        // a space before the colon
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nA : b\r\n\r\n",
+        // a name that starts with a space
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n A: b\r\n\r\n",
+    ];
+    for bytes in bodies {
+        let result = read_script(&[bytes], Ok(()));
+        assert_eq!(result.unwrap_err(), ClientError::BadResponse("the trailers are malformed"), "{:?}", String::from_utf8_lossy(bytes));
+    }
+    // A bare LF or a NUL is refused as the chunked framing's own error, before the fields are read.
+    for bytes in [
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nA: b\nC: d\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nA: \0\r\n\r\n"[..],
+    ] {
+        let result = read_response(&mut Script { parts: vec![bytes], end: Ok(()) }, false, &ClientConfig::default());
+        assert!(matches!(result, Err(ClientError::BadResponse(_))), "{:?}", result);
+    }
+}
+
+#[test]
+fn trailers_count_against_the_head_limit() {
+    // The head is 47 bytes, and the trailer's line 9 with its CR LF; the empty line after it doesn't count.
+    let head: &'static [u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    assert_eq!(head.len(), 47);
+    let whole: &'static [u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-A: bc\r\n\r\n";
+    let fits = ClientConfig { max_head_bytes: 56, ..ClientConfig::default() };
+    assert_eq!(read_with(&[whole], &fits).unwrap().trailers(), pairs(&[("X-A", "bc")]).as_slice());
+    let over = ClientConfig { max_head_bytes: 55, ..ClientConfig::default() };
+    assert_eq!(read_with(&[whole], &over).unwrap_err(), ClientError::TooLarge("trailers"));
+    // A section that never ends is refused once it passes the limit, without waiting for the rest.
+    let endless: &'static [u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-A: b";
+    let result = read_response(&mut Script { parts: vec![endless, b"cdefgh"], end: Err(ReadFailure::TimedOut) }, false, &over);
+    assert_eq!(result.unwrap_err(), ClientError::TooLarge("trailers"));
+    // With the default limit of 64 KiB, the trailers may take what the head leaves, and no more.
+    let response = long_trailer(40_000).unwrap();
+    assert_eq!(response.trailer("x-long").map(|value| value.len()), Some(40_000));
+    assert_eq!(long_trailer(70_000).unwrap_err(), ClientError::TooLarge("trailers"));
 }
 
 #[test]
@@ -827,6 +955,77 @@ fn a_malformed_http2_response_fails_its_request_alone() {
     let response = client.get(&url(port, "/")).unwrap();
     assert_eq!((response.status(), response.framing()), (204, Framing::Empty));
     assert_eq!(client.http2_connections(), 1);
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn http2_responses_give_their_trailers() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let mut peer = H2Peer::accept(&listener);
+        // gRPC's answer: a head, the message, and the status in trailers.
+        let request = peer.requests(1).remove(0);
+        peer.head(request.id, &[(":status", "200"), ("content-type", "application/grpc")], false);
+        peer.data(request.id, b"message", false);
+        peer.head(request.id, &[("grpc-status", "5"), ("grpc-message", "not found"), ("content-length", "9")], true);
+        // A response without trailers.
+        let request = peer.requests(1).remove(0);
+        peer.head(request.id, &[(":status", "200")], false);
+        peer.data(request.id, b"plain", true);
+        // gRPC's answer when it has no message: one field block, which is the head, so there are no trailers.
+        let request = peer.requests(1).remove(0);
+        peer.head(request.id, &[(":status", "200"), ("grpc-status", "12")], true);
+        peer.drain();
+    });
+    let client = h2_client();
+    let response = client.send(&Request::post(&url(port, "/pkg.Service/Get")).unwrap().text("q")).unwrap();
+    assert_eq!(response.text().unwrap(), "message");
+    // `content-length` can't be a trailer, so it is dropped.
+    assert_eq!(response.trailers(), pairs(&[("grpc-status", "5"), ("grpc-message", "not found")]).as_slice());
+    assert_eq!(response.trailer("Grpc-Status"), Some("5"));
+    assert_eq!(response.header("grpc-status"), None);
+    let response = client.get(&url(port, "/")).unwrap();
+    assert_eq!(response.text().unwrap(), "plain");
+    assert!(response.trailers().is_empty());
+    let response = client.get(&url(port, "/")).unwrap();
+    assert!(response.trailers().is_empty());
+    assert_eq!(response.header("grpc-status"), Some("12"));
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn http2_trailers_count_against_the_head_limit() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let mut peer = H2Peer::accept(&listener);
+        let half = "h".repeat(150);
+        // Each list fits 300 bytes alone, as RFC 9113 counts them, but not both together.
+        let request = peer.requests(1).remove(0);
+        peer.head(request.id, &[(":status", "200"), ("x-head", &half)], false);
+        peer.head(request.id, &[("x-tail", &half)], true);
+        // The connection goes on, and a response whose trailers fit is read.
+        let request = peer.requests(1).remove(0);
+        peer.head(request.id, &[(":status", "200"), ("x-head", &half)], false);
+        peer.head(request.id, &[("x-tail", "t")], true);
+        // A trailer block past the limit alone is refused by HPACK, which ends the connection.
+        let request = peer.requests(1).remove(0);
+        peer.head(request.id, &[(":status", "200")], false);
+        peer.head(request.id, &[("x-tail", &"t".repeat(400))], true);
+        peer.drain();
+    });
+    let config = ClientConfig { max_head_bytes: 300, head_timeout: Duration::from_secs(3), body_timeout: Duration::from_secs(3), ..ClientConfig::default() };
+    let client = Client::new().with_config(config).with_prior_knowledge();
+    assert_eq!(client.get(&url(port, "/")).unwrap_err(), ClientError::TooLarge("trailers"));
+    let response = client.get(&url(port, "/")).unwrap();
+    assert!(response.reused_connection());
+    assert_eq!(response.trailer("x-tail"), Some("t"));
+    // A POST, which isn't sent again if the head and the trailers came in one read and the stream failed unanswered.
+    let error = client.send(&Request::post(&url(port, "/")).unwrap().text("x")).unwrap_err();
+    assert!(matches!(error, ClientError::Http2(kera_h2::H2Error::Connection(kera_h2::ErrorCode::COMPRESSION_ERROR, _))), "{:?}", error);
     drop(client);
     server.join().unwrap();
 }

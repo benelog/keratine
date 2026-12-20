@@ -207,12 +207,56 @@ fn skips_interim_heads_and_reads_trailers() {
     let mut bytes = peer.headers(1, &[(":status", "103"), ("link", "</a.css>")], false);
     bytes.extend_from_slice(&peer.headers(1, &[(":status", "200")], false));
     bytes.extend_from_slice(&data(1, b"x", false));
-    bytes.extend_from_slice(&peer.headers(1, &[("grpc-status", "0")], true));
+    bytes.extend_from_slice(&peer.headers(1, &[("grpc-status", "0"), ("grpc-message", "ok")], true));
     h2.receive(&bytes).unwrap();
     let progress = h2.poll(1).unwrap();
     assert_eq!(progress.head.unwrap().status, 200);
     assert_eq!(progress.data, b"x");
     assert!(progress.ended);
+    assert_eq!(progress.trailers, vec![Field::new("grpc-status", "0"), Field::new("grpc-message", "ok")]);
+    // The trailers are given once, with the end.
+    assert!(h2.poll(1).unwrap().trailers.is_empty());
+}
+
+#[test]
+fn a_response_without_trailers_gives_none() {
+    let (mut h2, mut peer) = open();
+    let mut bytes = peer.headers(1, &[(":status", "200")], false);
+    bytes.extend_from_slice(&data(1, b"x", true));
+    h2.receive(&bytes).unwrap();
+    let progress = h2.poll(1).unwrap();
+    assert!(progress.ended && progress.trailers.is_empty());
+    // Nor does a response that its head ends.
+    let (mut h2, mut peer) = open();
+    h2.receive(&peer.headers(1, &[(":status", "204")], true)).unwrap();
+    let progress = h2.poll(1).unwrap();
+    assert!(progress.ended && progress.trailers.is_empty());
+}
+
+#[test]
+fn trailers_wait_for_the_end_of_the_data_before_them() {
+    let (mut h2, mut peer) = open();
+    let mut bytes = peer.headers(1, &[(":status", "200")], false);
+    bytes.extend_from_slice(&data(1, b"x", false));
+    h2.receive(&bytes).unwrap();
+    let progress = h2.poll(1).unwrap();
+    assert!(!progress.ended && progress.trailers.is_empty());
+    h2.receive(&peer.headers(1, &[("x-checksum", "1")], true)).unwrap();
+    let progress = h2.poll(1).unwrap();
+    assert!(progress.ended && progress.data.is_empty());
+    assert_eq!(progress.trailers, vec![Field::new("x-checksum", "1")]);
+}
+
+#[test]
+fn refuses_trailers_past_the_list_limit() {
+    let mut h2 = Connection::new(Config { max_header_list_size: 4096, ..Config::default() });
+    h2.receive(&settings(&[])).unwrap();
+    h2.open_stream(&get(), true).unwrap();
+    h2.take_output();
+    let mut peer = Peer::new();
+    let mut bytes = peer.headers(1, &[(":status", "200")], false);
+    bytes.extend_from_slice(&peer.headers(1, &[("x-big", &"x".repeat(5000))], true));
+    assert_eq!(connection_error(&mut h2, &bytes), ErrorCode::COMPRESSION_ERROR);
 }
 
 #[test]

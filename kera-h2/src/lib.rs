@@ -10,7 +10,7 @@
 //!     let count = socket.read(&mut buffer)?;
 //!     h2.receive(&buffer[..count])?;
 //!     socket.write_all(&h2.take_output())?;                // acknowledgements and WINDOW_UPDATEs
-//!     let progress = h2.poll(id)?;                         // the head, data that came, whether the stream ended
+//!     let progress = h2.poll(id)?;                         // the head, data that came, whether it ended, trailers
 //!     ...
 //! }
 //! ```
