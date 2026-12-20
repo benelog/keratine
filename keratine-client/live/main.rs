@@ -1,8 +1,9 @@
 //! Fetches each URL with `keratine_client`, trusting the system's CA bundle, and prints the status, the framing of
 //! the body and its length: `live_check [URL...]`, by default `http://example.com/` and `https://www.google.com/`.
 //! Each URL is fetched twice, and the second fetch says whether it used the first one's connection again; then each
-//! `https` URL is fetched by four threads at once, which share one connection if the server chose HTTP/2 by ALPN.
-//! It exits with 1 if any fetch fails or doesn't answer 2xx.
+//! `https` URL is fetched by four threads at once, which share one connection if the server chose HTTP/2 by ALPN; and
+//! then by four threads at once on a client of their own, which has no connection yet, so one thread opens it and the
+//! others wait for it. It exits with 1 if any fetch fails or doesn't answer 2xx.
 
 use std::time::Instant;
 
@@ -43,6 +44,29 @@ fn fetch(client: &Client, url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Fetches `url` from four threads at once; true if any failed.
+fn at_once(client: &std::sync::Arc<Client>, url: &str) -> bool {
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let client = client.clone();
+            let url = url.to_string();
+            std::thread::spawn(move || fetch(&client, &url))
+        })
+        .collect();
+    let mut failed = false;
+    for thread in threads {
+        match thread.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                println!("{}: failed: {}", url, error);
+                failed = true;
+            }
+            Err(_) => failed = true,
+        }
+    }
+    failed
+}
+
 fn main() {
     let mut urls: Vec<String> = std::env::args().skip(1).collect();
     if urls.is_empty() {
@@ -68,24 +92,20 @@ fn main() {
     let client = std::sync::Arc::new(client);
     for url in urls.iter().filter(|url| url.starts_with("https://")) {
         let before = client.http2_connections();
-        let threads: Vec<_> = (0..4)
-            .map(|_| {
-                let client = client.clone();
-                let url = url.clone();
-                std::thread::spawn(move || fetch(&client, &url))
-            })
-            .collect();
-        for thread in threads {
-            match thread.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    println!("{}: failed: {}", url, error);
-                    failed = true;
-                }
-                Err(_) => failed = true,
-            }
-        }
+        failed |= at_once(&client, url);
         println!("{}: four fetches at once, with {} HTTP/2 connections before and {} after", url, before, client.http2_connections());
+    }
+    for url in urls.iter().filter(|url| url.starts_with("https://")) {
+        let fresh = match Client::with_system_anchors() {
+            Ok(fresh) => std::sync::Arc::new(fresh),
+            Err(error) => {
+                println!("{}: failed: {}", url, error);
+                failed = true;
+                continue;
+            }
+        };
+        failed |= at_once(&fresh, url);
+        println!("{}: four fetches at once on a new client, which then held {} HTTP/2 connections", url, fresh.http2_connections());
     }
     if failed {
         println!("live check failed");

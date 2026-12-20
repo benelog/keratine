@@ -77,6 +77,7 @@ The same reading added what no pattern had matched: `ClientSecrets::generate` an
 Every function passed, and one was fixed: `generate` returned on a failed read of `/dev/urandom` without wiping the X25519 scalar or a P-256 candidate, so it now reads them into the `ClientSecrets` whose `Drop` wipes them.
 `generate` and `connect` weren't in the harness at all, since the tests gave fixed secrets, so two tests now call them.
 The record layer and `TlsStream`'s `read` and `receive` are not listed: they move plaintext by copy and branch only on content types, lengths, the alert's byte and `Result`s, never index by it, and hold no key.
+When `Records` gained the flag that keeps part of a record across a `WouldBlock` (#45), every function already listed came out the same, byte for byte; the listing grew by one more copy of the generic functions, for the stream of the test that replays RFC 8448 with pauses, whose `handshake`, `retry`, `key_exchange`, `read_server_finished`, `send_client_finished`, `post_handshake` and `TlsStream`'s drop match an existing copy, and whose `Records` drop adds only the drops of that stream's own vectors to the same branches on the protection's tag and suite.
 
 Rattle's std has no volatile write, and an optimizer may drop a store that nothing reads again, which is what a wipe before a value dies is.
 `kera-wipe`'s `wipe`, `wipe_u32` and `wipe_u64` store zeros through the slice they are given, in a function marked `#[inline(never)]`, and then pass the slice to `black_box`.

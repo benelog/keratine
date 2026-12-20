@@ -323,6 +323,8 @@ These came from proving rustls-webpki, rustls-pki-types and untrusted as the dia
 - **A change to a type that a function only passes on can change its machine code.**
   When `kera-tls`'s `TlsError::Certificate` came to hold webpki's error, ten functions of its key schedule and record protection grew by 5 to 15% (`seal` from 873 to 984 bytes) and `finished_data` stopped being inlined, with no change to their source, so `tools/constant-time.sh` differed from `tools/constant-time.txt` until it was read again (#41).
   Run it after any change to a crate that the listing covers, not only to its crypto.
+- **A test that uses a generic function at a new type adds a copy to the listing.**
+  A `kera-tls` test over a stream type of its own (#45) added 556 lines to `tools/constant-time.sh`'s output, a second copy of `handshake`, `post_handshake` and the drops, while every function already listed stayed the same byte for byte; compare the copy with its neighbour before reading it whole.
 - **Only what a test calls is in a test harness.**
   `ClientSecrets::generate` and `connect` were in no harness, since the tests gave fixed secrets, and `branches.py` can't list what isn't linked; a test that calls them put them there.
 - **A wipe needs `kera-wipe`.**

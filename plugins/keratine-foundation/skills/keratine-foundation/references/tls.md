@@ -93,6 +93,7 @@ A configuration belongs to one server name and has no setter for it.
 | `alpn_protocol()` | `Option<&[u8]>`: the server's choice, or `None` if none was offered or the server chose none. Going on without one is the caller's decision. |
 | `peer_certificates()` | `&[CertificateDer<'static>]`, the server's own first; `as_ref()` gives each one's DER. |
 | `buffered()` | Bytes decrypted and not yet read, which tells a pooled connection that the peer sent more than expected. |
+| `is_mid_record()` | Whether part of a record has come and the rest hasn't, after a `read` that stopped with `WouldBlock`. |
 | `get_ref()`, `get_mut()` | The stream underneath, to change a timeout. |
 | `close()` | Sends close_notify, once. |
 
@@ -105,6 +106,9 @@ A configuration belongs to one server name and has no setter for it.
   Call `close()` when the peer should know that the data is complete.
 - **A failed stream stays failed.**
   After a fatal error every `read` and `write` returns it again, and after `close()` a `write` is `NotConnected`.
+- **A `read` stopped by `WouldBlock` is not a failure.**
+  When the stream underneath gives `WouldBlock`, from a non-blocking socket or a read timeout, `read` returns that error and keeps what came of the record, and the next `read` goes on from it.
+  So a non-blocking socket works for reading; a `WouldBlock` in the handshake or in a write still fails the stream.
 - **There are no timeouts of its own.**
   Set `set_read_timeout` and `set_write_timeout` on the `TcpStream`, and use `TcpStream::connect_timeout`, before `connect`.
 - **One thread at a time.**

@@ -30,6 +30,9 @@ pub(crate) struct Records<S> {
     handshake: Vec<u8>,
     /// Whether the first ClientHello has gone, after which every record says TLS 1.2.
     sent_first_record: bool,
+    /// Whether the last read stopped because the stream had no bytes yet (`WouldBlock`), with what came of the record
+    /// kept in `incoming`, so that a read after the handshake may go on from it.
+    pub(crate) stalled: bool,
 }
 
 fn io_error(error: std::io::Error) -> TlsError {
@@ -38,15 +41,28 @@ fn io_error(error: std::io::Error) -> TlsError {
 
 impl<S: Read + Write> Records<S> {
     pub(crate) fn new(stream: S) -> Records<S> {
-        Records { stream, read: None, write: None, incoming: Vec::new(), handshake: Vec::new(), sent_first_record: false }
+        Records { stream, read: None, write: None, incoming: Vec::new(), handshake: Vec::new(), sent_first_record: false, stalled: false }
     }
 
-    /// Reads until `incoming` holds `count` bytes. `Ok(false)` if the stream ends before any byte of a record.
+    /// Whether part of a record has come and the rest hasn't.
+    pub(crate) fn is_mid_record(&self) -> bool {
+        !self.incoming.is_empty()
+    }
+
+    /// Reads until `incoming` holds `count` bytes. `Ok(false)` if the stream ends before any byte of a record. A
+    /// stream that has no bytes yet, by `WouldBlock`, sets `stalled` and keeps what came.
     fn fill(&mut self, count: usize) -> Result<bool, TlsError> {
         let mut buffer = [0u8; 4096];
+        self.stalled = false;
         while self.incoming.len() < count {
             let wanted = (count - self.incoming.len()).min(buffer.len());
-            let read = self.stream.read(&mut buffer[..wanted]).map_err(io_error)?;
+            let read = match self.stream.read(&mut buffer[..wanted]) {
+                Ok(read) => read,
+                Err(error) => {
+                    self.stalled = error.kind() == std::io::ErrorKind::WouldBlock;
+                    return Err(io_error(error));
+                }
+            };
             if read == 0 {
                 if self.incoming.is_empty() {
                     return Ok(false);

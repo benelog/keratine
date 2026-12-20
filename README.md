@@ -469,6 +469,7 @@ Both live checks also run nested transactions, isolation levels and read-only tr
 Its live check also passes against `github.com`, `example.com` and `www.rfc-editor.org`, whose chains need P-384 keys.
 `keratine-client`'s live check (`bazel run //keratine-client:live_check`) fetches `http://example.com/` and `https://www.google.com/`, and pages framed by `Content-Length` over both, each twice, the second time over the connection that the first one kept.
 `https://www.google.com/`, `https://github.com/` and `https://example.com/` choose HTTP/2, and four fetches at once from four threads share the origin's one connection.
+Four more at once on a new client, which has no connection yet, open one between them: one thread opens it and the others wait for it.
 
 `notes/decisions.md` and the files under `notes/decisions/` explain each piece and what was rejected.
 

@@ -1062,6 +1062,67 @@ fn a_refused_stream_goes_again_on_a_new_connection() {
 }
 
 #[test]
+fn a_request_to_another_origin_doesnt_wait_on_a_busy_connection() {
+    // The first server lets the client send as much as it likes, and then reads nothing, so the client's write of a
+    // large body blocks, under its connection's lock, until its `write_timeout`.
+    let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stalled_port = stalled.local_addr().unwrap().port();
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let first = thread::spawn(move || {
+        let mut peer = H2Peer::accept(&stalled);
+        let mut out = Vec::new();
+        kera_h2::write::settings(&mut out, false, &[(kera_h2::SETTINGS_INITIAL_WINDOW_SIZE, 0x7fff_ffff)]);
+        kera_h2::write::window_update(&mut out, 0, 0x7fff_ffff - 65535);
+        peer.write(&out);
+        let _ = finished.recv_timeout(Duration::from_secs(10));
+    });
+    let (port, second) = serve_h2_at_once(1);
+    let config = ClientConfig { write_timeout: Duration::from_secs(3), ..h2_client().config().clone() };
+    let client = std::sync::Arc::new(h2_client().with_config(config));
+    let writer = {
+        let client = client.clone();
+        let target = url(stalled_port, "/large");
+        thread::spawn(move || client.send(&Request::put(&target).unwrap().body(vec![b'x'; 32 << 20])))
+    };
+    // Long enough for the writer to fill the socket's buffers and block.
+    thread::sleep(Duration::from_millis(500));
+    let started = Instant::now();
+    let response = client.get(&url(port, "/other")).unwrap();
+    let took = started.elapsed();
+    assert_eq!(response.text().unwrap(), "GET /other 0");
+    assert!(took < Duration::from_secs(1), "the request to another origin took {:?}", took);
+    assert!(writer.join().unwrap().is_err());
+    let _ = done.send(());
+    first.join().unwrap();
+    drop(client);
+    second.join().unwrap();
+}
+
+#[test]
+fn one_thread_opens_an_origins_connection_and_the_others_wait() {
+    use crate::client::{Begin, Openings, Origin};
+    let a = Origin::of(&Url::parse("https://a.example/").unwrap());
+    let b = Origin::of(&Url::parse("https://b.example/").unwrap());
+    let mut openings = Openings::default();
+    assert!(matches!(openings.begin(&a), Some(Begin::Open)));
+    // A second request to the origin waits, and one to another origin opens its own.
+    assert!(openings.begin(&a).is_none());
+    assert!(matches!(openings.begin(&b), Some(Begin::Open)));
+    // A failed connect ends the opening and teaches nothing.
+    openings.end(&b, None);
+    assert!(!openings.is_opening(&b));
+    assert!(matches!(openings.begin(&b), Some(Begin::Open)));
+    // An origin that chose HTTP/1.1 opens a connection for each request without waiting, until it speaks HTTP/2.
+    openings.end(&a, Some(false));
+    assert!(matches!(openings.begin(&a), Some(Begin::Alone)));
+    assert!(matches!(openings.begin(&a), Some(Begin::Alone)));
+    openings.forget_http1(&a);
+    assert!(matches!(openings.begin(&a), Some(Begin::Open)));
+    openings.end(&a, Some(true));
+    assert!(matches!(openings.begin(&a), Some(Begin::Open)));
+}
+
+#[test]
 fn http2_fields_follow_the_request() {
     let request = Request::get("https://example.com:8443/a?b=c")
         .unwrap()

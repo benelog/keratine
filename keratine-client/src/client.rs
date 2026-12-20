@@ -8,7 +8,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use kera_tls::{TlsConfig, TlsError, TlsStream, TrustAnchors};
@@ -373,8 +373,91 @@ pub struct Client {
     idle: Mutex<Vec<Idle>>,
     /// The HTTP/2 connections, each shared by every request to its origin.
     h2: Mutex<Vec<Arc<H2Connection>>>,
+    /// The origins to which a connection that may speak HTTP/2 is being opened, and those that chose HTTP/1.1.
+    openings: Mutex<Openings>,
+    /// Signalled when an opening ends.
+    opened: Condvar,
     /// HTTP/2 over plain TCP without asking, for the tests' servers; never set otherwise.
     prior_knowledge: bool,
+}
+
+/// How many origins that chose HTTP/1.1 a client remembers, the latest.
+const HTTP1_ORIGINS: usize = 64;
+
+/// Which origins a thread is opening a connection to that may speak HTTP/2, so that another request to one waits for
+/// it rather than opening a second; and which origins chose HTTP/1.1 when HTTP/2 was last offered, so that requests
+/// to them open their connections at once, as HTTP/1.1 needs one each.
+#[derive(Default)]
+pub(crate) struct Openings {
+    opening: Vec<Origin>,
+    http1: Vec<Origin>,
+}
+
+/// What a request does when it finds no connection to its origin.
+pub(crate) enum Begin {
+    /// Open one, as the only thread that does for this origin; others wait until `Opened::end`.
+    Open,
+    /// Look again: another thread's opening has ended.
+    Waited,
+    /// Open one without telling others: the origin chose HTTP/1.1 last time, or the wait ran out.
+    Alone,
+}
+
+impl Openings {
+    /// Takes the turn to open a connection to `origin`, or says that another thread has it.
+    pub(crate) fn begin(&mut self, origin: &Origin) -> Option<Begin> {
+        if self.http1.contains(origin) {
+            return Some(Begin::Alone);
+        }
+        if self.opening.contains(origin) {
+            return None;
+        }
+        self.opening.push(origin.clone());
+        Some(Begin::Open)
+    }
+
+    /// Whether a thread is opening a connection to `origin`.
+    pub(crate) fn is_opening(&self, origin: &Origin) -> bool {
+        self.opening.contains(origin)
+    }
+
+    /// Forgets that `origin` chose HTTP/1.1.
+    pub(crate) fn forget_http1(&mut self, origin: &Origin) {
+        self.http1.retain(|other| other != origin);
+    }
+
+    /// Ends this thread's opening, and remembers whether the server chose HTTP/2, if it was asked.
+    pub(crate) fn end(&mut self, origin: &Origin, speaks_h2: Option<bool>) {
+        self.opening.retain(|other| other != origin);
+        match speaks_h2 {
+            Some(true) => self.forget_http1(origin),
+            Some(false) if !self.http1.contains(origin) => {
+                if self.http1.len() >= HTTP1_ORIGINS {
+                    self.http1.remove(0);
+                }
+                self.http1.push(origin.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A thread's turn to open a connection to an origin, which ends when it is dropped, so that a failed connect ends it
+/// too.
+struct Opening<'a> {
+    client: &'a Client,
+    origin: Origin,
+    /// Whether the server chose HTTP/2, once the connection is open.
+    speaks_h2: Option<bool>,
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut openings) = self.client.openings.lock() {
+            openings.end(&self.origin, self.speaks_h2);
+        }
+        self.client.opened.notify_all();
+    }
 }
 
 /// A connection that waits in the pool for its origin's next request.
@@ -392,7 +475,7 @@ pub(crate) struct Origin {
 }
 
 impl Origin {
-    fn of(url: &Url) -> Origin {
+    pub(crate) fn of(url: &Url) -> Origin {
         Origin { is_https: url.is_https, host: url.host.to_ascii_lowercase(), port: url.port }
     }
 }
@@ -411,7 +494,15 @@ pub(crate) enum Failure {
 impl Client {
     /// A client for `http` URLs. An `https` request needs trust anchors, from `with_anchors` or `with_system_anchors`.
     pub fn new() -> Client {
-        Client { config: ClientConfig::default(), anchors: None, idle: Mutex::new(Vec::new()), h2: Mutex::new(Vec::new()), prior_knowledge: false }
+        Client {
+            config: ClientConfig::default(),
+            anchors: None,
+            idle: Mutex::new(Vec::new()),
+            h2: Mutex::new(Vec::new()),
+            openings: Mutex::new(Openings::default()),
+            opened: Condvar::new(),
+            prior_knowledge: false,
+        }
     }
 
     /// A client that trusts the certificates of the system's CA bundle.
@@ -426,6 +517,8 @@ impl Client {
             anchors: Some(anchors),
             idle: Mutex::new(Vec::new()),
             h2: Mutex::new(Vec::new()),
+            openings: Mutex::new(Openings::default()),
+            opened: Condvar::new(),
             prior_knowledge: false,
         }
     }
@@ -464,37 +557,70 @@ impl Client {
         let keeps_alive = self.config.max_idle_per_origin > 0;
         let head = request.head_bytes(&self.config.user_agent, keeps_alive)?;
         let origin = Origin::of(&request.url);
-        if let Some(shared) = self.take_h2(&origin) {
-            match shared.send(request, &self.config) {
-                Ok(mut response) => {
-                    response.reused = true;
-                    return Ok(response);
-                }
-                Err(Failure::Refused(_)) => {}
-                Err(Failure::Unanswered(_)) if request.is_idempotent() => {}
-                Err(Failure::Unanswered(error)) | Err(Failure::Other(error)) => return Err(error),
-            }
-        }
-        if let Some(connection) = self.take_idle(&origin) {
-            match self.exchange(connection, request, &head, keeps_alive) {
-                Ok(mut response) => {
-                    response.reused = true;
-                    return Ok(response);
-                }
-                Err(Failure::Unanswered(_)) if request.is_idempotent() => {}
-                Err(Failure::Unanswered(error)) | Err(Failure::Refused(error)) | Err(Failure::Other(error)) => return Err(error),
-            }
-        }
         let offers_h2 = self.config.http2 || self.prior_knowledge;
+        // A connection that may speak HTTP/2 is shared, so one thread opens it and the others wait for it.
+        let may_share = keeps_alive && if request.url.is_https { offers_h2 } else { self.prior_knowledge };
+        let mut wait_until = None;
+        let mut opening = None;
+        // A request that an HTTP/2 connection refused, or that failed there unanswered, opens a new connection at once
+        // rather than waiting for another thread's.
+        let mut refused = false;
+        loop {
+            if let Some(shared) = self.take_h2(&origin) {
+                match shared.send(request, &self.config) {
+                    Ok(mut response) => {
+                        response.reused = true;
+                        return Ok(response);
+                    }
+                    Err(Failure::Refused(_)) => refused = true,
+                    Err(Failure::Unanswered(_)) if request.is_idempotent() => refused = true,
+                    Err(Failure::Unanswered(error)) | Err(Failure::Other(error)) => return Err(error),
+                }
+            }
+            if let Some(connection) = self.take_idle(&origin) {
+                match self.exchange(connection, request, &head, keeps_alive) {
+                    Ok(mut response) => {
+                        response.reused = true;
+                        return Ok(response);
+                    }
+                    Err(Failure::Unanswered(_)) if request.is_idempotent() => {}
+                    Err(Failure::Unanswered(error)) | Err(Failure::Refused(error)) | Err(Failure::Other(error)) => return Err(error),
+                }
+            }
+            if !may_share || refused {
+                break;
+            }
+            let until = *wait_until.get_or_insert_with(|| Instant::now() + self.config.connect_timeout);
+            match self.begin_opening(&origin, until) {
+                Begin::Open => {
+                    opening = Some(Opening { client: self, origin: origin.clone(), speaks_h2: None });
+                    break;
+                }
+                Begin::Waited => continue,
+                Begin::Alone => break,
+            }
+        }
         let mut connection = connect(&request.url, origin, &self.config, self.anchors.as_ref(), offers_h2)?;
         if self.prior_knowledge && !request.url.is_https {
             connection.is_h2 = true;
+        }
+        match &mut opening {
+            Some(opening) => opening.speaks_h2 = Some(connection.is_h2),
+            // An origin that chose HTTP/1.1 before and HTTP/2 now has its next requests wait again.
+            None if may_share && connection.is_h2 => {
+                if let Ok(mut openings) = self.openings.lock() {
+                    openings.forget_http1(&connection.origin);
+                }
+            }
+            None => {}
         }
         if connection.is_h2 {
             let shared = H2Connection::start(connection, &self.config)?;
             if keeps_alive {
                 self.put_h2(shared.clone());
             }
+            // The connection is in the pool, so the threads that waited for it find it.
+            drop(opening);
             let result = shared.send(request, &self.config);
             if !keeps_alive {
                 shared.close();
@@ -504,32 +630,83 @@ impl Client {
                 Err(Failure::Unanswered(error)) | Err(Failure::Refused(error)) | Err(Failure::Other(error)) => Err(error),
             };
         }
+        // HTTP/1.1 takes a connection each, so the threads that waited open their own.
+        drop(opening);
         match self.exchange(connection, request, &head, keeps_alive) {
             Ok(response) => Ok(response),
             Err(Failure::Unanswered(error)) | Err(Failure::Refused(error)) | Err(Failure::Other(error)) => Err(error),
         }
     }
 
+    /// Takes the turn to open a connection to `origin`, or waits, until `until` at most, for the thread that has it.
+    fn begin_opening(&self, origin: &Origin, until: Instant) -> Begin {
+        let Ok(mut openings) = self.openings.lock() else { return Begin::Alone };
+        // A thread puts its connection in the pool before it ends its opening, so one that ended since this request
+        // looked in the pool has left a connection there; look again rather than open a second.
+        if !openings.is_opening(origin) && Instant::now() < until && self.has_h2(origin) {
+            return Begin::Waited;
+        }
+        if let Some(begin) = openings.begin(origin) {
+            return begin;
+        }
+        loop {
+            let now = Instant::now();
+            if now >= until {
+                return Begin::Alone;
+            }
+            openings = match self.opened.wait_timeout(openings, until - now) {
+                Ok((guard, _)) => guard,
+                Err(_) => return Begin::Alone,
+            };
+            if !openings.is_opening(origin) {
+                return Begin::Waited;
+            }
+        }
+    }
+
     /// The HTTP/2 connection to `origin`, if one can take a request; those that failed, went away or idled too long
     /// are dropped on the way, and closed if no request uses them.
+    ///
+    /// The pool's lock is held only to pick the origin's connections and to sweep others by what can be seen without
+    /// waiting; each of the origin's is then asked, outside it, whether it can be used, which takes that connection's
+    /// lock and reads what came while it idled, so that neither holds up a request to another origin.
     fn take_h2(&self, origin: &Origin) -> Option<Arc<H2Connection>> {
         if self.config.max_idle_per_origin == 0 {
             return None;
         }
+        let idle_timeout = self.config.idle_timeout;
         let mut dropped = Vec::new();
-        let mut found = None;
+        let mut candidates = Vec::new();
         if let Ok(mut connections) = self.h2.lock() {
             let mut i = 0;
             while i < connections.len() {
-                if connections[i].is_usable(self.config.idle_timeout) {
-                    if found.is_none() && connections[i].origin == *origin {
-                        found = Some(connections[i].clone());
-                    }
+                if connections[i].origin == *origin {
+                    candidates.push(connections[i].clone());
                     i += 1;
-                } else {
+                } else if connections[i].has_ended(idle_timeout) {
                     dropped.push(connections.remove(i));
+                } else {
+                    i += 1;
                 }
             }
+        }
+        let mut found = None;
+        let mut unusable = Vec::new();
+        for shared in candidates {
+            if found.is_some() {
+                break;
+            }
+            if shared.is_usable(idle_timeout) {
+                found = Some(shared);
+            } else {
+                unusable.push(shared);
+            }
+        }
+        if !unusable.is_empty() {
+            if let Ok(mut connections) = self.h2.lock() {
+                connections.retain(|shared| !unusable.iter().any(|other| Arc::ptr_eq(shared, other)));
+            }
+            dropped.append(&mut unusable);
         }
         for shared in dropped {
             if shared.is_idle() {
@@ -537,6 +714,14 @@ impl Client {
             }
         }
         found
+    }
+
+    /// Whether the pool holds an HTTP/2 connection to `origin`, usable or not.
+    fn has_h2(&self, origin: &Origin) -> bool {
+        match self.h2.lock() {
+            Ok(connections) => connections.iter().any(|shared| shared.origin == *origin),
+            Err(_) => false,
+        }
     }
 
     fn put_h2(&self, shared: Arc<H2Connection>) {
@@ -721,10 +906,24 @@ pub(crate) struct Socket {
     deadline: Option<Instant>,
     pub(crate) timed_out: bool,
     ended: bool,
+    /// The TCP stream is non-blocking, so a read gives `WouldBlock` at once when nothing has come.
+    nonblocking: bool,
 }
 
 impl Read for Socket {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.nonblocking {
+            loop {
+                return match self.tcp.read(buffer) {
+                    Ok(0) if !buffer.is_empty() => {
+                        self.ended = true;
+                        Ok(0)
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    other => other,
+                };
+            }
+        }
         loop {
             if let Some(deadline) = self.deadline {
                 let now = Instant::now();
@@ -831,6 +1030,57 @@ impl Connection {
         tcp.set_nonblocking(false).is_ok() && quiet
     }
 
+    /// Makes reads give `WouldBlock` at once when nothing has come, or wait again.
+    pub(crate) fn set_nonblocking(&mut self, nonblocking: bool) -> io::Result<()> {
+        let socket = self.socket_mut();
+        socket.tcp.set_nonblocking(nonblocking)?;
+        socket.nonblocking = nonblocking;
+        Ok(())
+    }
+
+    /// Reads what has come, on a non-blocking connection: `Ok(None)` once nothing more has, which over TLS includes
+    /// part of a record, kept until the rest comes.
+    pub(crate) fn read_ready(&mut self, buffer: &mut [u8]) -> Result<Option<usize>, ReadFailure> {
+        let result = match &mut self.stream {
+            Stream::Plain(socket) => socket.read(buffer),
+            Stream::Tls(tls) => tls.read(buffer),
+        };
+        match result {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && self.socket().nonblocking => Ok(None),
+            other => self.read_result(other).map(Some),
+        }
+    }
+
+    /// Whether part of a TLS record has come and the rest hasn't.
+    pub(crate) fn is_mid_record(&self) -> bool {
+        match &self.stream {
+            Stream::Plain(_) => false,
+            Stream::Tls(tls) => tls.is_mid_record(),
+        }
+    }
+
+    /// What a read's result means: bytes, or why none came.
+    fn read_result(&mut self, result: io::Result<usize>) -> Result<usize, ReadFailure> {
+        match result {
+            Ok(count) => {
+                if count > 0 {
+                    self.answered = true;
+                }
+                Ok(count)
+            }
+            Err(error) => {
+                let socket = self.socket();
+                if socket.timed_out {
+                    Err(ReadFailure::TimedOut)
+                } else if socket.ended {
+                    Err(ReadFailure::Cut)
+                } else {
+                    Err(ReadFailure::Failed(format!("{}", error)))
+                }
+            }
+        }
+    }
+
     /// Clears what the last exchange left in the socket's state.
     pub(crate) fn prepare_for_reuse(&mut self) {
         self.answered = false;
@@ -855,24 +1105,7 @@ impl Source for Connection {
             Stream::Plain(socket) => socket.read(buffer),
             Stream::Tls(tls) => tls.read(buffer),
         };
-        match result {
-            Ok(count) => {
-                if count > 0 {
-                    self.answered = true;
-                }
-                Ok(count)
-            }
-            Err(error) => {
-                let socket = self.socket();
-                if socket.timed_out {
-                    Err(ReadFailure::TimedOut)
-                } else if socket.ended {
-                    Err(ReadFailure::Cut)
-                } else {
-                    Err(ReadFailure::Failed(format!("{}", error)))
-                }
-            }
-        }
+        self.read_result(result)
     }
 
     fn set_deadline(&mut self, deadline: Instant) {
@@ -925,7 +1158,7 @@ fn connect(url: &Url, origin: Origin, config: &ClientConfig, anchors: Option<&Ar
     if let Err(error) = tcp.set_write_timeout(Some(config.write_timeout)) {
         return Err(ClientError::Connect(format!("cannot set a timeout: {}", error)));
     }
-    let socket = Socket { tcp, deadline: Some(deadline), timed_out: false, ended: false };
+    let socket = Socket { tcp, deadline: Some(deadline), timed_out: false, ended: false, nonblocking: false };
     if !url.is_https {
         return Ok(Connection { stream: Stream::Plain(socket), origin, answered: false, is_h2: false });
     }

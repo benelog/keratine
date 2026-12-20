@@ -64,6 +64,10 @@ Every error that this client detects sends its alert, under the keys of the mome
 After the handshake, NewSessionTicket is read and ignored, KeyUpdate changes the server's key and, if asked, the client's, and close_notify ends `read` with 0.
 A stream that ends without close_notify is an error of kind `UnexpectedEof`, since the data could have been cut; `www.google.com` closes that way after `Connection: close`, so an HTTP client has to rely on the response's own length.
 `close` sends close_notify; dropping a `TlsStream` sends nothing, since a write in `drop` could block.
+A `read` that the stream underneath stops with `WouldBlock`, as a non-blocking socket or a read timeout does, returns that error and leaves the stream usable (#45): what came of a record stays in the record layer, and the next `read` goes on from it, and `TlsStream::is_mid_record` says whether part of one is waiting.
+Before, any error failed the stream for good, so a reader could not take only what had come; `keratine-client`'s HTTP/2 connection reads that way, so that it holds its lock only while bytes that have come are taken ("Streams from several threads" in `http2.md`).
+Any other error still fails the stream, and so does a `WouldBlock` in the handshake or in a write, where a record can't be taken back.
+A test replays RFC 8448's trace with `WouldBlock` in the middle of the NewSessionTicket, after it, and in the middle of the data record, and reads the data whole.
 
 Rejected, for the first version: TLS 1.2 and older, whose CBC suites and RSA key exchange are the parts that broke; session resumption and 0-RTT, whose early data can be replayed and which a pooled connection gains little from; client certificates, so a CertificateRequest gets an empty Certificate; record padding on send; and server-side TLS, which a reverse proxy does better for now.
 `TlsConfig::insecure_skip_verification` turns off the chain and host checks, but CertificateVerify is still checked against the leaf's key; it exists for tests.

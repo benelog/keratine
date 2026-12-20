@@ -4,7 +4,9 @@
 //! one `Mutex`, and every thread that sends a request writes its frames under that lock, in the order HPACK encoded
 //! them. Reading needs no thread of its own: a thread that waits for its stream takes the reader's turn if no other
 //! thread has it, waits for bytes on a second handle of the socket without holding the lock, so that other threads
-//! can send meanwhile, and then reads them under the lock, which hands each stream its frames. Every waiting thread
+//! can send meanwhile, and then reads them under the lock, which hands each stream its frames. That read never waits:
+//! the socket is non-blocking while it runs, so it takes what has come and stops, and over TLS part of a record stays
+//! in `kera_tls` until the rest has come, rather than being waited for under the lock. Every waiting thread
 //! is woken after each read and looks at its own stream; when the reader's own response is whole, it gives the turn
 //! to another. This needs no `Arc<dyn T>`: the shared value is one concrete type.
 //!
@@ -18,13 +20,16 @@ use std::time::{Duration, Instant};
 
 use kera_h2::{ErrorCode, Field, H2Error};
 
-use crate::client::{Connection, Failure, Origin, ReadFailure, Request, Response, Source};
+use crate::client::{Connection, Failure, Origin, ReadFailure, Request, Response};
 use crate::response_head::Framing;
 use crate::{ClientConfig, ClientError, Phase};
 
 /// How many milliseconds a waiting thread sleeps at most before it looks again, for what changes without a read,
 /// such as a stream that another thread released. A number, since a `Duration` constant would need `const_eval`.
 const LOOK_AGAIN_MS: u64 = 50;
+
+/// How many reads of 16 KiB one turn under the lock takes at most, so that a fast server doesn't keep the writers out.
+const READS_AT_ONCE: usize = 16;
 
 /// One HTTP/2 connection, which the requests of several threads share.
 pub(crate) struct H2Connection {
@@ -44,8 +49,10 @@ struct Shared {
     failure: Option<ClientError>,
     /// When the last stream was released, for the pool's idle timeout.
     idle_since: Instant,
-    /// How long a read that has begun may take, once bytes have come.
+    /// How long the rest of a TLS record may take, once part of it has come.
     read_timeout: Duration,
+    /// Since when part of a TLS record has waited for the rest.
+    mid_record_since: Option<Instant>,
 }
 
 impl Shared {
@@ -70,29 +77,67 @@ impl Shared {
         Ok(())
     }
 
-    /// Reads what has come, once, and hands it to the protocol, which hands each stream its frames.
+    /// Reads what has come, without waiting for more, and hands it to the protocol, which hands each stream its
+    /// frames. The socket is non-blocking meanwhile, so the lock is held only while bytes that have come are taken.
     fn read_once(&mut self) {
+        if let Err(error) = self.connection.set_nonblocking(true) {
+            self.failure = Some(ClientError::Io(format!("cannot read the HTTP/2 connection: {}", error)));
+            return;
+        }
         let mut buffer = [0u8; 16384];
-        self.connection.set_deadline(Instant::now() + self.read_timeout);
-        match self.connection.read_some(&mut buffer) {
-            Ok(0) => self.failure = Some(ClientError::Io("the server closed the HTTP/2 connection".to_string())),
-            Ok(count) => {
-                let count = count.min(buffer.len());
-                if let Err(error) = self.h2.receive(&buffer[..count]) {
-                    // The GOAWAY that the error queued goes out if it can.
-                    let _ = self.flush();
-                    self.failure = Some(ClientError::Http2(error));
-                    return;
+        let mut failure = None;
+        for _ in 0..READS_AT_ONCE {
+            match self.connection.read_ready(&mut buffer) {
+                Ok(None) => break,
+                Ok(Some(0)) => {
+                    failure = Some(ClientError::Io("the server closed the HTTP/2 connection".to_string()));
+                    break;
                 }
-                let _ = self.flush();
+                Ok(Some(count)) => {
+                    let count = count.min(buffer.len());
+                    if let Err(error) = self.h2.receive(&buffer[..count]) {
+                        failure = Some(ClientError::Http2(error));
+                        break;
+                    }
+                }
+                Err(ReadFailure::Cut) => {
+                    failure = Some(ClientError::Io("the HTTP/2 connection ended without close_notify".to_string()));
+                    break;
+                }
+                Err(ReadFailure::TimedOut) => {
+                    failure = Some(ClientError::Io("a read of the HTTP/2 connection timed out".to_string()));
+                    break;
+                }
+                Err(ReadFailure::Failed(reason)) => {
+                    failure = Some(ClientError::Io(reason));
+                    break;
+                }
             }
-            Err(ReadFailure::TimedOut) => {
-                self.failure = Some(ClientError::Io("a frame of the HTTP/2 connection stopped halfway".to_string()))
+        }
+        if let Err(error) = self.connection.set_nonblocking(false) {
+            failure = failure.or(Some(ClientError::Io(format!("cannot write the HTTP/2 connection: {}", error))));
+        }
+        // What the protocol answers, and the GOAWAY that a connection error queued, go out if they can; a socket that
+        // ended or failed is not written to.
+        if failure.is_none() || matches!(failure, Some(ClientError::Http2(_))) {
+            let _ = self.flush();
+        }
+        if failure.is_some() {
+            self.failure = failure;
+        }
+        self.mid_record_since = match (self.connection.is_mid_record(), self.mid_record_since) {
+            (false, _) => None,
+            (true, Some(since)) => Some(since),
+            (true, None) => Some(Instant::now()),
+        };
+    }
+
+    /// Fails the connection if part of a TLS record has waited for the rest longer than `read_timeout`.
+    fn check_stall(&mut self) {
+        if let Some(since) = self.mid_record_since {
+            if self.failure.is_none() && since.elapsed() >= self.read_timeout {
+                self.failure = Some(ClientError::Io("a TLS record of the HTTP/2 connection stopped halfway".to_string()));
             }
-            Err(ReadFailure::Cut) => {
-                self.failure = Some(ClientError::Io("the HTTP/2 connection ended without close_notify".to_string()))
-            }
-            Err(ReadFailure::Failed(reason)) => self.failure = Some(ClientError::Io(reason)),
         }
     }
 }
@@ -137,6 +182,7 @@ impl H2Connection {
             failure: None,
             idle_since: Instant::now(),
             read_timeout: config.head_timeout,
+            mid_record_since: None,
         };
         shared.flush()?;
         Ok(Arc::new(H2Connection { origin, shared: Mutex::new(shared), changed: Condvar::new(), peeker }))
@@ -167,6 +213,7 @@ impl H2Connection {
             if ready(&mut shared) {
                 return Ok(shared);
             }
+            shared.check_stall();
             if let Some(failure) = &shared.failure {
                 return Err(failure.clone());
             }
@@ -199,11 +246,25 @@ impl H2Connection {
     /// use it: it hasn't failed or gone away, and it hasn't been idle longer than `idle_timeout`.
     pub(crate) fn is_usable(&self, idle_timeout: Duration) -> bool {
         let Ok(mut shared) = self.lock() else { return false };
-        if !shared.reading && shared.failure.is_none() && (shared.connection.buffered() > 0 || self.wait_readable(Duration::from_millis(1))) {
+        // The read takes only what has come, so it doesn't wait; a thread with the reader's turn reads for itself.
+        if !shared.reading && shared.failure.is_none() {
             shared.read_once();
         }
+        shared.check_stall();
         let idle = shared.h2.active_streams() == 0;
         shared.failure.is_none() && shared.h2.is_open() && !(idle && shared.idle_since.elapsed() >= idle_timeout)
+    }
+
+    /// Whether the connection has failed, gone away or idled past `idle_timeout`, as far as can be seen without
+    /// waiting: one whose lock another thread holds is in use, and hasn't ended. Reads nothing, for the pool's sweep.
+    pub(crate) fn has_ended(&self, idle_timeout: Duration) -> bool {
+        match self.shared.try_lock() {
+            Ok(shared) => {
+                let idle = shared.h2.active_streams() == 0 && !shared.reading;
+                shared.failure.is_some() || !shared.h2.is_open() || (idle && shared.idle_since.elapsed() >= idle_timeout)
+            }
+            Err(_) => false,
+        }
     }
 
     /// Whether no request is using the connection.

@@ -575,6 +575,64 @@ fn replays_the_rfc8448_handshake() {
     assert!(tls.write_all(b"more").is_err());
 }
 
+/// The RFC's server, whose stream has no bytes yet, by `WouldBlock`, once at each of `pauses`, as a non-blocking
+/// socket has none until the rest of a record comes.
+struct Paused {
+    server: Script,
+    pauses: Vec<usize>,
+}
+
+impl Read for Paused {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(&pause) = self.pauses.first() {
+            if self.server.at == pause {
+                self.pauses.remove(0);
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "no bytes yet".to_string()));
+            }
+            let room = pause - self.server.at;
+            let length = buffer.len().min(room);
+            return self.server.read(&mut buffer[..length]);
+        }
+        self.server.read(buffer)
+    }
+}
+
+impl Write for Paused {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.server.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_read_that_the_stream_stops_goes_on_where_it_stopped() {
+    // In the middle of the ticket, right after it, and in the middle of the data record.
+    let ticket = from_hex(SERVER_HELLO_RECORD).len() + from_hex(SERVER_FLIGHT_RECORD).len();
+    let data = ticket + from_hex(NEW_SESSION_TICKET_RECORD).len();
+    let stream = Paused { server: rfc_server(), pauses: vec![ticket + 10, data, data + 20] };
+    let mut tls = connect_with(stream, &rfc_config(), &rfc_secrets()).unwrap();
+    let mut buffer = [0u8; 100];
+    let mut stops = Vec::new();
+    let received = loop {
+        match tls.read(&mut buffer) {
+            Ok(count) => break buffer[..count].to_vec(),
+            Err(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+                stops.push(tls.is_mid_record());
+            }
+        }
+    };
+    assert_eq!(stops, vec![true, false, true]);
+    assert_eq!(received, from_hex(SERVER_DATA));
+    assert!(!tls.is_mid_record());
+    // Then close_notify, and the stream still writes.
+    assert_eq!(tls.read(&mut buffer).unwrap(), 0);
+    tls.write_all(b"after").unwrap();
+}
+
 #[test]
 fn verifies_the_trace_with_the_chain_check_off() {
     let config = small_rsa(TlsConfig::new("server", Arc::new(TrustAnchors::new())).insecure_skip_verification());

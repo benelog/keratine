@@ -147,6 +147,7 @@ If the server closed a kept connection before it answered, an idempotent request
 `client.close_idle()` closes the pool's connections, and `client.idle_connections()` counts them.
 
 A server that chooses HTTP/2 gets one connection for its origin, and every request to it, from any thread, takes a stream of that connection; `client.http2_connections()` counts them.
+Threads that start at once on an origin with no connection wait, within `connect_timeout`, for the one that opens it, rather than each opening their own; if the server chooses HTTP/1.1, they open their own, and later requests to that origin don't wait.
 A stream that the server refused, by `REFUSED_STREAM` or a GOAWAY below it, is sent again on a new connection whatever its method, since the server did not act on it.
 A request waits within `head_timeout` for a free stream if the server's `SETTINGS_MAX_CONCURRENT_STREAMS` are all in use.
 Over HTTP/2, the request's `Host` becomes `:authority`, names go in lower case, and `Keep-Alive`, `Proxy-Connection`, `Upgrade`, and `TE` other than `trailers` are left out, since they belong to HTTP/1.1's connections.

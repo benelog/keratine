@@ -18,5 +18,5 @@ docker run -d --name keratine-postgres -e POSTGRES_USER=kera -e POSTGRES_PASSWOR
 bazel run //keratine-postgres:live_check -- postgres://kera:kerapw@127.0.0.1:5433/keratine
 ```
 
-It passed against PostgreSQL 17.12 on 20 December 2026, over plain TCP with SCRAM-SHA-256, PostgreSQL's default, and again that day with the checks of transactions (#27), and with one of their statements written with `:name`s (#31).
+It passed against PostgreSQL 17.12 on 20 December 2026, over plain TCP with SCRAM-SHA-256, PostgreSQL's default, and again that day with the checks of transactions (#27), and with one of their statements written with `:name`s (#31), and again after `kera-tls` came to keep a stream usable on `WouldBlock` (#45).
 TLS (`sslmode`) has not been checked against a live server yet.

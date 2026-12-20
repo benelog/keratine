@@ -17,6 +17,10 @@ use crate::TlsConfig;
 /// `read` gives 0 once the server has sent close_notify; a stream that ends without it is an error of kind
 /// `UnexpectedEof`, since the data could have been cut short. `close` sends close_notify. Dropping the stream sends
 /// nothing.
+///
+/// A `read` that the stream underneath stops with `WouldBlock`, as a non-blocking socket or a read timeout does,
+/// gives that error and leaves the connection usable: what came of a record is kept, and the next `read` goes on from
+/// it. Any other error fails the connection for good.
 pub struct TlsStream<S> {
     records: Records<S>,
     suite: CipherSuite,
@@ -96,6 +100,11 @@ impl<S: Read + Write> TlsStream<S> {
     /// for another exchange can tell by this that the peer sent more than the last one held.
     pub fn buffered(&self) -> usize {
         self.plaintext.len() - self.taken
+    }
+
+    /// Whether part of a record has come and the rest hasn't, after a `read` that stopped with `WouldBlock`.
+    pub fn is_mid_record(&self) -> bool {
+        self.records.is_mid_record()
     }
 
     pub fn get_ref(&self) -> &S {
@@ -211,6 +220,11 @@ impl<S: Read + Write> Read for TlsStream<S> {
                 Ok(false) => {
                     self.received_close = true;
                     return Ok(0);
+                }
+                // The stream underneath has no bytes yet; what came of a record waits for the next read.
+                Err(_) if self.records.stalled => {
+                    self.records.stalled = false;
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "no whole TLS record has come yet".to_string()));
                 }
                 Err(error) => return Err(io_error(&self.fail(error))),
             }
