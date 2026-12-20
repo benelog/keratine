@@ -34,7 +34,7 @@ How the pieces fit:
   The event is armed with the table's lock held, so no thread can take the connection before it is in its slot, and only the holder of the lock closes a parked one.
 - **Accept failing doesn't spin.**
   When the process runs out of descriptors, accept fails while connections wait in the backlog, and a level-triggered listener would wake the poller over and over; it stops listening for 50 ms instead.
-- **`stop`** raises an `eventfd` that stays readable, so every thread wakes; the parked connections are closed, and requests being handled finish with `Connection: close`.
+- **`stop`** raises an `eventfd` that wakes the poller, which closes the ports and the connections with no request in hand, while the workers serve the requests in hand with `Connection: close`; once those are done, or `stop_timeout` has run out, a second `eventfd` ends every thread ("Stopping on a signal, within a deadline (#56)" below).
 - **An HTTP/2 connection is parked in the same table** (#36), shared as an `Arc` with the workers that answer its streams, and armed for writing as well when the socket hasn't taken all its bytes.
   Its requests run as jobs: a second `eventfd` in the same set, armed once for each job, wakes one idle worker each time.
   The poller looks at the HTTP/2 connections at most every 100 ms for their timeouts, which are each stream's, and `stop` sends them GOAWAY; "HTTP/2 in the server: prior knowledge (#36)" in `decisions/http2.md` says why.
@@ -66,6 +66,63 @@ What remains: a parked connection's buffered bytes count against nothing but its
 Nor is there a limit on connections but the process's descriptors; when they run out, new connections wait in the backlog.
 
 The parser refuses anything that two HTTP implementations could read two ways, since that is how requests are smuggled past a proxy: `Content-Length` with `Transfer-Encoding`, conflicting lengths, whitespace before a header's colon, folded lines, and a missing `Host` in HTTP/1.1.
+
+## Stopping on a signal, within a deadline (#56)
+
+A Keratine program didn't stop on SIGTERM: `example-todo` ended with `join`, which waits forever, and nothing called `stop`.
+In a container the program is PID 1, which the kernel shields from a signal that it has no handler for, so under runc `docker stop` waited its 10 seconds and killed it with SIGKILL (exit 137), and under runsc it died at once with 143.
+Either way the requests in flight were cut and the traces that `keratine-otel` held were lost, and Cloud Run, Kubernetes and systemd all send SIGTERM and kill after a grace period, Cloud Run's of 10 seconds.
+Spring Boot's `server.shutdown=graceful`, Go's `http.Server.Shutdown` and Jetty's `GracefulHandler` were the precedents.
+
+**The API: `Shutdown::subscribe()` first in `main`, then `server.stop_on(shutdown)`.**
+Rattle's `std::signal::Signals` runs no handler: it blocks the signals and reads them from a `signalfd`, which works only if every thread blocks them, and a thread blocks what its parent blocked when it started.
+So the subscription comes before any thread starts, and `Signals::new` itself refuses once one has, which `subscribe` passes on with a message that says where the call goes.
+`App::start` taking the subscription itself was rejected for that reason: by the time the app starts, `Otel::start` and a database's pool have started threads, so it would always fail.
+A type of Keratine's own was kept rather than `stop_on(signals)`, so that the signals are chosen once, SIGTERM and SIGINT for Ctrl-C, and the error says what to do; [til](https://github.com/benelog/til/blob/64c580b/src/main.rs) took the same steps by hand, and a program that wants neither keeps `join` and `stop`.
+A signal that comes before `stop_on` stays pending, so one sent while the program starts stops the server as soon as it has started; the cost is that a program that subscribes and never calls `stop_on` can be stopped only by SIGKILL.
+
+**What stopping does, after Jetty's `GracefulHandler`.**
+Jetty 12's programming guide ([Server, HTTP, `GracefulHandler`](https://jetty.org/docs/jetty/12/programming-guide/server/http.html), read on 20 December 2026) has it stop the server "in a graceful way, by rejecting new requests but allowing existing requests to complete within a configurable timeout", the `Server`'s `stopTimeout`, which its example sets with `server.setStopTimeout(10_000)`, and says why: "stopping the server causes all TCP connections to be closed, so trying to write a response will result in a failure."
+Keratine takes that shape, a bound on the requests in hand and then the close, as `ServerConfig::stop_timeout`.
+It differs where Jetty "will start rejecting new requests with status code 503" and stops its connectors only once the requests in hand are done:
+
+- **The ports close at once.**
+  The poller drops the listeners as soon as `stop` begins, so the kernel refuses a new connection, and a load balancer or a client takes it elsewhere having sent nothing; a 503 is an answer, which a browser shows as an error page.
+- **A connection with no request in hand is closed, not answered.**
+  An HTTP/1.1 connection that waits for its next request, or is halfway through a head or a TLS handshake, is closed with close_notify where the socket takes it, as one is at `idle_timeout`; nothing of it was handled, and a client may send a request again that met a closed connection (RFC 9112, 9.3.1).
+  A request whose head has come is in hand, its body still arriving included, and is served with `Connection: close`, which is read after the handler, so that a request handled while the server began to stop says it.
+  An HTTP/2 connection sends GOAWAY with `NO_ERROR` and the last stream the client opened, which is how RFC 9113 (6.8) has a server refuse new requests on a connection that stays open, as #36's `stop` already did, and answers the streams it has.
+- **An HTTP/2 response that waits for the client's windows goes on until the deadline.**
+  #36's `stop` cut such a response when it closed the connections; now the workers and the poller run on while the server stops, taking WINDOW_UPDATEs and sending what they allow, so the response finishes if the client reads it, and is cut at the deadline if it doesn't.
+  A connection that has sent its last bytes and only lingers, reading what the client still sends for up to a second, doesn't hold the stop.
+  RFC 9113's two GOAWAYs, a first that names the highest stream id and a second after a round trip, were not taken: a stream that the client opened as the one GOAWAY went is not answered, and the RFC lets the client send it again.
+
+Jetty's `NetworkConnectionLimit` and `QoSHandler`, on the same page, limit the connections and the requests in hand; they are management features of their own, weighed and left out here.
+
+**The deadline: `stop_timeout`, 5 seconds by default, and what it cuts.**
+`stop` waits until no connection is open, or until `stop_timeout` has run out from the call, or from the signal for `stop_on`.
+Then it shuts both sides of every connection still open, with no close_notify over TLS, so an HTTP/1.1 client gets a response short of its `Content-Length` or none, and an HTTP/2 client a stream with no END_STREAM before the close; neither can take what it got for a whole response.
+A handler that still runs can't be stopped, since a thread can't be interrupted, so its worker is let go and `stop` returns without it; the process ends when `main` returns, as `exit_group` ends every thread.
+`Stopped::cut` counts the connections cut, and `keratine.server` logs them at `WARN`.
+5 seconds leaves room, under Cloud Run's 10, for what `main` sends after the server and for the process to end; a request that takes longer is cut either way, by the deadline here or by SIGKILL there.
+The open connections are counted by descriptor in a table that each connection's `Tracked` enters at its accept and leaves before its socket closes, so a descriptor that `stop` shuts can never be one that has closed and been given out again, such as a database's connection; it costs a lock at each accept and each close.
+
+**A second signal ends the process at once,** with status 128 + its number (143 for SIGTERM), as the signal's default action would have, and with no flush: whoever sends it has chosen not to wait.
+It is watched only while the server stops; one that comes during the flush after `stop_on` has returned stays pending, blocked, and the flush's own timeout bounds that wait instead.
+
+**After the server: the traces, then the logs, then exit.**
+`example-todo` stops the server, logs that it stopped, flushes `keratine-otel` with `Otel::flush` and a second, which waits up to that for the spans and again for the log records, and returns, which exits 0.
+The traces go after the server, since the requests that finish while it stops make spans and records too.
+A logger that writes from a thread of its own (#58) is flushed after them, since the collector's appender can still log; until then `kera-log` writes each record before the call that made it returns, so no log waits, and `example-todo/src/main.rs` marks the place.
+
+**Tests.**
+`keratine-core/src/tests.rs` and `h2_tests.rs` call `stop` in the test's process: a request in hand gets its whole response with `Connection: close` while a new connection is refused and an idle one is closed; a handler past `stop_timeout` is cut, with `cut` at 1; an idle server with a silent client and a half head stops at once; and an HTTP/2 response of 200,000 bytes against the client's first window of 65,535 finishes after GOAWAY once the client gives windows back, and is cut at the deadline if it never does.
+SIGTERM can't go to the test's own process without ending the runner, and Rattle's library can't start a process, so `keratine-core/stop:stop_test` is a shell test that starts `keratine-core/stop:serve` and talks to it over bash's `/dev/tcp`.
+Idle, it exits 0 within about 30 ms on SIGTERM and on SIGINT; with a request in hand, the response comes whole, a new connection is refused meanwhile, and it exits 0; with a handler past a `stop_timeout` of 500 ms, it exits 0 at about 530 ms with no response; and a second SIGTERM ends it at once with 143.
+The listeners left open, planted in the poller, failed it at "a new connection was taken while stopping".
+
+Checked by hand on 20 December 2026, with Rattle at 3237c1496: `example-todo` started with `bazel run` exited 0 between 27 and 48 ms after `kill -TERM` when idle; a POST whose body was half sent at the signal got its whole 201 with `Connection: close` once the rest came, while a new connection was refused, and the program exited 0 at 365 ms; and an idle HTTPS connection got close_notify, which `openssl s_client -msg` printed.
+With Docker 29.10.1 and the binary mounted into `ubuntu:24.04`, as in `decisions/client.md` ("Names on Cloud Run's first generation (#49)"), `docker stop` took 231 ms under runc, where the program is PID 1, and 246 ms under runsc release-20261214.0, and the container's exit code was 0 under both, where #49 saw 137 and 143.
 
 ## Observers, and OpenTelemetry in a crate of its own
 

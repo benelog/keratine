@@ -26,7 +26,7 @@ use kera_h2::{ErrorCode, Event, Field, RequestHead, ServerConnection};
 use crate::date::http_date_now;
 use crate::poll::Interest;
 use crate::secure::{Arrived, Link};
-use crate::server::{park_h2, queue_jobs, Shared, READS_PER_TURN};
+use crate::server::{park_h2, queue_jobs, Shared, Tracked, READS_PER_TURN};
 use crate::{Method, Refused, Request, Response, ServerConfig, Status};
 
 /// How long a connection that has sent its GOAWAY keeps reading, and dropping, what the client still sends, so that
@@ -47,6 +47,8 @@ pub(crate) struct H2Conn {
 }
 
 struct State {
+    /// Its place among the open connections that `stop` waits for, given up once it has sent its last bytes.
+    tracked: Option<Tracked>,
     link: Link,
     proto: ServerConnection,
     /// Bytes that the socket hasn't taken yet.
@@ -85,14 +87,31 @@ pub(crate) fn protocol_config(config: &ServerConfig) -> kera_h2::ServerConfig {
 
 impl H2Conn {
     /// Takes a connection whose first bytes, `read`, start with the client's preface.
-    pub(crate) fn start(link: Link, peer: SocketAddr, is_watched: bool, read: &[u8], config: &ServerConfig) -> (Arc<H2Conn>, Vec<Event>) {
+    pub(crate) fn start(
+        tracked: Tracked,
+        link: Link,
+        peer: SocketAddr,
+        is_watched: bool,
+        read: &[u8],
+        config: &ServerConfig,
+    ) -> (Arc<H2Conn>, Vec<Event>) {
         let now = Instant::now();
         let fd = link.stream.as_raw_fd();
         let is_secure = link.is_secure();
         let mut proto = ServerConnection::new(protocol_config(config), now);
         let _ = proto.receive(read, now);
         let events = proto.take_events();
-        let mut state = State { link, proto, unsent: Vec::new(), stalled_since: None, token: None, is_watched, linger_until: None, is_closed: false };
+        let mut state = State {
+            tracked: Some(tracked),
+            link,
+            proto,
+            unsent: Vec::new(),
+            stalled_since: None,
+            token: None,
+            is_watched,
+            linger_until: None,
+            is_closed: false,
+        };
         settle(&mut state, now);
         let conn = H2Conn { peer: peer.to_string(), is_secure, fd, is_closed: AtomicBool::new(state.is_closed), state: Mutex::new(state) };
         (Arc::new(conn), events)
@@ -144,6 +163,7 @@ fn interest_of(state: &State) -> Interest {
 
 /// Closes the connection, after close_notify or an alert if the socket takes it at once.
 fn close(state: &mut State) {
+    state.tracked = None;
     if !state.is_closed {
         state.link.close();
         state.is_closed = true;
@@ -215,6 +235,8 @@ fn settle(state: &mut State, now: Instant) {
         }
         let _ = state.link.stream.shutdown(Shutdown::Write);
         state.linger_until = Some(now + Duration::from_millis(LINGER_MILLIS));
+        // Nothing is left to send, so a server that stops doesn't wait for the client to close.
+        state.tracked = None;
     }
 }
 
@@ -270,6 +292,10 @@ pub(crate) fn ready(shared: &Shared, conn: Arc<H2Conn>) {
         }
         if !state.is_closed {
             events = state.proto.take_events();
+            // A connection that was accepted, or read for the first time, after the server began to stop.
+            if shared.stopping.load(Ordering::SeqCst) {
+                state.proto.go_away(ErrorCode::NO_ERROR);
+            }
             settle(&mut state, now);
         }
         if state.is_closed {
@@ -291,6 +317,15 @@ pub(crate) fn ready(shared: &Shared, conn: Arc<H2Conn>) {
 pub(crate) fn begin(shared: &Shared, conn: Arc<H2Conn>, events: Vec<Event>) {
     if conn.is_closed() {
         return;
+    }
+    if shared.stopping.load(Ordering::SeqCst) {
+        let mut state = conn.state.lock().unwrap();
+        state.proto.go_away(ErrorCode::NO_ERROR);
+        settle(&mut state, Instant::now());
+        if state.is_closed {
+            conn.is_closed.store(true, Ordering::SeqCst);
+            return;
+        }
     }
     let mut jobs: Vec<Job> = events.into_iter().map(|event| Job { conn: conn.clone(), event }).collect();
     park_h2(shared, conn);
@@ -473,17 +508,23 @@ pub(crate) fn sweep(shared: &Shared, conns: &[Arc<H2Conn>], now: Instant) {
     queue_jobs(shared, jobs);
 }
 
-/// When the server stops: each connection says GOAWAY, and one with no request in hand is closed.
-pub(crate) fn go_away_all(conns: &[Arc<H2Conn>]) {
+/// When the server begins to stop: each connection says GOAWAY, naming the last stream it will answer, and one with
+/// no stream left sends its last bytes and lingers; the others answer their streams, a response that waits for the
+/// client's windows included, until they are done or `stop_timeout` cuts them.
+pub(crate) fn go_away_all(shared: &Shared, conns: &[Arc<H2Conn>]) {
     let now = Instant::now();
     for conn in conns {
         let mut state = conn.state.lock().unwrap();
-        state.proto.go_away(ErrorCode::NO_ERROR);
-        flush(&mut state, now);
-        if state.proto.in_hand() == 0 {
-            close(&mut state);
-            conn.is_closed.store(true, Ordering::SeqCst);
+        if state.is_closed {
+            continue;
         }
+        state.proto.go_away(ErrorCode::NO_ERROR);
+        settle(&mut state, now);
+        if state.is_closed {
+            conn.is_closed.store(true, Ordering::SeqCst);
+            continue;
+        }
+        rearm(shared, conn, &state);
     }
 }
 

@@ -17,24 +17,29 @@
 //! handshake runs as the bytes come, on a parked connection like any other, against `head_timeout`; what the layer
 //! lets through goes into the same `Inbox`, so the proved parser reads the same bytes, and a connection whose
 //! handshake chose `h2` by ALPN goes to `h2.rs`.
+//!
+//! `stop` closes the listeners and the connections that wait for a request, lets the requests in hand finish within
+//! `stop_timeout`, and then cuts what is left; `stop_on` does it when SIGTERM or SIGINT comes (`shutdown.rs`).
 
 use std::collections::VecDeque;
 use std::io;
 use std::mem;
 use std::net::{SocketAddr, TcpListener};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::linux;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use kera_log::error;
+use kera_log::{error, info, warn};
 
 use crate::date::http_date_now;
 use crate::h2::{self, H2Conn, Job};
 use crate::head::{self, Refusal};
 use crate::poll::{Interest, Poll, Signal};
 use crate::secure::{Arrived, Link, Secure};
+use crate::shutdown::{self, Shutdown};
 use crate::wire::{self, Chunk, Inbox};
 use kera_h2::rules::Preface;
 use crate::{App, Method, Refused, Request, Response, Status};
@@ -64,6 +69,9 @@ pub struct ServerConfig {
     pub http2: bool,
     /// The most streams that one HTTP/2 connection may have open, counting those whose requests are being handled.
     pub max_concurrent_streams: u32,
+    /// How long `stop` lets the requests in hand finish before it cuts their connections. Below the 10 seconds that
+    /// Cloud Run waits after SIGTERM, with room for a program to flush its traces and logs after.
+    pub stop_timeout: Duration,
 }
 
 impl Default for ServerConfig {
@@ -78,14 +86,18 @@ impl Default for ServerConfig {
             idle_timeout: Duration::from_secs(10),
             http2: false,
             max_concurrent_streams: 100,
+            stop_timeout: Duration::from_secs(STOP_TIMEOUT_SECONDS),
         }
     }
 }
 
-/// The tokens of the signal to stop and of the listeners, the first listener's and the next ones' below it; a
-/// connection's is its slot's generation and index, which never reach these.
+/// `stop_timeout`'s default.
+const STOP_TIMEOUT_SECONDS: u64 = 5;
+/// The tokens of the signals to stop and to quit, and of the listeners, the first listener's and the next ones' below
+/// it; a connection's is its slot's generation and index, which never reach these.
 const STOP: u64 = u64::MAX - 1;
-const FIRST_LISTENER: u64 = u64::MAX - 3;
+const QUIT: u64 = u64::MAX - 3;
+const FIRST_LISTENER: u64 = u64::MAX - 4;
 /// The most listeners that one server has.
 const MAX_LISTENERS: usize = 16;
 /// The token of the signal that a job waits; it is armed once for each job, so it wakes one worker each time.
@@ -96,6 +108,8 @@ const ACCEPTS_PER_TURN: usize = 64;
 pub(crate) const READS_PER_TURN: usize = 8;
 /// How long the poller stops accepting after accept fails, as it does when the process is out of descriptors.
 const ACCEPT_PAUSE_MILLIS: u64 = 50;
+/// How often, at most, `stop` looks whether the requests in hand are done.
+const STOP_LOOK_MILLIS: u64 = 10;
 /// The longest the poller sleeps without looking at the clock. A worker that parks a connection doesn't wake the
 /// poller, so a deadline earlier than the poller knew of is kept late by up to this.
 const LONGEST_WAIT_MILLIS: u64 = 250;
@@ -104,13 +118,19 @@ const SWEEP_MILLIS: u64 = 100;
 
 pub(crate) struct Shared {
     pub(crate) app: App,
-    listeners: Vec<Listening>,
-    /// The listeners, for the poller.
+    /// The listeners and the signal to stop, for the poller.
     accepting: Poll,
-    /// The parked connections and the signal to stop, for the workers.
+    /// The parked connections, for the workers.
     pub(crate) waiting: Poll,
+    /// Raised when the server begins to stop: the poller closes the listeners and the connections that wait for a
+    /// request, and the requests in hand go on.
     stop: Signal,
     pub(crate) stopping: AtomicBool,
+    /// Raised when the requests in hand are done or `stop_timeout` has run out: every thread ends.
+    quit: Signal,
+    quitting: AtomicBool,
+    /// The connections that are open, which `stop` waits for.
+    open: Arc<Open>,
     parked: Mutex<Parked>,
     /// HTTP/2 requests that wait for a worker, and whether `jobs_signal` is armed to wake one.
     jobs: Mutex<(VecDeque<Job>, bool)>,
@@ -164,7 +184,91 @@ impl Listen {
     }
 }
 
+/// The sockets of the open connections, by descriptor: `stop` waits until there are none, and shuts those that are
+/// left at its deadline. A connection is counted from its accept until it closes, or, over HTTP/2, until it has sent
+/// its last bytes and only lingers.
+///
+/// A descriptor is here only while the `Tracked` that put it here lives, and each `Tracked` lives in the struct that
+/// owns its socket and is dropped no later than the socket is closed, so a number here never names a descriptor that
+/// has been closed and given out again, which `stop` would shut in its place.
+pub(crate) struct Open {
+    sockets: Mutex<Sockets>,
+}
+
+struct Sockets {
+    /// Whether each descriptor is a counted connection's.
+    is_open: Vec<bool>,
+    count: usize,
+}
+
+/// A connection's place in `Open`, given up when it is dropped.
+pub(crate) struct Tracked {
+    open: Arc<Open>,
+    index: Option<usize>,
+}
+
+impl Open {
+    fn new() -> Open {
+        Open { sockets: Mutex::new(Sockets { is_open: Vec::new(), count: 0 }) }
+    }
+
+    fn track(open: &Arc<Open>, fd: RawFd) -> Tracked {
+        let mut index = None;
+        if let Ok(at) = usize::try_from(fd) {
+            let mut guard = open.sockets.lock().unwrap();
+            let sockets = &mut *guard;
+            if sockets.is_open.len() <= at {
+                sockets.is_open.resize(at + 1, false);
+            }
+            if let Some(slot) = sockets.is_open.get_mut(at) {
+                if !*slot {
+                    *slot = true;
+                    sockets.count += 1;
+                    index = Some(at);
+                }
+            }
+        }
+        Tracked { open: open.clone(), index }
+    }
+
+    fn count(&self) -> usize {
+        self.sockets.lock().unwrap().count
+    }
+
+    /// Shuts both sides of every counted connection's socket, with no close_notify, so that its client sees the cut;
+    /// the threads that hold them close them when they next look. Gives how many there were.
+    fn cut_all(&self) -> usize {
+        const SHUT_RDWR: u32 = 2;
+        let sockets = self.sockets.lock().unwrap();
+        for (fd, &is_open) in sockets.is_open.iter().enumerate() {
+            if is_open {
+                if let Ok(fd) = u32::try_from(fd) {
+                    let _ = linux::shutdown(fd, SHUT_RDWR);
+                }
+            }
+        }
+        sockets.count
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        if let Some(at) = self.index {
+            let mut guard = self.open.sockets.lock().unwrap();
+            let sockets = &mut *guard;
+            if let Some(slot) = sockets.is_open.get_mut(at) {
+                if *slot {
+                    *slot = false;
+                    sockets.count = sockets.count.saturating_sub(1);
+                }
+            }
+        }
+    }
+}
+
 struct Conn {
+    /// First, so that it is dropped before `link` closes the socket.
+    tracked: Tracked,
     link: Link,
     peer: SocketAddr,
     inbox: Inbox,
@@ -187,11 +291,23 @@ enum Phase {
     Body(Head, Vec<u8>),
 }
 
-/// A running server. `join` waits for it, and `stop` ends it.
+/// A running server. `join` waits for it, `stop` ends it, and `stop_on` ends it when SIGTERM or SIGINT comes.
 pub struct Server {
     addresses: Vec<SocketAddr>,
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
+}
+
+/// What `stop` did.
+#[derive(Clone, Copy, Debug)]
+pub struct Stopped {
+    /// From the call, or from the signal, until the server stopped.
+    pub took: Duration,
+    /// The connections still open when `stop_timeout` ran out, which were cut then: a response being written stops
+    /// short, and a request whose handler still runs gets none.
+    pub cut: usize,
+    /// The signal that `stop_on` stopped on; `None` from `stop`, or if waiting for one failed.
+    pub signal: Option<std::signal::Signal>,
 }
 
 fn listener_token(index: usize) -> u64 {
@@ -212,6 +328,7 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
         }
     }
     let accepting = Poll::new()?;
+    // The poller owns the listeners, and drops them, which closes the ports, as soon as the server begins to stop.
     let mut listeners = Vec::with_capacity(listens.len());
     let mut addresses = Vec::with_capacity(listens.len());
     for (index, listen) in listens.into_iter().enumerate() {
@@ -222,21 +339,25 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
         listeners.push(Listening { listener, secure: listen.secure });
     }
     let waiting = Poll::new()?;
+    // Once raised, each stays readable: `stop` wakes the poller, which then pauses it, and `quit` every thread.
     let stop = Signal::new()?;
-    // Once raised, it stays readable, so every worker wakes for it.
-    waiting.add(stop.fd(), Interest::Always, STOP)?;
     accepting.add(stop.fd(), Interest::Always, STOP)?;
+    let quit = Signal::new()?;
+    waiting.add(quit.fd(), Interest::Always, QUIT)?;
+    accepting.add(quit.fd(), Interest::Always, QUIT)?;
     let jobs_signal = Signal::new()?;
     jobs_signal.raise();
     waiting.add(jobs_signal.fd(), Interest::Paused, JOBS)?;
     let count = app.server_config().workers.max(1);
     let shared = Arc::new(Shared {
         app,
-        listeners,
         accepting,
         waiting,
         stop,
         stopping: AtomicBool::new(false),
+        quit,
+        quitting: AtomicBool::new(false),
+        open: Arc::new(Open::new()),
         parked: Mutex::new(Parked { slots: Vec::new(), free: Vec::new(), earliest: None }),
         jobs: Mutex::new((VecDeque::new(), false)),
         jobs_signal,
@@ -245,7 +366,7 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
     let mut server = Server { addresses, shared, threads: Vec::with_capacity(count + 1) };
     // Named, so that a log's `%thread` tells the poller from the workers.
     let poller = server.shared.clone();
-    let mut spawned = thread::Builder::new().name("keratine-poller".to_string()).spawn(move || poll_loop(&poller));
+    let mut spawned = thread::Builder::new().name("keratine-poller".to_string()).spawn(move || poll_loop(&poller, listeners));
     for i in 0..count {
         match spawned {
             Ok(thread) => server.threads.push(thread),
@@ -293,28 +414,96 @@ impl Server {
         }
     }
 
-    /// Stops accepting, closes the connections that wait for a request, lets each request being handled finish, and
-    /// waits for the threads.
-    pub fn stop(self) {
-        self.shared.stopping.store(true, Ordering::SeqCst);
-        self.shared.stop.raise();
-        let shared = self.shared.clone();
-        self.join();
+    /// Stops the server, within `stop_timeout`.
+    ///
+    /// It closes the listeners, so a new connection is refused, and the connections that wait for a request; a request
+    /// whose head has come is served, with `Connection: close`, and an HTTP/2 connection says GOAWAY and answers the
+    /// streams it has. Once those are done, or when `stop_timeout` runs out, the connections left are cut and the
+    /// threads end; a thread still in a handler then is left to the process's end.
+    pub fn stop(self) -> Stopped {
+        self.stop_watching(Instant::now(), None)
+    }
+
+    /// Waits for SIGTERM or SIGINT, which `shutdown` took, and then stops as `stop` does. A second signal while it
+    /// stops ends the process at once, with the status 128 + the signal's number that a shell gives a process the
+    /// signal killed.
+    pub fn stop_on(self, shutdown: Shutdown) -> Stopped {
+        let signal = match shutdown.wait() {
+            Ok(signal) => Some(signal),
+            Err(error) => {
+                error!(self.shared.app.logs().server, "keratine: waiting for a signal failed, so the server stops: {}", error);
+                None
+            }
+        };
+        let came = Instant::now();
+        if let Some(signal) = signal {
+            let within = self.shared.app.server_config().stop_timeout;
+            info!(self.shared.app.logs().server, "keratine: {} came; stopping within {} ms", shutdown::name(signal), within.as_millis());
+        }
+        let mut stopped = self.stop_watching(came, Some(&shutdown));
+        stopped.signal = signal;
+        stopped
+    }
+
+    fn stop_watching(self, started: Instant, shutdown: Option<&Shutdown>) -> Stopped {
+        let Server { shared, threads, .. } = self;
+        let deadline = started + shared.app.server_config().stop_timeout;
+        let watch = shutdown.and_then(shutdown::Watch::new);
+        shared.stopping.store(true, Ordering::SeqCst);
+        shared.stop.raise();
+        while shared.open.count() > 0 && Instant::now() < deadline {
+            rest(watch.as_ref(), deadline);
+        }
+        let cut = shared.open.cut_all();
+        if cut > 0 {
+            let after = shared.app.server_config().stop_timeout.as_millis();
+            warn!(shared.app.logs().server, "keratine: stop_timeout ran out after {} ms, and cut the connections still open: {}", after, cut);
+        }
+        shared.quitting.store(true, Ordering::SeqCst);
+        shared.quit.raise();
+        while threads.iter().any(|thread| !thread.is_finished()) && Instant::now() < deadline {
+            rest(watch.as_ref(), deadline);
+        }
+        // A thread still in a handler is let go, and ends with the process.
+        for thread in threads {
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
+        }
         // HTTP/2 requests that no worker began are refused, so that their clients may send them again.
         let jobs: Vec<Job> = shared.jobs.lock().unwrap().0.drain(..).collect();
         let conns = mem::take(&mut *shared.h2s.lock().unwrap());
         h2::finish(jobs, &conns);
+        Stopped { took: started.elapsed(), cut, signal: None }
+    }
+}
+
+/// Waits a little, up to `deadline`, for the requests in hand; a second signal meanwhile ends the process.
+fn rest(watch: Option<&shutdown::Watch>, deadline: Instant) {
+    let wait = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(STOP_LOOK_MILLIS));
+    match watch {
+        Some(watch) => watch.wait(wait),
+        None => thread::sleep(wait),
     }
 }
 
 // ---- The poller
 
-fn poll_loop(shared: &Shared) {
+fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
     let config = shared.app.server_config();
+    let mut listeners = listeners;
     let mut tokens = Vec::new();
     let mut resume_accepting: Option<Instant> = None;
     let mut last_sweep = Instant::now();
-    while !shared.stopping.load(Ordering::SeqCst) {
+    let mut has_begun_stopping = false;
+    while !shared.quitting.load(Ordering::SeqCst) {
+        if !has_begun_stopping && shared.stopping.load(Ordering::SeqCst) {
+            has_begun_stopping = true;
+            // The ports close, so a new connection is refused, and the signal stops waking this thread.
+            listeners = Vec::new();
+            let _ = shared.accepting.change(shared.stop.fd(), Interest::Paused, STOP);
+            begin_stopping(shared);
+        }
         let now = Instant::now();
         let mut wait = Duration::from_millis(LONGEST_WAIT_MILLIS);
         if let Some(earliest) = shared.parked.lock().unwrap().earliest {
@@ -329,19 +518,19 @@ fn poll_loop(shared: &Shared) {
             continue;
         }
         let mut has_failed = false;
-        for index in 0..shared.listeners.len() {
-            if tokens.contains(&listener_token(index)) && !accept_some(shared, config, index) {
+        for (index, listening) in listeners.iter().enumerate() {
+            if tokens.contains(&listener_token(index)) && !accept_some(shared, config, listening) {
                 has_failed = true;
             }
         }
         if has_failed {
-            listen_all(shared, Interest::Paused);
+            listen_all(shared, &listeners, Interest::Paused);
             resume_accepting = Some(Instant::now() + Duration::from_millis(ACCEPT_PAUSE_MILLIS));
         }
         let now = Instant::now();
         if resume_accepting.is_some_and(|resume| resume <= now) {
             resume_accepting = None;
-            listen_all(shared, Interest::Always);
+            listen_all(shared, &listeners, Interest::Always);
         }
         let due = shared.parked.lock().unwrap().earliest.is_some_and(|earliest| earliest <= now);
         if due {
@@ -359,10 +548,7 @@ fn poll_loop(shared: &Shared) {
             }
         }
     }
-    // HTTP/2 connections say GOAWAY, and those with requests in hand stay open for their answers.
-    let conns = shared.h2s.lock().unwrap().clone();
-    h2::go_away_all(&conns);
-    // Closing: the parked connections are dropped, which closes them.
+    // Quitting: the parked connections are dropped, which closes them; `stop` closes the HTTP/2 ones.
     let waiting = {
         let mut parked = shared.parked.lock().unwrap();
         parked.free.clear();
@@ -372,17 +558,43 @@ fn poll_loop(shared: &Shared) {
     drop(waiting);
 }
 
+/// When the server begins to stop: the HTTP/1.1 connections that wait for a request are closed, those whose request
+/// has begun to arrive with it, since none was handled, and the HTTP/2 connections say GOAWAY; a body that is
+/// arriving, and the streams that a connection has, go on.
+fn begin_stopping(shared: &Shared) {
+    let mut idle = Vec::new();
+    {
+        let mut parked = shared.parked.lock().unwrap();
+        let mut freed = Vec::new();
+        for (index, slot) in parked.slots.iter_mut().enumerate() {
+            let Some(Waiting::Http1(conn)) = slot.conn.as_ref() else { continue };
+            if matches!(conn.phase, Phase::Head) {
+                if let Some(Waiting::Http1(conn)) = slot.conn.take() {
+                    idle.push(conn);
+                    freed.push(index);
+                }
+            }
+        }
+        parked.free.extend(freed);
+    }
+    // Without a word but close_notify, as an idle connection is closed.
+    for mut conn in idle {
+        conn.link.close();
+    }
+    let conns = shared.h2s.lock().unwrap().clone();
+    h2::go_away_all(shared, &conns);
+}
+
 /// Watches every listener for `interest`: when accept fails, they rest together.
-fn listen_all(shared: &Shared, interest: Interest) {
-    for (index, listening) in shared.listeners.iter().enumerate() {
+fn listen_all(shared: &Shared, listeners: &[Listening], interest: Interest) {
+    for (index, listening) in listeners.iter().enumerate() {
         let _ = shared.accepting.change(listening.listener.as_raw_fd(), interest, listener_token(index));
     }
 }
 
 /// Accepts the connections that are waiting at one listener, up to a turn's worth; `false` if accept failed and
 /// should rest.
-fn accept_some(shared: &Shared, config: &ServerConfig, index: usize) -> bool {
-    let Some(listening) = shared.listeners.get(index) else { return true };
+fn accept_some(shared: &Shared, config: &ServerConfig, listening: &Listening) -> bool {
     for _ in 0..ACCEPTS_PER_TURN {
         match listening.listener.accept() {
             Ok((stream, peer)) => {
@@ -407,8 +619,9 @@ fn accept_some(shared: &Shared, config: &ServerConfig, index: usize) -> bool {
                 // Over TLS, HTTP/2 is chosen by ALPN, never by the first bytes (RFC 9113, 3.2 and 3.3).
                 let opening = if config.http2 && secure.is_none() { Some(Vec::new()) } else { None };
                 let awaits_handshake = secure.is_some();
+                let tracked = Open::track(&shared.open, stream.as_raw_fd());
                 let link = Link::new(stream, secure);
-                let conn = Conn { link, peer, inbox: Inbox::new(), phase: Phase::Head, deadline, started, is_watched: false, opening, awaits_handshake };
+                let conn = Conn { tracked, link, peer, inbox: Inbox::new(), phase: Phase::Head, deadline, started, is_watched: false, opening, awaits_handshake };
                 park(shared, conn);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
@@ -432,18 +645,34 @@ pub(crate) fn park_h2(shared: &Shared, conn: Arc<H2Conn>) {
     park_waiting(shared, Waiting::Http2(conn));
 }
 
-fn park_waiting(shared: &Shared, mut waiting: Waiting) {
+fn park_waiting(shared: &Shared, waiting: Waiting) {
+    if let Some(refused) = park_or_refuse(shared, waiting) {
+        match refused {
+            Waiting::Http1(mut conn) => conn.link.close(),
+            Waiting::Http2(conn) => conn.close(),
+        }
+    }
+}
+
+/// Parks a connection, or gives it back to be closed: once the server quits, any connection, since the poller has
+/// emptied the table, and once it stops, an HTTP/1.1 one that waits for a request, as the poller closed those it had.
+fn park_or_refuse(shared: &Shared, mut waiting: Waiting) -> Option<Waiting> {
     let mut parked = shared.parked.lock().unwrap();
-    // Under the lock, so that a connection parked after the poller has emptied the table is closed instead. An
-    // HTTP/2 connection is closed by `stop`, which has the list of them.
-    if shared.stopping.load(Ordering::SeqCst) {
-        return;
+    // Under the lock, so that the poller's look at the table, which takes it too, and this can't miss each other.
+    if shared.quitting.load(Ordering::SeqCst) {
+        return Some(waiting);
+    }
+    if let Waiting::Http1(conn) = &waiting {
+        if matches!(conn.phase, Phase::Head) && shared.stopping.load(Ordering::SeqCst) {
+            return Some(waiting);
+        }
     }
     let (fd, interest, is_watched) = match &waiting {
         Waiting::Http1(conn) => (conn.link.stream.as_raw_fd(), Interest::Once, conn.is_watched),
         Waiting::Http2(conn) => match conn.interest() {
             Some((interest, is_watched)) => (conn.fd(), interest, is_watched),
-            None => return,
+            // It has closed.
+            None => return None,
         },
     };
     let index = match parked.free.pop() {
@@ -458,17 +687,14 @@ fn park_waiting(shared: &Shared, mut waiting: Waiting) {
             slot.generation = slot.generation.wrapping_add(1);
             slot.generation
         }
-        None => return,
+        None => return Some(waiting),
     };
     let token = (u64::from(generation) << 32) | index as u64;
     // The event is armed with the lock held, so no worker can take the connection before it is in its slot.
     let armed = if is_watched { shared.waiting.change(fd, interest, token) } else { shared.waiting.add(fd, interest, token) };
     if armed.is_err() {
         parked.free.push(index);
-        if let Waiting::Http2(conn) = &waiting {
-            conn.close();
-        }
-        return;
+        return Some(waiting);
     }
     let deadline = match &mut waiting {
         Waiting::Http1(conn) => {
@@ -489,6 +715,7 @@ fn park_waiting(shared: &Shared, mut waiting: Waiting) {
             None => deadline,
         });
     }
+    None
 }
 
 /// Takes the connection that `token` names out of the table, if it is still there.
@@ -646,7 +873,7 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
 /// Hands a connection that opened with HTTP/2's preface to `h2.rs`, with every byte it has read.
 fn begin_h2(shared: &Shared, mut conn: Conn) {
     let read = conn.inbox.take(conn.inbox.len()).unwrap_or_default();
-    let (h2_conn, events) = H2Conn::start(conn.link, conn.peer, conn.is_watched, &read, shared.app.server_config());
+    let (h2_conn, events) = H2Conn::start(conn.tracked, conn.link, conn.peer, conn.is_watched, &read, shared.app.server_config());
     shared.h2s.lock().unwrap().push(h2_conn.clone());
     h2::begin(shared, h2_conn, events);
 }
@@ -656,15 +883,16 @@ fn begin_h2(shared: &Shared, mut conn: Conn) {
 fn work(shared: &Shared) {
     let config = shared.app.server_config();
     let mut tokens = Vec::new();
-    while !shared.stopping.load(Ordering::SeqCst) {
-        // The stop signal wakes every worker, so the timeout only guards against a lost wakeup.
+    // Workers go on while the server stops, for the requests in hand, until it quits.
+    while !shared.quitting.load(Ordering::SeqCst) {
+        // The quit signal wakes every worker, so the timeout only guards against a lost wakeup.
         if let Err(error) = shared.waiting.wait(&mut tokens, Duration::from_secs(10), true) {
             error!(shared.app.logs().server, "keratine: epoll_wait failed: {}", error);
             thread::sleep(Duration::from_millis(50));
             continue;
         }
         for &token in &tokens {
-            if token == STOP {
+            if token == QUIT {
                 return;
             }
             if token == JOBS {
@@ -689,7 +917,6 @@ fn serve(shared: &Shared, mut conn: Conn, mut head: Head, mut body: Vec<u8>) {
     // Past the first request, the preface is an HTTP/1.1 request like any other.
     conn.opening = None;
     loop {
-        let keep_alive = head.keep_alive && !shared.stopping.load(Ordering::SeqCst);
         let mut request = Request::new(head.method, &head.target).with_body(body);
         for (name, value) in &head.headers {
             request.headers_mut().add(name, value);
@@ -697,6 +924,8 @@ fn serve(shared: &Shared, mut conn: Conn, mut head: Head, mut body: Vec<u8>) {
         request.set_remote_addr(conn.peer.to_string());
         request.set_secure(conn.link.is_secure());
         let response = shared.app.handle(request);
+        // Read after the handler, so that a server that began to stop meanwhile says so in this response.
+        let keep_alive = head.keep_alive && !shared.stopping.load(Ordering::SeqCst);
         let head_only = head.method == Method::Head;
         if write_response(&mut conn.link, response, head_only, keep_alive, head.is_http10, true).is_err() || !keep_alive {
             conn.link.close();

@@ -23,15 +23,21 @@
 //! It logs to standard error and to a file that rolls each day and at 10 MiB, keeping 30 archives.
 //! With tracing on, records also go to the collector's `/v1/logs`, each with the trace of the request it was made in,
 //! and the file's lines show that trace's id.
+//!
+//! SIGTERM, which `docker stop`, Cloud Run and Kubernetes send, or Ctrl-C stops it gracefully: the ports close, the
+//! requests in hand finish within 5 seconds, the traces and logs that wait are sent, and it exits 0. A second signal
+//! ends it at once.
 
 mod repository;
 mod routes;
 mod templates;
 mod todo;
 
+use std::time::Duration;
+
 use kera_log::{error, info, Console, Logger, Pattern, RollingFile};
 use kera_otlp::Endpoint;
-use keratine::{Listen, ServerConfig};
+use keratine::{Listen, ServerConfig, Shutdown};
 use keratine_db::{scheme_of, Database, DbError, Drivers, PoolConfig};
 use keratine_libsql::LibsqlDriver;
 use keratine_mysql::MySqlDriver;
@@ -41,6 +47,11 @@ use keratine_sqlite::SqliteDriver;
 use keratine_tls::Tls;
 
 use repository::TodoRepository;
+
+/// How long, in milliseconds, each of the traces and the log records that wait may take to reach the collector once
+/// the server has stopped: with `stop_timeout`'s 5 seconds, the program ends within the 10 that Cloud Run gives it
+/// after SIGTERM. Milliseconds, since a `Duration` constant would need `const_eval`.
+const FLUSH_MILLIS: u64 = 1000;
 
 struct Settings {
     port: u16,
@@ -140,6 +151,14 @@ fn build_logger(settings: &Settings, otel: Option<&Otel>) -> Result<Logger, Stri
 }
 
 fn main() {
+    // First, before anything starts a thread: from here on SIGTERM and SIGINT wait for `stop_on`, below.
+    let shutdown = match Shutdown::subscribe() {
+        Ok(shutdown) => shutdown,
+        Err(error) => {
+            eprintln!("cannot take signals: {}", error);
+            std::process::exit(2);
+        }
+    };
     let settings = match read_settings() {
         Ok(settings) => settings,
         Err(message) => {
@@ -193,19 +212,28 @@ fn main() {
             std::process::exit(1);
         }
     };
-    match app.serve(listens) {
-        Ok(server) => {
-            info!(log, "Todo: http://localhost:{}", server.port());
-            if let Some(secure) = server.addresses().get(1) {
-                info!(log, "Todo: https://localhost:{}", secure.port());
-            }
-            server.join();
-        }
+    let server = match app.serve(listens) {
+        Ok(server) => server,
         Err(error) => {
             error!(log, "cannot listen on port {}: {}", settings.port, error);
             std::process::exit(1);
         }
+    };
+    info!(log, "Todo: http://localhost:{}", server.port());
+    if let Some(secure) = server.addresses().get(1) {
+        info!(log, "Todo: https://localhost:{}", secure.port());
     }
+    // Serves until SIGTERM or SIGINT, then stops within `stop_timeout`.
+    let stopped = server.stop_on(shutdown);
+    info!(log, "Todo stopped in {} ms", stopped.took.as_millis());
+    // Then what waits to be sent: the traces, metrics and log records for the collector, and the logs.
+    if let Some(otel) = &otel {
+        if !otel.flush(Duration::from_millis(FLUSH_MILLIS)) {
+            eprintln!("some traces or log records didn't reach the collector");
+        }
+    }
+    // kera-log writes each record before the call that made it returns, so no log waits yet; a logger that writes from a
+    // thread of its own (#58) is flushed here, after the collector's appender has had its last record.
 }
 
 #[cfg(test)]

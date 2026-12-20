@@ -9,6 +9,9 @@
 //! app.start(8080)?.join();
 //! ```
 //!
+//! A program that runs under a container's runtime, Kubernetes or systemd stops on SIGTERM instead of `join`ing:
+//! `Shutdown::subscribe()` first in `main`, then `server.stop_on(shutdown)`.
+//!
 //! A panic in Rattle aborts the whole process, since nothing unwinds. So every method that can fail on a request's
 //! input returns a `Result` instead of panicking, and a handler passes failures on with `?`.
 
@@ -30,6 +33,7 @@ mod response;
 mod router;
 mod secure;
 mod server;
+mod shutdown;
 mod status;
 mod url;
 /// The bytes of HTTP/1.1 with no IO, framed with proved contracts; `keratine-client` reads responses with it.
@@ -44,7 +48,8 @@ pub use observe::{Outcome, Refused, RequestObserver};
 pub use request::Request;
 pub use response::{Cookie, Response, SameSite};
 pub use secure::{Secure, SecureConnection};
-pub use server::{Listen, Server, ServerConfig};
+pub use server::{Listen, Server, ServerConfig, Stopped};
+pub use shutdown::Shutdown;
 pub use status::Status;
 pub use percent::{percent_decode, percent_encode};
 pub use url::parse_query;

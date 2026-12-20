@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# A server that stops on SIGTERM and SIGINT, with `stop_timeout` from its argument, for the test below.
+rattle_binary(
+    name = "serve",
+    root = "main.rs",
+    srcs = ["main.rs"],
+    deps = [
+        "//keratine-core:keratine",
+        "@rattle//library/std",
+    ],
+)
+
+# Signals go to a child process, never to the test runner.
+sh_test(
+    name = "stop_test",
+    size = "small",
+    srcs = ["stop_test.sh"],
+    args = ["$(rootpath :serve)"],
+    data = [":serve"],
+)

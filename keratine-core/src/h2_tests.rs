@@ -397,3 +397,46 @@ fn a_flood_of_pings_is_bounded() {
     assert_eq!(client.goaway(), Some(ErrorCode::ENHANCE_YOUR_CALM.0));
     server.stop();
 }
+
+#[test]
+fn a_response_that_waits_for_windows_goes_on_while_the_server_stops() {
+    // 200,000 bytes against the client's first window of 65,535: the rest waits for WINDOW_UPDATE.
+    let server = h2_app(quick());
+    let mut client = H2Client::connect(server.port(), &[]);
+    client.get(1, "/large");
+    thread::sleep(Duration::from_millis(200));
+    let stopping = thread::spawn(move || server.stop());
+    thread::sleep(Duration::from_millis(100));
+    // The client gives the windows back only now, and the whole body comes, then GOAWAY.
+    let (answers, goaway) = client.answers(&[1]);
+    let stopped = stopping.join().unwrap();
+    assert_eq!((answers[0].status.as_str(), answers[0].body.len(), answers[0].ended), ("200", 200_000, true));
+    assert_eq!(goaway, Some(ErrorCode::NO_ERROR.0));
+    assert_eq!(stopped.cut, 0);
+}
+
+#[test]
+fn a_response_that_waits_for_windows_is_cut_at_the_deadline() {
+    let server = h2_app(ServerConfig { stop_timeout: Duration::from_millis(300), ..quick() });
+    let mut client = H2Client::connect(server.port(), &[]);
+    client.get(1, "/large");
+    thread::sleep(Duration::from_millis(200));
+    let stopped = server.stop();
+    assert_eq!(stopped.cut, 1);
+    assert!(stopped.took >= Duration::from_millis(300) && stopped.took < Duration::from_secs(1), "took {:?}", stopped.took);
+    // What came is the first window's worth and no end, then GOAWAY and the close.
+    let mut body = 0;
+    let mut ended = false;
+    let mut goaway = None;
+    while let Some((header, payload)) = client.frame() {
+        match header.kind {
+            frame::DATA => {
+                body += payload.len();
+                ended |= header.flags & frame::END_STREAM != 0;
+            }
+            frame::GOAWAY => goaway = Some(frame::goaway(&payload).unwrap().code),
+            _ => {}
+        }
+    }
+    assert_eq!((body, ended, goaway), (65_535, false, Some(ErrorCode::NO_ERROR.0)));
+}

@@ -279,7 +279,7 @@ use keratine::ServerConfig;
 app.config(ServerConfig { workers: 8, max_body_bytes: 1 << 20, ..ServerConfig::default() });
 let server = app.start(8080)?;            // every interface; start_at("127.0.0.1:8080") for one
 println!("http://localhost:{}", server.port());
-server.join();                            // waits for it; server.stop() ends it instead
+server.join();                            // waits for it; server.stop() ends it instead, and stop_on on a signal
 ```
 
 | Field | Default | What it bounds |
@@ -293,14 +293,33 @@ server.join();                            // waits for it; server.stop() ends it
 | `idle_timeout` | 10 s | A kept-alive connection waiting for its next request |
 | `http2` | `false` | Also serve HTTP/2 with prior knowledge on a cleartext port (a client that opens with the preface), as a proxy or a gRPC client without TLS speaks. A TLS port offers HTTP/2 by ALPN whatever this says |
 | `max_concurrent_streams` | 100 | Streams open at once on one HTTP/2 connection, counting those being handled |
+| `stop_timeout` | 5 s | How long `stop` and `stop_on` let the requests in hand finish before they cut what is left |
 
 - Port 0 picks a free port, which `server.port()` tells; a test that needs a real socket uses it.
-- `stop` stops accepting, closes idle connections, lets requests in flight finish, and waits for the threads; HTTP/2 connections get GOAWAY, and their requests that no worker began are refused with `REFUSED_STREAM`.
+- `stop` stops the server within `stop_timeout`; see [Stopping](#stopping).
 - With `http2` on, a connection that opens with HTTP/2's preface (`curl --http2-prior-knowledge`) is served over HTTP/2, and others over HTTP/1.1 as before. Handlers, filters and observers see the same `Request`: `:authority` arrives as `Host`, split `cookie` fields as one. A malformed HTTP/2 head is reset with `PROTOCOL_ERROR`; what HTTP/1.1 answers with 400, 408, 413 or 501 is answered alike.
 - HTTPS comes from `keratine-tls` (`@keratine//keratine-tls:keratine_tls`), a crate beside core, with a P-256 certificate and its chain in PEM; see [HTTPS](#https).
 - A handler blocks its worker, so `workers` is also the most handlers running at once. A handler that waits on a slow service holds one for that long.
 - The parser refuses what two HTTP implementations could read two ways: `Content-Length` with `Transfer-Encoding`, conflicting lengths, whitespace before a header's colon, folded lines, and HTTP/1.1 without `Host`. Those get a 400 before any filter runs.
 - `app.log_requests()` logs each request's method, path, status and time at `INFO` to `keratine.requests`, and `app.logger(logger)` says where Keratine's own messages go; see [observability-and-pages.md](observability-and-pages.md).
+
+## Stopping
+
+```rust
+use keratine::Shutdown;
+
+let shutdown = Shutdown::subscribe()?;    // first in main, before anything starts a thread
+// ... the logger, tracing, the database, the app
+let server = app.start(8080)?;
+let stopped = server.stop_on(shutdown);   // waits for SIGTERM or SIGINT, then stops
+// stopped.took, stopped.cut, stopped.signal; flush the traces and the logs, then return
+```
+
+- `Shutdown::subscribe()` takes SIGTERM and SIGINT, and fails once any thread has started (`Otel::start`, a database pool, a `thread::spawn`), since every thread has to block them and a thread blocks only what its parent blocked when it started. A signal that comes before `stop_on` waits for it, so one sent during startup stops the server as soon as it has started.
+- `stop_on(shutdown)` waits for one, logs `keratine: SIGTERM came; stopping within 5000 ms` to `keratine.server`, and stops as `stop()` does. A second signal while it stops ends the process at once with status 128 + the signal's number (143 for SIGTERM), skipping the flush.
+- Stopping closes the ports at once, so a new connection is refused, and closes the connections that wait for a request or are halfway through a head. A request whose head has come, its body still arriving included, is served, with `Connection: close`. An HTTP/2 connection sends GOAWAY naming the last stream it answers, and answers its streams, a response that waits for the client's flow-control windows included; a request that no worker began is refused with `REFUSED_STREAM`, which the client may send again.
+- What is still open when `stop_timeout` (5 s) runs out is cut, both ways, with no close_notify over TLS, so its client sees a response end short or not at all; `stopped.cut` counts those. A handler still running then is left to the process's end, which follows when `main` returns.
+- An idle server stops within milliseconds. The 5 s leave room, under Cloud Run's 10 s, for the traces and logs that `main` flushes after: stop the server, then `otel.flush(Duration::from_secs(1))`, then the logs, then return.
 
 ## HTTPS
 

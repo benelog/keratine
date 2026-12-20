@@ -117,6 +117,25 @@ fn main() {
 `start` returns a `Server` once the port is bound, and `join` waits for it, which for most programs is forever.
 `unwrap()` is right here and only here: a port that cannot be bound is a failure at startup.
 
+A program that runs in a container, under Kubernetes or under systemd stops on SIGTERM instead of `join`ing:
+
+```rust
+use keratine::{App, Request, Response, Shutdown};
+
+fn main() {
+    let shutdown = Shutdown::subscribe().unwrap();   // first in main, before anything starts a thread
+    let mut app = App::new();
+    app.get("/hello/{name}", |req: &Request| Ok(Response::text(format!("Hello, {}", req.path_param("name")?))));
+    let server = app.start(8080).unwrap();
+    let stopped = server.stop_on(shutdown);          // waits for SIGTERM or SIGINT, then stops within stop_timeout
+    eprintln!("stopped in {} ms", stopped.took.as_millis());
+    // flush the traces (`otel.flush(timeout)`) and the logs here, then return: the program exits 0
+}
+```
+
+`Shutdown::subscribe` fails once any thread has started, such as `Otel::start`'s or a database pool's, so it is the first line of `main`.
+Without it, `docker stop` waits its 10 seconds and kills the program, as Cloud Run and Kubernetes do after their grace period, cutting every request in flight; [references/web.md](references/web.md#stopping) has what `stop_on` does.
+
 ## The core API at a glance
 
 ```rust
@@ -173,7 +192,7 @@ app.log_requests();
 app.start(8080)?.join();
 ```
 
-The crate of `keratine-core` is `keratine`: `App`, `Request`, `Response`, `HttpError`, `Status`, `Method`, `Headers`, `Cookie`, `SameSite`, `Server`, `ServerConfig`, `Listen`, `HandlerResult`, `RequestObserver`, and `Json`, `ToJson`, `FromJson`, `JsonError` passed on from `kera_json`.
+The crate of `keratine-core` is `keratine`: `App`, `Request`, `Response`, `HttpError`, `Status`, `Method`, `Headers`, `Cookie`, `SameSite`, `Server`, `ServerConfig`, `Listen`, `Shutdown`, `Stopped`, `HandlerResult`, `RequestObserver`, and `Json`, `ToJson`, `FromJson`, `JsonError` passed on from `kera_json`.
 [references/web.md](references/web.md) has every method.
 
 JSON is code that the type writes:

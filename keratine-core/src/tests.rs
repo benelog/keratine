@@ -366,6 +366,74 @@ fn a_slow_client_cannot_keep_a_worker() {
     server.stop();
 }
 
+/// `hello_app` with `/slow`, which takes `millis` to answer.
+fn slow_app(millis: u64, config: ServerConfig) -> Server {
+    let mut app = hello_app();
+    app.get("/slow", move |_: &Request| {
+        std::thread::sleep(Duration::from_millis(millis));
+        Ok(Response::text("slow"))
+    });
+    app.config(config);
+    app.start_at("127.0.0.1:0").unwrap()
+}
+
+#[test]
+fn stop_lets_a_request_in_hand_finish_and_refuses_new_connections() {
+    let server = slow_app(600, ServerConfig { workers: 2, ..ServerConfig::default() });
+    let port = server.port();
+    // A kept-alive connection that has had its answer and waits for its next request.
+    let mut idle = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    idle.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    idle.write_all(b"GET /hello/a HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let mut reply = [0u8; 512];
+    let count = idle.read(&mut reply).unwrap();
+    assert!(reply[..count].ends_with(b"Hello, a"), "{}", String::from_utf8_lossy(&reply[..count]));
+    // A request in hand, on a connection that asks to be kept alive.
+    let asking = std::thread::spawn(move || exchange(port, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n"));
+    std::thread::sleep(Duration::from_millis(200));
+
+    let stopping = std::thread::spawn(move || server.stop());
+    std::thread::sleep(Duration::from_millis(100));
+    // The port is closed while the request is still being handled, and the idle connection with it.
+    let refused = TcpStream::connect(("127.0.0.1", port));
+    assert!(refused.is_err(), "a new connection was taken while stopping");
+    assert!(matches!(idle.read(&mut reply), Ok(0)), "the idle connection stayed open");
+    // The request in hand gets its whole response, and the connection closes after it.
+    let answer = asking.join().unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200 OK\r\n") && answer.contains("Connection: close\r\n") && answer.ends_with("\r\n\r\nslow"), "{}", answer);
+    let stopped = stopping.join().unwrap();
+    assert_eq!(stopped.cut, 0);
+    assert!(stopped.took >= Duration::from_millis(200) && stopped.took < Duration::from_secs(2), "took {:?}", stopped.took);
+}
+
+#[test]
+fn stop_cuts_what_is_left_at_its_deadline() {
+    let server = slow_app(5000, ServerConfig { workers: 2, stop_timeout: Duration::from_millis(300), ..ServerConfig::default() });
+    let port = server.port();
+    let asking = std::thread::spawn(move || exchange(port, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n"));
+    std::thread::sleep(Duration::from_millis(200));
+    let stopped = server.stop();
+    assert_eq!(stopped.cut, 1);
+    assert!(stopped.took >= Duration::from_millis(300) && stopped.took < Duration::from_secs(1), "took {:?}", stopped.took);
+    // The client sees the connection end with no response.
+    assert_eq!(asking.join().unwrap(), "");
+}
+
+#[test]
+fn an_idle_server_stops_at_once() {
+    let server = slow_app(0, ServerConfig { workers: 4, ..ServerConfig::default() });
+    let port = server.port();
+    assert!(exchange(port, "GET /hello/a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").ends_with("Hello, a"));
+    // Connected and silent, or halfway through a head: neither has a request in hand.
+    let _silent = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut half = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    half.write_all(b"GET /hello/h HTTP/1.1\r\nHost: x\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let stopped = server.stop();
+    assert_eq!(stopped.cut, 0);
+    assert!(stopped.took < Duration::from_millis(500), "took {:?}", stopped.took);
+}
+
 /// How many descriptors this process may have open, as `ulimit -n` sets it.
 fn open_files_limit() -> u64 {
     const RLIMIT_NOFILE: u32 = 7;
@@ -439,6 +507,8 @@ fn waiting_clients_hold_no_worker() {
     let reply = String::from_utf8_lossy(&out).to_string();
     assert!(reply.ends_with("Hello, again"), "{}", reply);
 
+    // The clients go first: a body that is still arriving would hold `stop` until its `stop_timeout`.
+    drop(waiting);
     server.stop();
 }
 

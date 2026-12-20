@@ -259,6 +259,13 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **Under gVisor, `UdpSocket::recv` and `TcpStream::peek` can fail, and every lookup by name did.**
   They call `recvfrom` with five of its six arguments set, which Linux allows and gVisor doesn't: under `docker run --runtime=runsc`, `recv` failed with `Bad address (os error 14)` once the answer came, and `to_socket_addrs` with `failed to lookup address information: no name server answered` (#49).
   Whether `recv` fails depends on what the code before it left in `r9`, so a probe that works proves nothing; `recv_from` sets all six, and `notes/decisions/client.md` ("Names on Cloud Run's first generation (#49)") has the rest.
+- **A signal is read, not handled, and only if every thread blocks it.**
+  `std::signal::Signals::new` blocks the signals and gives a `signalfd`; a thread blocks what its parent blocked when it started, so it is called first in `main`, and it fails once any thread has started (#56).
+  Its descriptor goes into an `epoll` set like any other, which is how a program waits for a second signal and something else at once.
+- **Returning from `main` ends the threads still running,** as `exit_group` does.
+  A server whose worker slept 10 seconds in a handler exited about 530 ms after SIGTERM, once `stop` had let that worker go and `main` had returned (#56).
+- **A test that sends a signal runs the program as a child of a shell test.**
+  The library can't start a process, and SIGTERM to the test's own process ends the runner, so `keratine-core/stop:stop_test` is `rules_shell`'s `sh_test` with the `rattle_binary` in `data` and its `$(rootpath)` in `args`, and talks to it over bash's `/dev/tcp`, with no client to install.
 - **std's DNS steps can be called one at a time.**
   `std::net::dns::Resolver::of_system()` gives what `/etc/resolv.conf` says, and `std::net::dns::message::{Name, answer_to}` build a question and read an answer, so a probe of a few dozen lines in the dialect found the failing call above with no copy of std.
 - **A trait object from another crate, with `&mut self` methods, proved with no answer.**

@@ -35,6 +35,8 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   `keratine-otel` turns each request and each SQL statement into OpenTelemetry spans and sends them over OTLP/HTTP, so any collector, or [Spider Sense](https://spider-sense.benelog.net) on a developer's machine, shows what was slow and which request ran which queries.
 * **Compressed where no proxy does.**
   `app.after(keratine_gzip::filter)` sends text, JSON, JavaScript and SVG as gzip to a client that takes it, for a server that faces its clients with nothing in front that compresses, as on Cloud Run.
+* **Stops gracefully on SIGTERM.**
+  `server.stop_on(shutdown)` closes the ports when `docker stop`, Cloud Run, Kubernetes or systemd sends SIGTERM, lets the requests in hand finish within `stop_timeout` (5 seconds), and returns, so `main` can send what its tracer and its logger hold and exit 0; a second signal ends it at once.
 * **One executable, its static files inside.**
   Rattle has no `include_bytes!`, so `embedded_files` writes a package's `static/` into a crate at build time, and `keratine-static` serves it from memory with a type by extension, an `ETag` that the build computed, and a 304 for a client that has the file.
 * **Standalone pieces.**
@@ -176,6 +178,29 @@ fn main() {
 $ curl localhost:8080/hello/keratine
 Hello, keratine
 ```
+
+A program that runs in a container, under Kubernetes or under systemd stops on SIGTERM instead of `join`ing, and Ctrl-C stops it the same way:
+
+```rust
+use keratine::{App, Request, Response, Shutdown};
+
+fn main() {
+    // First, before anything starts a thread: every thread has to block the signals, and a thread blocks what its
+    // parent blocked when it started, so this fails once one has.
+    let shutdown = Shutdown::subscribe().unwrap();
+    let mut app = App::new();
+    app.get("/hello/{name}", |req: &Request| Ok(Response::text(format!("Hello, {}", req.path_param("name")?))));
+    let server = app.start(8080).unwrap();
+    // Waits for SIGTERM or SIGINT, closes the port, and lets the requests in hand finish within `stop_timeout`.
+    let stopped = server.stop_on(shutdown);
+    eprintln!("stopped in {} ms", stopped.took.as_millis());
+    // Here a program flushes its traces, as `otel.flush(timeout)`, and its logs, then returns, which exits 0.
+}
+```
+
+The server closes its ports and the connections that wait for a request at once, so an idle server exits within milliseconds, and a request whose head has come is served whole with `Connection: close`; over HTTP/2 a connection says GOAWAY and answers the streams it has.
+What is still open after `ServerConfig::stop_timeout` is cut, and `stopped.cut` counts it.
+`notes/decisions/server.md` ("Stopping on a signal, within a deadline (#56)") says why it is built so.
 
 ## A database
 
@@ -576,6 +601,9 @@ The crypto crates' constant time, and that their secrets are wiped, are not prov
   - `example-todo` with a certificate serves its API over HTTPS to `curl --cacert`, over HTTP/2 by ALPN and over HTTP/1.1 with `--http1.1`, and to `keratine-client` in its tests.
   - A client that stalls in the handshake is closed at `head_timeout` while others are served.
   - `keratine-tls/README.md` lists the run.
+- **Stopping on SIGTERM:**
+  - `docker stop` of a container running `example-todo` ends it with exit code 0 in about a quarter of a second, under runc, where it is PID 1, and under gVisor's runsc, where before it was killed with 137 and 143.
+  - A request in flight at the signal gets its whole response, and an idle HTTPS connection gets close_notify; "Stopping on a signal, within a deadline (#56)" in `notes/decisions/server.md` lists the runs.
 - **The HTTP client, `keratine-client`** (`bazel run //keratine-client:live_check`):
   - It fetches `http://example.com/` and `https://www.google.com/`, and pages framed by `Content-Length` over both, each twice, the second time over the connection that the first one kept.
   - `https://www.google.com/`, `https://github.com/` and `https://example.com/` choose HTTP/2, and four fetches at once from four threads share the origin's one connection.
