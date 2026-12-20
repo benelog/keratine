@@ -155,6 +155,7 @@ When the user wants "no C" or "fully proved", that is the answer: leave `keratin
 
 ```sh
 bazel build //:app            # compiles and proves
+bazel build --config=release //:app   # the same at O3, the build to deploy
 bazel run //:app              # serves
 bazel run //:app -- --port 9090     # what follows -- goes to the program
 bazel test //...              # every rattle_test
@@ -162,6 +163,7 @@ bazel test //...              # every rattle_test
 
 - The first build in a project proves Rattle's standard library in the project's own output base, about a quarter of an hour on 8 cores. Later builds reuse it.
 - Do not start a build while files are still being written: a `mod` whose file does not exist yet fails the build.
+- Deploy the release build, `bazel build --config=release //:app`, not the dev build that `bazel build` makes. It needs `o3 = select({"@keratine//:release_build": True, "//conditions:default": False})` on the `rattle_binary` and `build:release --@keratine//:release` in `.bazelrc`. Only the program's last step is compiled again, at O3, so the crates and their proofs are shared with the dev build, and `bazel test` stays on the dev build. `example-todo`'s server took a quarter to a third less processor time of its own for each request at O3 than in a dev build.
 - The executable is `bazel-bin/app`, an x86-64 Linux binary. Rattle's library cannot start a process, and there is no cross-compilation, so the machine that runs it is x86-64 Linux with AVX2 too.
 - The server listens on plain HTTP, and on HTTPS with `keratine-tls` (see [web.md](web.md#https)). In production a proxy in front may still terminate TLS, for what `keratine-tls` leaves out such as reloading certificates and ACME, and buffers large uploads. Where the one in front doesn't compress, as Cloud Run's doesn't, `app.after(keratine_gzip::filter)` does (see [web.md](web.md#compression)).
 - Arguments and the environment are read with `std::env::args()` and `std::env::var(...)`, as `example-todo` does for `--port`, `--db` and `DATABASE_URL`.

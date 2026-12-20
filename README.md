@@ -144,6 +144,27 @@ rattle_binary(
 With `src/main.rs` as in the next section, `bazel run //:app` builds the program, proves it, and serves.
 The first build proves Rattle's standard library and the crates it uses, which took a quarter of an hour on 8 cores; later builds reuse that.
 
+That is a dev build, for trying a change.
+The build to deploy is a release build, with every optimization, which a program asks for by selecting `o3` on Keratine's flag, and `.bazelrc` names:
+
+```starlark
+rattle_binary(
+    name = "app",
+    o3 = select({
+        "@keratine//:release_build": True,
+        "//conditions:default": False,
+    }),
+    deps = [...],
+)
+```
+
+```
+build:release --@keratine//:release
+```
+
+`bazel build --config=release //:app` then builds it at O3, and only the program's last step changes, so the crates below it and their proofs are shared with the dev build, and tests stay on the dev build.
+`example-todo` does the same; at O3 its server took a quarter to a third less processor time of its own for each request, and answered up to a quarter more requests ("Release and dev builds of the server (#57)" in `notes/load.md`).
+
 | To use | Add to `deps` |
 |---|---|
 | The web framework | `@keratine//keratine-core:keratine` |
@@ -535,6 +556,7 @@ common --override_module=rattle=/path/to/rattle/rattle
 ```sh
 bazel test //...                          # build, prove and test
 bazel run //example-todo:todo             # the example, on http://localhost:8080
+bazel run --config=release //example-todo:todo   # the same, built at O3, as it would be deployed
 bazel run //example-todo:todo -- --db postgres://user:password@127.0.0.1:5432/todo   # the same, on PostgreSQL
 bazel run //example-todo:todo -- --db http://127.0.0.1:8099                          # the same, on a libSQL server
 ```

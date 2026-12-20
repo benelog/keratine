@@ -20,10 +20,16 @@ embedded_files(
 # With --cert and --key it serves HTTPS too, through keratine-tls, on --https-port (8443).
 # SQLite is C, so the program names the C library in cc_deps, and its verdict assumes the contracts of
 # keratine_sqlite's foreign functions.
+# `bazel build --config=release //example-todo:todo` builds it at O3, which is the build to deploy; its tests stay on the
+# dev build.
 rattle_binary(
     name = "todo",
     srcs = [":todo_src"],
     root = "todo_src/main.rs",
+    o3 = select({
+        "//:release_build": True,
+        "//conditions:default": False,
+    }),
     cc_deps = ["//keratine-sqlite:sqlite_shim"],
     axioms = ["keratine_sqlite"],
     foreign_stack = 1048576,

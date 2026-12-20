@@ -122,6 +122,7 @@ bazel test //...              # every rattle_test, each #[test] in its own proce
 
 - The first build in a project proves Rattle's standard library in the project's own output base, about a quarter of an hour on 8 cores. Later builds reuse it.
 - Do not start a build while files are still being written: a `mod` whose file does not exist yet fails the build.
+- `bazel build` makes a dev build. A program that ships is built at O3 with `o3 = True` on its `rattle_binary`, or with `o3 = select({"@keratine//:release_build": True, "//conditions:default": False})` and `build:release --@keratine//:release` in `.bazelrc`, so that `bazel build --config=release //:mytool` builds it at O3 and other builds stay dev builds.
 - The executable is `bazel-bin/mytool`, an x86-64 Linux binary, and the machine that runs it needs AVX2 too.
 - `#[test] fn name()` passes if it returns, and may return a `Result`. A test that panics fails alone, so `unwrap()` is fine in tests.
 - Tests are proved with their crate: one with undefined behaviour fails the build, not the run.

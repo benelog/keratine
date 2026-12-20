@@ -222,6 +222,9 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **A comment doesn't make a crate's proof cold again.**
   To time the cold build of a set of crates (#39), a comment appended to each root and a build with `--disk_cache=` still found 23 of 94 actions in the output base's action cache, which a comment had left with the same inputs; appending `#[allow(dead_code)] fn measure_three() -> u32 { 3 }` instead ran all 94.
   The first such build may also check the theorems of `core` and `std` again, about 18 minutes of action time, even after builds that took them from the disk cache, so time a second run, or count only the crates' own actions in `bazel info output_base`'s `command.profile.gz`.
+- **`o3` can select on a Starlark flag, and then only the verdict is built again.**
+  `o3 = select({"//:release_build": True, "//conditions:default": False})` on `example-todo`'s binary, with `bool_flag` `//:release` and `build:release --//:release` (#57), built at O3 after a dev build in 17.5 s, 4 actions run and 514 from the action cache, in the same `bazel-out/k8-fastbuild`; `-c opt` would rename that directory and prove every crate again.
+  The `rattle_binary` macro takes a `select` for `o3`, and `rattle_test`'s harness doesn't take `o3`, so tests stay on the dev build.
 
 ### A `.rt` module in a `.rs` crate
 
@@ -271,6 +274,13 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **Where `perf` isn't allowed, a lock's contention is counted with `try_lock`.**
   To find what 64 workers shared (#59), on a machine whose `perf_event_paranoid` is 4, a scratch build took the table's `Mutex` with `try_lock` first, counted its failures and then called `lock`, timed how long the guard lived in a wrapper whose `Drop` adds `Instant::elapsed` to an `AtomicU64`, and timed each `epoll_wait`; `/proc/PID/task/*/status` summed over the threads gave the voluntary context switches.
   `Mutex::try_lock` returns a `Result` in the dialect, as in Rust, and std's lock spins, then yields, then queues (`os/src/lock.rt` in the library), so one held across a system call was held 0.77 µs on average with 32 workers on 8 cores and 1.87 µs with 64.
+- **Rattle's tracer profiles without `perf`.**
+  `bazel build @rattle//tools/tracer` from another module builds it, and `tracer instrument PROGRAM COPY /dev/shm/NAME-trace LIST` copies an executable with a zone on each function that the list names (`zone keratine::server::*`), whatever it was built with; the copy ran an O3 server at about nine tenths of its rate, and `tracer report` gave each function's calls, own and total time, and the system calls and contended locks (#57).
+  The trace's path has to end in `trace` (`the trace's path has to end with "trace"`), what O3 inlined has no zone (`note: no function is left for keratine::server::take_job`), and a 6-second run of 1.3 million requests wrote 1.5 GB to `/dev/shm`.
+- **`perf` resolves Rattle's functions, but only LBR gives their callers.**
+  With `perf_event_paranoid` at 1, `perf record -g` gave garbage callers, since Rattle's code keeps no frame pointer, and `--call-graph dwarf` gave none past the sampled function, but `--call-graph lbr` on an Intel processor gave whole user-space chains, a system call's samples charged to its caller (#57).
+- **`eprintln!` panics when standard error can't be written, as in Rust.**
+  With `2>/dev/full`, `example-todo` stopped cleanly and then died with `SIGILL`, exit status 132, from an `eprintln!` after the server had stopped (#74); a message that may meet a full disk goes through `writeln!(std::io::stderr(), …)` with its error ignored.
 - **std's DNS steps can be called one at a time.**
   `std::net::dns::Resolver::of_system()` gives what `/etc/resolv.conf` says, and `std::net::dns::message::{Name, answer_to}` build a question and read an answer, so a probe of a few dozen lines in the dialect found the failing call above with no copy of std.
 - **A trait object from another crate, with `&mut self` methods, proved with no answer.**

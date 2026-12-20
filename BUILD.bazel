@@ -1,0 +1,16 @@
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
+
+# A release build: `--config=release`, which `.bazelrc` defines as `--//:release`, compiles the programs whose `o3`
+# selects on `:release_build` with every optimization. Their tests and every other program keep the dev build.
+# A program in another module selects on `@keratine//:release_build` and defines the config in its own `.bazelrc`.
+bool_flag(
+    name = "release",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "release_build",
+    flag_values = {":release": "true"},
+    visibility = ["//visibility:public"],
+)

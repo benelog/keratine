@@ -1,9 +1,11 @@
 //! A load test for the server: GETs of one path, first over HTTP/1.1 with `CONNECTIONS` kept-alive connections,
 //! each sending its requests one after another, then over HTTP/2 with prior knowledge on as many connections, each
 //! with `STREAMS` requests open at once. Each connection is a thread; every response has to be a 200.
+//! With a `BODY`, each request is a POST of it as JSON instead, and has to be answered with a 200 or a 201.
 //!
 //! ```sh
 //! bazel run //keratine-core/bench:load -- 127.0.0.1:8080 /health 10 50 10
+//! bazel run //keratine-core/bench:load -- 127.0.0.1:8080 /api/todos 10 50 1 '{"title":"load"}'
 //! ```
 
 use std::io::{Read, Write};
@@ -22,7 +24,7 @@ struct Tally {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("usage: load HOST:PORT PATH [SECONDS] [CONNECTIONS] [STREAMS]");
+        eprintln!("usage: load HOST:PORT PATH [SECONDS] [CONNECTIONS] [STREAMS] [BODY]");
         std::process::exit(2);
     }
     let address = args[1].clone();
@@ -30,17 +32,21 @@ fn main() {
     let seconds: u64 = args.get(3).and_then(|value| value.parse().ok()).unwrap_or(10);
     let connections: usize = args.get(4).and_then(|value| value.parse().ok()).unwrap_or(50);
     let streams: usize = args.get(5).and_then(|value| value.parse().ok()).unwrap_or(10);
+    let body: Option<String> = args.get(6).cloned();
     let length = Duration::from_secs(seconds);
-    report("HTTP/1.1", &run(connections, length, &address, &path, 0), length);
-    report(&format!("HTTP/2 x{}", streams), &run(connections, length, &address, &path, streams), length);
+    report("HTTP/1.1", &run(connections, length, &address, &path, &body, 0), length);
+    report(&format!("HTTP/2 x{}", streams), &run(connections, length, &address, &path, &body, streams), length);
 }
 
-fn run(connections: usize, length: Duration, address: &str, path: &str, streams: usize) -> Tally {
+fn run(connections: usize, length: Duration, address: &str, path: &str, body: &Option<String>, streams: usize) -> Tally {
     let mut threads = Vec::new();
     for _ in 0..connections {
         let address = address.to_string();
         let path = path.to_string();
-        threads.push(thread::spawn(move || if streams == 0 { http1(&address, &path, length) } else { http2(&address, &path, length, streams) }));
+        let body = body.clone();
+        threads.push(thread::spawn(move || {
+            if streams == 0 { http1(&address, &path, &body, length) } else { http2(&address, &path, &body, length, streams) }
+        }));
     }
     let mut all = Tally { done: 0, failed: 0, latencies: Vec::new() };
     for thread in threads {
@@ -74,14 +80,28 @@ fn report(name: &str, tally: &Tally, length: Duration) {
     );
 }
 
-fn http1(address: &str, path: &str, length: Duration) -> Tally {
+/// Whether a status answers the load's request: a 200, or a 201 for a POST.
+fn is_success(status: u16) -> bool {
+    status == 200 || status == 201
+}
+
+fn http1(address: &str, path: &str, body: &Option<String>, length: Duration) -> Tally {
     let mut tally = Tally { done: 0, failed: 0, latencies: Vec::new() };
     let Ok(mut stream) = TcpStream::connect(address) else {
         tally.failed += 1;
         return tally;
     };
     let _ = stream.set_nodelay(true);
-    let request = format!("GET {} HTTP/1.1\r\nHost: {}\r\n\r\n", path, address);
+    let request = match body {
+        None => format!("GET {} HTTP/1.1\r\nHost: {}\r\n\r\n", path, address),
+        Some(body) => format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            path,
+            address,
+            body.len(),
+            body
+        ),
+    };
     let started = Instant::now();
     let mut buffer: Vec<u8> = Vec::new();
     while started.elapsed() < length {
@@ -91,7 +111,7 @@ fn http1(address: &str, path: &str, length: Duration) -> Tally {
             return tally;
         }
         match read_response(&mut stream, &mut buffer) {
-            Some(200) => {
+            Some(status) if is_success(status) => {
                 tally.done += 1;
                 tally.latencies.push(sent.elapsed());
             }
@@ -134,24 +154,36 @@ fn read_response(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> Option<u16> {
     }
 }
 
-fn http2(address: &str, path: &str, length: Duration, streams: usize) -> Tally {
+fn http2(address: &str, path: &str, body: &Option<String>, length: Duration, streams: usize) -> Tally {
     let mut tally = Tally { done: 0, failed: 0, latencies: Vec::new() };
     let Ok(mut stream) = TcpStream::connect(address) else {
         tally.failed += 1;
         return tally;
     };
     let _ = stream.set_nodelay(true);
-    let fields = vec![Field::new(":method", "GET"), Field::new(":scheme", "http"), Field::new(":authority", address), Field::new(":path", path)];
+    let method = if body.is_some() { "POST" } else { "GET" };
+    let mut fields = vec![Field::new(":method", method), Field::new(":scheme", "http"), Field::new(":authority", address), Field::new(":path", path)];
+    if body.is_some() {
+        fields.push(Field::new("content-type", "application/json"));
+    }
     let mut h2 = Connection::new(Config::default());
     let mut open: Vec<(u32, Instant, bool)> = Vec::new();
     let started = Instant::now();
     let mut chunk = [0u8; 65536];
     loop {
         while started.elapsed() < length && open.len() < streams && h2.can_open_stream() {
-            match h2.open_stream(&fields, true) {
-                Ok(id) => open.push((id, Instant::now(), true)),
+            let id = match h2.open_stream(&fields, body.is_none()) {
+                Ok(id) => id,
                 Err(_) => break,
+            };
+            if let Some(body) = body {
+                // A body this small fits the stream's first window, so all of it goes at once.
+                if !matches!(h2.send_data(id, body.as_bytes(), true), Ok(sent) if sent == body.len()) {
+                    tally.failed += 1;
+                    return tally;
+                }
             }
+            open.push((id, Instant::now(), true));
         }
         if stream.write_all(&h2.take_output()).is_err() {
             tally.failed += open.len() as u64;
@@ -180,13 +212,13 @@ fn http2(address: &str, path: &str, length: Duration, streams: usize) -> Tally {
             }
             match h2.poll(id) {
                 Ok(progress) if !progress.ended => {
-                    if progress.head.is_some_and(|head| head.status != 200) {
+                    if progress.head.is_some_and(|head| !is_success(head.status)) {
                         open[at].2 = false;
                     }
                     at += 1;
                 }
                 Ok(progress) => {
-                    let is_ok = open[at].2 && progress.head.map_or(true, |head| head.status == 200);
+                    let is_ok = open[at].2 && progress.head.map_or(true, |head| is_success(head.status));
                     if is_ok {
                         tally.done += 1;
                         tally.latencies.push(sent.elapsed());
