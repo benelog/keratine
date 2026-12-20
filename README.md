@@ -1,11 +1,11 @@
 # ![Keratine](assets/keratine.svg)
 
-Thin layers, proven strong.
+Segment by segment, proven.
 
 Keratine is a web framework written in [Rattle](https://github.com/anthropics/rattle), the Rust-like language whose compiler proves memory safety, and functional contracts where they are written.
 A handler is a plain function that the code registers, and the call stack from the socket to a handler is short enough to read.
 
-A rattlesnake's rattle is made of keratin, segment by segment.
+A rattlesnake's rattle is made of keratin, one segment added at each shed.
 
 ## Why Keratine
 
