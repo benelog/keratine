@@ -13,7 +13,7 @@ use kera_x509::{Certificate, TrustAnchors, X509Error};
 use crate::cipher::Protection;
 use crate::codec::Reader;
 use crate::error::*;
-use crate::handshake::{verify_certificate_verify, ClientSecrets};
+use crate::handshake::{read_encrypted_extensions, verify_certificate_verify, ClientSecrets};
 use crate::schedule::{expand_label, finished_data, hkdf_label, Hash, Schedule};
 use crate::stream::connect_with;
 use crate::*;
@@ -833,4 +833,91 @@ fn verifies_an_ecdsa_p384_certificate_verify() {
     // And ecdsa_secp384r1_sha384 with RFC 8448's RSA leaf is refused for the same reason.
     let error = verify_certificate_verify(&rfc_certificate(), 0x0503, &signature, &transcript_hash).err().unwrap();
     assert_eq!(error.alert(), Some(ILLEGAL_PARAMETER));
+}
+
+// ---- ALPN (RFC 7301)
+
+#[test]
+fn offers_alpn_protocols_in_the_client_hello() {
+    let mut secrets = rfc_secrets();
+    secrets.hellos = Vec::new();
+    let config = TlsConfig::new("example.com", Arc::new(TrustAnchors::new())).alpn_protocols(&[b"h2", b"http/1.1"]);
+    let mut server = Script::new(&[]);
+    assert!(connect_with(&mut server, &config, &secrets).is_err());
+    // application_layer_protocol_negotiation (16): a list of 12 bytes, "h2" and "http/1.1", each after its length.
+    assert!(contains(&server.output, b"\x00\x10\x00\x0e\x00\x0c\x02h2\x08http/1.1"));
+
+    // None is offered by default.
+    let config = TlsConfig::new("example.com", Arc::new(TrustAnchors::new()));
+    let mut server = Script::new(&[]);
+    assert!(connect_with(&mut server, &config, &secrets).is_err());
+    assert!(!contains(&server.output, b"http/1.1"));
+}
+
+#[test]
+fn refuses_an_alpn_name_that_cannot_be_sent() {
+    let mut secrets = rfc_secrets();
+    secrets.hellos = Vec::new();
+    let long = [b'a'; 256];
+    let empty: &[u8] = b"";
+    for names in [vec![empty], vec![&long[..]]] {
+        let config = TlsConfig::new("example.com", Arc::new(TrustAnchors::new())).alpn_protocols(&names);
+        let mut server = Script::new(&[]);
+        let error = connect_with(&mut server, &config, &secrets).err().unwrap();
+        assert_eq!(error.alert(), Some(INTERNAL_ERROR));
+        // No ClientHello went out, only the alert.
+        assert!(!contains(&server.output, b"example.com"));
+    }
+}
+
+/// EncryptedExtensions' body with these extensions, each a type and its data.
+fn encrypted_extensions(extensions: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for (extension_type, data) in extensions {
+        list.extend_from_slice(&extension_type.to_be_bytes());
+        list.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        list.extend_from_slice(data);
+    }
+    let mut body = (list.len() as u16).to_be_bytes().to_vec();
+    body.extend_from_slice(&list);
+    body
+}
+
+#[test]
+fn reads_the_protocol_that_the_server_chose() {
+    let offered = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let body = encrypted_extensions(&[(0, b""), (16, b"\x00\x09\x08http/1.1")]);
+    assert_eq!(read_encrypted_extensions(&body, &offered).unwrap(), Some(b"http/1.1".to_vec()));
+
+    // A server may choose none.
+    let body = encrypted_extensions(&[(0, b"")]);
+    assert_eq!(read_encrypted_extensions(&body, &offered).unwrap(), None);
+    assert_eq!(read_encrypted_extensions(&encrypted_extensions(&[]), &[]).unwrap(), None);
+}
+
+#[test]
+fn refuses_an_alpn_answer_that_breaks_the_rules() {
+    let offered = vec![b"http/1.1".to_vec()];
+    let cases: [(&[u8], &[Vec<u8>], u8); 6] = [
+        // Not offered at all.
+        (b"\x00\x09\x08http/1.1", &[], UNSUPPORTED_EXTENSION),
+        // A protocol that wasn't offered.
+        (b"\x00\x03\x02h2", &offered, ILLEGAL_PARAMETER),
+        // Two protocols, an empty list, an empty name, and bytes after the list.
+        (b"\x00\x0c\x08http/1.1\x02h2", &offered, DECODE_ERROR),
+        (b"\x00\x00", &offered, DECODE_ERROR),
+        (b"\x00\x01\x00", &offered, DECODE_ERROR),
+        (b"\x00\x09\x08http/1.1\x00", &offered, DECODE_ERROR),
+    ];
+    for (data, offered, alert) in cases {
+        let body = encrypted_extensions(&[(16, data)]);
+        let error = read_encrypted_extensions(&body, offered).err().unwrap();
+        assert_eq!(error.alert(), Some(alert), "{:?}", data);
+    }
+
+    // An extension twice.
+    let body = encrypted_extensions(&[(16, b"\x00\x09\x08http/1.1"), (16, b"\x00\x09\x08http/1.1")]);
+    assert_eq!(read_encrypted_extensions(&body, &offered).err().unwrap().alert(), Some(ILLEGAL_PARAMETER));
+    let body = encrypted_extensions(&[(0, b""), (0, b"")]);
+    assert_eq!(read_encrypted_extensions(&body, &offered).err().unwrap().alert(), Some(ILLEGAL_PARAMETER));
 }

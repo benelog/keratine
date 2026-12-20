@@ -23,6 +23,7 @@ pub struct TlsStream<S> {
     client_secret: Secret,
     server_secret: Secret,
     certificates: Vec<Certificate>,
+    alpn_protocol: Option<Vec<u8>>,
     plaintext: Vec<u8>,
     taken: usize,
     received_close: bool,
@@ -46,6 +47,7 @@ pub(crate) fn connect_with<S: Read + Write>(stream: S, config: &TlsConfig, secre
             client_secret: established.client_secret,
             server_secret: established.server_secret,
             certificates: established.certificates,
+            alpn_protocol: established.alpn_protocol,
             plaintext: Vec::new(),
             taken: 0,
             received_close: false,
@@ -79,6 +81,21 @@ impl<S: Read + Write> TlsStream<S> {
     /// The certificates that the server presented, its own first.
     pub fn peer_certificates(&self) -> &[Certificate] {
         &self.certificates
+    }
+
+    /// The application protocol that the server chose by ALPN, one of `TlsConfig::alpn_protocols`; `None` if none
+    /// was offered or the server chose none, which RFC 7301 lets it do.
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        match &self.alpn_protocol {
+            Some(protocol) => Some(protocol.as_slice()),
+            None => None,
+        }
+    }
+
+    /// How many bytes of application data have been decrypted and not yet read. A caller that reuses the connection
+    /// for another exchange can tell by this that the peer sent more than the last one held.
+    pub fn buffered(&self) -> usize {
+        self.plaintext.len() - self.taken
     }
 
     pub fn get_ref(&self) -> &S {

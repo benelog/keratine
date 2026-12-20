@@ -601,6 +601,15 @@ It offers TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256 and TLS_AES_256_G
 A TLS 1.3 ECDSA scheme names the curve as well as the hash, so a CertificateVerify whose scheme's curve isn't the leaf key's is refused with illegal_parameter, even where the signature would verify as X.509's ECDSA does.
 It sends server_name for a DNS name and never for an address, and uses middlebox compatibility mode: a random 32-byte session id and a ChangeCipherSpec before its second flight.
 
+ALPN (RFC 7301) is offered when `TlsConfig::alpn_protocols` names protocols, and `TlsStream::alpn_protocol` gives the server's choice.
+The names are checked before the ClientHello is built, each 1 to 255 bytes, and a configuration that breaks that fails with internal_error before anything but the alert is sent, since a builder that returned a `Result` would burden every caller for a mistake in code.
+EncryptedExtensions' answer has to name exactly one protocol, of those offered: an answer to an offer that wasn't made is unsupported_extension, a protocol that wasn't offered illegal_parameter, and a list of any other length or an empty name decode_error.
+A server may choose none, and then the stream has `None`; deciding whether to go on is the caller's, as RFC 7301 leaves it.
+EncryptedExtensions now refuses an extension that comes twice, with illegal_parameter, as ServerHello already did; the others are still checked for form and ignored, since a server that used server_name sends it back empty.
+`TlsStream::buffered` says how much decrypted data hasn't been read, so that a caller that keeps the connection can tell that the server sent more than a response.
+The tests check the extension in the ClientHello, names that can't be sent, and each answer and refusal of `read_encrypted_extensions`; the trace replays offer nothing, since RFC 8448's handshake has no ALPN.
+On 20 December 2026, `live_check` offered `http/1.1` to `www.google.com` and `github.com`, and both chose it.
+
 A HelloRetryRequest may ask for secp256r1's share, for a cookie, or both; one that asks for a group that wasn't offered, or for X25519 again, is refused with illegal_parameter.
 Sending only an X25519 share costs a round trip with a server that wants P-256, and MySQL 8.4 is one: its OpenSSL setup offers P-256 and not X25519, and refuses a client that offers only X25519 with handshake_failure.
 Sending both shares at once was rejected for now, since it would add a P-256 scalar multiplication to every connection, including the many to servers that take X25519, to save a round trip on a connection that a pool keeps.

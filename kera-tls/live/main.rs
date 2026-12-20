@@ -19,7 +19,7 @@ fn suite_named(name: &str) -> Option<CipherSuite> {
 fn check(host: &str, port: u16, suite: Option<CipherSuite>) -> Result<(), String> {
     let anchors = TrustAnchors::system().map_err(|e| format!("{}", e))?;
     println!("{} trust anchors read from {}, {} skipped", anchors.len(), kera_x509::SYSTEM_BUNDLE, anchors.skipped());
-    let mut config = TlsConfig::new(host, Arc::new(anchors));
+    let mut config = TlsConfig::new(host, Arc::new(anchors)).alpn_protocols(&[b"http/1.1"]);
     if let Some(suite) = suite {
         config = config.cipher_suites(&[suite]);
     }
@@ -32,10 +32,14 @@ fn check(host: &str, port: u16, suite: Option<CipherSuite>) -> Result<(), String
     let started = Instant::now();
     let mut tls = connect(socket, &config).map_err(|e| format!("{}", e))?;
     println!(
-        "connected to {} ({}): {}, {} certificates, handshake in {} ms",
+        "connected to {} ({}): {}, ALPN {}, {} certificates, handshake in {} ms",
         host,
         address,
         tls.cipher_suite().name(),
+        match tls.alpn_protocol() {
+            Some(protocol) => String::from_utf8_lossy(protocol).to_string(),
+            None => "not chosen".to_string(),
+        },
         tls.peer_certificates().len(),
         started.elapsed().as_millis()
     );

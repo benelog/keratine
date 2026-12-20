@@ -17,6 +17,7 @@ pub struct TlsConfig {
     pub(crate) verifies_host: bool,
     pub(crate) time: Option<i64>,
     pub(crate) cipher_suites: Vec<CipherSuite>,
+    pub(crate) alpn_protocols: Vec<Vec<u8>>,
 }
 
 impl TlsConfig {
@@ -30,6 +31,7 @@ impl TlsConfig {
             verifies_host: true,
             time: None,
             cipher_suites: vec![CipherSuite::Aes128GcmSha256, CipherSuite::ChaCha20Poly1305Sha256, CipherSuite::Aes256GcmSha384],
+            alpn_protocols: Vec::new(),
         }
     }
 
@@ -61,6 +63,15 @@ impl TlsConfig {
         if !suites.is_empty() {
             self.cipher_suites = suites.to_vec();
         }
+        self
+    }
+
+    /// The application protocols offered by ALPN (RFC 7301), in order of preference, such as `b"h2"` and
+    /// `b"http/1.1"`; `TlsStream::alpn_protocol` gives the one the server chose, if it chose one. None is offered by
+    /// default. A name has 1 to 255 bytes, and the handshake fails with an internal_error before anything is sent if
+    /// one hasn't.
+    pub fn alpn_protocols(mut self, protocols: &[&[u8]]) -> TlsConfig {
+        self.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
         self
     }
 

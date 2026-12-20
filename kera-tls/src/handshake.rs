@@ -27,6 +27,7 @@ const MESSAGE_HASH: u8 = 254;
 const SERVER_NAME: u16 = 0;
 const SUPPORTED_GROUPS: u16 = 10;
 const SIGNATURE_ALGORITHMS: u16 = 13;
+const ALPN: u16 = 16;
 const SUPPORTED_VERSIONS: u16 = 43;
 const COOKIE: u16 = 44;
 const KEY_SHARE: u16 = 51;
@@ -117,6 +118,8 @@ pub(crate) struct Established {
     pub(crate) client_secret: Secret,
     pub(crate) server_secret: Secret,
     pub(crate) certificates: Vec<Certificate>,
+    /// The application protocol that the server chose by ALPN, one of those offered.
+    pub(crate) alpn_protocol: Option<Vec<u8>>,
 }
 
 /// ServerHello or HelloRetryRequest, read.
@@ -142,12 +145,17 @@ struct Client<'a> {
     transcript: Vec<u8>,
     hash: Hash,
     sent_change_cipher_spec: bool,
+    alpn_protocol: Option<Vec<u8>>,
 }
 
 /// Runs the handshake over `records`, from ClientHello to the client's Finished.
 pub(crate) fn handshake<S: Read + Write>(records: &mut Records<S>, config: &TlsConfig, secrets: &ClientSecrets) -> Result<Established, TlsError> {
     if config.cipher_suites.is_empty() {
         return Err(TlsError::internal("no cipher suite is configured"));
+    }
+    let names: usize = config.alpn_protocols.iter().map(|protocol| protocol.len() + 1).sum();
+    if config.alpn_protocols.iter().any(|protocol| protocol.is_empty() || protocol.len() > 255) || names > 0xff00 {
+        return Err(TlsError::internal("an ALPN protocol name is empty or longer than 255 bytes, or there are too many"));
     }
     let mut client = Client {
         config,
@@ -158,6 +166,7 @@ pub(crate) fn handshake<S: Read + Write>(records: &mut Records<S>, config: &TlsC
         transcript: Vec::new(),
         hash: Hash::Sha256,
         sent_change_cipher_spec: false,
+        alpn_protocol: None,
     };
     let first_hello = client.client_hello(None)?;
     client.transcript.extend_from_slice(&first_hello);
@@ -316,6 +325,16 @@ impl<'a> Client<'a> {
         put_vec16(&mut algorithms, &schemes);
         put_extension(&mut extensions, SIGNATURE_ALGORITHMS, &algorithms);
         put_extension(&mut extensions, SUPPORTED_VERSIONS, &[2, 0x03, 0x04]);
+        if !self.config.alpn_protocols.is_empty() {
+            // A ProtocolNameList of one-byte-length names (RFC 7301, 3.1); `handshake` checked their lengths.
+            let mut names = Vec::new();
+            for protocol in &self.config.alpn_protocols {
+                put_vec8(&mut names, protocol);
+            }
+            let mut list = Vec::new();
+            put_vec16(&mut list, &names);
+            put_extension(&mut extensions, ALPN, &list);
+        }
         let mut share = Vec::new();
         put_u16(&mut share, self.group);
         put_vec16(&mut share, &self.public_key);
@@ -437,17 +456,11 @@ impl<'a> Client<'a> {
     /// EncryptedExtensions, and CertificateRequest if the server sends one. Gives the request's context, and the
     /// message after them.
     ///
-    /// The extensions are checked for form and otherwise ignored: this client offers none that a server answers
-    /// there.
+    /// ALPN's answer is read from the extensions, as `read_encrypted_extensions` says.
     fn read_server_parameters<S: Read + Write>(&mut self, records: &mut Records<S>) -> Result<(Option<Vec<u8>>, Vec<u8>), TlsError> {
         let message = next_message(records)?;
-        let mut reader = Reader::new(body_of(&message, ENCRYPTED_EXTENSIONS, "EncryptedExtensions is missing")?);
-        let mut extensions = Reader::new(reader.vec16()?);
-        reader.finish()?;
-        while !extensions.is_empty() {
-            extensions.u16()?;
-            extensions.vec16()?;
-        }
+        let body = body_of(&message, ENCRYPTED_EXTENSIONS, "EncryptedExtensions is missing")?;
+        self.alpn_protocol = read_encrypted_extensions(body, &self.config.alpn_protocols)?;
         self.transcript.extend_from_slice(&message);
 
         let message = next_message(records)?;
@@ -549,8 +562,49 @@ impl<'a> Client<'a> {
         flight.extend_from_slice(&finished);
         records.write_records(HANDSHAKE, &flight)?;
         records.write = Some(Protection::new(suite, client_secret.bytes())?);
-        Ok(Established { suite, client_secret, server_secret, certificates })
+        let alpn_protocol = self.alpn_protocol.take();
+        Ok(Established { suite, client_secret, server_secret, certificates, alpn_protocol })
     }
+}
+
+/// Reads EncryptedExtensions' body and gives the protocol that the server chose by ALPN, if it chose one.
+///
+/// An extension may come once. ALPN's answer names exactly one protocol (RFC 7301, 3.1), which has to be one of
+/// `offered`, and comes only if some were offered. The other extensions are checked for form and otherwise ignored:
+/// this client offers no other that a server answers there, and a server that used server_name sends it back empty.
+pub(crate) fn read_encrypted_extensions(body: &[u8], offered: &[Vec<u8>]) -> Result<Option<Vec<u8>>, TlsError> {
+    let mut reader = Reader::new(body);
+    let mut extensions = Reader::new(reader.vec16()?);
+    reader.finish()?;
+    let mut seen: Vec<u16> = Vec::new();
+    let mut chosen = None;
+    while !extensions.is_empty() {
+        let extension_type = extensions.u16()?;
+        let data = extensions.vec16()?;
+        if seen.contains(&extension_type) {
+            return Err(TlsError::protocol(ILLEGAL_PARAMETER, "the server sent an extension twice"));
+        }
+        seen.push(extension_type);
+        if extension_type != ALPN {
+            continue;
+        }
+        if offered.is_empty() {
+            return Err(TlsError::protocol(UNSUPPORTED_EXTENSION, "the server answered ALPN, which wasn't offered"));
+        }
+        let mut data = Reader::new(data);
+        let mut list = Reader::new(data.vec16()?);
+        data.finish()?;
+        let protocol = list.vec8()?;
+        list.finish()?;
+        if protocol.is_empty() {
+            return Err(TlsError::decode("the server chose an empty ALPN protocol"));
+        }
+        if !offered.iter().any(|name| name.as_slice() == protocol) {
+            return Err(TlsError::protocol(ILLEGAL_PARAMETER, "the server chose an ALPN protocol that wasn't offered"));
+        }
+        chosen = Some(protocol.to_vec());
+    }
+    Ok(chosen)
 }
 
 /// Checks CertificateVerify's signature (RFC 8446, 4.4.3) over 64 spaces, the context string, a zero byte and the
