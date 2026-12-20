@@ -139,3 +139,6 @@ Measured on 20 December 2026 for #25, on the same machine, shared with other bui
 The best of each, 63 and 72 ms, are within the machine's noise; both spend nearly all of it in `kera-rsa`'s two RSA verifications, which they share.
 Reading the bundle took kera-x509 4.6 and 9.4 ms, and turning its anchors into webpki's 0.7 and 3.0 ms more, once for each `TlsConfig`.
 
+Once `kera-x509` was gone (#32), the bench timed webpki alone, and reading the bundle with pki-types' PEM reader and `webpki::anchor_from_trusted_cert`, as `kera_tls::TrustAnchors` does.
+On 20 December 2026, at a load average of 7 to 20, two runs of 50 checks on the same chain of `www.google.com` read the 112 anchors in 1.52 and 1.68 ms, and checked the chain in 76.8 to 78.5 ms.
+

@@ -1,6 +1,6 @@
 ---
 name: live-check
-description: Run Keratine's live checks against real servers - the MySQL and PostgreSQL drivers against containers, and kera-tls, keratine-client and kera-otlp against real hosts - starting the database containers they need and stopping only the ones this run started. Use whenever the user asks to check a driver, TLS or the HTTP client against a live server ("live check 돌려줘", "실제 DB로 확인해줘", "MariaDB에서도 확인해줘"), and before landing any change to keratine-mysql, keratine-postgres, keratine-db, keratine-client, kera-otlp, kera-tls, kera-x509 or the crypto crates under them, since `bazel test //...` doesn't run these.
+description: Run Keratine's live checks against real servers - the MySQL and PostgreSQL drivers against containers, and kera-tls, keratine-client and kera-otlp against real hosts - starting the database containers they need and stopping only the ones this run started. Use whenever the user asks to check a driver, TLS or the HTTP client against a live server ("live check 돌려줘", "실제 DB로 확인해줘", "MariaDB에서도 확인해줘"), and before landing any change to keratine-mysql, keratine-postgres, keratine-db, keratine-client, kera-otlp, kera-tls or the crypto crates under them, since `bazel test //...` doesn't run these.
 argument-hint: "[all | mysql | mariadb | postgres | tls | client | otlp ...]"
 ---
 

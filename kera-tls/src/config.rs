@@ -4,18 +4,16 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kera_x509::TrustAnchors;
-use pki_types::{CertificateDer, SignatureVerificationAlgorithm, TrustAnchor};
+use pki_types::SignatureVerificationAlgorithm;
 
-use crate::CipherSuite;
+use crate::{CipherSuite, TrustAnchors};
 
 /// How one connection is made: the server's name, the anchors that its certificate has to lead to, and the suites
 /// offered.
 #[derive(Clone, Debug)]
 pub struct TlsConfig {
     pub(crate) server_name: String,
-    /// The anchors as webpki takes them, read once from the `TrustAnchors` given.
-    pub(crate) roots: Arc<Vec<TrustAnchor<'static>>>,
+    pub(crate) anchors: Arc<TrustAnchors>,
     pub(crate) algorithms: Algorithms,
     pub(crate) verifies_chain: bool,
     pub(crate) verifies_host: bool,
@@ -28,19 +26,11 @@ impl TlsConfig {
     /// A configuration that checks the server's chain against `anchors` and its certificate against `server_name`,
     /// a DNS name or an IP address. A DNS name is also sent as server_name (SNI).
     ///
-    /// webpki does the checking, with kera_webpki_algs' signature algorithms; an anchor whose certificate webpki
-    /// can't read is left out.
+    /// webpki does the checking, with kera_webpki_algs' signature algorithms.
     pub fn new(server_name: &str, anchors: Arc<TrustAnchors>) -> TlsConfig {
-        let mut roots = Vec::new();
-        for certificate in anchors.certificates() {
-            let der = CertificateDer::from(certificate.der());
-            if let Ok(anchor) = webpki::anchor_from_trusted_cert(&der) {
-                roots.push(anchor.to_owned());
-            }
-        }
         TlsConfig {
             server_name: server_name.to_string(),
-            roots: Arc::new(roots),
+            anchors,
             algorithms: Algorithms::keratine(),
             verifies_chain: true,
             verifies_host: true,
@@ -94,9 +84,9 @@ impl TlsConfig {
         &self.server_name
     }
 
-    /// How many of the anchors given webpki read and checks chains against.
+    /// How many anchors chains are checked against.
     pub fn trust_anchor_count(&self) -> usize {
-        self.roots.len()
+        self.anchors.len()
     }
 
     pub(crate) fn now(&self) -> i64 {

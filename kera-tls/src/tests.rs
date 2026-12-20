@@ -10,7 +10,6 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 
 use kera_rsa::SignatureHash;
-use kera_x509::{Certificate, TrustAnchors};
 use pki_types::pem::PemObject;
 use pki_types::{AlgorithmIdentifier, CertificateDer, InvalidSignature, SignatureVerificationAlgorithm};
 use webpki::{EndEntityCert, Error as CertificateError};
@@ -354,14 +353,14 @@ impl Write for Script {
 }
 
 /// The RFC's server certificate, from its Certificate message.
-fn rfc_certificate() -> Certificate {
+fn rfc_certificate() -> CertificateDer<'static> {
     let flight = from_hex(SERVER_FLIGHT);
     // EncryptedExtensions is 40 bytes; Certificate follows, with an empty context and a three-byte list length.
     let certificate = &flight[40..];
     let mut reader = Reader::new(&certificate[4..]);
     reader.vec8().unwrap();
     let mut list = Reader::new(reader.vec24().unwrap());
-    Certificate::from_der(list.vec24().unwrap()).unwrap()
+    CertificateDer::from(list.vec24().unwrap().to_vec())
 }
 
 /// RSA with SHA-256 for keys of 1024 bits or more, which RFC 8448's server has: PKCS #1 v1.5 for its certificate's
@@ -425,7 +424,7 @@ fn small_rsa(mut config: TlsConfig) -> TlsConfig {
 
 fn rfc_anchors() -> Arc<TrustAnchors> {
     let mut anchors = TrustAnchors::new();
-    anchors.add(rfc_certificate());
+    anchors.add(&rfc_certificate()).unwrap();
     Arc::new(anchors)
 }
 
@@ -861,7 +860,7 @@ fn builds_a_client_hello() {
     assert!(!contains(&server.output, b"127.0.0.1"));
 }
 
-/// A leaf with a P-384 key, from `kera-x509`'s tests, where the script that made it is.
+/// A leaf with a P-384 key, from `kera-webpki-algs/chains`' tests, where the script that made it is.
 const P384_LEAF: &str = "\
 -----BEGIN CERTIFICATE-----\n\
 MIICNTCCAbugAwIBAgIUC5ptkVgBhh6yQVh2bfT7Umfp888wCgYIKoZIzj0EAwIw\n\
@@ -918,7 +917,7 @@ fn verifies_an_ecdsa_p384_certificate_verify() {
     assert_eq!(error.alert(), Some(ILLEGAL_PARAMETER));
     // And ecdsa_secp384r1_sha384 with RFC 8448's RSA leaf is refused for the same reason, as is a scheme that wasn't
     // offered for CertificateVerify, such as rsa_pkcs1_sha256.
-    let rfc = CertificateDer::from(rfc_certificate().der().to_vec());
+    let rfc = rfc_certificate();
     let rfc_leaf = EndEntityCert::try_from(&rfc).unwrap();
     let error = verify_certificate_verify(&rfc_leaf, &algorithms, 0x0503, &signature, &transcript_hash).err().unwrap();
     assert_eq!(error.alert(), Some(ILLEGAL_PARAMETER));
@@ -1011,4 +1010,63 @@ fn refuses_an_alpn_answer_that_breaks_the_rules() {
     assert_eq!(read_encrypted_extensions(&body, &offered).err().unwrap().alert(), Some(ILLEGAL_PARAMETER));
     let body = encrypted_extensions(&[(0, b""), (0, b"")]);
     assert_eq!(read_encrypted_extensions(&body, &offered).err().unwrap().alert(), Some(ILLEGAL_PARAMETER));
+}
+
+// ---- Trust anchors from PEM
+
+/// The P-384 root that `P384_LEAF`'s intermediate chains to, from `kera-webpki-algs/chains`' tests.
+const P384_ROOT: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIICETCCAZigAwIBAgIUJQzWqingsXhxnRJBk8EV4/BcORQwCgYIKoZIzj0EAwMw\n\
+NzEWMBQGA1UECgwNS2VyYXRpbmUgVGVzdDEdMBsGA1UEAwwUS2VyYSBUZXN0IFAt\n\
+Mzg0IFJvb3QwIBcNMjUwMTAxMDAwMDAwWhgPMjA1NTAxMDEwMDAwMDBaMDcxFjAU\n\
+BgNVBAoMDUtlcmF0aW5lIFRlc3QxHTAbBgNVBAMMFEtlcmEgVGVzdCBQLTM4NCBS\n\
+b290MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEdSz95jQweVZ9xSx20kNWsetV95ns\n\
+6ZuDTrdfzS4qB9hmh9Q3LBMdxFHgEpVOXlbnTRJbop7/K1Dws3WLhp8CcnRkETlm\n\
+faLbd+jrBLQWt+IOajXxRf0qN0geFgFxiEDHo2MwYTAdBgNVHQ4EFgQULmAgva78\n\
+re6Txe6oRdFNolA2C6IwHwYDVR0jBBgwFoAULmAgva78re6Txe6oRdFNolA2C6Iw\n\
+DwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwMDZwAw\n\
+ZAIwX/o/0qJFZPYXaZ7OFaiy4f2hTemaYtzmRQvdVB/c2LGAAsovKrP6wFYNolIo\n\
+ZDLVAjAaMKPHqdQJvjRunkdLeDmF3NzIUrLXZ3ri2bVyuGb05FN4tzePAjdZ88Xa\n\
+dh7W3YY=\n\
+-----END CERTIFICATE-----\n";
+
+#[test]
+fn reads_a_bundle_and_skips_what_it_cannot_read() {
+    let mut text = String::new();
+    text.push_str("Kera Test P-384 Root\n");
+    text.push_str(P384_ROOT);
+    text.push_str("-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n");
+    text.push_str("-----BEGIN PRIVATE KEY-----\nMAA=\n-----END PRIVATE KEY-----\n");
+    text.push_str("\r\n");
+    text.push_str(&P384_LEAF.replace('\n', "\r\n"));
+    let anchors = TrustAnchors::from_pem(&text).unwrap();
+    // The block that isn't a certificate is skipped and counted; the private key is no certificate block at all.
+    assert_eq!(anchors.len(), 2);
+    assert_eq!(anchors.skipped(), 1);
+    assert_eq!(TlsConfig::new("example.com", Arc::new(anchors)).trust_anchor_count(), 2);
+
+    assert_eq!(TrustAnchors::from_pem("no PEM here\n").unwrap().len(), 0);
+    // A text that isn't PEM is an error: a block with no end line, or a body that isn't base64.
+    assert!(matches!(TrustAnchors::from_pem("-----BEGIN CERTIFICATE-----\nMAA=\n"), Err(AnchorsError::Pem(_))));
+    let mut unterminated = String::from(P384_ROOT);
+    unterminated.push_str("-----BEGIN CERTIFICATE-----\n");
+    assert!(matches!(TrustAnchors::from_pem(&unterminated), Err(AnchorsError::Pem(_))));
+    assert!(matches!(
+        TrustAnchors::from_pem("-----BEGIN CERTIFICATE-----\nnot*base64\n-----END CERTIFICATE-----\n"),
+        Err(AnchorsError::Pem(_))
+    ));
+}
+
+#[test]
+fn adds_a_certificate_that_webpki_reads() {
+    let mut anchors = TrustAnchors::new();
+    assert!(anchors.is_empty());
+    anchors.add(&rfc_certificate()).unwrap();
+    assert_eq!(anchors.len(), 1);
+    let error = anchors.add(&CertificateDer::from(vec![0x30, 0x00])).unwrap_err();
+    assert!(matches!(error, AnchorsError::Certificate(_)), "{:?}", error);
+    assert_eq!(anchors.len(), 1);
+    let error = TrustAnchors::from_pem_file("/nonexistent/kera-tls/bundle.pem").unwrap_err();
+    assert!(matches!(error, AnchorsError::Io(_)), "{:?}", error);
 }

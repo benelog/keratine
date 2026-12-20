@@ -24,9 +24,10 @@
 //! from memory when they are dropped.
 //!
 //! The crate depends on std, the other `kera_*` crates and the Rust-dialect ports of rustls-webpki and
-//! rustls-pki-types under `third_party/`. `kera_x509` is left for `TrustAnchors` alone, which reads the PEM bundle
-//! that a configuration's anchors come from; `notes/decisions/tls.md` says why.
+//! rustls-pki-types under `third_party/`. `TrustAnchors` reads a PEM bundle with pki-types' PEM reader and
+//! webpki's `anchor_from_trusted_cert`, so webpki's is the only X.509 parser on the way.
 
+mod anchors;
 mod cipher;
 mod codec;
 mod config;
@@ -36,6 +37,7 @@ mod record;
 mod schedule;
 mod stream;
 
+pub use anchors::{AnchorsError, TrustAnchors, SYSTEM_BUNDLE};
 pub use cipher::CipherSuite;
 pub use config::TlsConfig;
 pub use error::{alert_name, TlsError};

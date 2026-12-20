@@ -7,7 +7,6 @@ rattle_library(
         "//kera-rsa:kera_rsa",
         "//kera-sha:kera_sha",
         "//kera-tls:kera_tls",
-        "//kera-x509:kera_x509",
         "//keratine-db:keratine_db",
         "@rattle//library/std",
     ],

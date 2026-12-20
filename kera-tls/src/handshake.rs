@@ -623,7 +623,7 @@ pub(crate) fn read_encrypted_extensions(body: &[u8], offered: &[Vec<u8>]) -> Res
 fn verify_chain(leaf: &EndEntityCert<'_>, intermediates: &[CertificateDer<'static>], config: &TlsConfig) -> Result<(), TlsError> {
     let now = UnixTime::since_unix_epoch(Duration::from_secs(config.now().max(0) as u64));
     let algorithms = (config.algorithms.all)();
-    leaf.verify_for_usage(&algorithms, config.roots.as_slice(), intermediates, now, KeyUsage::server_auth(), None, None)
+    leaf.verify_for_usage(&algorithms, config.anchors.as_slice(), intermediates, now, KeyUsage::server_auth(), None, None)
         .map_err(TlsError::Certificate)?;
     if config.verifies_host {
         let name = match ServerName::try_from(config.server_name.trim_end_matches('.')) {

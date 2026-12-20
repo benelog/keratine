@@ -1,6 +1,69 @@
-//! kera-x509's test chains, checked by webpki with these algorithms. The certificates are kera-x509's, copied from
-//! `kera-x509/src/tests.rs`, whose comment has the OpenSSL script that made them; what each test expects is what
-//! kera-x509's test of the same name expects, in webpki's terms, and where the two differ the test says why.
+//! The test chains of kera-x509, the X.509 crate that webpki replaced, checked by webpki with these algorithms.
+//! What each test expects is what kera-x509's test of the same name expected, in webpki's terms, and where the two
+//! differ the test says why. The certificates are a small PKI made with OpenSSL 3.5 for these tests, and the server
+//! certificate of RFC 8448.
+//!
+//! The certificates were made by this script (`openssl ... -not_before/-not_after` sets exact dates):
+//!
+//! ```sh
+//! openssl genrsa -out root.key 2048
+//! openssl ecparam -name prime256v1 -genkey -noout -out inter.key   # likewise leaf.key, nonca.key, sub.key
+//! openssl genrsa -out leafrsa.key 2048
+//! openssl req -x509 -new -key root.key -subj "/O=Keratine Test/CN=Kera Test Root" -sha256 \
+//!     -not_before 20250101000000Z -not_after 20550101000000Z -extensions root -out root.pem
+//! # sign NAME KEY SUBJECT ISSUER_CERT ISSUER_KEY SECTION FROM TO DIGEST [OPTIONS]:
+//! #   openssl req -new -key KEY -subj SUBJECT | openssl x509 -req -CA ISSUER_CERT -CAkey ISSUER_KEY \
+//! #       -not_before FROM -not_after TO -DIGEST -extfile ext.cnf -extensions SECTION OPTIONS -out NAME.pem
+//! sign inter inter.key "/O=Keratine Test/CN=Kera Test Intermediate" root.pem root.key inter 2025.. 2040.. sha256 \
+//!     -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:digest
+//! sign leaf leaf.key "/CN=test.kera.example" inter.pem inter.key leaf 2025.. 2035.. sha256
+//! sign leafrsa leafrsa.key "/CN=rsa.kera.example" inter.pem inter.key leafrsa 2025.. 2035.. sha384
+//! sign expired leaf.key "/CN=test.kera.example" inter.pem inter.key leaf 2020.. 2021.. sha256
+//! sign unknownalg leaf.key "/CN=test.kera.example" inter.pem inter.key leaf 2025.. 2035.. sha512
+//! sign nonca nonca.key "/O=Keratine Test/CN=Kera Not A CA" root.pem root.key nonca 2025.. 2040.. sha384
+//! sign under leaf.key "/CN=under.kera.example" nonca.pem nonca.key under 2025.. 2035.. sha256
+//! sign subinter sub.key "/O=Keratine Test/CN=Kera Too Deep" inter.pem inter.key subinter 2025.. 2035.. sha256
+//! sign deep leaf.key "/CN=deep.kera.example" subinter.pem sub.key leaf 2025.. 2035.. sha256   # SAN as leaf's
+//! ```
+//!
+//! with these sections in `ext.cnf`:
+//!
+//! ```text
+//! [root]     basicConstraints = critical, CA:TRUE; keyUsage = critical, keyCertSign, cRLSign; subjectKeyIdentifier = hash
+//! [inter]    basicConstraints = critical, CA:TRUE, pathlen:0; keyUsage = critical, keyCertSign, cRLSign
+//! [leaf]     basicConstraints = critical, CA:FALSE; keyUsage = critical, digitalSignature; extendedKeyUsage = serverAuth
+//!            subjectAltName = DNS:test.kera.example, DNS:*.wild.kera.example, IP:127.0.0.1, IP:::1
+//! [leafrsa]  basicConstraints = critical, CA:FALSE; keyUsage = critical, digitalSignature, keyEncipherment
+//!            subjectAltName = DNS:rsa.kera.example
+//! [nonca]    basicConstraints = critical, CA:FALSE; keyUsage = critical, digitalSignature, keyCertSign
+//! [under]    subjectAltName = DNS:under.kera.example
+//! [subinter] basicConstraints = critical, CA:TRUE; keyUsage = critical, keyCertSign
+//! ```
+//!
+//! `openssl verify` accepts `leaf` and `leafrsa` and refuses `deep` for its path length. `RFC8448_SERVER` is the
+//! self-signed certificate in RFC 8448's traces.
+//!
+//! A second PKI, all ECDSA, has a P-384 root and intermediate as many public chains do, made with OpenSSL 3.5.5 by
+//! the same `sign`:
+//!
+//! ```sh
+//! openssl ecparam -name secp384r1 -genkey -noout -out root384.key   # likewise inter384.key, leaf384.key
+//! openssl ecparam -name prime256v1 -genkey -noout -out leaf.key
+//! openssl ecparam -name secp521r1 -genkey -noout -out root521.key
+//! openssl req -x509 -new -key root384.key -subj "/O=Keratine Test/CN=Kera Test P-384 Root" -sha384 \
+//!     -not_before 20250101000000Z -not_after 20550101000000Z \
+//!     -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out root384.pem
+//! sign inter384 inter384.key "/O=Keratine Test/CN=Kera Test P-384 Intermediate" root384.pem root384.key inter \
+//!     2025.. 2040.. sha384
+//! sign leaf leaf.key "/CN=p384.kera.example" inter384.pem inter384.key leaf 2025.. 2035.. sha384
+//! sign leaf384 leaf384.key "/CN=leaf384.kera.example" inter384.pem inter384.key leaf384 2025.. 2035.. sha256
+//! openssl req -x509 -new -key root521.key -subj "/O=Keratine Test/CN=Kera Test P-521 Root" -sha512 \
+//!     -not_before 20250101000000Z -not_after 20550101000000Z \
+//!     -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out root521.pem
+//! ```
+//!
+//! where `leaf`'s subjectAltName is `DNS:p384.kera.example`, and `[leaf384]` is `[leaf]` with
+//! `subjectAltName = DNS:leaf384.kera.example`. `openssl verify` accepts `leaf` and `leaf384` under `root384`.
 
 use core::time::Duration;
 

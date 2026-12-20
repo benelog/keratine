@@ -177,7 +177,7 @@ impl MySqlOptions {
     }
 
     /// A PEM file of the certificates that the server's chain has to lead to, such as the `ca.pem` that MySQL makes
-    /// for itself. Without one, the system's bundle (`kera_x509::SYSTEM_BUNDLE`) is used.
+    /// for itself. Without one, the system's bundle (`kera_tls::SYSTEM_BUNDLE`) is used.
     pub fn tls_ca_file(mut self, path: &str) -> MySqlOptions {
         self.tls_ca = Some(path.to_string());
         self

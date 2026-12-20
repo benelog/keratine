@@ -6,7 +6,6 @@ rattle_library(
     name = "keratine_client",
     deps = [
         "//kera-tls:kera_tls",
-        "//kera-x509:kera_x509",
         "//keratine-core:keratine",
         "@rattle//library/std",
     ],

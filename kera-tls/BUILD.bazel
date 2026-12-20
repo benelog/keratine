@@ -12,7 +12,6 @@ rattle_library(
         "//kera-sha:kera_sha",
         "//kera-webpki-algs:kera_webpki_algs",
         "//kera-wipe:kera_wipe",
-        "//kera-x509:kera_x509",
         "//third_party/rustls-pki-types:pki_types",
         "//third_party/rustls-webpki:webpki",
         "@rattle//library/std",
@@ -33,7 +32,6 @@ rattle_binary(
     srcs = ["live/main.rs"],
     deps = [
         ":kera_tls",
-        "//kera-x509:kera_x509",
         "@rattle//library/std",
     ],
 )

@@ -3,8 +3,7 @@ use std::collections::HashMap;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 
-use kera_tls::TlsConfig;
-use kera_x509::TrustAnchors;
+use kera_tls::{TlsConfig, TrustAnchors};
 use keratine_db::{Connection, DbError, Fetch, Row, TransactionOptions, Value};
 
 use crate::auth::{self, CACHING_SHA2};

@@ -3,8 +3,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-use kera_tls::TlsConfig;
-use kera_x509::TrustAnchors;
+use kera_tls::{TlsConfig, TrustAnchors};
 
 /// Where an exporter's batches go. `HttpSink` is the real one; a test keeps the bodies instead.
 pub trait Sink: Send {
@@ -107,7 +106,7 @@ impl Endpoint {
 ///
 /// One connection a batch costs a handshake every half second at most, which a local collector doesn't notice, and
 /// it leaves no idle connection for the collector to close under it.
-/// Over `https://`, the collector's certificate is checked against the system's bundle (`kera_x509::SYSTEM_BUNDLE`),
+/// Over `https://`, the collector's certificate is checked against the system's bundle (`kera_tls::SYSTEM_BUNDLE`),
 /// or the PEM file that `ca_file` names, and against the endpoint's host.
 pub struct HttpSink {
     endpoint: Endpoint,
@@ -136,7 +135,7 @@ impl HttpSink {
         }
         let path = match &self.ca_file {
             Some(path) => path.clone(),
-            None => kera_x509::SYSTEM_BUNDLE.to_string(),
+            None => kera_tls::SYSTEM_BUNDLE.to_string(),
         };
         let anchors = TrustAnchors::from_pem_file(&path).map_err(|e| format!("cannot read the certificates in {}: {}", path, e))?;
         if anchors.is_empty() {

@@ -9,8 +9,7 @@ use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kera_tls::{TlsConfig, TlsError, TlsStream};
-use kera_x509::TrustAnchors;
+use kera_tls::{TlsConfig, TlsError, TlsStream, TrustAnchors};
 use keratine::head::{is_token, lists_token};
 use keratine::wire::{head_bytes, is_clean, Chunk, Inbox};
 

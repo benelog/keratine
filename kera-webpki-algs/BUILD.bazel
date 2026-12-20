@@ -15,7 +15,7 @@ rattle_library(
     ],
 )
 
-# `bazel run //kera-webpki-algs:bench -- CHAIN_PEM HOST [ROUNDS]` times kera-x509 and webpki checking the same chain
+# `bazel run //kera-webpki-algs:bench -- CHAIN_PEM HOST [ROUNDS]` times webpki checking a chain with these algorithms
 # against the system's bundle; notes/load.md has the numbers.
 rattle_binary(
     name = "bench",
@@ -23,7 +23,6 @@ rattle_binary(
     srcs = ["bench/main.rs"],
     deps = [
         ":kera_webpki_algs",
-        "//kera-x509:kera_x509",
         "//third_party/rustls-pki-types:pki_types",
         "//third_party/rustls-webpki:webpki",
         "@rattle//library/std",

@@ -5,13 +5,16 @@ The primitives under these two crates are in `crypto.md`.
 
 ## `kera-x509`
 
-`kera-tls` no longer checks a chain, a host or a signature with `kera-x509`: rustls-webpki does, as "rustls-webpki in place of kera-x509" says.
-What `kera-tls` still takes from the crate is `TrustAnchors`, which reads a PEM bundle, the system's or a file's, and `TlsConfig::new` turns each of its certificates into an anchor of webpki's.
-#32 moves `TrustAnchors` into `kera-tls` and deletes the crate.
-Until then its own checker, `verify_server` and what it calls, is still in the crate, run by the crate's tests and by `kera-webpki-algs:bench`, which times it against webpki, and by nothing else.
+`kera-x509` was Keratine's own X.509 crate, and it is gone (#32).
+rustls-webpki checks every chain, host and signature since #25, as "rustls-webpki in place of kera-x509" says, and the last thing that `kera-tls` took from the crate, `TrustAnchors`, now lives in `kera-tls` itself.
+What this section says of the crate's checker is kept for the reasons behind it; its test chains run through webpki in `kera-webpki-algs/chains`, whose tests keep the OpenSSL script that made them.
 
-The bundle is read with the crate's own parser, so an anchor still has to pass it: one-byte tags, definite lengths in their shortest form, nothing left over, and a certificate of at most 64 KiB.
-A block that it can't read is skipped and counted, since a system bundle may hold some, and an anchor whose key it doesn't know, such as P-521 or Ed25519, is read and kept; `TlsConfig::new` then leaves out any that webpki can't read.
+`kera_tls::TrustAnchors` reads a PEM bundle, the system's (`SYSTEM_BUNDLE`) or a file's, with rustls-pki-types' PEM reader, `CertificateDer::pem_slice_iter`, and turns each certificate into webpki's `TrustAnchor` with `webpki::anchor_from_trusted_cert`, once, when the bundle is read.
+So webpki's parser is the only X.509 parser on a program's path, where the bundle used to go through `kera-x509`'s full parser only for its DER to be handed to webpki.
+A `CERTIFICATE` block that webpki can't read is skipped and counted, since a system bundle may hold some; other blocks, such as a private key, and text between blocks are passed over; a text that isn't PEM, a block with no end line or a body that isn't base64, is an error.
+Its error is `kera_tls::AnchorsError`, of its own and not a variant of `TlsError`, since reading a file of anchors is no part of a connection: `Io`, `Pem`, and `Certificate` for one given to `add` that webpki can't read.
+`TlsConfig::new` takes the anchors as they are, in an `Arc`, and converts nothing.
+Rejected: keeping a length limit on the text, as `kera-x509` had at 16 MiB, since the bundle is the program's configuration and not a peer's data, and pki-types bounds a block at 256 MiB.
 
 The rules of the check are webpki's now, and "What changes in kera-tls" lists what a server meets that it didn't.
 The crate's checker searched from the leaf through any intermediate whose subject was the issuer wanted, at most eight intermediates deep, over at most 16 certificates from a server and 64 signatures, and matched a host by RFC 6125 against subjectAltName alone.
@@ -125,7 +128,7 @@ A panic aborts the process, and the dialect checks overflow, so the ported code 
 
 ### What changes in kera-tls
 
-`TlsConfig::new` still takes `kera_x509::TrustAnchors`, and turns each anchor into webpki's `TrustAnchor` once, when the configuration is made.
+`TlsConfig::new` took `kera_x509::TrustAnchors` at first, and turned each anchor into webpki's `TrustAnchor` once, when the configuration was made; since #32 it takes `kera_tls::TrustAnchors`, which holds them as webpki's already ("`kera-x509`").
 The handshake parses the leaf with `EndEntityCert`, checks the chain with `verify_for_usage` for serverAuth at the configuration's time, the host with `verify_is_valid_for_subject_name`, and CertificateVerify with `EndEntityCert::verify_signature` and the algorithm of its scheme; a scheme whose key doesn't fit the leaf's, a curve or an RSA scheme with an ECDSA key, is illegal_parameter.
 `TlsError::Certificate` holds webpki's `Error`, mapped to the same alerts as before; `peer_certificates` gives `CertificateDer`s; `keratine-client` reports a bundle it can't read as `ClientError::Io`, since that is no TLS error.
 
@@ -147,6 +150,7 @@ The live check passed against `www.google.com`, `github.com`, `example.com` and 
 
 It goes.
 Nothing checks a chain, a host or a signature with it any more, and webpki does all that it did, and nameConstraints, CRLs and the review that comes with rustls.
-What is left is `TrustAnchors`, which reads a PEM bundle for `kera-tls`'s configuration, and `X509Error`, its errors; `keratine-client`, `kera-otlp`, `keratine-mysql` and `keratine-postgres` name the type.
-Moving `TrustAnchors` into `kera-tls` over pki-types' PEM reader, and then deleting `kera-x509`, is the next step, #32; it wasn't taken here because `keratine-mysql` and `keratine-postgres` were being rewritten for #27 at the same time.
+What was left was `TrustAnchors`, which read a PEM bundle for `kera-tls`'s configuration, and `X509Error`, its errors; `keratine-client`, `kera-otlp`, `keratine-mysql` and `keratine-postgres` named the type.
+Moving `TrustAnchors` into `kera-tls` over pki-types' PEM reader, and then deleting `kera-x509`, was the next step; it wasn't taken here because `keratine-mysql` and `keratine-postgres` were being rewritten for #27 at the same time, and #32 took it.
+`kera-webpki-algs:bench` times webpki alone since then; `notes/load.md` keeps the comparison.
 Its test chains already live on in `kera-webpki-algs/chains`, with what each test expects in webpki's terms.

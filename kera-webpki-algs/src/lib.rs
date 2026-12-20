@@ -19,8 +19,8 @@
 //! time.
 //!
 //! The crate depends on std, the other `kera_*` crates and `pki_types`, which defines the trait; it doesn't depend on
-//! webpki, so webpki's own tests can take it, and run its `alg_tests.rs` against these algorithms. kera-x509's test
-//! chains go through webpki with them in `chains/`.
+//! webpki, so webpki's own tests can take it, and run its `alg_tests.rs` against these algorithms. The test
+//! chains of kera-x509, the crate that webpki replaced, go through webpki with them in `chains/`.
 
 use std::fmt;
 
