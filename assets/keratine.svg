@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="342" height="88" viewBox="0 0 1026 264" role="img" aria-labelledby="title">
+  <title id="title">Keratine</title>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      #mark { fill: #618aff; }
+      #type { fill: #f0f4fa; }
+    }
+  </style>
+  <g id="mark" fill="#0033e6">
+    <path d="M69 70 186 2V67L96 119V171L69 155Z"/>
+    <path d="M153 93 196 68 265 108V253L207 219V124Z"/>
+    <path d="M1 190 59 157 144 209 200 177V215L117 262Z"/>
+  </g>
+  <g id="type" fill="#101010" fill-rule="evenodd" transform="translate(333 82)">
+    <path d="M0 0H29V55L77 0H113L63 55 115 124H80L43 75 29 90V124H0Z"/>
+    <path id="e" d="M207 84H135C137 97 146 104 159 104Q172 104 178 95H205
+      C199 116 182 127 158 127C127 127 106 107 106 76S127 26 157 26
+      C188 26 207 47 207 78ZM135 66H179C177 55 169 48 157 48S138 55 135 66Z"/>
+    <path d="M214 29H241V44Q251 23 274 28V55C254 50 242 61 242 79V124H214Z"/>
+    <path d="M285 36Q301 26 322 26C350 26 366 39 366 63V124H339V113
+      Q329 127 309 127C288 127 275 115 275 97C275 72 298 59 338 67V64
+      Q338 49 318 49Q301 49 285 60ZM338 84C316 80 303 84 303 95
+      Q303 106 317 106C330 106 338 98 338 87Z"/>
+    <path d="M386 5H413V29H435V51H413V90Q413 105 435 100V123
+      C402 130 386 120 386 96V51H371V29H386Z"/>
+    <circle cx="460" cy="5" r="16"/>
+    <path d="M446 29H474V124H446Z"/>
+    <path d="M488 29H515V42Q525 26 544 26C567 26 582 41 582 66V124H554V71
+      Q554 52 536 52C524 52 516 61 516 75V124H488Z"/>
+    <use xlink:href="#e" x="485"/>
+  </g>
+</svg>

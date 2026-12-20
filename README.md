@@ -1,4 +1,4 @@
-# Keratine
+# ![Keratine](assets/keratine.svg)
 
 Thin layers, proven strong.
 
