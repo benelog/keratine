@@ -1,11 +1,11 @@
 # rustls-webpki, ported to the Rust dialect
 
 rustls-webpki 0.104.0-alpha.9, with rustls-pki-types 1.16.0 (`../rustls-pki-types`) and untrusted 0.9.0 (`../untrusted`), taken from crates.io on 20 December 2026 and compiled as Rattle's Rust dialect, with the features `alloc` and `std`.
-It is an alpha: 0.104.0 has no date, and the alpha was taken for its keyCertSign check, as `notes/decisions/tls.md` ("rustls-webpki 0.104.0-alpha.9 (#34)") says, so 0.104.0 may need the port taken again.
+It is an alpha: 0.104.0 has no date, and the alpha was taken for its keyCertSign check, as `notes/decisions/certificates.md` ("rustls-webpki 0.104.0-alpha.9 (#34)") says, so 0.104.0 may need the port taken again.
 The unit tests come from the repository's tag `v/0.104.0-alpha.9`, whose `src/` matches the crate's but for `test_utils.rs`, which is left out.
 rustls-webpki 0.103.17 was the version ported first (#25); what changed in the move is in the same file.
 Each crate keeps its licence file: ISC for webpki and untrusted, MIT or Apache-2.0 for pki-types.
-`notes/decisions/tls.md` ("rustls-webpki in place of kera-x509") says why it is here and what it replaced.
+`notes/decisions/certificates.md` ("rustls-webpki in place of kera-x509") says why it is here and what it replaced.
 
 ## What was changed
 

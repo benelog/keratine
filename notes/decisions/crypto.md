@@ -10,10 +10,10 @@ The first phase, the primitives:
 
 - `kera-sha` has SHA-384 and SHA-512 (one compression function), HMAC-SHA-384, and HKDF-Extract and HKDF-Expand over SHA-256 and SHA-384.
 - `kera-aead` has AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305, each a key type with `seal` and `open`.
-- `kera-ecc` has X25519, ECDH on P-256, and ECDSA P-256 verification; ECDSA P-384 verification came later, for `kera-x509` (see `tls.md`).
+- `kera-ecc` has X25519, ECDH on P-256, and ECDSA P-256 verification; ECDSA P-384 verification came later, for `kera-x509` (see `certificates.md`).
 - `kera-rsa` verifies RSASSA-PSS and RSASSA-PKCS1-v1_5 signatures with SHA-256 and SHA-384.
 
-The second phase is `kera-x509` for certificates and `kera-tls` for the handshake, the key schedule and the record layer, and TLS in the MySQL driver; `tls.md` has what was decided there.
+The second phase is `kera-x509` for certificates and `kera-tls` for the handshake, the key schedule and the record layer, and TLS in the MySQL driver; `certificates.md` and `tls.md` have what was decided there.
 HKDF-Expand-Label belongs to `kera-tls`, since its label format is TLS's own.
 
 Each crate is tested against the vectors of its specification (FIPS 180-4 and 197, the GCM specification, RFC 4231, 5869, 7748 and 8439) and against Wycheproof cases copied into the tests as hexadecimal constants, with the file and the tcId, since a test can't fetch them and Rattle has no `include_bytes!`.
@@ -144,7 +144,7 @@ Each was compiled from its crates.io source with the compiler bootstrapped on 19
 - **rustls-webpki → kera-x509: it compiles.**
   `rustls-webpki` 0.103.17 has no unsafe code, and with `rustls-pki-types` 1.16.0 and `untrusted` 0.9.0 it compiled in the dialect, with `alloc` and `std`, after three changes: its and pki-types' 27 `include_bytes!` of DER files written out as byte arrays, which a script does, two lines of pki-types (a match arm that binds `&&str` where the dialect wants `*s`, and a `R: BufRead + ?Sized` parameter given a `dyn BufRead`, which the dialect refuses, written as `&mut dyn BufRead`), and the zeroize shim.
   It brings what kera-x509 lacks, nameConstraints, CRLs and years of fuzzing, and its signature algorithms are a trait, so kera-ecc and kera-rsa can supply them.
-  It wasn't proved or run against certificates here; porting it, and proving it, is #25, which "rustls-webpki in place of kera-x509" in `tls.md` describes.
+  It wasn't proved or run against certificates here; porting it, and proving it, is #25, which "rustls-webpki in place of kera-x509" in `certificates.md` describes.
 - **rustls → kera-tls: not yet.**
   `rustls` 0.23.49 forbids unsafe code and its build script does nothing without the `read_buf` feature, but with the shims above, `subtle` 2.6.1 with `core_hint_black_box` (its default reads through `read_volatile`), and `once_cell` 1.21.3 with its two `clone_from` overrides removed (the dialect makes a provided method final), it stopped at `Arc<dyn Trait>`: its verifiers, certificate resolvers, session stores, signing keys and time provider are `Arc<dyn …>` in ten fields, and the dialect has `Box<dyn T>` alone.
   That is its plug-in design throughout, not a few lines, so kera-tls stays until the dialect has `Arc<dyn T>`; then server-side TLS and resumption are the reason to try again.

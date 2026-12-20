@@ -19,7 +19,8 @@ A file is meant to be read whole, so one that grows past about 300 lines is spli
 - `decisions/http2.md`, HTTP/2: "HPACK: `kera-hpack` (#28)", "HTTP/2 in the client: `kera-h2` (#29)", "HTTP/2 in the server: prior knowledge (#36)".
 - `decisions/gzip.md`, compression: "gzip: `kera-gzip` (#51)", "Compression where no proxy compresses: `keratine-gzip` (#53)".
 - `decisions/time.md`, dates and time: "Dates and time: `kera-time` (#54)", "Zones: fixed offsets now, the zone database later (#54)", "The calendar elsewhere".
-- `decisions/tls.md`, certificates and TLS: "`kera-x509`", "`kera-tls`", "A handshake's cost, and why it is neither cached nor resumed (#48)", "The server's side (#38)", "rustls-webpki in place of kera-x509 (#25)".
+- `decisions/tls.md`, TLS: "`kera-tls`", "A handshake's cost, and why it is neither cached nor resumed (#48)", "The server's side (#38)".
+- `decisions/certificates.md`, certificates: "`kera-x509`", "rustls-webpki in place of kera-x509 (#25)".
 
 ## Rattle's Rust dialect first, contracts where they pay
 
