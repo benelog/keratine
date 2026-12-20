@@ -63,11 +63,20 @@ Rejected:
 
 ### Constant time and wiping
 
-Every function that touches a secret has had its machine code read, in the test harnesses: SHA-1, SHA-256, SHA-384 and SHA-512 with their block buffers and padding, HMAC and HKDF, the AEADs, X25519 and P-256 ECDH, and `kera-tls`'s key schedule, key exchange and record protection.
+Every function that touches a secret has had its machine code read, in the test harnesses: SHA-1, SHA-256, SHA-384 and SHA-512 with their block buffers and padding, HMAC and HKDF, the AEADs, X25519 and P-256 ECDH, and in `kera-tls` the drawing of the scalars, the handshake, the key schedule, the key exchange, the key share after a HelloRetryRequest, Finished both ways, KeyUpdate, the record protection and the drops that wipe a connection.
 `tools/constant-time.sh` lists their conditional jumps, calls and indexed accesses, `tools/constant-time.txt` is the listing as it was last read, and `tools/README.md` says how to read it and how to run the check again after a compiler change, so that only what changed has to be read.
 In SHA-2, HMAC and HKDF, which use wrapping arithmetic, the only conditional jumps are the stack check, loop counters, overflow and bounds checks of public indices (multiplications such as `i * 4`, unrolled with a constant `i`, that the compiler didn't fold), the lengths of keys and messages, and the allocator's paths on a buffer's size.
 Their only indexed accesses are the message schedule and the round constants by the round's counter, and the allocator's tables by size class, so nothing there had to change.
 In `kera-tls`, the key schedule branches on the hash's kind, on lengths and on `Result`s; removing a record's padding branches on the plaintext's last bytes, as RFC 8446 (5.4) allows.
+
+On 20 December 2026 (#41) the listing was found stale: on unchanged sources it differed from `tools/constant-time.txt` in ten `kera-tls` functions, `Protection`'s `seal`, `open`, `new` and `next_nonce`, `shared_secret`, `key_exchange`, `Schedule`'s `handshake` and `master`, `expand_label`, and `finished_data`, which had been inlined before.
+They had grown when `TlsError::Certificate` came to hold webpki's error, which widened every `Result` they pass on; read again with `--full`, each branches only where it did before, on `Result`s, the suite, lengths and the sequence number, and wipes what it did.
+The same reading added what no pattern had matched: `ClientSecrets::generate` and `connect`, `handshake`, `retry`, `read_server_finished`, `send_client_finished`, `TlsStream::post_handshake`, the drops of `Records` and `TlsStream`, and the copies of `equal_in_constant_time`, HKDF and `ChaCha20Poly1305::from_slice` that the TLS harness links.
+`read_server_finished` compares the server's Finished by a call to `equal_in_constant_time`, which is not inlined, ORs the XOR of every byte with no early exit, and branches only on the two lengths; the one branch after the call is on its verdict.
+`retry` and `generate` branch on `p256_public_key`'s verdict on a scalar, which is public in the sense of "What a reader checks": a scalar out of range is drawn again.
+Every function passed, and one was fixed: `generate` returned on a failed read of `/dev/urandom` without wiping the X25519 scalar or a P-256 candidate, so it now reads them into the `ClientSecrets` whose `Drop` wipes them.
+`generate` and `connect` weren't in the harness at all, since the tests gave fixed secrets, so two tests now call them.
+The record layer and `TlsStream`'s `read` and `receive` are not listed: they move plaintext by copy and branch only on content types, lengths, the alert's byte and `Result`s, never index by it, and hold no key.
 
 Rattle's std has no volatile write, and an optimizer may drop a store that nothing reads again, which is what a wipe before a value dies is.
 `kera-wipe`'s `wipe`, `wipe_u32` and `wipe_u64` store zeros through the slice they are given, in a function marked `#[inline(never)]`, and then pass the slice to `black_box`.
@@ -92,6 +101,8 @@ What isn't:
 
 - Copies that a move leaves behind: moving a value copies its bytes, and only the place where it is dropped is wiped, so `Sha256::finish(self)` leaves a copy of the hasher in its caller's frame.
   A `Vec` moves only its pointer, which is why `Secret` holds one.
+  A `kera-tls` `Protection` holds its AEAD's expanded key inline, 1,768 bytes with AES-GCM's round keys and powers of H, and moves through two or three stack slots between `Protection::new` and the `Records` that keep it, in `key_exchange`, `send_client_finished` and `post_handshake`; those copies aren't wiped either.
+- Finished's verify_data, the server's as computed and the client's as sent: each is an HMAC over a transcript that is over, which goes to the peer under the handshake key and opens nothing later.
 - Registers and stack slots of the computations, such as the ladders' points, the AES and ChaCha20 states, GHASH's accumulator, and values returned by value, such as a digest or the shared secret before `kera-tls` wraps it.
   Later calls reuse that stack, but nothing clears it on purpose.
 - What a caller holds: a key passed to `Aes128Gcm::new` or `hmac_sha256` is the caller's to wipe, and plaintexts aren't wiped.

@@ -314,6 +314,11 @@ These came from proving rustls-webpki, rustls-pki-types and untrusted as the dia
   `4 * (MASK_51 - 18)` in a loop body compiled to a run-time `mul` and an overflow branch; put such values in a `const`.
 - Rattle doesn't prove timing, so check the inner loops' machine code (`objdump`) and say in the crate's docs that constant time is tested, not proved.
   `tools/constant-time.sh` lists the jumps, calls and indices of every function that touches a secret; `tools/README.md` says how to read it.
+- **A change to a type that a function only passes on can change its machine code.**
+  When `kera-tls`'s `TlsError::Certificate` came to hold webpki's error, ten functions of its key schedule and record protection grew by 5 to 15% (`seal` from 873 to 984 bytes) and `finished_data` stopped being inlined, with no change to their source, so `tools/constant-time.sh` differed from `tools/constant-time.txt` until it was read again (#41).
+  Run it after any change to a crate that the listing covers, not only to its crypto.
+- **Only what a test calls is in a test harness.**
+  `ClientSecrets::generate` and `connect` were in no harness, since the tests gave fixed secrets, and `branches.py` can't list what isn't linked; a test that calls them put them there.
 - **A wipe needs `kera-wipe`.**
   A loop of zero stores before a value dies is a dead store that an optimizer may drop; `kera_wipe::wipe` stores in a function that is never inlined, and its call stays.
 

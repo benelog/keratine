@@ -94,26 +94,26 @@ impl Drop for ClientSecrets {
 }
 
 impl ClientSecrets {
+    /// The scalars are read straight into the struct, so that its `Drop` wipes them on every way out, a failed read
+    /// of the kernel's random numbers included.
     pub(crate) fn generate() -> Result<ClientSecrets, TlsError> {
-        let mut random = [0u8; 32];
-        let mut session_id = vec![0u8; 32];
-        let mut key_share_secret = [0u8; 32];
-        random_bytes(&mut random)?;
-        random_bytes(&mut session_id)?;
-        random_bytes(&mut key_share_secret)?;
+        let mut secrets = ClientSecrets {
+            random: [0u8; 32],
+            session_id: vec![0u8; 32],
+            key_share_secret: [0u8; 32],
+            p256_secret: [0u8; 32],
+            hellos: Vec::new(),
+        };
+        random_bytes(&mut secrets.random)?;
+        random_bytes(&mut secrets.session_id)?;
+        random_bytes(&mut secrets.key_share_secret)?;
         // A random 256-bit number is at least P-256's order with a chance of about 2^-32, and then drawn again.
-        let mut p256_secret = [0u8; 32];
         for _ in 0..8 {
-            random_bytes(&mut p256_secret)?;
-            if kera_ecc::p256_public_key(&p256_secret).is_ok() {
-                let secrets = ClientSecrets { random, session_id, key_share_secret, p256_secret, hellos: Vec::new() };
-                kera_wipe::wipe(&mut key_share_secret);
-                kera_wipe::wipe(&mut p256_secret);
+            random_bytes(&mut secrets.p256_secret)?;
+            if kera_ecc::p256_public_key(&secrets.p256_secret).is_ok() {
                 return Ok(secrets);
             }
         }
-        kera_wipe::wipe(&mut key_share_secret);
-        kera_wipe::wipe(&mut p256_secret);
         Err(TlsError::internal("the kernel's random numbers gave no P-256 scalar"))
     }
 }

@@ -40,11 +40,24 @@ list "$bin/kera-ecc/kera_ecc_test_harness" \
     '^kera_ecc::(field25519|x25519)::' \
     '^kera_ecc::p256_ecdh::'
 
-# The TLS key schedule and the record protection.
+# TLS: the key schedule and the record protection; drawing the scalars, and the handshake, which holds them and the
+# schedule; the key exchange, the new key share after a HelloRetryRequest, and Finished both ways, with the comparison
+# of the server's; KeyUpdate; the drops that wipe a connection's secrets and IVs; and the forms of HKDF and of
+# ChaCha20-Poly1305's key that this harness links. Generic functions show once for each stream type.
 list "$bin/kera-tls/kera_tls_test_harness" \
     '^kera_tls::schedule::' \
     '^kera_tls::cipher::impl-Protection::' \
-    '^kera_tls::handshake::impl-Client-a::(shared_secret|key_exchange)$'
+    '^kera_tls::handshake::impl-ClientSecrets::generate$' \
+    '^kera_tls::stream::connect$' \
+    '^kera_tls::handshake::handshake$' \
+    '^kera_tls::handshake::impl-Client-a::(shared_secret|key_exchange)$' \
+    '^kera_tls::handshake::impl-Client-a::retry$' \
+    '^kera_tls::handshake::impl-Client-a::(read_server_finished|send_client_finished)$' \
+    '^kera_tls::stream::impl-TlsStream-S::post_handshake$' \
+    '^kera_tls::(record::Records|stream::TlsStream)::impl-Drop::drop$' \
+    '^kera_aead::equal_in_constant_time$' \
+    '^kera_aead::chacha20poly1305::impl-ChaCha20Poly1305::from_slice$' \
+    '^kera_sha::hkdf::'
 
 # RustCrypto's sha2, its portable backend as ported for #24 (notes/decisions/crypto.md, "Porting RustCrypto and rustls"), and
 # the hashers around it.

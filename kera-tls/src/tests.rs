@@ -1116,3 +1116,42 @@ fn adds_a_certificate_that_webpki_reads() {
     let error = TrustAnchors::from_pem_file("/nonexistent/kera-tls/bundle.pem").unwrap_err();
     assert!(matches!(error, AnchorsError::Io(_)), "{:?}", error);
 }
+
+#[test]
+fn generates_fresh_secrets_with_a_p256_scalar_in_range() {
+    let first = ClientSecrets::generate().unwrap();
+    let second = ClientSecrets::generate().unwrap();
+    assert!(kera_ecc::p256_public_key(&first.p256_secret).is_ok());
+    assert!(kera_ecc::p256_public_key(&second.p256_secret).is_ok());
+    assert_eq!(first.session_id.len(), 32);
+    assert!(first.hellos.is_empty());
+    assert_ne!(first.random, second.random);
+    assert_ne!(first.session_id, second.session_id);
+    assert_ne!(first.key_share_secret, second.key_share_secret);
+    assert_ne!(first.p256_secret, second.p256_secret);
+}
+
+/// `connect` draws its own secrets, so two ClientHellos to a server that then says nothing differ in their random
+/// and session id; the handshake ends with an error of the transport, and no alert.
+#[test]
+fn connect_sends_a_client_hello_of_its_own_secrets() {
+    let mut hellos = Vec::new();
+    for _ in 0..2 {
+        let mut server = Script::new(&[]);
+        let error = match connect(&mut server, &rfc_config()) {
+            Ok(_) => panic!("the handshake should fail"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, TlsError::Io(_)), "{:?}", error);
+        let output = server.output;
+        // A record of a handshake message, ClientHello, saying TLS 1.0, and no more.
+        assert_eq!(output[..3].to_vec(), vec![22u8, 0x03, 0x01]);
+        assert_eq!(output.len(), 5 + ((output[3] as usize) << 8 | output[4] as usize));
+        assert_eq!(output[5], 1);
+        // The random, then a session id of 32 bytes.
+        assert_eq!(output[43], 32);
+        hellos.push(output[11..76].to_vec());
+    }
+    assert_ne!(hellos[0][..32].to_vec(), hellos[1][..32].to_vec());
+    assert_ne!(hellos[0][33..].to_vec(), hellos[1][33..].to_vec());
+}

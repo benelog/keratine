@@ -2033,66 +2033,334 @@
   call   +0x145: call <core::slice::out_of_bounds>
   -- 5 jumps, 4 calls, 1 indexed accesses, 0 divisions
 
-== kera_tls::cipher::impl-Protection::seal  (873 bytes, 216 instructions)
-  jump   +0x00d: jl <_overflow>  (out, after cmp %r15,%rsp)
-  jump   +0x024: ja +0x312  (forward, after cmp $0xfffffffffffffffe,%rbp)
-  call   +0x031: call <alloc::alloc::allocate>
-  call   +0x06b: call <alloc::vec::editing::with_clones>
-  jump   +0x08f: jne +0xd3  (forward, after cmp %rcx,%rbx)
-  call   +0x0c1: call <alloc::vec::buffer::resize_or_abort>
-  index  +0x0d8: mov %r12b,(%rdi,%rbx,1)
-  jump   +0x0ee: ja +0x32f  (forward, after cmp $0xffffffffffffffef,%rcx)
-  call   +0x11a: call <kera_tls::cipher::impl-Protection::next_nonce>
-  jump   +0x12c: jne +0x139  (forward, after cmp $0xffffffffffffffff,%r12)
-  call   +0x142: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  jump   +0x166: jne +0x18f  (forward, after test %ebx,%ebx)
-  call   +0x185: call <kera_aead::gcm::impl-Gcm::seal>
-  jump   +0x192: jne +0x1ca  (forward, after cmp $0x1,%ebx)
-  call   +0x1b1: call <kera_aead::gcm::impl-Gcm::seal>
-  call   +0x1e7: call <kera_aead::chacha20poly1305::impl-ChaCha20Poly1305::seal>
-  jump   +0x201: je +0x215  (forward, after test %r10,%r10)
-  jump   +0x231: jne +0x244  (forward, after cmp $0xffffffffffffffff,%r13)
-  call   +0x249: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  jump   +0x275: jb +0x34c  (forward, after cmp $0x5,%rdx)
-  call   +0x282: call <alloc::alloc::allocate>
-  call   +0x2ac: call <alloc::vec::editing::with_clones>
-  call   +0x2d5: call <alloc::vec::editing::with_clones>
-  call   +0x2e8: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x2f2: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x325: call <core::panicking::failed_operator_at>
-  call   +0x342: call <core::panicking::failed_operator_at>
-  call   +0x35f: call <core::panicking::failed_operator_at>
+== kera_tls::stream::connect  (401 bytes, 72 instructions)
+  jump   +0x00c: jl <_overflow>  (out, after cmp %r15,%rax)
+  call   +0x02d: call <kera_tls::handshake::impl-ClientSecrets::generate>
+  jump   +0x03d: je +0xc0  (forward, after test %rcx,%rcx)
+  call   +0x139: call <kera_tls::stream::connect_with>
+  call   +0x148: call <kera_wipe::wipe>
+  call   +0x157: call <kera_wipe::wipe>
+  call   +0x161: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x16e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x183: call <rattle_copy>
+  -- 2 jumps, 7 calls, 0 indexed accesses, 0 divisions
+== kera_tls::handshake::impl-ClientSecrets::generate  (1787 bytes, 294 instructions)
+  jump   +0x00e: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x01e: call <std::vec::reusing::from_zero>
+  call   +0x0ca: call <kera_tls::handshake::random_bytes>
+  jump   +0x0dc: je +0x1e5  (forward, after cmp $0xff,%ebx)
+  call   +0x130: call <kera_wipe::wipe>
+  call   +0x13f: call <kera_wipe::wipe>
+  call   +0x149: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x153: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1ef: call <kera_tls::handshake::random_bytes>
+  jump   +0x201: je +0x30a  (forward, after cmp $0xff,%ebx)
+  call   +0x255: call <kera_wipe::wipe>
+  call   +0x264: call <kera_wipe::wipe>
+  call   +0x26e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x278: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x314: call <kera_tls::handshake::random_bytes>
+  jump   +0x326: je +0x42f  (forward, after cmp $0xff,%ebx)
+  call   +0x37a: call <kera_wipe::wipe>
+  call   +0x389: call <kera_wipe::wipe>
+  call   +0x393: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x39d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x434: jge +0x5fd  (forward, after cmp $0x8,%ebx)
+  call   +0x44b: call <kera_tls::handshake::random_bytes>
+  jump   +0x45e: je +0x567  (forward, after cmp $0xff,%r12d)
+  call   +0x4b2: call <kera_wipe::wipe>
+  call   +0x4c1: call <kera_wipe::wipe>
+  call   +0x4cb: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x4d5: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x574: call <kera_ecc::p256_ecdh::p256_public_key>
+  jump   +0x583: jne +0x431  (back, after test %ecx,%ecx)
+  call   +0x646: call <kera_wipe::wipe>
+  call   +0x655: call <kera_wipe::wipe>
+  call   +0x65f: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x669: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  -- 7 jumps, 26 calls, 0 indexed accesses, 0 divisions
+== kera_tls::handshake::handshake  (6644 bytes, 1241 instructions)
+  jump   +0x00e: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x028: jne +0x5c  (forward, after test %rdx,%rdx)
+  call   +0x088: call <core::iter::iterator::Iterator::sum>
+  call   +0x0be: call <core::iter::iterator::Iterator::any>
+  jump   +0x0c8: jne +0xd5  (forward, after test %dl,%dl)
+  jump   +0x0d3: jbe +0x107  (forward, after cmpq $0xff00,0x8(%rsp))
+  call   +0x10f: call <kera_ecc::x25519::x25519_public_key>
+  call   +0x179: call <alloc::vec::editing::with_clones>
+  call   +0x218: call <kera_tls::handshake::impl-Client-a::client_hello>
+  jump   +0x234: jne +0x253  (forward, after cmp $0xff,%r10d)
+  call   +0x278: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x2bf: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x2ec: je +0x335  (forward, after test %r10,%r10)
+  call   +0x313: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x407: call <alloc::vec::editing::with_clones>
+  call   +0x445: call <kera_tls::record::impl-Records-S::write_records>
+  jump   +0x458: je +0x611  (forward, after cmp $0xff,%r10d)
+  call   +0x483: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x4ca: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x511: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x53e: je +0x587  (forward, after test %r10,%r10)
+  call   +0x565: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x614: call <kera_tls::handshake::next_message>
+  jump   +0x630: jne +0x64f  (forward, after cmp $0xff,%r10d)
+  call   +0x674: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x6bb: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x702: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x72f: je +0x778  (forward, after test %r10,%r10)
+  call   +0x756: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x81a: call <kera_tls::handshake::parse_server_hello>
+  jump   +0x82a: je +0x891  (forward, after cmp $0x2,%edx)
+  call   +0x8ee: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x8fb: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x908: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x915: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x925: je +0x934  (forward, after test %rdx,%rdx)
+  call   +0x92f: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x9eb: call <kera_tls::handshake::impl-Client-a::check_server_hello>
+  jump   +0xa1a: je +0xb49  (forward, after cmp $0xff,%edx)
+  call   +0xa28: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xa35: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0xa45: je +0xa54  (forward, after test %rdx,%rdx)
+  call   +0xa4f: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xa5c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xa69: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xa76: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xa83: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0xa93: je +0xaa2  (forward, after test %rdx,%rdx)
+  call   +0xa9d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0xb53: je +0xf3d  (forward, after test %edx,%edx)
+  call   +0xb84: call <kera_tls::handshake::impl-Client-a::retry>
+  jump   +0xb94: je +0xc87  (forward, after cmp $0x2,%edx)
+  call   +0xcf6: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xd03: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0xd13: je +0xd22  (forward, after test %rdx,%rdx)
+  call   +0xd1d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xd2a: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xd37: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xd44: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xd51: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0xd61: je +0xd70  (forward, after test %rdx,%rdx)
+  call   +0xd6b: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xe31: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xe3e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0xe4e: je +0xe5d  (forward, after test %rdx,%rdx)
+  call   +0xe58: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xf16: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xf9f: call <alloc::vec::editing::with_clones>
+  call   +0xfe0: call <kera_tls::handshake::impl-Client-a::key_exchange>
+  jump   +0xff0: je +0x1047  (forward, after cmp $0x2,%edx)
+  call   +0x10b0: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x10bd: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x10cd: je +0x10dc  (forward, after test %rdx,%rdx)
+  call   +0x10d7: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x10e4: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x10f1: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x10fe: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x110b: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x111b: je +0x112a  (forward, after test %rdx,%rdx)
+  call   +0x1125: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x11e8: call <kera_tls::handshake::impl-Client-a::read_server_parameters>
+  jump   +0x1219: je +0x13af  (forward, after cmp $0xff,%edx)
+  call   +0x122f: call <kera_wipe::wipe>
+  call   +0x123c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1251: call <kera_wipe::wipe>
+  call   +0x125e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1273: call <kera_wipe::wipe>
+  call   +0x1280: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x128d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x129a: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x12aa: je +0x12b9  (forward, after test %rdx,%rdx)
+  call   +0x12b4: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x12c1: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x12ce: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x12db: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x12e8: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x12f8: je +0x1307  (forward, after test %rdx,%rdx)
+  call   +0x1302: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x140b: call <kera_tls::handshake::impl-Client-a::read_server_certificate>
+  jump   +0x143c: jne +0x1465  (forward, after cmp $0xff,%edx)
+  jump   +0x1470: je +0x147f  (forward, after test %rdx,%rdx)
+  call   +0x147a: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x148f: call <kera_wipe::wipe>
+  call   +0x149c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x14b1: call <kera_wipe::wipe>
+  call   +0x14be: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x14d3: call <kera_wipe::wipe>
+  call   +0x14e0: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x14ed: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x14fa: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x150a: je +0x1519  (forward, after test %rdx,%rdx)
+  call   +0x1514: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1521: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x152e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x153b: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1548: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x1558: je +0x1567  (forward, after test %rdx,%rdx)
+  call   +0x1562: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1622: call <kera_tls::handshake::impl-Client-a::read_server_finished>
+  jump   +0x1655: je +0x1815  (forward, after cmp $0xff,%edx)
+  call   +0x1663: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x1673: je +0x1682  (forward, after test %rdx,%rdx)
+  call   +0x167d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1692: call <kera_wipe::wipe>
+  call   +0x169f: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x16b4: call <kera_wipe::wipe>
+  call   +0x16c1: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x16d6: call <kera_wipe::wipe>
+  call   +0x16e3: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x16f0: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x16fd: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x170d: je +0x171c  (forward, after test %rdx,%rdx)
+  call   +0x1717: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1724: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1731: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x173e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x174b: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x175b: je +0x176a  (forward, after test %rdx,%rdx)
+  call   +0x1765: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x18a8: call <kera_tls::handshake::impl-Client-a::send_client_finished>
+  call   +0x18bd: call <kera_wipe::wipe>
+  call   +0x18ca: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x18df: call <kera_wipe::wipe>
+  call   +0x18ec: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1901: call <kera_wipe::wipe>
+  call   +0x190e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x191b: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1928: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x1938: je +0x1947  (forward, after test %rdx,%rdx)
+  call   +0x1942: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x194f: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x195c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1969: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1976: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x1986: je +0x1995  (forward, after test %rdx,%rdx)
+  call   +0x1990: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  -- 36 jumps, 120 calls, 0 indexed accesses, 0 divisions
+== kera_tls::cipher::impl-Protection::seal  (984 bytes, 238 instructions)
+  jump   +0x010: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x027: ja +0x381  (forward, after cmp $0xfffffffffffffffe,%rbp)
+  call   +0x034: call <alloc::alloc::allocate>
+  call   +0x06e: call <alloc::vec::editing::with_clones>
+  jump   +0x092: jne +0xd6  (forward, after cmp %rdi,%rbx)
+  call   +0x0c4: call <alloc::vec::buffer::resize_or_abort>
+  index  +0x0db: mov %r13b,(%rdi,%rbx,1)
+  jump   +0x0f1: ja +0x39e  (forward, after cmp $0xffffffffffffffef,%rdi)
+  call   +0x11e: call <kera_tls::cipher::impl-Protection::next_nonce>
+  jump   +0x136: jne +0x15f  (forward, after cmp $0xff,%edx)
+  call   +0x177: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x1ad: jne +0x1d7  (forward, after test %ebx,%ebx)
+  call   +0x1cd: call <kera_aead::gcm::impl-Gcm::seal>
+  jump   +0x1da: jne +0x213  (forward, after cmp $0x1,%ebx)
+  call   +0x1fa: call <kera_aead::gcm::impl-Gcm::seal>
+  call   +0x231: call <kera_aead::chacha20poly1305::impl-ChaCha20Poly1305::seal>
+  jump   +0x24b: je +0x25e  (forward, after test %r10,%r10)
+  jump   +0x280: jne +0x293  (forward, after cmp $0xff,%ecx)
+  call   +0x2a6: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x2e3: jb +0x3bb  (forward, after cmp $0x5,%rcx)
+  call   +0x2f0: call <alloc::alloc::allocate>
+  call   +0x31a: call <alloc::vec::editing::with_clones>
+  call   +0x343: call <alloc::vec::editing::with_clones>
+  call   +0x356: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x360: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x394: call <core::panicking::failed_operator_at>
+  call   +0x3b1: call <core::panicking::failed_operator_at>
+  call   +0x3ce: call <core::panicking::failed_operator_at>
   -- 10 jumps, 17 calls, 1 indexed accesses, 0 divisions
-== kera_tls::cipher::impl-Protection::next_nonce  (507 bytes, 134 instructions)
-  jump   +0x00f: jne +0x2c  (forward, after cmp $0xffffffffffffffff,%rsi)
-  jump   +0x1b6: ja +0x1d5  (forward, after cmp $0xfffffffffffffffe,%rcx)
-  jump   +0x1ee: jl <_overflow>  (out, after cmp %r15,%rsp)
-  call   +0x1f4: call <core::panicking::failed_operator_at>
+== kera_tls::cipher::impl-Protection::next_nonce  (529 bytes, 141 instructions)
+  jump   +0x00f: jne +0x2c  (forward, after cmp $0xffffffffffffffff,%rcx)
+  jump   +0x1bb: ja +0x1ee  (forward, after cmp $0xfffffffffffffffe,%rdx)
+  jump   +0x204: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x20a: call <core::panicking::failed_operator_at>
   -- 3 jumps, 1 calls, 0 indexed accesses, 0 divisions
-== kera_tls::cipher::impl-Protection::open  (595 bytes, 172 instructions)
+== kera_tls::cipher::impl-Protection::open  (675 bytes, 188 instructions)
   jump   +0x00d: jl <_overflow>  (out, after cmp %r15,%rsp)
-  call   +0x026: call <kera_tls::cipher::impl-Protection::next_nonce>
-  jump   +0x03b: jne +0x48  (forward, after cmp $0xffffffffffffffff,%rdx)
-  jump   +0x05d: jne +0x8c  (forward, after test %ecx,%ecx)
-  call   +0x07a: call <kera_aead::gcm::impl-Gcm::open>
-  jump   +0x08f: jne +0xc0  (forward, after cmp $0x1,%ecx)
-  call   +0x0a7: call <kera_aead::gcm::impl-Gcm::open>
-  call   +0x0d6: call <kera_aead::chacha20poly1305::impl-ChaCha20Poly1305::open>
-  jump   +0x0f0: je +0xfe  (forward, after test %r10,%r10)
-  jump   +0x119: jne +0x131  (forward, after cmp $0xffffffffffffffff,%rcx)
-  jump   +0x156: jbe +0x18f  (forward, after cmp $0x4001,%rcx)
-  jump   +0x161: je +0x16d  (forward, after test %esi,%esi)
-  call   +0x168: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  jump   +0x19c: je +0x1d1  (forward, after test %rcx,%rcx)
-  index  +0x1a2: movzbl (%rdi,%rcx,1),%edi
-  jump   +0x1a8: jne +0x1d1  (forward, after test %edi,%edi)
-  jump   +0x1b2: je +0x18f  (back, after test %rcx,%rcx)
-  jump   +0x1cf: jne +0x19e  (back, after test %rcx,%rcx)
-  jump   +0x1d9: je +0x20a  (forward, after test %rcx,%rcx)
-  index  +0x1f3: movzbl (%rdi,%rcx,1),%edx
-  jump   +0x228: je +0x23c  (forward, after test %esi,%esi)
-  call   +0x233: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x02a: call <kera_tls::cipher::impl-Protection::next_nonce>
+  jump   +0x045: jne +0x6e  (forward, after cmp $0xff,%ebp)
+  jump   +0x08a: jne +0xbd  (forward, after test %edi,%edi)
+  call   +0x0ae: call <kera_aead::gcm::impl-Gcm::open>
+  jump   +0x0c0: jne +0xf5  (forward, after cmp $0x1,%edi)
+  call   +0x0dc: call <kera_aead::gcm::impl-Gcm::open>
+  call   +0x10f: call <kera_aead::chacha20poly1305::impl-ChaCha20Poly1305::open>
+  jump   +0x129: je +0x135  (forward, after test %r10,%r10)
+  jump   +0x156: jne +0x16e  (forward, after cmp $0xff,%ebx)
+  jump   +0x191: jbe +0x1c5  (forward, after cmp $0x4001,%rdi)
+  jump   +0x19c: je +0x1a8  (forward, after test %ebx,%ebx)
+  call   +0x1a3: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x1d2: je +0x207  (forward, after test %rcx,%rcx)
+  index  +0x1d8: movzbl (%rdi,%rcx,1),%edi
+  jump   +0x1de: jne +0x207  (forward, after test %edi,%edi)
+  jump   +0x1e8: je +0x1c5  (back, after test %rdi,%rdi)
+  jump   +0x205: jne +0x1d4  (back, after test %rcx,%rcx)
+  jump   +0x20f: je +0x244  (forward, after test %rdi,%rdi)
+  index  +0x229: movzbl (%rdi,%rcx,1),%edx
+  jump   +0x25d: je +0x28f  (forward, after test %ebx,%ebx)
+  call   +0x277: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
   -- 14 jumps, 6 calls, 2 indexed accesses, 0 divisions
+== kera_aead::equal_in_constant_time  (109 bytes, 36 instructions)
+  jump   +0x005: je +0xc  (forward, after cmp %rcx,%rsi)
+  jump   +0x018: jae +0x3b  (forward, after cmp %rsi,%r10)
+  index  +0x01e: movzbl (%rdi,%r10,1),%ebx
+  jump   +0x026: jae +0x4e  (forward, after cmp %rcx,%r10)
+  index  +0x028: movzbl (%rdx,%r10,1),%r10d
+  jump   +0x039: jb +0x1a  (back, after cmp %rsi,%r10)
+  -- 4 jumps, 0 calls, 2 indexed accesses, 0 divisions
+== kera_tls::handshake::impl-Client-a::retry  (3374 bytes, 699 instructions)
+  jump   +0x010: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x036: jne +0x1cf  (forward, after cmp $0x1,%ecx)
+  jump   +0x045: jne +0x215  (forward, after cmp $0x17,%ecx)
+  jump   +0x052: jne +0x215  (forward, after cmp $0x1d,%ecx)
+  call   +0x073: call <kera_ecc::p256_ecdh::p256_public_key>
+  call   +0x088: call <core::result::impl-Result-T-E::map_err>
+  jump   +0x097: jne +0xea  (forward, after test %ecx,%ecx)
+  call   +0x190: call <alloc::vec::editing::with_clones>
+  call   +0x1aa: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x1d7: jne +0x251  (forward, after test %rcx,%rcx)
+  call   +0x26b: call <kera_tls::schedule::impl-Hash::digest>
+  call   +0x2a0: call <kera_tls::codec::handshake_message>
+  call   +0x2bc: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x2f9: call <alloc::vec::editing::with_clones>
+  call   +0x310: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x337: call <kera_tls::handshake::impl-Client-a::send_change_cipher_spec>
+  jump   +0x34a: je +0x381  (forward, after cmp $0xff,%r13d)
+  jump   +0x389: je +0x397  (forward, after test %rcx,%rcx)
+  call   +0x39c: call <kera_tls::handshake::impl-Client-a::client_hello>
+  jump   +0x3af: jne +0x3cb  (forward, after cmp $0xff,%r13d)
+  call   +0x43c: call <alloc::vec::editing::with_clones>
+  call   +0x46a: call <kera_tls::record::impl-Records-S::write_records>
+  jump   +0x47d: je +0x577  (forward, after cmp $0xff,%r13d)
+  call   +0x4ad: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x57c: call <kera_tls::handshake::next_message>
+  jump   +0x592: jne +0x5b1  (forward, after cmp $0xff,%r9d)
+  call   +0x5d7: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x6b5: call <kera_tls::handshake::parse_server_hello>
+  jump   +0x6c5: je +0x72c  (forward, after cmp $0x2,%ecx)
+  call   +0x789: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x7d0: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x89f: je +0x9b2  (forward, after test %ecx,%ecx)
+  call   +0x8b4: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x8c1: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x8d1: je +0x8e0  (forward, after test %rdi,%rdi)
+  call   +0x8db: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x8e8: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x8f5: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x9c3: je +0xad6  (forward, after cmp %r12d,%ecx)
+  call   +0x9d8: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x9e5: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x9f5: je +0xa04  (forward, after test %rdi,%rdi)
+  call   +0x9ff: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xa0c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xa19: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xae1: call <kera_tls::handshake::impl-Client-a::check_server_hello>
+  jump   +0xb0d: je +0xc18  (forward, after cmp $0xff,%ecx)
+  call   +0xb1b: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xb28: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0xb38: je +0xb47  (forward, after test %rdi,%rdi)
+  call   +0xb42: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xb4f: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xb5c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xcc6: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  -- 18 jumps, 36 calls, 0 indexed accesses, 0 divisions
 == kera_tls::schedule::impl-Hash::digest  (273 bytes, 60 instructions)
   jump   +0x007: jl <_overflow>  (out, after cmp %r15,%rsp)
   jump   +0x010: jne +0xab  (forward, after test %dil,%dil)
@@ -2101,133 +2369,133 @@
   call   +0x0b1: call <kera_sha::sha384>
   call   +0x101: call <alloc::vec::editing::with_clones>
   -- 2 jumps, 4 calls, 0 indexed accesses, 0 divisions
-== kera_tls::handshake::impl-Client-a::key_exchange  (2204 bytes, 435 instructions)
+== kera_tls::handshake::impl-Client-a::key_exchange  (2494 bytes, 473 instructions)
   jump   +0x011: jl <_overflow>  (out, after cmp %r15,%rax)
-  call   +0x035: call <kera_tls::handshake::impl-Client-a::shared_secret>
-  jump   +0x041: jne +0x57  (forward, after cmp $0xffffffffffffffff,%r10)
-  call   +0x0a9: call <kera_tls::schedule::impl-Hash::digest>
-  call   +0x0ef: call <kera_tls::schedule::impl-Schedule::handshake>
-  jump   +0x0ff: je +0x156  (forward, after cmp $0x2,%ecx)
-  call   +0x18c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x1bd: call <kera_wipe::wipe>
-  call   +0x1e3: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x279: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  jump   +0x288: je +0x3a1  (forward, after test %rcx,%rcx)
-  call   +0x2a5: call <kera_wipe::wipe>
-  call   +0x2b2: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x2c7: call <kera_wipe::wipe>
-  call   +0x2d4: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x2e9: call <kera_wipe::wipe>
-  call   +0x2f6: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x308: call <kera_wipe::wipe>
-  call   +0x312: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x3be: call <kera_tls::cipher::impl-Protection::new>
-  jump   +0x3d1: je +0x3f2  (forward, after cmp $0xff,%ecx)
-  call   +0x3e8: call <rattle_copy>
-  call   +0x430: call <kera_wipe::wipe>
-  call   +0x43d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x452: call <kera_wipe::wipe>
-  call   +0x45f: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x474: call <kera_wipe::wipe>
-  call   +0x481: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x493: call <kera_wipe::wipe>
-  call   +0x49d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x540: call <rattle_copy>
-  jump   +0x54f: je +0x5ae  (forward, after cmp $0xff,%ecx)
-  call   +0x55d: call <kera_wipe::wipe>
-  jump   +0x56a: jne +0x583  (forward, after test %r12d,%r12d)
-  call   +0x573: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
-  call   +0x57c: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
-  jump   +0x587: jne +0x5a0  (forward, after cmp $0x1,%r12d)
-  call   +0x590: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
-  call   +0x599: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
-  call   +0x5a9: call <kera_wipe::wipe>
-  call   +0x5bf: call <rattle_copy>
-  call   +0x5e1: call <kera_tls::cipher::impl-Protection::new>
-  jump   +0x5f4: je +0x615  (forward, after cmp $0xff,%ecx)
-  call   +0x60b: call <rattle_copy>
-  call   +0x64f: call <kera_wipe::wipe>
-  call   +0x65c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x671: call <kera_wipe::wipe>
-  call   +0x67e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x693: call <kera_wipe::wipe>
-  call   +0x6a0: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x6b2: call <kera_wipe::wipe>
-  call   +0x6bc: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x75b: call <rattle_copy>
-  jump   +0x76d: je +0x7d8  (forward, after cmp $0xff,%ecx)
-  call   +0x77b: call <kera_wipe::wipe>
-  jump   +0x78b: jne +0x7a7  (forward, after test %r12d,%r12d)
-  call   +0x794: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
-  call   +0x7a0: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
-  jump   +0x7ab: jne +0x7c7  (forward, after cmp $0x1,%r12d)
-  call   +0x7b4: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
-  call   +0x7c0: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
-  call   +0x7d3: call <kera_wipe::wipe>
-  call   +0x7ec: call <rattle_copy>
-  call   +0x849: call <kera_wipe::wipe>
-  call   +0x853: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x03a: call <kera_tls::handshake::impl-Client-a::shared_secret>
+  jump   +0x04d: jne +0x69  (forward, after cmp $0xff,%r13d)
+  call   +0x0cc: call <kera_tls::schedule::impl-Hash::digest>
+  call   +0x113: call <kera_tls::schedule::impl-Schedule::handshake>
+  jump   +0x123: je +0x17a  (forward, after cmp $0x2,%ecx)
+  call   +0x1d8: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x22f: call <kera_wipe::wipe>
+  call   +0x278: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x319: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x328: je +0x448  (forward, after test %rcx,%rcx)
+  call   +0x345: call <kera_wipe::wipe>
+  call   +0x352: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x367: call <kera_wipe::wipe>
+  call   +0x374: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x389: call <kera_wipe::wipe>
+  call   +0x396: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x3ab: call <kera_wipe::wipe>
+  call   +0x3b8: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x468: call <kera_tls::cipher::impl-Protection::new>
+  jump   +0x47b: je +0x49c  (forward, after cmp $0xff,%ecx)
+  call   +0x492: call <rattle_copy>
+  call   +0x502: call <kera_wipe::wipe>
+  call   +0x50f: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x524: call <kera_wipe::wipe>
+  call   +0x531: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x546: call <kera_wipe::wipe>
+  call   +0x553: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x568: call <kera_wipe::wipe>
+  call   +0x575: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x623: call <rattle_copy>
+  jump   +0x632: je +0x691  (forward, after cmp $0xff,%ecx)
+  call   +0x640: call <kera_wipe::wipe>
+  jump   +0x64d: jne +0x666  (forward, after test %r12d,%r12d)
+  call   +0x656: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x65f: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  jump   +0x66a: jne +0x683  (forward, after cmp $0x1,%r12d)
+  call   +0x673: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x67c: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  call   +0x68c: call <kera_wipe::wipe>
+  call   +0x6a2: call <rattle_copy>
+  call   +0x6c7: call <kera_tls::cipher::impl-Protection::new>
+  jump   +0x6da: je +0x6fb  (forward, after cmp $0xff,%ecx)
+  call   +0x6f1: call <rattle_copy>
+  call   +0x75b: call <kera_wipe::wipe>
+  call   +0x768: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x77d: call <kera_wipe::wipe>
+  call   +0x78a: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x79f: call <kera_wipe::wipe>
+  call   +0x7ac: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x7c1: call <kera_wipe::wipe>
+  call   +0x7ce: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x876: call <rattle_copy>
+  jump   +0x888: je +0x8f3  (forward, after cmp $0xff,%ecx)
+  call   +0x896: call <kera_wipe::wipe>
+  jump   +0x8a6: jne +0x8c2  (forward, after test %r12d,%r12d)
+  call   +0x8af: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x8bb: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  jump   +0x8c6: jne +0x8e2  (forward, after cmp $0x1,%r12d)
+  call   +0x8cf: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x8db: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  call   +0x8ee: call <kera_wipe::wipe>
+  call   +0x907: call <rattle_copy>
+  call   +0x967: call <kera_wipe::wipe>
+  call   +0x974: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
   -- 12 jumps, 53 calls, 0 indexed accesses, 0 divisions
-== kera_tls::handshake::impl-Client-a::shared_secret  (1570 bytes, 356 instructions)
+== kera_tls::handshake::impl-Client-a::shared_secret  (1654 bytes, 370 instructions)
   jump   +0x010: jl <_overflow>  (out, after cmp %r15,%rsp)
-  jump   +0x02f: jne +0x398  (forward, after cmp $0x17,%ecx)
+  jump   +0x02f: jne +0x3dc  (forward, after cmp $0x17,%edi)
   call   +0x047: call <kera_ecc::p256::impl-P256PublicKey::from_sec1>
   call   +0x05c: call <core::result::impl-Result-T-E::map_err>
-  jump   +0x06b: jne +0xed  (forward, after test %ecx,%ecx)
-  call   +0x145: call <kera_ecc::p256_ecdh::multiply>
-  jump   +0x154: jne +0x5d1  (forward, after test %ecx,%ecx)
-  jump   +0x1bb: jne +0x24d  (forward, after test %bpl,%bpl)
-  jump   +0x278: jne +0x2f0  (forward, after cmpb $0x0,0x20(%rsp))
-  call   +0x345: call <alloc::vec::editing::with_clones>
-  call   +0x36f: call <kera_wipe::wipe>
-  jump   +0x39e: je +0x3c4  (forward, after cmpq $0x20,0x10(%rsp))
-  jump   +0x3ee: jne +0x5fb  (forward, after cmpq $0x20,0x10(%rsp))
-  jump   +0x3fa: jbe +0x417  (forward, after cmpq $0x0,0x10(%rsp))
-  call   +0x428: call <kera_ecc::x25519::x25519_shared_secret>
-  jump   +0x433: jne +0x4c1  (forward, after test %r10b,%r10b)
-  jump   +0x4e0: jne +0x545  (forward, after test %r10b,%r10b)
-  call   +0x58c: call <alloc::vec::editing::with_clones>
-  call   +0x5a9: call <kera_wipe::wipe>
-  call   +0x618: call <core::panicking::abort>
+  jump   +0x06b: jne +0xf3  (forward, after test %edi,%edi)
+  call   +0x169: call <kera_ecc::p256_ecdh::multiply>
+  jump   +0x178: jne +0x62c  (forward, after test %edi,%edi)
+  jump   +0x1eb: jne +0x285  (forward, after test %sil,%sil)
+  jump   +0x2ad: jne +0x327  (forward, after cmp $0xff,%edi)
+  call   +0x38b: call <alloc::vec::editing::with_clones>
+  call   +0x3b5: call <kera_wipe::wipe>
+  jump   +0x3e2: je +0x408  (forward, after cmpq $0x20,0x10(%rsp))
+  jump   +0x432: jne +0x64f  (forward, after cmpq $0x20,0x10(%rsp))
+  jump   +0x43e: jbe +0x45b  (forward, after cmpq $0x0,0x10(%rsp))
+  call   +0x46c: call <kera_ecc::x25519::x25519_shared_secret>
+  jump   +0x47a: jne +0x50f  (forward, after test %dil,%dil)
+  jump   +0x52f: jne +0x597  (forward, after cmp $0xff,%ebx)
+  call   +0x5e7: call <alloc::vec::editing::with_clones>
+  call   +0x605: call <kera_wipe::wipe>
+  call   +0x66c: call <core::panicking::abort>
   -- 11 jumps, 9 calls, 0 indexed accesses, 0 divisions
-== kera_tls::schedule::impl-Schedule::handshake  (1896 bytes, 367 instructions)
-  jump   +0x00c: jl <_overflow>  (out, after cmp %r15,%rsp)
-  call   +0x03f: call <std::vec::reusing::from_zero>
-  call   +0x07b: call <kera_tls::schedule::impl-Hash::extract>
-  call   +0x0c1: call <kera_tls::schedule::impl-Hash::digest>
-  call   +0x128: call <kera_tls::schedule::expand_label>
-  jump   +0x134: je +0x290  (forward, after cmp $0xffffffffffffffff,%r10)
-  call   +0x156: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x196: call <kera_wipe::wipe>
-  call   +0x1cb: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x200: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x2b0: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x2d2: call <kera_tls::schedule::impl-Hash::extract>
-  call   +0x339: call <kera_tls::schedule::expand_label>
-  jump   +0x358: je +0x45c  (forward, after cmpq $0xffffffffffffffff,0x18(%rsp))
-  call   +0x36e: call <kera_wipe::wipe>
-  call   +0x37b: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x390: call <kera_wipe::wipe>
-  call   +0x39d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x3b2: call <kera_wipe::wipe>
-  call   +0x3bf: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x3cc: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x4ca: call <kera_tls::schedule::expand_label>
-  jump   +0x4e9: je +0x60f  (forward, after cmpq $0xffffffffffffffff,0x40(%rsp))
-  call   +0x4ff: call <kera_wipe::wipe>
-  call   +0x50c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x521: call <kera_wipe::wipe>
-  call   +0x52e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x543: call <kera_wipe::wipe>
-  call   +0x550: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x565: call <kera_wipe::wipe>
-  call   +0x572: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x57f: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x6e1: call <kera_wipe::wipe>
-  call   +0x6ee: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x703: call <kera_wipe::wipe>
-  call   +0x710: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x71d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+== kera_tls::schedule::impl-Schedule::handshake  (2104 bytes, 408 instructions)
+  jump   +0x010: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x043: call <std::vec::reusing::from_zero>
+  call   +0x07f: call <kera_tls::schedule::impl-Hash::extract>
+  call   +0x0c5: call <kera_tls::schedule::impl-Hash::digest>
+  call   +0x12c: call <kera_tls::schedule::expand_label>
+  jump   +0x13f: je +0x314  (forward, after cmp $0xff,%r12d)
+  call   +0x170: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1d1: call <kera_wipe::wipe>
+  call   +0x224: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x277: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x334: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x356: call <kera_tls::schedule::impl-Hash::extract>
+  call   +0x3bd: call <kera_tls::schedule::expand_label>
+  jump   +0x3f0: je +0x501  (forward, after cmp $0xff,%ecx)
+  call   +0x406: call <kera_wipe::wipe>
+  call   +0x413: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x428: call <kera_wipe::wipe>
+  call   +0x435: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x44a: call <kera_wipe::wipe>
+  call   +0x457: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x464: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x56f: call <kera_tls::schedule::expand_label>
+  jump   +0x5a2: je +0x6d5  (forward, after cmp $0xff,%ecx)
+  call   +0x5b8: call <kera_wipe::wipe>
+  call   +0x5c5: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x5da: call <kera_wipe::wipe>
+  call   +0x5e7: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x5fc: call <kera_wipe::wipe>
+  call   +0x609: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x61e: call <kera_wipe::wipe>
+  call   +0x62b: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x638: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x7aa: call <kera_wipe::wipe>
+  call   +0x7b7: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x7cc: call <kera_wipe::wipe>
+  call   +0x7d9: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x7e6: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
   -- 4 jumps, 33 calls, 0 indexed accesses, 0 divisions
 == kera_tls::schedule::impl-Hash::extract  (328 bytes, 75 instructions)
   jump   +0x008: jl <_overflow>  (out, after cmp %r15,%rsp)
@@ -2237,14 +2505,28 @@
   call   +0x0e7: call <kera_sha::hkdf::hkdf_sha384_extract>
   call   +0x137: call <alloc::vec::editing::with_clones>
   -- 2 jumps, 4 calls, 0 indexed accesses, 0 divisions
-== kera_tls::schedule::expand_label  (254 bytes, 70 instructions)
+== kera_sha::hkdf::hkdf_sha256_extract  (399 bytes, 62 instructions)
+  jump   +0x00a: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x021: call <kera_sha::hmac::impl-HmacSha256::new>
+  call   +0x0d4: call <kera_sha::blocks::impl-Blocks::update>
+  call   +0x17c: call <kera_sha::hmac::impl-HmacSha256::finish>
+  -- 1 jumps, 3 calls, 0 indexed accesses, 0 divisions
+== kera_sha::hkdf::hkdf_sha384_extract  (133 bytes, 25 instructions)
+  jump   +0x00a: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x021: call <kera_sha::hmac::impl-HmacSha384::new>
+  call   +0x038: call <rattle_copy>
+  call   +0x04e: call <kera_sha::sha512::impl-Core::update>
+  call   +0x065: call <rattle_copy>
+  call   +0x072: call <kera_sha::hmac::impl-HmacSha384::finish>
+  -- 1 jumps, 5 calls, 0 indexed accesses, 0 divisions
+== kera_tls::schedule::expand_label  (284 bytes, 74 instructions)
   jump   +0x00d: jl <_overflow>  (out, after cmp %r15,%rsp)
   call   +0x038: call <kera_tls::schedule::hkdf_label>
   jump   +0x05e: jne +0x8f  (forward, after cmpb $0x0,(%rsp))
   call   +0x075: call <kera_sha::hkdf::hkdf_sha256_expand>
   call   +0x09a: call <kera_sha::hkdf::hkdf_sha384_expand>
-  jump   +0x0b1: je +0xc5  (forward, after test %r10,%r10)
-  call   +0x0e2: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x0b1: je +0xca  (forward, after test %r10,%r10)
+  call   +0x0f2: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
   -- 3 jumps, 4 calls, 0 indexed accesses, 0 divisions
 == kera_tls::schedule::hkdf_label  (652 bytes, 154 instructions)
   jump   +0x00d: jl <_overflow>  (out, after cmp %r15,%rsp)
@@ -2268,58 +2550,163 @@
   call   +0x265: call <core::panicking::failed_operator_at>
   call   +0x282: call <core::panicking::failed_operator_at>
   -- 8 jumps, 11 calls, 1 indexed accesses, 0 divisions
-== kera_tls::cipher::impl-Protection::new  (1675 bytes, 368 instructions)
+== kera_sha::hkdf::hkdf_sha256_expand  (1377 bytes, 255 instructions)
+  jump   +0x010: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x03f: jne +0x51a  (forward, after test %rdx,%rdx)
+  jump   +0x04e: jbe +0x60  (forward, after cmpq $0x1fe0,0x20(%rsp))
+  jump   +0x066: ja +0x53a  (forward, after cmpq $0xffffffffffffffdf,0x20(%rsp))
+  call   +0x07f: call <alloc::alloc::allocate>
+  jump   +0x0b7: jae +0x4cc  (forward, after cmp 0x20(%rsp),%rbp)
+  call   +0x0ce: call <kera_sha::hmac::impl-HmacSha256::new>
+  call   +0x194: call <kera_sha::blocks::impl-Blocks::update>
+  call   +0x1b3: call <kera_sha::blocks::impl-Blocks::update>
+  call   +0x1e2: call <kera_sha::blocks::impl-Blocks::update>
+  call   +0x296: call <kera_sha::hmac::impl-HmacSha256::finish>
+  jump   +0x2dd: jae +0x353  (forward, after cmp $0x20,%rdx)
+  jump   +0x2ea: jb +0x557  (forward, after cmp $0x20,%rdx)
+  call   +0x348: call <alloc::vec::buffer::resize_or_abort>
+  jump   +0x365: jne +0x37c  (forward, after cmp $0x20,%rdx)
+  call   +0x36f: call <rattle_copy>
+  call   +0x3b8: call <alloc::vec::impl-Vec-T-A::clone_into_spare>
+  call   +0x3ec: call <kera_wipe::wipe>
+  call   +0x446: call <alloc::vec::buffer::resize_or_abort>
+  call   +0x45e: call <rattle_copy>
+  jump   +0x479: je +0x48c  (forward, after test %rdx,%rdx)
+  call   +0x487: call <heap::alloc::impl-Allocator-for-Heap::deallocate>
+  call   +0x4ac: call <kera_wipe::wipe>
+  jump   +0x4c6: jb +0xbd  (back, after cmp 0x20(%rsp),%rbp)
+  call   +0x4d6: call <kera_wipe::wipe>
+  jump   +0x4e1: jne +0x4ea  (forward, after cmpq $0x0,0x20(%rsp))
+  call   +0x4fa: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x530: call <core::panicking::failed_operator_at>
+  call   +0x54d: call <core::panicking::failed_operator_at>
+  call   +0x557: call <alloc::alloc::out_of_memory>
+  -- 11 jumps, 19 calls, 0 indexed accesses, 0 divisions
+== kera_sha::hkdf::hkdf_sha384_expand  (1087 bytes, 220 instructions)
+  jump   +0x010: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x03f: jne +0x3f8  (forward, after test %rdx,%rdx)
+  jump   +0x04e: jbe +0x60  (forward, after cmpq $0x2fd0,0x20(%rsp))
+  jump   +0x066: ja +0x418  (forward, after cmpq $0xffffffffffffffcf,0x20(%rsp))
+  call   +0x07f: call <alloc::alloc::allocate>
+  jump   +0x0b7: jae +0x3aa  (forward, after cmp 0x20(%rsp),%rbp)
+  call   +0x0ce: call <kera_sha::hmac::impl-HmacSha384::new>
+  call   +0x0e5: call <rattle_copy>
+  call   +0x0fc: call <kera_sha::sha512::impl-Core::update>
+  call   +0x113: call <kera_sha::sha512::impl-Core::update>
+  call   +0x13a: call <kera_sha::sha512::impl-Core::update>
+  call   +0x151: call <rattle_copy>
+  call   +0x15e: call <kera_sha::hmac::impl-HmacSha384::finish>
+  jump   +0x1bb: jae +0x231  (forward, after cmp $0x30,%rdx)
+  jump   +0x1c8: jb +0x435  (forward, after cmp $0x30,%rdx)
+  call   +0x226: call <alloc::vec::buffer::resize_or_abort>
+  jump   +0x243: jne +0x25a  (forward, after cmp $0x30,%rdx)
+  call   +0x24d: call <rattle_copy>
+  call   +0x296: call <alloc::vec::impl-Vec-T-A::clone_into_spare>
+  call   +0x2ca: call <kera_wipe::wipe>
+  call   +0x324: call <alloc::vec::buffer::resize_or_abort>
+  call   +0x33c: call <rattle_copy>
+  jump   +0x357: je +0x36a  (forward, after test %rdx,%rdx)
+  call   +0x365: call <heap::alloc::impl-Allocator-for-Heap::deallocate>
+  call   +0x38a: call <kera_wipe::wipe>
+  jump   +0x3a4: jb +0xbd  (back, after cmp 0x20(%rsp),%rbp)
+  call   +0x3b4: call <kera_wipe::wipe>
+  jump   +0x3bf: jne +0x3c8  (forward, after cmpq $0x0,0x20(%rsp))
+  call   +0x3d8: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x40e: call <core::panicking::failed_operator_at>
+  call   +0x42b: call <core::panicking::failed_operator_at>
+  call   +0x435: call <alloc::alloc::out_of_memory>
+  -- 11 jumps, 21 calls, 0 indexed accesses, 0 divisions
+== kera_tls::cipher::impl-Protection::new  (1793 bytes, 383 instructions)
   jump   +0x011: jl <_overflow>  (out, after cmp %r15,%rax)
-  call   +0x079: call <kera_tls::schedule::expand_label>
-  jump   +0x085: je +0xa8  (forward, after cmp $0xffffffffffffffff,%r10)
-  call   +0x0e7: call <kera_tls::schedule::expand_label>
-  jump   +0x0f3: je +0x1ab  (forward, after cmp $0xffffffffffffffff,%r10)
-  call   +0x131: call <kera_wipe::wipe>
-  call   +0x159: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x189: call <rattle_copy>
-  jump   +0x1bd: jne +0x2d7  (forward, after test %r13b,%r13b)
-  call   +0x1d2: call <kera_aead::gcm::impl-Aes128Gcm::from_slice>
-  call   +0x1e1: call <core::result::impl-Result-T-E::map_err>
-  jump   +0x1ed: jne +0x20b  (forward, after test %ecx,%ecx)
-  call   +0x201: call <rattle_copy>
-  call   +0x254: call <kera_wipe::wipe>
-  call   +0x25e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x26d: call <kera_wipe::wipe>
-  call   +0x277: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x28c: call <rattle_copy>
-  call   +0x2b6: call <rattle_copy>
-  call   +0x2cd: call <rattle_copy>
-  jump   +0x2db: jne +0x3f5  (forward, after cmp $0x1,%r13b)
-  call   +0x2f0: call <kera_aead::gcm::impl-Aes256Gcm::from_slice>
-  call   +0x2ff: call <core::result::impl-Result-T-E::map_err>
-  jump   +0x30b: jne +0x329  (forward, after test %ecx,%ecx)
-  call   +0x31f: call <rattle_copy>
-  call   +0x372: call <kera_wipe::wipe>
-  call   +0x37c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x38b: call <kera_wipe::wipe>
-  call   +0x395: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x3aa: call <rattle_copy>
-  call   +0x3d4: call <rattle_copy>
-  call   +0x3eb: call <rattle_copy>
-  call   +0x3ff: call <kera_aead::chacha20poly1305::impl-ChaCha20Poly1305::from_slice>
-  jump   +0x40a: jne +0x498  (forward, after test %r10b,%r10b)
-  jump   +0x4b7: jne +0x501  (forward, after test %r10b,%r10b)
-  call   +0x527: call <kera_wipe::wipe>
-  call   +0x531: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x540: call <kera_wipe::wipe>
-  call   +0x54a: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x55c: call <rattle_copy>
-  jump   +0x5af: jne +0x65e  (forward, after cmp $0xc,%rcx)
-  jump   +0x5b8: jbe +0x5c0  (forward, after test %rcx,%rcx)
+  call   +0x080: call <kera_tls::schedule::expand_label>
+  jump   +0x093: je +0xc2  (forward, after cmp $0xff,%r13d)
+  call   +0x101: call <kera_tls::schedule::expand_label>
+  jump   +0x119: je +0x1a4  (forward, after cmp $0xff,%ecx)
+  call   +0x15c: call <kera_wipe::wipe>
+  call   +0x170: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x18c: call <rattle_copy>
+  jump   +0x1b9: jne +0x2fd  (forward, after cmpb $0x0,0x18(%rsp))
+  call   +0x1ce: call <kera_aead::gcm::impl-Aes128Gcm::from_slice>
+  call   +0x1dd: call <core::result::impl-Result-T-E::map_err>
+  jump   +0x1e9: jne +0x207  (forward, after test %ecx,%ecx)
+  call   +0x1fd: call <rattle_copy>
+  call   +0x27a: call <kera_wipe::wipe>
+  call   +0x284: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x293: call <kera_wipe::wipe>
+  call   +0x29d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x2b2: call <rattle_copy>
+  call   +0x2dc: call <rattle_copy>
+  call   +0x2f3: call <rattle_copy>
+  jump   +0x303: jne +0x447  (forward, after cmpb $0x1,0x18(%rsp))
+  call   +0x318: call <kera_aead::gcm::impl-Aes256Gcm::from_slice>
+  call   +0x327: call <core::result::impl-Result-T-E::map_err>
+  jump   +0x333: jne +0x351  (forward, after test %ecx,%ecx)
+  call   +0x347: call <rattle_copy>
+  call   +0x3c4: call <kera_wipe::wipe>
+  call   +0x3ce: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x3dd: call <kera_wipe::wipe>
+  call   +0x3e7: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x3fc: call <rattle_copy>
+  call   +0x426: call <rattle_copy>
+  call   +0x43d: call <rattle_copy>
+  call   +0x451: call <kera_aead::chacha20poly1305::impl-ChaCha20Poly1305::from_slice>
+  jump   +0x45c: jne +0x4f1  (forward, after test %r10b,%r10b)
+  jump   +0x512: jne +0x565  (forward, after cmp $0xff,%ebp)
+  call   +0x59d: call <kera_wipe::wipe>
+  call   +0x5a7: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x5b6: call <kera_wipe::wipe>
+  call   +0x5c0: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
   call   +0x5d2: call <rattle_copy>
-  call   +0x604: call <rattle_copy>
-  call   +0x613: call <kera_wipe::wipe>
-  call   +0x61d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x62c: call <kera_wipe::wipe>
-  call   +0x636: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x64b: call <rattle_copy>
-  call   +0x681: call <core::panicking::abort>
+  jump   +0x625: jne +0x6d4  (forward, after cmp $0xc,%rcx)
+  jump   +0x62e: jbe +0x636  (forward, after test %rcx,%rcx)
+  call   +0x648: call <rattle_copy>
+  call   +0x67a: call <rattle_copy>
+  call   +0x689: call <kera_wipe::wipe>
+  call   +0x693: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x6a2: call <kera_wipe::wipe>
+  call   +0x6ac: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x6c1: call <rattle_copy>
+  call   +0x6f7: call <core::panicking::abort>
   -- 11 jumps, 39 calls, 0 indexed accesses, 0 divisions
+== kera_aead::chacha20poly1305::impl-ChaCha20Poly1305::from_slice  (98 bytes, 29 instructions)
+  jump   +0x004: jne +0x55  (forward, after cmp $0x20,%rsi)
+  -- 1 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== kera_tls::handshake::impl-Client-a::read_server_finished  (939 bytes, 211 instructions)
+  jump   +0x00c: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x022: call <kera_tls::handshake::next_message>
+  jump   +0x03d: jne +0x50  (forward, after cmp $0xff,%ebp)
+  jump   +0x07b: jb +0xd4  (forward, after cmp $0x4,%rcx)
+  jump   +0x080: jbe +0x388  (forward, after test %rcx,%rcx)
+  jump   +0x08c: jne +0xd4  (forward, after cmp $0x14,%esi)
+  jump   +0x092: jb +0xa8  (forward, after cmp $0x4,%rcx)
+  call   +0x0c8: call <core::panicking::abort>
+  call   +0x0de: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x135: call <kera_tls::schedule::impl-Hash::digest>
+  call   +0x174: call <kera_tls::schedule::finished_data>
+  jump   +0x18f: jne +0x1a5  (forward, after cmp $0xff,%ebp)
+  call   +0x1d0: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x220: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x266: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x27f: call <kera_aead::equal_in_constant_time>
+  jump   +0x28a: jne +0x2d4  (forward, after test %dil,%dil)
+  call   +0x29d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x2b1: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x30a: call <alloc::vec::editing::with_clones>
+  jump   +0x32c: je +0x365  (forward, after test %rdi,%rdi)
+  call   +0x33a: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x344: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x36a: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x374: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x39c: call <core::slice::out_of_bounds>
+  -- 9 jumps, 17 calls, 0 indexed accesses, 0 divisions
+== kera_tls::schedule::finished_data  (235 bytes, 60 instructions)
+  jump   +0x009: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x051: call <kera_tls::schedule::expand_label>
+  jump   +0x06c: je +0x81  (forward, after cmp $0xff,%ebp)
+  call   +0x0a7: call <kera_tls::schedule::impl-Hash::hmac>
+  call   +0x0c3: call <kera_wipe::wipe>
+  call   +0x0cd: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  -- 2 jumps, 4 calls, 0 indexed accesses, 0 divisions
 == kera_tls::schedule::impl-Hash::hmac  (328 bytes, 75 instructions)
   jump   +0x008: jl <_overflow>  (out, after cmp %r15,%rsp)
   jump   +0x011: jne +0xdb  (forward, after test %dil,%dil)
@@ -2328,86 +2715,761 @@
   call   +0x0e7: call <kera_sha::hmac::hmac_sha384>
   call   +0x137: call <alloc::vec::editing::with_clones>
   -- 2 jumps, 4 calls, 0 indexed accesses, 0 divisions
-== kera_tls::schedule::impl-Schedule::master  (395 bytes, 93 instructions)
-  jump   +0x008: jl <_overflow>  (out, after cmp %r15,%rsp)
-  call   +0x02f: call <kera_tls::schedule::impl-Hash::digest>
-  call   +0x086: call <kera_tls::schedule::expand_label>
-  jump   +0x092: je +0xcf  (forward, after cmp $0xffffffffffffffff,%r10)
-  call   +0x0ad: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x0e3: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x10e: call <std::vec::reusing::from_zero>
-  call   +0x13c: call <kera_tls::schedule::impl-Hash::extract>
-  call   +0x153: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x162: call <kera_wipe::wipe>
-  call   +0x16c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  -- 2 jumps, 9 calls, 0 indexed accesses, 0 divisions
-== kera_tls::handshake::impl-Client-a::key_exchange  (2204 bytes, 435 instructions)
+== kera_tls::handshake::impl-Client-a::send_client_finished  (5405 bytes, 1028 instructions)
   jump   +0x011: jl <_overflow>  (out, after cmp %r15,%rax)
-  call   +0x035: call <kera_tls::handshake::impl-Client-a::shared_secret>
-  jump   +0x041: jne +0x57  (forward, after cmp $0xffffffffffffffff,%r10)
-  call   +0x0a9: call <kera_tls::schedule::impl-Hash::digest>
-  call   +0x0ef: call <kera_tls::schedule::impl-Schedule::handshake>
-  jump   +0x0ff: je +0x156  (forward, after cmp $0x2,%ecx)
-  call   +0x18c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x1bd: call <kera_wipe::wipe>
-  call   +0x1e3: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x279: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  jump   +0x288: je +0x3a1  (forward, after test %rcx,%rcx)
-  call   +0x2a5: call <kera_wipe::wipe>
-  call   +0x2b2: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x2c7: call <kera_wipe::wipe>
-  call   +0x2d4: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x2e9: call <kera_wipe::wipe>
-  call   +0x2f6: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x308: call <kera_wipe::wipe>
-  call   +0x312: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x3be: call <kera_tls::cipher::impl-Protection::new>
-  jump   +0x3d1: je +0x3f2  (forward, after cmp $0xff,%ecx)
-  call   +0x3e8: call <rattle_copy>
-  call   +0x430: call <kera_wipe::wipe>
-  call   +0x43d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x452: call <kera_wipe::wipe>
-  call   +0x45f: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x474: call <kera_wipe::wipe>
-  call   +0x481: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x493: call <kera_wipe::wipe>
-  call   +0x49d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x540: call <rattle_copy>
-  jump   +0x54f: je +0x5ae  (forward, after cmp $0xff,%ecx)
-  call   +0x55d: call <kera_wipe::wipe>
-  jump   +0x56a: jne +0x583  (forward, after test %r12d,%r12d)
-  call   +0x573: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
-  call   +0x57c: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
-  jump   +0x587: jne +0x5a0  (forward, after cmp $0x1,%r12d)
-  call   +0x590: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
-  call   +0x599: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
-  call   +0x5a9: call <kera_wipe::wipe>
-  call   +0x5bf: call <rattle_copy>
-  call   +0x5e1: call <kera_tls::cipher::impl-Protection::new>
-  jump   +0x5f4: je +0x615  (forward, after cmp $0xff,%ecx)
-  call   +0x60b: call <rattle_copy>
-  call   +0x64f: call <kera_wipe::wipe>
-  call   +0x65c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x671: call <kera_wipe::wipe>
-  call   +0x67e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x693: call <kera_wipe::wipe>
-  call   +0x6a0: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x6b2: call <kera_wipe::wipe>
-  call   +0x6bc: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
-  call   +0x75b: call <rattle_copy>
-  jump   +0x76d: je +0x7d8  (forward, after cmp $0xff,%ecx)
-  call   +0x77b: call <kera_wipe::wipe>
-  jump   +0x78b: jne +0x7a7  (forward, after test %r12d,%r12d)
-  call   +0x794: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
-  call   +0x7a0: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
-  jump   +0x7ab: jne +0x7c7  (forward, after cmp $0x1,%r12d)
-  call   +0x7b4: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
-  call   +0x7c0: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
-  call   +0x7d3: call <kera_wipe::wipe>
-  call   +0x7ec: call <rattle_copy>
-  call   +0x849: call <kera_wipe::wipe>
-  call   +0x853: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x07f: call <kera_tls::schedule::impl-Schedule::master>
+  jump   +0x092: jne +0xb1  (forward, after cmp $0xff,%r13d)
+  call   +0x0dc: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x10c: je +0x15e  (forward, after test %r13,%r13)
+  call   +0x136: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1f6: call <kera_tls::schedule::impl-Hash::digest>
+  call   +0x267: call <kera_tls::schedule::expand_label>
+  jump   +0x29a: je +0x39f  (forward, after cmp $0xff,%ecx)
+  call   +0x2a8: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x2bd: call <kera_wipe::wipe>
+  call   +0x2ca: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x2d7: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x2e4: je +0x2f0  (forward, after test %rdi,%rdi)
+  call   +0x2eb: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x417: call <kera_tls::schedule::expand_label>
+  jump   +0x44a: je +0x571  (forward, after cmp $0xff,%ecx)
+  call   +0x460: call <kera_wipe::wipe>
+  call   +0x46d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x47a: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x48f: call <kera_wipe::wipe>
+  call   +0x49c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x4a9: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x4b6: je +0x4c2  (forward, after test %rdi,%rdi)
+  call   +0x4bd: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x5b5: call <kera_tls::cipher::impl-Protection::new>
+  jump   +0x5c8: je +0x5e9  (forward, after cmp $0xff,%ecx)
+  call   +0x5df: call <rattle_copy>
+  call   +0x654: call <kera_wipe::wipe>
+  call   +0x661: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x676: call <kera_wipe::wipe>
+  call   +0x683: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x690: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x6a5: call <kera_wipe::wipe>
+  call   +0x6b2: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x6bf: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x6cc: je +0x6d8  (forward, after test %rdi,%rdi)
+  call   +0x6d3: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x79c: call <rattle_copy>
+  jump   +0x7ad: je +0x829  (forward, after cmp $0xff,%ecx)
+  call   +0x7c0: call <kera_wipe::wipe>
+  jump   +0x7cd: jne +0x7fc  (forward, after test %ecx,%ecx)
+  call   +0x7dc: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x7f0: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  jump   +0x7ff: jne +0x81a  (forward, after cmp $0x1,%ecx)
+  call   +0x809: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x813: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  call   +0x824: call <kera_wipe::wipe>
+  call   +0x83b: call <rattle_copy>
+  call   +0x846: call <kera_tls::handshake::impl-Client-a::send_change_cipher_spec>
+  jump   +0x879: je +0x9c2  (forward, after cmp $0xff,%ecx)
+  call   +0x88f: call <kera_wipe::wipe>
+  call   +0x89c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x8b1: call <kera_wipe::wipe>
+  call   +0x8be: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x8cb: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x8e0: call <kera_wipe::wipe>
+  call   +0x8ed: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x8fa: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x907: je +0x913  (forward, after test %rdi,%rdi)
+  call   +0x90e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x9ee: je +0xb8b  (forward, after test %rdi,%rdi)
+  call   +0xa63: call <kera_tls::codec::put_vec8>
+  call   +0xa72: call <kera_tls::codec::put_u24>
+  call   +0xa8c: call <kera_tls::codec::handshake_message>
+  call   +0xae8: call <alloc::vec::editing::with_clones>
+  call   +0xb44: call <alloc::vec::editing::with_clones>
+  call   +0xb6c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xb79: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xb86: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xbbc: call <kera_tls::schedule::impl-Hash::digest>
+  call   +0xbfb: call <kera_tls::schedule::finished_data>
+  jump   +0xc2e: jne +0xc5c  (forward, after cmp $0xff,%ecx)
+  call   +0xc64: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xc71: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xc86: call <kera_wipe::wipe>
+  call   +0xc93: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xca8: call <kera_wipe::wipe>
+  call   +0xcb5: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xcc2: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xcd7: call <kera_wipe::wipe>
+  call   +0xce4: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xcf1: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0xcfb: je +0xd11  (forward, after cmpl $0x0,0x58(%rsp))
+  jump   +0xd05: je +0xd11  (forward, after test %rdi,%rdi)
+  call   +0xd0c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xdc8: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xde2: call <kera_tls::codec::handshake_message>
+  call   +0xe3e: call <alloc::vec::editing::with_clones>
+  call   +0xe9a: call <alloc::vec::editing::with_clones>
+  call   +0xed2: call <kera_tls::record::impl-Records-S::write_records>
+  jump   +0xf05: je +0x107c  (forward, after cmp $0xff,%ecx)
+  call   +0xf13: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xf20: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xf2d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xf42: call <kera_wipe::wipe>
+  call   +0xf4f: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xf64: call <kera_wipe::wipe>
+  call   +0xf71: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xf7e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xf93: call <kera_wipe::wipe>
+  call   +0xfa0: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xfad: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0xfb7: je +0xfcd  (forward, after cmpl $0x0,0x58(%rsp))
+  jump   +0xfc1: je +0xfcd  (forward, after test %rdi,%rdi)
+  call   +0xfc8: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1099: call <kera_tls::cipher::impl-Protection::new>
+  jump   +0x10ac: je +0x10cd  (forward, after cmp $0xff,%ecx)
+  call   +0x10c3: call <rattle_copy>
+  call   +0x1130: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x113d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x114a: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x115f: call <kera_wipe::wipe>
+  call   +0x116c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1181: call <kera_wipe::wipe>
+  call   +0x118e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x119b: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x11b0: call <kera_wipe::wipe>
+  call   +0x11bd: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x11ca: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x11d4: je +0x11ea  (forward, after cmpl $0x0,0x58(%rsp))
+  jump   +0x11de: je +0x11ea  (forward, after test %rdi,%rdi)
+  call   +0x11e5: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x12ae: call <rattle_copy>
+  jump   +0x12c2: je +0x134a  (forward, after cmp $0xff,%ecx)
+  call   +0x12d5: call <kera_wipe::wipe>
+  jump   +0x12e5: jne +0x1317  (forward, after test %ecx,%ecx)
+  call   +0x12f4: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x130b: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  jump   +0x131a: jne +0x1338  (forward, after cmp $0x1,%ecx)
+  call   +0x1324: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x1331: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  call   +0x1345: call <kera_wipe::wipe>
+  call   +0x135f: call <rattle_copy>
+  call   +0x13fa: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1407: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1414: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1421: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1436: call <kera_wipe::wipe>
+  call   +0x1443: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x144d: je +0x1463  (forward, after cmpl $0x0,0x58(%rsp))
+  jump   +0x1457: je +0x1463  (forward, after test %rdi,%rdi)
+  call   +0x145e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  -- 29 jumps, 114 calls, 0 indexed accesses, 0 divisions
+== kera_tls::schedule::impl-Schedule::master  (460 bytes, 109 instructions)
+  jump   +0x00c: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x033: call <kera_tls::schedule::impl-Hash::digest>
+  call   +0x08a: call <kera_tls::schedule::expand_label>
+  jump   +0x0a5: je +0x10d  (forward, after cmp $0xff,%ebp)
+  call   +0x0cf: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x121: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x14d: call <std::vec::reusing::from_zero>
+  call   +0x17b: call <kera_tls::schedule::impl-Hash::extract>
+  call   +0x192: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1a1: call <kera_wipe::wipe>
+  call   +0x1ab: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  -- 2 jumps, 9 calls, 0 indexed accesses, 0 divisions
+== kera_tls::record::Records::impl-Drop::drop  (302 bytes, 68 instructions)
+  jump   +0x008: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x01b: je +0x87  (forward, after cmp $0xff,%ecx)
+  call   +0x029: call <kera_wipe::wipe>
+  jump   +0x034: jne +0x5d  (forward, after test %ecx,%ecx)
+  call   +0x041: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x052: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  jump   +0x060: jne +0x79  (forward, after cmp $0x1,%ecx)
+  call   +0x069: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x072: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  call   +0x082: call <kera_wipe::wipe>
+  jump   +0x094: je +0x110  (forward, after cmp $0xff,%ecx)
+  call   +0x0a6: call <kera_wipe::wipe>
+  jump   +0x0b4: jne +0xe0  (forward, after test %ecx,%ecx)
+  call   +0x0c1: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x0d5: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  jump   +0x0e3: jne +0xff  (forward, after cmp $0x1,%ecx)
+  call   +0x0ec: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x0f8: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  call   +0x10b: call <kera_wipe::wipe>
+  call   +0x117: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x123: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  -- 7 jumps, 14 calls, 0 indexed accesses, 0 divisions
+== kera_tls::stream::TlsStream::impl-Drop::drop  (240 bytes, 54 instructions)
+  jump   +0x008: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x014: call <kera_tls::record::Records::impl-Drop::drop>
+  call   +0x027: call <kera_wipe::wipe>
+  call   +0x033: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x046: call <kera_wipe::wipe>
+  call   +0x052: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x05e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x06d: je +0x7b  (forward, after test %rcx,%rcx)
+  call   +0x076: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x082: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x094: je +0xea  (forward, after cmp $0xff,%ecx)
+  jump   +0x0b8: jne +0xd0  (forward, after cmp $0xfffffffd,%edx)
+  call   +0x0c5: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x0d3: je +0xea  (forward, after cmp $0xfffffffe,%edx)
+  jump   +0x0d8: je +0xea  (forward, after cmp $0xffffffff,%edx)
+  jump   +0x0dc: jne +0xea  (forward, after test %edx,%edx)
+  call   +0x0e5: call <webpki::error::Error::impl-Drop::drop>
+  -- 7 jumps, 10 calls, 0 indexed accesses, 0 divisions
+== kera_tls::handshake::handshake  (6644 bytes, 1241 instructions)
+  jump   +0x00e: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x028: jne +0x5c  (forward, after test %rdx,%rdx)
+  call   +0x088: call <core::iter::iterator::Iterator::sum>
+  call   +0x0be: call <core::iter::iterator::Iterator::any>
+  jump   +0x0c8: jne +0xd5  (forward, after test %dl,%dl)
+  jump   +0x0d3: jbe +0x107  (forward, after cmpq $0xff00,0x8(%rsp))
+  call   +0x10f: call <kera_ecc::x25519::x25519_public_key>
+  call   +0x179: call <alloc::vec::editing::with_clones>
+  call   +0x218: call <kera_tls::handshake::impl-Client-a::client_hello>
+  jump   +0x234: jne +0x253  (forward, after cmp $0xff,%r10d)
+  call   +0x278: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x2bf: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x2ec: je +0x335  (forward, after test %r10,%r10)
+  call   +0x313: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x407: call <alloc::vec::editing::with_clones>
+  call   +0x445: call <kera_tls::record::impl-Records-S::write_records>
+  jump   +0x458: je +0x611  (forward, after cmp $0xff,%r10d)
+  call   +0x483: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x4ca: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x511: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x53e: je +0x587  (forward, after test %r10,%r10)
+  call   +0x565: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x614: call <kera_tls::handshake::next_message>
+  jump   +0x630: jne +0x64f  (forward, after cmp $0xff,%r10d)
+  call   +0x674: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x6bb: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x702: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x72f: je +0x778  (forward, after test %r10,%r10)
+  call   +0x756: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x81a: call <kera_tls::handshake::parse_server_hello>
+  jump   +0x82a: je +0x891  (forward, after cmp $0x2,%edx)
+  call   +0x8ee: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x8fb: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x908: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x915: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x925: je +0x934  (forward, after test %rdx,%rdx)
+  call   +0x92f: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x9eb: call <kera_tls::handshake::impl-Client-a::check_server_hello>
+  jump   +0xa1a: je +0xb49  (forward, after cmp $0xff,%edx)
+  call   +0xa28: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xa35: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0xa45: je +0xa54  (forward, after test %rdx,%rdx)
+  call   +0xa4f: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xa5c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xa69: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xa76: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xa83: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0xa93: je +0xaa2  (forward, after test %rdx,%rdx)
+  call   +0xa9d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0xb53: je +0xf3d  (forward, after test %edx,%edx)
+  call   +0xb84: call <kera_tls::handshake::impl-Client-a::retry>
+  jump   +0xb94: je +0xc87  (forward, after cmp $0x2,%edx)
+  call   +0xcf6: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xd03: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0xd13: je +0xd22  (forward, after test %rdx,%rdx)
+  call   +0xd1d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xd2a: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xd37: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xd44: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xd51: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0xd61: je +0xd70  (forward, after test %rdx,%rdx)
+  call   +0xd6b: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xe31: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xe3e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0xe4e: je +0xe5d  (forward, after test %rdx,%rdx)
+  call   +0xe58: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xf16: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xf9f: call <alloc::vec::editing::with_clones>
+  call   +0xfe0: call <kera_tls::handshake::impl-Client-a::key_exchange>
+  jump   +0xff0: je +0x1047  (forward, after cmp $0x2,%edx)
+  call   +0x10b0: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x10bd: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x10cd: je +0x10dc  (forward, after test %rdx,%rdx)
+  call   +0x10d7: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x10e4: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x10f1: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x10fe: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x110b: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x111b: je +0x112a  (forward, after test %rdx,%rdx)
+  call   +0x1125: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x11e8: call <kera_tls::handshake::impl-Client-a::read_server_parameters>
+  jump   +0x1219: je +0x13af  (forward, after cmp $0xff,%edx)
+  call   +0x122f: call <kera_wipe::wipe>
+  call   +0x123c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1251: call <kera_wipe::wipe>
+  call   +0x125e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1273: call <kera_wipe::wipe>
+  call   +0x1280: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x128d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x129a: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x12aa: je +0x12b9  (forward, after test %rdx,%rdx)
+  call   +0x12b4: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x12c1: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x12ce: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x12db: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x12e8: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x12f8: je +0x1307  (forward, after test %rdx,%rdx)
+  call   +0x1302: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x140b: call <kera_tls::handshake::impl-Client-a::read_server_certificate>
+  jump   +0x143c: jne +0x1465  (forward, after cmp $0xff,%edx)
+  jump   +0x1470: je +0x147f  (forward, after test %rdx,%rdx)
+  call   +0x147a: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x148f: call <kera_wipe::wipe>
+  call   +0x149c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x14b1: call <kera_wipe::wipe>
+  call   +0x14be: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x14d3: call <kera_wipe::wipe>
+  call   +0x14e0: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x14ed: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x14fa: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x150a: je +0x1519  (forward, after test %rdx,%rdx)
+  call   +0x1514: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1521: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x152e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x153b: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1548: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x1558: je +0x1567  (forward, after test %rdx,%rdx)
+  call   +0x1562: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1622: call <kera_tls::handshake::impl-Client-a::read_server_finished>
+  jump   +0x1655: je +0x1815  (forward, after cmp $0xff,%edx)
+  call   +0x1663: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x1673: je +0x1682  (forward, after test %rdx,%rdx)
+  call   +0x167d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1692: call <kera_wipe::wipe>
+  call   +0x169f: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x16b4: call <kera_wipe::wipe>
+  call   +0x16c1: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x16d6: call <kera_wipe::wipe>
+  call   +0x16e3: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x16f0: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x16fd: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x170d: je +0x171c  (forward, after test %rdx,%rdx)
+  call   +0x1717: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1724: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1731: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x173e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x174b: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x175b: je +0x176a  (forward, after test %rdx,%rdx)
+  call   +0x1765: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x18a8: call <kera_tls::handshake::impl-Client-a::send_client_finished>
+  call   +0x18bd: call <kera_wipe::wipe>
+  call   +0x18ca: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x18df: call <kera_wipe::wipe>
+  call   +0x18ec: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1901: call <kera_wipe::wipe>
+  call   +0x190e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x191b: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1928: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x1938: je +0x1947  (forward, after test %rdx,%rdx)
+  call   +0x1942: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x194f: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x195c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1969: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1976: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x1986: je +0x1995  (forward, after test %rdx,%rdx)
+  call   +0x1990: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  -- 36 jumps, 120 calls, 0 indexed accesses, 0 divisions
+== kera_tls::handshake::impl-Client-a::retry  (3374 bytes, 699 instructions)
+  jump   +0x010: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x036: jne +0x1cf  (forward, after cmp $0x1,%ecx)
+  jump   +0x045: jne +0x215  (forward, after cmp $0x17,%ecx)
+  jump   +0x052: jne +0x215  (forward, after cmp $0x1d,%ecx)
+  call   +0x073: call <kera_ecc::p256_ecdh::p256_public_key>
+  call   +0x088: call <core::result::impl-Result-T-E::map_err>
+  jump   +0x097: jne +0xea  (forward, after test %ecx,%ecx)
+  call   +0x190: call <alloc::vec::editing::with_clones>
+  call   +0x1aa: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x1d7: jne +0x251  (forward, after test %rcx,%rcx)
+  call   +0x26b: call <kera_tls::schedule::impl-Hash::digest>
+  call   +0x2a0: call <kera_tls::codec::handshake_message>
+  call   +0x2bc: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x2f9: call <alloc::vec::editing::with_clones>
+  call   +0x310: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x337: call <kera_tls::handshake::impl-Client-a::send_change_cipher_spec>
+  jump   +0x34a: je +0x381  (forward, after cmp $0xff,%r13d)
+  jump   +0x389: je +0x397  (forward, after test %rcx,%rcx)
+  call   +0x39c: call <kera_tls::handshake::impl-Client-a::client_hello>
+  jump   +0x3af: jne +0x3cb  (forward, after cmp $0xff,%r13d)
+  call   +0x43c: call <alloc::vec::editing::with_clones>
+  call   +0x46a: call <kera_tls::record::impl-Records-S::write_records>
+  jump   +0x47d: je +0x577  (forward, after cmp $0xff,%r13d)
+  call   +0x4ad: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x57c: call <kera_tls::handshake::next_message>
+  jump   +0x592: jne +0x5b1  (forward, after cmp $0xff,%r9d)
+  call   +0x5d7: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x6b5: call <kera_tls::handshake::parse_server_hello>
+  jump   +0x6c5: je +0x72c  (forward, after cmp $0x2,%ecx)
+  call   +0x789: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x7d0: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x89f: je +0x9b2  (forward, after test %ecx,%ecx)
+  call   +0x8b4: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x8c1: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x8d1: je +0x8e0  (forward, after test %rdi,%rdi)
+  call   +0x8db: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x8e8: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x8f5: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x9c3: je +0xad6  (forward, after cmp %r12d,%ecx)
+  call   +0x9d8: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x9e5: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x9f5: je +0xa04  (forward, after test %rdi,%rdi)
+  call   +0x9ff: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xa0c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xa19: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xae1: call <kera_tls::handshake::impl-Client-a::check_server_hello>
+  jump   +0xb0d: je +0xc18  (forward, after cmp $0xff,%ecx)
+  call   +0xb1b: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xb28: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0xb38: je +0xb47  (forward, after test %rdi,%rdi)
+  call   +0xb42: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xb4f: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xb5c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xcc6: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  -- 18 jumps, 36 calls, 0 indexed accesses, 0 divisions
+== kera_tls::handshake::impl-Client-a::key_exchange  (2494 bytes, 473 instructions)
+  jump   +0x011: jl <_overflow>  (out, after cmp %r15,%rax)
+  call   +0x03a: call <kera_tls::handshake::impl-Client-a::shared_secret>
+  jump   +0x04d: jne +0x69  (forward, after cmp $0xff,%r13d)
+  call   +0x0cc: call <kera_tls::schedule::impl-Hash::digest>
+  call   +0x113: call <kera_tls::schedule::impl-Schedule::handshake>
+  jump   +0x123: je +0x17a  (forward, after cmp $0x2,%ecx)
+  call   +0x1d8: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x22f: call <kera_wipe::wipe>
+  call   +0x278: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x319: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x328: je +0x448  (forward, after test %rcx,%rcx)
+  call   +0x345: call <kera_wipe::wipe>
+  call   +0x352: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x367: call <kera_wipe::wipe>
+  call   +0x374: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x389: call <kera_wipe::wipe>
+  call   +0x396: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x3ab: call <kera_wipe::wipe>
+  call   +0x3b8: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x468: call <kera_tls::cipher::impl-Protection::new>
+  jump   +0x47b: je +0x49c  (forward, after cmp $0xff,%ecx)
+  call   +0x492: call <rattle_copy>
+  call   +0x502: call <kera_wipe::wipe>
+  call   +0x50f: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x524: call <kera_wipe::wipe>
+  call   +0x531: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x546: call <kera_wipe::wipe>
+  call   +0x553: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x568: call <kera_wipe::wipe>
+  call   +0x575: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x623: call <rattle_copy>
+  jump   +0x632: je +0x691  (forward, after cmp $0xff,%ecx)
+  call   +0x640: call <kera_wipe::wipe>
+  jump   +0x64d: jne +0x666  (forward, after test %r12d,%r12d)
+  call   +0x656: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x65f: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  jump   +0x66a: jne +0x683  (forward, after cmp $0x1,%r12d)
+  call   +0x673: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x67c: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  call   +0x68c: call <kera_wipe::wipe>
+  call   +0x6a2: call <rattle_copy>
+  call   +0x6c7: call <kera_tls::cipher::impl-Protection::new>
+  jump   +0x6da: je +0x6fb  (forward, after cmp $0xff,%ecx)
+  call   +0x6f1: call <rattle_copy>
+  call   +0x75b: call <kera_wipe::wipe>
+  call   +0x768: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x77d: call <kera_wipe::wipe>
+  call   +0x78a: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x79f: call <kera_wipe::wipe>
+  call   +0x7ac: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x7c1: call <kera_wipe::wipe>
+  call   +0x7ce: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x876: call <rattle_copy>
+  jump   +0x888: je +0x8f3  (forward, after cmp $0xff,%ecx)
+  call   +0x896: call <kera_wipe::wipe>
+  jump   +0x8a6: jne +0x8c2  (forward, after test %r12d,%r12d)
+  call   +0x8af: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x8bb: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  jump   +0x8c6: jne +0x8e2  (forward, after cmp $0x1,%r12d)
+  call   +0x8cf: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x8db: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  call   +0x8ee: call <kera_wipe::wipe>
+  call   +0x907: call <rattle_copy>
+  call   +0x967: call <kera_wipe::wipe>
+  call   +0x974: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
   -- 12 jumps, 53 calls, 0 indexed accesses, 0 divisions
+== kera_tls::handshake::impl-Client-a::read_server_finished  (939 bytes, 211 instructions)
+  jump   +0x00c: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x022: call <kera_tls::handshake::next_message>
+  jump   +0x03d: jne +0x50  (forward, after cmp $0xff,%ebp)
+  jump   +0x07b: jb +0xd4  (forward, after cmp $0x4,%rcx)
+  jump   +0x080: jbe +0x388  (forward, after test %rcx,%rcx)
+  jump   +0x08c: jne +0xd4  (forward, after cmp $0x14,%esi)
+  jump   +0x092: jb +0xa8  (forward, after cmp $0x4,%rcx)
+  call   +0x0c8: call <core::panicking::abort>
+  call   +0x0de: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x135: call <kera_tls::schedule::impl-Hash::digest>
+  call   +0x174: call <kera_tls::schedule::finished_data>
+  jump   +0x18f: jne +0x1a5  (forward, after cmp $0xff,%ebp)
+  call   +0x1d0: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x220: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x266: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x27f: call <kera_aead::equal_in_constant_time>
+  jump   +0x28a: jne +0x2d4  (forward, after test %dil,%dil)
+  call   +0x29d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x2b1: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x30a: call <alloc::vec::editing::with_clones>
+  jump   +0x32c: je +0x365  (forward, after test %rdi,%rdi)
+  call   +0x33a: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x344: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x36a: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x374: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x39c: call <core::slice::out_of_bounds>
+  -- 9 jumps, 17 calls, 0 indexed accesses, 0 divisions
+== kera_tls::handshake::impl-Client-a::send_client_finished  (5405 bytes, 1028 instructions)
+  jump   +0x011: jl <_overflow>  (out, after cmp %r15,%rax)
+  call   +0x07f: call <kera_tls::schedule::impl-Schedule::master>
+  jump   +0x092: jne +0xb1  (forward, after cmp $0xff,%r13d)
+  call   +0x0dc: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x10c: je +0x15e  (forward, after test %r13,%r13)
+  call   +0x136: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1f6: call <kera_tls::schedule::impl-Hash::digest>
+  call   +0x267: call <kera_tls::schedule::expand_label>
+  jump   +0x29a: je +0x39f  (forward, after cmp $0xff,%ecx)
+  call   +0x2a8: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x2bd: call <kera_wipe::wipe>
+  call   +0x2ca: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x2d7: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x2e4: je +0x2f0  (forward, after test %rdi,%rdi)
+  call   +0x2eb: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x417: call <kera_tls::schedule::expand_label>
+  jump   +0x44a: je +0x571  (forward, after cmp $0xff,%ecx)
+  call   +0x460: call <kera_wipe::wipe>
+  call   +0x46d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x47a: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x48f: call <kera_wipe::wipe>
+  call   +0x49c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x4a9: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x4b6: je +0x4c2  (forward, after test %rdi,%rdi)
+  call   +0x4bd: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x5b5: call <kera_tls::cipher::impl-Protection::new>
+  jump   +0x5c8: je +0x5e9  (forward, after cmp $0xff,%ecx)
+  call   +0x5df: call <rattle_copy>
+  call   +0x654: call <kera_wipe::wipe>
+  call   +0x661: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x676: call <kera_wipe::wipe>
+  call   +0x683: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x690: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x6a5: call <kera_wipe::wipe>
+  call   +0x6b2: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x6bf: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x6cc: je +0x6d8  (forward, after test %rdi,%rdi)
+  call   +0x6d3: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x79c: call <rattle_copy>
+  jump   +0x7ad: je +0x829  (forward, after cmp $0xff,%ecx)
+  call   +0x7c0: call <kera_wipe::wipe>
+  jump   +0x7cd: jne +0x7fc  (forward, after test %ecx,%ecx)
+  call   +0x7dc: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x7f0: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  jump   +0x7ff: jne +0x81a  (forward, after cmp $0x1,%ecx)
+  call   +0x809: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x813: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  call   +0x824: call <kera_wipe::wipe>
+  call   +0x83b: call <rattle_copy>
+  call   +0x846: call <kera_tls::handshake::impl-Client-a::send_change_cipher_spec>
+  jump   +0x879: je +0x9c2  (forward, after cmp $0xff,%ecx)
+  call   +0x88f: call <kera_wipe::wipe>
+  call   +0x89c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x8b1: call <kera_wipe::wipe>
+  call   +0x8be: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x8cb: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x8e0: call <kera_wipe::wipe>
+  call   +0x8ed: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x8fa: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x907: je +0x913  (forward, after test %rdi,%rdi)
+  call   +0x90e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x9ee: je +0xb8b  (forward, after test %rdi,%rdi)
+  call   +0xa63: call <kera_tls::codec::put_vec8>
+  call   +0xa72: call <kera_tls::codec::put_u24>
+  call   +0xa8c: call <kera_tls::codec::handshake_message>
+  call   +0xae8: call <alloc::vec::editing::with_clones>
+  call   +0xb44: call <alloc::vec::editing::with_clones>
+  call   +0xb6c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xb79: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xb86: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xbbc: call <kera_tls::schedule::impl-Hash::digest>
+  call   +0xbfb: call <kera_tls::schedule::finished_data>
+  jump   +0xc2e: jne +0xc5c  (forward, after cmp $0xff,%ecx)
+  call   +0xc64: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xc71: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xc86: call <kera_wipe::wipe>
+  call   +0xc93: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xca8: call <kera_wipe::wipe>
+  call   +0xcb5: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xcc2: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xcd7: call <kera_wipe::wipe>
+  call   +0xce4: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xcf1: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0xcfb: je +0xd11  (forward, after cmpl $0x0,0x58(%rsp))
+  jump   +0xd05: je +0xd11  (forward, after test %rdi,%rdi)
+  call   +0xd0c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xdc8: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xde2: call <kera_tls::codec::handshake_message>
+  call   +0xe3e: call <alloc::vec::editing::with_clones>
+  call   +0xe9a: call <alloc::vec::editing::with_clones>
+  call   +0xed2: call <kera_tls::record::impl-Records-S::write_records>
+  jump   +0xf05: je +0x107c  (forward, after cmp $0xff,%ecx)
+  call   +0xf13: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xf20: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xf2d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xf42: call <kera_wipe::wipe>
+  call   +0xf4f: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xf64: call <kera_wipe::wipe>
+  call   +0xf71: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xf7e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xf93: call <kera_wipe::wipe>
+  call   +0xfa0: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0xfad: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0xfb7: je +0xfcd  (forward, after cmpl $0x0,0x58(%rsp))
+  jump   +0xfc1: je +0xfcd  (forward, after test %rdi,%rdi)
+  call   +0xfc8: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1099: call <kera_tls::cipher::impl-Protection::new>
+  jump   +0x10ac: je +0x10cd  (forward, after cmp $0xff,%ecx)
+  call   +0x10c3: call <rattle_copy>
+  call   +0x1130: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x113d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x114a: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x115f: call <kera_wipe::wipe>
+  call   +0x116c: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1181: call <kera_wipe::wipe>
+  call   +0x118e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x119b: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x11b0: call <kera_wipe::wipe>
+  call   +0x11bd: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x11ca: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x11d4: je +0x11ea  (forward, after cmpl $0x0,0x58(%rsp))
+  jump   +0x11de: je +0x11ea  (forward, after test %rdi,%rdi)
+  call   +0x11e5: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x12ae: call <rattle_copy>
+  jump   +0x12c2: je +0x134a  (forward, after cmp $0xff,%ecx)
+  call   +0x12d5: call <kera_wipe::wipe>
+  jump   +0x12e5: jne +0x1317  (forward, after test %ecx,%ecx)
+  call   +0x12f4: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x130b: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  jump   +0x131a: jne +0x1338  (forward, after cmp $0x1,%ecx)
+  call   +0x1324: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x1331: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  call   +0x1345: call <kera_wipe::wipe>
+  call   +0x135f: call <rattle_copy>
+  call   +0x13fa: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1407: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1414: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1421: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x1436: call <kera_wipe::wipe>
+  call   +0x1443: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x144d: je +0x1463  (forward, after cmpl $0x0,0x58(%rsp))
+  jump   +0x1457: je +0x1463  (forward, after test %rdi,%rdi)
+  call   +0x145e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  -- 29 jumps, 114 calls, 0 indexed accesses, 0 divisions
+== kera_tls::record::Records::impl-Drop::drop  (319 bytes, 72 instructions)
+  jump   +0x008: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x014: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x01d: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x02c: je +0x98  (forward, after cmp $0xff,%ecx)
+  call   +0x03a: call <kera_wipe::wipe>
+  jump   +0x045: jne +0x6e  (forward, after test %ecx,%ecx)
+  call   +0x052: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x063: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  jump   +0x071: jne +0x8a  (forward, after cmp $0x1,%ecx)
+  call   +0x07a: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x083: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  call   +0x093: call <kera_wipe::wipe>
+  jump   +0x0a5: je +0x121  (forward, after cmp $0xff,%ecx)
+  call   +0x0b7: call <kera_wipe::wipe>
+  jump   +0x0c5: jne +0xf1  (forward, after test %ecx,%ecx)
+  call   +0x0d2: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x0e6: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  jump   +0x0f4: jne +0x110  (forward, after cmp $0x1,%ecx)
+  call   +0x0fd: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x109: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  call   +0x11c: call <kera_wipe::wipe>
+  call   +0x128: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x134: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  -- 7 jumps, 16 calls, 0 indexed accesses, 0 divisions
+== kera_tls::stream::TlsStream::impl-Drop::drop  (240 bytes, 54 instructions)
+  jump   +0x008: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x014: call <kera_tls::record::Records::impl-Drop::drop>
+  call   +0x027: call <kera_wipe::wipe>
+  call   +0x033: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x046: call <kera_wipe::wipe>
+  call   +0x052: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x05e: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x06d: je +0x7b  (forward, after test %rcx,%rcx)
+  call   +0x076: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x082: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x094: je +0xea  (forward, after cmp $0xff,%ecx)
+  jump   +0x0b8: jne +0xd0  (forward, after cmp $0xfffffffd,%edx)
+  call   +0x0c5: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  jump   +0x0d3: je +0xea  (forward, after cmp $0xfffffffe,%edx)
+  jump   +0x0d8: je +0xea  (forward, after cmp $0xffffffff,%edx)
+  jump   +0x0dc: jne +0xea  (forward, after test %edx,%edx)
+  call   +0x0e5: call <webpki::error::Error::impl-Drop::drop>
+  -- 7 jumps, 10 calls, 0 indexed accesses, 0 divisions
+== kera_tls::stream::impl-TlsStream-S::post_handshake  (1936 bytes, 437 instructions)
+  jump   +0x00f: jl <_overflow>  (out, after cmp %r15,%rax)
+  jump   +0x022: je +0x744  (forward, after test %rdx,%rdx)
+  jump   +0x02e: je +0x744  (forward, after test %rcx,%rcx)
+  jump   +0x03a: jne +0x4d  (forward, after cmp $0x4,%ecx)
+  jump   +0x050: jne +0x744  (forward, after cmp $0x18,%ecx)
+  jump   +0x05a: jb +0x766  (forward, after cmp $0x4,%rdx)
+  call   +0x080: call <kera_tls::codec::impl-Reader-a::u8>
+  jump   +0x0a4: jne +0xb4  (forward, after cmp $0xff,%ebp)
+  jump   +0x0e2: jae +0x106  (forward, after cmp %rdi,%rdx)
+  jump   +0x10c: jbe +0x130  (forward, after cmpb $0x1,0x10(%rsp))
+  jump   +0x13a: je +0x15e  (forward, after test %rdx,%rdx)
+  call   +0x1b7: call <kera_tls::schedule::expand_label>
+  jump   +0x1dc: je +0x1ff  (forward, after cmp $0xff,%r12d)
+  call   +0x222: call <kera_wipe::wipe>
+  call   +0x24f: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x295: call <kera_tls::cipher::impl-Protection::new>
+  jump   +0x2a8: je +0x2c6  (forward, after cmp $0xff,%edx)
+  call   +0x2bf: call <rattle_copy>
+  call   +0x334: call <rattle_copy>
+  jump   +0x343: je +0x3b3  (forward, after cmp $0xff,%edx)
+  call   +0x351: call <kera_wipe::wipe>
+  jump   +0x35c: jne +0x389  (forward, after test %edx,%edx)
+  call   +0x36a: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x37d: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  jump   +0x38c: jne +0x3a5  (forward, after cmp $0x1,%edx)
+  call   +0x395: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x39e: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  call   +0x3ae: call <kera_wipe::wipe>
+  call   +0x3c4: call <rattle_copy>
+  jump   +0x3cf: jne +0x733  (forward, after cmpb $0x1,0x10(%rsp))
+  jump   +0x3de: jne +0x733  (forward, after test %edx,%edx)
+  call   +0x3f5: call <kera_tls::codec::handshake_message>
+  call   +0x424: call <kera_tls::record::impl-Records-S::write_records>
+  jump   +0x449: je +0x4bc  (forward, after cmp $0xff,%r12d)
+  call   +0x473: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x4c1: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x50c: call <kera_tls::schedule::expand_label>
+  jump   +0x530: je +0x553  (forward, after cmp $0xff,%ebp)
+  call   +0x576: call <kera_wipe::wipe>
+  call   +0x5a3: call <alloc::vec::impl-Drop-for-Vec-T-A::drop>
+  call   +0x5e9: call <kera_tls::cipher::impl-Protection::new>
+  jump   +0x5fc: je +0x61a  (forward, after cmp $0xff,%edx)
+  call   +0x613: call <rattle_copy>
+  call   +0x688: call <rattle_copy>
+  jump   +0x69a: je +0x71a  (forward, after cmp $0xff,%edx)
+  call   +0x6ac: call <kera_wipe::wipe>
+  jump   +0x6ba: jne +0x6ea  (forward, after test %edx,%edx)
+  call   +0x6c8: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x6de: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  jump   +0x6ed: jne +0x709  (forward, after cmp $0x1,%edx)
+  call   +0x6f6: call <kera_aead::bitsliced::impl-Drop-for-Bitsliced::drop>
+  call   +0x702: call <kera_aead::gcm::impl-Drop-for-HashKey::drop>
+  call   +0x715: call <kera_wipe::wipe>
+  call   +0x72e: call <rattle_copy>
+  call   +0x786: call <core::panicking::abort>
+  -- 23 jumps, 32 calls, 0 indexed accesses, 0 divisions
 
 == rustcrypto_sha2::impl-Sha256::update  (913 bytes, 206 instructions)
   jump   +0x00d: jl <_overflow>  (out, after cmp %r15,%rsp)
