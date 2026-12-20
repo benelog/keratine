@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# kera-x509's test chains, checked by webpki with Keratine's algorithms; a crate of tests alone, since
+# kera_webpki_algs can't take webpki in its own tests (webpki's tests take kera_webpki_algs).
+rattle_library(
+    name = "kera_webpki_chains",
+    test_deps = [
+        "//kera-webpki-algs:kera_webpki_algs",
+        "//third_party/rustls-pki-types:pki_types",
+        "//third_party/rustls-webpki:webpki",
+    ],
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "kera_webpki_chains_test",
+    size = "small",
+    crate = ":kera_webpki_chains",
+)

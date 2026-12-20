@@ -64,6 +64,18 @@ impl PublicKey {
         PublicKey::from_der(&base64::decode(&body)?)
     }
 
+    /// Reads a PKCS #1 RSAPublicKey's DER alone, as a SubjectPublicKeyInfo's BIT STRING holds it. Unlike
+    /// `from_der`, both INTEGERs have to be positive and minimally encoded.
+    pub fn from_pkcs1_der(der: &[u8]) -> Result<PublicKey, RsaError> {
+        let mut outer = Reader::new(der);
+        let mut fields = Reader::new(outer.expect(SEQUENCE)?);
+        outer.finish()?;
+        let modulus = positive_integer(fields.expect(INTEGER)?)?;
+        let exponent = positive_integer(fields.expect(INTEGER)?)?;
+        fields.finish()?;
+        PublicKey::new(BigUint::from_be_bytes(modulus), BigUint::from_be_bytes(exponent))
+    }
+
     /// Reads DER: either a SubjectPublicKeyInfo or a bare PKCS #1 RSAPublicKey.
     pub fn from_der(der: &[u8]) -> Result<PublicKey, RsaError> {
         let mut outer = Reader::new(der);
@@ -88,6 +100,17 @@ impl PublicKey {
             return Err(RsaError::new("the public key's bit string is malformed"));
         }
         PublicKey::from_der(&bits[1..])
+    }
+}
+
+/// An INTEGER's contents, if they are a positive number in the fewest bytes.
+fn positive_integer(contents: &[u8]) -> Result<&[u8], RsaError> {
+    match contents {
+        [] => Err(RsaError::new("an INTEGER is empty")),
+        [first, ..] if *first >= 0x80 => Err(RsaError::new("an INTEGER is negative")),
+        [0, second, ..] if *second < 0x80 => Err(RsaError::new("an INTEGER has a leading zero")),
+        [0] => Err(RsaError::new("an INTEGER is zero")),
+        _ => Ok(contents),
     }
 }
 

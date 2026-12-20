@@ -1,0 +1,8 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# untrusted 0.9.0 from crates.io, unchanged, under its ISC licence: the input reader that rustls-webpki parses DER with.
+rattle_library(
+    name = "untrusted",
+    crate_edition = "2018",
+    deps = ["@rattle//library/std"],
+)

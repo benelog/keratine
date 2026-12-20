@@ -1,0 +1,31 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+
+# Keratine's signature algorithms for rustls-webpki: pki_types::SignatureVerificationAlgorithm over kera-ecc and
+# kera-rsa. It depends on pki_types for the trait, not on webpki, whose own tests take it.
+rattle_library(
+    name = "kera_webpki_algs",
+    # The algorithms are statics that hold a name and byte strings.
+    const_eval = True,
+    deps = [
+        "//kera-ecc:kera_ecc",
+        "//kera-rsa:kera_rsa",
+        "//kera-sha:kera_sha",
+        "//third_party/rustls-pki-types:pki_types",
+        "@rattle//library/std",
+    ],
+)
+
+# `bazel run //kera-webpki-algs:bench -- CHAIN_PEM HOST [ROUNDS]` times kera-x509 and webpki checking the same chain
+# against the system's bundle; notes/load.md has the numbers.
+rattle_binary(
+    name = "bench",
+    root = "bench/main.rs",
+    srcs = ["bench/main.rs"],
+    deps = [
+        ":kera_webpki_algs",
+        "//kera-x509:kera_x509",
+        "//third_party/rustls-pki-types:pki_types",
+        "//third_party/rustls-webpki:webpki",
+        "@rattle//library/std",
+    ],
+)

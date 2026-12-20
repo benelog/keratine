@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use kera_x509::X509Error;
+use webpki::Error as CertificateError;
 
 pub const CLOSE_NOTIFY: u8 = 0;
 pub const UNEXPECTED_MESSAGE: u8 = 10;
@@ -32,8 +32,8 @@ pub enum TlsError {
     AlertReceived(u8),
     /// The peer broke the protocol, or offered nothing that this client supports; the client sent `alert`.
     Protocol { alert: u8, reason: &'static str },
-    /// The server's certificate was refused; the client sent the alert that `alert()` gives.
-    Certificate(X509Error),
+    /// webpki refused the server's certificate; the client sent the alert that `alert()` gives.
+    Certificate(CertificateError),
     /// The connection was already closed, or failed before.
     Closed,
 }
@@ -56,14 +56,24 @@ impl TlsError {
         match self {
             TlsError::Io(_) | TlsError::AlertReceived(_) | TlsError::Closed => None,
             TlsError::Protocol { alert, .. } => Some(*alert),
-            TlsError::Certificate(error) => Some(match error {
-                X509Error::Expired | X509Error::NotYetValid => CERTIFICATE_EXPIRED,
-                X509Error::UnknownIssuer => UNKNOWN_CA,
-                X509Error::UnsupportedAlgorithm | X509Error::UnsupportedKey => UNSUPPORTED_CERTIFICATE,
-                X509Error::NameMismatch | X509Error::Usage => CERTIFICATE_UNKNOWN,
-                _ => BAD_CERTIFICATE,
-            }),
+            TlsError::Certificate(error) => Some(certificate_alert(error)),
         }
+    }
+}
+
+/// The alert for a certificate that webpki refused: what kera-tls sent when kera-x509 checked chains, for the same
+/// reasons, and bad_certificate for the rest, which includes broken signatures, constraints and DER.
+fn certificate_alert(error: &CertificateError) -> u8 {
+    match error {
+        CertificateError::CertExpired { .. } | CertificateError::CertNotValidYet { .. } => CERTIFICATE_EXPIRED,
+        CertificateError::UnknownIssuer => UNKNOWN_CA,
+        CertificateError::UnsupportedSignatureAlgorithmContext(_)
+        | CertificateError::UnsupportedSignatureAlgorithmForPublicKeyContext(_)
+        | CertificateError::UnsupportedCertVersion => UNSUPPORTED_CERTIFICATE,
+        CertificateError::CertNotValidForName(_)
+        | CertificateError::RequiredEkuNotFoundContext(_)
+        | CertificateError::CaUsedAsEndEntity => CERTIFICATE_UNKNOWN,
+        _ => BAD_CERTIFICATE,
     }
 }
 

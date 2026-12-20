@@ -1,0 +1,26 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# rustls-pki-types 1.16.0 from crates.io, under its MIT or Apache-2.0 licence, with `alloc` and `std`: the types that
+# rustls-webpki takes, such as CertificateDer, TrustAnchor and the SignatureVerificationAlgorithm trait.
+# Its 19 include_bytes! are written out by //third_party:write-out-bytes.py, and two lines are changed, each marked
+# `Keratine:`. The target is named `pki_types`, the name that rustls-webpki gives the crate in its Cargo.toml.
+rattle_library(
+    name = "pki_types",
+    # alg_id's constants call AlgorithmIdentifier::from_slice, a const fn.
+    const_eval = True,
+    crate_edition = "2021",
+    crate_features = [
+        "alloc",
+        "std",
+    ],
+    deps = [
+        "//third_party/zeroize",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "pki_types_test",
+    size = "small",
+    crate = ":pki_types",
+)

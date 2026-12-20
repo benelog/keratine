@@ -1,0 +1,33 @@
+-- Keratine's proofs for the one unsafe call left in rustls-pki-types, which the prover can't answer by itself.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use List, [], inl, ◌++◌, ◌∷◌, ◌<◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Text.Utf8 use encode_ascii, took_last
+from Rattle.core.specs.Text.Utf8 use IsUtf8, encode
+from Rattle.pki_types.crate.needs use server_name-strip_trailing_dot-from_utf8_unchecked-requires-goal
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc)
+
+-- UTF-8 that ends in a full stop is still UTF-8 without it: the full stop is its own last character.
+pub without_full_stop : (rest : List ℕ) → IsUtf8 (rest ++ [ 46 ]) → IsUtf8 rest
+without_full_stop rest whole =
+    let (characters, scalars, spelled) = whole in
+    let ends : rest ++ [ 46 ] ≡ rest ++ encode 46 = ap (λ last. rest ++ last) (sym (encode_ascii (omega))) in
+    let (earlier, earlier_scalars, is, _) = took_last characters 46 rest scalars (inl (omega), sym spelled ∙ ends) in
+    (earlier, earlier_scalars, is)
+
+-- `strip_trailing_dot` hands `s` without its last byte, a full stop, to `from_utf8_unchecked`.
+pub server_name-strip_trailing_dot-from_utf8_unchecked-requires {𝓁}
+    : server_name-strip_trailing_dot-from_utf8_unchecked-requires-goal {𝓁}
+server_name-strip_trailing_dot-from_utf8_unchecked-requires known =
+    let whole : IsUtf8 known.as_bytes.result.now =
+        subst IsUtf8 (sym known.as_bytes.ensures.same) known.as_bytes.ensures.is_utf8 in
+    let split : known.as_bytes.result.now ≡ known.middle-rest.result.now ++ [ 46 ] =
+        grind (known.middle-rest.ensures.rest, known.element-value.starts, known.if-as_bytes-eq46.is) in
+    without_full_stop known.middle-rest.result.now (subst IsUtf8 split whole)

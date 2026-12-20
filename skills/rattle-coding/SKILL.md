@@ -188,7 +188,7 @@ Say so wherever the crate claims to be proved.
 ## Lessons from Keratine's builds
 
 Each of these came up while building and proving Keratine with the compiler bootstrapped on 19 December 2026, and each was checked against that compiler.
-The first builds refused nothing in the dialect code: every lesson about the prover below came from `.rt` code with contracts.
+The first builds refused nothing in the dialect code: every lesson about the prover below came from `.rt` code with contracts, until a port from crates.io ("Porting a crate from crates.io").
 
 ### Bazel
 
@@ -235,6 +235,29 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   `fn body_of(message: &[u8], expected: u8, name: &'static str) -> Result<&[u8], TlsError>` was refused with `error: a lifetime has to be written here`, since two inputs are references; `fn body_of<'m>(message: &'m [u8], …) -> Result<&'m [u8], TlsError>` fixed it.
 - **Large dialect crates proved unchanged.**
   `kera-tls` and `kera-x509`, about 4,000 lines, compiled with that one error and proved with no change; `proved = False` on the rules during the first runs gave a loop of seconds, and the proved run took about 4 minutes once std was proved.
+
+### Porting a crate from crates.io
+
+These came from proving rustls-webpki, rustls-pki-types and untrusted as the dialect (#25); `third_party/rustls-webpki/README.md` lists what changed.
+
+- **An unproved build that passes is half the port.**
+  The same crates compiled with `--unproved` for #24, and the proved build still refused five things, all below.
+- **A constant that calls a `const fn`, or holds a range, needs `const_eval = True`.**
+  Without it: ``the codegen interfaces don't describe `core::slice::RefSlice`, so one is out of date, or a constant needs it and the crate's rule lacks `const_eval = True` ``.
+- **A supertrait that a blanket impl provides can loop the trait solver.**
+  `trait PemObjectFilter: PemObject` beside `impl<T: PemObjectFilter> PemObject for T` gave ``the bounds here lead back to themselves, or are too large or deep for `--search-depth` `` at each impl; dropping the supertrait, which the blanket impl makes true anyway, ended it.
+- **A `dyn` that borrows from a generic value can't be proved yet.**
+  `from_buf_inner(&mut self.rd, ..)` with `rd: R` and a `&mut dyn BufRead` parameter gave `no proof can be generated yet for a coercion to a dyn that lends from self, of a type not known to be 'static`; making the callee generic over `R: BufRead` ended it, and `&mut dyn BufRead` is itself a sized `BufRead` to pass to it.
+- **`unsafe` in a dialect crate is a goal, not a pass.**
+  `mem::transmute` and `str::from_utf8_unchecked` gave `has goals that proofs/ doesn't answer`; the first became a loop, and the second, in a `const fn` where the library's `from_utf8` isn't `const`, got a proof in `proofs/Lib.antt` from `Rattle.core.specs.Lemmas.Text.Utf8`'s `took_last`.
+- **Another crate's static of a `dyn`, or a static with another crate's private pointer, can't be read in a proof.**
+  `pub static X: &dyn Trait` used from another crate gave `no proof can be generated yet for a pointer to a static that Invariants.antt describes, or whose value another crate doesn't show`, and a static that held pki-types' `AlgorithmIdentifier(&'static [u8])` gave `... a constant or a static with another crate's private field that holds a pointer ...`, even in its own crate once it was borrowed.
+  Keep the static private, hold plain bytes in it, and hand out `&'static dyn Trait` from a function.
+- **A crate's tests can't take a crate that takes the crate.**
+  `rattle_library` builds `NAME` with `NAME.tests`, so `test_deps` that lead back to it are `cycle in dependency graph`; put such tests in a crate of tests alone.
+- **A dependency renamed in `Cargo.toml` is a target of that name.**
+  webpki calls pki-types `pki_types`, as its `package = "rustls-pki-types"` line does, so the target is `pki_types`.
+- **`cfg(feature = ...)` works with `crate_features`,** and a feature that nothing sets turns a test off with one marked line.
 
 ### Writing specs and proofs
 

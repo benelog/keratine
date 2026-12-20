@@ -489,6 +489,7 @@ fn pss_parameters(contents: &[u8]) -> Result<SignatureAlgorithm, X509Error> {
             Ok(match hash {
                 SignatureHash::Sha256 => SignatureAlgorithm::RsaPssSha256,
                 SignatureHash::Sha384 => SignatureAlgorithm::RsaPssSha384,
+                SignatureHash::Sha512 => SignatureAlgorithm::Unsupported,
             })
         }
         _ => Ok(SignatureAlgorithm::Unsupported),

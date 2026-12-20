@@ -2,7 +2,7 @@
 
 use std::io::{self, Read, Write};
 
-use kera_x509::Certificate;
+use pki_types::CertificateDer;
 
 use crate::cipher::{CipherSuite, Protection, MAX_PLAINTEXT};
 use crate::codec::{handshake_message, Reader};
@@ -22,7 +22,7 @@ pub struct TlsStream<S> {
     suite: CipherSuite,
     client_secret: Secret,
     server_secret: Secret,
-    certificates: Vec<Certificate>,
+    certificates: Vec<CertificateDer<'static>>,
     alpn_protocol: Option<Vec<u8>>,
     plaintext: Vec<u8>,
     taken: usize,
@@ -78,8 +78,8 @@ impl<S: Read + Write> TlsStream<S> {
         self.suite
     }
 
-    /// The certificates that the server presented, its own first.
-    pub fn peer_certificates(&self) -> &[Certificate] {
+    /// The certificates that the server presented, its own first, as DER.
+    pub fn peer_certificates(&self) -> &[CertificateDer<'static>] {
         &self.certificates
     }
 

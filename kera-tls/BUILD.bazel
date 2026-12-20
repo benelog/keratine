@@ -1,7 +1,8 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
 
 # A TLS 1.3 client over any Read + Write.
-# It needs only std and the other kera-* crates, so any Rattle program can take it alone.
+# It needs only std, the other kera-* crates and the ported rustls-webpki, which checks the server's certificate, so
+# any Rattle program can take it alone.
 rattle_library(
     name = "kera_tls",
     deps = [
@@ -9,8 +10,11 @@ rattle_library(
         "//kera-ecc:kera_ecc",
         "//kera-rsa:kera_rsa",
         "//kera-sha:kera_sha",
+        "//kera-webpki-algs:kera_webpki_algs",
         "//kera-wipe:kera_wipe",
         "//kera-x509:kera_x509",
+        "//third_party/rustls-pki-types:pki_types",
+        "//third_party/rustls-webpki:webpki",
         "@rattle//library/std",
     ],
 )

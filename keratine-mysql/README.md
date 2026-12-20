@@ -23,6 +23,7 @@ It also prints the session's `Ssl_version` and `Ssl_cipher`, which are empty on 
 
 These runs cover each authentication path, and all passed on 19 December 2026; the runs over TLS passed on 20 December 2026.
 After the parsing moved into proved modules (`frame.rt`, `fields.rt`, `rows.rt` and `replies.rt`), the runs with the key from the server, with the key given, over TLS and on MariaDB 11 passed again on 20 December 2026.
+After `kera-tls` moved its certificate checks to rustls-webpki (#25), the runs over TLS against MySQL 8.4.11 gave the same results on 20 December 2026: `tls=required` and `tls=preferred` with the container's CA passed over TLS 1.3, and the host checked and the system bundle were refused, as `CertNotValidForName` and `UnknownIssuer`.
 
 ### MySQL 8.4, `caching_sha2_password`
 

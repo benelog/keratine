@@ -3,15 +3,21 @@
 //!
 //! The trace's values are copied from the RFC's text as hexadecimal, each with the step and the label that the RFC
 //! gives it. Its server certificate is a self-signed RSA certificate for "rsa", valid from 2016 to 2026; the
-//! replay trusts it as its own anchor, at a time in 2018, without a host name.
+//! replay trusts it as its own anchor, at a time in 2018, without a host name. Its key has 1024 bits, which
+//! kera_webpki_algs refuses, as ring does, so the replay checks RSA with `SmallRsa` below.
 
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-use kera_x509::{Certificate, TrustAnchors, X509Error};
+use kera_rsa::SignatureHash;
+use kera_x509::{Certificate, TrustAnchors};
+use pki_types::pem::PemObject;
+use pki_types::{AlgorithmIdentifier, CertificateDer, InvalidSignature, SignatureVerificationAlgorithm};
+use webpki::{EndEntityCert, Error as CertificateError};
 
 use crate::cipher::Protection;
 use crate::codec::Reader;
+use crate::config::{keratine_for_scheme, Algorithms};
 use crate::error::*;
 use crate::handshake::{read_encrypted_extensions, verify_certificate_verify, ClientSecrets};
 use crate::schedule::{expand_label, finished_data, hkdf_label, Hash, Schedule};
@@ -358,10 +364,73 @@ fn rfc_certificate() -> Certificate {
     Certificate::from_der(list.vec24().unwrap()).unwrap()
 }
 
-fn rfc_config() -> TlsConfig {
+/// RSA with SHA-256 for keys of 1024 bits or more, which RFC 8448's server has: PKCS #1 v1.5 for its certificate's
+/// own signature, and RSASSA-PSS for its CertificateVerify. For the replay only; kera_webpki_algs takes 2048 bits.
+#[derive(Debug)]
+struct SmallRsa {
+    pss: bool,
+}
+
+const RSA_ENCRYPTION: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00];
+const RSA_PKCS1_SHA256: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00];
+const RSA_PSS_SHA256: &[u8] = &[
+    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a, 0x30, 0x34, 0xa0, 0x0f, 0x30, 0x0d, 0x06, 0x09, 0x60,
+    0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0xa1, 0x1c, 0x30, 0x1a, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86,
+    0xf7, 0x0d, 0x01, 0x01, 0x08, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00,
+    0xa2, 0x03, 0x02, 0x01, 0x20,
+];
+
+impl SignatureVerificationAlgorithm for SmallRsa {
+    fn verify_signature(&self, public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), InvalidSignature> {
+        let key = kera_rsa::PublicKey::from_pkcs1_der(public_key).map_err(|_| InvalidSignature)?;
+        let result = if self.pss {
+            kera_rsa::verify_pss(&key, SignatureHash::Sha256, message, signature)
+        } else {
+            kera_rsa::verify_pkcs1v15(&key, SignatureHash::Sha256, message, signature)
+        };
+        result.map_err(|_| InvalidSignature)
+    }
+
+    fn public_key_alg_id(&self) -> AlgorithmIdentifier {
+        AlgorithmIdentifier::from_slice(RSA_ENCRYPTION)
+    }
+
+    fn signature_alg_id(&self) -> AlgorithmIdentifier {
+        AlgorithmIdentifier::from_slice(if self.pss { RSA_PSS_SHA256 } else { RSA_PKCS1_SHA256 })
+    }
+}
+
+static SMALL_RSA_PKCS1: SmallRsa = SmallRsa { pss: false };
+static SMALL_RSA_PSS: SmallRsa = SmallRsa { pss: true };
+
+/// kera_webpki_algs' algorithms, after `SmallRsa`, which webpki then tries first for RSA PKCS #1 with SHA-256.
+fn with_small_rsa() -> Vec<&'static dyn SignatureVerificationAlgorithm> {
+    let mut all: Vec<&'static dyn SignatureVerificationAlgorithm> = vec![&SMALL_RSA_PKCS1];
+    all.extend(kera_webpki_algs::all_verification_algs());
+    all
+}
+
+fn small_rsa_for_scheme(scheme: u16) -> Option<&'static dyn SignatureVerificationAlgorithm> {
+    if scheme == 0x0804 {
+        return Some(&SMALL_RSA_PSS);
+    }
+    keratine_for_scheme(scheme)
+}
+
+/// A configuration that takes RFC 8448's 1024-bit RSA key.
+fn small_rsa(mut config: TlsConfig) -> TlsConfig {
+    config.algorithms = Algorithms { all: with_small_rsa, for_scheme: small_rsa_for_scheme };
+    config
+}
+
+fn rfc_anchors() -> Arc<TrustAnchors> {
     let mut anchors = TrustAnchors::new();
     anchors.add(rfc_certificate());
-    TlsConfig::new("server", Arc::new(anchors)).verify_host_name(false).time(JAN_2018)
+    Arc::new(anchors)
+}
+
+fn rfc_config() -> TlsConfig {
+    small_rsa(TlsConfig::new("server", rfc_anchors()).verify_host_name(false).time(JAN_2018))
 }
 
 fn rfc_secrets() -> ClientSecrets {
@@ -509,8 +578,22 @@ fn replays_the_rfc8448_handshake() {
 
 #[test]
 fn verifies_the_trace_with_the_chain_check_off() {
-    let config = TlsConfig::new("server", Arc::new(TrustAnchors::new())).insecure_skip_verification();
+    let config = small_rsa(TlsConfig::new("server", Arc::new(TrustAnchors::new())).insecure_skip_verification());
     connect_with(rfc_server(), &config, &rfc_secrets()).unwrap();
+}
+
+#[test]
+fn refuses_rfc8448s_1024_bit_key_with_keratines_algorithms() {
+    // The anchor's key can't verify the certificate's own signature, as ring's algorithms can't.
+    let config = TlsConfig::new("server", rfc_anchors()).verify_host_name(false).time(JAN_2018);
+    let (error, alerts) = expect_failure(rfc_server(), &config);
+    assert_eq!(error, TlsError::Certificate(CertificateError::InvalidSignatureForPublicKey));
+    assert_eq!(alerts, vec![vec![2, BAD_CERTIFICATE]]);
+    // Nor its CertificateVerify, by rsa_pss_rsae_sha256, when the chain isn't checked.
+    let config = TlsConfig::new("server", rfc_anchors()).insecure_skip_verification();
+    let (error, alerts) = expect_failure(rfc_server(), &config);
+    assert_eq!(error.alert(), Some(DECRYPT_ERROR));
+    assert_eq!(alerts, vec![vec![2, DECRYPT_ERROR]]);
 }
 
 /// The client's records after its ClientHello, opened with the RFC's client handshake key: what it sent on failure.
@@ -544,7 +627,7 @@ fn expect_failure(server: Script, config: &TlsConfig) -> (TlsError, Vec<Vec<u8>>
 fn refuses_a_server_that_the_anchors_do_not_trust() {
     let config = TlsConfig::new("server", Arc::new(TrustAnchors::new())).verify_host_name(false).time(JAN_2018);
     let (error, alerts) = expect_failure(rfc_server(), &config);
-    assert_eq!(error, TlsError::Certificate(X509Error::UnknownIssuer));
+    assert_eq!(error, TlsError::Certificate(CertificateError::UnknownIssuer));
     assert_eq!(alerts, vec![vec![2, UNKNOWN_CA]]);
 }
 
@@ -552,7 +635,7 @@ fn refuses_a_server_that_the_anchors_do_not_trust() {
 fn refuses_an_expired_server_certificate() {
     let config = rfc_config().time(1798761600);
     let (error, alerts) = expect_failure(rfc_server(), &config);
-    assert_eq!(error, TlsError::Certificate(X509Error::Expired));
+    assert!(matches!(error, TlsError::Certificate(CertificateError::CertExpired { .. })), "{:?}", error);
     assert_eq!(alerts, vec![vec![2, CERTIFICATE_EXPIRED]]);
 }
 
@@ -560,7 +643,7 @@ fn refuses_an_expired_server_certificate() {
 fn refuses_a_certificate_for_another_host() {
     let config = rfc_config().verify_host_name(true);
     let (error, alerts) = expect_failure(rfc_server(), &config);
-    assert_eq!(error, TlsError::Certificate(X509Error::NameMismatch));
+    assert!(matches!(error, TlsError::Certificate(CertificateError::CertNotValidForName(_))), "{:?}", error);
     assert_eq!(alerts, vec![vec![2, CERTIFICATE_UNKNOWN]]);
 }
 
@@ -808,17 +891,20 @@ const P384_CERTIFICATE_VERIFY_SHA256: &str = concat!(
 
 #[test]
 fn verifies_an_ecdsa_p384_certificate_verify() {
-    let leaf = Certificate::from_pem(P384_LEAF).unwrap();
+    let der = CertificateDer::from_pem_slice(P384_LEAF.as_bytes()).unwrap();
+    let leaf = EndEntityCert::try_from(&der).unwrap();
+    let algorithms = Algorithms::keratine();
     let transcript_hash = kera_sha::sha384(b"Keratine CertificateVerify test");
     let signature = from_hex(P384_CERTIFICATE_VERIFY_SHA384);
-    verify_certificate_verify(&leaf, 0x0503, &signature, &transcript_hash).unwrap();
+    verify_certificate_verify(&leaf, &algorithms, 0x0503, &signature, &transcript_hash).unwrap();
 
     let mut forged = signature.clone();
     let last = forged.len() - 1;
     forged[last] ^= 1;
-    let error = verify_certificate_verify(&leaf, 0x0503, &forged, &transcript_hash).err().unwrap();
+    let error = verify_certificate_verify(&leaf, &algorithms, 0x0503, &forged, &transcript_hash).err().unwrap();
     assert_eq!(error.alert(), Some(DECRYPT_ERROR));
-    let error = verify_certificate_verify(&leaf, 0x0503, &signature, &kera_sha::sha384(b"another transcript")).err().unwrap();
+    let other = kera_sha::sha384(b"another transcript");
+    let error = verify_certificate_verify(&leaf, &algorithms, 0x0503, &signature, &other).err().unwrap();
     assert_eq!(error.alert(), Some(DECRYPT_ERROR));
 
     // A P-384 key's signature over SHA-256 is good ECDSA, but ecdsa_secp256r1_sha256 names P-256, so it is refused.
@@ -827,11 +913,16 @@ fn verifies_an_ecdsa_p384_certificate_verify() {
     content.extend_from_slice(b"TLS 1.3, server CertificateVerify");
     content.push(0);
     content.extend_from_slice(&transcript_hash);
-    kera_x509::verify_signature(leaf.public_key(), kera_x509::SignatureAlgorithm::EcdsaSha256, &content, &by_sha256).unwrap();
-    let error = verify_certificate_verify(&leaf, 0x0403, &by_sha256, &transcript_hash).err().unwrap();
+    leaf.verify_signature(kera_webpki_algs::ecdsa_p384_sha256(), &content, &by_sha256).unwrap();
+    let error = verify_certificate_verify(&leaf, &algorithms, 0x0403, &by_sha256, &transcript_hash).err().unwrap();
     assert_eq!(error.alert(), Some(ILLEGAL_PARAMETER));
-    // And ecdsa_secp384r1_sha384 with RFC 8448's RSA leaf is refused for the same reason.
-    let error = verify_certificate_verify(&rfc_certificate(), 0x0503, &signature, &transcript_hash).err().unwrap();
+    // And ecdsa_secp384r1_sha384 with RFC 8448's RSA leaf is refused for the same reason, as is a scheme that wasn't
+    // offered for CertificateVerify, such as rsa_pkcs1_sha256.
+    let rfc = CertificateDer::from(rfc_certificate().der().to_vec());
+    let rfc_leaf = EndEntityCert::try_from(&rfc).unwrap();
+    let error = verify_certificate_verify(&rfc_leaf, &algorithms, 0x0503, &signature, &transcript_hash).err().unwrap();
+    assert_eq!(error.alert(), Some(ILLEGAL_PARAMETER));
+    let error = verify_certificate_verify(&rfc_leaf, &algorithms, 0x0401, &signature, &transcript_hash).err().unwrap();
     assert_eq!(error.alert(), Some(ILLEGAL_PARAMETER));
 }
 

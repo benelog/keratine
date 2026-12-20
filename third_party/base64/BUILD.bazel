@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# Keratine's stand-in for the base64 crate, for rustls-webpki's tests; nothing else takes it.
+rattle_library(
+    name = "base64",
+    deps = [
+        "//kera-rsa:kera_rsa",
+        "@rattle//library/std",
+    ],
+)

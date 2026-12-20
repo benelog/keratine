@@ -112,3 +112,17 @@ The code before issue #10 was measured with the same program, built against a co
 The table gives each run's first round, but the second for the first O3 run, whose first round had not reached speed; the other rounds kept the same ratios.
 The machine's speed changed by more than twice between runs, so only rates from the same round compare: in a dev build AES-128-GCM sealed 1.36 to 1.52 times as fast as ChaCha20-Poly1305 in each of the 15 rounds, and at O3 0.97 to 1.02 times in all but that first round, at 0.86.
 The issue's 1.7 and 44 MB/s came from the test harness, by a method that wasn't recorded; the dev rows before show the same ratio of about 25.
+
+## Checking a certificate chain: kera-x509 and rustls-webpki
+
+Measured on 20 December 2026 for #25, on the same machine, shared with other builds: the load average was 20 to 40.
+`bazel run //kera-webpki-algs:bench -- CHAIN_PEM www.google.com 50` checks the chain that `openssl s_client -showcerts` printed for `www.google.com`, a P-256 leaf under WR2's RSA-2048 key under GTS Root R1's RSA-4096 key, against the system's 112 anchors, as `kera-tls` checks it in a handshake, the leaf's DER parsed each time; each figure is wall time a check, over 50 or 100 checks, in a build like the test harnesses'.
+
+| Run | kera-x509 | rustls-webpki |
+|---|---|---|
+| 1, 50 checks | 170.9, 90.7, 63.5 ms | 98.0, 76.2, 72.2 ms |
+| 2, 100 checks | 78.1, 70.1, 226.0 ms | 83.9, 105.2, 78.0 ms |
+
+The best of each, 63 and 72 ms, are within the machine's noise; both spend nearly all of it in `kera-rsa`'s two RSA verifications, which they share.
+Reading the bundle took kera-x509 4.6 and 9.4 ms, and turning its anchors into webpki's 0.7 and 3.0 ms more, once for each `TlsConfig`.
+

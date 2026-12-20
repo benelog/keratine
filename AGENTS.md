@@ -24,6 +24,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
   Each offers an observer trait instead, and `keratine-otel` is the one crate that knows both, to trace a request and its SQL as one trace.
 - **`kera-*` crates stand alone.**
   `kera-json`, `kera-sha` and `kera-rsa` depend on nothing but Rattle's std (and each other), so a program that is not a Keratine one can take any of them.
+  A crate ported from crates.io under `third_party/`, such as rustls-webpki, counts as one of them: it depends on std alone, and `third_party/rustls-webpki/README.md` says how one is ported.
   Code that is general, such as a hash or a cipher, goes into one of them or a new `kera-*` crate, not into a driver.
 - **A module names what it is tied to.**
   `keratine-sqlite`, `keratine-mysql` and `keratine-postgres` implement `keratine_db::Connection` and `keratine_db::Driver`; the core of keratine-db knows no database.
@@ -46,6 +47,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
 - `bazel run //kera-tls:live_check -- www.google.com 443` fetches a page over TLS 1.3 with the system's CA bundle.
 - `bazel run //keratine-client:live_check` fetches `http://example.com/` and `https://www.google.com/` with the HTTP client; other URLs can follow `--`.
 - `bazel run //kera-aead/bench:bench -- 5` measures how fast each AEAD seals, in turn; `notes/load.md` has the numbers.
+- `bazel run //kera-webpki-algs:bench -- CHAIN_PEM HOST` times kera-x509 and rustls-webpki checking the same chain; `notes/load.md` has the numbers.
 - `tools/constant-time.sh` lists the branches and indices in the machine code of every function that touches a secret; `tools/README.md` says how to compare it with the listing last read.
 
 ## Working on issues

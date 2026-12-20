@@ -1,0 +1,32 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# rustls-webpki 0.103.17 from crates.io, under its ISC licence, with `alloc` and `std` and neither `ring` nor
+# `aws-lc-rs`: X.509 path building and checking for the Web PKI. Its signature algorithms come from the caller, such as
+# //kera-webpki-algs. README.md says what was changed and how the sources were made.
+rattle_library(
+    name = "webpki",
+    # time.rs has a constant range of digits.
+    const_eval = True,
+    crate_edition = "2021",
+    crate_features = [
+        "alloc",
+        "std",
+    ],
+    # alg_tests.rs decodes its vectors with base64, and src/keratine_alg_tests.rs runs them against Keratine's
+    # algorithms, which depend on pki_types alone, not on webpki.
+    test_deps = [
+        "//kera-webpki-algs:kera_webpki_algs",
+        "//third_party/base64",
+    ],
+    deps = [
+        "//third_party/rustls-pki-types:pki_types",
+        "//third_party/untrusted",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "webpki_test",
+    size = "small",
+    crate = ":webpki",
+)

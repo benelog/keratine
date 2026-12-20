@@ -284,7 +284,7 @@ impl Client {
 
     /// A client that trusts the certificates of the system's CA bundle.
     pub fn with_system_anchors() -> Result<Client, ClientError> {
-        let anchors = TrustAnchors::system().map_err(|error| ClientError::Tls(TlsError::Certificate(error)))?;
+        let anchors = TrustAnchors::system().map_err(|error| ClientError::Io(format!("the system's trust anchors: {}", error)))?;
         Ok(Client::with_anchors(Arc::new(anchors)))
     }
 

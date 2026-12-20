@@ -3,14 +3,17 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::IpAddr;
+use std::time::Duration;
 
-use kera_x509::{verify_server, Certificate, PublicKey, SignatureAlgorithm, MAX_PRESENTED};
+use pki_types::{CertificateDer, ServerName, UnixTime};
+use webpki::{EndEntityCert, KeyUsage};
 
 use crate::cipher::{CipherSuite, Protection};
 use crate::codec::{handshake_message, put_extension, put_u16, put_u24, put_vec16, put_vec8, Reader};
 use crate::error::*;
 use crate::record::{Records, ALERT, APPLICATION_DATA, CHANGE_CIPHER_SPEC, HANDSHAKE};
 use crate::schedule::{derive_secret, finished_data, Hash, Schedule, Secret};
+use crate::config::Algorithms;
 use crate::TlsConfig;
 
 const CLIENT_HELLO: u8 = 1;
@@ -36,12 +39,15 @@ const X25519: u16 = 0x001d;
 const SECP256R1: u16 = 0x0017;
 const TLS13: u16 = 0x0304;
 
-const ECDSA_SECP256R1_SHA256: u16 = 0x0403;
-const ECDSA_SECP384R1_SHA384: u16 = 0x0503;
-const RSA_PSS_RSAE_SHA256: u16 = 0x0804;
-const RSA_PSS_RSAE_SHA384: u16 = 0x0805;
+pub(crate) const ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+pub(crate) const ECDSA_SECP384R1_SHA384: u16 = 0x0503;
+pub(crate) const RSA_PSS_RSAE_SHA256: u16 = 0x0804;
+pub(crate) const RSA_PSS_RSAE_SHA384: u16 = 0x0805;
 const RSA_PKCS1_SHA256: u16 = 0x0401;
 const RSA_PKCS1_SHA384: u16 = 0x0501;
+
+/// The most certificates that a server may present, its own included; webpki bounds its path search on its own.
+const MAX_PRESENTED: usize = 16;
 
 /// The schemes offered in signature_algorithms. PKCS #1 v1.5 is only for signatures in certificates: RFC 8446 (4.2.3)
 /// lets a client list it for them, and a CertificateVerify by it is refused.
@@ -117,7 +123,7 @@ pub(crate) struct Established {
     pub(crate) suite: CipherSuite,
     pub(crate) client_secret: Secret,
     pub(crate) server_secret: Secret,
-    pub(crate) certificates: Vec<Certificate>,
+    pub(crate) certificates: Vec<CertificateDer<'static>>,
     /// The application protocol that the server chose by ALPN, one of those offered.
     pub(crate) alpn_protocol: Option<Vec<u8>>,
 }
@@ -475,31 +481,35 @@ impl<'a> Client<'a> {
         Ok((Some(context), next_message(records)?))
     }
 
-    /// Certificate, given, and CertificateVerify: the chain is checked against the configuration, and the
+    /// Certificate, given, and CertificateVerify: webpki checks the chain against the configuration, and the
     /// signature over the transcript against the server's key.
-    fn read_server_certificate<S: Read + Write>(&mut self, records: &mut Records<S>, message: Vec<u8>) -> Result<Vec<Certificate>, TlsError> {
+    fn read_server_certificate<S: Read + Write>(
+        &mut self,
+        records: &mut Records<S>,
+        message: Vec<u8>,
+    ) -> Result<Vec<CertificateDer<'static>>, TlsError> {
         let mut reader = Reader::new(body_of(&message, CERTIFICATE, "the server sent no Certificate")?);
         if !reader.vec8()?.is_empty() {
             return Err(TlsError::protocol(ILLEGAL_PARAMETER, "the server's Certificate has a request context"));
         }
         let mut list = Reader::new(reader.vec24()?);
         reader.finish()?;
-        let mut certificates = Vec::new();
+        let mut certificates: Vec<CertificateDer<'static>> = Vec::new();
         while !list.is_empty() {
             if certificates.len() >= MAX_PRESENTED {
-                return Err(TlsError::Certificate(kera_x509::X509Error::ChainTooLong));
+                return Err(TlsError::protocol(BAD_CERTIFICATE, "the server presented more certificates than this client checks"));
             }
             let der = list.vec24()?;
             list.vec16()?;
-            certificates.push(Certificate::from_der(der).map_err(TlsError::Certificate)?);
+            certificates.push(CertificateDer::from(der.to_vec()));
         }
-        let leaf = match certificates.first() {
-            Some(leaf) => leaf.clone(),
+        let (first, intermediates) = match certificates.split_first() {
+            Some(split) => split,
             None => return Err(TlsError::protocol(DECODE_ERROR, "the server's Certificate is empty")),
         };
+        let leaf = EndEntityCert::try_from(first).map_err(TlsError::Certificate)?;
         if self.config.verifies_chain {
-            let host = if self.config.verifies_host { Some(self.config.server_name.trim_end_matches('.')) } else { None };
-            verify_server(&certificates, &self.config.anchors, host, self.config.now()).map_err(TlsError::Certificate)?;
+            verify_chain(&leaf, intermediates, self.config)?;
         }
         self.transcript.extend_from_slice(&message);
 
@@ -508,7 +518,7 @@ impl<'a> Client<'a> {
         let scheme = reader.u16()?;
         let signature = reader.vec16()?;
         reader.finish()?;
-        verify_certificate_verify(&leaf, scheme, signature, &self.transcript_hash())?;
+        verify_certificate_verify(&leaf, &self.config.algorithms, scheme, signature, &self.transcript_hash())?;
         self.transcript.extend_from_slice(&message);
         Ok(certificates)
     }
@@ -537,7 +547,7 @@ impl<'a> Client<'a> {
         suite: CipherSuite,
         schedule: &Schedule,
         certificate_request: Option<Vec<u8>>,
-        certificates: Vec<Certificate>,
+        certificates: Vec<CertificateDer<'static>>,
     ) -> Result<Established, TlsError> {
         let master = schedule.master()?;
         let hello_to_server_finished = self.transcript_hash();
@@ -607,29 +617,48 @@ pub(crate) fn read_encrypted_extensions(body: &[u8], offered: &[Vec<u8>]) -> Res
     Ok(chosen)
 }
 
+/// Checks the server's chain with webpki: a path from `leaf` through some of `intermediates` to one of the
+/// configuration's anchors, each certificate in its dates at the configuration's time, the leaf for serverAuth if it
+/// says what it is for, and, unless host names are off, the leaf for the server's name.
+fn verify_chain(leaf: &EndEntityCert<'_>, intermediates: &[CertificateDer<'static>], config: &TlsConfig) -> Result<(), TlsError> {
+    let now = UnixTime::since_unix_epoch(Duration::from_secs(config.now().max(0) as u64));
+    let algorithms = (config.algorithms.all)();
+    leaf.verify_for_usage(&algorithms, config.roots.as_slice(), intermediates, now, KeyUsage::server_auth(), None, None)
+        .map_err(TlsError::Certificate)?;
+    if config.verifies_host {
+        let name = match ServerName::try_from(config.server_name.trim_end_matches('.')) {
+            Ok(name) => name,
+            Err(_) => return Err(TlsError::internal("the server's name is neither a DNS name nor an IP address")),
+        };
+        leaf.verify_is_valid_for_subject_name(&name).map_err(TlsError::Certificate)?;
+    }
+    Ok(())
+}
+
 /// Checks CertificateVerify's signature (RFC 8446, 4.4.3) over 64 spaces, the context string, a zero byte and the
 /// transcript hash, with one of the schemes offered for it. An ECDSA scheme in TLS 1.3 names the curve as well as
-/// the hash, so the leaf's key has to be on that curve.
-pub(crate) fn verify_certificate_verify(leaf: &Certificate, scheme: u16, signature: &[u8], transcript_hash: &[u8]) -> Result<(), TlsError> {
-    let curve_matches = match (scheme, leaf.public_key()) {
-        (ECDSA_SECP256R1_SHA256, PublicKey::P256(_)) | (ECDSA_SECP384R1_SHA384, PublicKey::P384(_)) => true,
-        (ECDSA_SECP256R1_SHA256, _) | (ECDSA_SECP384R1_SHA384, _) => false,
-        _ => true,
-    };
-    if !curve_matches {
-        return Err(TlsError::protocol(ILLEGAL_PARAMETER, "CertificateVerify names a curve other than the leaf key's"));
-    }
-    let algorithm = match scheme {
-        ECDSA_SECP256R1_SHA256 => SignatureAlgorithm::EcdsaSha256,
-        ECDSA_SECP384R1_SHA384 => SignatureAlgorithm::EcdsaSha384,
-        RSA_PSS_RSAE_SHA256 => SignatureAlgorithm::RsaPssSha256,
-        RSA_PSS_RSAE_SHA384 => SignatureAlgorithm::RsaPssSha384,
-        _ => return Err(TlsError::protocol(ILLEGAL_PARAMETER, "CertificateVerify uses a scheme that wasn't offered for it")),
+/// the hash, so the leaf's key has to be on that curve, and an RSASSA-PSS one with rsae needs an rsaEncryption key:
+/// webpki refuses an algorithm whose key doesn't match the leaf's.
+pub(crate) fn verify_certificate_verify(
+    leaf: &EndEntityCert<'_>,
+    algorithms: &Algorithms,
+    scheme: u16,
+    signature: &[u8],
+    transcript_hash: &[u8],
+) -> Result<(), TlsError> {
+    let algorithm = match (algorithms.for_scheme)(scheme) {
+        Some(algorithm) => algorithm,
+        None => return Err(TlsError::protocol(ILLEGAL_PARAMETER, "CertificateVerify uses a scheme that wasn't offered for it")),
     };
     let mut content = vec![0x20u8; 64];
     content.extend_from_slice(b"TLS 1.3, server CertificateVerify");
     content.push(0);
     content.extend_from_slice(transcript_hash);
-    kera_x509::verify_signature(leaf.public_key(), algorithm, &content, signature)
-        .map_err(|_| TlsError::protocol(DECRYPT_ERROR, "the server's CertificateVerify does not verify"))
+    match leaf.verify_signature(algorithm, &content, signature) {
+        Ok(()) => Ok(()),
+        Err(webpki::Error::UnsupportedSignatureAlgorithmForPublicKeyContext(_)) => {
+            Err(TlsError::protocol(ILLEGAL_PARAMETER, "CertificateVerify's scheme doesn't fit the leaf's key"))
+        }
+        Err(_) => Err(TlsError::protocol(DECRYPT_ERROR, "the server's CertificateVerify does not verify")),
+    }
 }

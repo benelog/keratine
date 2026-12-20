@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Keratine's stand-in for the zeroize crate, over kera-wipe, for ported crates that name it (rustls-pki-types).
+rattle_library(
+    name = "zeroize",
+    deps = [
+        "//kera-wipe:kera_wipe",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "zeroize_test",
+    size = "small",
+    crate = ":zeroize",
+)

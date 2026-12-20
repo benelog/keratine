@@ -1,9 +1,11 @@
 //! What a client trusts and offers.
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kera_x509::TrustAnchors;
+use pki_types::{CertificateDer, SignatureVerificationAlgorithm, TrustAnchor};
 
 use crate::CipherSuite;
 
@@ -12,7 +14,9 @@ use crate::CipherSuite;
 #[derive(Clone, Debug)]
 pub struct TlsConfig {
     pub(crate) server_name: String,
-    pub(crate) anchors: Arc<TrustAnchors>,
+    /// The anchors as webpki takes them, read once from the `TrustAnchors` given.
+    pub(crate) roots: Arc<Vec<TrustAnchor<'static>>>,
+    pub(crate) algorithms: Algorithms,
     pub(crate) verifies_chain: bool,
     pub(crate) verifies_host: bool,
     pub(crate) time: Option<i64>,
@@ -23,10 +27,21 @@ pub struct TlsConfig {
 impl TlsConfig {
     /// A configuration that checks the server's chain against `anchors` and its certificate against `server_name`,
     /// a DNS name or an IP address. A DNS name is also sent as server_name (SNI).
+    ///
+    /// webpki does the checking, with kera_webpki_algs' signature algorithms; an anchor whose certificate webpki
+    /// can't read is left out.
     pub fn new(server_name: &str, anchors: Arc<TrustAnchors>) -> TlsConfig {
+        let mut roots = Vec::new();
+        for certificate in anchors.certificates() {
+            let der = CertificateDer::from(certificate.der());
+            if let Ok(anchor) = webpki::anchor_from_trusted_cert(&der) {
+                roots.push(anchor.to_owned());
+            }
+        }
         TlsConfig {
             server_name: server_name.to_string(),
-            anchors,
+            roots: Arc::new(roots),
+            algorithms: Algorithms::keratine(),
             verifies_chain: true,
             verifies_host: true,
             time: None,
@@ -79,6 +94,11 @@ impl TlsConfig {
         &self.server_name
     }
 
+    /// How many of the anchors given webpki read and checks chains against.
+    pub fn trust_anchor_count(&self) -> usize {
+        self.roots.len()
+    }
+
     pub(crate) fn now(&self) -> i64 {
         match self.time {
             Some(time) => time,
@@ -87,5 +107,39 @@ impl TlsConfig {
                 Err(_) => 0,
             },
         }
+    }
+}
+
+/// The signature algorithms that the server's chain and its CertificateVerify are checked with.
+#[derive(Clone, Copy)]
+pub(crate) struct Algorithms {
+    /// Every algorithm that a certificate in the chain may be signed with.
+    pub(crate) all: fn() -> Vec<&'static dyn SignatureVerificationAlgorithm>,
+    /// The algorithm of a TLS 1.3 SignatureScheme, for CertificateVerify, if this client verifies that scheme there.
+    pub(crate) for_scheme: fn(u16) -> Option<&'static dyn SignatureVerificationAlgorithm>,
+}
+
+impl Algorithms {
+    /// kera_webpki_algs' algorithms, which tests may replace.
+    pub(crate) fn keratine() -> Algorithms {
+        Algorithms { all: kera_webpki_algs::all_verification_algs, for_scheme: keratine_for_scheme }
+    }
+}
+
+impl fmt::Debug for Algorithms {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Algorithms")
+    }
+}
+
+/// The schemes that CertificateVerify may use (RFC 8446, 4.2.3): ECDSA with the curve and hash that the scheme names,
+/// and RSASSA-PSS with an rsaEncryption key. PKCS #1 v1.5 is for certificates only.
+pub(crate) fn keratine_for_scheme(scheme: u16) -> Option<&'static dyn SignatureVerificationAlgorithm> {
+    match scheme {
+        crate::handshake::ECDSA_SECP256R1_SHA256 => Some(kera_webpki_algs::ecdsa_p256_sha256()),
+        crate::handshake::ECDSA_SECP384R1_SHA384 => Some(kera_webpki_algs::ecdsa_p384_sha384()),
+        crate::handshake::RSA_PSS_RSAE_SHA256 => Some(kera_webpki_algs::rsa_pss_2048_8192_sha256_legacy_key()),
+        crate::handshake::RSA_PSS_RSAE_SHA384 => Some(kera_webpki_algs::rsa_pss_2048_8192_sha384_legacy_key()),
+        _ => None,
     }
 }

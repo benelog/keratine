@@ -1,5 +1,5 @@
 //! RSA signature verification (RFC 8017): RSASSA-PSS (section 8.1.2) and RSASSA-PKCS1-v1_5 (section 8.2.2), with
-//! SHA-256 or SHA-384.
+//! SHA-256, SHA-384 or SHA-512.
 //!
 //! Verification uses only public values, so it need not run in constant time.
 
@@ -11,6 +11,7 @@ use crate::{BigUint, PublicKey, RsaError};
 pub enum SignatureHash {
     Sha256,
     Sha384,
+    Sha512,
 }
 
 impl SignatureHash {
@@ -18,6 +19,7 @@ impl SignatureHash {
         match self {
             SignatureHash::Sha256 => 32,
             SignatureHash::Sha384 => 48,
+            SignatureHash::Sha512 => 64,
         }
     }
 
@@ -25,6 +27,7 @@ impl SignatureHash {
         match self {
             SignatureHash::Sha256 => kera_sha::sha256(data).to_vec(),
             SignatureHash::Sha384 => kera_sha::sha384(data).to_vec(),
+            SignatureHash::Sha512 => kera_sha::sha512(data).to_vec(),
         }
     }
 
@@ -39,6 +42,10 @@ impl SignatureHash {
             SignatureHash::Sha384 => &[
                 0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04,
                 0x30,
+            ],
+            SignatureHash::Sha512 => &[
+                0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04,
+                0x40,
             ],
         }
     }

@@ -20,6 +20,7 @@ fn check(host: &str, port: u16, suite: Option<CipherSuite>) -> Result<(), String
     let anchors = TrustAnchors::system().map_err(|e| format!("{}", e))?;
     println!("{} trust anchors read from {}, {} skipped", anchors.len(), kera_x509::SYSTEM_BUNDLE, anchors.skipped());
     let mut config = TlsConfig::new(host, Arc::new(anchors)).alpn_protocols(&[b"http/1.1"]);
+    println!("{} of them taken by rustls-webpki, which checks the chain with kera_webpki_algs", config.trust_anchor_count());
     if let Some(suite) = suite {
         config = config.cipher_suites(&[suite]);
     }
