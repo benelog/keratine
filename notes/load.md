@@ -651,3 +651,37 @@ So `perf` agrees with the tracer where both see: the request log takes about a q
 What the profile showed to matter became issues: #69, the HTTP/2 connection's lock held across each answer's write; #70, the request log's wakeups; #71, a statement cache for SQLite; #72, SQLite's writers sleeping in its busy handler; #73, static files compressed on every request.
 The `Date` header, the router and `keratine-static`'s copy of a small file were measured and dismissed.
 While the runs filled the user's quota on `/tmp`, servers died with `SIGILL` when stopped, from an `eprintln!` that failed, which is #74.
+
+## Static files sent as the build's gzip copies (#73)
+
+Measured on 21 December 2026 from 04:05 to 04:13, on the same 8-core machine, with the server and every client pinned to processors 0 to 5 (`taskset -c 0-5`), since 6 and 7 were another session's; other sessions' builds ran throughout, and the load average was 33 to 52 in the first set of runs and 18 to 45 in the second, which counts the runs' own threads.
+The two programs were `example-todo` built by `bazel build --config=release //example-todo:todo` at `bbf0f1b` (before) and with this change (after), where `todo_static` has `gzip = True`; the client was `keratine-core/bench:load` built with `--config=release`, the same binary for both, with `-H 'Accept-Encoding: gzip'` for the compressed runs.
+Each run started a new server with its defaults, on a fresh SQLite file in `/dev/shm`, and the builds took turns, before, after, after, before.
+Both send `GET /static/style.css`, 1,497 bytes, to a client that takes gzip as 667 bytes, the same bytes: the filter's `kera_gzip::gzip` before, the build's copy after, whose `ETag` is the copy's own strong tag where before it was the file's made weak.
+
+3,000 requests by `curl` over one connection, `"$url?[1-3000]"`, the plain and the compressed in turn, three times each in each of four servers, in the second set; the server's processor time is the sum of `/proc/PID/task/*/schedstat` over the 3,000:
+
+| Build | Plain, 6 runs | gzip, 6 runs | gzip against plain | Server's time a request, plain and gzip |
+|---|---|---|---|---|
+| Before | 135 to 187 ms, mean 158 ms | 231 to 269 ms, mean 247 ms | +56% | 24.0 and 54.8 µs |
+| After | 135 to 146 ms, mean 142 ms | 145 to 163 ms, mean 152 ms | +7% | 23.2 and 23.8 µs |
+
+So the 3,000 compressed requests now take within a tenth of the plain ones, where they took half again as long, and the server spends the same time on either; the 31 µs that compressing took a request before is gone.
+In the first set, at a load average near 50, the same runs gave the same order with more noise: before, 4,887 ms for the 6 plain batches together and 8,147 ms for the 6 compressed (+67%); after, 5,839 and 6,893 ms (+18%); the server's time a request was 49 and 117 µs before, 56 and 62 µs after.
+
+The load, 5 seconds over HTTP/1.1 on 50 kept-alive connections and then 5 over HTTP/2 on 50 connections of 10 streams, in requests a second, second set first:
+
+| Run | Plain, HTTP/1.1 and HTTP/2 x10 | gzip, HTTP/1.1 and HTTP/2 x10 |
+|---|---|---|
+| Before, 1 | 194,435 and 145,132 | 79,750 and 64,639 |
+| After, 1 | 192,749 and 139,622 | 182,369 and 137,945 |
+| After, 2 | 175,529 and 147,938 | 196,802 and 147,397 |
+| Before, 2 | 200,850 and 149,043 | 83,524 and 70,381 |
+| First set, before | 131,853 and 72,242; 152,425 and 61,562 | 50,864 and 24,214; 49,354 and 16,825 |
+| First set, after | 105,632 and 67,285; 133,880 and 74,654 | 134,974 and 48,833; 165,487 and 99,942 |
+
+Every one of the 18.5 million requests of the load got a 200.
+So a compressed stylesheet went from about 40% of the plain rate to the plain rate, within the runs' noise, over both protocols.
+
+`perf record -F 999 --call-graph lbr` of each server for 4 seconds of compressed load found 49.9% of the samples before in functions of `kera_gzip::`, and none after.
+Those shares come from the samples' addresses looked up in `nm -n -S` of each executable, not from `perf report`'s names: both executables, and one that another session had profiled, carry the same GNU build ID (`faf2c063…`), and `perf report` named a sample at `keratine_gzip::filter`'s address in the after build as `kera_gzip::deflate_into`, and gave `kera_gzip` 0.45% of the after profile and 37.7% of the before one.

@@ -3,7 +3,7 @@ use kera_embed_check_data::files;
 #[test]
 fn holds_each_file_by_its_path_under_the_prefix() {
     let paths: Vec<&str> = files().iter().map(|file| file.path()).collect();
-    assert_eq!(paths, vec!["abc.txt", "sub/bytes.bin"]);
+    assert_eq!(paths, vec!["abc.txt", "sub/bytes.bin", "sub/lines.txt"]);
     assert!(files().find("files/abc.txt").is_none());
     assert!(files().find("sub/../abc.txt").is_none());
 }
@@ -26,4 +26,27 @@ fn holds_bytes_that_a_literal_escapes() {
     assert_eq!(bytes.bytes(), &expected[..]);
     // As `sha256sum` prints it.
     assert_eq!(bytes.sha256(), "508f465eadec1c2af463d5013318008529a5916d05a27050a134470e008bc76f");
+}
+
+#[test]
+fn holds_no_gzip_copy_unless_asked() {
+    for file in files().iter() {
+        assert!(file.gzip().is_none(), "{}", file.path());
+    }
+}
+
+#[test]
+fn holds_a_gzip_copy_of_each_file_that_shrinks() {
+    let packed = kera_embed_check_gzip::files();
+    // Three and sixteen bytes grow as gzip, by its 18 bytes of header and trailer at least.
+    assert!(packed.find("abc.txt").unwrap().gzip().is_none());
+    assert!(packed.find("sub/bytes.bin").unwrap().gzip().is_none());
+    let lines = packed.find("sub/lines.txt").unwrap();
+    // As `sha256sum` prints it; the file itself is the same as without gzip.
+    assert_eq!(lines.sha256(), "b7c2f0e70293969d99871186ae5d82eb2c93c34cfca2c629bae7afff97c7f0b1");
+    assert_eq!(lines.bytes(), files().find("sub/lines.txt").unwrap().bytes());
+    let gzip = lines.gzip().unwrap();
+    assert!(gzip.bytes().len() < lines.bytes().len());
+    assert_eq!(gzip.bytes(), &kera_gzip::gzip(lines.bytes())[..]);
+    assert_eq!(gzip.sha256(), kera_sha::to_hex(&kera_sha::sha256(gzip.bytes())));
 }

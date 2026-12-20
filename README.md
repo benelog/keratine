@@ -46,6 +46,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   Under Kubernetes, which goes on sending new connections for some seconds after the signal, `drain_after_signal` keeps serving them first, with `Connection: close` and HTTP/2's GOAWAY telling each client to go elsewhere, so that a rollout sends none of them to a closed port.
 * **One executable, its static files inside.**
   Rattle has no `include_bytes!`, so `embedded_files` writes a package's `static/` into a crate at build time, and `keratine-static` serves it from memory with a type by extension, an `ETag` that the build computed, and a 304 for a client that has the file.
+  With `gzip = True` the build also keeps a gzip copy of each file that shrinks, which a client that takes gzip gets with no compression at run time.
 * **Standalone pieces.**
   JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH, ECDSA P-256 and P-384 verification and ECDSA P-256 signing (`kera-ecc`), signature algorithms for rustls-webpki (`kera-webpki-algs`), a TLS 1.3 client and server (`kera-tls`), HPACK for HTTP/2 (`kera-hpack`), HTTP/2's frames, streams and flow control without I/O (`kera-h2`), a wipe for secrets (`kera-wipe`), the processors and the memory that a control group allows (`kera-cgroup`), dates, fixed-offset zones and RFC 3339 (`kera-time`), gzip compression (`kera-gzip`), files built into a program (`kera-embed`) and templates compiled to Rust (`kera-template`) depend on nothing but std, each other and the crates ported under `third_party/`, so any Rattle program can take them alone.
 * **Skills for coding agents.**
@@ -83,7 +84,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `kera-cgroup` | `kera_cgroup` | The processors and the memory that a process may use, with a control group's CPU quota and memory limit read from cgroup v2 or v1, as Rust's std and the JVM read them |
 | `kera-gzip` | `kera_gzip` | gzip compression: `gzip`, `deflate` (raw RFC 1951) and `crc32`; it only compresses |
 | `kera-template` | `kera_template` | HTML and text templates, compiled at build time into typed Rust functions |
-| `kera-embed` | `kera_embed` | Files built into a program at build time, in place of `include_bytes!`, each with its SHA-256 |
+| `kera-embed` | `kera_embed` | Files built into a program at build time, in place of `include_bytes!`, each with its SHA-256 and, if asked, a gzip copy |
 | `example-todo` | | A todo list with a JSON API and a page from a template, on SQLite, MySQL, PostgreSQL or a libSQL server by a URL |
 
 ## Requirements
@@ -371,7 +372,8 @@ Rattle has no `include_bytes!`, so the build writes a package's files into a cra
 ```starlark
 load("@keratine//kera-embed:embed.bzl", "embedded_files")
 
-embedded_files(name = "app_static", srcs = glob(["static/**"]), strip_prefix = "static/")
+# gzip = True keeps a gzip copy of each file that shrinks, made at build time.
+embedded_files(name = "app_static", srcs = glob(["static/**"]), strip_prefix = "static/", gzip = True)
 
 rattle_binary(
     name = "app",
@@ -388,6 +390,7 @@ app.get("/static/*", move |req: &Request| files.serve(req));
 
 A file is found in a table by its path, so `/static/../anything` and every other path that the build didn't write answer 404.
 Its `Content-Type` comes from its extension, `application/octet-stream` when the table doesn't know it, and its `ETag` is the SHA-256 that the build computed, so a request whose `If-None-Match` names it gets a 304 with no body.
+With `gzip = True`, a client that takes gzip gets the build's copy, with `Content-Encoding: gzip`, `Vary: Accept-Encoding` and the copy's own `ETag`, and nothing is compressed at run time.
 `example-todo` serves its stylesheet this way, and `notes/decisions/static.md` says why.
 
 ## HTTPS

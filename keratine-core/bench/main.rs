@@ -2,10 +2,12 @@
 //! each sending its requests one after another, then over HTTP/2 with prior knowledge on as many connections, each
 //! with `STREAMS` requests open at once. Each connection is a thread; every response has to be a 200.
 //! With a `BODY`, each request is a POST of it as JSON instead, and has to be answered with a 200 or a 201.
+//! `-H 'NAME: VALUE'`, anywhere among the arguments and as often as needed, adds a field to every request.
 //!
 //! ```sh
 //! bazel run //keratine-core/bench:load -- 127.0.0.1:8080 /health 10 50 10
 //! bazel run //keratine-core/bench:load -- 127.0.0.1:8080 /api/todos 10 50 1 '{"title":"load"}'
+//! bazel run //keratine-core/bench:load -- -H 'Accept-Encoding: gzip' 127.0.0.1:8080 /static/style.css 10 50 10
 //! ```
 
 use std::io::{Read, Write};
@@ -22,9 +24,23 @@ struct Tally {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = Vec::new();
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut given = std::env::args();
+    while let Some(arg) = given.next() {
+        if arg != "-H" {
+            args.push(arg);
+            continue;
+        }
+        let field = given.next().unwrap_or_default();
+        let Some((name, value)) = field.split_once(':') else {
+            eprintln!("load: -H takes 'NAME: VALUE', not {:?}", field);
+            std::process::exit(2);
+        };
+        headers.push((name.trim().to_string(), value.trim().to_string()));
+    }
     if args.len() < 3 {
-        eprintln!("usage: load HOST:PORT PATH [SECONDS] [CONNECTIONS] [STREAMS] [BODY]");
+        eprintln!("usage: load [-H 'NAME: VALUE']... HOST:PORT PATH [SECONDS] [CONNECTIONS] [STREAMS] [BODY]");
         std::process::exit(2);
     }
     let address = args[1].clone();
@@ -34,18 +50,31 @@ fn main() {
     let streams: usize = args.get(5).and_then(|value| value.parse().ok()).unwrap_or(10);
     let body: Option<String> = args.get(6).cloned();
     let length = Duration::from_secs(seconds);
-    report("HTTP/1.1", &run(connections, length, &address, &path, &body, 0), length);
-    report(&format!("HTTP/2 x{}", streams), &run(connections, length, &address, &path, &body, streams), length);
+    report("HTTP/1.1", &run(connections, length, &address, &path, &body, &headers, 0), length);
+    report(&format!("HTTP/2 x{}", streams), &run(connections, length, &address, &path, &body, &headers, streams), length);
 }
 
-fn run(connections: usize, length: Duration, address: &str, path: &str, body: &Option<String>, streams: usize) -> Tally {
+fn run(
+    connections: usize,
+    length: Duration,
+    address: &str,
+    path: &str,
+    body: &Option<String>,
+    headers: &[(String, String)],
+    streams: usize,
+) -> Tally {
     let mut threads = Vec::new();
     for _ in 0..connections {
         let address = address.to_string();
         let path = path.to_string();
         let body = body.clone();
+        let headers = headers.to_vec();
         threads.push(thread::spawn(move || {
-            if streams == 0 { http1(&address, &path, &body, length) } else { http2(&address, &path, &body, length, streams) }
+            if streams == 0 {
+                http1(&address, &path, &body, &headers, length)
+            } else {
+                http2(&address, &path, &body, &headers, length, streams)
+            }
         }));
     }
     let mut all = Tally { done: 0, failed: 0, latencies: Vec::new() };
@@ -85,19 +114,24 @@ fn is_success(status: u16) -> bool {
     status == 200 || status == 201
 }
 
-fn http1(address: &str, path: &str, body: &Option<String>, length: Duration) -> Tally {
+fn http1(address: &str, path: &str, body: &Option<String>, headers: &[(String, String)], length: Duration) -> Tally {
     let mut tally = Tally { done: 0, failed: 0, latencies: Vec::new() };
     let Ok(mut stream) = TcpStream::connect(address) else {
         tally.failed += 1;
         return tally;
     };
     let _ = stream.set_nodelay(true);
+    let mut fields = String::new();
+    for (name, value) in headers {
+        fields.push_str(&format!("{}: {}\r\n", name, value));
+    }
     let request = match body {
-        None => format!("GET {} HTTP/1.1\r\nHost: {}\r\n\r\n", path, address),
+        None => format!("GET {} HTTP/1.1\r\nHost: {}\r\n{}\r\n", path, address, fields),
         Some(body) => format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            "POST {} HTTP/1.1\r\nHost: {}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             path,
             address,
+            fields,
             body.len(),
             body
         ),
@@ -154,7 +188,14 @@ fn read_response(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> Option<u16> {
     }
 }
 
-fn http2(address: &str, path: &str, body: &Option<String>, length: Duration, streams: usize) -> Tally {
+fn http2(
+    address: &str,
+    path: &str,
+    body: &Option<String>,
+    headers: &[(String, String)],
+    length: Duration,
+    streams: usize,
+) -> Tally {
     let mut tally = Tally { done: 0, failed: 0, latencies: Vec::new() };
     let Ok(mut stream) = TcpStream::connect(address) else {
         tally.failed += 1;
@@ -165,6 +206,9 @@ fn http2(address: &str, path: &str, body: &Option<String>, length: Duration, str
     let mut fields = vec![Field::new(":method", method), Field::new(":scheme", "http"), Field::new(":authority", address), Field::new(":path", path)];
     if body.is_some() {
         fields.push(Field::new("content-type", "application/json"));
+    }
+    for (name, value) in headers {
+        fields.push(Field::new(&name.to_ascii_lowercase(), value));
     }
     let mut h2 = Connection::new(Config::default());
     let mut open: Vec<(u32, Instant, bool)> = Vec::new();

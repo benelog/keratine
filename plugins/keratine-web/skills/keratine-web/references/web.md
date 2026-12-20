@@ -388,7 +388,7 @@ app.after(keratine_gzip::filter);                 // last, after the filters tha
 
 - A response goes out as gzip when the request's `Accept-Encoding` takes gzip (not `gzip;q=0`; `x-gzip` and `*` count), it has no `Content-Encoding`, its status is not 1xx, 204, 206 or 304, its body has at least `keratine_gzip::MIN_SIZE` (512) bytes, its `Content-Type` is `text/*`, JSON, JavaScript, XML, XHTML, a web manifest or SVG, and the gzip is smaller.
 - Every response gets `Vary: Accept-Encoding`, added beside any other `Vary` (such as `Cookie`) unless one already names it.
-- A response with `Content-Encoding` is sent as it is, so a handler that compressed ahead, such as one serving static files packed once at startup with `kera_gzip::gzip`, sets `Content-Encoding: gzip` itself, checking `keratine_gzip::accepts_gzip(req)` and `keratine_gzip::compressible(content_type)` first.
+- A response with `Content-Encoding` is sent as it is, so a handler that compressed ahead sets `Content-Encoding: gzip` itself, checking `keratine_gzip::accepts_gzip(req)` and `keratine_gzip::compressible(content_type)` first. Static files need no such handler: `embedded_files(..., gzip = True)` makes their copies at build time (see [Static files](#static-files)).
 - A HEAD is compressed as its GET, so its `Content-Length` is the compressed one. A strong `ETag` goes out weak (`W/"x"`) on a compressed response; a handler that answers `If-None-Match` compares weakly.
 - There are no settings and no level. A page of 4 KB takes about 0.25 ms of CPU time, and one of 156 KB about 2.3 ms.
 - Responses that the server writes before a request is whole (400, 408, 413, 431, 501) pass no filter, so they are never compressed.
@@ -402,7 +402,8 @@ So the build writes the files into a crate, and `keratine-static` serves them fr
 load("@keratine//kera-embed:embed.bzl", "embedded_files")
 
 # Each file of static/ is found by its path without "static/", as "style.css" or "img/logo.png".
-embedded_files(name = "app_static", srcs = glob(["static/**"]), strip_prefix = "static/")
+# gzip = True keeps a gzip copy of each file that shrinks, made at build time, for clients that take gzip.
+embedded_files(name = "app_static", srcs = glob(["static/**"]), strip_prefix = "static/", gzip = True)
 
 rattle_binary(
     name = "app",
@@ -425,7 +426,8 @@ app.get("/favicon.ico", move |req: &Request| icon.serve_path(req, "favicon.ico")
 - `Content-Type` comes from the extension, case aside: CSS, JavaScript, HTML, text and CSV with `charset=utf-8`, JSON, `.webmanifest` as `application/manifest+json`, XML, SVG, PNG, JPEG, GIF, WebP, AVIF, ICO, fonts, WebAssembly, PDF, MP3, MP4 and WebM, as `TYPES` in `keratine-static/src/lib.rs` lists them. Any other is `application/octet-stream` (`keratine_static::UNKNOWN_TYPE`).
 - `ETag` is the file's SHA-256 in quotes, which the build computed. `If-None-Match` with that tag, its weak form `W/"..."`, or `*` gets a 304 with no body; a malformed one gets the file.
 - There is no `Last-Modified`, no `Cache-Control`, no `Range` and no directory index. A route that wants `Cache-Control` maps the result: `files.serve(req).map(|r| r.with_header("Cache-Control", "public, max-age=31536000, immutable"))`, which suits only names that change with their content.
-- With `app.after(keratine_gzip::filter)`, a text file of 512 bytes or more goes out as gzip with its `ETag` weakened, and a 304 still follows, since the comparison is weak.
+- With `gzip = True`, a request whose `Accept-Encoding` takes gzip (as `keratine_gzip::accepts_gzip` reads it) gets the build's copy, with `Content-Encoding: gzip` and the copy's own strong `ETag` (`keratine_static::gzip_etag`), and every response for a file with a copy, 304s too, says `Vary: Accept-Encoding`; nothing is compressed at run time. A file whose gzip isn't shorter, such as a PNG, has no copy.
+- `app.after(keratine_gzip::filter)` passes the copy on as it is. Without `gzip = True`, the filter compresses a text file of 512 bytes or more on each request, with its `ETag` weakened, and a 304 still follows, since the comparison is weak.
 - A path in `embedded_files` has only letters, digits and `- . _ ~ /`, and the build stops on any other. Changing a file means rebuilding: no directory is read at run time, even in development.
 - `app_static::files()` returns a `kera_embed::Files`, which the keratine-foundation skill describes, for a program that wants the bytes without serving them.
 

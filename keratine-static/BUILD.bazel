@@ -1,26 +1,37 @@
-load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
 load("//kera-embed:embed.bzl", "embedded_files")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 # Static files for a Keratine application, built into the program by kera-embed's `embedded_files` and served from
-# memory, with a type by extension, an ETag and 304s: `app.get("/static/*", move |req| files.serve(req))`.
+# memory, with a type by extension, an ETag and 304s: `app.get("/static/*", move |req| files.serve(req))`. It takes
+# keratine-gzip for its reading of Accept-Encoding, to send the gzip copies that `embedded_files(gzip = True)` makes.
 rattle_library(
     name = "keratine_static",
     test_deps = [
         ":keratine_static_testdata",
-        "//keratine-gzip:keratine_gzip",
+        ":keratine_static_testdata_gzip",
+        "//kera-gzip:kera_gzip",
         "//keratine-test:keratine_test",
     ],
     deps = [
         "//kera-embed:kera_embed",
         "//keratine-core:keratine",
+        "//keratine-gzip:keratine_gzip",
         "@rattle//library/std",
     ],
 )
 
-# The tests' files, through the rule as an application's would go.
+# The tests' files, through the rule as an application's would go, without gzip copies and with them.
 embedded_files(
     name = "keratine_static_testdata",
     srcs = glob(["testdata/**"]),
+    strip_prefix = "testdata/",
+)
+
+embedded_files(
+    name = "keratine_static_testdata_gzip",
+    srcs = glob(["testdata/**"]),
+    gzip = True,
     strip_prefix = "testdata/",
 )
 
@@ -28,4 +39,32 @@ rattle_test(
     name = "keratine_static_test",
     size = "small",
     crate = ":keratine_static",
+)
+
+# Writes the body sent for a path to a client that takes gzip, for the test below.
+rattle_binary(
+    name = "gunzip_body",
+    srcs = ["gunzip/main.rs"],
+    root = "gunzip/main.rs",
+    deps = [
+        ":keratine_static",
+        ":keratine_static_testdata_gzip",
+        "//keratine-core:keratine",
+        "@rattle//library/std",
+    ],
+)
+
+# gunzip takes the body that a client gets back to the file, so the copy that the build made is a whole gzip member.
+sh_test(
+    name = "gunzip_test",
+    size = "small",
+    srcs = ["gunzip/gunzip_test.sh"],
+    args = [
+        "$(rootpath :gunzip_body)",
+        "$(rootpath testdata/style.css)",
+    ],
+    data = [
+        ":gunzip_body",
+        "testdata/style.css",
+    ],
 )

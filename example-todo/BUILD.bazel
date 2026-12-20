@@ -10,10 +10,12 @@ template_sources(
     templates = glob(["templates/*.html"]),
 )
 
-# static/ as a crate, which the program serves under /static/ from memory: Rattle has no include_bytes!.
+# static/ as a crate, which the program serves under /static/ from memory: Rattle has no include_bytes!. Each file that
+# shrinks gets a gzip copy at build time, which a client that takes gzip gets with no compression at run time.
 embedded_files(
     name = "todo_static",
     srcs = glob(["static/**"]),
+    gzip = True,
     strip_prefix = "static/",
 )
 

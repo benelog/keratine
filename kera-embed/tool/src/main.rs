@@ -1,8 +1,10 @@
 //! Writes files into a Rattle crate's root, since Rattle has no `include_bytes!`.
 //!
-//! `kera_embed_tool OUT PATH=FILE...` writes OUT, a crate root whose `files()` returns a `kera_embed::Files` over each
-//! FILE's bytes, found by its PATH, with its SHA-256. `embedded_files` in `kera-embed/embed.bzl` runs it; the shape
-//! of the output comes from til's `tools/embed` (benelog/til, commit 64c580b), with the digest added.
+//! `kera_embed_tool [--gzip] OUT PATH=FILE...` writes OUT, a crate root whose `files()` returns a `kera_embed::Files`
+//! over each FILE's bytes, found by its PATH, with its SHA-256. With `--gzip`, each file is compressed with
+//! `kera_gzip::gzip`, and the copy is written beside it, with its own SHA-256, where it is shorter than the file.
+//! `embedded_files` in `kera-embed/embed.bzl` runs it; the shape of the output comes from til's `tools/embed`
+//! (benelog/til, commit 64c580b), with the digest and the copies added.
 
 use std::io::Write;
 
@@ -42,18 +44,36 @@ fn literal(bytes: &[u8]) -> String {
     out
 }
 
-/// The crate's root for `files`, pairs of a path and its bytes, which are sorted by path and have no path twice.
-fn generate(files: &[(String, Vec<u8>)]) -> String {
+/// The gzip copy of `bytes`, if it is shorter: a file that doesn't shrink is sent as it is, and costs no copy.
+fn gzip_copy(bytes: &[u8]) -> Option<Vec<u8>> {
+    let packed = kera_gzip::gzip(bytes);
+    if packed.len() < bytes.len() { Some(packed) } else { None }
+}
+
+/// The crate's root for `files`, pairs of a path and its bytes, which are sorted by path and have no path twice, with
+/// a gzip copy of each file that shrinks if `gzip`.
+fn generate(files: &[(String, Vec<u8>)], gzip: bool) -> String {
     let mut source = String::from(
         "//! Written by //kera-embed/tool from the files that `embedded_files` names. Edit those, not this file.\n\n",
     );
+    let mut copies: Vec<Option<Vec<u8>>> = Vec::with_capacity(files.len());
     for (index, (path, bytes)) in files.iter().enumerate() {
         source.push_str(&format!("/// `{}`\nconst FILE_{}: &[u8] = b\"{}\";\n\n", path, index, literal(bytes)));
+        let copy = if gzip { gzip_copy(bytes) } else { None };
+        if let Some(packed) = &copy {
+            source.push_str(&format!("/// `{}` as gzip\nconst GZIP_{}: &[u8] = b\"{}\";\n\n", path, index, literal(packed)));
+        }
+        copies.push(copy);
     }
     source.push_str("/// Every file, found by its path.\npub fn files() -> kera_embed::Files {\n    kera_embed::Files::new(vec![\n");
-    for (index, (path, bytes)) in files.iter().enumerate() {
+    for (index, ((path, bytes), copy)) in files.iter().zip(copies.iter()).enumerate() {
         let digest = kera_sha::to_hex(&kera_sha::sha256(bytes));
-        source.push_str(&format!("        kera_embed::Embedded::new(\"{}\", FILE_{}, \"{}\"),\n", path, index, digest));
+        source.push_str(&format!("        kera_embed::Embedded::new(\"{}\", FILE_{}, \"{}\")", path, index, digest));
+        if let Some(packed) = copy {
+            let digest = kera_sha::to_hex(&kera_sha::sha256(packed));
+            source.push_str(&format!(".with_gzip(GZIP_{}, \"{}\")", index, digest));
+        }
+        source.push_str(",\n");
     }
     source.push_str("    ])\n}\n");
     source
@@ -80,9 +100,11 @@ fn read_files(pairs: &[String]) -> Result<Vec<(String, Vec<u8>)>, String> {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
-    let out = args.first().ok_or("usage: kera_embed_tool OUT PATH=FILE...")?;
+    let gzip = args.first().is_some_and(|arg| arg == "--gzip");
+    let args = if gzip { args.get(1..).unwrap_or(&[]) } else { args };
+    let out = args.first().ok_or("usage: kera_embed_tool [--gzip] OUT PATH=FILE...")?;
     let files = read_files(args.get(1..).unwrap_or(&[]))?;
-    let source = generate(&files);
+    let source = generate(&files, gzip);
     let mut file = std::fs::File::create(out).map_err(|error| format!("cannot write {}: {}", out, error))?;
     file.write_all(source.as_bytes()).map_err(|error| format!("cannot write {}: {}", out, error))
 }

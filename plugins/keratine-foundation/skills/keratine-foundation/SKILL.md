@@ -131,6 +131,7 @@ let local = created.date_time(Zone::parse("+09:00")?)?;                 // local
 // kera_embed: files that `embedded_files` in BUILD.bazel wrote into a crate, here one named app_files.
 let files: kera_embed::Files = app_files::files();
 let help: Option<&kera_embed::Embedded> = files.find("help.txt");   // .bytes() is &'static [u8], .sha256() hex
+// .gzip() is Some(&Gzipped) with its own .bytes() and .sha256() if embedded_files had gzip = True and it shrank
 
 // kera_sha
 use kera_sha::{hkdf_sha256_expand, hkdf_sha256_extract, hmac_sha256, pbkdf2_hmac_sha256, sha256, Sha256};

@@ -48,3 +48,19 @@ fn an_empty_table_finds_nothing() {
     assert!(files.is_empty());
     assert!(files.find("x").is_none());
 }
+
+#[test]
+fn a_file_has_a_gzip_copy_only_when_given_one() {
+    let files = Files::new(vec![
+        Embedded::new("plain.txt", b"abc", ABC_SHA256),
+        // The bytes stand for a copy; the table takes them and their digest as given, as it does the file's.
+        Embedded::new("packed.txt", b"abc", ABC_SHA256).with_gzip(b"", EMPTY_SHA256),
+    ]);
+    assert!(files.find("plain.txt").unwrap().gzip().is_none());
+    let packed = files.find("packed.txt").unwrap();
+    assert_eq!(packed.bytes(), b"abc");
+    assert_eq!(packed.sha256(), ABC_SHA256);
+    let gzip = packed.gzip().unwrap();
+    assert_eq!(gzip.bytes(), b"");
+    assert_eq!(gzip.sha256(), EMPTY_SHA256);
+}

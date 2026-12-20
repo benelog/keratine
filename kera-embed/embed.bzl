@@ -19,7 +19,7 @@ def _check_path(name, src, path):
         if segment in ["", ".", ".."]:
             fail("%s: %s has an empty, . or .. segment" % (name, src))
 
-def embedded_files(name, srcs, strip_prefix = "", **kwargs):
+def embedded_files(name, srcs, strip_prefix = "", gzip = False, **kwargs):
     """A crate NAME whose `files()` returns a `kera_embed::Files` over `srcs`, each with its SHA-256.
 
     `srcs` are files of the calling package, usually a glob, and each is found by its path in the package with
@@ -29,7 +29,9 @@ def embedded_files(name, srcs, strip_prefix = "", **kwargs):
         rattle_binary(name = "app", deps = [":app_static", "@keratine//kera-embed:kera_embed", ...])
 
     and `app_static::files().find("style.css")` in the code. A path has only letters, digits and - . _ ~ /, so that a
-    request names it as it is. Other arguments, such as `visibility`, go to the crate's `rattle_library`.
+    request names it as it is. With `gzip = True`, each file that shrinks also gets a gzip copy, made by `kera-gzip`
+    at build time, for a server to send to a client that takes gzip. Other arguments, such as `visibility`, go to the
+    crate's `rattle_library`.
     """
     if not srcs:
         fail("%s has no files" % name)
@@ -55,7 +57,7 @@ def embedded_files(name, srcs, strip_prefix = "", **kwargs):
         name = name + "_root",
         srcs = srcs + [_TOOL],
         outs = [root],
-        cmd = "$(execpath %s) $@ %s" % (str(_TOOL), " ".join(pairs)),
+        cmd = "$(execpath %s) %s$@ %s" % (str(_TOOL), "--gzip " if gzip else "", " ".join(pairs)),
         message = "Embedding the files of %s" % name,
     )
 

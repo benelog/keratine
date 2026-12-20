@@ -1,7 +1,7 @@
 use keratine::{App, Method, Request};
 use keratine_test::TestClient;
 
-use crate::{none_match, StaticFiles, UNKNOWN_TYPE};
+use crate::{etag, gzip_etag, none_match, StaticFiles, UNKNOWN_TYPE};
 
 /// SHA-256 of "abc", the content of testdata/abc.txt, from FIPS 180-2, Appendix B.1.
 const ABC_TAG: &str = "\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"";
@@ -145,4 +145,122 @@ fn a_file_compressed_by_keratine_gzip_still_gets_a_304() {
     let again = TestClient::new(&app).with_header("Accept-Encoding", "gzip").with_header("If-None-Match", &weak).get("/static/style.css");
     again.assert_status(304);
     assert!(again.response().body().is_empty());
+}
+
+fn gzip_app() -> App {
+    app(StaticFiles::new(keratine_static_testdata_gzip::files()))
+}
+
+/// The build's copy of `path` and its tag, and the file's own tag.
+fn copy_of(path: &str) -> (Vec<u8>, String, String) {
+    let files = keratine_static_testdata_gzip::files();
+    let file = files.find(path).unwrap();
+    (file.gzip().unwrap().bytes().to_vec(), gzip_etag(file).unwrap(), etag(file))
+}
+
+#[test]
+fn the_build_keeps_a_gzip_copy_of_a_file_that_shrinks() {
+    let files = keratine_static_testdata_gzip::files();
+    let style = files.find("style.css").unwrap();
+    let copy = style.gzip().unwrap();
+    // The copy is kera-gzip's member of the file, which `gunzip` takes back to the file (`:gunzip_test`).
+    assert_eq!(copy.bytes(), &kera_gzip::gzip(style.bytes())[..]);
+    assert!(copy.bytes().len() < style.bytes().len());
+    // The file itself is what it is without gzip = True.
+    assert_eq!(style.sha256(), keratine_static_testdata::files().find("style.css").unwrap().sha256());
+    // Three bytes grow as gzip, so abc.txt has no copy.
+    assert!(files.find("abc.txt").unwrap().gzip().is_none());
+}
+
+#[test]
+fn a_client_that_takes_gzip_gets_the_build_s_copy() {
+    let app = gzip_app();
+    let (copy, gzip_tag, _) = copy_of("style.css");
+    for accept in ["gzip", "br, gzip;q=0.8", "x-gzip", "*", "deflate, GZIP"] {
+        let response = TestClient::new(&app).with_header("Accept-Encoding", accept).get("/static/style.css");
+        response
+            .assert_status(200)
+            .assert_header("Content-Encoding", "gzip")
+            .assert_header("Content-Type", "text/css; charset=utf-8")
+            .assert_header("ETag", &gzip_tag)
+            .assert_header("Vary", "Accept-Encoding");
+        assert_eq!(response.response().body(), &copy[..], "{}", accept);
+    }
+}
+
+#[test]
+fn a_client_that_doesn_t_take_gzip_gets_the_file() {
+    let app = gzip_app();
+    let (_, _, tag) = copy_of("style.css");
+    let plain = keratine_static_testdata::files().find("style.css").unwrap().bytes();
+    for accept in [None, Some("gzip;q=0"), Some("identity"), Some("br, *;q=0"), Some("")] {
+        let mut client = TestClient::new(&app);
+        if let Some(accept) = accept {
+            client = client.with_header("Accept-Encoding", accept);
+        }
+        let response = client.get("/static/style.css");
+        response.assert_status(200).assert_header("ETag", &tag).assert_header("Vary", "Accept-Encoding");
+        assert!(response.header("Content-Encoding").is_none(), "{:?}", accept);
+        assert_eq!(response.response().body(), plain, "{:?}", accept);
+    }
+}
+
+#[test]
+fn a_file_with_no_copy_says_nothing_of_encoding() {
+    let app = gzip_app();
+    let response = TestClient::new(&app).with_header("Accept-Encoding", "gzip").get("/static/abc.txt");
+    response.assert_status(200).assert_header("ETag", ABC_TAG);
+    assert!(response.header("Content-Encoding").is_none());
+    assert!(response.header("Vary").is_none());
+    assert_eq!(response.text(), "abc");
+}
+
+#[test]
+fn each_copy_is_revalidated_by_its_own_tag() {
+    let app = gzip_app();
+    let (_, gzip_tag, tag) = copy_of("style.css");
+    for (accept, named, status) in [
+        ("gzip", gzip_tag.clone(), 304),
+        ("gzip", format!("W/{}", gzip_tag), 304),
+        ("gzip", "*".to_string(), 304),
+        ("gzip", tag.clone(), 200),
+        ("identity", tag.clone(), 304),
+        ("identity", gzip_tag.clone(), 200),
+    ] {
+        let response =
+            TestClient::new(&app).with_header("Accept-Encoding", accept).with_header("If-None-Match", &named).get("/static/style.css");
+        response.assert_status(status).assert_header("Vary", "Accept-Encoding");
+        let expected = if accept == "gzip" { &gzip_tag } else { &tag };
+        response.assert_header("ETag", expected);
+        if status == 304 {
+            assert!(response.response().body().is_empty());
+            assert!(response.header("Content-Encoding").is_none());
+        }
+    }
+}
+
+#[test]
+fn a_head_gets_the_copy_s_fields() {
+    let app = gzip_app();
+    let (copy, gzip_tag, _) = copy_of("style.css");
+    let request = Request::new(Method::Head, "/static/style.css").with_header("Accept-Encoding", "gzip");
+    let response = TestClient::new(&app).send(request);
+    response.assert_status(200).assert_header("Content-Encoding", "gzip").assert_header("ETag", &gzip_tag);
+    assert_eq!(response.response().body().len(), copy.len());
+}
+
+#[test]
+fn keratine_gzip_passes_the_copy_on_as_it_is() {
+    let mut app = gzip_app();
+    app.after(keratine_gzip::filter);
+    let (copy, gzip_tag, tag) = copy_of("style.css");
+    let response = TestClient::new(&app).with_header("Accept-Encoding", "gzip").get("/static/style.css");
+    // The filter compressed nothing: the body is the build's copy, and its tag is still strong.
+    response.assert_status(200).assert_header("Content-Encoding", "gzip").assert_header("ETag", &gzip_tag);
+    assert_eq!(response.response().body(), &copy[..]);
+    assert_eq!(response.response().headers().get_all("Vary"), vec!["Accept-Encoding"]);
+    let plain = TestClient::new(&app).get("/static/style.css");
+    plain.assert_status(200).assert_header("ETag", &tag);
+    assert!(plain.header("Content-Encoding").is_none());
+    assert_eq!(plain.response().headers().get_all("Vary"), vec!["Accept-Encoding"]);
 }

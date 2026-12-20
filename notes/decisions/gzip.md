@@ -87,7 +87,7 @@ Cloud Run's front end terminates TLS and doesn't compress what a container answe
   A response that isn't compressed says it too, since the same URL may be compressed another time, and a cache must not hand gzip to a client that didn't ask for it.
 - **Nothing is compressed twice.**
   A response with `Content-Encoding` is left alone, and a proxy in front follows the same rule, so one behind a proxy that compresses sends gzip that the proxy passes on.
-  A handler that compresses ahead, such as one that serves static files compressed once at startup, sets `Content-Encoding` itself; `accepts_gzip`, `compressible` and `MIN_SIZE` are public for it.
+  A handler that compresses ahead sets `Content-Encoding` itself, as `keratine-static` does when it sends the gzip copy that the build made of a file (`static.md`, "gzip copies made at build time (#73)"); `accepts_gzip`, `compressible` and `MIN_SIZE` are public for it.
 - **A HEAD is compressed as its GET would be.**
   RFC 9110 (9.3.2) says that a server SHOULD send the same header fields for a HEAD as for a GET, and MAY leave out those whose value is known only while making the content.
   Core answers a HEAD with the GET route, whose body the server leaves out, so the filter compresses that body, and `Content-Length` and `Content-Encoding` are those of the GET: a client that sizes a download by its HEAD gets the size that the GET sends.
@@ -95,7 +95,7 @@ Cloud Run's front end terminates TLS and doesn't compress what a container answe
 - **A range is of the bytes sent.**
   Core doesn't answer `Range`: it sends a 200 with the whole body, which RFC 9110 (14.2) allows a server to do, so a `Range` request gets the whole compressed body.
   A handler that answers a 206 itself sends a range of a representation that it chose, so the filter leaves a 206, and any response with `Content-Range`, alone; compressing a range would give bytes that are a range of nothing.
-  Ranges over a compressed file, if static files (#52) answer them, are ranges of the gzip bytes, which that handler compresses itself and marks with `Content-Encoding`.
+  Ranges over a compressed file, if static files (#52) answer them, are ranges of the gzip bytes, which `keratine-static` takes from the build's copy and marks with `Content-Encoding`.
 - **A strong `ETag` becomes weak when the body is compressed.**
   A strong validator names one representation's bytes (RFC 9110, 8.8.1), and the gzip is other bytes of the same content, so `"x"` goes out as `W/"x"`, as nginx does.
   `If-None-Match` compares weakly (13.1.2), so a client that holds either form still gets a 304 from a handler that compares as the RFC says; a 304 has no body and keeps its `ETag` as the handler wrote it.

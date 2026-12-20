@@ -8,9 +8,22 @@ embedded_files(
     strip_prefix = "files/",
 )
 
+# The same files with gzip copies, of those that shrink.
+embedded_files(
+    name = "kera_embed_check_gzip",
+    srcs = glob(["files/**"]),
+    gzip = True,
+    strip_prefix = "files/",
+)
+
 rattle_library(
     name = "kera_embed_check",
-    test_deps = [":kera_embed_check_data"],
+    test_deps = [
+        ":kera_embed_check_data",
+        ":kera_embed_check_gzip",
+        "//kera-gzip:kera_gzip",
+        "//kera-sha:kera_sha",
+    ],
     deps = [
         "//kera-embed:kera_embed",
         "@rattle//library/std",

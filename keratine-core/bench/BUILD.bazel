@@ -1,7 +1,7 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary")
 
 # Loads a server over HTTP/1.1 with kept-alive connections and then over HTTP/2 with prior knowledge, and prints each
-# rate: `bazel run //keratine-core/bench:load -- HOST:PORT PATH [SECONDS] [CONNECTIONS] [STREAMS] [BODY]`.
+# rate: `bazel run //keratine-core/bench:load -- [-H 'NAME: VALUE']... HOST:PORT PATH [SECONDS] [CONNECTIONS] [STREAMS] [BODY]`.
 # With `--config=release` it is built at O3, so that it takes less of the cores it shares with the server.
 rattle_binary(
     name = "load",

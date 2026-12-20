@@ -12,6 +12,10 @@
 //! A file is found in a table by its path, so a path with `..`, or any other that the build didn't write, finds
 //! nothing and answers 404. Each response has a `Content-Type` from the file's extension and a strong `ETag` from the
 //! SHA-256 that the build computed, and a request whose `If-None-Match` names that tag gets a 304 with no body.
+//!
+//! With `embedded_files(..., gzip = True)`, the build keeps a gzip copy of each file that shrinks, and a client whose
+//! `Accept-Encoding` takes gzip gets the copy as it is, with `Content-Encoding: gzip` and the copy's own strong
+//! `ETag`; nothing is compressed at run time, and every response for such a file says `Vary: Accept-Encoding`.
 
 use kera_embed::{Embedded, Files};
 use keratine::{HandlerResult, HttpError, Request, Response, Status};
@@ -108,21 +112,49 @@ impl StaticFiles {
 
     /// The file at `path`, which has no leading `/`, as a response to `req`: a 200 with its bytes, a 304 if `req`'s
     /// `If-None-Match` names its tag, or a 404 if there is no such file.
+    ///
+    /// A file with a gzip copy goes as the copy to a request whose `Accept-Encoding` takes gzip, with
+    /// `Content-Encoding: gzip` and the copy's tag (`gzip_etag`), and every response for it, 304s too, says
+    /// `Vary: Accept-Encoding`, since the same URL is sent both ways.
     pub fn serve_path(&self, req: &Request, path: &str) -> HandlerResult {
         let Some(file) = self.files.find(path) else {
             return Err(HttpError::not_found(&format!("no file {}", path)));
         };
-        let tag = etag(file);
-        if none_match(&req.headers().get_all("If-None-Match"), file.sha256()) {
-            return Ok(Response::empty(Status::NOT_MODIFIED).with_header("ETag", &tag));
+        let packed = match file.gzip() {
+            Some(gzip) if keratine_gzip::accepts_gzip(req) => Some(gzip),
+            _ => None,
+        };
+        let (bytes, digest) = match packed {
+            Some(gzip) => (gzip.bytes(), gzip.sha256()),
+            None => (file.bytes(), file.sha256()),
+        };
+        let tag = format!("\"{}\"", digest);
+        let response = if none_match(&req.headers().get_all("If-None-Match"), digest) {
+            Response::empty(Status::NOT_MODIFIED)
+        } else if packed.is_some() {
+            Response::bytes(self.content_type(path), bytes.to_vec()).with_header("Content-Encoding", "gzip")
+        } else {
+            Response::bytes(self.content_type(path), bytes.to_vec())
+        };
+        let response = response.with_header("ETag", &tag);
+        if file.gzip().is_some() {
+            return Ok(response.add_header("Vary", "Accept-Encoding"));
         }
-        Ok(Response::bytes(self.content_type(path), file.bytes().to_vec()).with_header("ETag", &tag))
+        Ok(response)
     }
 }
 
 /// The strong entity tag of `file`: its SHA-256 in quotes, which changes whenever its bytes do.
 pub fn etag(file: &Embedded) -> String {
     format!("\"{}\"", file.sha256())
+}
+
+/// The strong entity tag of `file`'s gzip copy, the SHA-256 of the copy's bytes in quotes, if it has one.
+///
+/// The copy is other bytes than the file, so it is another representation with a tag of its own (RFC 9110, 8.8.1),
+/// and both tags are strong, since each names one sequence of bytes that never changes while the program runs.
+pub fn gzip_etag(file: &Embedded) -> Option<String> {
+    file.gzip().map(|gzip| format!("\"{}\"", gzip.sha256()))
 }
 
 /// Whether the `If-None-Match` fields `values` name the tag whose opaque part is `opaque`, or are `*`.

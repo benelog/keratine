@@ -11,21 +11,51 @@
 //!
 //! A file is found by the path the build gave it, and by no other: nothing is read from the disk at run time, and a
 //! path with `..` names no file.
+//!
+//! With `gzip = True`, the build also compresses each file with `kera-gzip` and keeps the copy where it is smaller,
+//! with its own SHA-256, so that a server sends it to a client that takes gzip without compressing at run time.
 
 #![targets("x86_64-linux")]
 
-/// One file: its path under the package's `strip_prefix`, its bytes, and their SHA-256 in lowercase hex.
+/// One file: its path under the package's `strip_prefix`, its bytes, their SHA-256 in lowercase hex, and a gzip copy
+/// if the build made one.
 #[derive(Clone, Copy, Debug)]
 pub struct Embedded {
     path: &'static str,
     bytes: &'static [u8],
     sha256: &'static str,
+    gzip: Option<Gzipped>,
+}
+
+/// A file's bytes as one gzip member, which the build wrote with `kera_gzip::gzip`, and their own SHA-256.
+#[derive(Clone, Copy, Debug)]
+pub struct Gzipped {
+    bytes: &'static [u8],
+    sha256: &'static str,
+}
+
+impl Gzipped {
+    /// The gzip member, which is shorter than the file.
+    pub fn bytes(&self) -> &'static [u8] {
+        self.bytes
+    }
+
+    /// The SHA-256 of the gzip member, not of the file, in 64 lowercase hex digits.
+    pub fn sha256(&self) -> &'static str {
+        self.sha256
+    }
 }
 
 impl Embedded {
     /// A file as the generated crate makes it. The digest is taken as given: the build computed it from the bytes.
     pub fn new(path: &'static str, bytes: &'static [u8], sha256: &'static str) -> Embedded {
-        Embedded { path, bytes, sha256 }
+        Embedded { path, bytes, sha256, gzip: None }
+    }
+
+    /// The file with a gzip copy of its bytes, as the generated crate adds one. The copy and its digest are taken as
+    /// given: the build made both from the bytes.
+    pub fn with_gzip(self, bytes: &'static [u8], sha256: &'static str) -> Embedded {
+        Embedded { gzip: Some(Gzipped { bytes, sha256 }), ..self }
     }
 
     /// The path, such as `css/site.css`, with no leading `/`.
@@ -40,6 +70,11 @@ impl Embedded {
     /// The SHA-256 of the bytes, 64 lowercase hex digits, which changes whenever the bytes do.
     pub fn sha256(&self) -> &'static str {
         self.sha256
+    }
+
+    /// The gzip copy, if `embedded_files` was given `gzip = True` and the copy came out shorter than the file.
+    pub fn gzip(&self) -> Option<&Gzipped> {
+        self.gzip.as_ref()
     }
 }
 
