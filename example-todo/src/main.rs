@@ -19,6 +19,8 @@
 //! and `OTEL_SERVICE_NAME` renames the service from `todo`.
 //!
 //! It logs to standard error and to a file that rolls each day and at 10 MiB, keeping 30 archives.
+//! With tracing on, records also go to the collector's `/v1/logs`, each with the trace of the request it was made in,
+//! and the file's lines show that trace's id.
 
 mod repository;
 mod routes;
@@ -89,10 +91,11 @@ fn start_tracing(settings: &Settings) -> Result<Option<Otel>, String> {
     }
 }
 
-/// The logger, as a `logback.xml` would set it up: the console, and a file that rolls each day and at 10 MiB.
-fn build_logger(settings: &Settings) -> Result<Logger, String> {
+/// The logger, as a `logback.xml` would set it up: the console, and a file that rolls each day and at 10 MiB, and
+/// the collector if tracing is on.
+fn build_logger(settings: &Settings, otel: Option<&Otel>) -> Result<Logger, String> {
     let levels = std::env::var("TODO_LOG").unwrap_or_else(|_| "info".to_string());
-    Ok(Logger::builder()
+    let mut builder = Logger::builder()
         .spec(&levels)?
         .appender(Console::new())
         .appender(
@@ -100,9 +103,12 @@ fn build_logger(settings: &Settings) -> Result<Logger, String> {
                 .daily()
                 .max_size(10 << 20)
                 .keep(30)
-                .pattern(Pattern::parse("%d %-5level [%thread] %logger{36} - %msg%n")?),
-        )
-        .build())
+                .pattern(Pattern::parse("%d %-5level [%thread] %logger{36} %X{trace_id} - %msg%n")?),
+        );
+    if let Some(otel) = otel {
+        builder = builder.appender(otel.clone()).context(otel.clone());
+    }
+    Ok(builder.build())
 }
 
 fn main() {
@@ -113,7 +119,15 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let root = match build_logger(&settings) {
+    // Tracing starts first, since the logger sends to it; there is no logger yet to say that it can't.
+    let otel = match start_tracing(&settings) {
+        Ok(otel) => otel,
+        Err(message) => {
+            eprintln!("cannot trace: {}", message);
+            std::process::exit(2);
+        }
+    };
+    let root = match build_logger(&settings, otel.as_ref()) {
         Ok(root) => root,
         Err(message) => {
             eprintln!("cannot log: {}", message);
@@ -121,13 +135,6 @@ fn main() {
         }
     };
     let log = root.named("todo");
-    let otel = match start_tracing(&settings) {
-        Ok(otel) => otel,
-        Err(message) => {
-            error!(log, "cannot trace: {}", message);
-            std::process::exit(2);
-        }
-    };
     let opened = open_database(&settings).map(|db| match &otel {
         Some(otel) => db.observed(otel.clone()),
         None => db,

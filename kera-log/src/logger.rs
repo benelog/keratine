@@ -17,6 +17,9 @@ pub struct Record<'a> {
     pub message: &'a str,
     /// What the contexts added, in their order, such as `("trace_id", "4bf9…")`.
     pub fields: &'a [(String, String)],
+    /// What the call itself added with `log_with`, such as `("exception.type", "HttpError")`; patterns don't print
+    /// them, and an appender such as OpenTelemetry's sends them as the record's attributes.
+    pub attributes: &'a [(&'a str, &'a str)],
 }
 
 impl Record<'_> {
@@ -123,6 +126,12 @@ impl Logger {
     /// Sends `message` to every appender if the logger takes `level`. The macros call it after `enabled`, so that a
     /// record that is off is never formatted.
     pub fn log(&self, level: Level, message: &str) {
+        self.log_with(level, message, &[]);
+    }
+
+    /// `log`, with key-values for this record alone, such as the type of an error:
+    /// `log.log_with(Level::Error, &message, &[("exception.type", "HttpError")])`.
+    pub fn log_with(&self, level: Level, message: &str, attributes: &[(&str, &str)]) {
         if !self.enabled(level) {
             return;
         }
@@ -139,6 +148,7 @@ impl Logger {
             thread: &thread,
             message,
             fields: &fields,
+            attributes,
         };
         for slot in &core.slots {
             slot.append(&record);

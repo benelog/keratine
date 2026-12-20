@@ -243,6 +243,18 @@ A request with a `traceparent` header joins its caller's trace, and `Otel::trace
 
 An `https://` endpoint is reached over TLS 1.3 with `kera-tls`, trusting the system's bundle, or the PEM file that `OTEL_EXPORTER_OTLP_CERTIFICATE` names.
 
+An `Otel` is also an appender and a context for the logger, so records go to `/v1/logs` with the trace and span of the request they were made in, and a file's pattern can print `%X{trace_id}`:
+
+```rust
+let log = Logger::builder()
+    .appender(Console::new())                    // standard error still gets every record
+    .appender(otel.clone())                      // OTLP log records, one scope per logger name
+    .context(otel.clone())                       // trace_id and span_id for %X{...}
+    .build();
+```
+
+A 5xx's record carries `exception.type` and `exception.message`; `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` moves the records elsewhere, and `OTEL_LOGS_EXPORTER=none` keeps them home.
+
 To see them on a developer's machine, run [Spider Sense](https://spider-sense.benelog.net) standalone, which is a collector and a UI in one jar, and point the example at it:
 
 ```sh
@@ -279,7 +291,8 @@ Keratine's own messages go to `keratine.app` (a 5xx's message), `keratine.reques
 Without `App::logger`, they go to standard error at `INFO`, as `%msg%n`, which prints what Keratine printed before it had a logger.
 The patterns know `%d{...}`, `%level`, `%logger{n}`, `%thread`, `%msg`, `%X{key}`, `%n` and `%%`, with widths such as `%-5level`; a `Context` adds the fields that `%X` prints.
 A failing appender, such as a file on a full disk, never panics: it says so once on standard error and drops records until it works again.
-`example-todo` reads its levels from `TODO_LOG` and writes to the console and to `logs/todo.log`.
+`log.log_with(Level::Error, &message, &[("exception.type", "HttpError")])` adds key-values to one record, for appenders such as OpenTelemetry's ("Tracing").
+`example-todo` reads its levels from `TODO_LOG` and writes to the console and to `logs/todo.log`, and with `--otel` to the collector too.
 
 ## Working on Keratine
 

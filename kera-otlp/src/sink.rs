@@ -8,7 +8,7 @@ use kera_x509::TrustAnchors;
 
 /// Where an exporter's batches go. `HttpSink` is the real one; a test keeps the bodies instead.
 pub trait Sink: Send {
-    /// Delivers one export request in OTLP's JSON form, of spans or of metrics, or says why it couldn't.
+    /// Delivers one export request in OTLP's JSON form, of spans, metrics or log records, or says why it couldn't.
     fn send(&mut self, body: &str) -> Result<(), String>;
 
     /// Where the batches go, for the message that says they didn't arrive.

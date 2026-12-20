@@ -1,4 +1,4 @@
-//! OpenTelemetry tracing for a Keratine application.
+//! OpenTelemetry tracing and logs for a Keratine application.
 //!
 //! One `Otel` observes both tiers: each request that `keratine` serves becomes a server span, and each statement
 //! that `keratine_db` runs while serving it becomes a client span under it. With a metrics endpoint it also sends
@@ -12,6 +12,13 @@
 //! let db = match &otel { Some(otel) => db.observed(otel.clone()), None => db };
 //! let mut app = routes::build(db);
 //! if let Some(otel) = &otel { app.observe(otel.clone()); }
+//! ```
+//!
+//! An `Otel` is also a `kera_log` appender and context: records go to `/v1/logs` with the trace and span of the request
+//! they were made in, and a pattern can print `%X{trace_id}`:
+//!
+//! ```ignore
+//! let log = Logger::builder().appender(Console::new()).appender(otel.clone()).context(otel.clone()).build();
 //! ```
 //!
 //! Nothing is instrumented behind the application's back: what is traced is what it hands an `Otel` to.

@@ -2,7 +2,7 @@ use std::io;
 use std::time::Instant;
 
 use kera_json::Json;
-use kera_log::{error, info, Level, Logger};
+use kera_log::{info, Level, Logger};
 
 use crate::observe::{Outcome, Refused, RequestObserver};
 use crate::router::{split_path, Lookup, PathPattern, Router};
@@ -229,15 +229,16 @@ impl App {
             response = after(&request, response);
         }
         let elapsed = started.elapsed();
+        // Before the observers end the request, so a logger's context still sees it, as OpenTelemetry's trace id.
+        if self.log_requests {
+            let micros = elapsed.as_micros();
+            info!(self.logs.requests, "{} {} {} {}.{:03}ms", request.method(), request.path(), response.status().code(), micros / 1000, micros % 1000);
+        }
         if !self.observers.is_empty() {
             let outcome = Outcome { response: &response, route, error: error.as_ref(), elapsed };
             for observer in &self.observers {
                 observer.finished(&request, &outcome);
             }
-        }
-        if self.log_requests {
-            let micros = elapsed.as_micros();
-            info!(self.logs.requests, "{} {} {} {}.{:03}ms", request.method(), request.path(), response.status().code(), micros / 1000, micros % 1000);
         }
         response
     }
@@ -305,8 +306,10 @@ impl App {
 
     fn error_response(&self, request: &Request, error: &HttpError) -> Response {
         let status = error.status();
-        if status.is_server_error() {
-            error!(self.logs.app, "keratine: {} {} failed with {}: {}", request.method(), request.path(), status.code(), error.message());
+        if status.is_server_error() && self.logs.app.enabled(Level::Error) {
+            // The error's type and message go with the record, as an appender such as OpenTelemetry's sends them.
+            let message = format!("keratine: {} {} failed with {}: {}", request.method(), request.path(), status.code(), error.message());
+            self.logs.app.log_with(Level::Error, &message, &[("exception.type", "HttpError"), ("exception.message", error.message())]);
         }
         if let Some(page) = &self.error_page {
             return page(request, error);

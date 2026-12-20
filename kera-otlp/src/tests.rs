@@ -322,3 +322,81 @@ fn finds_the_metrics_endpoint_beside_the_traces_one() {
     assert_eq!(Endpoint::base_for("http://localhost:4000", "metrics").unwrap().path, "/v1/metrics");
     assert!(Endpoint::traces("http://localhost:4000/custom").unwrap().sibling("metrics").is_none());
 }
+
+fn sample_record(logger: &str, body: &str) -> LogRecord {
+    let context = SpanContext::from_traceparent(PARENT).unwrap();
+    let mut record = LogRecord::new(1_000, Severity::Error, logger, body);
+    record.trace_id = Some(context.trace_id);
+    record.span_id = Some(context.span_id);
+    record.set("exception.type", "HttpError").set("exception.message", "the disk is full");
+    record
+}
+
+#[test]
+fn encodes_otlp_json_logs() {
+    let mut info = LogRecord::new(2_000, Severity::Info, "todo", "started");
+    info.observed_time_unix_nano = 2_500;
+    let records = [sample_record("keratine.app", "GET /todos failed"), info, sample_record("keratine.app", "again")];
+    let json = Json::parse(&encode_logs(&Resource::service("todo"), &records)).unwrap();
+    let resource_logs = json.get("resourceLogs").unwrap().at(0).unwrap();
+    let service = resource_logs.get("resource").unwrap().get("attributes").unwrap().at(0).unwrap();
+    assert_eq!(service.get("key").unwrap().as_str(), Some("service.name"));
+    // One scope per logger, in the order of their first records.
+    let scopes = resource_logs.get("scopeLogs").unwrap();
+    assert_eq!(scopes.as_array().unwrap().len(), 2);
+    let app = scopes.at(0).unwrap();
+    assert_eq!(app.get("scope").unwrap().get("name").unwrap().as_str(), Some("keratine.app"));
+    assert_eq!(app.get("logRecords").unwrap().as_array().unwrap().len(), 2);
+    let first = app.get("logRecords").unwrap().at(0).unwrap();
+    assert_eq!(first.get("timeUnixNano").unwrap().as_str(), Some("1000"));
+    assert_eq!(first.get("severityNumber").unwrap().as_i64(), Some(17));
+    assert_eq!(first.get("severityText").unwrap().as_str(), Some("ERROR"));
+    assert_eq!(first.get("body").unwrap().get("stringValue").unwrap().as_str(), Some("GET /todos failed"));
+    assert_eq!(first.get("traceId").unwrap().as_str(), Some("4bf92f3577b34da6a3ce929d0e0e4736"));
+    assert_eq!(first.get("spanId").unwrap().as_str(), Some("00f067aa0ba902b7"));
+    let attribute = first.get("attributes").unwrap().at(0).unwrap();
+    assert_eq!(attribute.get("key").unwrap().as_str(), Some("exception.type"));
+    assert_eq!(attribute.get("value").unwrap().get("stringValue").unwrap().as_str(), Some("HttpError"));
+    // A record outside a trace has no ids.
+    let todo = scopes.at(1).unwrap();
+    assert_eq!(todo.get("scope").unwrap().get("name").unwrap().as_str(), Some("todo"));
+    let plain = todo.get("logRecords").unwrap().at(0).unwrap();
+    assert_eq!(plain.get("severityNumber").unwrap().as_i64(), Some(9));
+    assert_eq!(plain.get("observedTimeUnixNano").unwrap().as_str(), Some("2500"));
+    assert!(plain.get("traceId").is_none());
+    assert!(plain.get("spanId").is_none());
+}
+
+fn records_in(body: &str) -> usize {
+    let json = Json::parse(body).unwrap();
+    let scopes = json.get("resourceLogs").unwrap().at(0).unwrap().get("scopeLogs").unwrap().clone();
+    let mut total = 0;
+    for scope in scopes.as_array().unwrap() {
+        total += scope.get("logRecords").unwrap().as_array().unwrap().len();
+    }
+    total
+}
+
+#[test]
+fn the_log_exporter_batches_and_flushes() {
+    let keeper = Keeper { bodies: Arc::new(Mutex::new(Vec::new())) };
+    let config = ExporterConfig { max_queue: 100, max_batch: 2, interval: Duration::from_secs(60) };
+    let exporter = LogExporter::start_with(Resource::service("t"), keeper.clone(), config);
+    for i in 0..5 {
+        exporter.export(sample_record("a", &format!("record {}", i)));
+    }
+    assert!(exporter.flush(Duration::from_secs(10)));
+    let bodies = keeper.bodies.lock().unwrap().clone();
+    let total: usize = bodies.iter().map(|body: &String| records_in(body)).sum();
+    assert_eq!(total, 5);
+    for body in &bodies {
+        assert!(records_in(body) <= 2);
+    }
+}
+
+#[test]
+fn finds_the_logs_endpoint_beside_the_traces_one() {
+    let traces = Endpoint::base("http://localhost:4000").unwrap();
+    assert_eq!(traces.sibling("logs").unwrap().path, "/v1/logs");
+    assert_eq!(Endpoint::base_for("http://localhost:4000/otlp/", "logs").unwrap().path, "/otlp/v1/logs");
+}

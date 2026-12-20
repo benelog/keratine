@@ -51,6 +51,7 @@ fn record<'a>(message: &'a str, fields: &'a [(String, String)]) -> Record<'a> {
         thread: "worker-3",
         message,
         fields,
+        attributes: &[],
     }
 }
 
@@ -250,6 +251,7 @@ fn the_root_prints_as_root() {
         thread: "main",
         message: "",
         fields: &[],
+        attributes: &[],
     });
     assert_eq!(line, "ROOT");
 }
@@ -284,6 +286,39 @@ fn contexts_add_fields_to_every_record() {
     let log = Logger::builder().context(Trace).appender(memory.clone()).build();
     info!(log, "hello");
     assert_eq!(memory.lines(), vec!["hello trace=abc"]);
+}
+
+/// Keeps the attributes of each record.
+#[derive(Clone)]
+struct Attributes {
+    seen: Arc<Mutex<Vec<Vec<(String, String)>>>>,
+}
+
+impl Appender for Attributes {
+    fn name(&self) -> String {
+        "attributes".to_string()
+    }
+
+    fn append(&self, record: &Record<'_>) -> Result<(), String> {
+        let pairs = record.attributes.iter().map(|(key, value): &(&str, &str)| (key.to_string(), value.to_string())).collect();
+        self.seen.lock().unwrap().push(pairs);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_call_adds_attributes_to_its_record_alone() {
+    let kept = Attributes { seen: Arc::new(Mutex::new(Vec::new())) };
+    let memory = Memory::new().pattern(Pattern::parse("%msg").unwrap());
+    let log = Logger::builder().appender(kept.clone()).appender(memory.clone()).build();
+    log.log_with(Level::Error, "failed", &[("exception.type", "HttpError")]);
+    info!(log, "plain");
+    // Off records are not even built.
+    log.log_with(Level::Debug, "hidden", &[("a", "b")]);
+    let seen = kept.seen.lock().unwrap().clone();
+    assert_eq!(seen, vec![vec![("exception.type".to_string(), "HttpError".to_string())], vec![]]);
+    // Patterns print the message, not the attributes.
+    assert_eq!(memory.lines(), vec!["failed", "plain"]);
 }
 
 #[test]

@@ -333,3 +333,107 @@ fn names_pools_after_what_they_connect_to() {
     assert_eq!(pool_name(&DbTarget { namespace: Some("todo.db".to_string()), ..DbTarget::new("sqlite") }), "sqlite:todo.db");
     assert_eq!(pool_name(&DbTarget::new("other_sql")), "other_sql");
 }
+
+/// Keeps each record's line, as a pattern prints it.
+#[derive(Clone)]
+struct Lines {
+    pattern: kera_log::Pattern,
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl kera_log::Appender for Lines {
+    fn name(&self) -> String {
+        "lines".to_string()
+    }
+
+    fn append(&self, record: &kera_log::Record<'_>) -> Result<(), String> {
+        self.lines.lock().unwrap().push(self.pattern.to_line(record));
+        Ok(())
+    }
+}
+
+/// Every log record sent, with its scope's name, in order.
+fn log_records(otel: &Otel, keeper: &Keeper) -> Vec<(String, Json)> {
+    assert!(otel.flush(Duration::from_secs(10)));
+    let mut out = Vec::new();
+    for body in keeper.bodies.lock().unwrap().iter() {
+        let json = Json::parse(body).unwrap();
+        let resource = json.get("resourceLogs").unwrap().at(0).unwrap().clone();
+        for scope in resource.get("scopeLogs").unwrap().as_array().unwrap() {
+            let name = scope.get("scope").unwrap().str_field("name").unwrap().to_string();
+            for record in scope.get("logRecords").unwrap().as_array().unwrap() {
+                out.push((name.clone(), record.clone()));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_5xx_is_logged_with_its_trace() {
+    let spans_kept = Keeper { bodies: Arc::new(Mutex::new(Vec::new())) };
+    let logs_kept = Keeper { bodies: Arc::new(Mutex::new(Vec::new())) };
+    let config = ExporterConfig { max_queue: 1000, max_batch: 1000, interval: Duration::from_secs(60) };
+    let otel = Otel::with_log_sink("shop", spans_kept.clone(), logs_kept.clone(), config);
+    let lines = Lines {
+        pattern: kera_log::Pattern::parse("%level %logger trace=%X{trace_id} - %msg").unwrap(),
+        lines: Arc::new(Mutex::new(Vec::new())),
+    };
+    let log = kera_log::Logger::builder().appender(lines.clone()).appender(otel.clone()).context(otel.clone()).build();
+    let mut app = App::new();
+    app.get("/boom", |_: &Request| Err(HttpError::internal("the disk is full")));
+    app.logger(log.clone());
+    app.log_requests();
+    app.observe(otel.clone());
+    assert_eq!(app.handle(Request::new(Method::Get, "/boom")).status().code(), 500);
+    kera_log::info!(log.named("shop"), "outside a request");
+
+    let spans = spans(&otel, &spans_kept);
+    assert_eq!(spans.len(), 1);
+    let trace_id = spans[0].str_field("traceId").unwrap().to_string();
+    let span_id = spans[0].str_field("spanId").unwrap().to_string();
+    let records = log_records(&otel, &logs_kept);
+    assert_eq!(records.len(), 3);
+    let (scope, failed) = &records[0];
+    assert_eq!(scope, "keratine.app");
+    assert_eq!(failed.i64_field("severityNumber").unwrap(), 17);
+    assert_eq!(failed.str_field("severityText").unwrap(), "ERROR");
+    assert_eq!(failed.get("body").unwrap().str_field("stringValue").unwrap(), "keratine: GET /boom failed with 500: the disk is full");
+    assert_eq!(failed.str_field("traceId").unwrap(), trace_id);
+    assert_eq!(failed.str_field("spanId").unwrap(), span_id);
+    assert_eq!(text(failed, "exception.type"), "HttpError");
+    assert_eq!(text(failed, "exception.message"), "the disk is full");
+    // The context's ids travel as the record's ids, not again as attributes.
+    assert_eq!(attribute(failed, "trace_id"), None);
+    // The request's own line is in its trace too.
+    let (scope, request_line) = &records[1];
+    assert_eq!(scope, "keratine.requests");
+    assert_eq!(request_line.str_field("traceId").unwrap(), trace_id);
+    let (scope, plain) = &records[2];
+    assert_eq!(scope, "shop");
+    assert!(plain.get("traceId").is_none());
+    // The same records still reach the other appenders, and a pattern prints the trace.
+    let printed = lines.lines.lock().unwrap().clone();
+    assert_eq!(printed.len(), 3);
+    assert_eq!(printed[0], format!("ERROR keratine.app trace={} - keratine: GET /boom failed with 500: the disk is full", trace_id));
+    assert!(printed[1].starts_with(&format!("INFO keratine.requests trace={} - GET /boom 500 ", trace_id)), "{}", printed[1]);
+    assert_eq!(printed[2], "INFO shop trace= - outside a request");
+}
+
+#[test]
+fn without_a_logs_endpoint_records_go_nowhere_else() {
+    let (app, otel, keeper) = setup();
+    let log = kera_log::Logger::builder().appender(otel.clone()).build();
+    kera_log::error!(log, "dropped quietly");
+    app.handle(Request::new(Method::Get, "/boom"));
+    // Only the span reached the sink.
+    assert_eq!(spans(&otel, &keeper).len(), 1);
+}
+
+#[test]
+fn sends_logs_beside_the_traces() {
+    let config = crate::OtelConfig::new("shop", kera_otlp::Endpoint::base("http://localhost:4318").unwrap());
+    assert_eq!(config.logs.unwrap().path, "/v1/logs");
+    let exact = crate::OtelConfig::new("shop", kera_otlp::Endpoint::traces("http://localhost:4318/traces").unwrap());
+    assert!(exact.logs.is_none());
+}

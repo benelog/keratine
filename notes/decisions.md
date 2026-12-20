@@ -264,8 +264,18 @@ A scratch program that ran one `SELECT` 20 times a request was named by `finding
   Sums and histograms are cumulative from the start of the process, so a batch that is lost loses no count, and they go every 5 seconds from a thread of their own to `/v1/metrics` beside `/v1/traces`, or where `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` says.
   On 20 December 2026, six requests at once over a pool of two, with Spider Sense standalone reading, were named by `findings` as `pool-exhausted`, with 2 of 2 connections used and 4 callers waiting.
 
-Not yet: logs to the collector.
-`kera-log` ("Logging") gives Keratine a logger to hook, and sending its records as OTLP log records with the request's trace id is #20.
+- **Logs go beside traces.**
+  An `Otel` is a `kera_log::Appender`, which sends each record to `/v1/logs` as an OTLP log record, and a `kera_log::Context`, which adds `trace_id` and `span_id` to a record made while a request is served, so a file's pattern prints them with `%X{trace_id}` (#20).
+  A record carries the trace and span of the request on its thread, from the thread-local that the spans use, as its own `traceId` and `spanId`, not as attributes.
+  Records are grouped into one instrumentation scope per logger name, since Spider Sense reads the scope as the logger, and the logger's thread goes as `thread.name`.
+  A 5xx's record carries `exception.type` and `exception.message`, through `Logger::log_with`; Rattle has no stack walking, so there is no `exception.stacktrace`.
+  The endpoint is `/v1/logs` beside `/v1/traces`, or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, and `OTEL_LOGS_EXPORTER=none` sends none; the console and the file still get every record.
+- **A request's own line is in its trace.**
+  `log_requests` writes the line before the observers hear that the request ended, so the thread-local still holds its span, and a file's line and the collector's record both carry its trace id.
+  On 20 December 2026, `example-todo --otel http://localhost:4000` against Spider Sense 1.0.0 standalone, with its table renamed under it to force a 500, showed the 5xx's record under `keratine.app` with the trace and span of the request, `exception.type` and `exception.message`, and its request line under `keratine.requests` in the same trace; the trace's page listed the record beside its two spans, and standard error printed the same message as before.
+- **One batcher for spans and records.**
+  `Exporter` and `LogExporter` are the same queue and thread over a different encoder, so both drop past `max_queue` rather than block the thread that made them.
+  Their own failures go to standard error with `eprintln!`, never to a logger, so that a collector that is down can't feed its failure back into the logs it fails to take.
 
 ## Logging: `kera-log`, a logger passed as a value
 
@@ -301,7 +311,10 @@ Keratine and its applications wrote with `eprintln!`: no level, no logger name, 
 - **No appender keeps records in memory.**
   One would grow without bound in a server, so the crates' tests each define their own, and only `Console` and `RollingFile` are public.
 - **Context fields are a trait.**
-  A `Context` adds key-values to every record, which `%X{key}` prints; `keratine-otel` is meant to be one, adding the trace and span ids that it keeps in a thread-local (#20).
+  A `Context` adds key-values to every record, which `%X{key}` prints; `keratine-otel`'s `Otel` is one, adding the trace and span ids that it keeps in a thread-local (#20).
+- **A call can add attributes to its own record.**
+  `Logger::log_with(level, message, &[("exception.type", "HttpError")])` gives an appender key-values for that record alone, which patterns don't print and OpenTelemetry's appender sends as attributes.
+  They are `&str` pairs, not typed values, as a record is plain text everywhere else in `kera-log`.
 
 ## What is proved about HTTP
 

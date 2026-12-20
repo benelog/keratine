@@ -8,6 +8,7 @@ rattle_library(
     # The current request's span lives in a thread-local.
     const_eval = True,
     deps = [
+        "//kera-log:kera_log",
         "//kera-otlp:kera_otlp",
         "//keratine-core:keratine",
         "//keratine-db:keratine_db",

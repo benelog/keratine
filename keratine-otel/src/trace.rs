@@ -2,9 +2,10 @@ use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use kera_log::{Appender, Context, Level, Record};
 use kera_otlp::{
-    now_nanos, Endpoint, Exporter, ExporterConfig, HttpSink, IdSource, MetricExporter, Resource, Scope, Sink, Span, SpanContext, SpanId,
-    SpanKind, Value,
+    now_nanos, Endpoint, Exporter, ExporterConfig, HttpSink, IdSource, LogExporter, LogRecord, MetricExporter, Resource, Scope,
+    Severity, Sink, Span, SpanContext, SpanId, SpanKind, Value,
 };
 use keratine::{Outcome, Refused, Request, RequestObserver, Status};
 use keratine_db::{PoolView, StatementEvent, StatementKind, StatementObserver};
@@ -35,21 +36,25 @@ pub struct OtelConfig {
     pub metrics: Option<Endpoint>,
     /// How often the metrics are sent.
     pub metrics_interval: Duration,
+    /// Where log records go, if the `Otel` is one of a logger's appenders; `None` sends none.
+    pub logs: Option<Endpoint>,
     /// For an `https://` endpoint, the PEM file of the certificates to trust in place of the system's bundle.
     pub ca_file: Option<String>,
     pub exporter: ExporterConfig,
 }
 
 impl OtelConfig {
-    /// Spans to `endpoint`, and metrics every 5 seconds to `/v1/metrics` beside it, if it is the `/v1/traces` of a
-    /// base URL, as `Endpoint::base` gives.
+    /// Spans to `endpoint`, and metrics every 5 seconds to `/v1/metrics` and log records to `/v1/logs` beside it, if
+    /// it is the `/v1/traces` of a base URL, as `Endpoint::base` gives.
     pub fn new(service_name: &str, endpoint: Endpoint) -> OtelConfig {
         let metrics = endpoint.sibling("metrics");
+        let logs = endpoint.sibling("logs");
         OtelConfig {
             service_name: service_name.to_string(),
             endpoint,
             metrics,
             metrics_interval: Duration::from_secs(5),
+            logs,
             ca_file: None,
             exporter: ExporterConfig::default(),
         }
@@ -61,6 +66,8 @@ struct Inner {
     ids: IdSource,
     /// What the metrics are made from, if any are sent.
     metrics: Option<(MetricExporter, Arc<Mutex<MetricState>>)>,
+    /// Where log records go, if any are sent.
+    logs: Option<LogExporter>,
 }
 
 /// Turns requests and statements into spans, and sends them. Clones share one exporter.
@@ -86,30 +93,43 @@ impl Otel {
             }
         };
         let metrics = config.metrics.as_ref().map(|endpoint: &Endpoint| (sink(endpoint), config.metrics_interval));
-        Otel::build(&config.service_name, sink(&config.endpoint), metrics, config.exporter.clone())
+        let logs = config.logs.as_ref().map(|endpoint: &Endpoint| sink(endpoint));
+        Otel::build(&config.service_name, sink(&config.endpoint), metrics, logs, config.exporter.clone())
     }
 
-    /// Sends spans to any sink, and no metrics, as a test does.
+    /// Sends spans to any sink, and no metrics or logs, as a test does.
     pub fn with_sink<S: Sink + 'static>(service_name: &str, sink: S, config: ExporterConfig) -> Otel {
-        Otel::build::<S, HttpSink>(service_name, sink, None, config)
+        Otel::build::<S, HttpSink, HttpSink>(service_name, sink, None, None, config)
     }
 
     /// Sends spans to one sink and metrics to another, every `interval`, as a test does.
     pub fn with_sinks<S: Sink + 'static, M: Sink + 'static>(service_name: &str, spans: S, metrics: M, interval: Duration, config: ExporterConfig) -> Otel {
-        Otel::build(service_name, spans, Some((metrics, interval)), config)
+        Otel::build::<S, M, HttpSink>(service_name, spans, Some((metrics, interval)), None, config)
     }
 
-    fn build<S: Sink + 'static, M: Sink + 'static>(service_name: &str, spans: S, metrics: Option<(M, Duration)>, config: ExporterConfig) -> Otel {
+    /// Sends spans to one sink and log records to another, as a test does.
+    pub fn with_log_sink<S: Sink + 'static, L: Sink + 'static>(service_name: &str, spans: S, logs: L, config: ExporterConfig) -> Otel {
+        Otel::build::<S, HttpSink, L>(service_name, spans, None, Some(logs), config)
+    }
+
+    fn build<S: Sink + 'static, M: Sink + 'static, L: Sink + 'static>(
+        service_name: &str,
+        spans: S,
+        metrics: Option<(M, Duration)>,
+        logs: Option<L>,
+        config: ExporterConfig,
+    ) -> Otel {
         let resource = Resource::service(service_name);
         let scope = Scope::new(SCOPE, VERSION);
-        let exporter = Exporter::start_with(resource.clone(), scope.clone(), spans, config);
+        let exporter = Exporter::start_with(resource.clone(), scope.clone(), spans, config.clone());
+        let logs = logs.map(|sink: L| LogExporter::start_with(resource.clone(), sink, config));
         let metrics = metrics.map(|(sink, interval): (M, Duration)| {
             let state = Arc::new(Mutex::new(MetricState::new(now_nanos())));
             let read = state.clone();
             let produce = move || read.lock().unwrap().collect(now_nanos());
             (MetricExporter::start(resource, scope, sink, interval, produce), state)
         });
-        Otel { inner: Arc::new(Inner { exporter, ids: IdSource::new(), metrics }) }
+        Otel { inner: Arc::new(Inner { exporter, ids: IdSource::new(), metrics, logs }) }
     }
 
     /// The configuration that OpenTelemetry's environment variables give, if they ask for traces at all.
@@ -118,7 +138,8 @@ impl Otel {
     /// to send them; with neither, or with `OTEL_SDK_DISABLED=true`, this is `Ok(None)`. `OTEL_SERVICE_NAME` names the
     /// service, and `default_service` is the name without it. Metrics go to `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, or
     /// to `/v1/metrics` under `OTEL_EXPORTER_OTLP_ENDPOINT`, every `OTEL_METRIC_EXPORT_INTERVAL` milliseconds, and
-    /// `OTEL_METRICS_EXPORTER=none` sends none. For an `https://` endpoint,
+    /// `OTEL_METRICS_EXPORTER=none` sends none. Log records go to `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, or to `/v1/logs`
+    /// under `OTEL_EXPORTER_OTLP_ENDPOINT`, and `OTEL_LOGS_EXPORTER=none` sends none. For an `https://` endpoint,
     /// `OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE` or `OTEL_EXPORTER_OTLP_CERTIFICATE` names the certificates to trust.
     pub fn config_from_env(default_service: &str) -> Result<Option<OtelConfig>, String> {
         let read = |name: &str| -> Option<String> {
@@ -146,6 +167,14 @@ impl Otel {
         if read("OTEL_METRICS_EXPORTER").map(|value: String| value.eq_ignore_ascii_case("none")).unwrap_or(false) {
             config.metrics = None;
         }
+        config.logs = match (read("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"), &base) {
+            (Some(url), _) => Some(Endpoint::exact(&url)?),
+            (None, Some(url)) => Some(Endpoint::base_for(url, "logs")?),
+            (None, None) => None,
+        };
+        if read("OTEL_LOGS_EXPORTER").map(|value: String| value.eq_ignore_ascii_case("none")).unwrap_or(false) {
+            config.logs = None;
+        }
         if let Some(millis) = read("OTEL_METRIC_EXPORT_INTERVAL") {
             let millis: u64 = millis.parse().map_err(|_| format!("OTEL_METRIC_EXPORT_INTERVAL is milliseconds, not {}", millis))?;
             config.metrics_interval = Duration::from_millis(millis);
@@ -159,14 +188,18 @@ impl Otel {
         Ok(Otel::config_from_env(default_service)?.map(Otel::start))
     }
 
-    /// Sends the metrics as they stand and the spans that are queued, waiting for the spans up to `timeout`, as a
-    /// program does before it ends. Returns whether both went to their sinks.
+    /// Sends the metrics as they stand and the spans and log records that are queued, waiting for them up to
+    /// `timeout` each, as a program does before it ends. Returns whether all went to their sinks.
     pub fn flush(&self, timeout: Duration) -> bool {
         let metrics_sent = match &self.inner.metrics {
             Some((exporter, _)) => exporter.export_now(),
             None => true,
         };
-        self.inner.exporter.flush(timeout) && metrics_sent
+        let logs_sent = match &self.inner.logs {
+            Some(exporter) => exporter.flush(timeout),
+            None => true,
+        };
+        self.inner.exporter.flush(timeout) && metrics_sent && logs_sent
     }
 
     /// Adds a duration to the metrics, if they are sent.
@@ -408,5 +441,67 @@ impl StatementObserver for Otel {
             span.fail("DbError", error.message());
         }
         self.export(span);
+    }
+}
+
+fn severity(level: Level) -> Severity {
+    match level {
+        Level::Trace => Severity::Trace,
+        Level::Debug => Severity::Debug,
+        Level::Info => Severity::Info,
+        Level::Warn => Severity::Warn,
+        // `Off` never reaches an appender; a record that claims it is taken as the most severe.
+        Level::Error | Level::Off => Severity::Error,
+    }
+}
+
+/// The context's own fields, which a record carries as its trace and span ids instead of as attributes.
+const TRACE_FIELD: &str = "trace_id";
+const SPAN_FIELD: &str = "span_id";
+
+/// Sends each record to `/v1/logs`, with the trace and span of the request that its thread is serving, so a viewer
+/// shows it beside the trace. A logger takes an `Otel` with `appender`, beside the console and the file, which still
+/// get every record.
+impl Appender for Otel {
+    fn name(&self) -> String {
+        "OpenTelemetry".to_string()
+    }
+
+    /// Only queues the record, so it never blocks on the network and never fails; the exporter says on standard
+    /// error, not through a logger, when the collector doesn't take what it sends.
+    fn append(&self, record: &Record<'_>) -> Result<(), String> {
+        let exporter = match &self.inner.logs {
+            Some(exporter) => exporter,
+            None => return Ok(()),
+        };
+        let logger = if record.logger.is_empty() { "ROOT" } else { record.logger };
+        let mut item = LogRecord::new(record.time_millis.saturating_mul(1_000_000), severity(record.level), logger, record.message);
+        item.observed_time_unix_nano = now_nanos();
+        item.set("thread.name", record.thread);
+        for (key, value) in record.attributes {
+            item.set(key, *value);
+        }
+        for (key, value) in record.fields {
+            if key != TRACE_FIELD && key != SPAN_FIELD {
+                item.set(key, value.as_str());
+            }
+        }
+        if let Some(current) = CURRENT.with(|slot: &Cell<Option<Current>>| slot.get()) {
+            item.trace_id = Some(current.context.trace_id);
+            item.span_id = Some(current.context.span_id);
+        }
+        exporter.export(item);
+        Ok(())
+    }
+}
+
+/// Adds `trace_id` and `span_id` to every record made while a request is served, so a pattern prints them with
+/// `%X{trace_id}` and `%X{span_id}`; outside a request it adds nothing.
+impl Context for Otel {
+    fn add_fields(&self, fields: &mut Vec<(String, String)>) {
+        if let Some(current) = CURRENT.with(|slot: &Cell<Option<Current>>| slot.get()) {
+            fields.push((TRACE_FIELD.to_string(), current.context.trace_id.to_hex()));
+            fields.push((SPAN_FIELD.to_string(), current.context.span_id.to_hex()));
+        }
     }
 }
