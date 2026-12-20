@@ -2,13 +2,16 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::pool::Pool;
-use crate::{Connection, DbError, ErrorKind, Fetch, NamedConnection, Row, StatementEvent, StatementKind, StatementObserver, TransactionOptions, Value};
+use crate::{BatchParams, Connection, DbError, ErrorKind, Fetch, Params, Row, StatementEvent, StatementKind, StatementObserver, TransactionOptions, Value};
 
 /// A connection borrowed from the pool, for one thread, which goes back to the pool when dropped.
 ///
 /// This is where every statement runs: `Database` takes one of these for each call, and a `Transaction` holds one
 /// until it ends. Each statement is timed and shown to the observer here, and a connection error marks the connection
 /// broken, so that it is closed instead of returned.
+///
+/// A statement's parameters are any `Params`: `params![…]` for `?` placeholders, or `named_params! { … }` for `:name`
+/// ones, which become `?`s before the driver sees the SQL.
 pub struct PooledConnection {
     connection: Option<Box<dyn Connection>>,
     pool: Arc<Pool>,
@@ -70,78 +73,83 @@ impl PooledConnection {
     // The five statements below take the SQL twice: `sql` is what the driver runs, with `?` placeholders, and
     // `written` is what the application wrote and the observer sees, which differs when it wrote `:name`s.
 
-    pub(crate) fn run_execute(&mut self, written: &str, sql: &str, params: &[Value]) -> Result<u64, DbError> {
+    fn run_execute(&mut self, written: &str, sql: &str, params: &[Value]) -> Result<u64, DbError> {
         self.observed(written, StatementKind::Execute, that_many, |connection| connection.execute(sql, params))
     }
 
-    pub(crate) fn run_query(&mut self, written: &str, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
+    fn run_query(&mut self, written: &str, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
         self.observed(written, StatementKind::Query, |rows: &Vec<Row>| Some(rows.len() as u64), |connection| connection.query(sql, params))
     }
 
-    pub(crate) fn run_insert(&mut self, written: &str, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
+    fn run_insert(&mut self, written: &str, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
         self.observed(written, StatementKind::Execute, |_: &i64| Some(1), |connection| connection.insert(sql, params, key))
     }
 
-    pub(crate) fn run_query_each(&mut self, written: &str, sql: &str, params: &[Value], each: &mut dyn FnMut(&Row) -> Result<(), DbError>) -> Result<u64, DbError> {
+    fn run_query_each(&mut self, written: &str, sql: &str, params: &[Value], each: &mut dyn FnMut(&Row) -> Result<(), DbError>) -> Result<u64, DbError> {
         let fetch = self.fetch;
         self.observed(written, StatementKind::Query, that_many, |connection| connection.query_each(sql, params, fetch, each))
     }
 
-    pub(crate) fn run_execute_many(&mut self, written: &str, sql: &str, batch: &[Vec<Value>]) -> Result<u64, DbError> {
+    fn run_execute_many(&mut self, written: &str, sql: &str, batch: &[Vec<Value>]) -> Result<u64, DbError> {
         self.observed(written, StatementKind::Execute, that_many, |connection| connection.execute_many(sql, batch))
     }
 
-    /// Runs one statement that returns no rows, binding `params` to its `?` placeholders in order; returns how many
-    /// rows it changed, as `JdbcTemplate::update` does.
-    pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64, DbError> {
-        self.run_execute(sql, sql, params)
+    /// Runs one statement that returns no rows, binding `params` to its placeholders; returns how many rows it
+    /// changed, as `JdbcTemplate::update` does.
+    pub fn execute<P: Params>(&mut self, sql: &str, params: P) -> Result<u64, DbError> {
+        params.bind(sql, |positional, values| self.run_execute(sql, positional, values))
     }
 
     /// Runs one statement and returns all its rows.
-    pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
-        self.run_query(sql, sql, params)
+    pub fn query<P: Params>(&mut self, sql: &str, params: P) -> Result<Vec<Row>, DbError> {
+        params.bind(sql, |positional, values| self.run_query(sql, positional, values))
     }
 
     /// The first row, or `None` if there is none.
-    pub fn query_one(&mut self, sql: &str, params: &[Value]) -> Result<Option<Row>, DbError> {
-        Ok(first(self.query(sql, params)?))
+    pub fn query_one<P: Params>(&mut self, sql: &str, params: P) -> Result<Option<Row>, DbError> {
+        let mut rows = self.query(sql, params)?;
+        Ok(if rows.is_empty() { None } else { Some(rows.swap_remove(0)) })
     }
 
     /// Each row turned into a `T` by `map`, as a `RowMapper` does.
-    pub fn query_map<T, F>(&mut self, sql: &str, params: &[Value], map: F) -> Result<Vec<T>, DbError>
+    pub fn query_map<T, P, F>(&mut self, sql: &str, params: P, mut map: F) -> Result<Vec<T>, DbError>
     where
+        P: Params,
         F: FnMut(&Row) -> Result<T, DbError>,
     {
-        map_rows(self.query(sql, params)?, map)
+        let rows = self.query(sql, params)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(map(row)?);
+        }
+        Ok(out)
     }
 
     /// Runs one INSERT and returns the key that the database generated for the column `key`, on every database.
-    pub fn insert(&mut self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
-        self.run_insert(sql, sql, params, key)
+    pub fn insert<P: Params>(&mut self, sql: &str, params: P, key: &str) -> Result<i64, DbError> {
+        params.bind(sql, |positional, values| self.run_insert(sql, positional, values, key))
     }
 
     /// Hands each row to `each` as it arrives, keeping none, fetched as `set_fetch` or the connection's options say;
     /// returns the count.
-    pub fn query_each<F>(&mut self, sql: &str, params: &[Value], mut each: F) -> Result<u64, DbError>
+    pub fn query_each<P, F>(&mut self, sql: &str, params: P, mut each: F) -> Result<u64, DbError>
     where
+        P: Params,
         F: FnMut(&Row) -> Result<(), DbError>,
     {
-        self.run_query_each(sql, sql, params, &mut each)
+        params.bind(sql, |positional, values| self.run_query_each(sql, positional, values, &mut each))
     }
 
-    /// Runs one statement for each list of parameters in `batch`; returns the rows changed in all.
-    pub fn execute_many(&mut self, sql: &str, batch: &[Vec<Value>]) -> Result<u64, DbError> {
-        self.run_execute_many(sql, sql, batch)
+    /// Runs one statement for each element of `batch`, a list of values or a `NamedParams` each; returns the rows
+    /// changed in all. With names, every element has to make the same SQL, so a list bound in one has the same
+    /// length in all.
+    pub fn execute_many<B: BatchParams>(&mut self, sql: &str, batch: B) -> Result<u64, DbError> {
+        batch.bind(sql, |positional, rows| self.run_execute_many(sql, positional, rows))
     }
 
     /// Runs several statements separated by `;`, with no parameters, as a schema script is.
     pub fn execute_batch(&mut self, sql: &str) -> Result<(), DbError> {
         self.observed(sql, StatementKind::Batch, no_rows, |connection| connection.execute_batch(sql))
-    }
-
-    /// This connection for SQL with `:name` placeholders, beside its `?` ones.
-    pub fn named(&mut self) -> NamedConnection<'_> {
-        NamedConnection::new(self)
     }
 
     /// How `query_each` fetches rows on this connection from now on, as `JdbcTemplate::setFetchSize` sets it.
@@ -212,23 +220,6 @@ impl PooledConnection {
         }
         result
     }
-}
-
-/// The first of `rows`, if there is one.
-pub(crate) fn first(mut rows: Vec<Row>) -> Option<Row> {
-    if rows.is_empty() { None } else { Some(rows.swap_remove(0)) }
-}
-
-/// Each of `rows` turned into a `T` by `map`, up to the first that fails.
-pub(crate) fn map_rows<T, F>(rows: Vec<Row>, mut map: F) -> Result<Vec<T>, DbError>
-where
-    F: FnMut(&Row) -> Result<T, DbError>,
-{
-    let mut out = Vec::with_capacity(rows.len());
-    for row in &rows {
-        out.push(map(row)?);
-    }
-    Ok(out)
 }
 
 impl Drop for PooledConnection {

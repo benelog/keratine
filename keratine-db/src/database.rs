@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::pool::Pool;
-use crate::{Connect, DbError, DbTarget, Fetch, NamedDatabase, PoolConfig, PoolState, PoolView, PooledConnection, Row, StatementObserver, Transaction, TransactionOptions, Value};
+use crate::{BatchParams, Connect, DbError, DbTarget, Fetch, Params, PoolConfig, PoolState, PoolView, PooledConnection, Row, StatementObserver, Transaction, TransactionOptions};
 
 /// A pool of connections, shared by cloning. This is what an application holds and passes to its services, as it
 /// would a `JdbcTemplate`.
@@ -9,6 +9,9 @@ use crate::{Connect, DbError, DbTarget, Fetch, NamedDatabase, PoolConfig, PoolSt
 /// Each statement method takes a connection from the pool, runs the statement on it as `PooledConnection`'s method
 /// of the same name does, and gives the connection back. Statements that belong together run in `transaction`, or
 /// on one `connection`.
+///
+/// A statement's parameters are any `Params`: `params![…]` for `?` placeholders, as a `JdbcTemplate` takes them, or
+/// `named_params! { … }` for `:name` ones, as a `NamedParameterJdbcTemplate` does.
 #[derive(Clone)]
 pub struct Database {
     pool: Arc<Pool>,
@@ -59,54 +62,52 @@ impl Database {
     }
 
     /// Runs one statement that returns no rows; returns how many rows it changed.
-    pub fn execute(&self, sql: &str, params: &[Value]) -> Result<u64, DbError> {
+    pub fn execute<P: Params>(&self, sql: &str, params: P) -> Result<u64, DbError> {
         self.connection()?.execute(sql, params)
     }
 
-    pub fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
+    pub fn query<P: Params>(&self, sql: &str, params: P) -> Result<Vec<Row>, DbError> {
         self.connection()?.query(sql, params)
     }
 
     /// The first row, or `None` if there is none.
-    pub fn query_one(&self, sql: &str, params: &[Value]) -> Result<Option<Row>, DbError> {
+    pub fn query_one<P: Params>(&self, sql: &str, params: P) -> Result<Option<Row>, DbError> {
         self.connection()?.query_one(sql, params)
     }
 
     /// Each row turned into a `T` by `map`.
-    pub fn query_map<T, F>(&self, sql: &str, params: &[Value], map: F) -> Result<Vec<T>, DbError>
+    pub fn query_map<T, P, F>(&self, sql: &str, params: P, map: F) -> Result<Vec<T>, DbError>
     where
+        P: Params,
         F: FnMut(&Row) -> Result<T, DbError>,
     {
         self.connection()?.query_map(sql, params, map)
     }
 
     /// Runs one INSERT and returns the key that the database generated for the column `key`, on every database.
-    pub fn insert(&self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
+    pub fn insert<P: Params>(&self, sql: &str, params: P, key: &str) -> Result<i64, DbError> {
         self.connection()?.insert(sql, params, key)
     }
 
     /// Hands each row to `each` as it arrives, keeping none, fetched as `with_fetch` or the URL's options say;
     /// returns the count.
-    pub fn query_each<F>(&self, sql: &str, params: &[Value], each: F) -> Result<u64, DbError>
+    pub fn query_each<P, F>(&self, sql: &str, params: P, each: F) -> Result<u64, DbError>
     where
+        P: Params,
         F: FnMut(&Row) -> Result<(), DbError>,
     {
         self.connection()?.query_each(sql, params, each)
     }
 
-    /// Runs one statement for each list of parameters in `batch`; returns the rows changed in all.
-    pub fn execute_many(&self, sql: &str, batch: &[Vec<Value>]) -> Result<u64, DbError> {
+    /// Runs one statement for each element of `batch`, a list of values or a `NamedParams` each; returns the rows
+    /// changed in all.
+    pub fn execute_many<B: BatchParams>(&self, sql: &str, batch: B) -> Result<u64, DbError> {
         self.connection()?.execute_many(sql, batch)
     }
 
     /// Runs several statements separated by `;`, with no parameters, as a schema script is.
     pub fn execute_batch(&self, sql: &str) -> Result<(), DbError> {
         self.connection()?.execute_batch(sql)
-    }
-
-    /// This pool for SQL with `:name` placeholders, as Spring's `NamedParameterJdbcTemplate` wraps a `JdbcTemplate`.
-    pub fn named(&self) -> NamedDatabase {
-        NamedDatabase::new(self.clone())
     }
 
     /// Runs `work` in a transaction on one connection: COMMIT if it returns `Ok`, ROLLBACK if it returns `Err`, as

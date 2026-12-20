@@ -133,7 +133,7 @@ fn transactions(db: &Database) -> Result<(), DbError> {
             Ok(())
         });
         assert!(inner.unwrap_err().is_unique_violation());
-        tx.transaction(|inner| inner.named().execute("INSERT INTO keratine_tx (id, name) VALUES (:id, :name)", named_params! { id: 4, name: "also kept" }))?;
+        tx.transaction(|inner| inner.execute("INSERT INTO keratine_tx (id, name) VALUES (:id, :name)", named_params! { id: 4, name: "also kept" }))?;
         tx.transaction(|inner| {
             inner.execute(insert, params![5, "marked"])?;
             inner.set_rollback_only();

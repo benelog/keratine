@@ -87,7 +87,7 @@ impl TransactionOptions {
 /// One transaction's connection, which `transaction` commits or rolls back when the closure returns.
 ///
 /// It runs everything that a `PooledConnection` runs, since it dereferences to its connection: `tx.execute(…)`,
-/// `tx.query_map(…)`, `tx.named()`, and `tx.transaction(…)` for a savepoint.
+/// `tx.query_map(…)`, with `?` or `:name` placeholders, and `tx.transaction(…)` for a savepoint.
 /// A function that takes a `&mut Transaction` says that it has to run inside one, and a function that takes a
 /// `&mut PooledConnection` runs inside or outside, since `&mut Transaction` coerces to it.
 pub struct Transaction<'a> {

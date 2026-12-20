@@ -11,11 +11,11 @@
 //! })?;
 //! ```
 //!
-//! `db.named()` is a `NamedDatabase`, which takes `:name` placeholders instead, as Spring's
-//! `NamedParameterJdbcTemplate` does:
+//! The same methods take `:name` placeholders, as Spring's `NamedParameterJdbcTemplate` does, when the parameters
+//! are given by name:
 //!
 //! ```ignore
-//! let todos = db.named().query_map(
+//! let todos = db.query_map(
 //!     "SELECT id, title FROM todo WHERE done = :done AND id IN (:ids)",
 //!     named_params! { done: false, ids: list(ids) },
 //!     |row| Ok(Todo { id: row.get("id")?, title: row.get("title")? }),
@@ -26,19 +26,16 @@
 //! The types follow Spring's templates, with one difference that Rattle's borrowing asks for: a transaction is a
 //! value that the code holds, not a connection found in a thread-local.
 //!
-//! | | `?` placeholders | `:name` placeholders |
-//! |---|---|---|
-//! | the pool, shared by cloning | `Database` | `NamedDatabase` |
-//! | one connection, for one thread | `PooledConnection` | `NamedConnection` |
-//!
-//! Each of the four has `execute`, `query`, `query_one`, `query_map`, `insert`, `query_each` and `execute_many`.
+//! `Database` is the pool, shared by cloning, and `PooledConnection` is one connection, for one thread.
+//! Each has `execute`, `query`, `query_one`, `query_map`, `insert`, `query_each` and `execute_many`, and each of
+//! those takes any `Params`: a `&[Value]` for `?` placeholders or a `&NamedParams` for `:name` ones.
 //! `transaction` runs a closure on a `Transaction`, which is a `PooledConnection` between BEGIN and COMMIT, and
 //! `transaction_with` takes an isolation level or read-only, as a `TransactionTemplate` does:
 //!
 //! ```ignore
 //! db.transaction(|tx| {
 //!     let id = tx.insert("INSERT INTO todo (title) VALUES (?)", params![title], "id")?;
-//!     tx.named().execute("UPDATE list SET newest = :id", named_params! { id: id })
+//!     tx.execute("UPDATE list SET newest = :id", named_params! { id: id })
 //! })?;
 //! ```
 //!
@@ -50,6 +47,7 @@ mod driver;
 mod error;
 mod named;
 mod observe;
+mod params;
 mod pool;
 mod pooled;
 mod row;
@@ -60,8 +58,9 @@ pub use connection::{Connect, Connection, Fetch};
 pub use database::Database;
 pub use driver::{percent_decode, scheme_of, DbUrl, Driver, Drivers};
 pub use error::{DbError, ErrorKind};
-pub use named::{list, IntoParam, NamedConnection, NamedDatabase, NamedParams, Param};
+pub use named::{list, IntoParam, NamedParams, Param};
 pub use observe::{DbTarget, StatementEvent, StatementKind, StatementObserver};
+pub use params::{BatchParams, Params};
 pub use pool::{PoolConfig, PoolState, PoolView};
 pub use pooled::PooledConnection;
 pub use row::Row;
@@ -75,7 +74,7 @@ macro_rules! params {
         &[] as &[$crate::Value]
     };
     ($($value:expr),+ $(,)?) => {
-        &[$($crate::Value::from($value)),+]
+        &[$($crate::Value::from($value)),+] as &[$crate::Value]
     };
 }
 

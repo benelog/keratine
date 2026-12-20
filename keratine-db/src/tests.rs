@@ -409,24 +409,22 @@ fn named_statements_run_through_the_pool_and_transactions() {
     let (db, log, _) = database(1);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let db = db.observed(Watcher { seen: seen.clone() });
-    let named = db.named();
-    named.execute("INSERT :title :done", named_params! { done: true, title: "tea" }).unwrap();
-    let rows = named.query("SELECT :id", named_params! { id: 1 }).unwrap();
+    db.execute("INSERT :title :done", named_params! { done: true, title: "tea" }).unwrap();
+    let rows = db.query("SELECT :id", named_params! { id: 1 }).unwrap();
     assert_eq!(rows.len(), 2);
-    let first = named.query_one("SELECT :id", named_params! { id: 1 }).unwrap().unwrap();
+    let first = db.query_one("SELECT :id", named_params! { id: 1 }).unwrap().unwrap();
     assert_eq!(first.get::<i64>("id").unwrap(), 1);
-    let titles = named.query_map("SELECT :id", named_params! { id: 1 }, |row: &Row| row.get::<String>("title")).unwrap();
+    let titles = db.query_map("SELECT :id", named_params! { id: 1 }, |row: &Row| row.get::<String>("title")).unwrap();
     assert_eq!(titles, vec!["first".to_string(), "second".to_string()]);
-    // A transaction of `Database` takes both forms.
+    // A transaction takes both forms.
     db.transaction(|tx| {
         tx.execute("DELETE ?", params![9])?;
-        tx.named().execute("INSERT :ids", named_params! { ids: list(vec![4, 5]) })?;
-        tx.named().query_one("SELECT :id", named_params! { id: 1 })?;
+        tx.execute("INSERT :ids", named_params! { ids: list(vec![4, 5]) })?;
+        tx.query_one("SELECT :id", named_params! { id: 1 })?;
         Ok::<(), DbError>(())
     })
     .unwrap();
-    assert!(named.execute("INSERT :missing", named_params!()).is_err());
-    assert_eq!(named.database().target(), &DbTarget::new("other_sql"));
+    assert!(db.execute("INSERT :missing", named_params!()).is_err());
 
     let log = log.lock().unwrap().clone();
     assert_eq!(log[0], "INSERT ? ? [tea] [1]");
@@ -446,20 +444,21 @@ fn insert_query_each_and_execute_many_take_names_too() {
     let (db, log, _) = database(1);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let db = db.observed(Watcher { seen: seen.clone() });
-    assert_eq!(db.named().insert("INSERT :title", named_params! { title: "tea" }, "id").unwrap(), 7);
+    assert_eq!(db.insert("INSERT :title", named_params! { title: "tea" }, "id").unwrap(), 7);
     let mut ids = Vec::new();
-    let count = db.named().query_each("SELECT :id", named_params! { id: 1 }, |row: &Row| {
+    let count = db.query_each("SELECT :id", named_params! { id: 1 }, |row: &Row| {
         ids.push(row.get::<i64>("id")?);
         Ok(())
     });
     assert_eq!(count.unwrap(), 2);
     assert_eq!(ids, vec![1, 2]);
     let batch = vec![named_params! { t: "a", n: 1 }.clone(), named_params! { n: 2, t: "b" }.clone()];
-    assert_eq!(db.named().execute_many("INSERT :t :n", &batch).unwrap(), 2);
-    assert_eq!(db.named().execute_many("INSERT :t", &[]).unwrap(), 0);
+    assert_eq!(db.execute_many("INSERT :t :n", &batch).unwrap(), 2);
+    // An empty batch runs nothing, and its type says which kind it is.
+    assert_eq!(db.execute_many("INSERT :t", &[] as &[NamedParams]).unwrap(), 0);
     let uneven = vec![named_params! { ids: list(vec![1]) }.clone(), named_params! { ids: list(vec![1, 2]) }.clone()];
-    assert_eq!(db.named().execute_many("DELETE :ids", &uneven).unwrap_err().kind(), ErrorKind::Usage);
-    let id = db.named().transaction(|tx| tx.insert("INSERT :title", named_params! { title: "x" }, "id")).unwrap();
+    assert_eq!(db.execute_many("DELETE :ids", &uneven).unwrap_err().kind(), ErrorKind::Usage);
+    let id = db.transaction(|tx| tx.insert("INSERT :title", named_params! { title: "x" }, "id")).unwrap();
     assert_eq!(id, 7);
 
     let log = log.lock().unwrap().clone();
@@ -468,7 +467,8 @@ fn insert_query_each_and_execute_many_take_names_too() {
     assert_eq!(seen[0], "other_sql Execute INSERT :title 1 -");
     assert_eq!(seen[1], "other_sql Query SELECT :id 2 -");
     assert_eq!(seen[2], "other_sql Execute INSERT :t :n 2 -");
-    assert_eq!(seen.len(), 6);
+    assert_eq!(seen[3], "other_sql Execute INSERT :t 0 -");
+    assert_eq!(seen.len(), 7);
 }
 
 /// A connection that takes note of how each query was to be fetched.
@@ -516,13 +516,13 @@ fn the_fetch_is_a_setting_of_the_database_and_of_a_connection() {
     db.query_each("SELECT", params![], |_| Ok(())).unwrap();
     let cursor = db.with_fetch(Fetch::Cursor(500));
     cursor.query_each("SELECT", params![], |_| Ok(())).unwrap();
-    // The setting goes with the `Database` into its named form, its connections and its transactions.
-    cursor.named().query_each("SELECT :a", named_params! { a: 1 }, |_: &Row| Ok(())).unwrap();
+    // The setting goes with the `Database` into its connections and its transactions, whatever the placeholders.
+    cursor.query_each("SELECT :a", named_params! { a: 1 }, |_: &Row| Ok(())).unwrap();
     cursor.transaction(|tx| tx.query_each("SELECT", params![], |_| Ok(()))).unwrap();
     let mut connection = db.connection().unwrap();
     assert_eq!(connection.fetch(), Fetch::Configured);
     connection.set_fetch(Fetch::Stream);
-    connection.named().query_each("SELECT :a", named_params! { a: 1 }, |_: &Row| Ok(())).unwrap();
+    connection.query_each("SELECT :a", named_params! { a: 1 }, |_: &Row| Ok(())).unwrap();
     drop(connection);
     // The next caller of that connection has the pool's setting again, and the first `Database` kept its own.
     db.query_each("SELECT", params![], |_| Ok(())).unwrap();
@@ -544,7 +544,7 @@ fn a_transaction_starts_with_its_options() {
     assert!(TransactionOptions::new().is_default());
     let rows = db.transaction_with(options, |tx| tx.query("SELECT", params![])).unwrap();
     assert_eq!(rows.len(), 2);
-    db.named().transaction_with(TransactionOptions::new().isolation(Isolation::ReadCommitted), |tx| tx.query("SELECT :a", named_params! { a: 1 })).unwrap();
+    db.transaction_with(TransactionOptions::new().isolation(Isolation::ReadCommitted), |tx| tx.query("SELECT :a", named_params! { a: 1 })).unwrap();
     let log = log.lock().unwrap().clone();
     assert_eq!(log, vec!["BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY", "SELECT", "COMMIT", "BEGIN ISOLATION LEVEL READ COMMITTED", "SELECT ?", "COMMIT"]);
     let seen = seen.lock().unwrap().clone();
@@ -565,7 +565,7 @@ fn a_transaction_inside_another_is_a_savepoint() {
             Ok(())
         });
         assert!(inner.unwrap_err().is_unique_violation());
-        tx.transaction(|inner| inner.named().execute("INSERT :c", named_params! { c: 1 }))?;
+        tx.transaction(|inner| inner.execute("INSERT :c", named_params! { c: 1 }))?;
         // A savepoint has the isolation of its transaction.
         let refused: Result<(), DbError> = tx.transaction_with(TransactionOptions::new().read_only(), |_| Ok(()));
         assert_eq!(refused.unwrap_err().kind(), ErrorKind::Usage);
@@ -650,9 +650,9 @@ fn a_connection_runs_statements_and_transactions_of_its_own() {
     let (db, log, opened) = database(1);
     let mut connection = db.connection().unwrap();
     connection.execute("DELETE ?", params![1]).unwrap();
-    connection.named().execute("DELETE :id", named_params! { id: 2 }).unwrap();
+    connection.execute("DELETE :id", named_params! { id: 2 }).unwrap();
     assert!(!connection.in_transaction());
-    let id = connection.transaction(|tx| tx.named().insert("INSERT :t", named_params! { t: "x" }, "id")).unwrap();
+    let id = connection.transaction(|tx| tx.insert("INSERT :t", named_params! { t: "x" }, "id")).unwrap();
     assert_eq!(id, 7);
     // A function that takes a connection runs inside a transaction or outside one.
     fn count(connection: &mut PooledConnection) -> Result<usize, DbError> {
@@ -704,4 +704,22 @@ fn integers_convert_when_they_fit() {
     assert_eq!(row.get_at::<i32>(3).unwrap_err().message(), "column 3: cannot read a text value as i32");
     // Every integer that an i64 holds goes in as it is.
     assert_eq!(params![7u8, -7i8, 7u16, -7i16, 7u32, -7i32, 7i64], &[Value::Int(7), Value::Int(-7), Value::Int(7), Value::Int(-7), Value::Int(7), Value::Int(-7), Value::Int(7)]);
+}
+
+#[test]
+fn parameters_come_as_a_slice_a_vec_an_array_or_by_name() {
+    let (db, log, _) = database(1);
+    let values = vec![Value::Int(1), Value::from("a")];
+    db.execute("INSERT ? ?", &values).unwrap();
+    db.execute("INSERT ? ?", values.as_slice()).unwrap();
+    db.execute("INSERT ? ?", &[Value::Int(1), Value::from("a")]).unwrap();
+    db.execute("INSERT ? ?", params![1, "a"]).unwrap();
+    db.execute("INSERT :n :t", named_params! { t: "a", n: 1 }).unwrap();
+    let mut connection = db.connection().unwrap();
+    connection.execute("INSERT :n :t", &NamedParams::new().add("n", 1).add("t", "a")).unwrap();
+    assert_eq!(connection.execute_many("INSERT ? ?", &[values.clone(), values.clone()]).unwrap(), 2);
+    drop(connection);
+    let log = log.lock().unwrap().clone();
+    assert_eq!(log.len(), 8);
+    assert!(log.iter().all(|entry| entry == "INSERT ? ? [1] [a]"), "{:?}", log);
 }

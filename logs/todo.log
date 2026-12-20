@@ -1,0 +1,14 @@
+2026-12-20 01:50:40,631 INFO  [thread-1] todo  - Todo: http://localhost:18127
+2026-12-20 01:50:42,164 INFO  [keratine-worker-32] keratine.requests  - POST /api/todos 201 0.361ms
+2026-12-20 01:50:42,183 INFO  [keratine-worker-32] keratine.requests  - POST /api/todos 201 0.466ms
+2026-12-20 01:50:42,201 INFO  [keratine-worker-31] keratine.requests  - PUT /api/todos/1 405 0.035ms
+2026-12-20 01:50:42,213 INFO  [keratine-worker-31] keratine.requests  - PATCH /api/todos/1 200 0.450ms
+2026-12-20 01:50:42,233 INFO  [keratine-worker-31] keratine.requests  - GET /api/todos 200 0.307ms
+2026-12-20 01:50:42,245 INFO  [keratine-worker-31] keratine.requests  - GET /api/todos 200 0.319ms
+2026-12-20 01:50:42,264 INFO  [keratine-worker-31] keratine.requests  - GET /api/todos 200 0.327ms
+2026-12-20 01:50:42,281 INFO  [keratine-worker-32] keratine.requests  - GET /api/todos/2 200 0.172ms
+2026-12-20 01:50:42,293 INFO  [keratine-worker-32] keratine.requests  - GET /api/todos/99 404 0.102ms
+2026-12-20 01:50:42,310 INFO  [keratine-worker-32] keratine.requests  - DELETE /api/todos/2 204 0.110ms
+2026-12-20 01:50:42,323 INFO  [keratine-worker-32] keratine.requests  - DELETE /api/todos/2 404 0.091ms
+2026-12-20 01:50:42,339 INFO  [keratine-worker-32] keratine.requests  - GET / 200 0.197ms
+2026-12-20 01:50:47,345 INFO  [keratine-worker-31] keratine.requests  - GET / 200 0.325ms

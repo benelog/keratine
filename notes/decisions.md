@@ -150,16 +150,23 @@ libpq would have brought OpenSSL and Kerberos, global state that Rattle's FFI co
 
 ## Named parameters
 
-`NamedDatabase`, from `db.named()`, takes SQL with `:name` placeholders and a `NamedParams`, as Spring's `NamedParameterJdbcTemplate` takes a map, and `named_params! { id: 7, done: true }` builds one.
-It has `Database`'s methods under the same names, `execute`, `query`, `query_one`, `query_map`, `insert`, `query_each`, `execute_many` and `transaction`, and `NamedConnection`, from `connection.named()` or `tx.named()`, has a connection's.
+`Database` and `PooledConnection` take SQL with `:name` placeholders when the parameters are a `NamedParams`, as Spring's `NamedParameterJdbcTemplate` takes a map, and `named_params! { id: 7, done: true }` builds one.
+The methods are the ones that take `?` placeholders, `execute`, `query`, `query_one`, `query_map`, `insert`, `query_each` and `execute_many`: each takes any `Params`, which `&[Value]` and `&NamedParams` both are.
 `keratine-db` turns the SQL into the `?` form before a driver sees it, so `Connection` is unchanged and every driver has named parameters with no code of its own.
 SQLite could bind `:name` itself, but MySQL and PostgreSQL bind by position, and one form keeps the three alike; the PostgreSQL driver then numbers the `?`s as `$1`, `$2`, … as it does for any SQL.
 
-- **A type of its own, as in Spring.**
-  A `_named` twin of each method on `Database`, `PooledConnection` and `Transaction` was rejected: it doubled every type's methods, and each method that `Database` gains would need its twin in three places.
-  `NamedDatabase` is a clone of the `Database`, so it shares the pool and the observer, and costs what cloning a `Database` costs.
-  `tx.named()` gives a `NamedConnection` over the transaction's connection, so one transaction can run both forms, as Spring's `NamedParameterJdbcTemplate` and `JdbcTemplate` share a transaction.
-  `NamedConnection` expands the SQL and hands both texts to the connection's five `run_*` methods, which the `?` methods call too, so a named statement is timed and observed as any other is.
+- **The parameters say the form, and no type does (#31).**
+  A `_named` twin of each method was rejected first: it doubled every type's methods.
+  Then came a type of its own, as in Spring: `NamedDatabase` from `db.named()`, and a `NamedConnection` from `tx.named()`, each with the whole list of methods again.
+  Spring needs the second class because of Java: `update(String, Object...)` can't tell a `Map` of names from an argument, and a transaction's connection is bound to its thread, so there is no second type for a connection at all.
+  Here the connection is held, so `NamedDatabase` needed `NamedConnection` as its mirror, and the two forms at two levels made four lists.
+  A trait says it once: `Params::bind(sql, run)` calls `run` with the SQL in its `?` form and the values in order, and `&NamedParams` expands the SQL first where `&[Value]` hands it on.
+  Spring's own newer `JdbcClient` takes both kinds of parameters in one client as well.
+  One transaction runs both forms, statement by statement, since the form is each call's own.
+  The price is a type parameter in each method's signature, `execute<P: Params>`, and that an empty `&[]` has to say its element type.
+  SQL written with `:name`s and given a `&[Value]` goes to the driver as it is, as it did before when the wrong type was asked: the database refuses it, or SQLite binds its own names by position.
+- **A batch has a trait of its own.**
+  `execute_many` takes a `BatchParams`: a list of values for each run, or a `NamedParams` for each.
 - **The parser follows Spring's.**
   A name is a `:` followed by an ASCII letter or `_`, then letters, digits and `_`; nothing inside `'...'`, `"..."`, `` `...` `` or a `--` or `/* */` comment is one, and `::` stays, as PostgreSQL's cast.
   A `\` escapes no quote, which is right for SQLite and standard SQL but not for MySQL's default mode, so `'it\'s :x'` is misread there; a doubled quote, `'it''s'`, works in both.
@@ -171,7 +178,7 @@ SQLite could bind `:name` itself, but MySQL and PostgreSQL bind by position, and
 - **A list is one `?` per element.**
   `list(ids)` makes `IN (:ids)` into `IN (?, ?, ?)`; a `Value` gained no list variant, since a list is only a way to write the SQL and never a column's value.
   Each length is another SQL text, so the MySQL driver's statement cache keeps one statement per length used.
-  The named `execute_many` takes one `NamedParams` for each run and refuses a batch whose lists differ in length, since its runs would then be different statements.
+  `execute_many` with a `NamedParams` for each run refuses a batch whose lists differ in length, since its runs would then be different statements.
 - **Observers see the SQL as written.**
   A statement's span shows its `:name`s, so the same query with lists of different lengths is one statement in a viewer, and the names say more than `?`s do.
 - **Names are found by a scan of a `Vec`.**
@@ -186,8 +193,8 @@ Each step had followed one of Spring's templates, so the review of the whole set
 | Spring | keratine-db |
 |---|---|
 | `JdbcTemplate`, over a `DataSource` | `Database`, over the pool |
-| `NamedParameterJdbcTemplate`, over a `JdbcTemplate` | `NamedDatabase`, over a `Database` |
-| the connection that a transaction binds to its thread | `PooledConnection`, which the code holds, and `NamedConnection` over it |
+| `NamedParameterJdbcTemplate`, over a `JdbcTemplate` | the same `Database`, given a `NamedParams` (#31) |
+| the connection that a transaction binds to its thread | `PooledConnection`, which the code holds |
 | `TransactionTemplate::execute(callback)` | `transaction(closure)`, on a `Database` or on a connection |
 | `TransactionDefinition`: isolation level, read-only | `TransactionOptions`, given to `transaction_with` |
 | `TransactionStatus`: rollback-only, savepoints | `Transaction`: `set_rollback_only`, and `transaction` again for a savepoint |
@@ -208,27 +215,22 @@ Here the closure of `transaction` gets the transaction and runs its statements o
 
 A statement run on the `Database` from inside the closure takes another connection and commits by itself, which is what `PROPAGATION_REQUIRES_NEW` asks for by a name; on a pool of one it waits for the connection that the transaction holds until `acquire_timeout`.
 
-### Four lists of the same methods, and no trait
+### Two lists of the same methods, and no trait for them
 
 `execute`, `query`, `query_one`, `query_map`, `insert`, `query_each` and `execute_many` stood in six places: `Database`, `PooledConnection`, `Transaction`, `NamedDatabase`, `NamedTransaction`, and a `_named` twin of each on `PooledConnection`, private to the crate.
-They now stand in four, two forms of placeholder at two levels:
-
-| | `?` | `:name` |
-|---|---|---|
-| the pool, shared by cloning, `&self` | `Database` | `NamedDatabase` |
-| one connection, for one thread, `&mut self` | `PooledConnection` | `NamedConnection` |
+They now stand in two: `Database`, the pool, shared by cloning, whose methods take `&self`, and `PooledConnection`, one connection for one thread, whose methods take `&mut self`.
 
 - **`Transaction` has no list.**
   It dereferences to its `PooledConnection`, as the `Transaction` of `rusqlite` and of `sqlx` does to its connection, so `tx.execute(…)` is the connection's method, and what a connection gains a transaction has.
   Its own methods are `TransactionStatus`'s: `set_rollback_only` and `is_rollback_only`.
-- **`NamedTransaction` became `NamedConnection`,** which `connection.named()` gives outside a transaction and `tx.named()` inside one.
-- **The `_named` twins are gone.**
-  `NamedConnection` expands the SQL and calls the connection's five `run_*` methods with both texts, the one to run and the one that the application wrote; the `?` methods call the same five with one text twice.
-- **The pool's lists are one line a method:** take a connection, call its method of the same name, give it back.
+- **The named types are gone (#31).**
+  #27 left four lists, with `NamedDatabase` beside `Database` and `NamedConnection` beside `PooledConnection`; the form of the placeholders is now said by the parameters, through the `Params` trait ("Named parameters").
+- **A connection's methods are one line each:** bind the parameters, and call one of five private `run_*` methods with both texts, the SQL to run and the SQL that the application wrote, which is what the observer sees.
+- **The pool's list is one line a method:** take a connection, call its method of the same name, give it back.
 
 A trait for the list, as `JdbcOperations` is, was weighed and rejected.
 
-- The two levels differ in their receiver, and one trait has one.
+- The two levels differ in their receiver, and one trait has one, which is what sets this apart from `Params`, whose two kinds differ only in what they hand on.
   A `Database` is shared, so its methods take `&self`; a connection belongs to one caller, and `&mut self` is what keeps a `query_each` callback off it.
   `sqlx` has such a trait, `Executor`, implemented for `&Pool` and `&mut Connection` with `self` by value; its cost is that a statement takes its executor as an argument, and a transaction has to be borrowed again by hand at each call, `&mut *tx`.
   Giving a connection `&self` methods needs a cell inside, which makes the exclusive use a failure at run time.
@@ -242,7 +244,7 @@ A macro that writes the pool's list from the connection's was rejected: seven on
 ### One file a type, and one way to the driver
 
 `pool.rs` held the pool, `Database`, `PooledConnection`, `Transaction` and the named twins.
-It is now `pool.rs` (the connections, their count, and who waits), `database.rs`, `pooled.rs`, `transaction.rs`, and `named.rs` for both named types and the parser.
+It is now `pool.rs` (the connections, their count, and who waits), `database.rs`, `pooled.rs`, `transaction.rs`, `params.rs` for the two traits of parameters, and `named.rs` for `NamedParams` and the parser.
 The five `run_*` methods each repeated the steps around a call of the driver: read the clock, call, tell the observer, mark the connection broken after a connection error.
 `PooledConnection::observed` does these now for every call that reaches a driver, the transaction's own included.
 
@@ -288,7 +290,7 @@ Checked on 20 December 2026 against MySQL 8.4, MariaDB 11 and PostgreSQL 17 by t
   `execute` now returns the count, a `u64`, as `JdbcTemplate::update` returns an `int`, and `Connection::insert` has no default: each driver says where its key comes from.
 - **The fetch is a setting, not an argument.**
   `query_each_with(sql, params, fetch, each)` stood beside `query_each` on three types, and the named types had no way to say it.
-  As Spring's fetch size is a property of the template, `db.with_fetch(Fetch::Cursor(1000))` is a `Database` over the same pool whose `query_each` fetches that way, in its named form and its transactions too, and `connection.set_fetch` sets it for a connection that the caller holds.
+  As Spring's fetch size is a property of the template, `db.with_fetch(Fetch::Cursor(1000))` is a `Database` over the same pool whose `query_each` fetches that way, in its transactions too, and `connection.set_fetch` sets it for a connection that the caller holds.
   One `query_each` with a `Fetch` argument at every call was the other way; it was rejected because most calls would say `Fetch::Configured`, and a batch job picks its fetch for the job, not for a statement.
 
 ### A kind for the caller's own mistakes
