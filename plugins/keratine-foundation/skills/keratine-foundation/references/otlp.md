@@ -214,7 +214,7 @@ metrics.export_now();                           // before the program ends
 
 Nothing here panics, and nothing blocks the thread that made a span or a record.
 An exporter says once on standard error that it can't send, as `kera-otlp: cannot send spans to URL, dropping them until it answers: ...`, drops what it can't deliver, and says when it sends again.
-Those lines go to standard error with `eprintln!`, never through a logger, so a collector that is down can't feed its failure back into the logs it fails to take.
+Those lines go to standard error, never through a logger, so a collector that is down can't feed its failure back into the logs it fails to take, and a standard error that can't be written, as on a full disk, drops them rather than panic as `eprintln!` would.
 
 `bazel run @keratine//kera-otlp:live_check -- http://localhost:4318` posts one span and says whether the collector took it; a second argument is a CA file.
 

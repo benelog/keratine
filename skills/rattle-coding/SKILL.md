@@ -281,6 +281,7 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   With `perf_event_paranoid` at 1, `perf record -g` gave garbage callers, since Rattle's code keeps no frame pointer, and `--call-graph dwarf` gave none past the sampled function, but `--call-graph lbr` on an Intel processor gave whole user-space chains, a system call's samples charged to its caller (#57).
 - **`eprintln!` panics when standard error can't be written, as in Rust.**
   With `2>/dev/full`, `example-todo` stopped cleanly and then died with `SIGILL`, exit status 132, from an `eprintln!` after the server had stopped (#74); a message that may meet a full disk goes through `writeln!(std::io::stderr(), …)` with its error ignored.
+  `example-todo:full_disk_test` runs it with standard error and `--log` on `/dev/full`, where every write fails with `ENOSPC`, and reads the port that it can't print from the inodes in `/proc/PID/fd` and the listening entries of `/proc/net/tcp`.
 - **std's DNS steps can be called one at a time.**
   `std::net::dns::Resolver::of_system()` gives what `/etc/resolv.conf` says, and `std::net::dns::message::{Name, answer_to}` build a question and read an answer, so a probe of a few dozen lines in the dialect found the failing call above with no copy of std.
 - **A trait object from another crate, with `&mut self` methods, proved with no answer.**

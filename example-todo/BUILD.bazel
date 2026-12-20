@@ -1,6 +1,7 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
 load("//kera-embed:embed.bzl", "embedded_files")
 load("//kera-template:templates.bzl", "template_sources")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 # The page is templates/index.html, which template_sources compiles into the module `templates`, beside a copy of
 # src/ that the crate is built from.
@@ -56,6 +57,15 @@ rattle_binary(
         "//keratine-tls:keratine_tls",
         "@rattle//library/std",
     ],
+)
+
+# Standard error and the log file on /dev/full, as on a full disk (#74): it answers, and exits 0 on SIGTERM.
+sh_test(
+    name = "full_disk_test",
+    size = "small",
+    srcs = ["full_disk_test.sh"],
+    args = ["$(rootpath :todo)"],
+    data = [":todo"],
 )
 
 rattle_test(

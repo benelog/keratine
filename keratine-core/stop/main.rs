@@ -13,7 +13,7 @@ fn main() {
     let shutdown = match Shutdown::subscribe() {
         Ok(shutdown) => shutdown,
         Err(error) => {
-            eprintln!("{}", error);
+            let _ = writeln!(std::io::stderr(), "{}", error);
             std::process::exit(2);
         }
     };
@@ -35,7 +35,7 @@ fn main() {
     let server = match app.start_at("127.0.0.1:0") {
         Ok(server) => server,
         Err(error) => {
-            eprintln!("cannot listen: {}", error);
+            let _ = writeln!(std::io::stderr(), "cannot listen: {}", error);
             std::process::exit(1);
         }
     };
@@ -43,5 +43,5 @@ fn main() {
     let _ = writeln!(out, "{}", server.port());
     let _ = out.flush();
     let stopped = server.stop_on(shutdown);
-    eprintln!("stopped in {} ms, cut {}", stopped.took.as_millis(), stopped.cut);
+    let _ = writeln!(std::io::stderr(), "stopped in {} ms, cut {}", stopped.took.as_millis(), stopped.cut);
 }

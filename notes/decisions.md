@@ -41,6 +41,7 @@ In a server that means one bad request kills every request in flight.
 So every method that reads request input returns a `Result`: `path_param`, `param_i64`, `body_json`, `body_as`.
 `HttpError` converts from any `std::error::Error` with `?`, as a 500 whose message is logged and not sent.
 The only `assert!`s are in route registration, which runs at startup, where failing fast is right.
+A full disk is not input, but `eprintln!` panics when standard error can't be written, so a server's own messages go through `writeln!(std::io::stderr(), …)` with the error ignored (#74, "Stopping on a signal, within a deadline (#56)" in `decisions/server.md`).
 
 ## Standalone `kera-*` crates
 

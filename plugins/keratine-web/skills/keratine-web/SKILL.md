@@ -128,7 +128,7 @@ fn main() {
     app.get("/hello/{name}", |req: &Request| Ok(Response::text(format!("Hello, {}", req.path_param("name")?))));
     let server = app.start(8080).unwrap();
     let stopped = server.stop_on(shutdown);          // waits for SIGTERM or SIGINT, then stops within stop_timeout
-    eprintln!("stopped in {} ms", stopped.took.as_millis());
+    let _ = writeln!(std::io::stderr(), "stopped in {} ms", stopped.took.as_millis());   // eprintln! panics on a full disk
     // flush the traces (`otel.flush(timeout)`), then the logs (`root.flush(timeout)`), then return: the program exits 0
 }
 ```

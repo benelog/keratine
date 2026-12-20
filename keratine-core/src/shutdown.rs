@@ -84,7 +84,8 @@ impl<'s> Watch<'s> {
         match self.wait_for(wait) {
             None => {}
             Some(Ok(signal)) => {
-                eprintln!("keratine: {} came again while stopping; ending at once", name(signal));
+                // Not `eprintln!`, which panics on a standard error that can't be written, as on a full disk (#74).
+                let _ = writeln!(std::io::stderr(), "keratine: {} came again while stopping; ending at once", name(signal));
                 std::process::exit(128 + signal.number() as i32);
             }
             Some(Err(_)) => std::process::exit(1),

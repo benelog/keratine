@@ -174,19 +174,21 @@ fn exit_logged(root: &Logger, code: i32) -> ! {
     std::process::exit(code)
 }
 
+// Its own messages go to standard error with `writeln!`, whose failure is ignored, never with `eprintln!`, which panics
+// when standard error can't be written, as on a full disk, and a panic ends the process with SIGILL (#74).
 fn main() {
     // First, before anything starts a thread: from here on SIGTERM and SIGINT wait for `stop_on`, below.
     let shutdown = match Shutdown::subscribe() {
         Ok(shutdown) => shutdown,
         Err(error) => {
-            eprintln!("cannot take signals: {}", error);
+            let _ = writeln!(std::io::stderr(), "cannot take signals: {}", error);
             std::process::exit(2);
         }
     };
     let settings = match read_settings() {
         Ok(settings) => settings,
         Err(message) => {
-            eprintln!("{}", message);
+            let _ = writeln!(std::io::stderr(), "{}", message);
             std::process::exit(2);
         }
     };
@@ -194,14 +196,14 @@ fn main() {
     let otel = match start_tracing(&settings) {
         Ok(otel) => otel,
         Err(message) => {
-            eprintln!("cannot trace: {}", message);
+            let _ = writeln!(std::io::stderr(), "cannot trace: {}", message);
             std::process::exit(2);
         }
     };
     let root = match build_logger(&settings, otel.as_ref()) {
         Ok(root) => root,
         Err(message) => {
-            eprintln!("cannot log: {}", message);
+            let _ = writeln!(std::io::stderr(), "cannot log: {}", message);
             std::process::exit(2);
         }
     };
@@ -253,13 +255,13 @@ fn main() {
     // Then what waits to be sent: the traces, metrics and log records for the collector, and the logs.
     if let Some(otel) = &otel {
         if !otel.flush(Duration::from_millis(FLUSH_MILLIS)) {
-            eprintln!("some traces or log records didn't reach the collector");
+            let _ = writeln!(std::io::stderr(), "some traces or log records didn't reach the collector");
         }
     }
     // Last, the console and the file, which write from threads of their own: after the collector's appender has had its
     // last record, and with "stopped" among what they hold.
     if !root.flush(Duration::from_millis(FLUSH_MILLIS)) {
-        eprintln!("some log records weren't written");
+        let _ = writeln!(std::io::stderr(), "some log records weren't written");
     }
 }
 

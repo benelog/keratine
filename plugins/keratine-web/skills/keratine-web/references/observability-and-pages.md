@@ -35,7 +35,7 @@ fn main() {
     let root = match build_logger() {
         Ok(root) => root,
         Err(message) => {
-            eprintln!("cannot log: {}", message);
+            let _ = writeln!(std::io::stderr(), "cannot log: {}", message);   // eprintln! panics on a full disk
             std::process::exit(2);
         }
     };

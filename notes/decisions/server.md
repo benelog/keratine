@@ -169,6 +169,13 @@ The traces go after the server, since the requests that finish while it stops ma
 The logs, written from threads of their own by `kera-log`'s `Async` ("Writing logs from a thread of their own (#58)" in `decisions/logging.md`), are flushed after them, since the collector's appender can still log, and they hold the line that says the server stopped.
 With `stop_timeout`'s 5 seconds, the stop takes at most 8, inside the 10 that Cloud Run gives after SIGTERM.
 
+**A standard error that can't be written doesn't change the exit (#74).**
+`eprintln!` panics when its write fails, in Rattle's std as in Rust's, and a panic ends the process with SIGILL, so with standard error on a full disk `example-todo` stopped cleanly and then exited 132, from `eprintln!("some log records weren't written")`, which a supervisor reads as a crash.
+Every message that a server writes to standard error itself, `example-todo`'s own, `keratine-core`'s on a second signal and `kera-otlp`'s about a collector, now goes through `writeln!(std::io::stderr(), …)` with its error ignored, as `kera-log` already wrote its reports and `Console` its records: a message that can't be written has nowhere else to go.
+A logger in their place was rejected: the messages say that the logger or the collector failed, or come before there is one.
+`example-todo:full_disk_test` starts the program with standard error and `--log` on `/dev/full`, whose every write fails with ENOSPC as a full disk's does, sends three requests, which are answered while each log line fails, and checks that SIGTERM ends it with 0; before the change it failed with `exit status 132 on SIGTERM`.
+A full file system of its own, a small `tmpfs`, would need root or a user namespace, which the machine refused (`unshare: write failed /proc/self/uid_map: Operation not permitted`), and `ulimit -f` is a different failure, SIGXFSZ, whose default action ends the process.
+
 **Tests.**
 `keratine-core/src/tests.rs` and `h2_tests.rs` call `stop` in the test's process: a request in hand gets its whole response with `Connection: close` while a new connection is refused and an idle one is closed; a handler past `stop_timeout` is cut, with `cut` at 1; an idle server with a silent client and a half head stops at once; and an HTTP/2 response of 200,000 bytes against the client's first window of 65,535 finishes after GOAWAY once the client gives windows back, and is cut at the deadline if it never does.
 SIGTERM can't go to the test's own process without ending the runner, and Rattle's library can't start a process, so `keratine-core/stop:stop_test` is a shell test that starts `keratine-core/stop:serve` and talks to it over bash's `/dev/tcp`.

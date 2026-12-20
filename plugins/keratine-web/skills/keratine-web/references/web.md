@@ -361,7 +361,8 @@ struct Slow;
 impl RequestObserver for Slow {
     fn finished(&self, request: &Request, outcome: &Outcome<'_>) {
         if outcome.elapsed.as_millis() > 500 {
-            eprintln!("slow: {} {} took {} ms", request.method(), outcome.route.unwrap_or("(no route)"), outcome.elapsed.as_millis());
+            // Not eprintln!, which panics when standard error can't be written, as on a full disk, and a panic ends the server.
+            let _ = writeln!(std::io::stderr(), "slow: {} {} took {} ms", request.method(), outcome.route.unwrap_or("(no route)"), outcome.elapsed.as_millis());
         }
     }
 }

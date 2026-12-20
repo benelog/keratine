@@ -128,21 +128,23 @@ fn run<T, S: Sink>(shared: Arc<Shared<T>>, what: &'static str, encode: Encode<T>
             state.dropped = 0;
             (batch, dropped, state.flush_wanted)
         };
+        // Its messages ignore a standard error that can't be written, as on a full disk, where `eprintln!` would panic
+        // and end the program (#74).
         if dropped > 0 {
-            eprintln!("kera-otlp: dropped {} {}, as {} were already waiting", dropped, what, shared.config.max_queue);
+            let _ = writeln!(std::io::stderr(), "kera-otlp: dropped {} {}, as {} were already waiting", dropped, what, shared.config.max_queue);
         }
         for chunk in batch.chunks(shared.config.max_batch.max(1)) {
             match sink.send(&encode(chunk)) {
                 Ok(()) => {
                     if failing {
-                        eprintln!("kera-otlp: sending {} to {} again", what, sink.describe());
+                        let _ = writeln!(std::io::stderr(), "kera-otlp: sending {} to {} again", what, sink.describe());
                         failing = false;
                     }
                 }
                 Err(message) => {
                     // Said once, not once a batch: a collector that isn't running is common in development.
                     if !failing {
-                        eprintln!("kera-otlp: cannot send {} to {}, dropping them until it answers: {}", what, sink.describe(), message);
+                        let _ = writeln!(std::io::stderr(), "kera-otlp: cannot send {} to {}, dropping them until it answers: {}", what, sink.describe(), message);
                         failing = true;
                     }
                 }

@@ -220,7 +220,8 @@ fn main() {
     let server = app.start(8080).unwrap();
     // Waits for SIGTERM or SIGINT, closes the port, and lets the requests in hand finish within `stop_timeout`.
     let stopped = server.stop_on(shutdown);
-    eprintln!("stopped in {} ms", stopped.took.as_millis());
+    // Not `eprintln!`, which panics, and so ends the process with SIGILL, when standard error is on a full disk.
+    let _ = writeln!(std::io::stderr(), "stopped in {} ms", stopped.took.as_millis());
     // Here a program flushes its traces, as `otel.flush(timeout)`, then its logs, as `log.flush(timeout)`, and returns,
     // which exits 0.
 }

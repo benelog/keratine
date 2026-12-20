@@ -60,14 +60,14 @@ fn send(shared: &Shared) -> bool {
     match sink.send(&body) {
         Ok(()) => {
             if shared.failing.swap(false, Ordering::Relaxed) {
-                eprintln!("kera-otlp: sending metrics to {} again", sink.describe());
+                let _ = writeln!(std::io::stderr(), "kera-otlp: sending metrics to {} again", sink.describe());
             }
             true
         }
         Err(message) => {
             // Said once, not once an interval, as for spans.
             if !shared.failing.swap(true, Ordering::Relaxed) {
-                eprintln!("kera-otlp: cannot send metrics to {}, until it answers: {}", sink.describe(), message);
+                let _ = writeln!(std::io::stderr(), "kera-otlp: cannot send metrics to {}, until it answers: {}", sink.describe(), message);
             }
             false
         }
