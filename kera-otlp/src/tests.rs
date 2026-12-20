@@ -213,12 +213,63 @@ fn posts_to_a_collector() {
         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
         String::from_utf8(request).unwrap()
     });
-    let mut sink = HttpSink::new(Endpoint::base(&format!("http://127.0.0.1:{}", port)).unwrap());
+    let headers = Headers::new().basic_auth("kera", "kerapw").unwrap().add("X-Tenant", "shop").unwrap();
+    let mut sink = HttpSink::new(Endpoint::base(&format!("http://127.0.0.1:{}", port)).unwrap()).headers(headers);
     sink.send("{\"resourceSpans\":[]}").unwrap();
     let request = received.join().unwrap();
     assert!(request.starts_with("POST /v1/traces HTTP/1.1\r\n"));
     assert!(request.contains("Content-Type: application/json\r\n"));
+    assert!(request.contains("\r\nAuthorization: Basic a2VyYTprZXJhcHc=\r\nX-Tenant: shop\r\n\r\n"), "{}", request);
     assert!(request.ends_with("\r\n\r\n{\"resourceSpans\":[]}"));
+}
+
+#[test]
+fn basic_auth_is_base64_of_user_and_password() {
+    // RFC 7617's example.
+    let headers = Headers::new().basic_auth("Aladdin", "open sesame").unwrap();
+    assert_eq!(headers.get("authorization"), Some("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="));
+    assert_eq!(Headers::new().basic_auth("a", "").unwrap().get("Authorization"), Some("Basic YTo="));
+    assert_eq!(Headers::new().basic_auth("ab", "").unwrap().get("Authorization"), Some("Basic YWI6"));
+    assert!(Headers::new().basic_auth("a:b", "c").is_err());
+}
+
+#[test]
+fn reads_otel_exporter_otlp_headers() {
+    let headers = Headers::parse(" Authorization = Basic%20a2VyYTprZXJhcHc= , x-tenant=shop%2Cnorth,, ").unwrap();
+    assert_eq!(headers.len(), 2);
+    assert_eq!(headers.get("Authorization"), Some("Basic a2VyYTprZXJhcHc="));
+    assert_eq!(headers.get("X-Tenant"), Some("shop,north"));
+    // A value may hold an =; only the first one splits.
+    assert_eq!(Headers::parse("api-key=abc==").unwrap().get("api-key"), Some("abc=="));
+    assert!(Headers::parse("").unwrap().is_empty());
+    assert!(Headers::parse("Authorization").is_err());
+    assert!(Headers::parse("a=%zz").is_err());
+    assert!(Headers::parse("a=%4").is_err());
+    assert!(Headers::parse("a=%FF").is_err());
+}
+
+#[test]
+fn a_header_cannot_add_a_line_or_replace_the_framing() {
+    assert!(Headers::new().add("X-Tenant", "shop\r\nX-Admin: yes").is_err());
+    assert!(Headers::parse("X-Tenant=shop%0D%0AX-Admin: yes").is_err());
+    assert!(Headers::new().add("X Tenant", "shop").is_err());
+    assert!(Headers::new().add("X-Tenant:", "shop").is_err());
+    assert!(Headers::new().add("", "shop").is_err());
+    assert!(Headers::new().add("Content-Length", "0").is_err());
+    assert!(Headers::new().add("host", "elsewhere").is_err());
+    assert!(Headers::new().add("X-Tenant", "a\tb").is_ok());
+}
+
+#[test]
+fn a_later_header_replaces_one_of_the_same_name() {
+    let common = Headers::parse("Authorization=Basic%20one,X-Tenant=shop").unwrap();
+    let traces = Headers::parse("authorization=Basic%20two").unwrap();
+    let merged = common.with(&traces);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged.get("Authorization"), Some("Basic two"));
+    assert_eq!(merged.get("X-Tenant"), Some("shop"));
+    // Debug names the headers and never shows a value, which may be a secret.
+    assert_eq!(format!("{:?}", merged), "Headers(X-Tenant, authorization)");
 }
 
 #[test]

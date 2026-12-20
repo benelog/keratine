@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use kera_tls::{TlsConfig, TrustAnchors};
 
+use crate::headers::Headers;
+
 /// Where an exporter's batches go. `HttpSink` is the real one; a test keeps the bodies instead.
 pub trait Sink: Send {
     /// Delivers one export request in OTLP's JSON form, of spans, metrics or log records, or says why it couldn't.
@@ -108,8 +110,10 @@ impl Endpoint {
 /// it leaves no idle connection for the collector to close under it.
 /// Over `https://`, the collector's certificate is checked against the system's bundle (`kera_tls::SYSTEM_BUNDLE`),
 /// or the PEM file that `ca_file` names, and against the endpoint's host.
+/// `headers` adds headers to every request, such as the `Authorization` of a collector that asks for one.
 pub struct HttpSink {
     endpoint: Endpoint,
+    headers: Headers,
     timeout: Duration,
     ca_file: Option<String>,
     /// The certificates to trust, read at the first batch and kept once read.
@@ -118,7 +122,13 @@ pub struct HttpSink {
 
 impl HttpSink {
     pub fn new(endpoint: Endpoint) -> HttpSink {
-        HttpSink { endpoint, timeout: Duration::from_secs(5), ca_file: None, anchors: None }
+        HttpSink { endpoint, headers: Headers::new(), timeout: Duration::from_secs(5), ca_file: None, anchors: None }
+    }
+
+    /// Headers for every request, in place of those given before.
+    pub fn headers(mut self, headers: Headers) -> HttpSink {
+        self.headers = headers;
+        self
     }
 
     /// The PEM file of the certificates that an `https://` collector's chain has to lead to, in place of the
@@ -184,14 +194,15 @@ pub(crate) fn status_code(response: &[u8]) -> Option<u16> {
 }
 
 /// Posts `body` to `endpoint` over `stream`, and reads as far as the status line.
-fn exchange<S: Read + Write>(stream: &mut S, endpoint: &Endpoint, body: &str) -> Result<(), String> {
+fn exchange<S: Read + Write>(stream: &mut S, endpoint: &Endpoint, headers: &Headers, body: &str) -> Result<(), String> {
     let host = if endpoint.host.contains(':') { format!("[{}]", endpoint.host) } else { endpoint.host.clone() };
     let head = format!(
-        "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n",
         endpoint.path,
         host,
         endpoint.port,
-        body.len()
+        body.len(),
+        headers.lines()
     );
     stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
     stream.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
@@ -227,11 +238,11 @@ impl Sink for HttpSink {
         stream.set_read_timeout(Some(self.timeout)).map_err(|e| e.to_string())?;
         stream.set_write_timeout(Some(self.timeout)).map_err(|e| e.to_string())?;
         match anchors {
-            None => exchange(&mut stream, &self.endpoint, body),
+            None => exchange(&mut stream, &self.endpoint, &self.headers, body),
             Some(anchors) => {
                 let config = TlsConfig::new(&self.endpoint.host, anchors);
                 let mut tls = kera_tls::connect(stream, &config).map_err(|e| format!("TLS with {} failed: {}", self.endpoint.host, e))?;
-                let outcome = exchange(&mut tls, &self.endpoint, body);
+                let outcome = exchange(&mut tls, &self.endpoint, &self.headers, body);
                 let _ = tls.close();
                 outcome
             }

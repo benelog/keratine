@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use kera_log::{Appender, Context, Level, Record};
 use kera_otlp::{
-    now_nanos, Endpoint, Exporter, ExporterConfig, HttpSink, IdSource, LogExporter, LogRecord, MetricExporter, Resource, Scope,
+    now_nanos, Endpoint, Exporter, ExporterConfig, Headers, HttpSink, IdSource, LogExporter, LogRecord, MetricExporter, Resource, Scope,
     Severity, Sink, Span, SpanContext, SpanId, SpanKind, Value,
 };
 use keratine::{Outcome, Refused, Request, RequestObserver, Status};
@@ -40,6 +40,14 @@ pub struct OtelConfig {
     pub logs: Option<Endpoint>,
     /// For an `https://` endpoint, the PEM file of the certificates to trust in place of the system's bundle.
     pub ca_file: Option<String>,
+    /// Headers for every request to every endpoint, such as a collector's `Authorization`.
+    pub headers: Headers,
+    /// Headers for the spans' requests alone, in place of any of the same name in `headers`.
+    pub traces_headers: Headers,
+    /// Headers for the metrics' requests alone, in place of any of the same name in `headers`.
+    pub metrics_headers: Headers,
+    /// Headers for the log records' requests alone, in place of any of the same name in `headers`.
+    pub logs_headers: Headers,
     pub exporter: ExporterConfig,
 }
 
@@ -56,6 +64,10 @@ impl OtelConfig {
             metrics_interval: Duration::from_secs(5),
             logs,
             ca_file: None,
+            headers: Headers::new(),
+            traces_headers: Headers::new(),
+            metrics_headers: Headers::new(),
+            logs_headers: Headers::new(),
             exporter: ExporterConfig::default(),
         }
     }
@@ -85,16 +97,16 @@ const VERSION: &str = "0.1.0";
 impl Otel {
     /// Sends to the OTLP/HTTP endpoints in `config`.
     pub fn start(config: OtelConfig) -> Otel {
-        let sink = |endpoint: &Endpoint| -> HttpSink {
-            let sink = HttpSink::new(endpoint.clone());
+        let sink = |endpoint: &Endpoint, own: &Headers| -> HttpSink {
+            let sink = HttpSink::new(endpoint.clone()).headers(config.headers.with(own));
             match &config.ca_file {
                 Some(path) => sink.ca_file(path),
                 None => sink,
             }
         };
-        let metrics = config.metrics.as_ref().map(|endpoint: &Endpoint| (sink(endpoint), config.metrics_interval));
-        let logs = config.logs.as_ref().map(|endpoint: &Endpoint| sink(endpoint));
-        Otel::build(&config.service_name, sink(&config.endpoint), metrics, logs, config.exporter.clone())
+        let metrics = config.metrics.as_ref().map(|endpoint: &Endpoint| (sink(endpoint, &config.metrics_headers), config.metrics_interval));
+        let logs = config.logs.as_ref().map(|endpoint: &Endpoint| sink(endpoint, &config.logs_headers));
+        Otel::build(&config.service_name, sink(&config.endpoint, &config.traces_headers), metrics, logs, config.exporter.clone())
     }
 
     /// Sends spans to any sink, and no metrics or logs, as a test does.
@@ -141,6 +153,8 @@ impl Otel {
     /// `OTEL_METRICS_EXPORTER=none` sends none. Log records go to `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, or to `/v1/logs`
     /// under `OTEL_EXPORTER_OTLP_ENDPOINT`, and `OTEL_LOGS_EXPORTER=none` sends none. For an `https://` endpoint,
     /// `OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE` or `OTEL_EXPORTER_OTLP_CERTIFICATE` names the certificates to trust.
+    /// `OTEL_EXPORTER_OTLP_HEADERS` lists headers for every request, as `Authorization=Basic%20…`, and
+    /// `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `..._METRICS_HEADERS` and `..._LOGS_HEADERS` those of one signal.
     pub fn config_from_env(default_service: &str) -> Result<Option<OtelConfig>, String> {
         let read = |name: &str| -> Option<String> {
             match std::env::var(name) {
@@ -180,6 +194,16 @@ impl Otel {
             config.metrics_interval = Duration::from_millis(millis);
         }
         config.ca_file = read("OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE").or_else(|| read("OTEL_EXPORTER_OTLP_CERTIFICATE"));
+        let headers = |name: &str| -> Result<Headers, String> {
+            match read(name) {
+                Some(text) => Headers::parse(&text).map_err(|e: String| format!("{}: {}", name, e)),
+                None => Ok(Headers::new()),
+            }
+        };
+        config.headers = headers("OTEL_EXPORTER_OTLP_HEADERS")?;
+        config.traces_headers = headers("OTEL_EXPORTER_OTLP_TRACES_HEADERS")?;
+        config.metrics_headers = headers("OTEL_EXPORTER_OTLP_METRICS_HEADERS")?;
+        config.logs_headers = headers("OTEL_EXPORTER_OTLP_LOGS_HEADERS")?;
         Ok(Some(config))
     }
 

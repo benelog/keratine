@@ -126,7 +126,28 @@ let sink = HttpSink::new(Endpoint::base("https://collector.example.com:4318")?)
 An `https://` endpoint is reached over TLS 1.3 with `kera-tls`.
 The collector's chain is checked against the system's bundle, or the PEM file that `ca_file` names, and its certificate against the endpoint's host.
 The certificates are read at the first batch, so a missing bundle is reported by the exporter and doesn't stop the program.
-There is no way to turn the check off, no client certificate, and no extra request header, such as an API key's, so a collector that wants one needs a local collector or a proxy in front.
+There is no way to turn the check off and no client certificate.
+
+## Headers, such as a collector's credentials
+
+`HttpSink::headers` adds headers to every request, for a collector that asks for a user and a password or an API key:
+
+```rust
+use kera_otlp::Headers;
+
+let headers = Headers::new()
+    .basic_auth("me@example.com", &password)?                // Authorization: Basic <base64 of user:password>
+    .add("X-Tenant", "shop")?;                                // replaces a header of the same name, whatever its case
+let sink = HttpSink::new(Endpoint::base("http://localhost:5080/api/default")?).headers(headers);
+
+// What OTEL_EXPORTER_OTLP_HEADERS holds: name=value pairs separated by commas, values percent-decoded.
+let headers = Headers::parse("Authorization=Basic%20bWU6cHc=,X-Tenant=shop")?;
+let merged = common.with(&for_traces);                        // for_traces's headers in place of common's of the same name
+```
+
+- Every method returns `Result<Headers, String>`: a name that is not an RFC 9110 token, a value with a control character (CR and LF among them), a user with a colon, or `Host`, `Content-Type`, `Content-Length`, `Connection` and `Transfer-Encoding`, which the sink writes itself, are refused, so a header can't add a line to the request.
+- A value may be a secret: `Debug` prints the names alone, and no error message quotes a value.
+- `get(name)`, `len()` and `is_empty()` read them back.
 
 `Sink` is a trait with `send(&mut self, body: &str) -> Result<(), String>` and `describe(&self) -> String`.
 A test implements it to keep the bodies, and a program can call one directly with an encoder for a single request, as `kera-otlp/live/main.rs` does:

@@ -297,6 +297,7 @@ Every 5 seconds the metrics go too: the durations of requests and statements as 
 A request with a `traceparent` header joins its caller's trace, and `Otel::traceparent()` gives the header for a call that the handler makes.
 
 An `https://` endpoint is reached over TLS 1.3 with `kera-tls`, trusting the system's bundle, or the PEM file that `OTEL_EXPORTER_OTLP_CERTIFICATE` names.
+A collector that asks for credentials gets them from `OTEL_EXPORTER_OTLP_HEADERS`, as `Authorization=Basic%20…`, and a program that sets them itself gives `OtelConfig::headers` a `kera_otlp::Headers`, such as `Headers::new().basic_auth(user, password)?`.
 
 An `Otel` is also an appender and a context for the logger, so records go to `/v1/logs` with the trace and span of the request they were made in, and a file's pattern can print `%X{trace_id}`:
 
@@ -310,12 +311,33 @@ let log = Logger::builder()
 
 A 5xx's record carries `exception.type` and `exception.message`; `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` moves the records elsewhere, and `OTEL_LOGS_EXPORTER=none` keeps them home.
 
-To see them on a developer's machine, run [Spider Sense](https://spider-sense.benelog.net) standalone, which is a collector and a UI in one jar, and point the example at it:
+### Trying it on a developer's machine
+
+What an application sends is tested with [Spider Sense](https://spider-sense.benelog.net) standalone, which is a collector and a UI in one jar, and which also names an N+1 query and a pool that is exhausted:
 
 ```sh
 java -jar spider-sense.jar                                  # UI and OTLP/HTTP on http://localhost:4000
 bazel run //example-todo:todo -- --otel http://localhost:4000
 ```
+
+Any viewer that takes OTLP/HTTP in JSON works too, and two others that install as one program took the example's traces, metrics and logs on 20 December 2026:
+
+```sh
+# otel-desktop-viewer: one Go program, with its UI on http://localhost:8000
+go install github.com/CtrlSpice/otel-desktop-viewer@latest
+otel-desktop-viewer
+bazel run //example-todo:todo -- --otel http://localhost:4318
+
+# OpenObserve: one binary or one container, with its UI on http://localhost:5080, which asks for a user and a password
+docker run -p 127.0.0.1:5080:5080 -e ZO_ROOT_USER_EMAIL=me@example.com -e 'ZO_ROOT_USER_PASSWORD=Secret123!' \
+    public.ecr.aws/zinclabs/openobserve:latest
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:5080/api/default \
+OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic%20$(printf '%s' 'me@example.com:Secret123!' | base64 -w0)" \
+    bazel run //example-todo:todo
+```
+
+[otel-desktop-viewer](https://github.com/CtrlSpice/otel-desktop-viewer) keeps what it is sent in DuckDB for the session, and [OpenObserve](https://github.com/openobserve/openobserve) is a whole observability platform that also runs alone.
+Jaeger's all-in-one image takes the traces alone and answers 404 to the metrics and logs, which `OTEL_METRICS_EXPORTER=none` and `OTEL_LOGS_EXPORTER=none` keep home.
 
 ## Logging
 

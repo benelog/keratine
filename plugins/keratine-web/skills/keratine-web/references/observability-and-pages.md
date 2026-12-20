@@ -120,7 +120,7 @@ if let Some(otel) = &otel {
 
   So tracing starts before the logger is built.
 - **Joining traces.** A request with a `traceparent` header joins its caller's trace. `Otel::traceparent()` gives the header for a call that the handler makes to another service, and is `None` outside a request.
-- **The environment.** `from_env` reads OpenTelemetry's own variables: `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `..._METRICS_ENDPOINT`, `..._LOGS_ENDPOINT`), `OTEL_SERVICE_NAME`, `OTEL_SDK_DISABLED=true`, `OTEL_METRICS_EXPORTER=none`, `OTEL_LOGS_EXPORTER=none`, `OTEL_METRIC_EXPORT_INTERVAL`, and `OTEL_EXPORTER_OTLP_CERTIFICATE` for the PEM file to trust at an `https://` endpoint.
+- **The environment.** `from_env` reads OpenTelemetry's own variables: `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `..._METRICS_ENDPOINT`, `..._LOGS_ENDPOINT`), `OTEL_SERVICE_NAME`, `OTEL_SDK_DISABLED=true`, `OTEL_METRICS_EXPORTER=none`, `OTEL_LOGS_EXPORTER=none`, `OTEL_METRIC_EXPORT_INTERVAL`, `OTEL_EXPORTER_OTLP_CERTIFICATE` for the PEM file to trust at an `https://` endpoint, and `OTEL_EXPORTER_OTLP_HEADERS` (or `..._TRACES_HEADERS`, `..._METRICS_HEADERS`, `..._LOGS_HEADERS`) for headers such as `Authorization=Basic%20<base64 of user:password>`.
 - **A URL from the program's own configuration** takes the place of the environment:
 
   ```rust
@@ -131,6 +131,15 @@ if let Some(otel) = &otel {
   ```
 
   Write the port: a URL without one means 80 or 443, not 4318.
+- **A collector that asks for credentials**, such as OpenObserve, gets headers: `OtelConfig::headers` goes to every endpoint, and `traces_headers`, `metrics_headers` and `logs_headers` to one, in place of a header of the same name.
+
+  ```rust
+  use kera_otlp::Headers;                                   // not keratine::Headers, which is a request's
+
+  let mut config = OtelConfig::new("todo", Endpoint::base("http://localhost:5080/api/default")?);
+  config.headers = Headers::new().basic_auth(&user, &password)?;   // Authorization: Basic ...
+  let otel = Otel::start(config);
+  ```
 - **The protocol is OTLP/HTTP in JSON.** A collector that takes only gRPC or protobuf needs its HTTP receiver turned on.
 - **Exporting never blocks a request.** Spans leave on a thread of their own in batches, and are dropped and counted past 4,096 waiting. A collector that is down is said once on standard error.
 - **A program that ends** calls `otel.flush(Duration::from_secs(5))` first; a server never needs to.
@@ -144,6 +153,19 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4000 bazel run //:app
 ```
 
 It names an N+1 (one statement run many times in a request) and a pool that is exhausted.
+
+Any viewer that takes OTLP/HTTP in JSON works too:
+
+```sh
+otel-desktop-viewer                                                # go install github.com/CtrlSpice/otel-desktop-viewer@latest; UI on :8000
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 bazel run //:app
+
+# OpenObserve, which asks for a user and a password
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:5080/api/default \
+OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic%20$(printf '%s' 'me@example.com:Secret123!' | base64 -w0)" bazel run //:app
+```
+
+Jaeger's all-in-one takes traces alone and answers 404 to metrics and logs; set `OTEL_METRICS_EXPORTER=none` and `OTEL_LOGS_EXPORTER=none` for it.
 
 The observer rule that makes this work: Keratine serves a request on one thread from its first byte to its last, and `Otel` keeps the request's span in a thread-local.
 A handler that hands work to a thread of its own runs its statements outside the request's span.

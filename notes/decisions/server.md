@@ -109,9 +109,16 @@ Each offers an observer trait instead, `RequestObserver` with `App::observe` and
   An `https://` endpoint goes through `kera-tls`, with the chain checked against the system's bundle, or the PEM file that `OTEL_EXPORTER_OTLP_CERTIFICATE` names, and the certificate against the endpoint's host, as the MySQL driver checks its server.
   The certificates are read at the first batch, not at startup, so a missing bundle is said by the exporter once, as a collector that is down is, and doesn't stop the application.
   `bazel run //kera-otlp:live_check -- URL [CA_FILE]` posts one span; on 20 December 2026 it was taken by a local TLS 1.3 server with a private P-256 CA, by host name and by IP address, and refused with the system's bundle alone.
+- **A collector that asks for credentials gets headers.**
+  `kera_otlp::Headers` goes on every request that an `HttpSink` makes, with `Headers::basic_auth` for RFC 7617's `Authorization: Basic`, and `Otel::from_env` reads `OTEL_EXPORTER_OTLP_HEADERS` and each signal's own `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `..._METRICS_HEADERS` and `..._LOGS_HEADERS`, whose headers go in place of the common ones of the same name, as the specification says.
+  A name has to be a token and a value can't hold a control character, so a header from configuration can't add a line to the request, and the five headers that the sink writes itself are refused.
+  The values are often secrets, so `Debug` prints the names alone and no error message quotes a value; they are not wiped, since the environment that they came from keeps them anyway.
+  Before this, a collector that wanted a key needed a local collector or a proxy in front, which a viewer on a developer's machine, such as OpenObserve, shouldn't.
 
 Checked on 20 December 2026 against Spider Sense 0.1.0 standalone, which reads OTLP/JSON: `example-todo --otel http://localhost:4000` showed each route as an endpoint, each statement with the routes that ran it, a caller's `traceparent` joined, and a request's queries as children of its span.
 A scratch program that ran one `SELECT` 20 times a request was named by `findings` as an N+1, with its traces.
+Checked on 20 December 2026 against two viewers that install as one program: otel-desktop-viewer 0.10.1 on `http://localhost:4318` kept the example's traces, metrics and logs, and OpenObserve's latest image, with `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:5080/api/default` and `OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic%20…`, kept all three as well, where it answered 401 without the header.
+Jaeger's all-in-one image took the traces and answered 404 at `/v1/metrics` and `/v1/logs`.
 
 - **Metrics are what spans don't show.**
   A pool that is full shows as requests that wait with no slow statement, so `Database::observed` shows the observer the pool, through a `PoolView` that holds no connection, and `keratine-otel` sends `db.client.connection.count` by state, `.max` and `.pending_requests`, as OpenTelemetry's conventions name them.

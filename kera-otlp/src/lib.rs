@@ -14,6 +14,10 @@
 //! already writes it.
 //! Ids travel as hex, as the OTLP specification says.
 //!
+//! A collector that asks for credentials gets them from `Headers`, which `HttpSink::headers` adds to every request:
+//! `Headers::new().basic_auth(user, password)?` for Basic authentication, or `Headers::parse` of what
+//! `OTEL_EXPORTER_OTLP_HEADERS` holds.
+//!
 //! A `LogExporter` sends log records the same way, each with its logger's name as its scope and, if it happened
 //! during a request, the trace and span ids.
 //!
@@ -25,6 +29,7 @@
 mod batcher;
 mod encode;
 mod exporter;
+mod headers;
 mod id;
 mod log;
 mod metric;
@@ -35,6 +40,7 @@ mod span;
 pub use encode::encode_traces;
 pub use batcher::ExporterConfig;
 pub use exporter::{Exporter, LogExporter};
+pub use headers::Headers;
 pub use id::{now_nanos, IdSource, SpanContext, SpanId, TraceId};
 pub use log::{encode_logs, LogRecord, Severity};
 pub use metric::{encode_metrics, Histogram, HistogramPoint, Metric, MetricData, Number, NumberPoint, DURATION_BOUNDS};
