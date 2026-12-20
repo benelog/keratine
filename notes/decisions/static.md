@@ -11,7 +11,7 @@ Keratine takes that step, settled on the points below.
 
 - **Two crates: the rule in `kera-embed`, the handler in `keratine-static`.**
   Building files into a program is general, so the rule, the tool that it runs and the two types that the generated crate returns, `Files` and `Embedded`, are a `kera-*` crate that a program with no web tier can take.
-  The handler takes core's `Request` and `Response`, so it is a `keratine-*` crate, as `keratine-gzip` is (`server.md`, "Compression where no proxy compresses: `keratine-gzip` (#53)"), and for the same reasons: a program behind a proxy that serves its files builds and proves none of it, and core gains no dependency.
+  The handler takes core's `Request` and `Response`, so it is a `keratine-*` crate, as `keratine-gzip` is (`gzip.md`, "Compression where no proxy compresses: `keratine-gzip` (#53)"), and for the same reasons: a program behind a proxy that serves its files builds and proves none of it, and core gains no dependency.
   `app.files("/static/*", files)` on core's `App` was rejected for that dependency; `files.serve(req)` in a route that the application registers costs one line more and shows the route like every other.
 - **A macro over a glob, not a list of labels.**
   `embedded_files(name, srcs, strip_prefix)` takes files of its own package, usually `glob(["static/**"])`, and a file's path is its path in the package with `strip_prefix` taken off.

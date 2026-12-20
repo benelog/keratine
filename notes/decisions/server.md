@@ -1,4 +1,4 @@
-# Decisions: the server, its observers and logging
+# Decisions: the server
 
 One part of the decisions; `notes/decisions.md` lists the others.
 
@@ -113,7 +113,7 @@ It is watched only while the server stops; one that comes during the flush after
 **After the server: the traces, then the logs, then exit.**
 `example-todo` stops the server, logs that it stopped, flushes `keratine-otel` with `Otel::flush` and a second, which waits up to that for the spans and again for the log records, then its console and its file with `Logger::flush` and a second, and returns, which exits 0.
 The traces go after the server, since the requests that finish while it stops make spans and records too.
-The logs, written from threads of their own by `kera-log`'s `Async` ("Writing logs from a thread of their own (#58)"), are flushed after them, since the collector's appender can still log, and they hold the line that says the server stopped.
+The logs, written from threads of their own by `kera-log`'s `Async` ("Writing logs from a thread of their own (#58)" in `decisions/logging.md`), are flushed after them, since the collector's appender can still log, and they hold the line that says the server stopped.
 With `stop_timeout`'s 5 seconds, the stop takes at most 8, inside the 10 that Cloud Run gives after SIGTERM.
 
 **Tests.**
@@ -124,128 +124,6 @@ The listeners left open, planted in the poller, failed it at "a new connection w
 
 Checked by hand on 20 December 2026, with Rattle at 3237c1496: `example-todo` started with `bazel run` exited 0 between 27 and 48 ms after `kill -TERM` when idle; a POST whose body was half sent at the signal got its whole 201 with `Connection: close` once the rest came, while a new connection was refused, and the program exited 0 at 365 ms; and an idle HTTPS connection got close_notify, which `openssl s_client -msg` printed.
 With Docker 29.10.1 and the binary mounted into `ubuntu:24.04`, as in `decisions/client.md` ("Names on Cloud Run's first generation (#49)"), `docker stop` took 231 ms under runc, where the program is PID 1, and 246 ms under runsc release-20261214.0, and the container's exit code was 0 under both, where #49 saw 137 and 143.
-
-## Observers, and OpenTelemetry in a crate of its own
-
-A developer who writes a handler wants to see what it did: how long each request took, which SQL it ran, and how often, so that an N+1 is found before it ships.
-OpenTelemetry is the common form for that, and a viewer such as Spider Sense, a collector and UI in one jar, already reads it.
-
-A JVM gets traces from an agent that rewrites bytecode as classes load, so the application changes nothing.
-Rattle has no such moment: a program is compiled and proved ahead of time, and Keratine looks nothing up by name at run time.
-So a Keratine application is traced only where it hands something a tracer, and that is two calls in `main`.
-
-`keratine-core` and `keratine-db` know nothing of OpenTelemetry.
-Each offers an observer trait instead, `RequestObserver` with `App::observe` and `StatementObserver` with `Database::observed`, which costs an empty `Vec` or a `None` when nothing observes.
-`keratine-otel` is the one crate that knows both tiers, and it implements both traits on one `Otel`, so neither tier depends on the other, as before.
-`kera-otlp` has what isn't Keratine's: ids, W3C trace context, spans, the OTLP JSON encoding and the exporter, over std and `kera-json` alone.
-
-- **The router names the route.**
-  A span is named after the route's pattern, such as `GET /api/todos/{id}`, since a name per path would make a viewer group every id apart; so `Router::find` now returns the pattern with the handler.
-  A request that no route took, a 404 or a `before` filter's answer, is named after its method alone, as the conventions say.
-- **The current span lives in a thread-local.**
-  The server serves a request on one thread from its first byte to its last, so the request's span is in a thread-local from `started` to `finished`, and a statement's observer reads it there for its parent.
-  Passing it through `Request` was rejected, since `Database` is called from code that holds no request, as a repository is.
-  `RequestObserver`'s documentation states the thread rule, since a server that one day serves requests on readiness I/O would break it.
-- **Statements are observed in the pool.**
-  `PooledConnection` times every call that reaches the driver, in one method, so a transaction's `BEGIN`, `COMMIT` and savepoints are spans too, of `StatementKind::Transaction`.
-  Wrapping a driver's `Connection` was rejected, as it would need every driver's options type to name the wrapper; a driver now only says what it connects to, in `Connect::target`.
-  The SQL goes into `db.query.text` with its `?` or `:name` placeholders; the parameters never leave the process.
-- **The exporter never blocks a request.**
-  A span goes into a bounded queue, and a thread of its own sends batches every half second, or at 512 spans, over a new connection each.
-  Past 4,096 waiting spans it drops them and counts them, and a collector that isn't running is said once on standard error, not once a batch.
-- **JSON, not protobuf.**
-  OTLP/HTTP takes either, `kera-json` already writes JSON, and a protobuf encoder would be a new crate for no gain on a developer's machine.
-  Ids are hex, as OTLP's JSON form says, and 64-bit numbers are strings, as protobuf's JSON mapping says.
-- **Ids come from SplitMix64.**
-  A trace id names a trace and guards nothing, so it needs to be unlikely to collide, not unpredictable; one seed from `/dev/urandom` and an atomic counter make ids without a system call or a lock.
-- **A refused request is observed too.**
-  A request that the server answers before it is whole, a 400, 408, 413, 431 or 501, never reaches `App::handle`, so the server tells the observers itself, through `RequestObserver::refused`, before it sends the error.
-  It carries the method and target when the head was read, and `keratine-otel` makes it a server span of its own trace, named `HTTP` with the method `_OTHER` when the head couldn't be read.
-  A connection that closes between requests, or idles out, is not a request and is not reported.
-- **Sampling follows the caller.**
-  A request whose `traceparent` says unsampled sends nothing, and every other request is traced, which is right for development; a ratio sampler can come when a production deployment needs one.
-- **Configuration is OpenTelemetry's.**
-  `Otel::from_env` reads `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_SERVICE_NAME` and `OTEL_SDK_DISABLED`, and gives `None` without an endpoint, so an application that is not asked to trace doesn't.
-- **A remote collector is reached over TLS 1.3.**
-  An `https://` endpoint goes through `kera-tls`, with the chain checked against the system's bundle, or the PEM file that `OTEL_EXPORTER_OTLP_CERTIFICATE` names, and the certificate against the endpoint's host, as the MySQL driver checks its server.
-  The certificates are read at the first batch, not at startup, so a missing bundle is said by the exporter once, as a collector that is down is, and doesn't stop the application.
-  `bazel run //kera-otlp:live_check -- URL [CA_FILE]` posts one span; on 20 December 2026 it was taken by a local TLS 1.3 server with a private P-256 CA, by host name and by IP address, and refused with the system's bundle alone.
-- **A collector that asks for credentials gets headers.**
-  `kera_otlp::Headers` goes on every request that an `HttpSink` makes, with `Headers::basic_auth` for RFC 7617's `Authorization: Basic`, and `Otel::from_env` reads `OTEL_EXPORTER_OTLP_HEADERS` and each signal's own `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `..._METRICS_HEADERS` and `..._LOGS_HEADERS`, whose headers go in place of the common ones of the same name, as the specification says.
-  A name has to be a token and a value can't hold a control character, so a header from configuration can't add a line to the request, and the five headers that the sink writes itself are refused.
-  The values are often secrets, so `Debug` prints the names alone and no error message quotes a value; they are not wiped, since the environment that they came from keeps them anyway.
-  Before this, a collector that wanted a key needed a local collector or a proxy in front, which a viewer on a developer's machine, such as OpenObserve, shouldn't.
-
-Checked on 20 December 2026 against Spider Sense 0.1.0 standalone, which reads OTLP/JSON: `example-todo --otel http://localhost:4000` showed each route as an endpoint, each statement with the routes that ran it, a caller's `traceparent` joined, and a request's queries as children of its span.
-A scratch program that ran one `SELECT` 20 times a request was named by `findings` as an N+1, with its traces.
-Checked on 20 December 2026 against two viewers that install as one program: otel-desktop-viewer 0.10.1 on `http://localhost:4318` kept the example's traces, metrics and logs, and OpenObserve's latest image, with `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:5080/api/default` and `OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic%20…`, kept all three as well, where it answered 401 without the header.
-Jaeger's all-in-one image took the traces and answered 404 at `/v1/metrics` and `/v1/logs`.
-
-- **Metrics are what spans don't show.**
-  A pool that is full shows as requests that wait with no slow statement, so `Database::observed` shows the observer the pool, through a `PoolView` that holds no connection, and `keratine-otel` sends `db.client.connection.count` by state, `.max` and `.pending_requests`, as OpenTelemetry's conventions name them.
-  Beside them go `http.server.request.duration` and `db.client.operation.duration`, histograms with the conventions' bounds, so that a viewer that keeps no spans still has latency.
-  Sums and histograms are cumulative from the start of the process, so a batch that is lost loses no count, and they go every 5 seconds from a thread of their own to `/v1/metrics` beside `/v1/traces`, or where `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` says.
-  On 20 December 2026, six requests at once over a pool of two, with Spider Sense standalone reading, were named by `findings` as `pool-exhausted`, with 2 of 2 connections used and 4 callers waiting.
-
-- **Logs go beside traces.**
-  An `Otel` is a `kera_log::Appender`, which sends each record to `/v1/logs` as an OTLP log record, and a `kera_log::Context`, which adds `trace_id` and `span_id` to a record made while a request is served, so a file's pattern prints them with `%X{trace_id}` (#20).
-  A record carries the trace and span of the request on its thread, from the thread-local that the spans use, as its own `traceId` and `spanId`, not as attributes.
-  Records are grouped into one instrumentation scope per logger name, since Spider Sense reads the scope as the logger, and the logger's thread goes as `thread.name`.
-  A 5xx's record carries `exception.type` and `exception.message`, through `Logger::log_with`; Rattle has no stack walking, so there is no `exception.stacktrace`.
-  The endpoint is `/v1/logs` beside `/v1/traces`, or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, and `OTEL_LOGS_EXPORTER=none` sends none; the console and the file still get every record.
-- **A request's own line is in its trace.**
-  `log_requests` writes the line before the observers hear that the request ended, so the thread-local still holds its span, and a file's line and the collector's record both carry its trace id.
-  On 20 December 2026, `example-todo --otel http://localhost:4000` against Spider Sense 1.0.0 standalone, with its table renamed under it to force a 500, showed the 5xx's record under `keratine.app` with the trace and span of the request, `exception.type` and `exception.message`, and its request line under `keratine.requests` in the same trace; the trace's page listed the record beside its two spans, and standard error printed the same message as before.
-- **One batcher for spans and records.**
-  `Exporter` and `LogExporter` are the same queue and thread over a different encoder, so both drop past `max_queue` rather than block the thread that made them.
-  Their own failures go to standard error with `eprintln!`, never to a logger, so that a collector that is down can't feed its failure back into the logs it fails to take.
-
-## Compression where no proxy compresses: `keratine-gzip` (#53)
-
-The server sends a body as the handler made it, and behind nginx or Caddy the proxy compresses.
-Cloud Run's front end terminates TLS and doesn't compress what a container answers, so there an application compresses or sends everything in full.
-[til](https://github.com/benelog/til/blob/64c580b/src/compress.rs), which runs there, wrote a filter of 60 lines over `after`, and `keratine-gzip` is that filter, moved with its tests, and settled on the points below.
-
-- **A crate of its own, beside keratine-core.**
-  Decided on 20 December 2026.
-  Core already takes `kera-json` and `kera-log`, and could have taken `kera-gzip` and offered `app.compress()`, as it offers `app.log_requests()`.
-  A crate of its own was taken, as `keratine-otel` is one, so that a program behind a proxy builds and proves none of it, and core takes only what the web tier itself needs; the cost is one more label.
-  The filter needs nothing of core's but `after`, `Request` and `Response`, so core has no hook to add for it.
-- **The name says what it is tied to.**
-  It takes core's `Request` and `Response`, so it is a `keratine-*` crate and not a `kera-*` one, and it writes one coding, gzip, as `keratine-otel` names OpenTelemetry and `keratine-sqlite` names SQLite.
-  `keratine-compress` was rejected, since it would promise codings that it doesn't have; brotli or zstd would be a crate beside it, tied to its own coder.
-- **One call, and it is a filter.**
-  `app.after(keratine_gzip::filter)` turns it on.
-  `after` filters run in the order they were added, so it goes last, after those that set headers or change a body; `example-todo` adds it in `main`, after `routes::build`.
-  A function that adds the filter for the application, as `keratine_gzip::enable(&mut app)`, was rejected, since it would hide the filter's place in that order, which decides what it sees.
-- **What is compressed is til's rule, with one more test.**
-  The request's `Accept-Encoding` takes gzip, the response has no `Content-Encoding`, its status allows a body (not 1xx, 204 or 304) and is not 206, its body has at least 512 bytes, and its type is text, JSON, JavaScript, XML, a web manifest, XHTML or SVG.
-  Added here: the gzip has to be smaller than the body, or the body goes as it is, so a body that doesn't shrink costs one compression and no bytes.
-- **`Accept-Encoding` is read as RFC 9110 (12.5.3) writes it.**
-  Every field of the name is one list, a weight of 0 with up to three zeros after the point refuses gzip, `x-gzip` counts as `gzip` (8.4.1.3), and `*` covers gzip when gzip isn't named.
-  til read only the first field and knew neither `x-gzip` nor `*`; a weight that isn't a number counts as accepting, as it did in til.
-- **Every response says `Vary: Accept-Encoding`.**
-  It is added, not set, since a page may vary by `Cookie` too, and left out only when a `Vary` already names `Accept-Encoding` or `*`.
-  A response that isn't compressed says it too, since the same URL may be compressed another time, and a cache must not hand gzip to a client that didn't ask for it.
-- **Nothing is compressed twice.**
-  A response with `Content-Encoding` is left alone, and a proxy in front follows the same rule, so one behind a proxy that compresses sends gzip that the proxy passes on.
-  A handler that compresses ahead, such as one that serves static files compressed once at startup, sets `Content-Encoding` itself; `accepts_gzip`, `compressible` and `MIN_SIZE` are public for it.
-- **A HEAD is compressed as its GET would be.**
-  RFC 9110 (9.3.2) says that a server SHOULD send the same header fields for a HEAD as for a GET, and MAY leave out those whose value is known only while making the content.
-  Core answers a HEAD with the GET route, whose body the server leaves out, so the filter compresses that body, and `Content-Length` and `Content-Encoding` are those of the GET: a client that sizes a download by its HEAD gets the size that the GET sends.
-  Leaving a HEAD alone was rejected: it would save one compression, on a request that is rare and whose route has already made the whole body, and would give the fields of another representation than the GET's.
-- **A range is of the bytes sent.**
-  Core doesn't answer `Range`: it sends a 200 with the whole body, which RFC 9110 (14.2) allows a server to do, so a `Range` request gets the whole compressed body.
-  A handler that answers a 206 itself sends a range of a representation that it chose, so the filter leaves a 206, and any response with `Content-Range`, alone; compressing a range would give bytes that are a range of nothing.
-  Ranges over a compressed file, if static files (#52) answer them, are ranges of the gzip bytes, which that handler compresses itself and marks with `Content-Encoding`.
-- **A strong `ETag` becomes weak when the body is compressed.**
-  A strong validator names one representation's bytes (RFC 9110, 8.8.1), and the gzip is other bytes of the same content, so `"x"` goes out as `W/"x"`, as nginx does.
-  `If-None-Match` compares weakly (13.1.2), so a client that holds either form still gets a 304 from a handler that compares as the RFC says; a 304 has no body and keeps its `ETag` as the handler wrote it.
-  Apache's way, a suffix such as `"x-gzip"`, was rejected, since every `If-None-Match` then needs the suffix taken off before it can match, and a server that forgets gets no 304s.
-- **No settings.**
-  The size and the types are constants, as in til, and the level is `kera-gzip`'s one; a setting can come when an application needs one.
-
-What it costs is in `notes/load.md` ("gzip filter: keratine-gzip"): about 0.25 ms of CPU time for `example-todo`'s page with three todos, and 2.3 ms for its page with a thousand, 155,803 bytes that go out as 5,245.
 
 ## HTTPS: TLS from a crate beside the server (#39)
 
@@ -295,68 +173,3 @@ Left out, as the issue asked: reloading a certificate without a restart, several
 Tests: `keratine-tls/src/tests.rs` serves the same app in cleartext and over TLS on the loopback with a certificate made by OpenSSL, and checks `keratine-client` over HTTP/1.1 and over HTTP/2 chosen by ALPN with four requests at once on one connection, bodies of 300,000 bytes both ways, `kera-tls`'s client offering no protocol, `http/1.1` alone, and both against `Tls::http2(false)`, close_notify after `Connection: close` and after the client's own, four clients that stall in the handshake against two workers while another is served, cleartext sent to the TLS port, clients that close halfway through a ClientHello and through a request, and a wrong chain, key or path.
 A missing close_notify, planted in `Link::close`, failed four of them.
 `example-todo`'s `serves_the_api_over_https_to_keratine_client` creates and lists todos over HTTPS through `keratine-client`, and every cleartext test of `keratine-core` passes unchanged.
-
-## Logging: `kera-log`, a logger passed as a value
-
-Keratine and its applications wrote with `eprintln!`: no level, no logger name, no file and no rotation.
-`kera-log` is the logging crate, std alone, with what Logback gives a JVM application as the bar.
-
-- **A logger is a value, not a global.**
-  The application builds it in `main` and passes it on, as it does a `Database`, and `App::logger` takes it for Keratine's own messages.
-  Three shapes were weighed on 20 December 2026 (#20): a value, macros over a global logger installed once, as Rust's `log` crate does, and Keratine's own messages alone.
-  A global was rejected because AGENTS.md wants no global state and no lookup at run time, and because a test that wants a logger of its own would share one with every other test in the process; a value costs a parameter, and a test builds one with an appender that keeps its lines.
-- **Levels are read once per named logger.**
-  `log.named("todo.repository")` takes the level of the longest name that is the logger's own or an ancestor's, as Logback's `<logger name=...>` does, so `enabled` is one comparison and a record that is off is never formatted: the macros check it before `format!`.
-  Levels are fixed when the logger is built; changing them at run time, as Logback's JMX does, is not offered, since it would need a lock or an atomic per logger for a feature that a development server rarely needs.
-  The spec string, such as `info,todo.repository=debug`, is RUST_LOG's form; the application decides where it comes from, and `example-todo` reads `TODO_LOG`.
-- **Appenders are the root's.**
-  Every logger writes to every appender of the logger it was named from; Logback's per-logger appenders and additivity were left out, as a small application has one console and one file.
-- **A failing appender never panics.**
-  A panic aborts the process, so an appender returns its failure, and the logger says it once on standard error, drops records while it lasts, and says when the appender works again.
-  `RollingFile` closes its file after a failure and opens it again at the next record, so a directory made again or a disk with room works again; a file deleted while open is still written, unseen, as Logback's is, until the next roll.
-- **Rolling is by size, by day, or both, in UTC.**
-  Days are UTC, computed from the records' own times by `kera-time`, which `keratine-core`'s `Date` header uses too, and which has no zone database (`decisions/time.md`, "Zones: fixed offsets now, the zone database later (#54)").
-  An archive is named by the day its records began and an index within that day, as `todo.2026-12-20.0.log`, and the next index is read from the directory, so archives of an earlier run are counted and, with `keep` or `keep_days`, deleted with the rest.
-  A file left by an earlier run counts as begun on the day it was last changed, so a daily file rolls at the first record of a later day even across a restart.
-  Rolling happens on the thread that writes, under the appender's lock, and compressed archives are out of scope; `Async` moves the writing to a thread of its own ("Writing logs from a thread of their own (#58)").
-- **Patterns are Logback's, parsed once.**
-  `Pattern::parse` refuses an unknown conversion word, so a typo shows at startup and not as a blank column.
-  `%d` takes Logback's letters (`yyyy`, `MM`, `dd`, `HH`, `mm`, `ss`, `SSS`, quoted text and `X` for the zone, always `Z`), and `%logger{n}` shortens names as Logback does.
-- **The console's default prints what Keratine printed before.**
-  `Logger::console` writes `%msg%n`, and Keratine's messages keep their text, `keratine:` included, so an application that sets no logger sees the same lines; a file pattern with `%logger` shows the name beside it.
-- **The server names its threads.**
-  `keratine-poller` and `keratine-worker-N`, through the dialect's `thread::Builder`, so `%thread` tells them apart; a thread with no name prints as `thread-N` from its id.
-  If Linux refuses one of them, the threads already started are stopped and `start` returns the error, where `thread::spawn` would have panicked.
-- **No appender keeps records in memory.**
-  One would grow without bound in a server, so the crates' tests each define their own, and only `Console`, `RollingFile` and `Async`, whose queue is bounded, are public.
-- **Context fields are a trait.**
-  A `Context` adds key-values to every record, which `%X{key}` prints; `keratine-otel`'s `Otel` is one, adding the trace and span ids that it keeps in a thread-local (#20).
-- **A call can add attributes to its own record.**
-  `Logger::log_with(level, message, &[("exception.type", "HttpError")])` gives an appender key-values for that record alone, which patterns don't print and OpenTelemetry's appender sends as attributes.
-  They are `&str` pairs, not typed values, as a record is plain text everywhere else in `kera-log`.
-
-## Writing logs from a thread of their own (#58)
-
-With `log_requests`, each request wrote its line to the console and the file on the worker that answered it, under the file's lock and with two `write` calls, and on 20 December 2026 that cost about a quarter of the O3 `example-todo`'s throughput (`notes/load.md`, "Request logging from a thread of its own (#58)").
-`Async::new(appender)` wraps any appender, as Logback's `AsyncAppender` does and as Jetty's `AsyncRequestLogWriter` does for its request log, and `example-todo` wraps its console and its file.
-
-- **The worker copies the record, and the writer lays it out.**
-  The issue proposed formatting on the worker, so that the time, the thread and the trace id are read where they are true; they are, since the logger reads them and the record's copy holds them, so only the pattern runs on the writer, which takes that cost off the worker too.
-  A copy, not a line, is what lets `Async` wrap any appender, whose input is a `Record`.
-  An appender that reads the thread it runs on would read the writer's: `keratine-otel`'s `Otel` reads the request's trace from a thread-local, and it already only queues, so it is not wrapped.
-- **The queue is bounded, and a full one drops records below `WARN`.**
-  `WhenFull::DropBelow(Level::Warn)` is the default: a request line that finds 8,192 records waiting is dropped and counted, and a warning or an error waits for room.
-  A request log that waits ties the server's rate to the disk or the terminal, the cost that `Async` is there to remove; one that drops loses lines, but a request line is one of many, and the count is said on standard error at most once a second.
-  A warning or an error is rare and is what explains a failure, so losing it costs more than the wait, which lasts until the writer takes the queue.
-  Logback's `AsyncAppender` chose the same by default, though from 80% full (`discardingThreshold`), and its `neverBlock` drops all; Jetty's writer drops and warns; Log4j 2's async loggers wait by default.
-  `WhenFull::Wait` and `WhenFull::Drop` give the other two, and `capacity` the size; 8,192 is about a tenth of a second of the measured rate, and a few megabytes of copies.
-- **The writer takes the whole queue at once.**
-  It swaps the queue for an empty one under the lock and hands the records to `Appender::append_all`, which `Console` makes one `write` and `RollingFile` one `write` between rolls, under one taking of its lock.
-  The thread that logs holds the lock for a push, and wakes the writer only when the queue was empty, since the writer sleeps on nothing else.
-- **Flushing is the program's to call.**
-  `Logger::flush(timeout)` waits until each appender has written what it was given, and says whether all was; a program calls it after its server has stopped and before it exits, since `std::process::exit` runs no destructor, and `example-todo` calls it last in its stop ("Stopping on a signal, within a deadline (#56)") and before each exit that follows an error.
-  Dropping an `Async`, with the last clone of its logger, writes what is queued and joins the thread.
-  A record still queued when the process dies, as a panic aborts it, is lost, which a synchronous appender would have written.
-- **Rejected.**
-  One `Async` over both appenders, to copy and queue each record once, was tried as a scratch build and gained nothing that the machine's noise didn't hide, so an `Async` wraps one appender.
-  `std::sync::mpsc::sync_channel` gives a bounded queue but neither a batch taken in one step nor a count of what was dropped, which a `Mutex` around a `Vec` and three `Condvar`s give.

@@ -228,7 +228,7 @@ So the connection is an `Arc<H2Conn>`, its socket and its `ServerConnection` beh
 The worker that gets its event reads what came, parks it again, runs the first whole request itself, and puts the others in a queue of jobs; an `eventfd` that stays readable is armed once for each job in the same `epoll` set (`EPOLLONESHOT`), so one idle worker wakes per job, and the others go on waiting on sockets.
 A worker that has run a handler takes the lock only to hand the response to the connection and write what the socket takes at once.
 The lock is never held across a handler or a blocking write, and the connection's lock is never taken while the table's is held, nor the table's while a connection's is.
-`workers` still bounds the requests handled at once in all, and `max_concurrent_streams` (100) those of one connection; a request keeps one thread from its first byte to its last, so the thread-local of a trace's span holds as it did ("Observers, and OpenTelemetry in a crate of its own" in `decisions/server.md`).
+`workers` still bounds the requests handled at once in all, and `max_concurrent_streams` (100) those of one connection; a request keeps one thread from its first byte to its last, so the thread-local of a trace's span holds as it did ("Observers, and OpenTelemetry in a crate of its own" in `decisions/observers.md`).
 The client's work found the same difficulty without `Arc<dyn T>`; as there, the shared value is one concrete type.
 
 **Nothing waits on the socket.**

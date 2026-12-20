@@ -57,3 +57,50 @@ Until then there is still no `Level`, which only the filter would call and which
 - The matcher compares a byte at a time; comparing eight at a time, as a `u64`, would be faster on long matches.
 
 Nothing in the crate is secret, so `tools/constant-time.sh` doesn't cover it.
+
+## Compression where no proxy compresses: `keratine-gzip` (#53)
+
+The server sends a body as the handler made it, and behind nginx or Caddy the proxy compresses.
+Cloud Run's front end terminates TLS and doesn't compress what a container answers, so there an application compresses or sends everything in full.
+[til](https://github.com/benelog/til/blob/64c580b/src/compress.rs), which runs there, wrote a filter of 60 lines over `after`, and `keratine-gzip` is that filter, moved with its tests, and settled on the points below.
+
+- **A crate of its own, beside keratine-core.**
+  Decided on 20 December 2026.
+  Core already takes `kera-json` and `kera-log`, and could have taken `kera-gzip` and offered `app.compress()`, as it offers `app.log_requests()`.
+  A crate of its own was taken, as `keratine-otel` is one, so that a program behind a proxy builds and proves none of it, and core takes only what the web tier itself needs; the cost is one more label.
+  The filter needs nothing of core's but `after`, `Request` and `Response`, so core has no hook to add for it.
+- **The name says what it is tied to.**
+  It takes core's `Request` and `Response`, so it is a `keratine-*` crate and not a `kera-*` one, and it writes one coding, gzip, as `keratine-otel` names OpenTelemetry and `keratine-sqlite` names SQLite.
+  `keratine-compress` was rejected, since it would promise codings that it doesn't have; brotli or zstd would be a crate beside it, tied to its own coder.
+- **One call, and it is a filter.**
+  `app.after(keratine_gzip::filter)` turns it on.
+  `after` filters run in the order they were added, so it goes last, after those that set headers or change a body; `example-todo` adds it in `main`, after `routes::build`.
+  A function that adds the filter for the application, as `keratine_gzip::enable(&mut app)`, was rejected, since it would hide the filter's place in that order, which decides what it sees.
+- **What is compressed is til's rule, with one more test.**
+  The request's `Accept-Encoding` takes gzip, the response has no `Content-Encoding`, its status allows a body (not 1xx, 204 or 304) and is not 206, its body has at least 512 bytes, and its type is text, JSON, JavaScript, XML, a web manifest, XHTML or SVG.
+  Added here: the gzip has to be smaller than the body, or the body goes as it is, so a body that doesn't shrink costs one compression and no bytes.
+- **`Accept-Encoding` is read as RFC 9110 (12.5.3) writes it.**
+  Every field of the name is one list, a weight of 0 with up to three zeros after the point refuses gzip, `x-gzip` counts as `gzip` (8.4.1.3), and `*` covers gzip when gzip isn't named.
+  til read only the first field and knew neither `x-gzip` nor `*`; a weight that isn't a number counts as accepting, as it did in til.
+- **Every response says `Vary: Accept-Encoding`.**
+  It is added, not set, since a page may vary by `Cookie` too, and left out only when a `Vary` already names `Accept-Encoding` or `*`.
+  A response that isn't compressed says it too, since the same URL may be compressed another time, and a cache must not hand gzip to a client that didn't ask for it.
+- **Nothing is compressed twice.**
+  A response with `Content-Encoding` is left alone, and a proxy in front follows the same rule, so one behind a proxy that compresses sends gzip that the proxy passes on.
+  A handler that compresses ahead, such as one that serves static files compressed once at startup, sets `Content-Encoding` itself; `accepts_gzip`, `compressible` and `MIN_SIZE` are public for it.
+- **A HEAD is compressed as its GET would be.**
+  RFC 9110 (9.3.2) says that a server SHOULD send the same header fields for a HEAD as for a GET, and MAY leave out those whose value is known only while making the content.
+  Core answers a HEAD with the GET route, whose body the server leaves out, so the filter compresses that body, and `Content-Length` and `Content-Encoding` are those of the GET: a client that sizes a download by its HEAD gets the size that the GET sends.
+  Leaving a HEAD alone was rejected: it would save one compression, on a request that is rare and whose route has already made the whole body, and would give the fields of another representation than the GET's.
+- **A range is of the bytes sent.**
+  Core doesn't answer `Range`: it sends a 200 with the whole body, which RFC 9110 (14.2) allows a server to do, so a `Range` request gets the whole compressed body.
+  A handler that answers a 206 itself sends a range of a representation that it chose, so the filter leaves a 206, and any response with `Content-Range`, alone; compressing a range would give bytes that are a range of nothing.
+  Ranges over a compressed file, if static files (#52) answer them, are ranges of the gzip bytes, which that handler compresses itself and marks with `Content-Encoding`.
+- **A strong `ETag` becomes weak when the body is compressed.**
+  A strong validator names one representation's bytes (RFC 9110, 8.8.1), and the gzip is other bytes of the same content, so `"x"` goes out as `W/"x"`, as nginx does.
+  `If-None-Match` compares weakly (13.1.2), so a client that holds either form still gets a 304 from a handler that compares as the RFC says; a 304 has no body and keeps its `ETag` as the handler wrote it.
+  Apache's way, a suffix such as `"x-gzip"`, was rejected, since every `If-None-Match` then needs the suffix taken off before it can match, and a server that forgets gets no 304s.
+- **No settings.**
+  The size and the types are constants, as in til, and the level is `kera-gzip`'s one; a setting can come when an application needs one.
+
+What it costs is in `notes/load.md` ("gzip filter: keratine-gzip"): about 0.25 ms of CPU time for `example-todo`'s page with three todos, and 2.3 ms for its page with a thousand, 155,803 bytes that go out as 5,245.
