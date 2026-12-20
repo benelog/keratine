@@ -172,4 +172,4 @@ SQLite could bind `:name` itself, but MySQL and PostgreSQL bind by position, and
 Rattle's std has `SystemTime`, `Instant` and `Duration`, and no calendar type, and `keratine-db` reads MySQL's DATETIME as text.
 So a todo keeps `created_at` as milliseconds since the Unix epoch in an `INTEGER` or `BIGINT` column, which reads back the same from every database and is what JavaScript's `Date` takes.
 The application reads the clock and passes the time to `TodoRepository::add`, as Spider Silk's example passes `now` to `Card.create`, instead of leaving it to a column default that differs between the databases.
-A calendar type would be a `kera-*` crate of its own, worth writing when something needs dates and not only instants.
+The calendar is `kera-time` (#54), for a table that already holds times as text, such as RFC 3339; a new table still does best with the integer, which needs no parsing and sorts the same in every database.

@@ -6,6 +6,7 @@ rattle_library(
     deps = [
         "//kera-json:kera_json",
         "//kera-log:kera_log",
+        "//kera-time:kera_time",
         "@rattle//library/std",
     ],
 )

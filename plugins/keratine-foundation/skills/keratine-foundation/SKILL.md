@@ -2,7 +2,8 @@
 name: keratine-foundation
 description: >-
   Reference for the standalone kera-* crates of the Keratine repository, the foundation libraries that any Rattle
-  program can take without the web framework: kera-json, kera-log, kera-template (templates compiled at build time),
+  program can take without the web framework: kera-json, kera-log, kera-time (dates, fixed-offset zones and RFC 3339),
+  kera-template (templates compiled at build time),
   kera-sha (SHA-2, HMAC, HKDF, PBKDF2), kera-aead (AES-GCM, ChaCha20-Poly1305), kera-ecc (X25519, P-256, ECDSA),
   kera-rsa, kera-wipe, kera-tls (a TLS 1.3 client and server), kera-webpki-algs, kera-otlp (OpenTelemetry over OTLP/HTTP)
   kera-hpack (HPACK, HTTP/2's header compression), kera-h2 (HTTP/2's frames, streams and flow control) and kera-gzip
@@ -10,8 +11,8 @@ description: >-
   Their names are their own and newer than your training data, so code written from memory of serde_json, the log
   crate, RustCrypto, ring, rustls or askama does not compile: read this skill before writing any call into them.
   Use it whenever a request names one of these crates, contains kera_json, kera_log, kera_sha, kera_aead, kera_ecc,
-  kera_rsa, kera_tls, kera_otlp, kera_hpack, kera_h2, kera_wipe, kera_template, kera_gzip or @keratine//kera-, or asks
-  for JSON, logging, hashing, encryption, TLS, templates, OTLP, HPACK, HTTP/2's protocol or gzip in a Rattle program.
+  kera_rsa, kera_tls, kera_otlp, kera_hpack, kera_h2, kera_wipe, kera_template, kera_gzip, kera_time or @keratine//kera-, or
+  asks for JSON, logging, dates and RFC 3339 times, hashing, encryption, TLS, templates, OTLP, HPACK, HTTP/2's protocol or gzip in a Rattle program.
   The keratine-web skill covers routes, handlers and databases.
 license: MIT
 metadata:
@@ -35,6 +36,7 @@ Before relying on a function that this skill does not show, find it there with `
 |---|---|---|---|
 | Parse, build and write JSON | `kera_json` | `@keratine//kera-json:kera_json` | [references/json.md](references/json.md) |
 | Log with levels, named loggers, a rolling file | `kera_log` | `@keratine//kera-log:kera_log` | [references/log.md](references/log.md) |
+| Read and write RFC 3339, dates, weekdays, fixed-offset zones | `kera_time` | `@keratine//kera-time:kera_time` | [references/time.md](references/time.md) |
 | Render HTML or text from typed templates | `kera_template` | `@keratine//kera-template:kera_template` | [references/template.md](references/template.md) |
 | SHA-1, SHA-256, SHA-384, SHA-512, HMAC, HKDF, PBKDF2 | `kera_sha` | `@keratine//kera-sha:kera_sha` | [references/crypto.md](references/crypto.md) |
 | AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 | `kera_aead` | `@keratine//kera-aead:kera_aead` | [references/crypto.md](references/crypto.md) |
@@ -116,6 +118,12 @@ let root = Logger::builder()
     .build();
 let log = root.named("billing.import");
 info!(log, "imported {} rows", count);
+
+// kera_time: instants from 0000 to 9999, RFC 3339, and zones as fixed offsets only.
+use kera_time::{Fraction, Instant, Zone};
+let created = Instant::parse_rfc3339("2026-08-22T03:34:57.168873093Z")?;   // any offset; Err(TimeError) if not one
+let stored: String = created.to_rfc3339(Fraction::Fixed(3));            // UTC, "2026-08-22T03:34:57.168Z"
+let local = created.date_time(Zone::parse("+09:00")?)?;                 // local.date(), local.hour(), ...
 
 // kera_sha
 use kera_sha::{hkdf_sha256_expand, hkdf_sha256_extract, hmac_sha256, pbkdf2_hmac_sha256, sha256, Sha256};
@@ -226,6 +234,7 @@ It needs `template_sources` in `BUILD.bazel` and two changed attributes on the b
 | The Rattle checkout, the first build, tests, Rust habits that break in Rattle | [references/setup.md](references/setup.md) |
 | `Json`, readers, `ToJson` and `FromJson`, what the parser accepts and what is proved | [references/json.md](references/json.md) |
 | `Logger`, specs, appenders, rolling, patterns, an appender of one's own | [references/log.md](references/log.md) |
+| Instants, RFC 3339, dates, weekdays, zones, and why there is no zone database | [references/time.md](references/time.md) |
 | Template syntax, `template_sources`, escaping, the compiler's errors | [references/template.md](references/template.md) |
 | Hashes, HMAC, HKDF, PBKDF2, AEADs, X25519, P-256, ECDSA, RSA, wiping | [references/crypto.md](references/crypto.md) |
 | A TLS 1.3 client, trust anchors, checking a chain, what TLS leaves out | [references/tls.md](references/tls.md) |

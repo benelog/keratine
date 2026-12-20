@@ -1,10 +1,13 @@
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 # Logging: levels, named loggers in a hierarchy, appenders, rolling files and pattern layouts, with a logger passed
-# as a value. It needs nothing but std, so any Rattle program can take it alone.
+# as a value. It needs nothing but std and kera-time, so any Rattle program can take it alone.
 rattle_library(
     name = "kera_log",
-    deps = ["@rattle//library/std"],
+    deps = [
+        "//kera-time:kera_time",
+        "@rattle//library/std",
+    ],
 )
 
 rattle_test(

@@ -158,7 +158,7 @@ Keratine and its applications wrote with `eprintln!`: no level, no logger name, 
   A panic aborts the process, so an appender returns its failure, and the logger says it once on standard error, drops records while it lasts, and says when the appender works again.
   `RollingFile` closes its file after a failure and opens it again at the next record, so a directory made again or a disk with room works again; a file deleted while open is still written, unseen, as Logback's is, until the next roll.
 - **Rolling is by size, by day, or both, in UTC.**
-  Rattle's std has no calendar or time zone, so days are UTC, computed from the records' own times with the same calendar arithmetic as `keratine-core`'s `Date` header, copied since a `kera-*` crate depends on no `keratine-*` one.
+  Days are UTC, computed from the records' own times by `kera-time`, which `keratine-core`'s `Date` header uses too, and which has no zone database (`decisions/time.md`, "Zones: fixed offsets now, the zone database later (#54)").
   An archive is named by the day its records began and an index within that day, as `todo.2026-12-20.0.log`, and the next index is read from the directory, so archives of an earlier run are counted and, with `keep` or `keep_days`, deleted with the rest.
   A file left by an earlier run counts as begun on the day it was last changed, so a daily file rolls at the first record of a later day even across a restart.
   Rolling happens on the thread that logs, under the appender's lock; an asynchronous appender and compressed archives are out of scope.

@@ -15,6 +15,7 @@ A file is meant to be read whole, so one that grows past about 300 lines is spli
 - `decisions/crypto.md`, the crypto under TLS: "TLS: the primitives, then `kera-x509` and `kera-tls`", "Porting RustCrypto and rustls (#24)", "ECDSA signing on P-256 (#37)".
 - `decisions/http2.md`, HTTP/2: "HPACK: `kera-hpack` (#28)", "HTTP/2 in the client: `kera-h2` (#29)".
 - `decisions/gzip.md`, compression: "gzip: `kera-gzip` (#51)".
+- `decisions/time.md`, dates and time: "Dates and time: `kera-time` (#54)", "Zones: fixed offsets now, the zone database later (#54)", "The calendar elsewhere".
 - `decisions/tls.md`, certificates and TLS: "`kera-x509`", "`kera-tls`", "A handshake's cost, and why it is neither cached nor resumed (#48)", "The server's side (#38)", "rustls-webpki in place of kera-x509 (#25)".
 
 ## Rattle's Rust dialect first, contracts where they pay

@@ -346,14 +346,14 @@ fn format_date(parts: &[DatePart], millis: u64, out: &mut String) {
     for part in parts {
         match part {
             DatePart::Literal(text) => out.push_str(text),
-            DatePart::Year(2) => push_padded(out, time.year % 100, 2),
-            DatePart::Year(digits) => push_padded(out, time.year, *digits),
-            DatePart::Month(digits) => push_padded(out, time.month, *digits),
-            DatePart::Day(digits) => push_padded(out, time.day, *digits),
-            DatePart::Hour(digits) => push_padded(out, time.hour, *digits),
-            DatePart::Minute(digits) => push_padded(out, time.minute, *digits),
-            DatePart::Second(digits) => push_padded(out, time.second, *digits),
-            DatePart::Millis(digits) => push_padded(out, time.millis, *digits),
+            DatePart::Year(2) => push_padded(out, time.date().year() as u64 % 100, 2),
+            DatePart::Year(digits) => push_padded(out, time.date().year() as u64, *digits),
+            DatePart::Month(digits) => push_padded(out, time.date().month() as u64, *digits),
+            DatePart::Day(digits) => push_padded(out, time.date().day() as u64, *digits),
+            DatePart::Hour(digits) => push_padded(out, time.hour() as u64, *digits),
+            DatePart::Minute(digits) => push_padded(out, time.minute() as u64, *digits),
+            DatePart::Second(digits) => push_padded(out, time.second() as u64, *digits),
+            DatePart::Millis(digits) => push_padded(out, (time.nanosecond() / 1_000_000) as u64, *digits),
             DatePart::Zone => out.push('Z'),
         }
     }

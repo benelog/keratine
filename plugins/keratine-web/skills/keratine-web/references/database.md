@@ -171,7 +171,11 @@ let count: usize = row.get_at(0)?;                 // by position, for SELECT CO
 - Column names are compared without regard to ASCII case. If two columns share a name, as `a.id` and `b.id` of a join do, the first is read: give one an alias.
 - Conversions are strict. A text column does not become a number, a NULL does not become a `String`, and an integer that does not fit the type asked for is an error. Each is a `Conversion` error, not a panic.
 - Booleans come back as `Int` 1 or 0. NUMERIC, DECIMAL, dates and timestamps come back as `Text`, so no precision is lost to a float or a time zone; read them as `String` and parse them.
-- Rattle's std has no calendar type. `example-todo` stores a time as milliseconds since the Unix epoch in a BIGINT, which every database stores and returns alike.
+- A new table does best to store a time as milliseconds since the Unix epoch in a BIGINT, as `example-todo` does, since every database stores and returns it alike.
+  A time held as text is read as `String` and parsed with `kera_time` (keratine-foundation's `references/time.md`).
+  MySQL's DATETIME, SQLite's `datetime()` and PostgreSQL's `timestamp` have no offset, so `kera_time::DateTime::parse(&text)?.instant(Zone::UTC)?` reads them, with the zone they were written in.
+  RFC 3339 text, as Go's `RFC3339Nano` writes it, is `kera_time::Instant::parse_rfc3339(&text)?`.
+  PostgreSQL's `timestamptz` comes as `2026-12-20 13:04:05.067+09`, whose offset RFC 3339 doesn't take, so select it as `created_at AT TIME ZONE 'UTC'` and read that as UTC.
 - `row.value(name)` and `row.value_at(i)` give the `&Value` itself, and `row.columns()` the names.
 
 ## A repository

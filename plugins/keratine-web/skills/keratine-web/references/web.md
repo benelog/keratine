@@ -337,4 +337,4 @@ None of these has a method in `keratine`, so do not write one from memory of ano
 | CORS | A `before` filter and an `after` filter |
 | Request attributes set by a filter | A function that the handler calls |
 | `async` handlers | None. A handler blocks a worker |
-| Dates and time zones | Rattle's std has no calendar type. `example-todo` keeps times as milliseconds since the Unix epoch, an `i64` that every database stores alike |
+| Dates and time zones | `kera_time` (`@keratine//kera-time:kera_time`), a `kera-*` crate that the keratine-foundation skill covers: `Instant::parse_rfc3339` and `to_rfc3339`, dates and weekdays, and zones as fixed offsets such as `+09:00`, with no zone database, so `Asia/Seoul` is refused. `example-todo` keeps times as milliseconds since the Unix epoch, an `i64` that every database stores alike |

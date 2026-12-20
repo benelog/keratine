@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Instants, the proleptic Gregorian calendar, fixed-offset zones and RFC 3339. It needs nothing but std, so any Rattle
+# program can take it alone.
+rattle_library(
+    name = "kera_time",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "kera_time_test",
+    size = "small",
+    crate = ":kera_time",
+)
