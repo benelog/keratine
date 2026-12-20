@@ -264,5 +264,5 @@ What these claims assume, and what they leave out:
 
 - They speak of what is accepted, not of why something is refused: a `request_head` that refused everything would meet them, and the tests show that it accepts what RFC 9113 allows.
 - That each pseudo-field comes once and before the fields, and that a request has no pseudo-field but the four, are checked by the code and its tests and by h2spec, not claimed.
-- That `server.rs` asks these functions where it should, acts on their answers, and gives the windows back as `decisions/http2.md` says, is dialect code with tests, as the client's `connection.rs` is.
+- That `server.rs` asks these functions where it should, acts on their answers, and gives the windows back as `decisions/http2-server.md` says, is dialect code with tests, as the client's `connection.rs` is.
 - Rattle's own trust base applies, as for HTTP.

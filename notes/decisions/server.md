@@ -37,7 +37,7 @@ How the pieces fit:
 - **`stop`** raises an `eventfd` that wakes the poller, which closes the ports and the connections with no request in hand, while the workers serve the requests in hand with `Connection: close`; once those are done, or `stop_timeout` has run out, a second `eventfd` ends every thread ("Stopping on a signal, within a deadline (#56)" below).
 - **An HTTP/2 connection is parked in the same table** (#36), shared as an `Arc` with the workers that answer its streams, and armed for writing as well when the socket hasn't taken all its bytes.
   Its requests run as jobs: a second `eventfd` in the same set, armed once for each job, wakes one idle worker each time.
-  The poller looks at the HTTP/2 connections at most every 100 ms for their timeouts, which are each stream's, and `stop` sends them GOAWAY; "HTTP/2 in the server: prior knowledge (#36)" in `decisions/http2.md` says why.
+  The poller looks at the HTTP/2 connections at most every 100 ms for their timeouts, which are each stream's, and `stop` sends them GOAWAY; "HTTP/2 in the server: prior knowledge (#36)" in `decisions/http2-server.md` says why.
 
 Options weighed:
 
@@ -160,7 +160,7 @@ How it fits the server ("The server" above):
   `App::serve(vec![Listen::plain(..), Listen::tls(..)])` serves cleartext and TLS from one set of workers, so a health check or a proxy may keep the first; every layer's `start` runs before any port is bound, so a mistake fails with nothing listening, and `Tls::from_pem_files` has already refused a wrong chain or key when it was built.
   `Request::is_secure` and `scheme` tell a handler which listener its request came to, for a redirect or a `Secure` cookie; a proxy in front that ends TLS says so in a header, such as `X-Forwarded-Proto`, which the application reads if it trusts the proxy.
 - **`h2` over TLS is on by default, `h2` in cleartext off.**
-  Decided by the user on 20 December 2026: a browser gets HTTP/2 with no setting, and `Tls::http2(false)` offers `http/1.1` alone on that port, while `ServerConfig::http2` (#36) stays off; over TLS the client asks for `h2` by ALPN and the server agrees, while in cleartext the first bytes choose for any client ("HTTP/2 in the server: prior knowledge (#36)" in `decisions/http2.md`).
+  Decided by the user on 20 December 2026: a browser gets HTTP/2 with no setting, and `Tls::http2(false)` offers `http/1.1` alone on that port, while `ServerConfig::http2` (#36) stays off; over TLS the client asks for `h2` by ALPN and the server agrees, while in cleartext the first bytes choose for any client ("HTTP/2 in the server: prior knowledge (#36)" in `decisions/http2-server.md`).
 
 **What bounds handshakes.**
 A handshake costs the server an X25519 or P-256 key exchange and an ECDSA signature, about 2.1 ms of one core in a dev build (`notes/load.md`, "HTTPS: handshakes and kept-alive requests (#39)").

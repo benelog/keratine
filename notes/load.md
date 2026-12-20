@@ -244,7 +244,7 @@ h2load wasn't installed; the load tool above uses the client of #29 instead.
 
 ## Turns between HTTP/2 connections (#60)
 
-Measured on 20 December 2026 on the same 8-core machine, with `example-todo` at `614c54b` built by `bazel build //example-todo:todo` (a dev build, not O3), before and after #60's change to how workers take HTTP/2 jobs ("Turns between connections (#60)" in `decisions/http2.md`), with nothing else different between the two programs.
+Measured on 20 December 2026 on the same 8-core machine, with `example-todo` at `614c54b` built by `bazel build //example-todo:todo` (a dev build, not O3), before and after #60's change to how workers take HTTP/2 jobs ("Turns between connections (#60)" in `decisions/http2-server.md`), with nothing else different between the two programs.
 Each ran with its default 32 workers, `http2` on, its request log written through `Async`, and SQLite in a fresh file holding two todos.
 The client was `bazel run //keratine-core/bench:load -- 127.0.0.1:PORT PATH 10 50 STREAMS` from `614c54b`, as in #36's runs above; before and after took turns, three times at 10 streams and twice at 1.
 The load average was 18 when the runs began and between 21 and 31 during them, from other builds on the machine, and HTTP/1.1 in the same runs went from 61,219/s to 83,276/s on `/api/todos`, so a rate here moves by a fifth or more from run to run.

@@ -1,0 +1,146 @@
+# Decisions: HTTP/2 in the server
+
+One part of the decisions; `notes/decisions.md` lists the others.
+The frames of `kera-h2` and the client's side are in `http2.md`, and HPACK in `hpack.md`.
+
+## HTTP/2 in the server: prior knowledge (#36)
+
+`keratine-core` serves HTTP/2 over cleartext TCP to a client that opens with the 24-byte preface (RFC 9113, 3.3), beside HTTP/1.1 on the same port, when `ServerConfig::http2` is on.
+In cleartext it serves what a proxy speaks to the server behind it, such as Envoy, HAProxy with `proto h2` or nginx's `grpc_pass`, and what a gRPC client speaks without TLS.
+A browser takes HTTP/2 only over TLS, which `keratine-tls` brought in #39: a connection whose handshake chose `h2` by ALPN comes to this code the same way, its bytes through the TLS layer ("HTTPS: TLS from a crate beside the server (#39)" in `decisions/server.md`).
+
+Who gains: a proxy that multiplexes many clients' requests onto a few connections to the server gets them answered at once instead of one at a time on each connection, and a gRPC client without TLS can call the server.
+Who doesn't: a browser, and a client that sends one request at a time, which gets the same answer over HTTP/1.1 in fewer bytes; `notes/load.md` measured the two.
+
+**Off by default.**
+HTTP/2 adds a surface that has been attacked many times (Rapid Reset, CONTINUATION floods, HPACK bombs, settings floods), and a server that browsers reach directly gains nothing from it, so an application turns it on when a proxy or a gRPC client in front speaks it.
+`example-todo` turns it on, so `curl --http2-prior-knowledge` reaches it.
+Over TLS the default is the other way, decided on 20 December 2026 (#39): the TLS port offers `h2` and `http/1.1` by ALPN with no setting, and `keratine_tls::Tls::http2(false)` turns `h2` off for that port.
+The two differ because of who chooses: over TLS the client asks for `h2` by ALPN and the server agrees, so only a client that speaks HTTP/2 gets it, and a browser, which gains from it, gets it with nothing set; in cleartext the first bytes choose for any client, with no question asked, which suits a proxy that the operator put there and nothing else.
+The limits below hold the same over both.
+
+**The protocol is `kera-h2`'s, fed from bytes.**
+`kera_h2::ServerConnection` beside the client's `Connection`, in new modules: `server.rs` takes the bytes that came and gives whole requests as events and the bytes to send, with no socket, thread or clock of its own, so the tests drive it frame by frame and TLS can hand it connections later.
+It needed nothing new of `frame.rt` and `write.rs`, which the client's work had already made both sides'.
+What a client sends that a server alone reads is plain Rattle with contracts: `rules.rt` (the preface, which identifiers open a stream, a stream's states as a server sees them, the windows' bounds, the settings' ranges) and `request.rt` (a request's head); "What is proved about HTTP/2 requests" in `decisions/proofs.md` lists the claims.
+The rest of `server.rs` is dialect code with tests, as the client's `connection.rs` is.
+
+**The protocol is chosen by the first bytes.**
+Until a connection's first request, `advance` compares what came with the preface before the HTTP/1.1 parser sees it: while the bytes are the preface's first bytes it waits, once all 24 have come the connection is handed to `h2.rs` with every byte read, and as soon as one differs the bytes go to the HTTP/1.1 parser as before, so no byte is lost and a request of HTTP/1.1 is read as it was.
+The parser would otherwise take `PRI * HTTP/2.0` for a request line and answer 505, which is still what it answers with `http2` off.
+After a first request over HTTP/1.1 the preface is a request like any other.
+
+**How streams meet the workers: at once, on as many workers as are free.**
+A connection with many streams could have been served one stream at a time by the worker that holds it, which is simplest and loses what HTTP/2 is for: a proxy that puts a hundred clients' requests on one connection would get them answered one after another.
+So the connection is an `Arc<H2Conn>`, its socket and its `ServerConnection` behind one `Mutex`, parked in the same table as an HTTP/1.1 connection, and armed for reading, or for writing too when it has bytes that the socket didn't take.
+The worker that gets its event reads what came, parks it again, puts the whole requests in the connection's own queue of jobs, and runs the one whose turn it is, which is the first of its own when no other connection has a request waiting; an `eventfd` that stays readable is armed once for each job in the same `epoll` set (`EPOLLONESHOT`), so one idle worker wakes per job, and the others go on waiting on sockets.
+The connections take turns for the workers, and one connection's requests take at most all but a quarter of them ("Turns between connections (#60)" below).
+A worker that has run a handler takes the lock only to hand the response to the connection and write what the socket takes at once.
+The lock is never held across a handler or a blocking write, and the connection's lock is never taken while the table's is held, nor the table's while a connection's is.
+`workers` still bounds the requests handled at once in all, and `max_concurrent_streams` (100) those of one connection; a request keeps one thread from its first byte to its last, so the thread-local of a trace's span holds as it did ("Observers, and OpenTelemetry in a crate of its own" in `decisions/observers.md`).
+The client's work found the same difficulty without `Arc<dyn T>`; as there, the shared value is one concrete type.
+
+**Nothing waits on the socket.**
+Bytes that the socket doesn't take wait in the connection, which is armed for writing (`EPOLLOUT`) until they have gone; past 256 KiB of them it stops reading, so a client that doesn't read can't make the server answer more.
+A connection whose bytes haven't moved in `write_timeout` is closed.
+Over HTTP/1.1 a worker writes a large response in blocking mode within `write_timeout`; over HTTP/2 that would hold the lock that every stream of the connection needs, so one client that stopped reading could hold as many workers as it had streams.
+
+**The same `Request` and `Response`.**
+`:method`, `:path` and `:authority` make the request that a handler gets over HTTP/1.1: `:authority` becomes `host` when the request has none, and a `host` that differs from it is refused (8.3.1); the `cookie` fields that HTTP/2 may split are joined with `; ` (8.2.3); and the fields come in the order they came, in lower case, which `Headers` reads in any case.
+A response's status becomes `:status`, its names go in lower case, and `date` and `content-length` are written as over HTTP/1.1; `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding`, `upgrade` and `te` are left out (8.2.2), and so is a value with a CR, an LF or a NUL, as there.
+A HEAD gets the length and no DATA.
+
+**The refusals match HTTP/1.1's.**
+A head that HTTP/2 calls malformed is refused with RST_STREAM and `PROTOCOL_ERROR` (8.1.1), as h2spec expects: a name in upper case, a field of HTTP/1.1's connections, `te` other than `trailers`, a pseudo-field missing, repeated, unknown, a response's, or after a field, an empty `:path`, a value with a CR, an LF, a NUL or a space at an end, `content-length` fields that differ, and a `content-length` that disagrees with the DATA, more or less.
+What the HTTP/1.1 path answers with a status is answered alike, and its observers hear of it through `RequestObserver::refused`: a method that no route can name (501), a `:path` of `*` or text that isn't UTF-8 (400), no host at all (400), a body past `max_body_bytes` (413) and a body that doesn't come in time (408).
+A refusal that answers before the request's end is followed by RST_STREAM with `NO_ERROR`, which asks the client to stop sending it (8.1).
+
+**The server's side of the connection** (3.4, 6.5): its SETTINGS first, with `SETTINGS_MAX_CONCURRENT_STREAMS` from `max_concurrent_streams`, `SETTINGS_MAX_HEADER_LIST_SIZE` from `max_head_bytes`, and an initial window of 65,535, and a WINDOW_UPDATE that raises the connection's window to 1 MiB; the client's SETTINGS acknowledged, PING answered, PRIORITY read and ignored but a stream that depends on itself (5.3.1), and PUSH_PROMISE from a client a connection error.
+
+**A client's streams** (5.1): odd identifiers that only grow, and an identifier at or below one used is `PROTOCOL_ERROR` for the connection, or `STREAM_CLOSED` if it names a stream that closed lately; HEADERS with CONTINUATION, whose block is decoded even for a stream that is refused, so that HPACK's table stays in step; DATA; trailers, which have to end the stream and are checked and dropped; and DATA or HEADERS after the client ended a stream, which is `STREAM_CLOSED`.
+The last 128 streams that closed are remembered with whether the server reset them, so that frames still on their way to a stream the server reset are dropped, as 5.1 asks.
+
+**Flow control both ways** (5.2, 6.9).
+A response's DATA goes out as the client's windows allow, in frames that fit its `SETTINGS_MAX_FRAME_SIZE`, and waits for WINDOW_UPDATE within `write_timeout`, counted from the last DATA that went, after which the stream is reset with `CANCEL`.
+A request's body is bounded by `max_body_bytes` for each stream.
+The connection's window is given back as bytes come, once half of it has been taken; a stream's own window is given back only while the bodies that the connection holds come to no more than `max_body_bytes`, or to the oldest stream that is still sending one.
+So the streams of one connection hold at most `max_body_bytes` of bodies together, plus the oldest's own, plus a window of 65,535 for each of the others: about 26 MiB with the defaults, against the 10 MiB of one HTTP/1.1 connection, and the oldest body always finishes, so the streams can't wait on each other for ever.
+A WINDOW_UPDATE that takes a window past 2^31 - 1, or a SETTINGS_INITIAL_WINDOW_SIZE that takes an open stream's past it, is `FLOW_CONTROL_ERROR`, as is DATA beyond a window.
+
+**Timeouts and stopping.**
+`head_timeout` holds for each field block, from its HEADERS to its last CONTINUATION, and ends the connection, since nothing else may come in between; `body_timeout` holds for each stream's body, from its head, and answers 408; `idle_timeout`, with `head_timeout` added as a kept-alive HTTP/1.1 connection gets it, holds for a connection with no stream open, which gets GOAWAY with `NO_ERROR`.
+The poller looks at every HTTP/2 connection at most every 100 ms for these.
+`stop` sends GOAWAY with `NO_ERROR` and the last stream the client opened, answers the streams it has, a response that waits for the client's windows included, until they are done or `stop_timeout` runs out, refuses the queued requests that no worker began by then with `REFUSED_STREAM`, so that a client may send them again (8.7), and then closes the connections; "Stopping on a signal, within a deadline (#56)" in `decisions/server.md` says why.
+A connection that has sent its last GOAWAY shuts its side and reads and drops what still comes for a second, so that closing it doesn't reset the connection before the client has read the GOAWAY.
+
+Limits against the attacks that HTTP/2 servers have met, each with a test in `kera-h2/src/server_tests.rs` that plants it and ends in a bounded refusal, and the first two and a flood also against the server on the loopback in `keratine-core/src/h2_tests.rs`:
+
+- **Rapid Reset (CVE-2023-44487).**
+  A stream whose request has been given to a worker counts against `max_concurrent_streams` until its handler has answered, even after the client resets it, so no more requests run at once than that; and a stream reset before its response ended, or refused for being one too many, counts against `max_resets` (100), less one for each response that ended, past which the connection ends with `ENHANCE_YOUR_CALM`.
+  Against the server, 2,000 streams opened and reset at once with four allowed ran at most four handlers at a time, and the connection ended after about a hundred.
+- **CONTINUATION without end (CVE-2024-27316 and its kin).**
+  A field block is at most `max_head_bytes` in HEADERS and CONTINUATION before HPACK reads it, and an empty CONTINUATION counts as a frame that carries nothing; past either, `ENHANCE_YOUR_CALM`.
+- **A header block that decodes to far more than it weighs.**
+  HPACK's decoder stops at `max_head_bytes` decoded, through `set_max_header_list_size`, and the connection ends with `ENHANCE_YOUR_CALM`, since the table is lost; a block of 3 KB that decodes to 60 KB is refused.
+- **Floods of SETTINGS, PING, PRIORITY, RST_STREAM, empty frames and frames of unknown types.**
+  At most 1,000 in a row that carry nothing of a request; a request's head or DATA with bytes starts the count again, and WINDOW_UPDATE, which a long download sends many of and which costs no answer, doesn't count.
+- **A window pushed past 2^31 - 1**, as above.
+- **A client that opens streams and never reads.**
+  Its responses wait for windows that never open and are reset after `write_timeout`; the bytes that its socket doesn't take stop the server reading it past 256 KiB, and close it after `write_timeout`.
+
+Tests: `kera-h2/src/server_tests.rs` drives `ServerConnection` with frames written by hand, from RFC 9113's text, through each rule above; `keratine-core/src/h2_tests.rs` speaks to the server on the loopback with hand-made frames, several streams of one connection among them, run on four workers at once; and `keratine-client/src/server_tests.rs` sends the client of #29 to the server, four requests at once from four threads over one connection with a body of 200,000 bytes among them.
+Every HTTP/1.1 test of `keratine-core` passes unchanged.
+
+h2spec 2.6.0, run by hand from its container image (`docker run --rm --network host summerwind/h2spec:2.6.0 -h 127.0.0.1 -p 8080`) against `example-todo`, passed 145 of its 146 tests on 20 December 2026, as it had against a scratch server with `http2` on.
+The one it failed, 3.5 #2, sends bytes that aren't the preface and expects GOAWAY or a closed connection; this server reads such bytes as HTTP/1.1, by design, and answers a 400, which h2spec reads as a frame.
+
+Left out:
+
+- The `Upgrade: h2c` of RFC 7540, which RFC 9113 removed.
+- Server push: the server never sends PUSH_PROMISE.
+- gRPC's own framing and response trailers, extended CONNECT for WebSockets (RFC 8441), and priorities (RFC 9218).
+- Streaming bodies either way: a request is given to its handler whole and a response is written from memory, as over HTTP/1.1.
+- HTTP/3, which needs QUIC.
+
+Rejected:
+
+- One stream at a time on the worker that holds the connection, as above.
+- A thread per connection that reads, and workers that write: two threads for every connection, where a parked connection holds none now.
+- Blocking writes under the connection's lock, as above.
+- A separate `ServerConfig` for HTTP/2: the limits that HTTP/1.1 has (`max_head_bytes`, `max_body_bytes`, the timeouts) mean the same for a stream, so only `http2` and `max_concurrent_streams` are new; the rest of `kera_h2::ServerConfig` keeps its defaults.
+
+### Turns between connections (#60)
+
+Until #60 the requests that a read gave past its first went into one queue that every connection shared, first in, first out, and `notes/load.md` ("HTTP/2 with prior knowledge against HTTP/1.1 (#36)") measured the cost: with 50 connections of 10 streams each the rate held, and the p99 rose to 87 ms on `/health` and 113 ms on `/api/todos`.
+Two things made it.
+A connection that opened many streams at once put them all ahead of the next connection's requests, so its burst came before everyone else's.
+And a worker that read a request ran it at once, ahead of every request already queued, while the queue's one `eventfd` was a single entry in the `epoll` set's ready list among the sockets, so the queue drained at one job in each round of the sockets that were ready: the first request of a read was fast, which kept the p50 at 0.33 ms, and a queued one waited.
+A third case went with them: a connection of 100 streams whose handlers wait held every worker, so a second connection's one request was never read until one came free.
+
+How jobs are taken now, in `server.rs`:
+
+- **Each connection has a queue of its own,** an `h2::Queue` in the `H2Conn`, which holds its requests in the order they came, how many of them workers hold, and whether it is in the ring.
+- **The connections that have a request waiting take turns in a ring,** the server's `Ring`, a `VecDeque` of connections behind one lock.
+  A worker takes one request from the connection at the front, and the connection goes to the back if it has another waiting, so a connection's burst waits behind the others' requests and not in front of them.
+- **The worker that read requests takes a turn too.**
+  It puts what it read in its connection's queue and runs the request at the front of the ring, so a request that has just come no longer passes those already waiting.
+  When no other connection has one waiting, the request at the front is the first of its own, so it runs on the worker that read it as #36 had it, with no other thread woken.
+- **A connection takes at most all but a quarter of the workers,** rounded so that a quarter of them, at least one, stays for the rest: 24 of the default 32, 3 of 4, 1 of 2 and 1 of 1.
+  A connection at its limit leaves the ring, its other requests wait in its queue, and it comes back at the back once one of its requests has been answered.
+  So one connection, whatever streams it opens and however long its handlers take, leaves workers to read the other connections and run their requests; `one_connection_of_many_streams_leaves_workers_for_another` in `keratine-core/src/h2_tests.rs` holds four workers' worth of handlers on a connection of 100 streams, and another connection's one request is answered within 1 second, where before the change it was never read.
+- The ring's lock is taken before a connection's queue's, and neither while the connection's state is held; no lock is held across a handler, as before.
+- **Stopping is as before.**
+  The workers go on taking turns while the server stops, and once the threads have stopped, or `stop_timeout` has run out, the requests still in the connections' queues are refused with `REFUSED_STREAM`, as the shared queue's were.
+
+The limit is derived from `workers` rather than set on its own: a setting of its own would have to be kept below `workers` by whoever sets the two, and the quarter is a rule that holds for any count.
+Tomcat has the same limit as `maxConcurrentStreamExecution`, 20 of its 200 threads by default (https://tomcat.apache.org/tomcat-10.1-doc/config/http2.html); Keratine's is higher because its HTTP/2 in cleartext is for a proxy that puts many clients on a few connections, which a tenth of the workers would starve when only one connection is open.
+What it costs that proxy is a quarter of the workers while it is the only connection with work, and only for handlers that take long enough for 24 of them to be busy at once.
+
+`notes/load.md` ("Turns between HTTP/2 connections (#60)") has the runs before and after.
+
+Rejected:
+
+- A limit on the requests being handled across the server, as Jetty's `QoSHandler` has (https://jetty.org/docs/jetty/12/programming-guide/server/http.html): `workers` already is one, and it doesn't say whose requests wait.
+- Keeping the shared queue and only the limit: it bounds what one connection holds, and the queue would still serve a burst ahead of the next connection's request, and a fresh request ahead of the queued ones.
+- Workers that always empty the ring before they read a socket: a ring that never empties would leave new connections unread, which the turn that a reader takes avoids, since each read still runs one request.
+- One ring entry per request rather than per connection, which is the shared queue again.

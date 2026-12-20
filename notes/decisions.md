@@ -16,7 +16,9 @@ A file is meant to be read whole, so one that grows past about 300 lines is spli
 - `decisions/static.md`, static files: "Static files built in: `kera-embed` and `keratine-static` (#52)".
 - `decisions/proofs.md`, what is proved: "What is proved about HTTP", "What is proved about MySQL", "What is proved about JSON", "What is proved about HPACK", "What is proved about HTTP/2 frames", "What is proved about HTTP/2 requests".
 - `decisions/crypto.md`, the crypto under TLS: "TLS: the primitives, then `kera-x509` and `kera-tls`", "Porting RustCrypto and rustls (#24)", "ECDSA signing on P-256 (#37)", "RSA's products reduced by limbs (#47)".
-- `decisions/http2.md`, HTTP/2: "HPACK: `kera-hpack` (#28)", "HTTP/2 in the client: `kera-h2` (#29)", "HTTP/2 in the server: prior knowledge (#36)".
+- `decisions/hpack.md`, HPACK: "HPACK: `kera-hpack` (#28)".
+- `decisions/http2.md`, HTTP/2 in `kera-h2` and the client: "HTTP/2 in the client: `kera-h2` (#29)".
+- `decisions/http2-server.md`, HTTP/2 in the server: "HTTP/2 in the server: prior knowledge (#36)".
 - `decisions/gzip.md`, compression: "gzip: `kera-gzip` (#51)", "Compression where no proxy compresses: `keratine-gzip` (#53)".
 - `decisions/time.md`, dates and time: "Dates and time: `kera-time` (#54)", "Zones: fixed offsets now, the zone database later (#54)", "The calendar elsewhere".
 - `decisions/tls.md`, TLS: "`kera-tls`", "A handshake's cost, and why it is neither cached nor resumed (#48)", "The server's side (#38)".
