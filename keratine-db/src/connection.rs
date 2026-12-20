@@ -1,14 +1,9 @@
-use crate::{DbError, DbTarget, Row, Value};
-
-/// What a statement that returns no rows did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Executed {
-    pub rows_affected: u64,
-    /// The key that an INSERT generated, if the database reports one.
-    pub last_insert_id: Option<i64>,
-}
+use crate::{DbError, DbTarget, Row, TransactionOptions, Value};
 
 /// How `query_each` takes a large result from the server, as JDBC's fetch size says.
+///
+/// It is a setting of the `Database` or the `PooledConnection` that runs the query, as the fetch size is a setting of
+/// Spring's `JdbcTemplate`: `db.with_fetch(Fetch::Cursor(1000))`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fetch {
     /// As the connection's options say: a driver's `fetch_size` URL option makes it `Cursor`, and without one it is
@@ -24,10 +19,17 @@ pub enum Fetch {
     Cursor(u32),
 }
 
+impl Default for Fetch {
+    fn default() -> Fetch {
+        Fetch::Configured
+    }
+}
+
 /// One open connection to a database. A driver implements this, and the pool hands it to one thread at a time.
 pub trait Connection: Send {
-    /// Runs one statement that returns no rows, binding `params` to its `?` placeholders in order.
-    fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Executed, DbError>;
+    /// Runs one statement that returns no rows, binding `params` to its `?` placeholders in order, and returns how
+    /// many rows it changed, as JDBC's `executeUpdate` does.
+    fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64, DbError>;
 
     /// Runs one statement and returns all its rows.
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError>;
@@ -38,15 +40,9 @@ pub trait Connection: Send {
     /// Runs one INSERT and returns the key that the database generated for the column `key`, as JDBC's generated keys
     /// do, so that the same code gets the new row's id from every database.
     ///
-    /// The default takes `last_insert_id` from `execute`, which SQLite and MySQL report for any INSERT; a database that
-    /// doesn't, such as PostgreSQL, asks for the column instead.
-    fn insert(&mut self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
-        let executed = self.execute(sql, params)?;
-        match executed.last_insert_id {
-            Some(id) => Ok(id),
-            None => Err(DbError::statement(&format!("the database reported no generated {} for the INSERT", key))),
-        }
-    }
+    /// SQLite and MySQL report the last insert id with the INSERT's reply; a database that doesn't, such as
+    /// PostgreSQL, asks for the column instead. An INSERT that generated no key is an error.
+    fn insert(&mut self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError>;
 
     /// Runs one statement and hands each row to `each`, as it arrives, without keeping them, so that a result larger
     /// than memory can be read; returns how many rows there were. An error from `each` stops the reading, and the
@@ -71,12 +67,52 @@ pub trait Connection: Send {
     fn execute_many(&mut self, sql: &str, batch: &[Vec<Value>]) -> Result<u64, DbError> {
         let mut total = 0u64;
         for params in batch {
-            total = total.saturating_add(self.execute(sql, params)?.rows_affected);
+            total = total.saturating_add(self.execute(sql, params)?);
         }
         Ok(total)
     }
 
-    /// Whether the connection still works; the pool asks before it hands out an idle one.
+    /// Starts a transaction, as JDBC's `setAutoCommit(false)` does after `setTransactionIsolation` and `setReadOnly`.
+    ///
+    /// The default sends `BEGIN`, and refuses options, since no SQL for them is common to the databases: a driver
+    /// overrides it with its database's own, such as PostgreSQL's `BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY`.
+    /// A database that starts a transaction by itself, as Oracle does, sends nothing.
+    fn begin(&mut self, options: &TransactionOptions) -> Result<(), DbError> {
+        if !options.is_default() {
+            return Err(DbError::usage("this database's driver starts a transaction with no isolation level and not read-only"));
+        }
+        self.execute_batch("BEGIN")
+    }
+
+    /// Commits the transaction that `begin` started.
+    fn commit(&mut self) -> Result<(), DbError> {
+        self.execute_batch("COMMIT")
+    }
+
+    /// Rolls back the transaction that `begin` started.
+    fn rollback(&mut self) -> Result<(), DbError> {
+        self.execute_batch("ROLLBACK")
+    }
+
+    /// Marks a point inside a transaction that `rollback_to_savepoint` can return to, as JDBC's `setSavepoint` does.
+    /// `name` is an identifier that the pool makes, such as `keratine_1`, and never the application's text.
+    fn savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.execute_batch(&format!("SAVEPOINT {}", name))
+    }
+
+    /// Undoes what ran since the savepoint, and forgets it, so that a loop of them doesn't pile up; the transaction
+    /// goes on.
+    fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.execute_batch(&format!("ROLLBACK TO SAVEPOINT {}; RELEASE SAVEPOINT {}", name, name))
+    }
+
+    /// Forgets the savepoint and keeps what ran since. A database with no such statement, as Oracle, does nothing.
+    fn release_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.execute_batch(&format!("RELEASE SAVEPOINT {}", name))
+    }
+
+    /// Whether the connection still works; the pool asks before it hands out one that has rested for longer than
+    /// `PoolConfig::validation_interval`.
     fn is_alive(&mut self) -> bool {
         true
     }

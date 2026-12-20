@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use kera_tls::TlsConfig;
 use kera_x509::TrustAnchors;
-use keratine_db::{Connection, DbError, Executed, Fetch, Row, Value};
+use keratine_db::{Connection, DbError, Fetch, Row, TransactionOptions, Value};
 
 use crate::auth::{self, CACHING_SHA2};
 use crate::batch;
@@ -788,15 +788,64 @@ impl MySqlConnection {
     }
 }
 
+impl MySqlConnection {
+    /// Runs one statement that has no parameters and returns no rows, as COM_QUERY, in one round trip.
+    fn command(&mut self, sql: &str) -> Result<(), DbError> {
+        self.run(sql, &[], &mut Sink::Discard).map(|_| ())
+    }
+}
+
 impl Connection for MySqlConnection {
-    fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Executed, DbError> {
+    fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64, DbError> {
         match self.run(sql, params, &mut Sink::Discard)? {
-            Reply::Done(done) => Ok(Executed {
-                rows_affected: done.affected_rows,
-                last_insert_id: if done.last_insert_id > 0 { Some(done.last_insert_id as i64) } else { None },
-            }),
-            Reply::Rows(_) => Ok(Executed { rows_affected: 0, last_insert_id: None }),
+            Reply::Done(done) => Ok(done.affected_rows),
+            Reply::Rows(_) => Ok(0),
         }
+    }
+
+    /// The key is the last insert id in the INSERT's OK packet, whatever `key` names: MySQL generates it for the
+    /// table's one AUTO_INCREMENT column, and reports 0 when it generated none.
+    fn insert(&mut self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
+        let id = match self.run(sql, params, &mut Sink::Discard)? {
+            Reply::Done(done) => done.last_insert_id,
+            Reply::Rows(_) => 0,
+        };
+        if id == 0 {
+            return Err(DbError::statement(&format!("the database reported no generated {} for the INSERT", key)));
+        }
+        i64::try_from(id).map_err(|_| DbError::conversion(&format!("the generated {} is above what an i64 holds", key)))
+    }
+
+    /// `SET TRANSACTION` without a scope sets the level of the next transaction alone, so it goes first, and
+    /// `START TRANSACTION READ ONLY` has the server refuse changes (error 1792).
+    /// Each of these, and of the methods below, is one COM_QUERY: `execute_batch` would turn multi-statements on and
+    /// off around it, which is two round trips more.
+    fn begin(&mut self, options: &TransactionOptions) -> Result<(), DbError> {
+        if let Some(isolation) = options.isolation {
+            self.command(&format!("SET TRANSACTION ISOLATION LEVEL {}", isolation.sql()))?;
+        }
+        self.command(if options.read_only { "START TRANSACTION READ ONLY" } else { "START TRANSACTION" })
+    }
+
+    fn commit(&mut self) -> Result<(), DbError> {
+        self.command("COMMIT")
+    }
+
+    fn rollback(&mut self) -> Result<(), DbError> {
+        self.command("ROLLBACK")
+    }
+
+    fn savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.command(&format!("SAVEPOINT {}", name))
+    }
+
+    fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.command(&format!("ROLLBACK TO SAVEPOINT {}", name))?;
+        self.command(&format!("RELEASE SAVEPOINT {}", name))
+    }
+
+    fn release_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.command(&format!("RELEASE SAVEPOINT {}", name))
     }
 
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
@@ -843,7 +892,7 @@ impl Connection for MySqlConnection {
             _ => {
                 let mut total = 0u64;
                 for params in batch {
-                    total = total.saturating_add(self.execute(sql, params)?.rows_affected);
+                    total = total.saturating_add(self.execute(sql, params)?);
                 }
                 return Ok(total);
             }

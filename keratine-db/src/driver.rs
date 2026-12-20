@@ -63,11 +63,11 @@ impl Drivers {
     pub fn connector(&self, url: &str) -> Result<Box<dyn Connect>, DbError> {
         let scheme = match scheme_of(url) {
             Some(scheme) => scheme,
-            None => return Err(DbError::connection("a database URL starts with its scheme, such as sqlite:, mysql:// or postgres://")),
+            None => return Err(DbError::usage("a database URL starts with its scheme, such as sqlite:, mysql:// or postgres://")),
         };
         match self.driver_for(scheme) {
             Some(driver) => driver.connector(url),
-            None => Err(DbError::connection(&format!(
+            None => Err(DbError::usage(&format!(
                 "no driver reads {}: URLs; this program has drivers for {}",
                 scheme,
                 self.schemes().iter().map(|name| format!("{}:", name)).collect::<Vec<String>>().join(", ")
@@ -126,7 +126,7 @@ impl fmt::Debug for DbUrl {
 
 impl DbUrl {
     pub fn parse(url: &str) -> Result<DbUrl, DbError> {
-        let bad = |why: &str| DbError::connection(&format!("{}; a database URL looks like scheme://user:password@host:port/database", why));
+        let bad = |why: &str| DbError::usage(&format!("{}; a database URL looks like scheme://user:password@host:port/database", why));
         let (scheme, rest) = match url.split_once("://") {
             Some((scheme, rest)) if scheme_of(url) == Some(scheme) => (scheme, rest),
             _ => return Err(bad("the URL has no scheme://")),
@@ -208,7 +208,7 @@ pub fn percent_decode(text: &str) -> Result<String, DbError> {
             let low = bytes.get(i + 2).and_then(|&b| (b as char).to_digit(16));
             match (high, low) {
                 (Some(high), Some(low)) => out.push((high * 16 + low) as u8),
-                _ => return Err(DbError::connection("bad percent escape in the database URL")),
+                _ => return Err(DbError::usage("bad percent escape in the database URL")),
             }
             i += 3;
         } else {
@@ -216,5 +216,5 @@ pub fn percent_decode(text: &str) -> Result<String, DbError> {
             i += 1;
         }
     }
-    String::from_utf8(out).map_err(|_| DbError::connection("the database URL is not UTF-8"))
+    String::from_utf8(out).map_err(|_| DbError::usage("the database URL is not UTF-8"))
 }

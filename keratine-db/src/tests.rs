@@ -10,7 +10,7 @@ struct Recording {
 }
 
 impl Connection for Recording {
-    fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Executed, DbError> {
+    fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64, DbError> {
         if sql.contains("duplicate") {
             return Err(DbError::from_database(ErrorKind::UniqueViolation, 2067, None, "UNIQUE constraint failed"));
         }
@@ -19,7 +19,12 @@ impl Connection for Recording {
             entry.push_str(&format!(" [{}]", param));
         }
         self.log.lock().unwrap().push(entry);
-        Ok(Executed { rows_affected: 1, last_insert_id: Some(7) })
+        Ok(1)
+    }
+
+    fn insert(&mut self, sql: &str, params: &[Value], _key: &str) -> Result<i64, DbError> {
+        self.execute(sql, params)?;
+        Ok(7)
     }
 
     fn query(&mut self, sql: &str, _params: &[Value]) -> Result<Vec<Row>, DbError> {
@@ -32,8 +37,21 @@ impl Connection for Recording {
     }
 
     fn execute_batch(&mut self, sql: &str) -> Result<(), DbError> {
+        if sql.contains("keratine_2") && !sql.starts_with("SAVEPOINT") {
+            return Err(DbError::statement("no such savepoint"));
+        }
         self.log.lock().unwrap().push(sql.to_string());
         Ok(())
+    }
+
+    /// As a driver does that has its own way to start a transaction: here, the options in standard SQL.
+    fn begin(&mut self, options: &TransactionOptions) -> Result<(), DbError> {
+        self.execute_batch(&options.begin_sql())
+    }
+
+    fn is_alive(&mut self) -> bool {
+        self.log.lock().unwrap().push("PING".to_string());
+        true
     }
 }
 
@@ -52,7 +70,8 @@ impl Connect for Opener {
 fn database(max: usize) -> (Database, Arc<Mutex<Vec<String>>>, Arc<AtomicUsize>) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let opened = Arc::new(AtomicUsize::new(0));
-    let config = PoolConfig { max_connections: max, acquire_timeout: Duration::from_millis(100) };
+    // No test here waits an hour, so `Recording`'s PING shows only where a test asks for the check.
+    let config = PoolConfig { max_connections: max, acquire_timeout: Duration::from_millis(100), validation_interval: Duration::from_secs(3600) };
     let db = Database::new(Opener { log: log.clone(), opened: opened.clone() }, config);
     (db, log, opened)
 }
@@ -97,13 +116,8 @@ fn the_pool_reuses_connections() {
 #[test]
 fn a_transaction_commits_or_rolls_back() {
     let (db, log, _) = database(1);
-    let id = db
-        .transaction(|tx| {
-            let done = tx.execute("INSERT a", params![])?;
-            Ok::<i64, DbError>(done.last_insert_id.unwrap())
-        })
-        .unwrap();
-    assert_eq!(id, 7);
+    let changed = db.transaction(|tx| tx.execute("INSERT a", params![])).unwrap();
+    assert_eq!(changed, 1);
     let failed: Result<(), DbError> = db.transaction(|tx| {
         tx.execute("INSERT b", params![])?;
         tx.execute("INSERT duplicate", params![])?;
@@ -149,10 +163,10 @@ fn observers_see_every_statement() {
     let seen = seen.lock().unwrap().clone();
     let expected: Vec<String> = [
         "other_sql Query SELECT 2 -",
-        "other_sql Batch BEGIN - -",
+        "other_sql Transaction BEGIN - -",
         "other_sql Execute INSERT a 1 -",
         "other_sql Execute INSERT duplicate - UniqueViolation",
-        "other_sql Batch ROLLBACK - -",
+        "other_sql Transaction ROLLBACK - -",
     ]
     .iter()
     .map(|line: &&str| line.to_string())
@@ -164,7 +178,7 @@ fn observers_see_every_statement() {
 fn the_pool_reports_its_state() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let opener = Opener { log, opened: Arc::new(AtomicUsize::new(0)) };
-    let db = Database::new(opener, PoolConfig { max_connections: 2, acquire_timeout: Duration::from_secs(10) });
+    let db = Database::new(opener, PoolConfig { max_connections: 2, acquire_timeout: Duration::from_secs(10), ..PoolConfig::default() });
     let empty = PoolState { used: 0, idle: 0, max: 2, waiting: 0 };
     assert_eq!(db.state(), empty);
     db.query("SELECT", params![]).unwrap();
@@ -190,7 +204,7 @@ fn the_pool_reports_its_state() {
 }
 
 #[test]
-fn insert_takes_the_generated_key_from_execute() {
+fn insert_returns_the_generated_key() {
     let (db, log, _) = database(1);
     assert_eq!(db.insert("INSERT a", params![1], "id").unwrap(), 7);
     let id = db.transaction(|tx| tx.insert("INSERT b", params![], "id")).unwrap();
@@ -248,7 +262,7 @@ fn drivers_are_chosen_by_the_urls_scheme() {
     assert_eq!(*log.lock().unwrap(), vec!["fake FakeDB://somewhere/db", "other other:x"]);
 
     let unknown = drivers.connector("oracle://db").err().unwrap();
-    assert_eq!(unknown.kind(), ErrorKind::Connection);
+    assert_eq!(unknown.kind(), ErrorKind::Usage);
     assert!(unknown.message().contains("no driver reads oracle: URLs"), "{}", unknown.message());
     assert!(unknown.message().contains("fake:, fakedb:, other:"), "{}", unknown.message());
     assert!(drivers.connector("todo.db").is_err());
@@ -290,7 +304,7 @@ fn urls_come_apart() {
     assert_eq!(DbUrl::parse("mysql://u:a@b@h/d").unwrap().password, "a@b");
 
     for bad in ["postgres:/h", "//h/db", "postgres://u@:5432/db", "postgres://h:99999/db", "postgres://[::1/db", "postgres://h/%zz"] {
-        assert_eq!(DbUrl::parse(bad).err().map(|e| e.kind()), Some(ErrorKind::Connection), "{}", bad);
+        assert_eq!(DbUrl::parse(bad).err().map(|e| e.kind()), Some(ErrorKind::Usage), "{}", bad);
     }
 }
 
@@ -308,7 +322,7 @@ fn rows_come_one_at_a_time_and_batches_add_up() {
         .unwrap();
     assert_eq!((count, titles), (2, vec!["first".to_string(), "second".to_string()]));
     // An error from the callback stops the reading and comes back as it is.
-    let stopped = db.query_each_with("SELECT", params![], Fetch::Cursor(1), |_| Err(DbError::conversion("stop"))).unwrap_err();
+    let stopped = db.with_fetch(Fetch::Cursor(1)).query_each("SELECT", params![], |_| Err(DbError::conversion("stop"))).unwrap_err();
     assert_eq!(stopped.message(), "stop");
 
     let batch = vec![vec![Value::Int(1)], vec![Value::Int(2)], vec![Value::Int(3)]];
@@ -372,7 +386,7 @@ fn names_end_at_the_first_other_character() {
 #[test]
 fn a_missing_name_or_a_question_mark_fails() {
     let error = named_params! { a: 1 }.expand("SELECT :a, :b").unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Statement);
+    assert_eq!(error.kind(), ErrorKind::Usage);
     assert_eq!(error.message(), "no value for the SQL parameter :b");
     assert!(named_params! { a: 1 }.expand("SELECT :a, ?").is_err());
     assert!(named_params! { a: 1 }.expand("SELECT :a, '?'").is_ok());
@@ -423,6 +437,7 @@ fn named_statements_run_through_the_pool_and_transactions() {
     assert_eq!(seen[0], "other_sql Execute INSERT :title :done 1 -");
     assert_eq!(seen[1], "other_sql Query SELECT :id 2 -");
     assert_eq!(seen[6], "other_sql Execute INSERT :ids 1 -");
+    assert_eq!(seen[8], "other_sql Transaction COMMIT - -");
     assert_eq!(seen.len(), 9);
 }
 
@@ -443,7 +458,7 @@ fn insert_query_each_and_execute_many_take_names_too() {
     assert_eq!(db.named().execute_many("INSERT :t :n", &batch).unwrap(), 2);
     assert_eq!(db.named().execute_many("INSERT :t", &[]).unwrap(), 0);
     let uneven = vec![named_params! { ids: list(vec![1]) }.clone(), named_params! { ids: list(vec![1, 2]) }.clone()];
-    assert!(db.named().execute_many("DELETE :ids", &uneven).is_err());
+    assert_eq!(db.named().execute_many("DELETE :ids", &uneven).unwrap_err().kind(), ErrorKind::Usage);
     let id = db.named().transaction(|tx| tx.insert("INSERT :title", named_params! { title: "x" }, "id")).unwrap();
     assert_eq!(id, 7);
 
@@ -454,4 +469,239 @@ fn insert_query_each_and_execute_many_take_names_too() {
     assert_eq!(seen[1], "other_sql Query SELECT :id 2 -");
     assert_eq!(seen[2], "other_sql Execute INSERT :t :n 2 -");
     assert_eq!(seen.len(), 6);
+}
+
+/// A connection that takes note of how each query was to be fetched.
+struct Fetching {
+    seen: Arc<Mutex<Vec<Fetch>>>,
+}
+
+impl Connection for Fetching {
+    fn execute(&mut self, _sql: &str, _params: &[Value]) -> Result<u64, DbError> {
+        Ok(0)
+    }
+
+    fn insert(&mut self, _sql: &str, _params: &[Value], _key: &str) -> Result<i64, DbError> {
+        Err(DbError::statement("the database reported no generated key"))
+    }
+
+    fn query(&mut self, _sql: &str, _params: &[Value]) -> Result<Vec<Row>, DbError> {
+        Ok(Vec::new())
+    }
+
+    fn execute_batch(&mut self, _sql: &str) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn query_each(&mut self, _sql: &str, _params: &[Value], fetch: Fetch, _each: &mut dyn FnMut(&Row) -> Result<(), DbError>) -> Result<u64, DbError> {
+        self.seen.lock().unwrap().push(fetch);
+        Ok(0)
+    }
+}
+
+struct FetchingOpener {
+    seen: Arc<Mutex<Vec<Fetch>>>,
+}
+
+impl Connect for FetchingOpener {
+    fn connect(&self) -> Result<Box<dyn Connection>, DbError> {
+        Ok(Box::new(Fetching { seen: self.seen.clone() }))
+    }
+}
+
+#[test]
+fn the_fetch_is_a_setting_of_the_database_and_of_a_connection() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let db = Database::new(FetchingOpener { seen: seen.clone() }, PoolConfig::default());
+    db.query_each("SELECT", params![], |_| Ok(())).unwrap();
+    let cursor = db.with_fetch(Fetch::Cursor(500));
+    cursor.query_each("SELECT", params![], |_| Ok(())).unwrap();
+    // The setting goes with the `Database` into its named form, its connections and its transactions.
+    cursor.named().query_each("SELECT :a", named_params! { a: 1 }, |_: &Row| Ok(())).unwrap();
+    cursor.transaction(|tx| tx.query_each("SELECT", params![], |_| Ok(()))).unwrap();
+    let mut connection = db.connection().unwrap();
+    assert_eq!(connection.fetch(), Fetch::Configured);
+    connection.set_fetch(Fetch::Stream);
+    connection.named().query_each("SELECT :a", named_params! { a: 1 }, |_: &Row| Ok(())).unwrap();
+    drop(connection);
+    // The next caller of that connection has the pool's setting again, and the first `Database` kept its own.
+    db.query_each("SELECT", params![], |_| Ok(())).unwrap();
+    let cursor = Fetch::Cursor(500);
+    assert_eq!(*seen.lock().unwrap(), vec![Fetch::Configured, cursor, cursor, cursor, Fetch::Stream, Fetch::Configured]);
+    // The default of a driver without a way to start a transaction with options refuses them.
+    let refused: Result<(), DbError> = db.transaction_with(TransactionOptions::new().read_only(), |_| Ok(()));
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::Usage);
+    assert_eq!(db.insert("INSERT", params![], "id").unwrap_err().kind(), ErrorKind::Statement);
+}
+
+#[test]
+fn a_transaction_starts_with_its_options() {
+    let (db, log, _) = database(1);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let db = db.observed(Watcher { seen: seen.clone() });
+    let options = TransactionOptions::new().isolation(Isolation::Serializable).read_only();
+    assert!(!options.is_default());
+    assert!(TransactionOptions::new().is_default());
+    let rows = db.transaction_with(options, |tx| tx.query("SELECT", params![])).unwrap();
+    assert_eq!(rows.len(), 2);
+    db.named().transaction_with(TransactionOptions::new().isolation(Isolation::ReadCommitted), |tx| tx.query("SELECT :a", named_params! { a: 1 })).unwrap();
+    let log = log.lock().unwrap().clone();
+    assert_eq!(log, vec!["BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY", "SELECT", "COMMIT", "BEGIN ISOLATION LEVEL READ COMMITTED", "SELECT ?", "COMMIT"]);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen[0], "other_sql Transaction BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY - -");
+    assert_eq!(seen[2], "other_sql Transaction COMMIT - -");
+}
+
+#[test]
+fn a_transaction_inside_another_is_a_savepoint() {
+    let (db, log, _) = database(1);
+    let kept: Result<u64, DbError> = db.transaction(|tx| {
+        tx.execute("INSERT a", params![])?;
+        assert!(tx.in_transaction());
+        // The inner failure undoes the inner statements only, and the outer closure goes on.
+        let inner: Result<(), DbError> = tx.transaction(|inner| {
+            inner.execute("INSERT b", params![])?;
+            inner.execute("INSERT duplicate", params![])?;
+            Ok(())
+        });
+        assert!(inner.unwrap_err().is_unique_violation());
+        tx.transaction(|inner| inner.named().execute("INSERT :c", named_params! { c: 1 }))?;
+        // A savepoint has the isolation of its transaction.
+        let refused: Result<(), DbError> = tx.transaction_with(TransactionOptions::new().read_only(), |_| Ok(()));
+        assert_eq!(refused.unwrap_err().kind(), ErrorKind::Usage);
+        tx.execute("INSERT d", params![])
+    });
+    assert_eq!(kept.unwrap(), 1);
+    let log = log.lock().unwrap().clone();
+    let expected = vec![
+        "BEGIN",
+        "INSERT a",
+        "SAVEPOINT keratine_1",
+        "INSERT b",
+        "ROLLBACK TO SAVEPOINT keratine_1; RELEASE SAVEPOINT keratine_1",
+        "SAVEPOINT keratine_1",
+        "INSERT ? [1]",
+        "RELEASE SAVEPOINT keratine_1",
+        "INSERT d",
+        "COMMIT",
+    ];
+    assert_eq!(log, expected);
+}
+
+#[test]
+fn a_transaction_can_be_marked_to_roll_back() {
+    let (db, log, _) = database(1);
+    let dry_run: Result<u64, DbError> = db.transaction(|tx| {
+        let changed = tx.execute("INSERT a", params![])?;
+        assert!(!tx.is_rollback_only());
+        tx.set_rollback_only();
+        // Inside, the mark is the savepoint's own.
+        tx.transaction(|inner| {
+            inner.execute("INSERT b", params![])?;
+            inner.set_rollback_only();
+            Ok::<(), DbError>(())
+        })?;
+        Ok(changed)
+    });
+    assert_eq!(dry_run.unwrap(), 1);
+    let log = log.lock().unwrap().clone();
+    let expected = vec!["BEGIN", "INSERT a", "SAVEPOINT keratine_1", "INSERT b", "ROLLBACK TO SAVEPOINT keratine_1; RELEASE SAVEPOINT keratine_1", "ROLLBACK"];
+    assert_eq!(log, expected);
+}
+
+#[test]
+fn a_savepoint_that_cannot_be_ended_rolls_back_the_whole() {
+    let (db, log, opened) = database(1);
+    // `Recording` refuses to end the second savepoint, and the outer closure swallows the inner error.
+    let outcome: Result<(), DbError> = db.transaction(|tx| {
+        tx.execute("INSERT a", params![])?;
+        tx.transaction(|first| {
+            let _: Result<(), DbError> = first.transaction(|second| {
+                second.execute("INSERT b", params![])?;
+                Err(DbError::statement("give up"))
+            });
+            Ok::<(), DbError>(())
+        })
+    });
+    assert!(outcome.unwrap_err().message().contains("was rolled back"));
+    let entries = log.lock().unwrap().clone();
+    let expected = vec!["BEGIN", "INSERT a", "SAVEPOINT keratine_1", "SAVEPOINT keratine_2", "INSERT b", "RELEASE SAVEPOINT keratine_1", "ROLLBACK"];
+    assert_eq!(entries, expected);
+    // The rollback worked, so the connection is still good for the next caller.
+    db.transaction(|tx| tx.execute("INSERT c", params![])).unwrap();
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+
+    // The same when the savepoint can't be released: its caller is told that it failed, so nothing of it is kept.
+    log.lock().unwrap().clear();
+    let outcome: Result<(), DbError> = db.transaction(|tx| {
+        tx.transaction(|first| {
+            let released: Result<u64, DbError> = first.transaction(|second| second.execute("INSERT d", params![]));
+            assert_eq!(released.unwrap_err().message(), "no such savepoint");
+            Ok::<(), DbError>(())
+        })
+    });
+    assert!(outcome.unwrap_err().message().contains("was rolled back"));
+    let entries = log.lock().unwrap().clone();
+    assert_eq!(entries, vec!["BEGIN", "SAVEPOINT keratine_1", "SAVEPOINT keratine_2", "INSERT d", "RELEASE SAVEPOINT keratine_1", "ROLLBACK"]);
+}
+
+#[test]
+fn a_connection_runs_statements_and_transactions_of_its_own() {
+    let (db, log, opened) = database(1);
+    let mut connection = db.connection().unwrap();
+    connection.execute("DELETE ?", params![1]).unwrap();
+    connection.named().execute("DELETE :id", named_params! { id: 2 }).unwrap();
+    assert!(!connection.in_transaction());
+    let id = connection.transaction(|tx| tx.named().insert("INSERT :t", named_params! { t: "x" }, "id")).unwrap();
+    assert_eq!(id, 7);
+    // A function that takes a connection runs inside a transaction or outside one.
+    fn count(connection: &mut PooledConnection) -> Result<usize, DbError> {
+        Ok(connection.query("SELECT", params![])?.len())
+    }
+    assert_eq!(count(&mut connection).unwrap(), 2);
+    assert_eq!(connection.transaction(|tx| count(tx)).unwrap(), 2);
+    drop(connection);
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    let log = log.lock().unwrap().clone();
+    assert_eq!(log, vec!["DELETE ? [1]", "DELETE ? [2]", "BEGIN", "INSERT ? [x]", "COMMIT", "SELECT", "BEGIN", "SELECT", "COMMIT"]);
+}
+
+#[test]
+fn a_resting_connection_is_checked_only_after_the_interval() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let opener = Opener { log: log.clone(), opened: Arc::new(AtomicUsize::new(0)) };
+    let always = Database::new(opener, PoolConfig { validation_interval: Duration::ZERO, ..PoolConfig::default() });
+    always.query("SELECT", params![]).unwrap();
+    always.query("SELECT", params![]).unwrap();
+    assert_eq!(*log.lock().unwrap(), vec!["SELECT", "PING", "SELECT"]);
+
+    // A connection that came back within the interval is handed out as it is.
+    let (db, log, _) = database(1);
+    for _ in 0..3 {
+        db.query("SELECT", params![]).unwrap();
+    }
+    assert_eq!(*log.lock().unwrap(), vec!["SELECT", "SELECT", "SELECT"]);
+}
+
+#[test]
+fn integers_convert_when_they_fit() {
+    let columns = Arc::new(vec!["n".to_string(), "big".to_string(), "negative".to_string(), "text".to_string()]);
+    let row = Row::new(columns, vec![Value::Int(200), Value::Int(i64::MAX), Value::Int(-1), Value::from("7")]);
+    assert_eq!(row.get::<u8>("n").unwrap(), 200);
+    assert_eq!(row.get::<i16>("n").unwrap(), 200);
+    assert_eq!(row.get::<u32>("n").unwrap(), 200);
+    assert_eq!(row.get::<usize>("n").unwrap(), 200);
+    assert_eq!(row.get::<u64>("big").unwrap(), i64::MAX as u64);
+    assert_eq!(row.get::<i8>("negative").unwrap(), -1);
+    assert_eq!(row.get::<Option<u16>>("n").unwrap(), Some(200));
+    let error = row.get::<i8>("n").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Conversion);
+    assert_eq!(error.message(), "column 'n': the integer 200 does not fit i8");
+    assert!(row.get::<u64>("negative").is_err());
+    assert!(row.get::<usize>("negative").is_err());
+    assert!(row.get::<u32>("big").is_err());
+    assert!(row.get::<u8>("text").is_err());
+    assert_eq!(row.get_at::<i32>(3).unwrap_err().message(), "column 3: cannot read a text value as i32");
+    // Every integer that an i64 holds goes in as it is.
+    assert_eq!(params![7u8, -7i8, 7u16, -7i16, 7u32, -7i32, 7i64], &[Value::Int(7), Value::Int(-7), Value::Int(7), Value::Int(-7), Value::Int(7), Value::Int(-7), Value::Int(7)]);
 }

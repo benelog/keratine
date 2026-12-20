@@ -6,6 +6,8 @@ A `keratine_db` driver for PostgreSQL, written in Rattle with no C library.
 ## Checking it against a live server
 
 `live_check` creates a table, writes every kind of value, reads it back, checks a unique violation, a rollback, stacked statements and the statement cache, and drops the table.
+Then it checks transactions: a nested one that fails, and one marked to roll back, undone to their savepoints with the outer one committed; `READ COMMITTED` seeing another connection's commit where `REPEATABLE READ` doesn't; a change refused in a read-only transaction (SQLSTATE 25006); and the `COMMIT` of a transaction that an error aborted, which is an error (25P02).
+It times 2,000 statements through a pool of one, with the pool's check at every use and after a rest only.
 Then it checks the options for large volumes: `execute_many` pipelined and with `rewrite_batched_inserts`, an upsert, a batch that fails part way and changes nothing, `query_each` streamed and with fetch sizes of 1000 and 7, a callback that stops early, and a fetch size and a batch inside a transaction.
 It prints `ok`, or the error and exits with 1.
 
@@ -15,5 +17,5 @@ docker run -d --name keratine-postgres -e POSTGRES_USER=kera -e POSTGRES_PASSWOR
 bazel run //keratine-postgres:live_check -- postgres://kera:kerapw@127.0.0.1:5433/keratine
 ```
 
-It passed against PostgreSQL 17.12 on 20 December 2026, over plain TCP with SCRAM-SHA-256, PostgreSQL's default.
+It passed against PostgreSQL 17.12 on 20 December 2026, over plain TCP with SCRAM-SHA-256, PostgreSQL's default, and again that day with the checks of transactions (#27).
 TLS (`sslmode`) has not been checked against a live server yet.

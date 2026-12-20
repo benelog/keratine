@@ -12,9 +12,12 @@ fn schema() -> &'static str {
 fn round_trips_every_kind_of_value() {
     let mut db = SqliteOptions::memory().open().unwrap();
     db.execute_batch(schema()).unwrap();
-    let deck = db.execute("INSERT INTO deck (name) VALUES (?)", params!["Korean"]).unwrap();
-    assert_eq!(deck.rows_affected, 1);
-    let deck_id = deck.last_insert_id.unwrap();
+    let deck_id = db.insert("INSERT INTO deck (name) VALUES (?)", params!["Korean"], "id").unwrap();
+    assert_eq!(deck_id, 1);
+    assert_eq!(db.execute("UPDATE deck SET name = ? WHERE id = ?", params!["Korean", deck_id]).unwrap(), 1);
+    assert_eq!(db.execute("DELETE FROM deck WHERE id = ?", params![99]).unwrap(), 0);
+    assert_eq!(db.insert("DELETE FROM deck", params![], "id").unwrap_err().kind(), ErrorKind::Usage);
+    assert!(db.insert("INSERT INTO deck (name) SELECT name FROM deck WHERE id = ?", params![99], "id").is_err());
     db.execute(
         "INSERT INTO card (deck_id, front, weight, picture) VALUES (?, ?, ?, ?)",
         params![deck_id, "안녕", 1.5, vec![0u8, 1, 2]],
@@ -62,12 +65,7 @@ fn a_pool_over_a_file_shares_its_data() {
     let _ = std::fs::remove_file(&path);
     let db = SqliteOptions::file(&path_text).pool(4);
     db.execute_batch(schema()).unwrap();
-    let id = db
-        .transaction(|tx| {
-            let deck = tx.execute("INSERT INTO deck (name) VALUES (?)", params!["shared"])?;
-            Ok::<i64, DbError>(deck.last_insert_id.unwrap())
-        })
-        .unwrap();
+    let id = db.transaction(|tx| tx.insert("INSERT INTO deck (name) VALUES (?)", params!["shared"], "id")).unwrap();
     let mut first = db.connection().unwrap();
     let mut second = db.connection().unwrap();
     assert_eq!(first.query_one("SELECT name FROM deck WHERE id = ?", params![id]).unwrap().unwrap().get::<String>("name").unwrap(), "shared");
@@ -89,8 +87,8 @@ fn urls_name_a_file_or_memory() {
     assert_eq!(target("sqlite://todo.db"), "todo.db");
     assert_eq!(target("sqlite:///var/db/to%20do.db"), "/var/db/to do.db");
     assert_eq!(target("SQLite::memory:"), ":memory:");
-    assert!(SqliteOptions::from_url("sqlite:").is_err());
-    assert!(SqliteOptions::from_url("todo.db").is_err());
+    assert_eq!(SqliteOptions::from_url("sqlite:").unwrap_err().kind(), ErrorKind::Usage);
+    assert_eq!(SqliteOptions::from_url("todo.db").unwrap_err().kind(), ErrorKind::Usage);
 
     // Through the driver, an in-memory database gets one connection, whatever the pool asks for.
     let db = Drivers::new().with(crate::SqliteDriver).open("sqlite::memory:", PoolConfig::default()).unwrap();
@@ -120,4 +118,67 @@ fn rows_are_handed_over_one_at_a_time() {
     let stopped = db.query_each("SELECT v FROM n", params![], Fetch::Stream, &mut |_| Err(DbError::statement("stop"))).unwrap_err();
     assert_eq!(stopped.message(), "stop");
     assert_eq!(db.query("SELECT count(*) AS c FROM n", params![]).unwrap()[0].get::<i64>("c").unwrap(), 100);
+}
+
+fn names(db: &keratine_db::Database) -> Vec<String> {
+    db.query_map("SELECT name FROM deck ORDER BY id", params![], |row| row.get::<String>("name")).unwrap()
+}
+
+#[test]
+fn a_nested_transaction_rolls_back_to_its_savepoint() {
+    let db = SqliteOptions::memory().pool(1);
+    db.execute_batch(schema()).unwrap();
+    db.transaction(|tx| {
+        tx.execute("INSERT INTO deck (name) VALUES (?)", params!["kept"])?;
+        // The duplicate fails the inner transaction, which takes "undone" with it and leaves "kept".
+        let inner: Result<(), DbError> = tx.transaction(|inner| {
+            inner.execute("INSERT INTO deck (name) VALUES (?)", params!["undone"])?;
+            inner.execute("INSERT INTO deck (name) VALUES (?)", params!["kept"])?;
+            Ok(())
+        });
+        assert!(inner.unwrap_err().is_unique_violation());
+        tx.transaction(|inner| inner.execute("INSERT INTO deck (name) VALUES (?)", params!["also kept"]))?;
+        // Two levels down, and marked to roll back without an error.
+        tx.transaction(|first| {
+            first.execute("INSERT INTO deck (name) VALUES (?)", params!["first"])?;
+            first.transaction(|second| {
+                second.execute("INSERT INTO deck (name) VALUES (?)", params!["second"])?;
+                second.set_rollback_only();
+                Ok::<(), DbError>(())
+            })
+        })?;
+        Ok::<(), DbError>(())
+    })
+    .unwrap();
+    assert_eq!(names(&db), vec!["kept".to_string(), "also kept".to_string(), "first".to_string()]);
+
+    // An outer failure undoes what an inner transaction had released.
+    let failed: Result<(), DbError> = db.transaction(|tx| {
+        tx.transaction(|inner| inner.execute("INSERT INTO deck (name) VALUES (?)", params!["gone"]))?;
+        Err(DbError::statement("give up"))
+    });
+    assert!(failed.is_err());
+    assert_eq!(names(&db).len(), 3);
+}
+
+#[test]
+fn a_read_only_transaction_refuses_changes_and_ends() {
+    use keratine_db::{Isolation, TransactionOptions};
+
+    let db = SqliteOptions::memory().pool(1);
+    db.execute_batch(schema()).unwrap();
+    db.execute("INSERT INTO deck (name) VALUES (?)", params!["a"]).unwrap();
+    let options = TransactionOptions::new().isolation(Isolation::Serializable).read_only();
+    let refused: Result<u64, DbError> = db.transaction_with(options, |tx| {
+        assert_eq!(tx.query("SELECT name FROM deck", params![])?.len(), 1);
+        tx.execute("INSERT INTO deck (name) VALUES (?)", params!["b"])
+    });
+    // SQLITE_READONLY
+    assert_eq!(refused.unwrap_err().code().map(|code| code & 0xff), Some(8));
+    let read: usize = db.transaction_with(options, |tx| Ok::<usize, DbError>(tx.query("SELECT name FROM deck", params![])?.len())).unwrap();
+    assert_eq!(read, 1);
+    // The same connection writes again once the transaction is over, after a rollback and after a commit.
+    db.execute("INSERT INTO deck (name) VALUES (?)", params!["c"]).unwrap();
+    db.transaction_with(TransactionOptions::new().isolation(Isolation::ReadCommitted), |tx| tx.execute("INSERT INTO deck (name) VALUES (?)", params!["d"])).unwrap();
+    assert_eq!(names(&db), vec!["a".to_string(), "c".to_string(), "d".to_string()]);
 }

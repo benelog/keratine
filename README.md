@@ -159,7 +159,7 @@ let drivers = Drivers::new().with(SqliteDriver).with(MySqlDriver).with(PostgresD
 // and over TLS 1.3: mysql://…?tls=required or postgres://…?sslmode=verify-full
 let db = drivers.open(&url, PoolConfig::default())?;
 
-db.execute("UPDATE todo SET done = ? WHERE id = ?", params![true, 3])?;
+let changed = db.execute("UPDATE todo SET done = ? WHERE id = ?", params![true, 3])?;   // how many rows
 let id = db.insert("INSERT INTO todo (title) VALUES (?)", params!["write the manual"], "id")?;
 let titles = db.query_map("SELECT title FROM todo ORDER BY id", params![], |row| row.get::<String>("title"))?;
 ```
@@ -171,10 +171,31 @@ The rest of the code is the same for every database:
 - Values come back alike: integers as `Int`, a boolean as 1 or 0, which `row.get::<bool>` reads, and NUMERIC and dates as text.
 - `db.target().system` says which database it is (`sqlite`, `mysql` or `postgresql`), for the SQL that does differ, such as a table's definition.
 
+Statements that belong together run in a transaction, on one connection: COMMIT if the closure returns `Ok`, ROLLBACK if it returns `Err`, as Spring's `TransactionTemplate` does.
+The closure's `tx` runs everything that `db` runs, and a transaction inside it is a savepoint:
+
+```rust
+use keratine_db::{Isolation, TransactionOptions};
+
+db.transaction(|tx| {
+    let id = tx.insert("INSERT INTO todo (title) VALUES (?)", params![title], "id")?;
+    // If this fails, only its own statements are undone, and the insert above is kept.
+    let noted: Result<u64, DbError> = tx.transaction(|inner| inner.execute("INSERT INTO note (todo_id) VALUES (?)", params![id]));
+    Ok::<i64, DbError>(id)
+})?;
+
+// With an isolation level, or read-only, on each database in its own words.
+let report = TransactionOptions::new().isolation(Isolation::RepeatableRead).read_only();
+let open = db.transaction_with(report, |tx| tx.query("SELECT id FROM todo WHERE done = ?", params![false]))?;
+```
+
+A function that takes `&mut Transaction` has to be called in one, and a function that takes `&mut PooledConnection` runs inside a transaction, with `tx`, or outside, with `&mut db.connection()?`.
+
 For batch jobs, a result larger than memory is read a row at a time, and many rows go in a few round trips:
 
 ```rust
-// Streamed, or from a server-side cursor 1000 rows at a time with ?fetch_size=1000 in the URL.
+// Streamed, or from a server-side cursor 1000 rows at a time with ?fetch_size=1000 in the URL,
+// or for this job alone with db.with_fetch(Fetch::Cursor(1000)).query_each(…).
 let count = db.query_each("SELECT id, title FROM todo WHERE done = ?", params![false], |row| {
     export(row.get::<i64>("id")?, &row.get::<String>("title")?)
 })?;
@@ -201,7 +222,7 @@ let titles = named.query_map(
 named.transaction(|tx| tx.insert("INSERT INTO todo (title) VALUES (:title)", named_params! { title: "tea" }, "id"))?;
 ```
 
-Inside `db.transaction`, `tx.named()` takes `:name`s beside the `?` statements of the same transaction.
+Inside `db.transaction`, `tx.named()` takes `:name`s beside the `?` statements of the same transaction, and so does `connection.named()` on a connection that the code holds.
 
 ## Templates
 
@@ -359,6 +380,7 @@ So are the MySQL driver's packet framing, field reader and rows, and "What is pr
 The rest of Keratine is proved memory safe, with no functional contract.
 The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, in plain TCP and over TLS 1.3, also with `require_secure_transport=ON`, and against MariaDB 11, and the example serves its API on SQLite, on MySQL and on PostgreSQL, with only its URL changed.
 The PostgreSQL driver passes its live check against PostgreSQL 17, with SCRAM-SHA-256, streamed and fetched results, and batches pipelined and rewritten; `keratine-postgres/README.md` lists the runs.
+Both live checks also run nested transactions, isolation levels and read-only transactions against their servers, and `keratine-sqlite`'s tests do on SQLite.
 `kera-tls` replays RFC 8448's 1-RTT and HelloRetryRequest traces byte for byte, and its live check fetches `https://www.google.com/` with each of its three suites.
 Its live check also passes against `github.com`, `example.com` and `www.rfc-editor.org`, whose chains need P-384 keys.
 `keratine-client`'s live check (`bazel run //keratine-client:live_check`) fetches `http://example.com/` and `https://www.google.com/`, both chunked, and pages framed by `Content-Length` over both, each twice, the second time over the connection that the first one kept.

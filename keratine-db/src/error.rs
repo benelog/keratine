@@ -3,7 +3,7 @@ use std::fmt;
 /// What sort of failure a `DbError` is, as far as the application might act on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
-    /// The connection couldn't be made, or broke; the pool drops it.
+    /// The connection couldn't be made, or broke; the pool drops it. The same call may work later.
     Connection,
     /// A UNIQUE or PRIMARY KEY constraint refused a row.
     UniqueViolation,
@@ -15,6 +15,10 @@ pub enum ErrorKind {
     Conversion,
     /// The database refused the statement for another reason.
     Statement,
+    /// The program asked for something that can't be done, and nothing was sent to a database: a `:name` with no
+    /// value, a URL that no driver reads, an option with a bad value. It is a bug or a bad configuration, as
+    /// Spring's `InvalidDataAccessApiUsageException` is, and trying again changes nothing.
+    Usage,
 }
 
 /// A failure from the database or from reading its results.
@@ -51,6 +55,10 @@ impl DbError {
 
     pub fn statement(message: &str) -> DbError {
         DbError::new(ErrorKind::Statement, message)
+    }
+
+    pub fn usage(message: &str) -> DbError {
+        DbError::new(ErrorKind::Usage, message)
     }
 
     pub fn kind(&self) -> ErrorKind {

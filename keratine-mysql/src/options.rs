@@ -83,7 +83,7 @@ impl MySqlOptions {
     ///
     /// Other options are ignored.
     pub fn from_url(url: &str) -> Result<MySqlOptions, DbError> {
-        let bad = || DbError::connection("a MySQL URL looks like mysql://user:password@host:3306/database");
+        let bad = || DbError::usage("a MySQL URL looks like mysql://user:password@host:3306/database");
         let rest = url.strip_prefix("mysql://").ok_or_else(bad)?;
         let (rest, query) = match rest.find('?') {
             Some(at) => (&rest[..at], &rest[at + 1..]),
@@ -122,18 +122,18 @@ impl MySqlOptions {
                         "off" => TlsMode::Off,
                         "preferred" => TlsMode::Preferred,
                         "required" => TlsMode::Required,
-                        _ => return Err(DbError::connection("tls in a MySQL URL is off, preferred or required")),
+                        _ => return Err(DbError::usage("tls in a MySQL URL is off, preferred or required")),
                     }
                 }
                 "tls_ca" => options.tls_ca = Some(decode(value)?),
                 "tls_verify_host" => options.tls_verify_host = flag(key, value)?,
                 "fetch_size" => {
-                    options.fetch_size = Some(value.parse().map_err(|_| DbError::connection("fetch_size in a MySQL URL is a count"))?)
+                    options.fetch_size = Some(value.parse().map_err(|_| DbError::usage("fetch_size in a MySQL URL is a count"))?)
                 }
                 "rewrite_batched_statements" => options.rewrite_batched_statements = flag(key, value)?,
                 "statement_cache" => {
                     options.statement_cache =
-                        value.parse().map_err(|_| DbError::connection("statement_cache in a MySQL URL is a count"))?
+                        value.parse().map_err(|_| DbError::usage("statement_cache in a MySQL URL is a count"))?
                 }
                 _ => {}
             }
@@ -235,7 +235,7 @@ fn flag(key: &str, value: &str) -> Result<bool, DbError> {
     match value {
         "true" => Ok(true),
         "false" => Ok(false),
-        _ => Err(DbError::connection(&format!("{} in a MySQL URL is true or false", key))),
+        _ => Err(DbError::usage(&format!("{} in a MySQL URL is true or false", key))),
     }
 }
 
@@ -249,7 +249,7 @@ fn decode(text: &str) -> Result<String, DbError> {
             let low = (bytes[i + 2] as char).to_digit(16);
             match (high, low) {
                 (Some(high), Some(low)) => out.push((high * 16 + low) as u8),
-                _ => return Err(DbError::connection("bad percent escape in the MySQL URL")),
+                _ => return Err(DbError::usage("bad percent escape in the MySQL URL")),
             }
             i += 3;
         } else {
@@ -257,7 +257,7 @@ fn decode(text: &str) -> Result<String, DbError> {
             i += 1;
         }
     }
-    String::from_utf8(out).map_err(|_| DbError::connection("the MySQL URL is not UTF-8"))
+    String::from_utf8(out).map_err(|_| DbError::usage("the MySQL URL is not UTF-8"))
 }
 
 static SCHEMES: [&str; 2] = ["mysql", "mariadb"];

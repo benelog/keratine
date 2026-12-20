@@ -97,6 +97,6 @@ impl TodoRepository {
 
     /// Whether there was such a todo to delete.
     pub fn delete(&self, id: i64) -> Result<bool, DbError> {
-        Ok(self.db.execute("DELETE FROM todo WHERE id = ?", params![id])?.rows_affected > 0)
+        Ok(self.db.execute("DELETE FROM todo WHERE id = ?", params![id])? > 0)
     }
 }

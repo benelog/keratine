@@ -1,9 +1,9 @@
 //! Runs the PostgreSQL driver against a live server, given as a URL: creates a table, writes, reads and drops it,
 //! with the same SQL, `?` placeholders included, that the other drivers take.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use keratine_db::{params, Connection, Database, DbError, Drivers, ErrorKind, Fetch, PoolConfig, Value};
+use keratine_db::{named_params, params, Connection, Database, DbError, Drivers, ErrorKind, Fetch, Isolation, PoolConfig, PooledConnection, TransactionOptions, Value};
 use keratine_postgres::{PostgresDriver, PostgresOptions};
 
 /// How many times this session's connection parsed a statement that it named, as the server shows them.
@@ -73,7 +73,7 @@ fn check(url: &str) -> Result<(), DbError> {
     assert!(!rows[1].get::<bool>("done")?);
 
     let changed = db.execute("UPDATE keratine_check SET done = ? WHERE done = ?", params![true, false])?;
-    assert_eq!(changed.rows_affected, 1);
+    assert_eq!(changed, 1);
 
     // A failed transaction rolls back, and the connection serves the next statement.
     let failed: Result<(), DbError> = db.transaction(|tx| {
@@ -95,7 +95,93 @@ fn check(url: &str) -> Result<(), DbError> {
 
     db.execute_batch("DROP TABLE keratine_check")?;
     println!("pool {:?}", db.state());
+    transactions(&db)?;
+    aborted(&db)?;
+    pool_checks(url)?;
     large(&db, url)
+}
+
+/// What the pool's check of a resting connection costs: the same statements with a check at every use, and with the
+/// default, which skips it for a connection that came back less than half a second ago.
+fn pool_checks(url: &str) -> Result<(), DbError> {
+    for (label, interval) in [("checked at every use", Duration::ZERO), ("checked after a rest", PoolConfig::default().validation_interval)] {
+        let db = Drivers::new().with(PostgresDriver).open(url, PoolConfig { max_connections: 1, validation_interval: interval, ..PoolConfig::default() })?;
+        db.query_one("SELECT 1 AS n", params![])?;
+        let started = Instant::now();
+        for _ in 0..2000 {
+            db.query_one("SELECT 1 AS n", params![])?;
+        }
+        println!("2000 statements through the pool, {}: {:?}", label, started.elapsed());
+    }
+    Ok(())
+}
+
+fn count(connection: &mut PooledConnection) -> Result<i64, DbError> {
+    connection.query_one("SELECT count(*) AS n FROM keratine_tx", params![])?.ok_or_else(|| DbError::statement("no count"))?.get::<i64>("n")
+}
+
+/// Whether a transaction at `isolation` sees a row that another connection commits after its first read.
+fn sees_a_later_commit(db: &Database, isolation: Isolation, id: i64) -> Result<bool, DbError> {
+    db.transaction_with(TransactionOptions::new().isolation(isolation), |tx| {
+        let before = count(tx)?;
+        // On the pool, so on another connection, and committed at once.
+        db.execute("INSERT INTO keratine_tx (id, name) VALUES (?, ?)", params![id, format!("later {}", id)])?;
+        Ok(count(tx)? > before)
+    })
+}
+
+/// Savepoints, isolation levels and a read-only transaction, as the server runs them.
+fn transactions(db: &Database) -> Result<(), DbError> {
+    db.execute_batch("DROP TABLE IF EXISTS keratine_tx; CREATE TABLE keratine_tx (id BIGINT PRIMARY KEY, name VARCHAR(100) NOT NULL UNIQUE)")?;
+    let insert = "INSERT INTO keratine_tx (id, name) VALUES (?, ?)";
+    db.transaction(|tx| {
+        tx.execute(insert, params![1, "kept"])?;
+        // The duplicate fails the inner transaction, which takes "undone" with it, and the outer one goes on.
+        let inner: Result<(), DbError> = tx.transaction(|inner| {
+            inner.execute(insert, params![2, "undone"])?;
+            inner.execute(insert, params![3, "kept"])?;
+            Ok(())
+        });
+        assert!(inner.unwrap_err().is_unique_violation());
+        tx.transaction(|inner| inner.named().execute("INSERT INTO keratine_tx (id, name) VALUES (:id, :name)", named_params! { id: 4, name: "also kept" }))?;
+        tx.transaction(|inner| {
+            inner.execute(insert, params![5, "marked"])?;
+            inner.set_rollback_only();
+            Ok::<(), DbError>(())
+        })
+    })?;
+    let names = db.query_map("SELECT name FROM keratine_tx ORDER BY id", params![], |row| row.get::<String>("name"))?;
+    assert_eq!(names, vec!["kept".to_string(), "also kept".to_string()]);
+    println!("savepoints: the failed and the marked inner transactions were undone, and the outer one committed");
+
+    assert!(sees_a_later_commit(db, Isolation::ReadCommitted, 10)?);
+    assert!(!sees_a_later_commit(db, Isolation::RepeatableRead, 11)?);
+    println!("isolation: READ COMMITTED saw another connection's commit, and REPEATABLE READ did not");
+
+    let read_only = TransactionOptions::new().isolation(Isolation::Serializable).read_only();
+    let refused: Result<u64, DbError> = db.transaction_with(read_only, |tx| {
+        assert_eq!(count(tx)?, 4);
+        tx.execute(insert, params![20, "refused"])
+    });
+    let refused = refused.unwrap_err();
+    println!("read-only: a change was refused: {}", refused);
+    assert_eq!(refused.sql_state(), Some("25006"));
+    assert_eq!(db.transaction_with(read_only, |tx| count(tx))?, 4);
+    db.execute(insert, params![21, "written after"])?;
+    db.execute_batch("DROP TABLE keratine_tx")
+}
+
+/// A transaction that an error aborted can't be committed, and says so.
+fn aborted(db: &Database) -> Result<(), DbError> {
+    let swallowed: Result<(), DbError> = db.transaction(|tx| {
+        let _ = tx.query("SELECT nothing", params![]);
+        Ok(())
+    });
+    let swallowed = swallowed.unwrap_err();
+    println!("an aborted transaction's COMMIT: {}", swallowed);
+    assert_eq!(swallowed.sql_state(), Some("25P02"));
+    assert_eq!(db.query_one("SELECT 1 AS n", params![])?.unwrap().get::<i64>("n")?, 1);
+    Ok(())
 }
 
 /// Batches, and results read a row at a time, by streaming and with a fetch size.
@@ -143,7 +229,7 @@ fn large(db: &Database, url: &str) -> Result<(), DbError> {
         let started = Instant::now();
         let mut sum = 0i64;
         let mut done = 0;
-        let rows = db.query_each_with(sql, params![0], fetch, |row| {
+        let rows = db.with_fetch(fetch).query_each(sql, params![0], |row| {
             sum += row.get::<i64>("id")?;
             if row.get::<bool>("done")? {
                 done += 1;
@@ -158,7 +244,8 @@ fn large(db: &Database, url: &str) -> Result<(), DbError> {
     for fetch in [Fetch::Stream, Fetch::Cursor(100)] {
         let mut seen = 0;
         let stopped = one
-            .query_each_with(sql, params![0], fetch, |_| {
+            .with_fetch(fetch)
+            .query_each(sql, params![0], |_| {
                 seen += 1;
                 if seen == 250 { Err(DbError::statement("enough")) } else { Ok(()) }
             })
@@ -169,7 +256,8 @@ fn large(db: &Database, url: &str) -> Result<(), DbError> {
     // In a transaction, a fetch size works the same, and so does a batch.
     let in_transaction = one.transaction(|tx| {
         tx.execute_many("DELETE FROM keratine_large WHERE id = ?", &[vec![Value::Int(1)], vec![Value::Int(2)]])?;
-        tx.query_each_with("SELECT id FROM keratine_large", params![], Fetch::Cursor(500), |_| Ok(()))
+        tx.set_fetch(Fetch::Cursor(500));
+        tx.query_each("SELECT id FROM keratine_large", params![], |_| Ok(()))
     })?;
     assert_eq!(in_transaction, 19_998);
     db.execute_batch("DROP TABLE keratine_large")?;

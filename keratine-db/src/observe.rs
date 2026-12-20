@@ -28,15 +28,19 @@ pub enum StatementKind {
     Execute,
     /// `query`: one statement that returns rows.
     Query,
-    /// `execute_batch`: statements separated by `;`, such as a schema script or `BEGIN`.
+    /// `execute_batch`: statements separated by `;`, such as a schema script.
     Batch,
+    /// A transaction's start or end, or a savepoint's, which the pool asks of the driver. The event's `sql` says it
+    /// in standard SQL, as `BEGIN ISOLATION LEVEL SERIALIZABLE` or `ROLLBACK TO SAVEPOINT keratine_1`, whatever
+    /// the driver sent.
+    Transaction,
 }
 
 /// One statement that ran, as a `StatementObserver` sees it once it has finished.
 pub struct StatementEvent<'a> {
     pub target: &'a DbTarget,
     /// The SQL as the application wrote it, with `?` or `:name` for each parameter; the parameters themselves are not here.
-    /// A `NamedDatabase`'s SQL is shown with its names, so a list's length doesn't make it another statement.
+    /// SQL with `:name`s is shown with its names, so a list's length doesn't make it another statement.
     pub sql: &'a str,
     pub kind: StatementKind,
     /// The rows that a query returned, or that an execute changed.

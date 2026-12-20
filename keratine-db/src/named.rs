@@ -1,11 +1,12 @@
 //! Named parameters, as Spring's `NamedParameterJdbcTemplate` has them: SQL with `:name` in place of `?`, and the
 //! values given by name.
 //!
-//! `NamedDatabase` and `NamedTransaction` take such SQL, as `Database` and `Transaction` take SQL with `?`.
+//! `NamedDatabase` and `NamedConnection` take such SQL, as `Database` and `PooledConnection` take SQL with `?`.
 //! The SQL is turned into the `?` form that every driver takes before it is sent, so a driver never sees a name.
 //! A name used twice binds its value twice, and a list given with `list` becomes one `?` per element, for `IN (:ids)`.
 
-use crate::{Database, DbError, Executed, PooledConnection, Row, Value};
+use crate::pooled::{first, map_rows};
+use crate::{Database, DbError, PooledConnection, Row, TransactionOptions, Value};
 
 /// What one name binds: a value, or a list that becomes `?, ?, ?` in the SQL.
 #[derive(Clone, Debug, PartialEq)]
@@ -92,7 +93,7 @@ impl NamedParams {
     /// is left alone, as PostgreSQL's cast is.
     /// A `\` doesn't escape a quote, as in SQLite and standard SQL; MySQL's `'it\'s'` should be written `'it''s'`.
     ///
-    /// It fails, without running anything, if a name has no value, if a list is empty (`IN ()` is not SQL), or if the
+    /// It fails with a `Usage` error, without running anything, if a name has no value, if a list is empty (`IN ()` is not SQL), or if the
     /// SQL also has a `?`, since mixing the two would bind values by position and by name at once.
     pub fn expand(&self, sql: &str) -> Result<(String, Vec<Value>), DbError> {
         let bytes = sql.as_bytes();
@@ -111,7 +112,7 @@ impl NamedParams {
             } else if byte == b'/' && next == Some(b'*') {
                 i = after_block_comment(bytes, i + 2);
             } else if byte == b'?' {
-                return Err(DbError::statement("SQL with named parameters can't also have a ? placeholder"));
+                return Err(DbError::usage("SQL with named parameters can't also have a ? placeholder"));
             } else if byte == b':' && next == Some(b':') {
                 i += 2;
             } else if byte == b':' && matches!(next, Some(start) if is_name_start(start)) {
@@ -129,14 +130,14 @@ impl NamedParams {
                     }
                     Some(Param::List(list)) => {
                         if list.is_empty() {
-                            return Err(DbError::statement(&format!("the list for the SQL parameter :{} is empty", name)));
+                            return Err(DbError::usage(&format!("the list for the SQL parameter :{} is empty", name)));
                         }
                         for (k, value) in list.iter().enumerate() {
                             out.push_str(if k == 0 { "?" } else { ", ?" });
                             values.push(value.clone());
                         }
                     }
-                    None => return Err(DbError::statement(&format!("no value for the SQL parameter :{}", name))),
+                    None => return Err(DbError::usage(&format!("no value for the SQL parameter :{}", name))),
                 }
                 copied = end;
                 i = end;
@@ -190,7 +191,9 @@ fn after_block_comment(bytes: &[u8], mut i: usize) -> usize {
 
 /// A `Database` for SQL with `:name` placeholders, as Spring's `NamedParameterJdbcTemplate` wraps a `JdbcTemplate`.
 ///
-/// It shares the pool and the observer of the `Database` it came from, and is shared by cloning, as that is.
+/// It shares the pool, the observer and the fetch setting of the `Database` it came from, and is shared by cloning,
+/// as that is. Each statement method takes a connection, runs the statement as `NamedConnection`'s method of the
+/// same name does, and gives the connection back.
 /// An observer sees each statement's SQL as written, with its names, so the same query with lists of different
 /// lengths is one statement in a trace.
 #[derive(Clone)]
@@ -208,17 +211,18 @@ impl NamedDatabase {
         &self.db
     }
 
-    pub fn execute(&self, sql: &str, params: &NamedParams) -> Result<Executed, DbError> {
-        self.db.connection()?.execute_named(sql, params)
+    /// Runs one statement that returns no rows; returns how many rows it changed.
+    pub fn execute(&self, sql: &str, params: &NamedParams) -> Result<u64, DbError> {
+        self.db.connection()?.named().execute(sql, params)
     }
 
     pub fn query(&self, sql: &str, params: &NamedParams) -> Result<Vec<Row>, DbError> {
-        self.db.connection()?.query_named(sql, params)
+        self.db.connection()?.named().query(sql, params)
     }
 
     /// The first row, or `None` if there is none.
     pub fn query_one(&self, sql: &str, params: &NamedParams) -> Result<Option<Row>, DbError> {
-        self.db.connection()?.query_one_named(sql, params)
+        self.db.connection()?.named().query_one(sql, params)
     }
 
     /// Each row turned into a `T` by `map`.
@@ -226,80 +230,124 @@ impl NamedDatabase {
     where
         F: FnMut(&Row) -> Result<T, DbError>,
     {
-        self.db.connection()?.query_map_named(sql, params, map)
+        self.db.connection()?.named().query_map(sql, params, map)
     }
 
     /// Runs one INSERT and returns the key that the database generated for the column `key`.
     pub fn insert(&self, sql: &str, params: &NamedParams, key: &str) -> Result<i64, DbError> {
-        self.db.connection()?.insert_named(sql, params, key)
+        self.db.connection()?.named().insert(sql, params, key)
     }
 
-    /// Hands each row to `each` as it arrives, keeping none, as the connection's options say; returns the count.
+    /// Hands each row to `each` as it arrives, keeping none, fetched as the `Database`'s `with_fetch` or the URL's
+    /// options say; returns the count.
     pub fn query_each<F>(&self, sql: &str, params: &NamedParams, each: F) -> Result<u64, DbError>
     where
         F: FnMut(&Row) -> Result<(), DbError>,
     {
-        self.db.connection()?.query_each_named(sql, params, each)
+        self.db.connection()?.named().query_each(sql, params, each)
     }
 
     /// Runs the statement once for each `NamedParams` in `batch`; returns the rows changed in all.
     /// Every element has to make the same SQL, so a list bound in one has the same length in all.
     pub fn execute_many(&self, sql: &str, batch: &[NamedParams]) -> Result<u64, DbError> {
-        self.db.connection()?.execute_many_named(sql, batch)
+        self.db.connection()?.named().execute_many(sql, batch)
     }
 
     /// `Database::transaction`, with the statements inside written with `:name`s.
     pub fn transaction<T, E, F>(&self, work: F) -> Result<T, E>
     where
         E: From<DbError>,
-        F: FnOnce(&mut NamedTransaction) -> Result<T, E>,
+        F: FnOnce(&mut NamedConnection) -> Result<T, E>,
     {
-        self.db.transaction(|tx| work(&mut tx.named()))
+        self.transaction_with(TransactionOptions::new(), work)
+    }
+
+    /// `Database::transaction_with`, with the statements inside written with `:name`s.
+    pub fn transaction_with<T, E, F>(&self, options: TransactionOptions, work: F) -> Result<T, E>
+    where
+        E: From<DbError>,
+        F: FnOnce(&mut NamedConnection) -> Result<T, E>,
+    {
+        self.db.transaction_with(options, |tx| work(&mut tx.named()))
     }
 }
 
-/// The statements of one transaction, with `:name` placeholders: from `NamedDatabase::transaction`, or from
-/// `Transaction::named` to mix them with `?` ones.
-pub struct NamedTransaction<'t> {
-    connection: &'t mut PooledConnection,
+/// A connection for SQL with `:name` placeholders: from `PooledConnection::named`, from `tx.named()` inside a
+/// transaction to mix them with `?` ones, or handed to the closure of `NamedDatabase::transaction`.
+///
+/// Each method turns the SQL into its `?` form and runs it as the connection's method of the same name does, with
+/// the SQL as written shown to the observer.
+pub struct NamedConnection<'c> {
+    connection: &'c mut PooledConnection,
 }
 
-impl NamedTransaction<'_> {
-    pub(crate) fn new(connection: &mut PooledConnection) -> NamedTransaction<'_> {
-        NamedTransaction { connection }
+impl NamedConnection<'_> {
+    pub(crate) fn new(connection: &mut PooledConnection) -> NamedConnection<'_> {
+        NamedConnection { connection }
     }
 
-    pub fn execute(&mut self, sql: &str, params: &NamedParams) -> Result<Executed, DbError> {
-        self.connection.execute_named(sql, params)
+    /// Runs one statement that returns no rows; returns how many rows it changed.
+    pub fn execute(&mut self, sql: &str, params: &NamedParams) -> Result<u64, DbError> {
+        let (positional, values) = params.expand(sql)?;
+        self.connection.run_execute(sql, &positional, &values)
     }
 
     pub fn query(&mut self, sql: &str, params: &NamedParams) -> Result<Vec<Row>, DbError> {
-        self.connection.query_named(sql, params)
+        let (positional, values) = params.expand(sql)?;
+        self.connection.run_query(sql, &positional, &values)
     }
 
+    /// The first row, or `None` if there is none.
     pub fn query_one(&mut self, sql: &str, params: &NamedParams) -> Result<Option<Row>, DbError> {
-        self.connection.query_one_named(sql, params)
+        Ok(first(self.query(sql, params)?))
     }
 
+    /// Each row turned into a `T` by `map`.
     pub fn query_map<T, F>(&mut self, sql: &str, params: &NamedParams, map: F) -> Result<Vec<T>, DbError>
     where
         F: FnMut(&Row) -> Result<T, DbError>,
     {
-        self.connection.query_map_named(sql, params, map)
+        map_rows(self.query(sql, params)?, map)
     }
 
+    /// Runs one INSERT and returns the key that the database generated for the column `key`.
     pub fn insert(&mut self, sql: &str, params: &NamedParams, key: &str) -> Result<i64, DbError> {
-        self.connection.insert_named(sql, params, key)
+        let (positional, values) = params.expand(sql)?;
+        self.connection.run_insert(sql, &positional, &values, key)
     }
 
-    pub fn query_each<F>(&mut self, sql: &str, params: &NamedParams, each: F) -> Result<u64, DbError>
+    /// Hands each row to `each` as it arrives, keeping none, fetched as the connection's `set_fetch` says; returns
+    /// the count.
+    pub fn query_each<F>(&mut self, sql: &str, params: &NamedParams, mut each: F) -> Result<u64, DbError>
     where
         F: FnMut(&Row) -> Result<(), DbError>,
     {
-        self.connection.query_each_named(sql, params, each)
+        let (positional, values) = params.expand(sql)?;
+        self.connection.run_query_each(sql, &positional, &values, &mut each)
     }
 
+    /// Runs the statement once for each `NamedParams` in `batch`; returns the rows changed in all.
+    /// Every element has to make the same SQL, so a list bound in one has the same length in all.
     pub fn execute_many(&mut self, sql: &str, batch: &[NamedParams]) -> Result<u64, DbError> {
-        self.connection.execute_many_named(sql, batch)
+        let mut positional = String::new();
+        let mut rows = Vec::with_capacity(batch.len());
+        for (i, params) in batch.iter().enumerate() {
+            let (expanded, values) = params.expand(sql)?;
+            if i == 0 {
+                positional = expanded;
+            } else if expanded != positional {
+                return Err(DbError::usage("the lists bound in a batch differ in length, so its statements differ"));
+            }
+            rows.push(values);
+        }
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        self.connection.run_execute_many(sql, &positional, &rows)
+    }
+
+    /// The connection underneath, for SQL with `?` placeholders.
+    pub fn connection(&mut self) -> &mut PooledConnection {
+        self.connection
     }
 }

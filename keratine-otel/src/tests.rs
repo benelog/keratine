@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use kera_otlp::{ExporterConfig, Sink};
 use keratine::{App, HttpError, Json, Method, Refused, Request, RequestObserver, Response, Status};
-use keratine_db::{params, Connect, Connection, Database, DbError, DbTarget, ErrorKind, Executed, PoolConfig, Row, Value};
+use keratine_db::{params, Connect, Connection, Database, DbError, DbTarget, ErrorKind, PoolConfig, Row, Value};
 
 use crate::sql::summarize;
 use crate::Otel;
@@ -28,11 +28,16 @@ impl Sink for Keeper {
 struct Fake;
 
 impl Connection for Fake {
-    fn execute(&mut self, sql: &str, _params: &[Value]) -> Result<Executed, DbError> {
+    fn execute(&mut self, sql: &str, _params: &[Value]) -> Result<u64, DbError> {
         if sql.contains("duplicate") {
             return Err(DbError::from_database(ErrorKind::UniqueViolation, 2067, None, "UNIQUE constraint failed"));
         }
-        Ok(Executed { rows_affected: 1, last_insert_id: Some(1) })
+        Ok(1)
+    }
+
+    fn insert(&mut self, sql: &str, params: &[Value], _key: &str) -> Result<i64, DbError> {
+        self.execute(sql, params)?;
+        Ok(1)
     }
 
     fn query(&mut self, _sql: &str, _params: &[Value]) -> Result<Vec<Row>, DbError> {

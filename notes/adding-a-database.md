@@ -75,6 +75,7 @@ If the SQL has no `?`, it goes as it is, so SQL written in the database's own st
 
 - `execute` and `query` run exactly one statement, and a second one in the same text is refused, by the server or by the driver.
   This is what makes SQL built by concatenation unable to stack a second statement.
+  `execute` returns how many rows the statement changed, and nothing else: a generated key is `insert`'s to return.
 - A parameter is never written into SQL text: it is bound, as MySQL's prepared statements and PostgreSQL's Bind do.
   MySQL's `rewrite_batched_statements` keeps that rule, and the feature of Connector/J that breaks it (joining UPDATEs with `;`) was left out for that reason.
 - `execute_batch` runs a script of several statements with no parameters, as a schema file is.
@@ -117,31 +118,43 @@ Every failure is a `DbError` whose `ErrorKind` the application can act on:
 | `ForeignKeyViolation` | 787 | 1216, 1217, 1451, 1452 | 23503 | ORA-02291, ORA-02292 |
 | `Connection` | can't open, I/O | 1045 (login), 2006, 2013 (lost) and others | class 08, 28, 57P, FATAL | ORA-01017 (login), ORA-03113, ORA-03114, ORA-12xxx |
 | `Statement` | the rest | the rest | the rest | the rest |
+| `Usage` | a URL that can't be read | a URL or an option that can't be read | the same | the same |
 
 Use `DbError::from_database(kind, code, sql_state, message)` for a database with numeric codes, as Oracle's `ORA-` numbers are, and `DbError::with_sql_state` for one with SQLSTATE alone, as PostgreSQL.
 A `Connection` error marks the pooled connection broken, and the pool closes it instead of handing it out again, so a failure that leaves the connection out of step with the server has to be a `Connection` error.
+`Usage` is for what the program asked wrongly before any server saw it, such as a URL's option with a bad value, so that an application that retries `Connection` errors doesn't retry a typo.
 A method that reads input from the server returns `Err` on anything malformed: a panic aborts the whole process (`AGENTS.md`).
 
 ### The new row's key: `insert`
 
 `insert(sql, params, key)` returns the key that the database generated, so the same code gets the new row's id everywhere.
-SQLite and MySQL report it with every INSERT, and the trait's default takes it from `Executed::last_insert_id`.
+The trait has no default for it, since each database has its own source: SQLite and MySQL report the id with the INSERT's reply, and their drivers return it.
 PostgreSQL has nothing of the kind, so its driver appends `RETURNING key`.
 Oracle neither; its driver appends `RETURNING key INTO :n` with an output bind, which is how Oracle's JDBC driver returns generated keys.
 `key` is the column's name as the application wrote it; write a plain name unquoted, so that the database folds its case as it folded the table's (Oracle folds to upper case).
 
 ### Transactions
 
-`Database::transaction` runs `BEGIN`, then `COMMIT` or `ROLLBACK`, through `execute_batch`.
-That suits SQLite, MySQL and PostgreSQL, but Oracle starts a transaction by itself with the first change, and `BEGIN` alone is the start of a PL/SQL block there.
-So the Oracle driver has to take those three words in `execute_batch`: `BEGIN` does nothing on the server, and `COMMIT` and `ROLLBACK` run as they are, or as the protocol's own calls.
-A cleaner way, which the next driver that needs it should add to `keratine-db` rather than work around, is three methods on `Connection`, `begin`, `commit` and `rollback`, whose defaults run those statements and which `Database::transaction` calls; observers should still see `BEGIN`, `COMMIT` and `ROLLBACK` as statements, as `keratine-db`'s tests expect.
+`transaction` calls `Connection::begin(options)`, then `commit` or `rollback`, and for a transaction inside another `savepoint`, then `release_savepoint` or `rollback_to_savepoint`.
+The defaults send standard SQL through `execute_batch`: `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT name`, `RELEASE SAVEPOINT name` and `ROLLBACK TO SAVEPOINT name; RELEASE SAVEPOINT name`.
+The pool tells observers of each as a statement, in those words, whatever the driver sends.
+
+- **`begin` is the one that every driver writes,** since `TransactionOptions` has an isolation level and read-only, and no SQL for them is common: PostgreSQL takes them in `BEGIN`, MySQL in `SET TRANSACTION` before `START TRANSACTION READ ONLY`, and SQLite has one level and `PRAGMA query_only`.
+  The default refuses options with a `Usage` error, so a driver without its own `begin` never runs a transaction at a level that wasn't asked for.
+  A level that the database lacks becomes the next stronger one; Oracle has `READ COMMITTED` and `SERIALIZABLE`, so `REPEATABLE READ` becomes `SERIALIZABLE`, and `READ UNCOMMITTED` becomes `READ COMMITTED`.
+- **Oracle starts a transaction by itself** with the first change, and `BEGIN` alone is the start of a PL/SQL block there, so its `begin` sends `SET TRANSACTION ISOLATION LEVEL …` or `SET TRANSACTION READ ONLY` when options ask, and nothing otherwise.
+  It has `SAVEPOINT` and `ROLLBACK TO SAVEPOINT` but no `RELEASE`, so `release_savepoint` does nothing and `rollback_to_savepoint` sends the rollback alone.
+- **Override the rest where the protocol has a cheaper way,** as the MySQL driver sends each as one COM_QUERY, since its `execute_batch` turns multi-statements on and off around a script.
+- **`commit` has to fail if nothing was committed.**
+  PostgreSQL answers the `COMMIT` of a transaction that an error aborted with `ROLLBACK` and no error, and its driver turns that into one.
+
 Outside `transaction`, every statement commits by itself on every database, which for Oracle means the driver commits after each statement (OCI's `OCI_COMMIT_ON_SUCCESS`, or TTC's auto-commit flag).
 
 ### Large results: `query_each` and `Fetch`
 
 `query_each(sql, params, fetch, each)` hands each row to a callback and keeps none.
 `Fetch::Stream` has the server send the whole result and the driver read it a row at a time; `Fetch::Cursor(n)` asks for `n` rows at a time; `Fetch::Configured` is `Cursor(n)` if the URL has `fetch_size=n`, and `Stream` without it.
+The application sets it on a `Database` or a connection, `db.with_fetch(Fetch::Cursor(1000))`, and the pool passes it to the driver with each `query_each`.
 An error from the callback stops the reading, and the driver reads and drops what the server still sends, or closes the cursor, so the connection stays in step; check that with a callback that stops after 250 rows, as both live checks do.
 Oracle fetches in arrays anyway (the prefetch and array size of OCI, or the row count of a TTC fetch), so `Cursor(n)` is that size, and `Stream` a size the driver picks, such as 100.
 The trait's default reads every row first, so a driver can start without it and the application's code still runs.
@@ -160,6 +173,7 @@ Say in the docs whether a batch that fails part way keeps the rows before the er
 ### The rest of `Connection` and `Connect`
 
 - `is_alive` is the cheapest round trip that runs nothing: MySQL's COM_PING, PostgreSQL's Sync alone, Oracle's ping (OCI's `OCIPing`, or the TTC ping).
+  The pool calls it only for a connection that has rested longer than `PoolConfig::validation_interval`.
 - `Connect::target` names the database as OpenTelemetry's semantic conventions do, with `system` as their `db.system.name` (`oracle.db` for Oracle), `namespace` as the database or service name, and the host and port; never the password.
   `keratine-otel` needs no change for a new database.
 - `Connect::connection_limit` caps the pool when more connections make no sense, as SQLite's in-memory database caps it at one; a server database leaves it `None`.
@@ -198,7 +212,7 @@ For Oracle, also: `CREATE TABLE IF NOT EXISTS` only from 23ai, `FETCH FIRST n RO
 
 - **Unit tests** in `src/tests.rs`, which need no server: placeholder rewriting with every kind of quote and comment, values from each type, the error mapping, the URL and its options, messages built byte for byte, and the parser on cut and malformed input.
   `keratine-postgres/src/tests.rs` is the model.
-- **A live check**, `live/main.rs`, run with `bazel run //keratine-oracle:live_check -- URL`: every kind of value written and read back, a unique violation, a rollback, the statement cache counted by the server's own statistics, `insert`, `query_each` streamed and with a fetch size, a callback that stops early, and `execute_many` with a batch that fails part way.
+- **A live check**, `live/main.rs`, run with `bazel run //keratine-oracle:live_check -- URL`: every kind of value written and read back, a unique violation, a rollback, a nested transaction undone with the outer one kept, an isolation level seen by what another connection's commit shows, a change refused in a read-only transaction, the statement cache counted by the server's own statistics, `insert`, `query_each` streamed and with a fetch size, a callback that stops early, and `execute_many` with a batch that fails part way.
   `keratine-postgres/live/main.rs` and `keratine-mysql/live/main.rs` are the models; record each run that passed, with the commands that start the server, in the crate's `README.md`, as `keratine-mysql/README.md` does.
   For Oracle, `docker run -d -p 127.0.0.1:1521:1521 -e ORACLE_PASSWORD=… gvenzl/oracle-free` starts a server.
 - **The example on the new database:** `bazel run //example-todo:todo -- --db oracle://…`, after adding the table's definition for it.

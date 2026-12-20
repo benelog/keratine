@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use kera_tls::TlsConfig;
 use kera_x509::TrustAnchors;
-use keratine_db::{Connection, DbError, ErrorKind, Executed, Fetch, Row, Value};
+use keratine_db::{Connection, DbError, ErrorKind, Fetch, Row, TransactionOptions, Value};
 
 use crate::channel::Channel;
 use crate::message::{broken, Fields, Message, Writer};
@@ -760,9 +760,28 @@ impl PostgresConnection {
 }
 
 impl Connection for PostgresConnection {
-    fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Executed, DbError> {
+    fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64, DbError> {
         let outcome = self.run(sql, params, 0, &mut Sink::Discard)?;
-        Ok(Executed { rows_affected: sql::rows_of_tag(&outcome.tag), last_insert_id: None })
+        Ok(sql::rows_of_tag(&outcome.tag))
+    }
+
+    /// PostgreSQL's BEGIN takes the options as standard SQL writes them, as `BEGIN ISOLATION LEVEL SERIALIZABLE READ
+    /// ONLY`, and the server refuses changes in a read-only transaction (SQLSTATE 25006).
+    /// COMMIT, ROLLBACK and the savepoints are the trait's own, each one simple query.
+    fn begin(&mut self, options: &TransactionOptions) -> Result<(), DbError> {
+        self.execute_batch(&options.begin_sql())
+    }
+
+    /// PostgreSQL answers the COMMIT of a transaction that an error aborted with ROLLBACK, and no error, so a closure
+    /// that swallowed the error would be told that its changes were kept. That is an error here, as it is in
+    /// PostgreSQL's JDBC driver (`raiseExceptionOnSilentRollback`).
+    fn commit(&mut self) -> Result<(), DbError> {
+        let aborted = self.status == b'E';
+        self.execute_batch("COMMIT")?;
+        if aborted {
+            return Err(DbError::with_sql_state(ErrorKind::Statement, "25P02", "the transaction had failed at an earlier statement, so its COMMIT rolled it back"));
+        }
+        Ok(())
     }
 
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {

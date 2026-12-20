@@ -9,7 +9,7 @@ mod ffi;
 use std::sync::Arc;
 use std::time::Duration;
 
-use keratine_db::{percent_decode, Connect, Connection, Database, DbError, DbTarget, Driver, ErrorKind, Executed, Fetch, PoolConfig, Row, Value};
+use keratine_db::{percent_decode, Connect, Connection, Database, DbError, DbTarget, Driver, ErrorKind, Fetch, PoolConfig, Row, TransactionOptions, Value};
 
 const SQLITE_OK: i32 = 0;
 const SQLITE_ROW: i32 = 100;
@@ -67,7 +67,7 @@ impl SqliteOptions {
         }
         let millis = self.busy_timeout.as_millis().min(i32::MAX as u128) as i32;
         ffi::ksq_busy_timeout(handle, millis);
-        let mut connection = SqliteConnection { handle };
+        let mut connection = SqliteConnection { handle, query_only: false };
         for sql in &self.setup {
             connection.execute_batch(sql)?;
         }
@@ -79,11 +79,11 @@ impl SqliteOptions {
     pub fn from_url(url: &str) -> Result<SqliteOptions, DbError> {
         let rest = match url.split_once(':') {
             Some((scheme, rest)) if scheme.eq_ignore_ascii_case("sqlite") => rest,
-            _ => return Err(DbError::connection("an SQLite URL looks like sqlite:todo.db, sqlite:///var/db/todo.db or sqlite::memory:")),
+            _ => return Err(DbError::usage("an SQLite URL looks like sqlite:todo.db, sqlite:///var/db/todo.db or sqlite::memory:")),
         };
         let path = rest.strip_prefix("//").unwrap_or(rest);
         if path.is_empty() {
-            return Err(DbError::connection("an SQLite URL names a file, as sqlite:todo.db, or sqlite::memory:"));
+            return Err(DbError::usage("an SQLite URL names a file, as sqlite:todo.db, or sqlite::memory:"));
         }
         let path = percent_decode(path)?;
         Ok(if path == ":memory:" { SqliteOptions::memory() } else { SqliteOptions::file(&path) })
@@ -129,6 +129,8 @@ impl Connect for SqliteOptions {
 /// One connection to an SQLite database.
 pub struct SqliteConnection {
     handle: usize,
+    /// A read-only transaction is open, so `PRAGMA query_only` is on until it ends.
+    query_only: bool,
 }
 
 impl Drop for SqliteConnection {
@@ -272,15 +274,61 @@ fn starts_with_keyword(sql: &str, keyword: &str) -> bool {
     trimmed.len() >= keyword.len() && trimmed[..keyword.len()].eq_ignore_ascii_case(keyword)
 }
 
+impl SqliteConnection {
+    /// Ends a transaction with `sql`, and lets the connection write again if the transaction was read-only.
+    fn end(&mut self, sql: &str) -> Result<(), DbError> {
+        let ended = self.execute_batch(sql);
+        if self.query_only {
+            self.query_only = false;
+            self.execute_batch("PRAGMA query_only = OFF")?;
+        }
+        ended
+    }
+}
+
 impl Connection for SqliteConnection {
-    fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Executed, DbError> {
+    fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64, DbError> {
         let statement = self.prepare_one(sql, params)?;
         while self.step(&statement)? {}
         drop(statement);
-        let rows_affected = ffi::ksq_changes(self.handle).max(0) as u64;
+        Ok(ffi::ksq_changes(self.handle).max(0) as u64)
+    }
+
+    /// The key is the row id that SQLite reports for the connection's last INSERT, whatever `key` names: an
+    /// `INTEGER PRIMARY KEY` column is the row id under another name.
+    fn insert(&mut self, sql: &str, params: &[Value], _key: &str) -> Result<i64, DbError> {
         let inserts = starts_with_keyword(sql, "INSERT") || starts_with_keyword(sql, "REPLACE");
-        let last_insert_id = if inserts && rows_affected > 0 { Some(ffi::ksq_last_insert_rowid(self.handle)) } else { None };
-        Ok(Executed { rows_affected, last_insert_id })
+        if !inserts {
+            return Err(DbError::usage("insert takes an INSERT or a REPLACE, whose new row has the key"));
+        }
+        if self.execute(sql, params)? == 0 {
+            return Err(DbError::statement("the INSERT added no row"));
+        }
+        Ok(ffi::ksq_last_insert_rowid(self.handle))
+    }
+
+    /// SQLite runs every transaction as serializable, so each isolation level is already met. A read-only one turns
+    /// `PRAGMA query_only` on until it ends, which makes SQLite refuse every change on this connection.
+    fn begin(&mut self, options: &TransactionOptions) -> Result<(), DbError> {
+        if !options.read_only {
+            return self.execute_batch("BEGIN");
+        }
+        self.execute_batch("PRAGMA query_only = ON")?;
+        self.query_only = true;
+        let begun = self.execute_batch("BEGIN");
+        if begun.is_err() {
+            self.query_only = false;
+            self.execute_batch("PRAGMA query_only = OFF")?;
+        }
+        begun
+    }
+
+    fn commit(&mut self) -> Result<(), DbError> {
+        self.end("COMMIT")
+    }
+
+    fn rollback(&mut self) -> Result<(), DbError> {
+        self.end("ROLLBACK")
     }
 
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {

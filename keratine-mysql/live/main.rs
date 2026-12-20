@@ -1,9 +1,9 @@
 //! Runs the MySQL driver against a live server, given as a URL: creates a table, writes, reads and drops it.
 //! A second argument names a PEM file with the server's RSA key, for `server_public_key`.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use keratine_db::{params, Connection, DbError, ErrorKind, Fetch, Value};
+use keratine_db::{named_params, params, Connection, Database, DbError, ErrorKind, Fetch, Isolation, PoolConfig, PooledConnection, TransactionOptions, Value};
 use keratine_mysql::{MySqlConnection, MySqlOptions};
 
 /// How many statements this session has prepared, as the server counts them.
@@ -52,12 +52,16 @@ fn check(url: &str, key: Option<&str>) -> Result<(), DbError> {
              big BIGINT UNSIGNED
          )",
     )?;
-    let first = db.execute(
+    let first = db.insert(
         "INSERT INTO keratine_check (name, score, amount, data, made, small, big) VALUES (?, ?, ?, ?, ?, ?, ?)",
         params!["한글 이름", 2.5, "12.34", vec![0u8, 255], "2026-03-09 14:05:06.123456", -3, "18446744073709551615"],
+        "id",
     )?;
-    println!("inserted id {:?}", first.last_insert_id);
-    db.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["second"])?;
+    println!("inserted id {}", first);
+    assert_eq!(db.insert("INSERT INTO keratine_check (name) VALUES (?)", params!["second"], "id")?, first + 1);
+    assert_eq!(db.execute("UPDATE keratine_check SET small = ? WHERE name = ?", params![-3, "second"])?, 1);
+    // An INSERT that generates no key has none to return.
+    assert!(db.insert("INSERT INTO keratine_check (name) SELECT name FROM keratine_check WHERE id < ?", params![0], "id").is_err());
 
     let duplicate = db.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["second"]).unwrap_err();
     assert_eq!(duplicate.kind(), ErrorKind::UniqueViolation);
@@ -94,8 +98,100 @@ fn check(url: &str, key: Option<&str>) -> Result<(), DbError> {
     assert_eq!(count, 2);
 
     db.execute_batch("DROP TABLE keratine_check")?;
+    transactions(&db)?;
+    round_trips(&options)?;
+    pool_checks(&options)?;
     large(&options)?;
     println!("all checks passed");
+    Ok(())
+}
+
+fn count(connection: &mut PooledConnection) -> Result<i64, DbError> {
+    connection.query_one("SELECT count(*) AS n FROM keratine_tx", params![])?.ok_or_else(|| DbError::statement("no count"))?.get::<i64>("n")
+}
+
+/// Whether a transaction at `isolation` sees a row that another connection commits after its first read.
+fn sees_a_later_commit(db: &Database, isolation: Isolation, id: i64) -> Result<bool, DbError> {
+    db.transaction_with(TransactionOptions::new().isolation(isolation), |tx| {
+        let before = count(tx)?;
+        // On the pool, so on another connection, and committed at once.
+        db.execute("INSERT INTO keratine_tx (id, name) VALUES (?, ?)", params![id, format!("later {}", id)])?;
+        Ok(count(tx)? > before)
+    })
+}
+
+/// Savepoints, isolation levels and a read-only transaction, as the server runs them.
+fn transactions(db: &Database) -> Result<(), DbError> {
+    db.execute_batch("DROP TABLE IF EXISTS keratine_tx; CREATE TABLE keratine_tx (id BIGINT PRIMARY KEY, name VARCHAR(100) NOT NULL UNIQUE)")?;
+    let insert = "INSERT INTO keratine_tx (id, name) VALUES (?, ?)";
+    db.transaction(|tx| {
+        tx.execute(insert, params![1, "kept"])?;
+        // The duplicate fails the inner transaction, which takes "undone" with it, and the outer one goes on.
+        let inner: Result<(), DbError> = tx.transaction(|inner| {
+            inner.execute(insert, params![2, "undone"])?;
+            inner.execute(insert, params![3, "kept"])?;
+            Ok(())
+        });
+        assert!(inner.unwrap_err().is_unique_violation());
+        tx.transaction(|inner| inner.named().execute("INSERT INTO keratine_tx (id, name) VALUES (:id, :name)", named_params! { id: 4, name: "also kept" }))?;
+        tx.transaction(|inner| {
+            inner.execute(insert, params![5, "marked"])?;
+            inner.set_rollback_only();
+            Ok::<(), DbError>(())
+        })
+    })?;
+    let names = db.query_map("SELECT name FROM keratine_tx ORDER BY id", params![], |row| row.get::<String>("name"))?;
+    assert_eq!(names, vec!["kept".to_string(), "also kept".to_string()]);
+    println!("savepoints: the failed and the marked inner transactions were undone, and the outer one committed");
+
+    assert!(sees_a_later_commit(db, Isolation::ReadCommitted, 10)?);
+    assert!(!sees_a_later_commit(db, Isolation::RepeatableRead, 11)?);
+    println!("isolation: READ COMMITTED saw another connection's commit, and REPEATABLE READ did not");
+
+    let read_only = TransactionOptions::new().isolation(Isolation::Serializable).read_only();
+    let refused: Result<u64, DbError> = db.transaction_with(read_only, |tx| {
+        assert_eq!(count(tx)?, 4);
+        tx.execute(insert, params![20, "refused"])
+    });
+    let refused = refused.unwrap_err();
+    println!("read-only: a change was refused: {}", refused);
+    assert_eq!(refused.code(), Some(1792));
+    assert_eq!(db.transaction_with(read_only, |tx| count(tx))?, 4);
+    db.execute(insert, params![21, "written after"])?;
+    db.execute_batch("DROP TABLE keratine_tx")
+}
+
+/// What a transaction and a statement cost in round trips, by the session's own counters, on a pool of one.
+fn round_trips(options: &MySqlOptions) -> Result<(), DbError> {
+    let db = options.clone().pool(1);
+    let counter = |name: &str| -> Result<i64, DbError> {
+        let row = db.query_one(&format!("SHOW SESSION STATUS LIKE '{}'", name), params![])?.ok_or_else(|| DbError::statement(name))?;
+        row.get::<String>("Value")?.parse().map_err(|_| DbError::statement(&format!("{} isn't a number", name)))
+    };
+    // Com_admin_commands counts COM_PING, which the pool sends only to a connection that has rested.
+    let before = (counter("Com_admin_commands")?, counter("Com_set_option")?, counter("Com_begin")?, counter("Com_commit")?);
+    for _ in 0..50 {
+        db.query_one("SELECT 1 AS n", params![])?;
+    }
+    db.transaction(|tx| tx.query_one("SELECT 1 AS n", params![]))?;
+    let after = (counter("Com_admin_commands")?, counter("Com_set_option")?, counter("Com_begin")?, counter("Com_commit")?);
+    println!("50 statements and a transaction: {} pings, {} COM_SET_OPTION, {} BEGIN, {} COMMIT", after.0 - before.0, after.1 - before.1, after.2 - before.2, after.3 - before.3);
+    assert_eq!((after.0 - before.0, after.1 - before.1, after.2 - before.2, after.3 - before.3), (0, 0, 1, 1));
+    Ok(())
+}
+
+/// What the pool's check of a resting connection costs: the same statements with a check at every use, and with the
+/// default, which skips it for a connection that came back less than half a second ago.
+fn pool_checks(options: &MySqlOptions) -> Result<(), DbError> {
+    for (label, interval) in [("checked at every use", Duration::ZERO), ("checked after a rest", PoolConfig::default().validation_interval)] {
+        let db = Database::new(options.clone(), PoolConfig { max_connections: 1, validation_interval: interval, ..PoolConfig::default() });
+        db.query_one("SELECT 1 AS n", params![])?;
+        let started = Instant::now();
+        for _ in 0..2000 {
+            db.query_one("SELECT 1 AS n", params![])?;
+        }
+        println!("2000 statements through the pool, {}: {:?}", label, started.elapsed());
+    }
     Ok(())
 }
 

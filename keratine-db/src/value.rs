@@ -49,17 +49,22 @@ impl From<i64> for Value {
     }
 }
 
-impl From<i32> for Value {
-    fn from(value: i32) -> Value {
-        Value::Int(value as i64)
-    }
+/// The integer types that an `i64` holds whole go in as they are. A `u64`, a `usize` and an `isize` have no `From`,
+/// since one above `i64::MAX` has no `Int`: the caller converts with `i64::try_from` and decides what such a value
+/// means.
+macro_rules! int_from {
+    ($($small:ty),+) => {
+        $(
+            impl From<$small> for Value {
+                fn from(value: $small) -> Value {
+                    Value::Int(value as i64)
+                }
+            }
+        )+
+    };
 }
 
-impl From<u32> for Value {
-    fn from(value: u32) -> Value {
-        Value::Int(value as i64)
-    }
-}
+int_from!(i8, i16, i32, u8, u16, u32);
 
 impl From<bool> for Value {
     fn from(value: bool) -> Value {
@@ -138,14 +143,27 @@ impl FromValue for i64 {
     }
 }
 
-impl FromValue for i32 {
-    fn from_value(value: &Value) -> Result<i32, DbError> {
-        match value {
-            Value::Int(number) if *number >= i32::MIN as i64 && *number <= i32::MAX as i64 => Ok(*number as i32),
-            _ => Err(mismatch(value, "i32")),
-        }
-    }
+/// An integer column reads as any integer type that its value fits, and fails as a conversion when it doesn't, so a
+/// count reads as a `usize` and a negative number never becomes a large unsigned one.
+macro_rules! int_from_value {
+    ($($small:ty),+) => {
+        $(
+            impl FromValue for $small {
+                fn from_value(value: &Value) -> Result<$small, DbError> {
+                    match value {
+                        Value::Int(number) => match <$small>::try_from(*number) {
+                            Ok(fitting) => Ok(fitting),
+                            Err(_) => Err(DbError::conversion(&format!("the integer {} does not fit {}", number, stringify!($small)))),
+                        },
+                        _ => Err(mismatch(value, stringify!($small))),
+                    }
+                }
+            }
+        )+
+    };
 }
+
+int_from_value!(i8, i16, i32, u8, u16, u32, u64, usize);
 
 /// 0 is false and any other integer true, which is how both SQLite and MySQL store a boolean.
 impl FromValue for bool {

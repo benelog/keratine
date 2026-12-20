@@ -53,7 +53,7 @@ impl std::fmt::Debug for PostgresOptions {
 }
 
 fn bad_option(key: &str, what: &str) -> DbError {
-    DbError::connection(&format!("{} in a PostgreSQL URL is {}", key, what))
+    DbError::usage(&format!("{} in a PostgreSQL URL is {}", key, what))
 }
 
 impl PostgresOptions {
@@ -93,10 +93,10 @@ impl PostgresOptions {
     pub fn from_url(url: &str) -> Result<PostgresOptions, DbError> {
         let parts = DbUrl::parse(url)?;
         if parts.scheme != "postgres" && parts.scheme != "postgresql" {
-            return Err(DbError::connection("a PostgreSQL URL looks like postgres://user:password@host:5432/database"));
+            return Err(DbError::usage("a PostgreSQL URL looks like postgres://user:password@host:5432/database"));
         }
         if parts.user.is_empty() {
-            return Err(DbError::connection("a PostgreSQL URL names its user, as postgres://user:password@host/database"));
+            return Err(DbError::usage("a PostgreSQL URL names its user, as postgres://user:password@host/database"));
         }
         let mut options = PostgresOptions::new(&parts.host, parts.port.unwrap_or(5432), &parts.user, &parts.password);
         options.database = parts.database.clone();
