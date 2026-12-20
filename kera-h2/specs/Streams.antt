@@ -1,0 +1,72 @@
+-- The states of a client's streams (RFC 9113, 5.1) and flow control (5.2, 6.9): what the contracts of
+-- `src/streams.rt` say.
+
+from RattleGenerated.Prelude use Bool, false, true, ℕ, ◌≡◌, ◌⊎◌
+from Rattle.kera_h2.types use
+    streams-State as State, Idle, Open, HalfClosedLocal, HalfClosedRemote, Ended, Cancelled, ResetByPeer
+from Rattle.kera_h2.types use streams-Inbound as Inbound, Data, Headers
+
+-- ---- The numbers of RFC 9113
+
+-- The largest window, 2^31 - 1 (6.9.1).
+abbrev pub MAX_WINDOW : ℕ
+MAX_WINDOW = 2147483647
+
+-- The error codes that the states and the windows name (7).
+abbrev pub PROTOCOL_ERROR : ℕ
+PROTOCOL_ERROR = 1
+
+abbrev pub FLOW_CONTROL_ERROR : ℕ
+FLOW_CONTROL_ERROR = 3
+
+abbrev pub STREAM_CLOSED : ℕ
+STREAM_CLOSED = 5
+
+-- ---- Groups of states (5.1)
+
+-- The peer may still send DATA and HEADERS: the stream is open, or half-closed (local).
+abbrev pub Receiving : State → Type 0
+Receiving state = (state ≡ Open) ⊎ (state ≡ HalfClosedLocal)
+
+-- This side may still send DATA: the stream is open, or half-closed (remote).
+abbrev pub Sending : State → Type 0
+Sending state = (state ≡ Open) ⊎ (state ≡ HalfClosedRemote)
+
+-- The stream has been opened and has not closed: open or half-closed either way.
+abbrev pub Active : State → Type 0
+Active state = (state ≡ Open) ⊎ ((state ≡ HalfClosedLocal) ⊎ (state ≡ HalfClosedRemote))
+
+-- The peer has sent all it will on the stream, by END_STREAM or by RST_STREAM: half-closed (remote), or closed in
+-- a way that this side didn't choose.
+abbrev pub PeerDone : State → Type 0
+PeerDone state = (state ≡ HalfClosedRemote) ⊎ ((state ≡ Ended) ⊎ (state ≡ ResetByPeer))
+
+-- One of the three ways of 5.1's closed: both sides sent END_STREAM, this side reset the stream, or the peer did.
+abbrev pub Closed : State → Type 0
+Closed state = (state ≡ Ended) ⊎ ((state ≡ Cancelled) ⊎ (state ≡ ResetByPeer))
+
+-- The frame is DATA or HEADERS, with END_STREAM if `end` is true; 5.1 treats the two alike.
+abbrev pub Carries : Inbound → Bool → Type 0
+Carries frame end = (frame ≡ Data end) ⊎ (frame ≡ Headers end)
+
+-- ---- Moves (5.1)
+
+-- Where END_STREAM from the peer takes a stream on which it may send: open to half-closed (remote), and
+-- half-closed (local) to closed.
+abbrev pub after_peer_end : State → Bool → State
+after_peer_end Open true = HalfClosedRemote
+after_peer_end HalfClosedLocal true = Ended
+after_peer_end state _ = state
+
+-- Where END_STREAM from this side takes a stream on which it may send: open to half-closed (local), and
+-- half-closed (remote) to closed. Opening a stream is HEADERS sent on an idle one, which is taken to open first.
+abbrev pub after_own_end : State → Bool → State
+after_own_end Open true = HalfClosedLocal
+after_own_end HalfClosedRemote true = Ended
+after_own_end state _ = state
+
+-- Where the peer's RST_STREAM takes a stream that is open or half-closed: to closed by the peer, but for a
+-- RST_STREAM with NO_ERROR after the whole response, which only stops the request's body (8.1).
+abbrev pub after_peer_reset : State → Bool → State
+after_peer_reset HalfClosedRemote true = Ended
+after_peer_reset _ _ = ResetByPeer

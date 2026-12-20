@@ -172,7 +172,7 @@ It would restate `block.rt` with its six forms, and the claims above are the one
 
 Every byte that an HTTP/2 peer sends is first split into frames and read by `kera-h2/src/frame.rt`, which is plain Rattle with contracts, and the build proves each against the definitions in `kera-h2/specs/Frame.antt`.
 Every function there is `#[total]`, so no frame can panic the client on its way in.
-What the frames then mean, the stream states and flow control, is `connection.rs`, dialect code that its tests check ("HTTP/2 in the client" in `decisions/http2.md`).
+What the frames then do to the client's streams and to the flow-control windows is `kera-h2/src/streams.rt`, plain Rattle with contracts too, below; the connection that acts on what it gives is `connection.rs`, dialect code that its tests check ("HTTP/2 in the client" in `decisions/http2.md`).
 
 What each contract says, in the words of `specs/Frame.antt`, where `at bytes i` is the byte at `i`:
 
@@ -193,6 +193,44 @@ These contracts proved with no answer in `proofs/` beyond that invariant.
 What these claims assume, and what they leave out:
 
 - They are about the bytes that the functions are given; that `Connection::receive` gives them what came, in order, and acts on the header and payload that `split_frame` gave, is dialect code that its tests check.
-- Which frame types may come on which stream, and what each does to a stream's state and to the windows, is not proved; the tests cover each refusal of RFC 9113's sections 5 and 6 that `connection.rs` makes.
+- Which frame types may come on which stream, and what each does to a stream's state and to the windows, is proved in `streams.rt`, below; that `connection.rs` asks it about every frame and does what it says is tested.
 - The frames that the client writes are dialect code in `write.rs`, checked by reading them back with `split_frame` in the tests.
 - Rattle's own trust base applies, as for HTTP.
+
+### The stream states and the windows (#46)
+
+`kera-h2/src/streams.rt` holds the states of RFC 9113's 5.1 for the client's streams and the flow-control windows of 5.2 and 6.9.
+Every function there is `#[total]` and has a contract against `kera-h2/specs/Streams.antt`, which writes the RFC's numbers as the RFC gives them: 2^31 - 1, and the codes of section 7.
+5.1's closed is three states there, `Ended` (both sides sent END_STREAM), `Cancelled` (this side reset the stream, or gave it up) and `ResetByPeer`, since what may still come on a closed stream depends on how it closed.
+A window is a type whose fields only `streams.rt` changes, so its invariant holds of every window that `connection.rs` has.
+
+What each contract says, with the clause's name:
+
+- **A frame does to a stream what 5.1 says.**
+  `receive(state, frame)` gives the verdict on DATA, HEADERS, RST_STREAM and WINDOW_UPDATE: on an idle stream, a connection error `PROTOCOL_ERROR`, for HEADERS too, since a client with push off opens every stream itself (`idle`); on a stream that this side reset, nothing, since what comes after RST_STREAM is ignored (`reset_here`); DATA or HEADERS after the peer's END_STREAM or RST_STREAM, a stream error `STREAM_CLOSED` (`stream_closed`), and WINDOW_UPDATE after its RST_STREAM too (`after_peer_reset`); WINDOW_UPDATE after both sides ended, and RST_STREAM on any closed stream, ignored, since 5.1 lets them come late and 5.4.2 forbids answering RST_STREAM with one (`late`).
+  On a stream that is open or half-closed (local), DATA and HEADERS are taken, and END_STREAM moves open to half-closed (remote) and half-closed (local) to closed (`content`); RST_STREAM on a stream that is open or half-closed either way closes it as reset by the peer, but for NO_ERROR after the whole response, which only stops the request's body (8.1) and closes it as ended (`reset`); WINDOW_UPDATE there is taken and moves nothing (`window_update`).
+  Together the clauses fix the verdict for every state and frame.
+  PRIORITY is not asked about, since it may come in every state and moves none.
+- **This side sends only where 5.1 lets it.**
+  `opened` puts a stream that HEADERS opens in open, or half-closed (local) with END_STREAM; `send` gives a next state only for a stream that is open or half-closed (remote) (`only`), and END_STREAM moves them to half-closed (local) and to closed (`moves`).
+  `reset_here`, for a stream error that this side finds, sends RST_STREAM unless the stream is idle or this side reset it already (`once`, `sends`), and `cancel`, for a caller that gives up, sends it only on a stream that hasn't closed (`active`, `only`).
+- **No window passes 2^31 - 1.**
+  `SendWindow`'s invariant is that its size is at most 2^31 - 1, and at least its initial size less 2^31 - 1, so that it fits an `i64`; `ReceiveWindow`'s is that what the peer may send and what waits to be announced add up to at most the window this side gave, which is at most 2^31 - 1.
+  Every function that makes or changes a window is proved to keep its invariant.
+- **A WINDOW_UPDATE that would take a window past it is refused.**
+  `grant` refuses an increment of 0 with `PROTOCOL_ERROR` (`zero`) and one that would take the window past 2^31 - 1 with `FLOW_CONTROL_ERROR` (`past`), either way leaving the window as it was, and adds any other to it (`grows`); `resize`, for a new `SETTINGS_INITIAL_WINDOW_SIZE`, moves the window by the difference from the last, and refuses with `FLOW_CONTROL_ERROR` a size above 2^31 - 1 or one that would take the window past it (6.9.2).
+- **DATA is never sent beyond a window that the peer gave.**
+  `spend` gives the length of the next DATA frame: no more than what is wanted, the peer's frame size, and each of the connection's and the stream's windows (`within`); both windows lose it (`spent`); and it gives 0 only when nothing is wanted, the frame size is 0, or a window is used up (`most`).
+- **DATA beyond the window that this side gave is refused.**
+  `take` counts DATA's whole length, padding too, against the window (`within`), and refuses one longer than what is left with `FLOW_CONTROL_ERROR`, leaving the window as it was (`beyond`).
+- **What is given back never exceeds what came.**
+  `give_back` adds to the window the bytes the caller gives back, or what came and hasn't been given back if that is less (`given`), so a caller that gives back more than it took can't raise the window; it announces them by WINDOW_UPDATE once half the window waits, with an increment from 1 to 2^31 - 1 that the window grows by, and announces none of 0 (`announced`).
+
+The build proved them all with no answer in `proofs/`: the clauses are case tables over enums and sums of integers, which the default tactic settles, `ℤ` for the `i64` of the sending windows included.
+So each was tried with a bug, and each bug was refused by the clause it breaks and by no other, but where noted: in `receive`, an idle stream's frames ignored (`idle`), DATA in half-closed (local) taken without its END_STREAM (`content`), RST_STREAM's NO_ERROR read the wrong way round (`reset`), WINDOW_UPDATE after both ends refused (`late`), WINDOW_UPDATE on an open stream moving it (`window_update`), DATA taken after the peer's END_STREAM (`stream_closed`), every frame after the peer's RST_STREAM ignored (`stream_closed` and `after_peer_reset`), and frames after this side's RST_STREAM refused (`reset_here`, and `late`, which says the same of RST_STREAM), each planted alone; `send` taking DATA in half-closed (local) (`only`), `reset_here` sending RST_STREAM twice (`once`), `cancel` resetting a stream that had ended (`only`), `opened` with END_STREAM read the wrong way round, `is_closed`, `peer_ended` and `peer_may_send` each with a state too many; a WINDOW_UPDATE past 2^31 - 1 by one byte taken (`past`, and the invariant), one of 0 taken (`zero`), `resize` without its check of the new size (`past`, and the invariant), `room` that gave nothing for a window of 1 (`above`), `new` of either window without its bound (the invariant, and for `SendWindow` its own `ensures`); `spend` without the stream's window (`within`, and the stream's invariant) or the frame size (`within`); `take` refusing with the wrong code (`beyond`) or taking half the length (`within`); and `give_back` without its bound on what came (`given`, `announced` and the invariant) or announcing without raising the window (`given`, `announced`).
+
+What these claims assume, and what they leave out:
+
+- That `connection.rs` asks `receive` about every DATA, HEADERS, RST_STREAM and WINDOW_UPDATE on a stream, keeps the state it gives, ends the stream or the connection with the code that a verdict names, counts DATA against both windows before it keeps it, and writes the number of bytes that `spend` gave, is dialect code that the tests check, as is which of its own errors, such as a malformed response, reset a stream.
+- A stream that the caller has released is forgotten, and a frame on it is taken as on `Cancelled`, which is right for one that the release reset; for one that had closed with both ends, 5.1 would have DATA on it be a stream error, which this ignores instead.
+- The frames on stream 0, the order of HEADERS and CONTINUATION, the response's fields and the limits against floods are tested, not proved.

@@ -20,15 +20,19 @@
 //!
 //! What a peer sends is first split into frames and read by `frame.rt`, which is plain Rattle with contracts that the
 //! build proves: the header's fields, the length against `SETTINGS_MAX_FRAME_SIZE`, padding, and the payloads whose
-//! layout is fixed. The rest is dialect code, proved memory safe, and checked by its tests: the stream states of
-//! 5.1, flow control (5.2, 6.9), the response's fields (8.2, 8.3), and limits against the floods that HTTP/2
-//! implementations have met.
+//! layout is fixed. Each frame that names a stream then meets `streams.rt`, plain Rattle with proved contracts too:
+//! the stream states of 5.1, which say what each frame does to its stream and which error refuses it, and the
+//! flow-control windows of 5.2 and 6.9, which never pass 2^31 - 1, never let DATA out beyond the peer's window, and
+//! refuse DATA beyond this side's. The rest is dialect code, proved memory safe, and checked by its tests: the
+//! connection that acts on those verdicts, the response's fields (8.2, 8.3), and limits against the floods that
+//! HTTP/2 implementations have met.
 
 #![targets("x86_64-linux")]
 
 mod connection;
 pub mod frame;
 mod message;
+mod streams;
 pub mod write;
 
 use std::fmt;

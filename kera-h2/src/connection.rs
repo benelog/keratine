@@ -6,11 +6,15 @@
 //! or a connection error, as 5.1 says. Flow control (5.2, 6.9) runs both ways: what this side sends waits for the
 //! peer's windows, and what the peer sends is given back by WINDOW_UPDATE only as the caller takes it by `poll`, so a
 //! caller that reads slowly stops the server instead of filling memory.
+//!
+//! Which frame moves a stream from which state, and the windows' arithmetic, are `streams.rt`, whose contracts the
+//! build proves; this module acts on what it gives, and is dialect code that the tests check.
 
 use kera_hpack::{Decoder, Encoder, Field};
 
 use crate::frame::{self, FrameError, FrameHeader};
 use crate::message::{self, Block};
+use crate::streams::{self, Inbound, ReceiveWindow, SendWindow, State, Verdict};
 use crate::{
     write, ErrorCode, H2Error, DEFAULT_MAX_FRAME_SIZE, DEFAULT_WINDOW, MAX_WINDOW, PREFACE, SETTINGS_ENABLE_PUSH,
     SETTINGS_HEADER_TABLE_SIZE, SETTINGS_INITIAL_WINDOW_SIZE, SETTINGS_MAX_CONCURRENT_STREAMS, SETTINGS_MAX_FRAME_SIZE,
@@ -74,16 +78,12 @@ pub struct Progress {
 /// One of this side's streams.
 struct Stream {
     id: u32,
-    /// This side sent END_STREAM: the stream is half-closed (local).
-    sent_end: bool,
-    /// The peer sent END_STREAM: the stream is half-closed (remote).
-    received_end: bool,
+    /// Where the stream stands (5.1), which changes only as `streams.rt` says.
+    state: State,
     /// What this side may still send on the stream.
-    send_window: i64,
+    send_window: SendWindow,
     /// What the peer may still send on the stream.
-    receive_window: i64,
-    /// Bytes that the caller took and that no WINDOW_UPDATE has given back yet.
-    taken: u32,
+    receive_window: ReceiveWindow,
     is_head_request: bool,
     /// The final head has come.
     has_head: bool,
@@ -96,14 +96,8 @@ struct Stream {
     data: Vec<u8>,
     /// The trailers, kept until `poll` takes them.
     trailers: Vec<Field>,
-    /// Why the stream failed, which closes it.
+    /// Why the stream failed, for the caller; a stream that fails is closed.
     failure: Option<H2Error>,
-}
-
-impl Stream {
-    fn is_closed(&self) -> bool {
-        self.failure.is_some() || (self.sent_end && self.received_end)
-    }
 }
 
 /// A field block that HEADERS started and that waits for CONTINUATION.
@@ -116,7 +110,7 @@ struct OpenBlock {
 /// Where a stream that a frame names stands.
 enum Lookup {
     /// This side hasn't opened it, so the peer can't name it but in PRIORITY.
-    Idle,
+    Unopened,
     /// It was opened and has been released or reset; frames that were on the way may still come.
     Gone,
     Found(usize),
@@ -147,11 +141,9 @@ pub struct Connection {
     peer_max_streams: u32,
     peer_max_header_list: Option<u32>,
     /// What this side may still send on the connection.
-    send_window: i64,
+    send_window: SendWindow,
     /// What the peer may still send on the connection.
-    receive_window: i64,
-    /// Bytes that no longer hold the connection's window and that no WINDOW_UPDATE has given back yet.
-    taken: u32,
+    receive_window: ReceiveWindow,
     has_settings: bool,
     block: Option<OpenBlock>,
     idle_frames: u32,
@@ -195,9 +187,8 @@ impl Connection {
             peer_initial_window: DEFAULT_WINDOW,
             peer_max_streams: u32::MAX,
             peer_max_header_list: None,
-            send_window: DEFAULT_WINDOW as i64,
-            receive_window: connection_window as i64,
-            taken: 0,
+            send_window: SendWindow::new(DEFAULT_WINDOW),
+            receive_window: ReceiveWindow::new(connection_window),
             has_settings: false,
             block: None,
             idle_frames: 0,
@@ -229,7 +220,7 @@ impl Connection {
 
     /// How many of this side's streams are open or half-closed, which the peer's limit counts.
     pub fn active_streams(&self) -> usize {
-        self.streams.iter().filter(|stream| !stream.is_closed()).count()
+        self.streams.iter().filter(|stream| !stream.state.is_closed()).count()
     }
 
     /// Whether `open_stream` would take a stream now.
@@ -272,11 +263,9 @@ impl Connection {
         write::headers(&mut self.output, id, &block, end_stream, self.peer_max_frame_size as usize);
         self.streams.push(Stream {
             id,
-            sent_end: end_stream,
-            received_end: false,
-            send_window: self.peer_initial_window as i64,
-            receive_window: self.config.stream_window as i64,
-            taken: 0,
+            state: streams::opened(end_stream),
+            send_window: SendWindow::new(self.peer_initial_window),
+            receive_window: ReceiveWindow::new(self.config.stream_window),
             is_head_request: method == b"HEAD",
             has_head: false,
             head: None,
@@ -292,11 +281,21 @@ impl Connection {
 
     fn find(&self, id: u32) -> Lookup {
         if id % 2 == 0 || id >= self.next_id {
-            return Lookup::Idle;
+            return Lookup::Unopened;
         }
         match self.streams.iter().position(|stream| stream.id == id) {
             Some(at) => Lookup::Found(at),
             None => Lookup::Gone,
+        }
+    }
+
+    /// The state of the stream that a frame names, and where it is if this side still has it. A stream that is gone
+    /// was released or reset by the caller, which resets every stream that hasn't closed, so it is taken as reset here.
+    fn state_of(&self, id: u32) -> (State, Option<usize>) {
+        match self.find(id) {
+            Lookup::Unopened => (State::Idle, None),
+            Lookup::Gone => (State::Cancelled, None),
+            Lookup::Found(at) => (self.streams[at].state, Some(at)),
         }
     }
 
@@ -310,7 +309,7 @@ impl Connection {
     /// How much of a body the windows let this side send on the stream now.
     pub fn send_window(&self, id: u32) -> Result<usize, H2Error> {
         let at = self.index(id)?;
-        Ok(self.send_window.min(self.streams[at].send_window).max(0) as usize)
+        Ok(self.send_window.room().min(self.streams[at].send_window.room()))
     }
 
     /// Sends as much of `data` on the stream as the windows allow, in frames that fit the peer's frame size, and
@@ -324,30 +323,29 @@ impl Connection {
         if let Some(failure) = &self.streams[at].failure {
             return Err(failure.clone());
         }
-        if self.streams[at].sent_end {
+        let Some(ended) = streams::send(self.streams[at].state, true) else {
             return Err(H2Error::Request("the request's body has ended"));
-        }
+        };
         if data.is_empty() {
             if end_stream {
                 write::data(&mut self.output, id, &[], true);
-                self.streams[at].sent_end = true;
+                self.streams[at].state = ended;
             }
             return Ok(0);
         }
         let mut sent = 0;
         while sent < data.len() {
-            let room = self.send_window.min(self.streams[at].send_window).min(self.peer_max_frame_size as i64);
-            if room <= 0 {
+            let stream = &mut self.streams[at];
+            let count =
+                streams::spend(&mut self.send_window, &mut stream.send_window, self.peer_max_frame_size, data.len() - sent);
+            if count == 0 {
                 break;
             }
-            let count = (data.len() - sent).min(room as usize);
             let ends = end_stream && sent + count == data.len();
             write::data(&mut self.output, id, &data[sent..sent + count], ends);
-            self.send_window -= count as i64;
-            self.streams[at].send_window -= count as i64;
             sent += count;
             if ends {
-                self.streams[at].sent_end = true;
+                stream.state = ended;
             }
         }
         Ok(sent)
@@ -359,7 +357,7 @@ impl Connection {
         match self.find(id) {
             Lookup::Found(at) => {
                 let stream = &self.streams[at];
-                stream.failure.is_some() || stream.head.is_some() || !stream.data.is_empty() || stream.received_end
+                stream.failure.is_some() || stream.head.is_some() || !stream.data.is_empty() || stream.state.peer_ended()
             }
             _ => true,
         }
@@ -383,7 +381,7 @@ impl Connection {
         let stream = &mut self.streams[at];
         let head = stream.head.take();
         let data = std::mem::take(&mut stream.data);
-        let ended = stream.received_end;
+        let ended = stream.state.peer_ended();
         let trailers = std::mem::take(&mut stream.trailers);
         Ok(Progress { head, data, ended, trailers })
     }
@@ -403,7 +401,8 @@ impl Connection {
     /// response.
     pub fn reset(&mut self, id: u32, code: ErrorCode) {
         if let Lookup::Found(at) = self.find(id) {
-            if !self.streams[at].is_closed() && self.failure.is_none() {
+            let (_, sends) = streams::cancel(self.streams[at].state);
+            if sends && self.failure.is_none() {
                 write::rst_stream(&mut self.output, id, code.0);
             }
             self.forget(at);
@@ -430,29 +429,24 @@ impl Connection {
         self.closing = true;
     }
 
-    /// Gives back `count` bytes to the connection's window and, with `at`, to the stream's, by WINDOW_UPDATE once
-    /// half a window has been taken.
+    /// Gives back `count` bytes to the connection's window and, with `at`, to the stream's while the peer may still
+    /// send on it, by WINDOW_UPDATE once half a window has been given back; a window takes back no more than came.
     fn give_back(&mut self, at: Option<usize>, count: usize) {
         if count == 0 || self.failure.is_some() {
             return;
         }
-        let count = count.min(MAX_WINDOW as usize) as u32;
-        self.taken = self.taken.saturating_add(count);
-        if self.taken >= self.config.connection_window / 2 {
-            write::window_update(&mut self.output, 0, self.taken);
-            self.receive_window += self.taken as i64;
-            self.taken = 0;
+        let increment = self.receive_window.give_back(count);
+        if increment > 0 {
+            write::window_update(&mut self.output, 0, increment);
         }
         if let Some(at) = at {
             let stream = &mut self.streams[at];
-            if stream.received_end || stream.failure.is_some() {
+            if !stream.state.peer_may_send() {
                 return;
             }
-            stream.taken = stream.taken.saturating_add(count);
-            if stream.taken >= self.config.stream_window / 2 {
-                write::window_update(&mut self.output, stream.id, stream.taken);
-                stream.receive_window += stream.taken as i64;
-                stream.taken = 0;
+            let increment = stream.receive_window.give_back(count);
+            if increment > 0 {
+                write::window_update(&mut self.output, stream.id, increment);
             }
         }
     }
@@ -502,20 +496,26 @@ impl Connection {
         error
     }
 
+    /// Fails every stream whose response hasn't ended, without RST_STREAM, since the connection is ending.
     fn fail_streams(&mut self, error: &H2Error) {
         for stream in &mut self.streams {
-            if stream.failure.is_none() && !stream.received_end {
+            if stream.failure.is_none() && !stream.state.peer_ended() {
                 stream.failure = Some(error.clone());
+                stream.state = State::Cancelled;
             }
         }
     }
 
-    /// A stream error: RST_STREAM with `code`, and the stream fails with `error`. What it held of the body gives the
-    /// connection's window back.
+    /// A stream error: RST_STREAM with `code`, unless this side has reset the stream already, and the stream fails
+    /// with `error` if it hadn't failed. What it held of the body gives the connection's window back.
     fn reset_stream(&mut self, at: usize, code: ErrorCode, error: H2Error) {
         let stream = &mut self.streams[at];
-        if stream.failure.is_none() {
+        let (state, sends) = streams::reset_here(stream.state);
+        if sends {
             write::rst_stream(&mut self.output, stream.id, code.0);
+        }
+        stream.state = state;
+        if stream.failure.is_none() {
             stream.failure = Some(error);
         }
         let held = std::mem::take(&mut stream.data).len();
@@ -581,33 +581,33 @@ impl Connection {
         }
         // The whole payload counts against the windows, padding too (6.9.1).
         let length = header.length as usize;
-        self.receive_window -= length as i64;
-        if self.receive_window < 0 {
-            return Err((ErrorCode::FLOW_CONTROL_ERROR, "DATA beyond the connection's window"));
+        if let Err(code) = self.receive_window.take(header.length) {
+            return Err((ErrorCode(code), "DATA beyond the connection's window"));
         }
         let data = frame::unpad(header.flags, payload).map_err(frame_fault)?;
         let ends = header.flags & frame::END_STREAM != 0;
-        let at = match self.find(header.stream) {
-            Lookup::Idle => return Err((ErrorCode::PROTOCOL_ERROR, "DATA on a stream that the client didn't open")),
-            Lookup::Gone => {
+        let (state, at) = self.state_of(header.stream);
+        let (next, at) = match (streams::receive(state, Inbound::Data(ends)), at) {
+            (Verdict::ConnectionError(code), _) => {
+                return Err((ErrorCode(code), "DATA on a stream that the client didn't open"));
+            }
+            (Verdict::StreamError(code), Some(at)) => {
+                self.give_back(None, length);
+                let code = ErrorCode(code);
+                self.reset_stream(at, code, H2Error::ResetHere(code, "DATA after the end of the response"));
+                return Ok(());
+            }
+            (Verdict::Accept(next), Some(at)) => (next, at),
+            // Ignored, on a stream that this side reset or has forgotten.
+            _ => {
                 self.give_back(None, length);
                 return Ok(());
             }
-            Lookup::Found(at) => at,
         };
-        if self.streams[at].failure.is_some() {
+        if let Err(code) = self.streams[at].receive_window.take(header.length) {
             self.give_back(None, length);
-            return Ok(());
-        }
-        if self.streams[at].received_end {
-            self.give_back(None, length);
-            self.reset_stream(at, ErrorCode::STREAM_CLOSED, H2Error::ResetHere(ErrorCode::STREAM_CLOSED, "DATA after the end of the response"));
-            return Ok(());
-        }
-        self.streams[at].receive_window -= length as i64;
-        if self.streams[at].receive_window < 0 {
-            self.give_back(None, length);
-            self.reset_stream(at, ErrorCode::FLOW_CONTROL_ERROR, H2Error::ResetHere(ErrorCode::FLOW_CONTROL_ERROR, "DATA beyond the stream's window"));
+            let code = ErrorCode(code);
+            self.reset_stream(at, code, H2Error::ResetHere(code, "DATA beyond the stream's window"));
             return Ok(());
         }
         if !self.streams[at].has_head {
@@ -638,15 +638,15 @@ impl Connection {
         }
         self.give_back(Some(at), padding);
         if ends {
-            self.end_of_response(at);
+            self.end_of_response(at, next);
         }
         Ok(())
     }
 
-    /// The peer ended the stream: its DATA has to have given what `content-length` said.
-    fn end_of_response(&mut self, at: usize) {
+    /// The peer ended the stream, which moves to `next`: its DATA has to have given what `content-length` said.
+    fn end_of_response(&mut self, at: usize, next: State) {
         let stream = &mut self.streams[at];
-        stream.received_end = true;
+        stream.state = next;
         if let Some(expected) = stream.content_length {
             if !stream.bodiless && stream.received != expected {
                 self.malformed(at, "the DATA is shorter than content-length");
@@ -658,8 +658,10 @@ impl Connection {
         if header.stream == 0 {
             return Err((ErrorCode::PROTOCOL_ERROR, "HEADERS on stream 0"));
         }
-        if let Lookup::Idle = self.find(header.stream) {
-            return Err((ErrorCode::PROTOCOL_ERROR, "HEADERS on a stream that the client didn't open"));
+        // A stream that the client didn't open ends the connection before its block is kept.
+        let (state, _) = self.state_of(header.stream);
+        if let Verdict::ConnectionError(code) = streams::receive(state, Inbound::Headers(false)) {
+            return Err((ErrorCode(code), "HEADERS on a stream that the client didn't open"));
         }
         let block = frame::header_block(header.flags, payload).map_err(frame_fault)?;
         if block.len() > self.config.max_header_block {
@@ -697,20 +699,29 @@ impl Connection {
 
     /// Decodes a whole field block, which keeps HPACK's table in step even for a stream that is gone, and reads it as
     /// the stream's head, an interim head, or its trailers.
+
+    /// Decodes a whole field block, which keeps HPACK's table in step even for a stream that is gone, and reads it as
+    /// the stream's head, an interim head, or its trailers.
     fn finish_block(&mut self) -> Result<(), Fault> {
         let Some(block) = self.block.take() else { return Ok(()) };
         let fields = match self.decoder.decode(&block.bytes) {
             Ok(fields) => fields,
             Err(_) => return Err((ErrorCode::COMPRESSION_ERROR, "a field block that HPACK refused")),
         };
-        let at = match self.find(block.stream) {
-            Lookup::Found(at) if self.streams[at].failure.is_none() => at,
+        let (state, at) = self.state_of(block.stream);
+        let (next, at) = match (streams::receive(state, Inbound::Headers(block.end_stream)), at) {
+            (Verdict::ConnectionError(code), _) => {
+                return Err((ErrorCode(code), "HEADERS on a stream that the client didn't open"));
+            }
+            (Verdict::StreamError(code), Some(at)) => {
+                let code = ErrorCode(code);
+                self.reset_stream(at, code, H2Error::ResetHere(code, "HEADERS after the end of the response"));
+                return Ok(());
+            }
+            (Verdict::Accept(next), Some(at)) => (next, at),
+            // Ignored, on a stream that this side reset or has forgotten.
             _ => return self.idle(),
         };
-        if self.streams[at].received_end {
-            self.reset_stream(at, ErrorCode::STREAM_CLOSED, H2Error::ResetHere(ErrorCode::STREAM_CLOSED, "HEADERS after the end of the response"));
-            return Ok(());
-        }
         if self.streams[at].has_head {
             if !block.end_stream {
                 self.malformed(at, "a field block after the head that doesn't end the stream");
@@ -722,7 +733,7 @@ impl Connection {
             }
             self.idle_frames = 0;
             self.streams[at].trailers = fields;
-            self.end_of_response(at);
+            self.end_of_response(at, next);
             return Ok(());
         }
         match message::response_block(fields) {
@@ -745,7 +756,7 @@ impl Connection {
                 stream.head = Some(Head { status: head.status, fields: head.fields });
                 self.idle_frames = 0;
                 if block.end_stream {
-                    self.end_of_response(at);
+                    self.end_of_response(at, next);
                 }
                 Ok(())
             }
@@ -758,18 +769,19 @@ impl Connection {
         }
         let code = ErrorCode(frame::rst_stream(payload).map_err(frame_fault)?);
         self.idle()?;
-        let at = match self.find(header.stream) {
-            Lookup::Idle => return Err((ErrorCode::PROTOCOL_ERROR, "RST_STREAM on a stream that the client didn't open")),
-            Lookup::Gone => return Ok(()),
-            Lookup::Found(at) => at,
+        let (state, at) = self.state_of(header.stream);
+        let (next, at) = match (streams::receive(state, Inbound::RstStream(code == ErrorCode::NO_ERROR)), at) {
+            (Verdict::ConnectionError(code), _) => {
+                return Err((ErrorCode(code), "RST_STREAM on a stream that the client didn't open"));
+            }
+            (Verdict::Accept(next), Some(at)) => (next, at),
+            // Ignored: a stream that is gone, or closed already; RST_STREAM is never answered with one (5.4.2).
+            _ => return Ok(()),
         };
         let stream = &mut self.streams[at];
-        if stream.failure.is_some() {
-            return Ok(());
-        }
-        if stream.received_end && code == ErrorCode::NO_ERROR {
+        stream.state = next;
+        if next != State::ResetByPeer {
             // A server that answered whole may stop the request's body this way (8.1).
-            stream.sent_end = true;
             return Ok(());
         }
         stream.failure = Some(if code == ErrorCode::REFUSED_STREAM { H2Error::Refused } else { H2Error::Reset(code) });
@@ -802,11 +814,9 @@ impl Connection {
                     if value > MAX_WINDOW {
                         return Err((ErrorCode::FLOW_CONTROL_ERROR, "SETTINGS_INITIAL_WINDOW_SIZE above 2^31 - 1"));
                     }
-                    let change = value as i64 - self.peer_initial_window as i64;
                     for stream in &mut self.streams {
-                        stream.send_window += change;
-                        if stream.send_window > MAX_WINDOW as i64 {
-                            return Err((ErrorCode::FLOW_CONTROL_ERROR, "SETTINGS_INITIAL_WINDOW_SIZE overflows a window"));
+                        if let Err(code) = stream.send_window.resize(value) {
+                            return Err((ErrorCode(code), "SETTINGS_INITIAL_WINDOW_SIZE overflows a window"));
                         }
                     }
                     self.peer_initial_window = value;
@@ -827,6 +837,7 @@ impl Connection {
         self.idle()
     }
 
+
     fn on_goaway(&mut self, header: FrameHeader, payload: &[u8]) -> Result<(), Fault> {
         if header.stream != 0 {
             return Err((ErrorCode::PROTOCOL_ERROR, "GOAWAY on a stream"));
@@ -838,9 +849,11 @@ impl Connection {
             None => fields.last_stream,
         };
         self.went_away = Some(last);
+        // The peer didn't act on the streams above `last`, which are as if they never were (6.8).
         for stream in &mut self.streams {
             if stream.id > last && stream.failure.is_none() {
                 stream.failure = Some(H2Error::Refused);
+                stream.state = State::Cancelled;
             }
         }
         if fields.code != ErrorCode::NO_ERROR.0 {
@@ -856,30 +869,34 @@ impl Connection {
     fn on_window_update(&mut self, header: FrameHeader, payload: &[u8]) -> Result<(), Fault> {
         let increment = frame::window_update(payload).map_err(frame_fault)?;
         if header.stream == 0 {
-            if increment == 0 {
-                return Err((ErrorCode::PROTOCOL_ERROR, "a WINDOW_UPDATE of 0 for the connection"));
-            }
-            self.send_window += increment as i64;
-            if self.send_window > MAX_WINDOW as i64 {
-                return Err((ErrorCode::FLOW_CONTROL_ERROR, "WINDOW_UPDATE takes the connection's window above 2^31 - 1"));
-            }
-            return Ok(());
+            return match self.send_window.grant(increment) {
+                Ok(()) => Ok(()),
+                Err(code) if increment == 0 => Err((ErrorCode(code), "a WINDOW_UPDATE of 0 for the connection")),
+                Err(code) => Err((ErrorCode(code), "WINDOW_UPDATE takes the connection's window above 2^31 - 1")),
+            };
         }
-        let at = match self.find(header.stream) {
-            Lookup::Idle => return Err((ErrorCode::PROTOCOL_ERROR, "WINDOW_UPDATE on a stream that the client didn't open")),
-            Lookup::Gone => return Ok(()),
-            Lookup::Found(at) => at,
+        let (state, at) = self.state_of(header.stream);
+        let at = match (streams::receive(state, Inbound::WindowUpdate), at) {
+            (Verdict::ConnectionError(code), _) => {
+                return Err((ErrorCode(code), "WINDOW_UPDATE on a stream that the client didn't open"));
+            }
+            (Verdict::StreamError(code), Some(at)) => {
+                let code = ErrorCode(code);
+                self.reset_stream(at, code, H2Error::ResetHere(code, "WINDOW_UPDATE after the peer reset the stream"));
+                return Ok(());
+            }
+            (Verdict::Accept(_), Some(at)) => at,
+            // Ignored, on a stream that is gone or closed.
+            _ => return Ok(()),
         };
-        if self.streams[at].failure.is_some() {
-            return Ok(());
-        }
-        if increment == 0 {
-            self.reset_stream(at, ErrorCode::PROTOCOL_ERROR, H2Error::ResetHere(ErrorCode::PROTOCOL_ERROR, "a WINDOW_UPDATE of 0"));
-            return Ok(());
-        }
-        self.streams[at].send_window += increment as i64;
-        if self.streams[at].send_window > MAX_WINDOW as i64 {
-            self.reset_stream(at, ErrorCode::FLOW_CONTROL_ERROR, H2Error::ResetHere(ErrorCode::FLOW_CONTROL_ERROR, "WINDOW_UPDATE takes the stream's window above 2^31 - 1"));
+        if let Err(code) = self.streams[at].send_window.grant(increment) {
+            let reason = if increment == 0 {
+                "a WINDOW_UPDATE of 0"
+            } else {
+                "WINDOW_UPDATE takes the stream's window above 2^31 - 1"
+            };
+            let code = ErrorCode(code);
+            self.reset_stream(at, code, H2Error::ResetHere(code, reason));
         }
         Ok(())
     }

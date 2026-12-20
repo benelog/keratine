@@ -1,0 +1,427 @@
+//! The states of the client's streams (RFC 9113, 5.1) and the flow-control windows both ways (5.2, 6.9).
+//!
+//! Every frame that names a stream reaches `receive`, which says from the stream's state whether the frame is taken
+//! and where it moves the stream, or which error 5.1 names for it; `send`, `reset_here` and `cancel` are this side's
+//! moves. The windows are types whose fields only this module changes, and whose invariants say that no window
+//! passes 2^31 - 1. Each function is total and has a contract against `specs/Streams.antt`, which the build proves;
+//! `connection.rs` acts on what they give, and is dialect code that its tests check.
+
+ghost { use Rattle.kera_h2.specs.Streams as spec };
+
+/// The error codes that the states and the windows give (7).
+pub(crate) const PROTOCOL_ERROR: u32 = 0x1;
+pub(crate) const FLOW_CONTROL_ERROR: u32 = 0x3;
+pub(crate) const STREAM_CLOSED: u32 = 0x5;
+
+/// The largest window (6.9.1).
+pub(crate) const MAX_WINDOW: u32 = 0x7fff_ffff;
+
+// ---- The states (5.1)
+
+/// Where one of the client's streams stands. 5.1's closed is three states here, since what may still come on a
+/// stream depends on how it closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// Not opened: an identifier that this side hasn't used, or an even one, which only the peer's push could open.
+    Idle,
+    Open,
+    /// This side sent END_STREAM.
+    HalfClosedLocal,
+    /// The peer sent END_STREAM.
+    HalfClosedRemote,
+    /// Closed: both sides sent END_STREAM.
+    Ended,
+    /// Closed: this side reset the stream, or gave it up when the connection ended or the peer's GOAWAY left it out.
+    Cancelled,
+    /// Closed: the peer reset the stream.
+    ResetByPeer,
+}
+
+/// A frame that came on a stream and that its state decides. PRIORITY may come in every state and changes none, so
+/// it is not here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inbound {
+    /// DATA, and whether it has END_STREAM.
+    Data(bool),
+    /// A whole field block, HEADERS and its CONTINUATION frames, and whether it has END_STREAM.
+    Headers(bool),
+    /// RST_STREAM, and whether its code is NO_ERROR.
+    RstStream(bool),
+    WindowUpdate,
+}
+
+/// What a frame does to its stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// The frame is taken, and the stream moves to this state.
+    Accept(State),
+    /// The frame came on a stream that this side has reset, and is ignored (5.1, closed).
+    Ignore,
+    /// A stream error (5.4.2): the stream is reset with this code.
+    StreamError(u32),
+    /// A connection error (5.4.1): the connection ends with GOAWAY and this code.
+    ConnectionError(u32),
+}
+
+impl State {
+    /// Whether the stream has closed, which the peer's `SETTINGS_MAX_CONCURRENT_STREAMS` no longer counts.
+    #[total]
+    pub fn is_closed(self) -> bool
+        ensures closed { result ≡ true → spec.Closed self }
+        ensures open { result ≡ false → (self ≡ types.Idle) ⊎ spec.Active self }
+    {
+        match self {
+            State::Ended => true,
+            State::Cancelled => true,
+            State::ResetByPeer => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the peer has ended its response with END_STREAM.
+    #[total]
+    pub fn peer_ended(self) -> bool
+        ensures ended { result ≡ true → (self ≡ types.HalfClosedRemote) ⊎ (self ≡ types.Ended) }
+        ensures not { result ≡ false → (self ≢ types.HalfClosedRemote) × (self ≢ types.Ended) }
+    {
+        match self {
+            State::HalfClosedRemote => true,
+            State::Ended => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the peer may still send DATA, so that what the caller takes goes back to the stream's window.
+    #[total]
+    pub fn peer_may_send(self) -> bool
+        ensures may { result ≡ true → spec.Receiving self }
+        ensures not { result ≡ false → (self ≢ types.Open) × (self ≢ types.HalfClosedLocal) }
+    {
+        match self {
+            State::Open => true,
+            State::HalfClosedLocal => true,
+            _ => false,
+        }
+    }
+}
+
+/// The state of a stream that this side opens with HEADERS (5.1, idle): open, or half-closed (local) if the
+/// HEADERS end it.
+#[total]
+pub fn opened(end_stream: bool) -> State
+    ensures { result ≡ spec.after_own_end types.Open end_stream }
+{
+    if end_stream { State::HalfClosedLocal } else { State::Open }
+}
+
+/// What a frame that came does to a stream in `state`.
+#[total]
+pub fn receive(state: State, frame: Inbound) -> Verdict
+    // 5.1, idle: a frame other than HEADERS or PRIORITY is a connection error, and so is HEADERS here, since a client
+    // that turned push off opens every stream itself (5.1.1).
+    ensures idle { state ≡ types.Idle → result ≡ types.ConnectionError spec.PROTOCOL_ERROR }
+    // 5.1, closed: frames that come after this side sent RST_STREAM are ignored.
+    ensures reset_here { state ≡ types.Cancelled → result ≡ types.Ignore }
+    // 5.1, half-closed (remote) and closed, and 6.1: DATA or HEADERS after the peer's END_STREAM or RST_STREAM is a
+    // stream error STREAM_CLOSED.
+    ensures stream_closed {
+        (end : Bool) → spec.Carries frame end → spec.PeerDone state → result ≡ types.StreamError spec.STREAM_CLOSED
+    }
+    // 5.1, closed: after the peer's RST_STREAM any frame but PRIORITY is a stream error STREAM_CLOSED, though not a
+    // second RST_STREAM, which 5.4.2 forbids answering with one.
+    ensures after_peer_reset {
+        state ≡ types.ResetByPeer → frame ≡ types.WindowUpdate → result ≡ types.StreamError spec.STREAM_CLOSED
+    }
+    // 5.1, closed: WINDOW_UPDATE and RST_STREAM may still come for a short time after the stream closed by END_STREAM,
+    // and RST_STREAM after RST_STREAM; they are ignored.
+    ensures late {
+        ((state ≡ types.Ended) × (frame ≡ types.WindowUpdate))
+          ⊎ ((no_error : Bool) × (frame ≡ types.RstStream no_error) × spec.Closed state)
+          → result ≡ types.Ignore
+    }
+    // 5.1, open and half-closed (local): DATA and HEADERS are taken, and END_STREAM half-closes the stream (remote)
+    // or closes it.
+    ensures content {
+        (end : Bool) → spec.Carries frame end → spec.Receiving state → result ≡ types.Accept (spec.after_peer_end state end)
+    }
+    // 5.1: RST_STREAM closes a stream that is open or half-closed, but for NO_ERROR after the whole response (8.1).
+    ensures reset {
+        (no_error : Bool) → frame ≡ types.RstStream no_error → spec.Active state
+          → result ≡ types.Accept (spec.after_peer_reset state no_error)
+    }
+    // 5.1: WINDOW_UPDATE may come while the stream is open or half-closed either way, and changes no state.
+    ensures window_update { frame ≡ types.WindowUpdate → spec.Active state → result ≡ types.Accept state }
+{
+    match state {
+        State::Idle => Verdict::ConnectionError(PROTOCOL_ERROR),
+        State::Cancelled => Verdict::Ignore,
+        State::Open => match frame {
+            Inbound::Data(end) => Verdict::Accept(if end { State::HalfClosedRemote } else { State::Open }),
+            Inbound::Headers(end) => Verdict::Accept(if end { State::HalfClosedRemote } else { State::Open }),
+            Inbound::RstStream(_) => Verdict::Accept(State::ResetByPeer),
+            Inbound::WindowUpdate => Verdict::Accept(State::Open),
+        },
+        State::HalfClosedLocal => match frame {
+            Inbound::Data(end) => Verdict::Accept(if end { State::Ended } else { State::HalfClosedLocal }),
+            Inbound::Headers(end) => Verdict::Accept(if end { State::Ended } else { State::HalfClosedLocal }),
+            Inbound::RstStream(_) => Verdict::Accept(State::ResetByPeer),
+            Inbound::WindowUpdate => Verdict::Accept(State::HalfClosedLocal),
+        },
+        State::HalfClosedRemote => match frame {
+            Inbound::Data(_) => Verdict::StreamError(STREAM_CLOSED),
+            Inbound::Headers(_) => Verdict::StreamError(STREAM_CLOSED),
+            Inbound::RstStream(no_error) => Verdict::Accept(if no_error { State::Ended } else { State::ResetByPeer }),
+            Inbound::WindowUpdate => Verdict::Accept(State::HalfClosedRemote),
+        },
+        State::Ended => match frame {
+            Inbound::Data(_) => Verdict::StreamError(STREAM_CLOSED),
+            Inbound::Headers(_) => Verdict::StreamError(STREAM_CLOSED),
+            Inbound::RstStream(_) => Verdict::Ignore,
+            Inbound::WindowUpdate => Verdict::Ignore,
+        },
+        State::ResetByPeer => match frame {
+            Inbound::RstStream(_) => Verdict::Ignore,
+            _ => Verdict::StreamError(STREAM_CLOSED),
+        },
+    }
+}
+
+/// Where sending DATA takes a stream in `state`, with END_STREAM if `end_stream`; `None` if this side may send no
+/// DATA on it.
+#[total]
+pub fn send(state: State, end_stream: bool) -> Option<State>
+    // 5.1: this side sends DATA only on a stream that is open or half-closed (remote).
+    ensures only { (next : _) → result ≡ Some next → spec.Sending state }
+    ensures moves { spec.Sending state → result ≡ Some (spec.after_own_end state end_stream) }
+{
+    match state {
+        State::Open => Some(if end_stream { State::HalfClosedLocal } else { State::Open }),
+        State::HalfClosedRemote => Some(if end_stream { State::Ended } else { State::HalfClosedRemote }),
+        _ => None,
+    }
+}
+
+/// A stream error found by this side: the stream moves to `Cancelled`, and says whether RST_STREAM goes out, which
+/// it does unless the stream is idle or this side has reset it already.
+#[total]
+pub fn reset_here(state: State) -> (State, bool)
+    ensures closes { result.0 ≡ types.Cancelled }
+    ensures once { (state ≡ types.Idle) ⊎ (state ≡ types.Cancelled) → result.1 ≡ false }
+    ensures sends { state ≢ types.Idle → state ≢ types.Cancelled → result.1 ≡ true }
+{
+    match state {
+        State::Idle => (State::Cancelled, false),
+        State::Cancelled => (State::Cancelled, false),
+        _ => (State::Cancelled, true),
+    }
+}
+
+/// The caller gives up on the stream: it moves to `Cancelled`, and says whether RST_STREAM goes out, which it does
+/// only if the stream hasn't closed.
+#[total]
+pub fn cancel(state: State) -> (State, bool)
+    ensures closes { result.0 ≡ types.Cancelled }
+    ensures active { spec.Active state → result.1 ≡ true }
+    ensures only { result.1 ≡ true → spec.Active state }
+{
+    match state {
+        State::Open => (State::Cancelled, true),
+        State::HalfClosedLocal => (State::Cancelled, true),
+        State::HalfClosedRemote => (State::Cancelled, true),
+        _ => (State::Cancelled, false),
+    }
+}
+
+// ---- The windows (5.2, 6.9)
+
+/// What this side may still send on the connection or on a stream: the window that the peer gave, less what was
+/// sent. A smaller `SETTINGS_INITIAL_WINDOW_SIZE` can take a stream's below zero (6.9.2), but never below its
+/// initial size less 2^31 - 1, so it fits an `i64` with room to spare.
+#[derive(Drop)]
+pub struct SendWindow {
+    size: i64,
+    /// The initial size that the window was opened with or last moved to, by `SETTINGS_INITIAL_WINDOW_SIZE`.
+    initial: u32,
+    ghost fits: {
+        (initial ≤ spec.MAX_WINDOW) × (size ≤ℤ pos spec.MAX_WINDOW) × (pos initial ≤ℤ size +ℤ pos spec.MAX_WINDOW)
+    },
+}
+
+impl SendWindow {
+    /// A window of `initial` bytes, or of 2^31 - 1 if `initial` is more.
+    #[total]
+    pub fn new(initial: u32) -> SendWindow
+        ensures { (initial ≤ spec.MAX_WINDOW → result.size ≡ pos initial) × (result.size ≤ℤ pos spec.MAX_WINDOW) }
+    {
+        let initial = if initial > MAX_WINDOW { MAX_WINDOW } else { initial };
+        SendWindow { size: initial as i64, initial }
+    }
+
+    /// How much the window lets this side send now: its size, or 0 if it isn't above 0.
+    #[total]
+    pub fn room(&self) -> usize
+        ensures above { pos 0 <ℤ self.now.size → pos result ≡ self.now.size }
+        ensures not { self.now.size ≤ℤ pos 0 → result ≡ 0 }
+    {
+        if self.size > 0 { self.size as usize } else { 0 }
+    }
+
+    /// WINDOW_UPDATE with `increment` (6.9.1): refused with PROTOCOL_ERROR if it is 0, and with FLOW_CONTROL_ERROR if
+    /// it would take the window past 2^31 - 1, either way leaving the window as it was.
+    #[total]
+    pub fn grant(&mut self, increment: u32) -> Result<(), u32>
+        ensures zero { increment ≡ 0 → (result ≡ Err spec.PROTOCOL_ERROR) × (self.new ≡ self.old) }
+        ensures past {
+            0 < increment → pos spec.MAX_WINDOW <ℤ self.old.size +ℤ pos increment
+              → (result ≡ Err spec.FLOW_CONTROL_ERROR) × (self.new ≡ self.old)
+        }
+        ensures grows {
+            0 < increment → self.old.size +ℤ pos increment ≤ℤ pos spec.MAX_WINDOW
+              → (result ≡ Ok tt) × (self.new.size ≡ self.old.size +ℤ pos increment) × (self.new.initial ≡ self.old.initial)
+        }
+    {
+        if increment == 0 {
+            return Err(PROTOCOL_ERROR);
+        }
+        if self.size + increment as i64 > MAX_WINDOW as i64 {
+            return Err(FLOW_CONTROL_ERROR);
+        }
+        self.size += increment as i64;
+        Ok(())
+    }
+
+    /// A new `SETTINGS_INITIAL_WINDOW_SIZE` of `initial` (6.9.2): the window moves by the difference from the last,
+    /// and is refused with FLOW_CONTROL_ERROR if `initial` or the window would pass 2^31 - 1, leaving it as it was.
+    #[total]
+    pub fn resize(&mut self, initial: u32) -> Result<(), u32>
+        ensures above { spec.MAX_WINDOW < initial → (result ≡ Err spec.FLOW_CONTROL_ERROR) × (self.new ≡ self.old) }
+        ensures past {
+            initial ≤ spec.MAX_WINDOW → pos spec.MAX_WINDOW <ℤ (self.old.size +ℤ pos initial) -ℤ pos self.old.initial
+              → (result ≡ Err spec.FLOW_CONTROL_ERROR) × (self.new ≡ self.old)
+        }
+        ensures moves {
+            initial ≤ spec.MAX_WINDOW → (self.old.size +ℤ pos initial) -ℤ pos self.old.initial ≤ℤ pos spec.MAX_WINDOW
+              → (result ≡ Ok tt) × (self.new.size ≡ (self.old.size +ℤ pos initial) -ℤ pos self.old.initial)
+                × (self.new.initial ≡ initial)
+        }
+    {
+        if initial > MAX_WINDOW {
+            return Err(FLOW_CONTROL_ERROR);
+        }
+        let size = self.size + initial as i64 - self.initial as i64;
+        if size > MAX_WINDOW as i64 {
+            return Err(FLOW_CONTROL_ERROR);
+        }
+        self.size = size;
+        self.initial = initial;
+        Ok(())
+    }
+}
+
+/// How many of `wanted` bytes go in the next DATA frame: no more than the connection's window, the stream's, and
+/// `frame_size`, and as many as those allow. Both windows lose what it gives.
+#[total]
+pub fn spend(connection: &mut SendWindow, stream: &mut SendWindow, frame_size: u32, wanted: usize) -> usize
+    // 6.9: DATA is never sent beyond a window that the peer gave, nor longer than its frame size.
+    ensures within {
+        (result ≤ wanted) × (result ≤ frame_size)
+          × ((result ≡ 0) ⊎ ((pos result ≤ℤ connection.old.size) × (pos result ≤ℤ stream.old.size)))
+    }
+    ensures spent {
+        (connection.new.size ≡ connection.old.size -ℤ pos result) × (stream.new.size ≡ stream.old.size -ℤ pos result)
+          × (connection.new.initial ≡ connection.old.initial) × (stream.new.initial ≡ stream.old.initial)
+    }
+    // It sends nothing only when nothing is wanted, the frame size is 0, or a window is used up.
+    ensures most {
+        result ≡ 0
+          → (wanted ≡ 0) ⊎ ((frame_size ≡ 0) ⊎ ((connection.old.size ≤ℤ pos 0) ⊎ (stream.old.size ≤ℤ pos 0)))
+    }
+{
+    let mut count = wanted;
+    if (frame_size as usize) < count {
+        count = frame_size as usize;
+    }
+    let room = connection.room();
+    if room < count {
+        count = room;
+    }
+    let room = stream.room();
+    if room < count {
+        count = room;
+    }
+    connection.size -= count as i64;
+    stream.size -= count as i64;
+    count
+}
+
+/// What the peer may still send on the connection or on a stream: the window that this side gave, less what came,
+/// plus what the caller gave back that WINDOW_UPDATE has announced. Its invariant is that what came and was given
+/// back never adds up to more than the window this side gave, which is at most 2^31 - 1.
+#[derive(Drop)]
+pub struct ReceiveWindow {
+    /// What the peer may still send, as it sees the window once it has every WINDOW_UPDATE sent.
+    size: u32,
+    /// What the caller gave back and no WINDOW_UPDATE has announced yet.
+    pending: u32,
+    /// The window that this side gave.
+    limit: u32,
+    ghost fits: { (size + pending ≤ limit) × (limit ≤ spec.MAX_WINDOW) },
+}
+
+impl ReceiveWindow {
+    /// A window of `limit` bytes, or of 2^31 - 1 if `limit` is more.
+    #[total]
+    pub fn new(limit: u32) -> ReceiveWindow
+        ensures { (limit ≤ spec.MAX_WINDOW → result.limit ≡ limit) × (result.size ≡ result.limit) × (result.pending ≡ 0) }
+    {
+        let limit = if limit > MAX_WINDOW { MAX_WINDOW } else { limit };
+        ReceiveWindow { size: limit, pending: 0, limit }
+    }
+
+    /// DATA of `length` bytes came, padding and all (6.9.1): refused with FLOW_CONTROL_ERROR beyond the window,
+    /// leaving it as it was.
+    #[total]
+    pub fn take(&mut self, length: u32) -> Result<(), u32>
+        ensures within {
+            length ≤ self.old.size
+              → (result ≡ Ok tt) × (self.new.size + length ≡ self.old.size) × (self.new.pending ≡ self.old.pending)
+                × (self.new.limit ≡ self.old.limit)
+        }
+        ensures beyond { self.old.size < length → (result ≡ Err spec.FLOW_CONTROL_ERROR) × (self.new ≡ self.old) }
+    {
+        if length > self.size {
+            return Err(FLOW_CONTROL_ERROR);
+        }
+        self.size -= length;
+        Ok(())
+    }
+
+    /// Gives back `count` bytes that came and that the caller has used, but never more than came and hasn't been
+    /// given back. Gives the increment of a WINDOW_UPDATE to send, once half the window has been given back, and 0
+    /// before.
+    #[total]
+    pub fn give_back(&mut self, count: usize) -> u32
+        // What is given back is `count`, or what came and wasn't given back if that is less.
+        ensures given {
+            self.new.size + self.new.pending
+              ≡ self.old.size + self.old.pending + min count (self.old.limit - (self.old.size + self.old.pending))
+        }
+        ensures kept { self.new.limit ≡ self.old.limit }
+        // A WINDOW_UPDATE announces all that waited, from 1 to 2^31 - 1 bytes; none is sent of 0.
+        ensures announced {
+            ((result ≡ 0) × (self.new.size ≡ self.old.size))
+              ⊎ ((0 < result) × (result ≤ spec.MAX_WINDOW) × (self.new.size ≡ self.old.size + result) × (self.new.pending ≡ 0))
+        }
+    {
+        let held = self.limit - self.size - self.pending;
+        let given = if count < held as usize { count as u32 } else { held };
+        self.pending += given;
+        if self.pending > 0 && self.pending >= self.limit / 2 {
+            let increment = self.pending;
+            self.size += increment;
+            self.pending = 0;
+            return increment;
+        }
+        0
+    }
+}

@@ -509,6 +509,27 @@ fn held_data_gives_window_back_only_as_the_caller_uses_it() {
 }
 
 #[test]
+fn gives_back_no_more_than_came() {
+    let mut h2 = Connection::new(Config { stream_window: 65536, connection_window: 65536, ..Config::default() });
+    h2.receive(&settings(&[])).unwrap();
+    h2.open_stream(&get(), true).unwrap();
+    h2.receive(&peer_head()).unwrap();
+    h2.take_output();
+    // Nothing came, so a caller that gives back what it never took gives the peer no window.
+    h2.consume(1, 1 << 30);
+    assert!(!has_frame(&h2.take_output(), frame::WINDOW_UPDATE));
+    h2.receive(&data(1, &[0; 16384], false)).unwrap();
+    h2.receive(&data(1, &[0; 16384], false)).unwrap();
+    assert_eq!(h2.poll_held(1).unwrap().data.len(), 32768);
+    h2.consume(1, 1 << 30);
+    let sent = frames(&h2.take_output());
+    let updates: Vec<(u32, u32)> = sent.iter().map(|(header, payload)| (header.stream, frame::window_update(payload).unwrap())).collect();
+    assert_eq!(updates, vec![(0, 32768), (1, 32768)]);
+    h2.consume(1, 1 << 30);
+    assert!(!has_frame(&h2.take_output(), frame::WINDOW_UPDATE));
+}
+
+#[test]
 fn sends_a_body_as_the_windows_allow() {
     let mut h2 = Connection::new(Config::default());
     h2.receive(&settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 10)])).unwrap();
@@ -624,6 +645,64 @@ fn reads_goaway_and_refused_streams() {
     assert_eq!(h2.open_stream(&get(), true).unwrap_err(), H2Error::Closed);
     h2.receive(&raw(4, frame::RST_STREAM, 0, 3, &[0, 0, 0, 2])).unwrap();
     assert_eq!(h2.poll(3).unwrap_err(), H2Error::Reset(ErrorCode::INTERNAL_ERROR));
+}
+
+#[test]
+fn refuses_data_and_headers_after_the_end_of_the_response() {
+    let (mut h2, mut peer) = open();
+    h2.receive(&peer.headers(1, &[(":status", "200")], true)).unwrap();
+    h2.receive(&data(1, b"late", false)).unwrap();
+    assert_eq!(rst_code(&h2.take_output(), 1), Some(ErrorCode::STREAM_CLOSED.0));
+    assert!(matches!(h2.poll(1), Err(H2Error::ResetHere(ErrorCode::STREAM_CLOSED, _))));
+    assert!(h2.is_open());
+
+    let (mut h2, mut peer) = open();
+    h2.receive(&peer.headers(1, &[(":status", "200")], true)).unwrap();
+    h2.receive(&peer.headers(1, &[("x-late", "yes")], true)).unwrap();
+    assert_eq!(rst_code(&h2.take_output(), 1), Some(ErrorCode::STREAM_CLOSED.0));
+    assert!(matches!(h2.poll(1), Err(H2Error::ResetHere(ErrorCode::STREAM_CLOSED, _))));
+}
+
+#[test]
+fn answers_frames_after_the_peers_reset_with_stream_closed() {
+    let (mut h2, mut peer) = open();
+    h2.receive(&peer.headers(1, &[(":status", "200")], false)).unwrap();
+    h2.receive(&raw(4, frame::RST_STREAM, 0, 1, &[0, 0, 0, 8])).unwrap();
+    h2.take_output();
+    h2.receive(&raw(4, frame::WINDOW_UPDATE, 0, 1, &[0, 0, 0, 1])).unwrap();
+    assert_eq!(rst_code(&h2.take_output(), 1), Some(ErrorCode::STREAM_CLOSED.0));
+    assert_eq!(h2.poll(1).unwrap_err(), H2Error::Reset(ErrorCode::CANCEL));
+    // Once this side has reset the stream, what comes on it is ignored, and RST_STREAM is never answered (5.4.2).
+    h2.receive(&raw(4, frame::RST_STREAM, 0, 1, &[0, 0, 0, 8])).unwrap();
+    h2.receive(&data(1, b"later", false)).unwrap();
+    assert!(!has_frame(&h2.take_output(), frame::RST_STREAM));
+    assert!(h2.is_open());
+}
+
+#[test]
+fn keeps_a_whole_response_that_a_late_reset_follows() {
+    let (mut h2, mut peer) = open();
+    h2.receive(&peer.headers(1, &[(":status", "200")], false)).unwrap();
+    h2.receive(&data(1, b"body", true)).unwrap();
+    // Both sides have ended the stream; WINDOW_UPDATE and RST_STREAM that were on the way are ignored (5.1).
+    h2.receive(&raw(4, frame::WINDOW_UPDATE, 0, 1, &[0, 0, 0, 1])).unwrap();
+    h2.receive(&raw(4, frame::RST_STREAM, 0, 1, &[0, 0, 0, 8])).unwrap();
+    let progress = h2.poll(1).unwrap();
+    assert_eq!((progress.data.as_slice(), progress.ended), (&b"body"[..], true));
+    assert!(!has_frame(&h2.take_output(), frame::RST_STREAM));
+}
+
+#[test]
+fn takes_no_error_after_the_response_as_the_end_of_the_request() {
+    let mut h2 = Connection::new(Config::default());
+    h2.receive(&settings(&[])).unwrap();
+    let id = h2.open_stream(&get(), false).unwrap();
+    let mut peer = Peer::new();
+    h2.receive(&peer.headers(id, &[(":status", "200")], true)).unwrap();
+    h2.receive(&raw(4, frame::RST_STREAM, 0, id, &[0, 0, 0, 0])).unwrap();
+    assert!(h2.poll(id).unwrap().ended);
+    assert!(matches!(h2.send_data(id, b"body", true), Err(H2Error::Request(_))));
+    assert_eq!(h2.active_streams(), 0);
 }
 
 #[test]

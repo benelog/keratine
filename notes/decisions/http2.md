@@ -68,8 +68,10 @@ That keeps the protocol free of sockets, threads and timeouts, which are the cli
 
 - **The frame layer is plain Rattle with contracts** (`frame.rt`), since every byte a peer sends passes through it first: the header, the split of a buffer into frames no longer than `SETTINGS_MAX_FRAME_SIZE`, padding and priority, and the payloads of SETTINGS, WINDOW_UPDATE, RST_STREAM, PING, GOAWAY and PRIORITY.
   "What is proved about HTTP/2 frames" in `decisions/proofs.md` lists the claims.
-- **The rest is dialect code, checked by tests:** the stream states of 5.1, flow control, the response's fields, and the limits below.
+- **The stream states and the windows are plain Rattle with contracts too** (`streams.rt`, #46), since every frame on a stream reaches them, and they are where HTTP/2 implementations have been attacked.
   A stream is the client's own, odd and rising; it is half-closed when either side has sent END_STREAM and closed when both have or either has reset it, and a frame that its state doesn't allow is the stream error or the connection error that 5.1 names.
+  "What is proved about HTTP/2 frames" in `decisions/proofs.md` lists the claims.
+- **The rest is dialect code, checked by tests:** the connection that acts on the states' verdicts and keeps the streams, the response's fields, and the limits below.
   A stream that the client has released or reset may still get frames that were on the way; their field blocks are still decoded, so that HPACK's table stays in step, and their DATA gives the connection's window back.
 - **Flow control runs both ways.**
   A request's body goes out as the peer's windows on the connection and the stream allow, in frames that fit its frame size, and waits for WINDOW_UPDATE.
@@ -144,7 +146,7 @@ Left out, for now:
 
 - h2c, by Upgrade or by prior knowledge, outside the tests.
 - Server push, and the priority scheme of RFC 9218.
-- Contracts on the stream states and on flow control; they are dialect code with tests, and the frames under them are proved.
+- Contracts on the connection that acts on the states' verdicts; it keeps HPACK's decoder, the streams' bodies and the field checks, and is dialect code with tests over proved frames, states and windows.
 - CONNECT, and the extended CONNECT of RFC 8441.
 - A server side; `kera-h2`'s frame layer and writers would serve one, but the connection's states are a client's.
 - HTTP/3, which needs QUIC over UDP, a transport of its own.
@@ -157,3 +159,26 @@ Rejected:
 - Gathering whole TLS records off the socket outside the lock and handing them in: `kera-tls` would still go on to read the record after a NewSessionTicket, so it had to learn to stop at `WouldBlock` anyway, and with that the gathering bought nothing.
 - Deduplicating after the fact, as Go's client does, by closing a second HTTP/2 connection to an origin once it is open: it still spends the handshake, and a server that takes one connection at a time, as the tests' does, leaves the second waiting.
 - Opening a second connection when the first has as many streams as the server allows; the request waits for a free stream instead, within its `head_timeout`.
+
+### The states and the windows in plain Rattle (#46)
+
+`streams.rt` holds the states as an enum of seven, with 5.1's closed split three ways by how the stream closed, since that decides what may still come on it: `Ended` takes the WINDOW_UPDATE and RST_STREAM that 5.1 lets come late and refuses DATA, `Cancelled` ignores everything, as 5.1 says of a stream after this side's RST_STREAM, and `ResetByPeer` refuses all but RST_STREAM with `STREAM_CLOSED`.
+`receive` is a table from a state and a frame to a verdict, and `connection.rs` asks it about every DATA, HEADERS, RST_STREAM and WINDOW_UPDATE on a stream before it looks at the frame's content.
+The windows are two types, `SendWindow` and `ReceiveWindow`, whose fields only `streams.rt` changes, so their invariants hold of every window the connection has.
+A sending window is an `i64` that a smaller `SETTINGS_INITIAL_WINDOW_SIZE` may take below zero (6.9.2); it keeps its initial size beside it, since its bound from below is that size less 2^31 - 1, which is what keeps the sum in `resize` from overflowing.
+A receiving window keeps what waits to be announced beside it and the window this side gave, so `give_back` can give back no more than came, whatever count the caller passes.
+
+Three things behave differently from before, each as RFC 9113 says:
+
+- A `consume` of more than `poll_held` took gave the excess to the windows: before, a WINDOW_UPDATE could announce up to 2^32 - 1 bytes, more than a window may hold, which the peer has to treat as `FLOW_CONTROL_ERROR`; now the windows take back only what came.
+  `keratine-client` gives back what it took, so its requests saw no difference.
+- A frame other than RST_STREAM on a stream that the peer reset was ignored; now it is answered with RST_STREAM `STREAM_CLOSED`, as 5.1 says, and what comes after that is ignored.
+- A RST_STREAM with an error code on a stream that both sides had ended failed the stream, and the caller lost a response that had come whole; now it is ignored, as 5.1 lets it come late.
+
+On 20 December 2026, after #46, `bazel run //keratine-client:live_check` and the same with `-- https://github.com/ https://example.com/` passed: every `https` fetch came over HTTP/2, `github.com`'s 533,100 bytes, past a stream's 256 KiB window, each time, alone and four at once over one connection.
+
+Rejected:
+
+- The whole connection in plain Rattle: it holds HPACK's decoder, the streams' bodies in a `Vec`, and the response's field checks, whose contracts would mostly restate the code; the states and windows are the part whose claims a reader can't see at a glance.
+- The table as one function in `specs/` with a contract that `receive` equals it: a spec written as a copy of the code would agree with a bug copied into both; named clauses, one rule of 5.1 each, say which rule a bug breaks.
+- Refusing a `consume` of more than was taken with an error, or a panic: the count is the caller's bookkeeping, not the peer's input, and giving back no more than came is safe whatever the count.
