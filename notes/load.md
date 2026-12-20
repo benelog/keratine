@@ -433,3 +433,22 @@ Every one of the 47.4 million requests got a 200, HTTP/2's included, and no serv
 On MySQL every run after answered more than the run before it in the same round at the same count, 12 of 12, by 18 to 220%, and the median p99 fell from 12.3 to 5.6 ms at 32 workers and from 13.2 to 7.4 at 64.
 With the pool of 10, 64 workers answered more than 32 in 1 of 6 rounds; after, in 9 of 16, with a mean 4% higher and a median 7% higher, and a p99 a third longer, since all 50 requests in hand are in MySQL at once.
 On SQLite the pool was never the bound, and the change made no difference beyond the noise: before and after alike, 64 workers answered at least as many as 32, in 8 and 7 rounds of 10.
+
+## Limits on connections, bodies and waiting requests (#63)
+
+Measured on 20 December 2026 on the same 8-core machine, shared with other sessions' builds, with `example-todo` built by `bazel build //example-todo:todo` (a dev build, not O3): without the limits, at `4db1b48`, and with them at their defaults ("Limits on connections, bodies and waiting requests (#63)" in `decisions/server.md`), which on this machine are 523,264 connections, 7.6 GiB of bodies and 4,096 waiting HTTP/2 requests, so every limit was on and far from its threshold; nothing else differed.
+Each run started a new server with its default 32 workers, `http2` on, its request log written through `Async`, and two todos in a fresh SQLite file.
+The client was `keratine-core/bench:load` with `PATH 5 50 10`: 5 seconds over HTTP/1.1 on 50 kept-alive connections, then 5 over HTTP/2 on 50 connections of 10 streams each, so the HTTP/2 runs kept about 470 requests waiting for the workers, each one counted against `max_queued_requests`.
+The two servers took turns, the second round in the other order, with 30 seconds between servers, from 21:21 to 21:24; the load average was between 12 and 20 when each began, much of it the client's own.
+
+| Request | Without the limits | With the limits |
+|---|---|---|
+| `GET /health`, HTTP/1.1 | 424,398/s and 423,312/s; p99 0.87 and 0.86 ms | 419,179/s and 419,814/s; p99 0.95 and 0.90 ms |
+| `GET /health`, HTTP/2 x10 | 303,859/s and 302,365/s; p99 5.46 and 5.44 ms | 299,954/s and 300,849/s; p99 5.57 and 5.45 ms |
+| `GET /api/todos`, HTTP/1.1 | 197,198/s and 197,962/s; p99 2.37 and 2.30 ms | 188,883/s and 197,053/s; p99 2.32 and 2.37 ms |
+| `GET /api/todos`, HTTP/2 x10 | 137,031/s and 135,861/s; p99 6.22 and 6.06 ms | 135,497/s and 134,051/s; p99 6.10 and 6.25 ms |
+
+No request failed and neither server logged an error.
+The rates with the limits were 1% lower on `/health` in each pair, which is within the noise of these runs but in the same direction each time, and the same within the noise on `/api/todos`; the check before each accept doesn't show here, since the connections are kept alive, and a GET takes no room for a body.
+
+Earlier rounds the same evening, at 21:04 and 21:19 with no pause between servers, and at a load average of 45 to 80 in the first, moved by half or more from run to run, the order of the runs mattering more than the build: the first server to run, with the machine cooler, was the faster, whichever it was.

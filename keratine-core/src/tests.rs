@@ -559,6 +559,116 @@ fn waiting_clients_hold_no_worker() {
     server.stop();
 }
 
+#[test]
+fn connections_past_the_limit_wait_and_are_served_once_others_close() {
+    let mut app = hello_app();
+    app.config(ServerConfig { workers: 2, max_connections: 2, ..ServerConfig::default() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let port = server.port();
+    let shared = server.shared();
+    // Two kept-alive connections that have had their answer: the server is at its limit.
+    let mut kept = Vec::new();
+    for name in ["a", "b"] {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream.write_all(format!("GET /hello/{} HTTP/1.1\r\nHost: x\r\n\r\n", name).as_bytes()).unwrap();
+        assert!(read_response(&mut stream).ends_with(&format!("Hello, {}", name)));
+        kept.push(stream);
+    }
+    // A third connects, since the kernel takes it into the backlog, and sends its request, which isn't read.
+    let mut third = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    third.write_all(b"GET /hello/c HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    third.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
+    let mut byte = [0u8; 1];
+    assert!(third.read(&mut byte).is_err(), "a connection past the limit was served");
+    assert_eq!(shared.connections(), 2);
+    // A kept-alive one is still served meanwhile.
+    kept[1].write_all(b"GET /hello/again HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    assert!(read_response(&mut kept[1]).ends_with("Hello, again"));
+    // Once one closes, the third is accepted and answered at once.
+    let closed = Instant::now();
+    drop(kept.remove(0));
+    third.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut out = Vec::new();
+    let _ = third.read_to_end(&mut out);
+    let reply = String::from_utf8_lossy(&out).to_string();
+    assert!(reply.starts_with("HTTP/1.1 200 OK\r\n") && reply.ends_with("Hello, c"), "{}", reply);
+    assert!(closed.elapsed() < Duration::from_millis(200), "took {:?}", closed.elapsed());
+    drop(kept);
+    server.stop();
+}
+
+/// Waits up to 2 seconds until the server holds `bytes` of bodies.
+fn wait_until_held(shared: &crate::server::Shared, bytes: usize) {
+    let started = Instant::now();
+    while shared.budget.held() != bytes && started.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(shared.budget.held(), bytes);
+}
+
+/// A JSON body for `POST /todos` of exactly `length` bytes.
+fn todo_body(length: usize) -> String {
+    let padding = length - r#"{"title":""}"#.len();
+    format!(r#"{{"title":"{}"}}"#, "x".repeat(padding))
+}
+
+#[test]
+fn bodies_past_the_byte_limit_get_503_until_room_comes_back() {
+    let mut app = hello_app();
+    app.config(ServerConfig { workers: 2, max_buffered_bytes: 100, max_body_bytes: 100, ..ServerConfig::default() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let port = server.port();
+    let shared = server.shared();
+    // A body of 80 whose head has come holds 80 of the 100, though only part of it has.
+    let body = todo_body(80);
+    let mut slow = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    slow.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    slow.write_all(format!("POST /todos HTTP/1.1\r\nHost: x\r\nContent-Length: 80\r\n\r\n{}", &body[..10]).as_bytes()).unwrap();
+    wait_until_held(&shared, 80);
+    // A body of 30 that waits for `100 Continue` is refused before it is sent, and asked to come back.
+    let refused = exchange(port, "POST /todos HTTP/1.1\r\nHost: x\r\nContent-Length: 30\r\nExpect: 100-continue\r\n\r\n");
+    assert!(refused.starts_with("HTTP/1.1 503 Service Unavailable\r\n") && refused.contains("Retry-After: 1\r\n"), "{}", refused);
+    assert!(!refused.contains("100 Continue"), "{}", refused);
+    assert!(refused.contains("Connection: close\r\n"), "{}", refused);
+    // A chunked body takes its room as it comes, and is refused once it doesn't fit.
+    let chunked = exchange(port, "POST /todos HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n0123456789abcdef\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n");
+    assert!(chunked.starts_with("HTTP/1.1 503 "), "{}", chunked);
+    // A request with no body still goes.
+    assert!(exchange(port, "GET /hello/a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").ends_with("Hello, a"));
+    // Once the first body has been answered its room comes back, and the next one fits.
+    slow.write_all(body[10..].as_bytes()).unwrap();
+    assert!(read_response(&mut slow).starts_with("HTTP/1.1 201 Created\r\n"));
+    wait_until_held(&shared, 0);
+    let fits = exchange(port, &format!("POST /todos HTTP/1.1\r\nHost: x\r\nContent-Length: 30\r\nConnection: close\r\n\r\n{}", todo_body(30)));
+    assert!(fits.starts_with("HTTP/1.1 201 Created\r\n"), "{}", fits);
+    // A connection that goes with its body half sent gives its room back too.
+    let mut gone = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    gone.write_all(b"POST /todos HTTP/1.1\r\nHost: x\r\nContent-Length: 90\r\n\r\n{").unwrap();
+    wait_until_held(&shared, 90);
+    drop(gone);
+    wait_until_held(&shared, 0);
+    drop(slow);
+    server.stop();
+}
+
+#[test]
+fn the_limits_default_to_the_descriptors_and_the_memory() {
+    let config = ServerConfig::default();
+    // `ulimit -n` less a quarter, at most 1,024.
+    let descriptors = open_files_limit();
+    if descriptors > 0 && descriptors < u64::MAX {
+        let kept = (descriptors / 4).min(1024);
+        assert_eq!(config.max_connections as u64, descriptors - kept);
+    }
+    assert!(config.max_buffered_bytes >= config.max_body_bytes, "{}", config.max_buffered_bytes);
+    // `/proc/meminfo` gives kB.
+    let meminfo = "MemTotal:       31803428 kB\nMemFree:          602332 kB\n";
+    assert_eq!(crate::server::mem_total(meminfo), Some(31_803_428 * 1024));
+    assert_eq!(crate::server::mem_total("MemFree: 1 kB\n"), None);
+    assert_eq!(config.max_queued_requests, 4096);
+}
+
 /// Reads one response from a kept-alive connection, by its `Content-Length`.
 fn read_response(stream: &mut TcpStream) -> String {
     let mut out = Vec::new();

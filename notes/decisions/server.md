@@ -61,9 +61,8 @@ Options weighed:
 - **An `async` runtime.**
   Rejected: Rattle has none, and handlers that are plain functions are simpler to write and to prove.
 
-What remains: a parked connection's buffered bytes count against nothing but its own limits, so a thousand clients that each send most of a 10 MiB body hold up to 10 GiB between them.
-`max_body_bytes` is the knob, and a proxy in front, which buffers to disk, is the remedy for large uploads from many clients.
-Nor is there a limit on connections but the process's descriptors; when they run out, new connections wait in the backlog.
+Until #63 a parked connection's buffered bytes counted against nothing but its own limits, so a thousand clients that each sent most of a 10 MiB body held up to 10 GiB between them, and nothing limited connections but the process's descriptors.
+`max_buffered_bytes` and `max_connections` bound both now ("Limits on connections, bodies and waiting requests (#63)" below); a proxy in front, which buffers to disk, is still the remedy for large uploads from many clients.
 
 The parser refuses anything that two HTTP implementations could read two ways, since that is how requests are smuggled past a proxy: `Content-Length` with `Transfer-Encoding`, conflicting lengths, whitespace before a header's colon, folded lines, and a missing `Host` in HTTP/1.1.
 
@@ -151,7 +150,7 @@ It differs where Jetty "will start rejecting new requests with status code 503" 
   A connection that has sent its last bytes and only lingers, reading what the client still sends for up to a second, doesn't hold the stop.
   RFC 9113's two GOAWAYs, a first that names the highest stream id and a second after a round trip, were not taken: a stream that the client opened as the one GOAWAY went is not answered, and the RFC lets the client send it again.
 
-Jetty's `NetworkConnectionLimit` and `QoSHandler`, on the same page, limit the connections and the requests in hand; they are management features of their own, weighed and left out here.
+Jetty's `NetworkConnectionLimit` and `QoSHandler`, on the same page, limit the connections and the requests in hand; they were left out here, and #63 answers them ("Limits on connections, bodies and waiting requests (#63)" below).
 
 **The deadline: `stop_timeout`, 5 seconds by default, and what it cuts.**
 `stop` waits until no connection is open, or until `stop_timeout` has run out from the call, or from the signal for `stop_on`.
@@ -218,6 +217,50 @@ With `begin_draining` left out of the drain, which then only waited, the shell t
 
 Checked by hand on 20 December 2026, with Rattle at 3237c1496 and curl 8.18.0: `example-todo` with `--drain 3` answered `curl -i` with `200 OK` and `Connection: close` 0.5 and 2.5 seconds after `kill -TERM`, and `curl --http2-prior-knowledge` with a 200 over HTTP/2; at 3.26 seconds curl's connection was refused (exit 7), and the program exited 0 at 3.27; with `--drain 30`, a second SIGINT 0.3 seconds after the first ended the drain, and the program exited 0 at 0.34.
 
+## Limits on connections, bodies and waiting requests (#63)
+
+Nothing limited the connections but the process's descriptors, nor the bodies that connections held but each one's own `max_body_bytes`: a thousand clients that each sent most of a 10 MiB body held up to 10 GiB, and over HTTP/2, where a connection may hold about 26 MiB of bodies ("HTTP/2 in the server: prior knowledge (#36)" in `decisions/http2-server.md`), more.
+Nor did anything bound the HTTP/2 requests that wait for a worker, but `max_concurrent_streams` on each connection.
+Jetty 12 has two components for these, both off until a program installs them ([Server, HTTP](https://jetty.org/docs/jetty/12/programming-guide/server/http.html) and [`QoSHandler`'s javadoc](https://javadoc.jetty.org/jetty-12/org/eclipse/jetty/server/handler/QoSHandler.html), read on 20 December 2026): `NetworkConnectionLimit`, past whose count "no more TCP connections will be accepted", and `QoSHandler`, which limits "the number of _active_ concurrent requests" with `setMaxRequestCount`, keeps those past it suspended for up to `setMaxSuspend`, and past `maxSuspendedRequestCount` makes a request "fail fast with status code `503`".
+Keratine has three settings now, each over the whole server, with defaults that change nothing for a program below them.
+
+**`max_connections`: three quarters of `ulimit -n` by default.**
+It counts the connections in the table of open descriptors that `stop` waits on ("Stopping on a signal, within a deadline (#56)" above), which a connection enters at its accept and leaves before its socket closes, or over HTTP/2 when it has sent its last bytes and lingers, so every listener and every shard counts in the one number.
+The poller asks before each accept; at the limit it stops watching the listeners, as it does when accept fails, and new connections wait in the kernel's backlog, std's 128 and then the clients' SYN retries, as Jetty's do past its limit.
+A connection that closes while the server is at the limit raises an `eventfd` in the poller's set, under the table's lock that the poller's question takes too, so the next is accepted at once and no close is missed; `connections_past_the_limit_wait_and_are_served_once_others_close` holds two connections against a limit of two, and a third that sent its request is answered within 200 ms of one closing, having waited unread before.
+Accepting past the limit and closing at once was rejected: the client would see a reset, where waiting gets it its answer late.
+The default is the soft limit on descriptors less a quarter of it, at most 1,024, which stays for the program: 768 connections under 1,024, the soft limit that systemd gives a service and many shells give a user, and 523,264 under the 524,288 of the machine that measured it.
+Before, the descriptors ran out for the connections and for everything else at once: accept failed and rested 50 ms, and so would a handler's `File::open`, the pool's new connection to its database, the log's roll to a new file and the collector's connection; now the connections run out first, and the rest of the program keeps its quarter.
+A server that reaches the default would have run out of descriptors without it, so below it nothing changes.
+A count of its own as the default, such as Tomcat's `maxConnections` of 8,192, was rejected: a parked connection costs about 5 KiB ("Stalled clients" in `notes/load.md`: a thousand in 5.4 MiB), so a count would turn away kept-alive clients that cost little; `usize::MAX` turns the limit off but for the descriptors.
+Raising the soft limit to the hard one at startup, as Go does, was left for an issue of its own, since it changes the process and not the server.
+
+**`max_buffered_bytes`: a quarter of the memory by default.**
+A request's body counts from its head until its response has been written, as much as its `Content-Length` says from the head on, or as its chunks or its DATA come when it has none; over HTTP/1.1 each connection holds it in a `Held`, and over HTTP/2 each stream through `kera_h2::Room`, a trait of two methods that the server's `Budget` implements and `ServerConnection::set_room` takes, which a stream takes from at its head or its DATA and gives back when it is answered, refused or reset, or the connection is dropped.
+A body that doesn't fit gets 503 with `Retry-After: 1`, after the observers hear of it as for a 413; over HTTP/1.1 the connection closes after it, as after a 413, and a client that waits for `100 Continue` gets it before sending its body; over HTTP/2 the stream is given out as `Event::Busy`, answered, and the rest of its body dropped, as for `TooLarge`.
+The whole declared length is taken at the head, not each byte as it comes, so that a refusal comes before the body and never halfway through one that said its length; the cost is that a slow upload holds its length from its head.
+A body counts until its answer, and not only while its connection is parked, since a body in a handler's hands, or in an HTTP/2 connection's queue, is memory too, and one number then bounds every body the server holds.
+Pausing the reads of a connection that finds no room, in place of a 503, was rejected: a paused connection keeps what it holds, so all of them could pause on a full budget until `body_timeout`, and a paused HTTP/2 connection would stop its other streams with it.
+The default is a quarter of the smaller of the process's control group's `memory.max`, found through `/proc/self/cgroup`, and the machine's `MemTotal`, or 1 GiB if neither can be read, and never less than `max_body_bytes`, so that one body of the largest size fits when nothing else is held: 128 MiB in Cloud Run's default 512 MiB, a dozen bodies of 10 MiB at once, and 7.6 GiB on the machine that measured it.
+A fixed default was rejected: 1 GiB protects nothing in a container of 512 MiB and refuses uploads needlessly on a large machine.
+cgroup v1's files are elsewhere and aren't read, so there the machine's memory decides.
+It bounds bodies only: heads, responses and what handlers make are not counted.
+
+**`max_queued_requests`: 4,096 HTTP/2 requests waiting by default.**
+Over HTTP/1.1 `workers` already is the limit that Jetty's `maxRequestCount` sets: a request waits in its socket, unread, until a worker takes the connection's event, which costs the server nothing, and a 503 there would turn a wait into a failure, so HTTP/1.1 gets no new limit.
+Over HTTP/2 the server reads whole requests into each connection's queue (#60), and nothing but each connection's `max_concurrent_streams` bounded those, so `max_queued_requests` is what Jetty calls its suspended requests.
+It is an atomic count, taken when a worker queues a request and given back when a worker takes it, outside the ring's lock, so the lock order (the ring, then a connection's queue) and the turns of #60 are as they were; a request past it is answered 503 with `Retry-After: 1` at once by the worker that read it, with no handler, and refusals such as a 408, which run none either, aren't counted.
+`a_flood_of_streams_over_many_connections_stays_within_the_queue_limit` sends ten streams on each of three connections against two workers and a limit of four: six of the first connection's and nine of the second's are refused while both handlers are held, a watcher sampling every 200 µs never saw more than four waiting, and the rest are answered once the handlers go.
+4,096 is a wait, by Little's law, of about 40 ms at the 100,000 requests a second that `/api/todos` on SQLite reached in #59's runs and about 120 ms at MySQL's 35,000, eight times the 500 that #60's load of 50 connections of 10 streams holds open, and at most 64 MiB of heads at `max_head_bytes`.
+A time limit, as Jetty's `setMaxSuspend`, was left out: a request that has waited is answered late rather than refused, and its client's timeout decides; refusing with `REFUSED_STREAM` in place of 503 was rejected, since it carries no `Retry-After` and observers would not hear of it.
+
+**Tests.**
+Besides the three above, `bodies_past_the_byte_limit_get_503_until_room_comes_back` holds 80 of a budget of 100 with a body half sent, and a body of 30 waiting for `100 Continue` gets 503 with `Retry-After: 1` and no `100 Continue`, a chunked body is refused at its second chunk, a GET still goes, and the room comes back once the first is answered and when a connection goes with its body half sent; `a_stream_s_body_past_the_byte_limit_gets_503` does the same over HTTP/2, with HTTP/1.1 refused from the same budget; and `kera-h2`'s `bodies_take_room_from_their_head_until_they_are_answered` drives `Room` through a body with a length and one without, a refusal, an answer, a reset and a dropped connection.
+With the poller's question before accept left out, the first failed; with the reservation at the head left out, the second; with the queue's count left out, the flood; and with `kera-h2` taking no room at a stream's head, its own test.
+
+**What they cost.**
+`example-todo` with the limits at their defaults, on and far from their thresholds, against `4db1b48` without them, ran within the noise of each other in alternating runs ("Limits on connections, bodies and waiting requests (#63)" in `notes/load.md`); the limits add a lock of the descriptors' table before each accept, two atomic operations for each request with a body and for each HTTP/2 request queued, and a sum over its streams' room each time an HTTP/2 connection reads or answers.
+
 ## HTTPS: TLS from a crate beside the server (#39)
 
 The server listened in cleartext only, so HTTPS needed a proxy in front, and a browser, which speaks HTTP/2 only over TLS, could never reach it over HTTP/2.
@@ -258,7 +301,7 @@ How it fits the server ("The server" above):
 **What bounds handshakes.**
 A handshake costs the server an X25519 or P-256 key exchange and an ECDSA signature, about 2.1 ms of one core in a dev build (`notes/load.md`, "HTTPS: handshakes and kept-alive requests (#39)").
 It runs on a worker, so `workers` bounds the handshakes being computed at once, and a flood of ClientHellos can take at most the workers' share of the cores, slowing other requests as a flood of requests would, with no state but a parked connection's few kilobytes until its `head_timeout`.
-Nothing bounds how many handshakes one peer starts, nor connections in all but the process's descriptors, as for cleartext ("The server" above); a firewall or a proxy that limits connections by address is the remedy, as for any flood.
+Nothing bounds how many handshakes one peer starts, and connections in all only by `max_connections`, as for cleartext ("Limits on connections, bodies and waiting requests (#63)" below); a firewall or a proxy that limits connections by address is the remedy, as for any flood.
 A ClientHello is at most 64 KiB (`kera-tls`), and application data is read out of the layer as each read is fed, so a peer can't make the layer hold more than a record.
 
 Left out, as the issue asked: reloading a certificate without a restart, several certificates chosen by `server_name`, client certificates, ACME, and redirecting cleartext to HTTPS, which is a `before` filter that the application writes; a proxy in front is still the place for those, for TLS 1.2 and RSA certificates, which `kera-tls` doesn't serve, and for large uploads from many clients.

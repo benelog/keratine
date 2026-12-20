@@ -129,7 +129,7 @@ fn collect(made: isize, buffer: &[u8], tokens: &mut Vec<u64>) -> io::Result<()> 
     Ok(())
 }
 
-/// An `eventfd` that, once raised, stays readable: every thread that waits on a set with it in wakes.
+/// An `eventfd` that, once raised, stays readable until it is cleared: every thread that waits on a set with it in wakes.
 pub(crate) struct Signal {
     descriptor: u32,
     _owned: OwnedFd,
@@ -155,5 +155,11 @@ impl Signal {
 
     pub(crate) fn raise(&self) {
         let _ = linux::write(self.descriptor, &1u64.to_le_bytes());
+    }
+
+    /// Makes it unreadable again, for a signal watched with `Interest::Always` that is raised more than once.
+    pub(crate) fn clear(&self) {
+        let mut count = [0u8; 8];
+        let _ = linux::read(self.descriptor, &mut count);
     }
 }

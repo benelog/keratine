@@ -65,6 +65,7 @@ A response's DATA goes out as the client's windows allow, in frames that fit its
 A request's body is bounded by `max_body_bytes` for each stream.
 The connection's window is given back as bytes come, once half of it has been taken; a stream's own window is given back only while the bodies that the connection holds come to no more than `max_body_bytes`, or to the oldest stream that is still sending one.
 So the streams of one connection hold at most `max_body_bytes` of bodies together, plus the oldest's own, plus a window of 65,535 for each of the others: about 26 MiB with the defaults, against the 10 MiB of one HTTP/1.1 connection, and the oldest body always finishes, so the streams can't wait on each other for ever.
+Since #63 each body also takes its room in the server's `max_buffered_bytes`, shared with every connection, and one that finds none is answered 503 ("Limits on connections, bodies and waiting requests (#63)" in `decisions/server.md`).
 A WINDOW_UPDATE that takes a window past 2^31 - 1, or a SETTINGS_INITIAL_WINDOW_SIZE that takes an open stream's past it, is `FLOW_CONTROL_ERROR`, as is DATA beyond a window.
 
 **Timeouts and stopping.**
@@ -141,6 +142,7 @@ What it costs that proxy is a quarter of the workers while it is the only connec
 Rejected:
 
 - A limit on the requests being handled across the server, as Jetty's `QoSHandler` has (https://jetty.org/docs/jetty/12/programming-guide/server/http.html): `workers` already is one, and it doesn't say whose requests wait.
+  #63 bounded the requests that wait instead, with `max_queued_requests` ("Limits on connections, bodies and waiting requests (#63)" in `decisions/server.md`).
 - Keeping the shared queue and only the limit: it bounds what one connection holds, and the queue would still serve a burst ahead of the next connection's request, and a fresh request ahead of the queued ones.
 - Workers that always empty the ring before they read a socket: a ring that never empties would leave new connections unread, which the turn that a reader takes avoids, since each read still runs one request.
 - One ring entry per request rather than per connection, which is the shared queue again.

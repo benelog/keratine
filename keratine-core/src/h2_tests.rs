@@ -658,3 +658,112 @@ fn a_connection_takes_all_but_a_quarter_of_the_workers() {
     let limits: Vec<usize> = [1, 2, 3, 4, 8, 32].iter().map(|&workers| per_connection(workers)).collect();
     assert_eq!(limits, vec![1, 1, 2, 3, 6, 24]);
 }
+
+/// Opens a stream for each of `ids` on `client`, with GETs of `path`, in one write, so that the server reads them in
+/// one turn.
+fn get_all(client: &mut H2Client, ids: &[u32], path: &str) {
+    let mut out = Vec::new();
+    for &id in ids {
+        let fields = [Field::new(":method", "GET"), Field::new(":scheme", "http"), Field::new(":authority", "localhost"), Field::new(":path", path)];
+        let mut block = Vec::new();
+        client.encoder.encode(&fields, &mut block);
+        write::headers(&mut out, id, &block, true, 16384);
+    }
+    client.send(&out);
+}
+
+#[test]
+fn a_flood_of_streams_over_many_connections_stays_within_the_queue_limit() {
+    // Two workers, so each connection has one in hand at most, and four requests may wait for them (#63).
+    let gate = Gate::new();
+    let server = gate.app(ServerConfig { workers: 2, max_queued_requests: 4, ..ServerConfig::default() });
+    let shared = server.shared();
+    let most_queued = Arc::new(AtomicUsize::new(0));
+    let watching = Arc::new(AtomicUsize::new(1));
+    let watcher = {
+        let (shared, most_queued, watching) = (shared.clone(), most_queued.clone(), watching.clone());
+        thread::spawn(move || {
+            while watching.load(Ordering::SeqCst) == 1 {
+                most_queued.fetch_max(shared.queued(), Ordering::SeqCst);
+                thread::sleep(Duration::from_micros(200));
+            }
+        })
+    };
+    let ids: Vec<u32> = (0..10).map(|i| 2 * i + 1).collect();
+    // The first connection's ten come in one read: one runs, three wait in its queue, one wait's place is left, and
+    // the other six are refused at once with 503, while the handler is still held.
+    let mut first = H2Client::connect(server.port(), &[]);
+    get_all(&mut first, &ids, "/held/a");
+    gate.wait_for(1);
+    let (refused, _) = first.answers(&ids[4..]);
+    for answer in &refused {
+        assert_eq!((answer.status.as_str(), answer.field("retry-after").as_deref()), ("503", Some("1")));
+    }
+    // The second's take the last place, and its first runs on the other worker; its other nine are refused.
+    let mut second = H2Client::connect(server.port(), &[]);
+    get_all(&mut second, &ids, "/held/b");
+    gate.wait_for(2);
+    let (refused, _) = second.answers(&ids[1..]);
+    assert!(refused.iter().all(|answer| answer.status == "503"), "{:?}", refused);
+    // A third's are read once a worker is free, and each is answered, or refused while the queue is full.
+    let mut third = H2Client::connect(server.port(), &[]);
+    get_all(&mut third, &ids, "/held/c");
+    thread::sleep(Duration::from_millis(100));
+    gate.open();
+    let (answers, _) = first.answers(&ids[..4]);
+    assert!(answers.iter().all(|answer| answer.status == "200" && answer.body == b"held"), "{:?}", answers);
+    let (answers, _) = second.answers(&ids[..1]);
+    assert_eq!(answers[0].status, "200");
+    let (answers, goaway) = third.answers(&ids);
+    assert_eq!(goaway, None);
+    assert!(answers.iter().all(|answer| answer.status == "200" || answer.status == "503"), "{:?}", answers);
+    watching.store(0, Ordering::SeqCst);
+    watcher.join().unwrap();
+    assert!(most_queued.load(Ordering::SeqCst) <= 4, "{} waited", most_queued.load(Ordering::SeqCst));
+    assert_eq!(gate.most.load(Ordering::SeqCst), 2);
+    assert_eq!(shared.queued(), 0);
+    server.stop();
+}
+
+#[test]
+fn a_stream_s_body_past_the_byte_limit_gets_503() {
+    let server = h2_app(ServerConfig { max_buffered_bytes: 100, max_body_bytes: 100, ..quick() });
+    let shared = server.shared();
+    let post = |client: &mut H2Client, id: u32, length: usize| {
+        let length = length.to_string();
+        client.headers(id, &[(":method", "POST"), (":scheme", "http"), (":authority", "localhost"), (":path", "/echo"), ("content-length", &length)], false);
+    };
+    // A body of 80 whose head has come holds 80 of the 100, on one connection.
+    let mut first = H2Client::connect(server.port(), &[]);
+    post(&mut first, 1, 80);
+    let started = Instant::now();
+    while shared.budget.held() < 80 && started.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(shared.budget.held(), 80);
+    // A body of 30 on another connection finds no room, and is refused at its head, asked to come back.
+    let mut second = H2Client::connect(server.port(), &[]);
+    post(&mut second, 1, 30);
+    let (answers, _) = second.answers(&[1]);
+    assert_eq!((answers[0].status.as_str(), answers[0].field("retry-after").as_deref()), ("503", Some("1")));
+    // So is one over HTTP/1.1, from the same budget.
+    let mut plain = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+    plain.write_all(b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 30\r\nConnection: close\r\n\r\n").unwrap();
+    let mut out = Vec::new();
+    let _ = plain.read_to_end(&mut out);
+    assert!(out.starts_with(b"HTTP/1.1 503 "), "{}", String::from_utf8_lossy(&out));
+    // The first body comes and is answered, and gives its room back; then the second fits.
+    first.data(1, &[b'a'; 80], true);
+    let (answers, _) = first.answers(&[1]);
+    assert_eq!((answers[0].status.as_str(), answers[0].body.len()), ("200", 80));
+    post(&mut second, 3, 30);
+    second.data(3, &[b'b'; 30], true);
+    let (answers, _) = second.answers(&[3]);
+    assert_eq!((answers[0].status.as_str(), answers[0].body.len()), ("200", 30));
+    let started = Instant::now();
+    while shared.budget.held() > 0 && started.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(shared.budget.held(), 0);
+    server.stop();
+}

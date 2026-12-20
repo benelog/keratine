@@ -636,6 +636,84 @@ fn a_body_too_large_is_answered_and_the_stream_stopped() {
     assert!(matches!(server.take_events().as_slice(), [Event::TooLarge { stream: 3, .. }]));
 }
 
+/// A `Room` of a fixed size, as a server's budget is.
+struct FixedRoom {
+    held: std::sync::Mutex<usize>,
+    limit: usize,
+}
+
+impl Room for FixedRoom {
+    fn take(&self, bytes: usize) -> bool {
+        let mut held = self.held.lock().unwrap();
+        if *held + bytes > self.limit {
+            return false;
+        }
+        *held += bytes;
+        true
+    }
+
+    fn give(&self, bytes: usize) {
+        let mut held = self.held.lock().unwrap();
+        *held -= bytes;
+    }
+}
+
+fn held(room: &FixedRoom) -> usize {
+    *room.held.lock().unwrap()
+}
+
+#[test]
+fn bodies_take_room_from_their_head_until_they_are_answered() {
+    let room = std::sync::Arc::new(FixedRoom { held: std::sync::Mutex::new(0), limit: 100 });
+    let (mut first, mut client, now) = start(ServerConfig::default());
+    first.set_room(room.clone());
+    // A body with a length takes it all as its head comes, before any of it.
+    first.receive(&client.post(1, 60), now).unwrap();
+    assert_eq!(held(&room), 60);
+    assert_eq!(first.room_taken(), 60);
+    // Another connection that shares the room has 40 left, so a body of 50 is refused at its head, as Busy.
+    let (mut second, mut other, _) = start(ServerConfig::default());
+    second.set_room(room.clone());
+    second.receive(&other.post(1, 50), now).unwrap();
+    assert!(matches!(second.take_events().as_slice(), [Event::Busy { stream: 1, .. }]));
+    assert_eq!(held(&room), 60);
+    second.respond(1, 503, &[], b"busy".to_vec(), now).unwrap();
+    // It goes as TooLarge does: the answer, then the stream is stopped with NO_ERROR, and DATA on its way is dropped.
+    assert_eq!(rst_code(&second.take_output(), 1), Some(ErrorCode::NO_ERROR.0));
+    second.receive(&data(1, b"late", true), now).unwrap();
+    assert!(second.take_events().is_empty());
+    // A body with no length takes its room as it comes, and is refused as Busy once it doesn't fit.
+    let mut bytes = other.headers(3, &[(":method", "POST"), (":scheme", "http"), (":authority", "x"), (":path", "/")], false);
+    bytes.extend_from_slice(&data(3, &[7u8; 30], false));
+    second.receive(&bytes, now).unwrap();
+    assert!(second.take_events().is_empty());
+    assert_eq!(held(&room), 90);
+    second.receive(&data(3, &[7u8; 20], false), now).unwrap();
+    assert!(matches!(second.take_events().as_slice(), [Event::Busy { stream: 3, .. }]));
+    // Refused, it gives its 30 back at once.
+    assert_eq!(held(&room), 60);
+
+    // The first body keeps its room while it is in the caller's hands, and gives it back when it is answered.
+    first.receive(&data(1, &[1u8; 60], true), now).unwrap();
+    assert!(matches!(first.take_events().as_slice(), [Event::Request { stream: 1, .. }]));
+    assert_eq!(held(&room), 60);
+    first.respond(1, 200, &[], Vec::new(), now).unwrap();
+    assert_eq!(held(&room), 0);
+    assert_eq!(first.room_taken(), 0);
+
+    // A stream that the client resets gives its room back, and so does a connection that is dropped.
+    first.receive(&client.post(3, 40), now).unwrap();
+    assert_eq!(held(&room), 40);
+    first.receive(&rst(3, ErrorCode::CANCEL), now).unwrap();
+    assert_eq!(held(&room), 0);
+    first.receive(&client.post(5, 70), now).unwrap();
+    assert_eq!(held(&room), 70);
+    drop(first);
+    assert_eq!(held(&room), 0);
+    drop(second);
+    assert_eq!(held(&room), 0);
+}
+
 #[test]
 fn timeouts_hold_for_each_stream_and_for_an_idle_connection() {
     let config = ServerConfig {

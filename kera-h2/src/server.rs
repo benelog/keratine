@@ -16,6 +16,7 @@
 //!
 //! There is no clock here: `receive`, `respond` and `expire` take the time, and `expire` enforces the timeouts.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kera_hpack::{Decoder, Encoder, Field, HpackError};
@@ -90,6 +91,29 @@ pub enum Event {
     TooLarge { stream: u32, head: RequestHead },
     /// A request whose body didn't come whole within `body_timeout`, which goes as `TooLarge` does.
     TimedOut { stream: u32, head: RequestHead },
+    /// A request whose body the connection's `Room` had no room for, when its head came with a `content-length` or as
+    /// its DATA came without one; it goes as `TooLarge` does, and the caller answers that it may come again later.
+    Busy { stream: u32, head: RequestHead },
+}
+
+/// Room for request bodies that many connections share, such as a server's budget of memory (`set_room`).
+///
+/// A stream takes room for its body when its head comes, as much as its `content-length` says, or as its DATA comes
+/// if it has none; it gives the room back once its response has been handed in, or once it is refused or reset, so a
+/// body counts from its head until it has been answered, its time in the caller's hands included.
+pub trait Room: Send + Sync {
+    /// Takes `bytes` more, if there is room for them; if there isn't, nothing changes.
+    fn take(&self, bytes: usize) -> bool;
+    /// Gives back `bytes` that `take` took.
+    fn give(&self, bytes: usize);
+}
+
+/// Why a request is given out before its body has come whole.
+#[derive(Clone, Copy)]
+enum Early {
+    TooLarge,
+    TimedOut,
+    Busy,
 }
 
 /// One of the client's streams.
@@ -120,6 +144,8 @@ struct Stream {
     /// The response's body that has yet to go out, from `sent`.
     out: Vec<u8>,
     sent: usize,
+    /// What it took of the connection's `Room` for its body, until it is answered, refused or reset.
+    room: usize,
 }
 
 impl Stream {
@@ -211,6 +237,21 @@ pub struct ServerConnection {
     events: Vec<Event>,
     /// Since when no stream has been open.
     quiet_since: Instant,
+    /// Room for bodies that this connection shares with others; `None` bounds each connection's bodies alone.
+    room: Option<Arc<dyn Room>>,
+    /// What the streams took of `room` and the connection hasn't given back yet.
+    reserved: usize,
+}
+
+impl Drop for ServerConnection {
+    /// Gives back what its streams held of its `Room`.
+    fn drop(&mut self) {
+        if let Some(room) = &self.room {
+            if self.reserved > 0 {
+                room.give(self.reserved);
+            }
+        }
+    }
 }
 
 impl ServerConnection {
@@ -261,7 +302,29 @@ impl ServerConnection {
             client_went_away: false,
             events: Vec::new(),
             quiet_since: now,
+            room: None,
+            reserved: 0,
         }
+    }
+
+    /// Takes the room for its streams' bodies from `room` from now on, which it shares with other connections: a
+    /// request whose body finds none is given out as `Event::Busy`.
+    pub fn set_room(&mut self, room: Arc<dyn Room>) {
+        if let Some(old) = self.room.take() {
+            if self.reserved > 0 {
+                old.give(self.reserved);
+            }
+        }
+        for stream in &mut self.streams {
+            stream.room = 0;
+        }
+        self.reserved = 0;
+        self.room = Some(room);
+    }
+
+    /// How much of its `Room` the connection holds for bodies now.
+    pub fn room_taken(&self) -> usize {
+        self.reserved
     }
 
     /// The bytes to send, in order; the caller writes all of them before it takes more.
@@ -327,6 +390,12 @@ impl ServerConnection {
     /// Takes bytes that came from the client, from the first byte of the connection, and acts on each whole frame in
     /// them. A connection error queues GOAWAY and is given back now and by every later call.
     pub fn receive(&mut self, bytes: &[u8], now: Instant) -> Result<(), H2Error> {
+        let result = self.receive_frames(bytes, now);
+        self.settle_room();
+        result
+    }
+
+    fn receive_frames(&mut self, bytes: &[u8], now: Instant) -> Result<(), H2Error> {
         if let Some(failure) = &self.failure {
             return Err(failure.clone());
         }
@@ -386,8 +455,10 @@ impl ServerConnection {
             return Err(H2Error::UnknownStream);
         };
         self.streams[at].in_hand = false;
+        self.streams[at].room = 0;
         if self.streams[at].reset {
             self.tidy(now);
+            self.settle_room();
             return Ok(());
         }
         let mut all = Vec::with_capacity(fields.len() + 1);
@@ -407,6 +478,7 @@ impl ServerConnection {
             self.send(at, now);
         }
         self.tidy(now);
+        self.settle_room();
         Ok(())
     }
 
@@ -415,9 +487,11 @@ impl ServerConnection {
     pub fn refuse(&mut self, id: u32, now: Instant) {
         if let Some(at) = self.streams.iter().position(|stream| stream.id == id && stream.in_hand) {
             self.streams[at].in_hand = false;
+            self.streams[at].room = 0;
             self.reset_stream(at, ErrorCode::REFUSED_STREAM);
             self.tidy(now);
         }
+        self.settle_room();
     }
 
     /// Enforces the timeouts at `now`: a field block that hasn't come whole in `head_timeout` ends the connection; a
@@ -436,12 +510,13 @@ impl ServerConnection {
         for at in 0..self.streams.len() {
             let elapsed = now.saturating_duration_since(self.streams[at].since);
             if self.streams[at].is_receiving() && elapsed >= self.config.body_timeout {
-                self.give_out_early(at, false);
+                self.give_out_early(at, Early::TimedOut);
             } else if self.streams[at].is_sending() && elapsed >= self.config.write_timeout {
                 self.reset_stream(at, ErrorCode::CANCEL);
             }
         }
         self.tidy(now);
+        self.settle_room();
         if self.streams.is_empty()
             && self.block.is_none()
             && now.saturating_duration_since(self.quiet_since) >= self.config.idle_timeout
@@ -491,6 +566,10 @@ impl ServerConnection {
         stream.state = StreamState::Ended;
         stream.out = Vec::new();
         stream.sent = 0;
+        // A body in the caller's hands keeps its room until it is answered.
+        if !stream.in_hand {
+            stream.room = 0;
+        }
         let held = std::mem::take(&mut stream.body).len();
         self.buffered = self.buffered.saturating_sub(held);
     }
@@ -669,6 +748,10 @@ impl ServerConnection {
         stream.state = StreamState::Ended;
         stream.out = Vec::new();
         stream.sent = 0;
+        // A body in the caller's hands keeps its room until it is answered.
+        if !stream.in_hand {
+            stream.room = 0;
+        }
         let held = std::mem::take(&mut stream.body).len();
         self.buffered = self.buffered.saturating_sub(held);
         if unanswered {
@@ -824,12 +907,16 @@ impl ServerConnection {
             by_server: false,
             out: Vec::new(),
             sent: 0,
+            room: 0,
         });
         let at = self.streams.len() - 1;
         if content_length.is_some_and(|length| length > self.config.max_body_bytes as u64) {
-            self.give_out_early(at, true);
+            self.give_out_early(at, Early::TooLarge);
         } else if block.end_stream {
             self.give_out(at);
+        } else if !self.take_room(at, content_length.unwrap_or(0) as usize) {
+            // The body's room is taken whole as the head comes, so that it is refused before the client sends it.
+            self.give_out_early(at, Early::Busy);
         }
         Ok(())
     }
@@ -923,9 +1010,17 @@ impl ServerConnection {
             return Ok(());
         }
         if stream.received > limit {
-            self.give_out_early(at, true);
+            self.give_out_early(at, Early::TooLarge);
             return Ok(());
         }
+        // A body with no `content-length` takes its room as it comes.
+        let declared = stream.content_length.unwrap_or(0) as usize;
+        let more = stream.body.len().saturating_add(data.len()).saturating_sub(declared.max(stream.body.len()));
+        if !self.take_room(at, more) {
+            self.give_out_early(at, Early::Busy);
+            return Ok(());
+        }
+        let stream = &mut self.streams[at];
         stream.body.extend_from_slice(data);
         self.buffered += data.len();
         if ends {
@@ -955,15 +1050,49 @@ impl ServerConnection {
     }
 
     /// Gives a request out before its end, as too large or as too late; what more comes of it is dropped.
-    fn give_out_early(&mut self, at: usize, too_large: bool) {
+    fn give_out_early(&mut self, at: usize, why: Early) {
         let stream = &mut self.streams[at];
         let Some(head) = stream.head.take() else { return };
         let held = std::mem::take(&mut stream.body).len();
         self.buffered = self.buffered.saturating_sub(held);
         stream.in_hand = true;
         stream.refusing = true;
+        stream.room = 0;
         let id = stream.id;
-        self.events.push(if too_large { Event::TooLarge { stream: id, head } } else { Event::TimedOut { stream: id, head } });
+        self.events.push(match why {
+            Early::TooLarge => Event::TooLarge { stream: id, head },
+            Early::TimedOut => Event::TimedOut { stream: id, head },
+            Early::Busy => Event::Busy { stream: id, head },
+        });
+    }
+
+    // ---- Room for bodies
+
+    /// Takes `bytes` of the connection's `Room` for the body of the stream at `at`; `false` if there is none.
+    fn take_room(&mut self, at: usize, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let Some(room) = &self.room else { return true };
+        if !room.take(bytes) {
+            return false;
+        }
+        self.reserved = self.reserved.saturating_add(bytes);
+        if let Some(stream) = self.streams.get_mut(at) {
+            stream.room = stream.room.saturating_add(bytes);
+        }
+        true
+    }
+
+    /// Gives back what the streams no longer hold: the room of those answered, refused, reset or gone.
+    fn settle_room(&mut self) {
+        let held = self.streams.iter().fold(0usize, |sum, stream| sum.saturating_add(stream.room));
+        if self.reserved > held {
+            if let Some(room) = &self.room {
+                room.give(self.reserved - held);
+            }
+            self.reserved = held;
+        }
     }
 
     // ---- Windows

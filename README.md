@@ -20,6 +20,9 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   `send_streaming` gives a body as an `io::Read` as it comes, as large as it likes or without end, while a reader that falls behind holds an HTTP/2 server at the stream's window.
 * **Threads only for requests in hand.**
   A connection that waits for bytes holds no thread, and the workers that read and answer requests wait in shards, about one for each processor, each with its own `epoll` set, so the four workers for each processor that the server starts by default, for handlers that wait on a database, cost the other requests little.
+* **Limits on what many clients hold together.**
+  `ServerConfig::max_connections` stops accepting at three quarters of `ulimit -n` by default, so the connections run out before the descriptors that the program's files and database need, and the excess waits in the kernel's backlog.
+  `max_buffered_bytes`, a quarter of the memory by default, bounds the request bodies held over every connection and both protocols, and `max_queued_requests` (4,096) the HTTP/2 requests that wait for a worker; past either, a request gets 503 with `Retry-After`, before its client sends its body if it waits for `100 Continue`.
 * **HTTP/2 behind a proxy.**
   With `ServerConfig::http2` on, the server also speaks HTTP/2 with prior knowledge on the same port, as Envoy, HAProxy, nginx's `grpc_pass` and gRPC clients without TLS do, and runs a connection's streams on as many workers as are free, up to all but a quarter of them, with the connections that have requests waiting taking turns; its limits answer Rapid Reset, CONTINUATION floods, HPACK bombs and settings floods.
 * **HTTPS, and HTTP/2 for browsers.**

@@ -24,6 +24,11 @@
 //! lets through goes into the same `Inbox`, so the proved parser reads the same bytes, and a connection whose
 //! handshake chose `h2` by ALPN goes to `h2.rs`.
 //!
+//! Three limits bound what many clients together can hold (#63): `max_connections` over every listener, past which
+//! the poller stops accepting and the excess waits in the kernel's backlog; `max_buffered_bytes` over the bodies of
+//! every request from its head until its answer, past which a body is refused with 503; and `max_queued_requests`
+//! over HTTP/2's requests that wait for a worker, past which one is refused with 503 too.
+//!
 //! `stop` closes the listeners and the connections that wait for a request, lets the requests in hand finish within
 //! `stop_timeout`, and then cuts what is left; `stop_on` does it when SIGTERM or SIGINT comes (`shutdown.rs`), after
 //! `drain_after_signal`, during which the server goes on accepting and serving and tells each client to go elsewhere.
@@ -89,6 +94,21 @@ pub struct ServerConfig {
     /// Kubernetes. Zero by default, which stops at once, as where nothing sends traffic after the signal, such as
     /// Cloud Run; the drain and `stop_timeout` together stay under the platform's grace period.
     pub drain_after_signal: Duration,
+    /// The most connections open at once, over every listener: at the limit the server stops accepting, and a new
+    /// connection waits in the kernel's backlog until one closes. By default three quarters of the descriptors that
+    /// `ulimit -n` allows, keeping a quarter, at most 1,024, for the program's files and database connections, so that
+    /// the connections run out before the descriptors do; `usize::MAX` for no limit but the descriptors.
+    pub max_connections: usize,
+    /// The most bytes of request bodies that the server holds at once, over every connection and both protocols: a
+    /// body counts from its head, at its `Content-Length` or as it comes if it has none, until its response has been
+    /// written. One that finds no room is answered 503 with `Retry-After`, before its client sends it if it waits for
+    /// `100 Continue`. By default a quarter of the memory that the process may use, as the control group's
+    /// `memory.max` or the machine's says, or 1 GiB if neither says; never less than `max_body_bytes`.
+    pub max_buffered_bytes: usize,
+    /// The most HTTP/2 requests that have come whole and wait for a worker, over every connection; one past it is
+    /// answered 503 with `Retry-After`. Over HTTP/1.1 a request waits in its socket, which costs the server nothing,
+    /// and `workers` bounds those in hand.
+    pub max_queued_requests: usize,
 }
 
 impl Default for ServerConfig {
@@ -105,9 +125,21 @@ impl Default for ServerConfig {
             max_concurrent_streams: 100,
             stop_timeout: Duration::from_secs(STOP_TIMEOUT_SECONDS),
             drain_after_signal: Duration::ZERO,
+            max_connections: default_max_connections(),
+            max_buffered_bytes: default_max_buffered_bytes(),
+            max_queued_requests: MAX_QUEUED_REQUESTS,
         }
     }
 }
+
+/// `max_queued_requests`' default.
+const MAX_QUEUED_REQUESTS: usize = 4096;
+/// `max_buffered_bytes`' default when the memory isn't known.
+const BUFFERED_BYTES_UNKNOWN: usize = 1 << 30;
+/// The most descriptors that `max_connections`' default keeps for the rest of the program.
+const MAX_KEPT_DESCRIPTORS: u64 = 1024;
+/// How long a client that gets a 503 for a limit is asked to wait, in seconds.
+const RETRY_AFTER_SECONDS: &str = "1";
 
 /// `stop_timeout`'s default.
 const STOP_TIMEOUT_SECONDS: u64 = 5;
@@ -116,6 +148,9 @@ const STOP_TIMEOUT_SECONDS: u64 = 5;
 const STOP: u64 = u64::MAX - 1;
 const QUIT: u64 = u64::MAX - 3;
 const FIRST_LISTENER: u64 = u64::MAX - 4;
+/// The token of the signal that a connection closed while the server was at `max_connections`; the listeners' tokens
+/// are below `FIRST_LISTENER` and above it.
+const ROOM: u64 = u64::MAX - 21;
 /// The most listeners that one server has.
 const MAX_LISTENERS: usize = 16;
 /// The token of the signal that a job waits; it is armed once for each job, so it wakes one worker each time.
@@ -178,8 +213,25 @@ pub(crate) struct Shared {
     stuck: AtomicUsize,
     /// The most requests of one HTTP/2 connection that workers answer at once (`per_connection`).
     per_connection: usize,
+    /// The bytes of request bodies held, against `max_buffered_bytes`.
+    pub(crate) budget: Arc<Budget>,
+    /// The HTTP/2 requests that have come whole and wait for a worker, against `max_queued_requests`.
+    queued: AtomicUsize,
     /// Every HTTP/2 connection that hasn't closed, for the poller's timeouts and for `stop`.
     h2s: Mutex<Vec<Arc<H2Conn>>>,
+}
+
+#[cfg(test)]
+impl Shared {
+    /// The HTTP/2 requests that wait for a worker now.
+    pub(crate) fn queued(&self) -> usize {
+        self.queued.load(Ordering::SeqCst)
+    }
+
+    /// The connections open now.
+    pub(crate) fn connections(&self) -> usize {
+        self.open.count()
+    }
 }
 
 /// The HTTP/2 connections that have a request waiting in their queue (`h2::Queue`) and fewer than `per_connection` in
@@ -257,6 +309,96 @@ impl Listen {
     }
 }
 
+/// The bytes of request bodies that the server holds, from each one's head until its response has been written, against
+/// `max_buffered_bytes` (#63). HTTP/1.1 connections hold theirs in a `Held`, and HTTP/2 connections through `kera_h2`'s
+/// `Room`, which this is.
+pub(crate) struct Budget {
+    held: AtomicUsize,
+    limit: usize,
+}
+
+impl Budget {
+    fn new(limit: usize) -> Budget {
+        Budget { held: AtomicUsize::new(0), limit }
+    }
+
+    /// Takes `bytes` more if they fit under the limit; `false`, and nothing taken, if they don't.
+    fn hold(&self, bytes: usize) -> bool {
+        let mut seen = self.held.load(Ordering::SeqCst);
+        loop {
+            let Some(next) = seen.checked_add(bytes).filter(|&next| next <= self.limit) else { return false };
+            match self.held.compare_exchange(seen, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(found) => seen = found,
+            }
+        }
+    }
+
+    /// Gives back `bytes` that `hold` took.
+    fn release(&self, bytes: usize) {
+        let mut seen = self.held.load(Ordering::SeqCst);
+        loop {
+            match self.held.compare_exchange(seen, seen.saturating_sub(bytes), Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return,
+                Err(found) => seen = found,
+            }
+        }
+    }
+
+    /// The bytes held now.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.held.load(Ordering::SeqCst)
+    }
+}
+
+impl kera_h2::Room for Budget {
+    fn take(&self, bytes: usize) -> bool {
+        self.hold(bytes)
+    }
+
+    fn give(&self, bytes: usize) {
+        self.release(bytes);
+    }
+}
+
+/// What one HTTP/1.1 connection holds of the `Budget` for the body of its request, given back when it is dropped.
+struct Held {
+    budget: Arc<Budget>,
+    count: usize,
+}
+
+impl Held {
+    fn new(budget: &Arc<Budget>) -> Held {
+        Held { budget: budget.clone(), count: 0 }
+    }
+
+    /// Holds `count` bytes in all, taking what more it needs; `false`, holding what it did, if they don't fit.
+    fn grow_to(&mut self, count: usize) -> bool {
+        if count <= self.count {
+            return true;
+        }
+        if !self.budget.hold(count - self.count) {
+            return false;
+        }
+        self.count = count;
+        true
+    }
+
+    fn release(&mut self) {
+        if self.count > 0 {
+            self.budget.release(self.count);
+            self.count = 0;
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// The sockets of the open connections, by descriptor: `stop` waits until there are none, and shuts those that are
 /// left at its deadline. A connection is counted from its accept until it closes, or, over HTTP/2, until it has sent
 /// its last bytes and only lingers.
@@ -264,14 +406,22 @@ impl Listen {
 /// A descriptor is here only while the `Tracked` that put it here lives, and each `Tracked` lives in the struct that
 /// owns its socket and is dropped no later than the socket is closed, so a number here never names a descriptor that
 /// has been closed and given out again, which `stop` would shut in its place.
+///
+/// It is also what `max_connections` counts: the poller asks `has_room` before each accept, and a connection that closes
+/// while the server is at the limit raises `room`, which wakes the poller to accept again.
 pub(crate) struct Open {
     sockets: Mutex<Sockets>,
+    limit: usize,
+    /// Raised when a connection closes while the poller waits for room; the poller clears it.
+    room: Signal,
 }
 
 struct Sockets {
     /// Whether each descriptor is a counted connection's.
     is_open: Vec<bool>,
     count: usize,
+    /// Whether the poller found no room and waits for a connection to close.
+    is_full: bool,
 }
 
 /// A connection's place in `Open`, given up when it is dropped.
@@ -281,8 +431,18 @@ pub(crate) struct Tracked {
 }
 
 impl Open {
-    fn new() -> Open {
-        Open { sockets: Mutex::new(Sockets { is_open: Vec::new(), count: 0 }) }
+    fn new(limit: usize) -> io::Result<Open> {
+        let sockets = Mutex::new(Sockets { is_open: Vec::new(), count: 0, is_full: false });
+        Ok(Open { sockets, limit, room: Signal::new()? })
+    }
+
+    /// Whether another connection may be accepted under `max_connections`; if not, a connection that closes will
+    /// raise `room`.
+    fn has_room(&self) -> bool {
+        let mut sockets = self.sockets.lock().unwrap();
+        let has_room = sockets.count < self.limit;
+        sockets.is_full = !has_room;
+        has_room
     }
 
     fn track(open: &Arc<Open>, fd: RawFd) -> Tracked {
@@ -335,6 +495,10 @@ impl Drop for Tracked {
                     sockets.count = sockets.count.saturating_sub(1);
                 }
             }
+            if sockets.is_full && sockets.count < self.open.limit {
+                sockets.is_full = false;
+                self.open.room.raise();
+            }
         }
     }
 }
@@ -358,6 +522,8 @@ struct Conn {
     opening: Option<Vec<u8>>,
     /// Until the server has seen its secure layer's handshake end.
     awaits_handshake: bool,
+    /// What it holds of the server's `Budget` for the body of the request now arriving or in hand.
+    held: Held,
 }
 
 enum Phase {
@@ -411,6 +577,55 @@ pub(crate) fn default_workers() -> usize {
     }
 }
 
+/// `max_connections`' default: the descriptors that `ulimit -n` allows, less a quarter of them, at most 1,024, which
+/// stay for the program's files, its database's connections and the server's own `epoll` sets; no limit if Linux
+/// doesn't say, or allows any number.
+pub(crate) fn default_max_connections() -> usize {
+    const RLIMIT_NOFILE: u32 = 7;
+    let mut limits = [0u8; 16];
+    if linux::prlimit64(0, RLIMIT_NOFILE, 0, &mut limits) != 0 {
+        return usize::MAX;
+    }
+    let mut soft = [0u8; 8];
+    soft.copy_from_slice(&limits[..8]);
+    let soft = u64::from_le_bytes(soft);
+    if soft == u64::MAX {
+        return usize::MAX;
+    }
+    let kept = (soft / 4).min(MAX_KEPT_DESCRIPTORS);
+    usize::try_from(soft - kept).unwrap_or(usize::MAX).max(1)
+}
+
+/// `max_buffered_bytes`' default: a quarter of the memory that the process may use, the smaller of its control group's
+/// `memory.max` and the machine's `MemTotal`; 1 GiB if neither can be read.
+pub(crate) fn default_max_buffered_bytes() -> usize {
+    let group = memory_max();
+    let machine = std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| mem_total(&text));
+    let memory = match (group, machine) {
+        (Some(group), Some(machine)) => group.min(machine),
+        (Some(memory), None) | (None, Some(memory)) => memory,
+        (None, None) => return BUFFERED_BYTES_UNKNOWN,
+    };
+    usize::try_from(memory / 4).unwrap_or(usize::MAX).max(1)
+}
+
+/// The `memory.max` of the process's own control group in cgroup v2, which `/proc/self/cgroup` names: `/` in a
+/// container that has a namespace of its own, a service's or a user's slice on a host. `None` if it sets none
+/// (`max`), or under cgroup v1, whose files are elsewhere.
+fn memory_max() -> Option<u64> {
+    let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = groups.lines().find_map(|line| line.strip_prefix("0::"))?.trim();
+    let file = format!("/sys/fs/cgroup{}/memory.max", path.trim_end_matches('/'));
+    std::fs::read_to_string(file).ok()?.trim().parse::<u64>().ok()
+}
+
+/// The bytes that `/proc/meminfo`'s `MemTotal` line gives, in kB there.
+pub(crate) fn mem_total(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find(|line| line.starts_with("MemTotal:"))?;
+    let number = line.trim_start_matches("MemTotal:").trim().trim_end_matches("kB").trim();
+    number.parse::<u64>().ok()?.checked_mul(1024)
+}
+
 /// How many shards `workers` workers wait in: one for each processor, but at least `WORKERS_PER_SHARD` workers in each,
 /// so that a handler that waits leaves its shard's other connections workers to be read by (#59).
 fn shard_count(workers: usize) -> usize {
@@ -433,6 +648,11 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
         }
     }
     let accepting = Poll::new()?;
+    let config = app.server_config();
+    let open = Arc::new(Open::new(config.max_connections.max(1))?);
+    accepting.add(open.room.fd(), Interest::Always, ROOM)?;
+    // One body of the largest size always fits when no other is held.
+    let budget = Arc::new(Budget::new(config.max_buffered_bytes.max(config.max_body_bytes)));
     // The poller owns the listeners, and drops them, which closes the ports, as soon as the server begins to stop.
     let mut listeners = Vec::with_capacity(listens.len());
     let mut addresses = Vec::with_capacity(listens.len());
@@ -473,12 +693,14 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
         stopping: AtomicBool::new(false),
         quit,
         quitting: AtomicBool::new(false),
-        open: Arc::new(Open::new()),
+        open,
         jobs: Mutex::new(Ring { turns: VecDeque::new(), is_armed: false, next_shard: 0 }),
         jobs_signal,
         has_jobs: AtomicBool::new(false),
         stuck: AtomicUsize::new(0),
         per_connection,
+        budget,
+        queued: AtomicUsize::new(0),
         h2s: Mutex::new(Vec::new()),
     });
     let mut server = Server { addresses, shared, threads: Vec::with_capacity(count + 1) };
@@ -611,6 +833,12 @@ impl Server {
         self.stop_watching(came, stopping_from, watch)
     }
 
+    /// What it shares with its threads, for tests that watch its limits.
+    #[cfg(test)]
+    pub(crate) fn shared(&self) -> Arc<Shared> {
+        self.shared.clone()
+    }
+
     /// Drains for `drain`, then stops, as `stop_on` does after its signal, for tests that can't send one.
     #[cfg(test)]
     pub(crate) fn stop_after(self, drain: Duration) -> Stopped {
@@ -683,6 +911,9 @@ fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
     let mut last_woken: Vec<u64> = shared.shards.iter().map(|shard| shard.woken.load(Ordering::SeqCst)).collect();
     let mut is_any_held = false;
     let mut last_look = Instant::now();
+    // Whether the listeners are watched, and whether they rest because the server is at `max_connections`.
+    let mut is_listening = true;
+    let mut is_full = false;
     while !shared.quitting.load(Ordering::SeqCst) {
         if !has_begun_stopping && shared.stopping.load(Ordering::SeqCst) {
             has_begun_stopping = true;
@@ -709,18 +940,33 @@ fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
         }
         let mut has_failed = false;
         for (index, listening) in listeners.iter().enumerate() {
-            if tokens.contains(&listener_token(index)) && !accept_some(shared, config, listening, &mut next_shard) {
-                has_failed = true;
+            if !is_listening || !tokens.contains(&listener_token(index)) {
+                continue;
+            }
+            match accept_some(shared, config, listening, &mut next_shard) {
+                Accepted::Waiting => {}
+                Accepted::Failed => has_failed = true,
+                Accepted::Full => is_full = true,
             }
         }
         if has_failed {
-            listen_all(shared, &listeners, Interest::Paused);
             resume_accepting = Some(Instant::now() + Duration::from_millis(ACCEPT_PAUSE_MILLIS));
+        }
+        if tokens.contains(&ROOM) {
+            shared.open.room.clear();
+        }
+        // At `max_connections` the listeners rest until a connection closes, and the new ones wait in the backlog.
+        if is_full && shared.open.has_room() {
+            is_full = false;
         }
         let now = Instant::now();
         if resume_accepting.is_some_and(|resume| resume <= now) {
             resume_accepting = None;
-            listen_all(shared, &listeners, Interest::Always);
+        }
+        let should_listen = resume_accepting.is_none() && !is_full;
+        if should_listen != is_listening {
+            is_listening = should_listen;
+            listen_all(shared, &listeners, if should_listen { Interest::Always } else { Interest::Paused });
         }
         for shard in &shared.shards {
             let due = shard.parked.lock().unwrap().earliest.is_some_and(|earliest| earliest <= now);
@@ -830,10 +1076,22 @@ fn listen_all(shared: &Shared, listeners: &[Listening], interest: Interest) {
     }
 }
 
-/// Accepts the connections that are waiting at one listener, up to a turn's worth; `false` if accept failed and
-/// should rest.
-fn accept_some(shared: &Shared, config: &ServerConfig, listening: &Listening, next_shard: &mut usize) -> bool {
+/// How a turn of accepting at one listener ended.
+enum Accepted {
+    /// It took what waited, or a turn's worth.
+    Waiting,
+    /// Accept failed, as it does when the process is out of descriptors, and should rest.
+    Failed,
+    /// The server is at `max_connections`.
+    Full,
+}
+
+/// Accepts the connections that are waiting at one listener, up to a turn's worth and `max_connections`.
+fn accept_some(shared: &Shared, config: &ServerConfig, listening: &Listening, next_shard: &mut usize) -> Accepted {
     for _ in 0..ACCEPTS_PER_TURN {
+        if !shared.open.has_room() {
+            return Accepted::Full;
+        }
         match listening.listener.accept() {
             Ok((stream, peer)) => {
                 if stream.set_nonblocking(true).is_err() {
@@ -861,18 +1119,19 @@ fn accept_some(shared: &Shared, config: &ServerConfig, listening: &Listening, ne
                 let link = Link::new(stream, secure);
                 let shard = *next_shard % shared.shards.len().max(1);
                 *next_shard = shard + 1;
-                let conn = Conn { tracked, link, peer, shard, inbox: Inbox::new(), phase: Phase::Head, deadline, started, is_watched: false, opening, awaits_handshake };
+                let held = Held::new(&shared.budget);
+                let conn = Conn { tracked, link, peer, shard, inbox: Inbox::new(), phase: Phase::Head, deadline, started, is_watched: false, opening, awaits_handshake, held };
                 park(shared, conn);
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Accepted::Waiting,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => {
                 error!(shared.app.logs().server, "keratine: accept failed: {}", error);
-                return false;
+                return Accepted::Failed;
             }
         }
     }
-    true
+    Accepted::Waiting
 }
 
 /// Puts a connection in the table and arms its event. A connection that can't be watched is closed.
@@ -992,6 +1251,35 @@ pub(crate) fn per_connection(workers: usize) -> usize {
     workers.saturating_sub(workers.saturating_add(3) / 4).max(1)
 }
 
+/// Splits requests that have come whole into those that may wait for a worker and those that find
+/// `max_queued_requests` waiting already, which are to be answered 503 at once; refusals, such as a 408, always wait,
+/// since they are few and run no handler.
+pub(crate) fn admit(shared: &Shared, events: Vec<Event>) -> (Vec<Event>, Vec<Event>) {
+    let limit = shared.app.server_config().max_queued_requests;
+    let mut admitted = Vec::with_capacity(events.len());
+    let mut refused = Vec::new();
+    for event in events {
+        if matches!(event, Event::Request { .. }) && !take_place(&shared.queued, limit) {
+            refused.push(event);
+        } else {
+            admitted.push(event);
+        }
+    }
+    (admitted, refused)
+}
+
+/// Adds one to `count` if it is below `limit`.
+fn take_place(count: &AtomicUsize, limit: usize) -> bool {
+    let mut seen = count.load(Ordering::SeqCst);
+    while seen < limit {
+        match count.compare_exchange(seen, seen + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(found) => seen = found,
+        }
+    }
+    false
+}
+
 /// Queues requests of `conn` for the workers, behind its earlier ones, and gives it a turn if it may have one.
 pub(crate) fn queue_jobs(shared: &Shared, conn: &Arc<H2Conn>, events: Vec<Event>) {
     if events.is_empty() {
@@ -1076,6 +1364,9 @@ fn next_job(shared: &Shared, ring: &mut Ring) -> Option<Job> {
             ring.turns.push_back(conn.clone());
         }
         if let Some(event) = event {
+            if matches!(event, Event::Request { .. }) {
+                shared.queued.fetch_sub(1, Ordering::SeqCst);
+            }
             return Some(Job::new(conn, event));
         }
     }
@@ -1226,7 +1517,8 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
 /// Hands a connection that opened with HTTP/2's preface to `h2.rs`, with every byte it has read.
 fn begin_h2(shared: &Shared, mut conn: Conn) {
     let read = conn.inbox.take(conn.inbox.len()).unwrap_or_default();
-    let (h2_conn, events) = H2Conn::start(conn.tracked, conn.link, conn.peer, conn.shard, conn.is_watched, &read, shared.app.server_config());
+    let room: Arc<dyn kera_h2::Room> = shared.budget.clone();
+    let (h2_conn, events) = H2Conn::start(conn.tracked, conn.link, conn.peer, conn.shard, conn.is_watched, &read, shared.app.server_config(), room);
     shared.h2s.lock().unwrap().push(h2_conn.clone());
     h2::begin(shared, h2_conn, events);
 }
@@ -1323,7 +1615,10 @@ fn serve(shared: &Shared, mut conn: Conn, mut head: Head, mut body: Vec<u8>) {
         // Read after the handler, so that a server that began to drain or to stop meanwhile says so in this response.
         let keep_alive = head.keep_alive && !shared.draining.load(Ordering::SeqCst) && !shared.stopping.load(Ordering::SeqCst);
         let head_only = head.method == Method::Head;
-        if write_response(&mut conn.link, response, head_only, keep_alive, head.is_http10, true).is_err() || !keep_alive {
+        let written = write_response(&mut conn.link, response, head_only, keep_alive, head.is_http10, true);
+        // The body has been answered, so its room goes back.
+        conn.held.release();
+        if written.is_err() || !keep_alive {
             conn.link.close();
             return;
         }
@@ -1417,6 +1712,11 @@ fn advance(conn: &mut Conn, config: &ServerConfig) -> Step {
         if !head.is_chunked && head.content_length.unwrap_or(0) > config.max_body_bytes {
             return Step::Refuse(Failure::Answer(Status::PAYLOAD_TOO_LARGE), Some(Asked::of(&head)));
         }
+        // The body's room is taken whole as its head comes, so that it is refused before a client that waits for
+        // `100 Continue` sends it; a chunked body takes its room as it comes.
+        if !head.is_chunked && !conn.held.grow_to(head.content_length.unwrap_or(0)) {
+            return Step::Refuse(Failure::Answer(Status::SERVICE_UNAVAILABLE), Some(Asked::of(&head)));
+        }
         let has_body = head.is_chunked || head.content_length.unwrap_or(0) > 0;
         if has_body && head.expects_continue && conn.inbox.len() == 0 && !send_continue(&mut conn.link) {
             return Step::Refuse(Failure::Closed, None);
@@ -1428,6 +1728,9 @@ fn advance(conn: &mut Conn, config: &ServerConfig) -> Step {
     if head.is_chunked {
         loop {
             match conn.inbox.take_chunk(&mut body, config.max_body_bytes) {
+                Chunk::Data if !conn.held.grow_to(body.len()) => {
+                    return Step::Refuse(Failure::Answer(Status::SERVICE_UNAVAILABLE), Some(Asked::of(&head)));
+                }
                 Chunk::Data => {}
                 Chunk::Last => return Step::Ready(head, body),
                 Chunk::Bad | Chunk::TrailersTooLarge => return Step::Refuse(Failure::Answer(Status::BAD_REQUEST), Some(Asked::of(&head))),
@@ -1466,10 +1769,19 @@ fn refuse(shared: &Shared, conn: &mut Conn, failure: Failure, asked: Option<Aske
             peer: &peer,
             elapsed: conn.started.elapsed(),
         });
-        let response = Response::text(status.reason()).with_status(status);
-        let _ = write_response(&mut conn.link, response, false, false, false, false);
+        let _ = write_response(&mut conn.link, refusal(status), false, false, false, false);
     }
     conn.link.close();
+}
+
+/// The response to a request that the server refuses with `status`: a 503, for a limit, asks the client to come back
+/// in a second.
+pub(crate) fn refusal(status: Status) -> Response {
+    let response = Response::text(status.reason()).with_status(status);
+    if status == Status::SERVICE_UNAVAILABLE {
+        return response.with_header("Retry-After", RETRY_AFTER_SECONDS);
+    }
+    response
 }
 
 fn is_token_byte(byte: u8) -> bool {

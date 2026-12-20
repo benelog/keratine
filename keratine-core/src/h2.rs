@@ -13,8 +13,10 @@
 //! the connections that have jobs waiting take turns in the server's ring, one job a turn, and the worker that read
 //! them runs the job whose turn it is, which is the first of its own when no other connection's waits (`server.rs`).
 //! So the streams of one connection run on as many workers at once as are free, up to all but a quarter of them,
-//! `workers` still bounds the requests being handled in all, and `SETTINGS_MAX_CONCURRENT_STREAMS` bounds those of one
-//! connection.
+//! `workers` still bounds the requests being handled in all, `SETTINGS_MAX_CONCURRENT_STREAMS` those of one
+//! connection, and `max_queued_requests` those that wait for a worker over every connection, past which a request is
+//! answered 503 at once (#63). A stream's body takes its room in the server's `Budget` through `kera_h2::Room`, and
+//! one that finds none is answered 503 too.
 
 use std::collections::VecDeque;
 use std::io;
@@ -29,7 +31,7 @@ use kera_h2::{ErrorCode, Event, Field, RequestHead, ServerConnection};
 use crate::date::http_date_now;
 use crate::poll::Interest;
 use crate::secure::{Arrived, Link};
-use crate::server::{job_done, park_h2, queue_jobs, rearm as rearm_in, take_turn, Shared, Tracked, READS_PER_TURN};
+use crate::server::{admit, job_done, park_h2, queue_jobs, rearm as rearm_in, refusal as refusal_of, take_turn, Shared, Tracked, READS_PER_TURN};
 use crate::{Method, Refused, Request, Response, ServerConfig, Status};
 
 /// How long a connection that has sent its GOAWAY keeps reading, and dropping, what the client still sends, so that
@@ -117,11 +119,14 @@ impl H2Conn {
         is_watched: bool,
         read: &[u8],
         config: &ServerConfig,
+        room: Arc<dyn kera_h2::Room>,
     ) -> (Arc<H2Conn>, Vec<Event>) {
         let now = Instant::now();
         let fd = link.stream.as_raw_fd();
         let is_secure = link.is_secure();
         let mut proto = ServerConnection::new(protocol_config(config), now);
+        // Its streams' bodies take their room from the server's budget, shared with every other connection.
+        proto.set_room(room);
         let _ = proto.receive(read, now);
         let events = proto.take_events();
         let mut state = State {
@@ -340,10 +345,25 @@ pub(crate) fn ready(shared: &Shared, conn: Arc<H2Conn>) {
         }
     }
     park_h2(shared, conn.clone());
+    take_or_refuse(shared, &conn, events);
+}
+
+/// Queues the requests that came whole, answering at once with 503 those past `max_queued_requests`, and answers the
+/// one whose turn it is.
+fn take_or_refuse(shared: &Shared, conn: &Arc<H2Conn>, events: Vec<Event>) {
     if events.is_empty() {
         return;
     }
-    if let Some(job) = take_turn(shared, &conn, events) {
+    let (admitted, refused) = admit(shared, events);
+    for event in refused {
+        if let Event::Request { stream, head, .. } = event {
+            answer(shared, Job::new(conn.clone(), Event::Busy { stream, head }));
+        }
+    }
+    if admitted.is_empty() {
+        return;
+    }
+    if let Some(job) = take_turn(shared, conn, admitted) {
         serve(shared, job);
     }
 }
@@ -364,12 +384,7 @@ pub(crate) fn begin(shared: &Shared, conn: Arc<H2Conn>, events: Vec<Event>) {
         }
     }
     park_h2(shared, conn.clone());
-    if events.is_empty() {
-        return;
-    }
-    if let Some(job) = take_turn(shared, &conn, events) {
-        serve(shared, job);
-    }
+    take_or_refuse(shared, &conn, events);
 }
 
 /// Answers one stream, and then lets the connection take its turn again if it was at its limit.
@@ -402,6 +417,11 @@ fn answer(shared: &Shared, job: Job) {
             let (method, target) = asked(&head);
             (stream, refusal(shared, &conn, Status::REQUEST_TIMEOUT, method, target.as_deref(), started), false)
         }
+        // No room for its body in `max_buffered_bytes`, or no place among `max_queued_requests`.
+        Event::Busy { stream, head } => {
+            let (method, target) = asked(&head);
+            (stream, refusal(shared, &conn, Status::SERVICE_UNAVAILABLE, method, target.as_deref(), started), false)
+        }
     };
     let (status, fields, body) = response_parts(response, head_only);
     let now = Instant::now();
@@ -428,7 +448,7 @@ fn answer(shared: &Shared, job: Job) {
 /// Tells the observers of a request that the server refused, and gives the response that says so.
 fn refusal(shared: &Shared, conn: &H2Conn, status: Status, method: Option<Method>, target: Option<&str>, started: Instant) -> Response {
     shared.app.report_refused(&Refused { status, method, target, peer: &conn.peer, elapsed: started.elapsed() });
-    Response::text(status.reason()).with_status(status)
+    refusal_of(status)
 }
 
 /// The method and target of a head, for the observers of a request that is refused.
@@ -610,7 +630,10 @@ pub(crate) fn finish(conns: &[Arc<H2Conn>]) {
         let mut state = conn.state.lock().unwrap();
         for event in &waiting {
             let id = match event {
-                Event::Request { stream, .. } | Event::TooLarge { stream, .. } | Event::TimedOut { stream, .. } => *stream,
+                Event::Request { stream, .. }
+                | Event::TooLarge { stream, .. }
+                | Event::TimedOut { stream, .. }
+                | Event::Busy { stream, .. } => *stream,
             };
             state.proto.refuse(id, now);
         }
