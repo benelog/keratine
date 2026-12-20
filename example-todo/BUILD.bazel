@@ -1,4 +1,5 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+load("//kera-embed:embed.bzl", "embedded_files")
 load("//kera-template:templates.bzl", "template_sources")
 
 # The page is templates/index.html, which template_sources compiles into the module `templates`, beside a copy of
@@ -6,6 +7,13 @@ load("//kera-template:templates.bzl", "template_sources")
 template_sources(
     name = "todo_src",
     templates = glob(["templates/*.html"]),
+)
+
+# static/ as a crate, which the program serves under /static/ from memory: Rattle has no include_bytes!.
+embedded_files(
+    name = "todo_static",
+    srcs = glob(["static/**"]),
+    strip_prefix = "static/",
 )
 
 # A todo list with a JSON API and one page, on SQLite by default, or on MySQL or PostgreSQL with --db URL.
@@ -20,6 +28,7 @@ rattle_binary(
     foreign_stack = 1048576,
     test_deps = ["//keratine-test:keratine_test"],
     deps = [
+        ":todo_static",
         "//kera-json:kera_json",
         "//kera-log:kera_log",
         "//kera-otlp:kera_otlp",
@@ -31,6 +40,7 @@ rattle_binary(
         "//keratine-otel:keratine_otel",
         "//keratine-postgres:keratine_postgres",
         "//keratine-sqlite:keratine_sqlite",
+        "//keratine-static:keratine_static",
         "@rattle//library/std",
     ],
 )

@@ -31,8 +31,10 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   `keratine-otel` turns each request and each SQL statement into OpenTelemetry spans and sends them over OTLP/HTTP, so any collector, or [Spider Sense](https://spider-sense.benelog.net) on a developer's machine, shows what was slow and which request ran which queries.
 * **Compressed where no proxy does.**
   `app.after(keratine_gzip::filter)` sends text, JSON, JavaScript and SVG as gzip to a client that takes it, for a server that faces its clients with nothing in front that compresses, as on Cloud Run.
+* **One executable, its static files inside.**
+  Rattle has no `include_bytes!`, so `embedded_files` writes a package's `static/` into a crate at build time, and `keratine-static` serves it from memory with a type by extension, an `ETag` that the build computed, and a 304 for a client that has the file.
 * **Standalone pieces.**
-  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH, ECDSA P-256 and P-384 verification and ECDSA P-256 signing (`kera-ecc`), signature algorithms for rustls-webpki (`kera-webpki-algs`), a TLS 1.3 client and server (`kera-tls`), HPACK for HTTP/2 (`kera-hpack`), HTTP/2's frames, streams and flow control without I/O (`kera-h2`), a wipe for secrets (`kera-wipe`), dates, fixed-offset zones and RFC 3339 (`kera-time`), gzip compression (`kera-gzip`) and templates compiled to Rust (`kera-template`) depend on nothing but std, each other and the crates ported under `third_party/`, so any Rattle program can take them alone.
+  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH, ECDSA P-256 and P-384 verification and ECDSA P-256 signing (`kera-ecc`), signature algorithms for rustls-webpki (`kera-webpki-algs`), a TLS 1.3 client and server (`kera-tls`), HPACK for HTTP/2 (`kera-hpack`), HTTP/2's frames, streams and flow control without I/O (`kera-h2`), a wipe for secrets (`kera-wipe`), dates, fixed-offset zones and RFC 3339 (`kera-time`), gzip compression (`kera-gzip`), files built into a program (`kera-embed`) and templates compiled to Rust (`kera-template`) depend on nothing but std, each other and the crates ported under `third_party/`, so any Rattle program can take them alone.
 * **Skills for coding agents.**
   Two Agent Skills, for the framework and for the standalone crates, install into Claude Code and Codex from this repository as a plugin marketplace ("AI coding agents" below).
 
@@ -49,6 +51,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `keratine-client` | `keratine_client` | An HTTP/1.1 client over TCP and over TLS 1.3, with a proved response parser, and HTTP/2 over TLS when the server chooses it |
 | `keratine-otel` | `keratine_otel` | OpenTelemetry traces of requests and their SQL statements |
 | `keratine-gzip` | `keratine_gzip` | A filter that sends responses as gzip, where no proxy in front compresses them |
+| `keratine-static` | `keratine_static` | Static files built into the program, served with a type by extension, an `ETag` and 304s |
 | `kera-json` | `kera_json` | JSON values, parsing and writing |
 | `kera-log` | `kera_log` | Logging: levels, named loggers, appenders, rolling files and patterns, with a logger passed as a value |
 | `kera-time` | `kera_time` | Instants, the Gregorian calendar from 0000 to 9999, zones as fixed offsets, and RFC 3339 read with any offset and written in UTC |
@@ -64,6 +67,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `kera-wipe` | `kera_wipe` | Overwrites secrets with zeros, in calls that the optimizer keeps |
 | `kera-gzip` | `kera_gzip` | gzip compression: `gzip`, `deflate` (raw RFC 1951) and `crc32`; it only compresses |
 | `kera-template` | `kera_template` | HTML and text templates, compiled at build time into typed Rust functions |
+| `kera-embed` | `kera_embed` | Files built into a program at build time, in place of `include_bytes!`, each with its SHA-256 |
 | `example-todo` | | A todo list with a JSON API and a page from a template, on SQLite, MySQL or PostgreSQL by a URL |
 
 ## Requirements
@@ -137,6 +141,7 @@ The first build proves Rattle's standard library and the crates it uses, which t
 | gzip compression | `@keratine//kera-gzip:kera_gzip` |
 | Dates, zones as fixed offsets, RFC 3339 | `@keratine//kera-time:kera_time` |
 | Responses sent as gzip, with no proxy in front | `@keratine//keratine-gzip:keratine_gzip` |
+| Static files inside the executable | `@keratine//keratine-static:keratine_static`, `@keratine//kera-embed:kera_embed`, and see "Static files" below |
 
 The SQLite driver links SQLite's C library, so a program that uses it takes three more steps:
 
@@ -283,6 +288,32 @@ rattle_binary(
 With `mod templates;` in `src/main.rs`, a handler calls `templates::index(&todos)`, which returns `Html` with every value escaped.
 A misspelt field is a compile error, and a `.txt` template prints values without escaping.
 `notes/decisions/template.md` has the whole syntax, under "Templates".
+
+## Static files
+
+Rattle has no `include_bytes!`, so the build writes a package's files into a crate of their own, and the program serves them from memory, with no directory to ship beside it:
+
+```starlark
+load("@keratine//kera-embed:embed.bzl", "embedded_files")
+
+embedded_files(name = "app_static", srcs = glob(["static/**"]), strip_prefix = "static/")
+
+rattle_binary(
+    name = "app",
+    deps = [":app_static", "@keratine//keratine-static:keratine_static", ...],
+)
+```
+
+```rust
+use keratine_static::StaticFiles;
+
+let files = StaticFiles::new(app_static::files()).with_type("glb", "model/gltf-binary");
+app.get("/static/*", move |req: &Request| files.serve(req));
+```
+
+A file is found in a table by its path, so `/static/../anything` and every other path that the build didn't write answer 404.
+Its `Content-Type` comes from its extension, `application/octet-stream` when the table doesn't know it, and its `ETag` is the SHA-256 that the build computed, so a request whose `If-None-Match` names it gets a 304 with no body.
+`example-todo` serves its stylesheet this way, and `notes/decisions/static.md` says why.
 
 ## Tracing
 
@@ -445,7 +476,7 @@ Every crate builds, and every test passes, with the compiler bootstrapped from R
 
 | What | Verdict |
 |---|---|
-| `kera-json`, `kera-log`, `kera-time`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-webpki-algs`, `kera-tls`, `kera-wipe`, `kera-gzip`, `kera-otlp`, `kera-hpack`, `kera-h2`, `kera-template` and its compiler, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-sqlite`, `keratine-otel`, `keratine-gzip`, `keratine-test` | Proved memory safe, every module, with their tests |
+| `kera-json`, `kera-log`, `kera-time`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-webpki-algs`, `kera-tls`, `kera-wipe`, `kera-gzip`, `kera-otlp`, `kera-hpack`, `kera-h2`, `kera-template` and its compiler, `kera-embed` and its tool, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-sqlite`, `keratine-otel`, `keratine-gzip`, `keratine-static`, `keratine-test` | Proved memory safe, every module, with their tests |
 | `third_party/rustcrypto-sha2` and `third_party/cfg-if`, RustCrypto's SHA-2 compression ported to weigh against `kera-sha` (#24), which nothing else uses | Proved memory safe, with their tests |
 | `third_party/rustls-webpki` 0.104.0-alpha.9 (#34), `third_party/rustls-pki-types` 1.16.0 and `third_party/untrusted` 0.9.0, ported for `kera-tls` (#25), and the shims `third_party/zeroize` and `third_party/base64` | Proved memory safe, with their tests; pki-types' one unsafe call, whose `requires` its `proofs/` proves |
 | `keratine-mysql`'s, `keratine-postgres`'s, `kera-tls`'s and `keratine-client`'s `live_check`, and `kera-tls`'s `live_server` | Executables with an unconditional verdict |

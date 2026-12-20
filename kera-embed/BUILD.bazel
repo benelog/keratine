@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Files built into a program: what an `embedded_files` crate returns, `Files` and `Embedded`. It needs nothing but
+# std. The tool that writes such a crate is //kera-embed/tool, and embed.bzl runs it.
+rattle_library(
+    name = "kera_embed",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "kera_embed_test",
+    size = "small",
+    crate = ":kera_embed",
+)

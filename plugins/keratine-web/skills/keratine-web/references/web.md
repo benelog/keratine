@@ -2,7 +2,7 @@
 
 Everything here is in the crate `keratine`, whose label is `@keratine//keratine-core:keratine`.
 
-Contents: [Routing](#routing), [Handlers and state](#handlers-and-state), [Request](#request), [Response](#response), [Errors](#errors), [Filters](#filters), [Cookies and a login](#cookies-and-a-login), [The server](#the-server), [Observers](#observers), [Compression](#compression), [What core leaves out](#what-core-leaves-out).
+Contents: [Routing](#routing), [Handlers and state](#handlers-and-state), [Request](#request), [Response](#response), [Errors](#errors), [Filters](#filters), [Cookies and a login](#cookies-and-a-login), [The server](#the-server), [Observers](#observers), [Compression](#compression), [Static files](#static-files), [What core leaves out](#what-core-leaves-out).
 
 ## Routing
 
@@ -344,6 +344,42 @@ app.after(keratine_gzip::filter);                 // last, after the filters tha
 - There are no settings and no level. A page of 4 KB takes about 0.25 ms of CPU time, and one of 156 KB about 2.3 ms.
 - Responses that the server writes before a request is whole (400, 408, 413, 431, 501) pass no filter, so they are never compressed.
 
+## Static files
+
+Rattle has no `include_bytes!`, and a file read with `std::fs` at run time isn't there under `bazel run`, whose working directory is the runfiles tree.
+So the build writes the files into a crate, and `keratine-static` serves them from memory:
+
+```starlark
+load("@keratine//kera-embed:embed.bzl", "embedded_files")
+
+# Each file of static/ is found by its path without "static/", as "style.css" or "img/logo.png".
+embedded_files(name = "app_static", srcs = glob(["static/**"]), strip_prefix = "static/")
+
+rattle_binary(
+    name = "app",
+    deps = [":app_static", "@keratine//keratine-static:keratine_static", ...],
+)
+```
+
+```rust
+use keratine_static::StaticFiles;
+
+let files = StaticFiles::new(app_static::files())       // app_static is the crate's name
+    .with_type("glb", "model/gltf-binary");             // adds to, or overrides, the table by extension
+let icon = files.clone();
+app.get("/static/*", move |req: &Request| files.serve(req));
+app.get("/favicon.ico", move |req: &Request| icon.serve_path(req, "favicon.ico"));
+```
+
+- `serve` takes the path from `req.path_param("*")`, so its route ends in `*`; `serve_path` takes one that the code gives. Both return a `HandlerResult`.
+- A file is looked up in a table that the build wrote, so a path with `..`, an empty segment, a leading `/`, or any other that the build didn't write answers 404. Nothing is read from the disk.
+- `Content-Type` comes from the extension, case aside: CSS, JavaScript, HTML, text and CSV with `charset=utf-8`, JSON, `.webmanifest` as `application/manifest+json`, XML, SVG, PNG, JPEG, GIF, WebP, AVIF, ICO, fonts, WebAssembly, PDF, MP3, MP4 and WebM, as `TYPES` in `keratine-static/src/lib.rs` lists them. Any other is `application/octet-stream` (`keratine_static::UNKNOWN_TYPE`).
+- `ETag` is the file's SHA-256 in quotes, which the build computed. `If-None-Match` with that tag, its weak form `W/"..."`, or `*` gets a 304 with no body; a malformed one gets the file.
+- There is no `Last-Modified`, no `Cache-Control`, no `Range` and no directory index. A route that wants `Cache-Control` maps the result: `files.serve(req).map(|r| r.with_header("Cache-Control", "public, max-age=31536000, immutable"))`, which suits only names that change with their content.
+- With `app.after(keratine_gzip::filter)`, a text file of 512 bytes or more goes out as gzip with its `ETag` weakened, and a 304 still follows, since the comparison is weak.
+- A path in `embedded_files` has only letters, digits and `- . _ ~ /`, and the build stops on any other. Changing a file means rebuilding: no directory is read at run time, even in development.
+- `app_static::files()` returns a `kera_embed::Files`, which the keratine-foundation skill describes, for a program that wants the bytes without serving them.
+
 ## What core leaves out
 
 None of these has a method in `keratine`, so do not write one from memory of another framework.
@@ -352,7 +388,7 @@ None of these has a method in `keratine`, so do not write one from memory of ano
 |---|---|
 | TLS on the server, HTTP/2 for browsers | A proxy in front (nginx, Caddy, a load balancer); `http2: true` lets the proxy speak HTTP/2 to the server |
 | Compression | A proxy in front, or `app.after(keratine_gzip::filter)` where none compresses (see [Compression](#compression)) |
-| Static files | The proxy, or a `/static/*` route that reads the file with `std::fs` and answers `Response::bytes(content_type, bytes)`; refuse a path with `..` |
+| Static files | The proxy, or `keratine-static` over files that the build writes into the program (see [Static files](#static-files)) |
 | Sessions, CSRF tokens | Application code over `Cookie` and a store |
 | Multipart forms, file uploads | Not parsed. Take the file as the request's body (`req.body()`), up to `max_body_bytes` |
 | Streaming responses, SSE, WebSocket | Not offered: a response's body is in memory |

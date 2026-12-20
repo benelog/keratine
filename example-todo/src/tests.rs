@@ -61,6 +61,20 @@ fn serves_the_page_with_safe_headers() {
 }
 
 #[test]
+fn serves_the_stylesheet_from_static_with_its_tag() {
+    let app = app();
+    let mut client = TestClient::new(&app);
+    let page = client.get("/");
+    page.assert_contains(r#"<link rel="stylesheet" href="/static/style.css">"#);
+    let style = client.get("/static/style.css");
+    style.assert_status(200).assert_header("Content-Type", "text/css; charset=utf-8").assert_contains("--accent");
+    let tag = style.header("ETag").unwrap().to_string();
+    client.with_header("If-None-Match", &tag).get("/static/style.css").assert_status(304);
+    TestClient::new(&app).get("/static/../templates/index.html").assert_status(404);
+    TestClient::new(&app).get("/static/missing.css").assert_status(404);
+}
+
+#[test]
 fn renders_the_list_on_the_server_with_titles_escaped() {
     let app = app();
     let mut client = TestClient::new(&app);

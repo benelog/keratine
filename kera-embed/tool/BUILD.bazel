@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+# Writes files into a crate's root, which stands in for include_bytes!. //kera-embed:embed.bzl runs it at build time.
+rattle_binary(
+    name = "kera_embed_tool",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//kera-sha:kera_sha",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "kera_embed_tool_test",
+    size = "small",
+    crate = ":kera_embed_tool",
+)

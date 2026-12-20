@@ -1,0 +1,24 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("//kera-embed:embed.bzl", "embedded_files")
+
+# Embeds files/ with the rule and reads it back, so that the whole path from a file to its bytes is tested.
+embedded_files(
+    name = "kera_embed_check_data",
+    srcs = glob(["files/**"]),
+    strip_prefix = "files/",
+)
+
+rattle_library(
+    name = "kera_embed_check",
+    test_deps = [":kera_embed_check_data"],
+    deps = [
+        "//kera-embed:kera_embed",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "kera_embed_check_test",
+    size = "small",
+    crate = ":kera_embed_check",
+)

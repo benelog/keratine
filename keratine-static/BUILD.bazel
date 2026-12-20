@@ -1,0 +1,31 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("//kera-embed:embed.bzl", "embedded_files")
+
+# Static files for a Keratine application, built into the program by kera-embed's `embedded_files` and served from
+# memory, with a type by extension, an ETag and 304s: `app.get("/static/*", move |req| files.serve(req))`.
+rattle_library(
+    name = "keratine_static",
+    test_deps = [
+        ":keratine_static_testdata",
+        "//keratine-gzip:keratine_gzip",
+        "//keratine-test:keratine_test",
+    ],
+    deps = [
+        "//kera-embed:kera_embed",
+        "//keratine-core:keratine",
+        "@rattle//library/std",
+    ],
+)
+
+# The tests' files, through the rule as an application's would go.
+embedded_files(
+    name = "keratine_static_testdata",
+    srcs = glob(["testdata/**"]),
+    strip_prefix = "testdata/",
+)
+
+rattle_test(
+    name = "keratine_static_test",
+    size = "small",
+    crate = ":keratine_static",
+)

@@ -1,4 +1,5 @@
 use keratine::{App, HttpError, Request, Response, Status};
+use keratine_static::StaticFiles;
 
 use crate::repository::TodoRepository;
 use crate::templates;
@@ -27,6 +28,9 @@ pub fn build(todos: TodoRepository) -> App {
     let page = todos.clone();
     app.get("/", move |_: &Request| Ok(Response::html(templates::index(&page.list(None)?))));
     app.get("/health", |_: &Request| Ok(Response::text("ok")));
+    // static/, which the build wrote into the program, with an ETag that the build computed.
+    let files = StaticFiles::new(todo_static::files());
+    app.get("/static/*", move |req: &Request| files.serve(req));
 
     app.path("/api/todos", |api| {
         let list = todos.clone();

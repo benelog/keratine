@@ -210,6 +210,8 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **`proved = False` on a crate stops the proved crates above it at analysis.**
   With `proved = False` on a new `kera_time` that `kera_log` took, `bazel test //kera-log:kera_log_test` failed with `a proved crate can't depend on @@//kera-time:kera_time, which isn't proved`, so the fast loop covers the new crate's own tests, and its users wait for its proof.
   With the flag on `kera_rsa`, `bazel build //kera-webpki-algs:bench` failed the same way (#47), so a bench or a check of a crate further up waits until the flag is off.
+- **`rattle_library(name = "x")` declares `x_files` too,** a filegroup of the crate's own files for tests that build an edited copy.
+  A crate named `kera_embed_check_files` beside one named `kera_embed_check` stopped loading with `filegroup rule 'kera_embed_check_files' conflicts with existing _library rule` (#52), so a crate in a package with another doesn't take that one's name with `_files` after it.
 - **Don't start a build while files are being written.**
   A build picked up a `mod` whose file didn't exist yet and stopped with `can't read kera-sha/src/hkdf.rt: No such file or directory`.
 - **`proved = False` on a library stops every proved crate above it.**
