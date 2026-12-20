@@ -696,6 +696,38 @@ fn going_away_answers_the_streams_in_hand_and_takes_no_new_one() {
 }
 
 #[test]
+fn going_away_soon_takes_the_streams_on_their_way_until_going_away() {
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    server.receive(&client.get(1, "/"), now).unwrap();
+    requests(&mut server);
+    server.take_output();
+    // The first GOAWAY names 2^31 - 1 with NO_ERROR (RFC 9113, 6.8), and only once.
+    server.go_away_soon();
+    server.go_away_soon();
+    let out = server.take_output();
+    let goaways: Vec<frame::GoAway> =
+        frames(&out).into_iter().filter(|(header, _)| header.kind == frame::GOAWAY).map(|(_, payload)| frame::goaway(&payload).unwrap()).collect();
+    assert_eq!(goaways.len(), 1);
+    assert_eq!((goaways[0].last_stream, goaways[0].code), (0x7fff_ffff, ErrorCode::NO_ERROR.0));
+    // A stream that was on its way is still taken, and answering every stream doesn't finish the connection.
+    server.receive(&client.get(3, "/"), now).unwrap();
+    assert_eq!(requests(&mut server).len(), 1);
+    server.respond(1, 200, &[], b"one".to_vec(), now).unwrap();
+    server.respond(3, 200, &[], b"three".to_vec(), now).unwrap();
+    server.take_output();
+    assert!(!server.is_finished());
+    // The second names the last stream the server took, and then the connection is finished.
+    server.go_away(ErrorCode::NO_ERROR);
+    let out = server.take_output();
+    let goaway = frames(&out).into_iter().find(|(header, _)| header.kind == frame::GOAWAY).unwrap();
+    assert_eq!(frame::goaway(&goaway.1).unwrap().last_stream, 3);
+    assert!(server.is_finished());
+    // After it, the first one is not sent.
+    server.go_away_soon();
+    assert!(server.take_output().is_empty());
+}
+
+#[test]
 fn a_reset_stream_in_hand_is_answered_into_nothing() {
     let (mut server, mut client, now) = start(ServerConfig::default());
     server.receive(&client.get(1, "/"), now).unwrap();

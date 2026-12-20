@@ -141,6 +141,7 @@ It differs where Jetty "will start rejecting new requests with status code 503" 
 
 - **The ports close at once.**
   The poller drops the listeners as soon as `stop` begins, so the kernel refuses a new connection, and a load balancer or a client takes it elsewhere having sent nothing; a 503 is an answer, which a browser shows as an error page.
+  Where new connections still come for a while after the signal, as under Kubernetes, `drain_after_signal` puts off the stop ("Draining before stopping, for Kubernetes (#62)" below).
 - **A connection with no request in hand is closed, not answered.**
   An HTTP/1.1 connection that waits for its next request, or is halfway through a head or a TLS handshake, is closed with close_notify where the socket takes it, as one is at `idle_timeout`; nothing of it was handled, and a client may send a request again that met a closed connection (RFC 9112, 9.3.1).
   A request whose head has come is in hand, its body still arriving included, and is served with `Connection: close`, which is read after the handler, so that a request handled while the server began to stop says it.
@@ -177,6 +178,45 @@ The listeners left open, planted in the poller, failed it at "a new connection w
 
 Checked by hand on 20 December 2026, with Rattle at 3237c1496: `example-todo` started with `bazel run` exited 0 between 27 and 48 ms after `kill -TERM` when idle; a POST whose body was half sent at the signal got its whole 201 with `Connection: close` once the rest came, while a new connection was refused, and the program exited 0 at 365 ms; and an idle HTTPS connection got close_notify, which `openssl s_client -msg` printed.
 With Docker 29.10.1 and the binary mounted into `ubuntu:24.04`, as in `decisions/client.md` ("Names on Cloud Run's first generation (#49)"), `docker stop` took 231 ms under runc, where the program is PID 1, and 246 ms under runsc release-20261214.0, and the container's exit code was 0 under both, where #49 saw 137 and 143.
+
+## Draining before stopping, for Kubernetes (#62)
+
+Since #56 a SIGTERM closed the ports at once, which is right where nothing sends traffic after the signal, as on Cloud Run, and wrong under Kubernetes.
+There a pod's SIGTERM and its removal from its Service's endpoints happen at about the same time, and the kube-proxies and the load balancers in front learn of the removal over the next seconds, so new connections went on arriving at a port that refused them, and clients saw errors at every rollout.
+#56 advised a `preStop` hook that sleeps, which works but has to be written into every Deployment.
+The remedy in a server is a "lame duck" period, as gRPC's servers, Envoy's drain and Linkerd's proxy have: after the signal it goes on accepting and serving, and tells each client to go elsewhere.
+
+**The setting: `ServerConfig::drain_after_signal`, zero by default.**
+For that long after the signal `stop_on` drains, and then stops as #56's does, with `stop_timeout` counted from the drain's end, so the stop is the same with or without a drain.
+While it drains, the ports stay open and every connection is served as before, but every HTTP/1.1 response carries `Connection: close`, read after the handler as #56's is, and HTTP/2 connections get GOAWAY.
+A kept-alive HTTP/1.1 connection that waits for its next request is left open, and its next request is served and told to close; closing it at the drain's start was rejected, since a request that its client had sent meanwhile would meet the close and have to be sent again, where serving it costs nothing.
+`stop` itself doesn't drain: a program calls it for reasons of its own, and tests call it, while the drain is for what the platform does after its signal.
+Zero keeps #56's behaviour, and is the default since Cloud Run, where nothing comes after the signal, gives 10 seconds in all, of which `stop_timeout` and `example-todo`'s flushes already take 8.
+
+**HTTP/2: RFC 9113's two GOAWAYs.**
+RFC 9113 (6.8) has a server that shuts down gracefully send a first GOAWAY with the last stream id 2^31 - 1 and `NO_ERROR`, which tells the client to open no new stream, and after at least a round trip a second that names the last stream it took.
+#56 sent only the second; now `kera_h2::ServerConnection::go_away_soon` sends the first, which changes nothing else on the connection, so the streams already on their way are still taken, and answering them doesn't finish it.
+A connection open when the drain begins gets it at once, and the second when the drain ends and the server stops, as #56's did; the client closes it sooner once its streams are done.
+A connection opened during the drain gets the first GOAWAY after its first answer, not at once, as an HTTP/1.1 one is served once before `Connection: close`: a GOAWAY before any request would send its client to open another connection, which would get the same, round and round until the drain ended.
+
+**The budget, and what to set.**
+The drain, `stop_timeout` and what `main` does after `stop_on` come one after the other, and together they have to end before the platform's grace period does, which is 30 seconds by default on Kubernetes (`terminationGracePeriodSeconds`), and counts a `preStop` hook too.
+`example-todo` with `--drain 15` ends within 23: 15 of drain, at most 5 of `stop_timeout`, and its flushes, the traces' second twice and the logs' once, which leaves 7 for the process to end and for a handler that a stop would otherwise cut.
+15 seconds is a guess on the safe side of how long the kube-proxies, and a cloud load balancer in front that learns by health checks some seconds apart, take to stop sending; a program whose platform says less sets less.
+`stop_on` logs `keratine: SIGTERM came; draining for 15000 ms, then stopping within 5000 ms` to `keratine.server`, and `Stopped::took` counts from the signal, the drain included.
+
+**A second signal ends the drain.**
+One that comes while the server drains is logged as `keratine: SIGINT came again while draining; stopping within 5000 ms`, and the stop begins at once, within its own `stop_timeout`; a third, while it stops, ends the process with 128 + its number, as #56's second does.
+Ending the process at the second was rejected: Ctrl-C twice on a developer's machine should skip the wait, not cut the requests in hand.
+
+**Tests.**
+`keratine-core/src/tests.rs` and `h2_tests.rs` drain in the test's process through `Server::stop_after`, which is `stop_on` with no signal: a new connection during the drain is served with `Connection: close`, as are a kept-alive connection's next request and a request in hand at its start, and after it the port is refused; `stop_timeout` runs from the drain's end; and over HTTP/2 a stream in hand gets the first GOAWAY before its answer, a connection opened during the drain gets it after its first answer, and both get the second, naming stream 1, when the drain ends.
+`kera-h2`'s `server_tests.rs` checks that `go_away_soon` names 2^31 - 1 once, takes a stream on its way, doesn't finish the connection, and leaves `go_away` to name the last stream.
+`keratine-core/stop:stop_test` sends the signals to a child: with a drain of 1.5 seconds, a new connection is answered with `Connection: close`, a connection after the drain is refused, and the server exits 0 after it; HTTP/2 frames written with `printf` and read with `od` show the first GOAWAY, the whole answer, then the second; a second SIGINT ends a drain of 10 seconds at once with 0, and a third SIGTERM ends a stop with 143.
+#56's runs, with no drain, are as they were.
+With `begin_draining` left out of the drain, which then only waited, the shell test failed at `draining: the answers took 1522 ms`, the kept-alive connection held open until the stop, and both drain tests in the test's process failed.
+
+Checked by hand on 20 December 2026, with Rattle at 3237c1496 and curl 8.18.0: `example-todo` with `--drain 3` answered `curl -i` with `200 OK` and `Connection: close` 0.5 and 2.5 seconds after `kill -TERM`, and `curl --http2-prior-knowledge` with a 200 over HTTP/2; at 3.26 seconds curl's connection was refused (exit 7), and the program exited 0 at 3.27; with `--drain 30`, a second SIGINT 0.3 seconds after the first ended the drain, and the program exited 0 at 0.34.
 
 ## HTTPS: TLS from a crate beside the server (#39)
 

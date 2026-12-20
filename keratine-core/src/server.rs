@@ -25,7 +25,8 @@
 //! handshake chose `h2` by ALPN goes to `h2.rs`.
 //!
 //! `stop` closes the listeners and the connections that wait for a request, lets the requests in hand finish within
-//! `stop_timeout`, and then cuts what is left; `stop_on` does it when SIGTERM or SIGINT comes (`shutdown.rs`).
+//! `stop_timeout`, and then cuts what is left; `stop_on` does it when SIGTERM or SIGINT comes (`shutdown.rs`), after
+//! `drain_after_signal`, during which the server goes on accepting and serving and tells each client to go elsewhere.
 
 use std::collections::VecDeque;
 use std::io;
@@ -81,6 +82,13 @@ pub struct ServerConfig {
     /// How long `stop` lets the requests in hand finish before it cuts their connections. Below the 10 seconds that
     /// Cloud Run waits after SIGTERM, with room for a program to flush its traces and logs after.
     pub stop_timeout: Duration,
+    /// How long `stop_on` goes on accepting and serving after the signal, before it stops as `stop` does, with
+    /// `stop_timeout` counted from the drain's end. Meanwhile every HTTP/1.1 response says `Connection: close` and
+    /// HTTP/2 connections get a GOAWAY that names no last stream, so that clients go elsewhere without a failed
+    /// request, while a load balancer that hasn't yet heard of the signal still sends new connections here, as under
+    /// Kubernetes. Zero by default, which stops at once, as where nothing sends traffic after the signal, such as
+    /// Cloud Run; the drain and `stop_timeout` together stay under the platform's grace period.
+    pub drain_after_signal: Duration,
 }
 
 impl Default for ServerConfig {
@@ -96,6 +104,7 @@ impl Default for ServerConfig {
             http2: false,
             max_concurrent_streams: 100,
             stop_timeout: Duration::from_secs(STOP_TIMEOUT_SECONDS),
+            drain_after_signal: Duration::ZERO,
         }
     }
 }
@@ -147,6 +156,9 @@ pub(crate) struct Shared {
     accepting: Poll,
     /// The parked connections, each in one shard, and the workers, each waiting on one (#59).
     shards: Vec<Shard>,
+    /// Set while `stop_on` drains, before it stops (#62): each response tells its client to go elsewhere, and the
+    /// server goes on accepting.
+    pub(crate) draining: AtomicBool,
     /// Raised when the server begins to stop: the poller closes the listeners and the connections that wait for a
     /// request, and the requests in hand go on.
     stop: Signal,
@@ -364,7 +376,7 @@ pub struct Server {
 /// What `stop` did.
 #[derive(Clone, Copy, Debug)]
 pub struct Stopped {
-    /// From the call, or from the signal, until the server stopped.
+    /// From the call, or from the signal, until the server stopped, `stop_on`'s drain included.
     pub took: Duration,
     /// The connections still open when `stop_timeout` ran out, which were cut then: a response being written stops
     /// short, and a request whose handler still runs gets none.
@@ -456,6 +468,7 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
         app,
         accepting,
         shards,
+        draining: AtomicBool::new(false),
         stop,
         stopping: AtomicBool::new(false),
         quit,
@@ -528,12 +541,13 @@ impl Server {
     /// streams it has. Once those are done, or when `stop_timeout` runs out, the connections left are cut and the
     /// threads end; a thread still in a handler then is left to the process's end.
     pub fn stop(self) -> Stopped {
-        self.stop_watching(Instant::now(), None)
+        let now = Instant::now();
+        self.stop_watching(now, now, None)
     }
 
-    /// Waits for SIGTERM or SIGINT, which `shutdown` took, and then stops as `stop` does. A second signal while it
-    /// stops ends the process at once, with the status 128 + the signal's number that a shell gives a process the
-    /// signal killed.
+    /// Waits for SIGTERM or SIGINT, which `shutdown` took, drains for `drain_after_signal`, and then stops as `stop`
+    /// does. A second signal while it drains ends the drain and stops at once; one while it stops ends the process at
+    /// once, with the status 128 + the signal's number that a shell gives a process the signal killed.
     pub fn stop_on(self, shutdown: Shutdown) -> Stopped {
         let signal = match shutdown.wait() {
             Ok(signal) => Some(signal),
@@ -543,23 +557,74 @@ impl Server {
             }
         };
         let came = Instant::now();
+        let config = self.shared.app.server_config();
+        // A server whose wait failed has no signal to drain for, and stops at once.
+        let drain = if signal.is_some() { config.drain_after_signal } else { Duration::ZERO };
         if let Some(signal) = signal {
-            let within = self.shared.app.server_config().stop_timeout;
-            info!(self.shared.app.logs().server, "keratine: {} came; stopping within {} ms", shutdown::name(signal), within.as_millis());
+            let within = config.stop_timeout.as_millis();
+            if drain.is_zero() {
+                info!(self.shared.app.logs().server, "keratine: {} came; stopping within {} ms", shutdown::name(signal), within);
+            } else {
+                let name = shutdown::name(signal);
+                info!(self.shared.app.logs().server, "keratine: {} came; draining for {} ms, then stopping within {} ms", name, drain.as_millis(), within);
+            }
         }
-        let mut stopped = self.stop_watching(came, Some(&shutdown));
+        let watch = shutdown::Watch::new(&shutdown);
+        let mut stopped = self.drain_then_stop(came, drain, watch.as_ref());
         stopped.signal = signal;
         stopped
     }
 
-    fn stop_watching(self, started: Instant, shutdown: Option<&Shutdown>) -> Stopped {
+    /// `stop_on` once a signal has come at `came`: drains for `drain`, unless another signal comes first, then stops.
+    fn drain_then_stop(self, came: Instant, drain: Duration, watch: Option<&shutdown::Watch>) -> Stopped {
+        if drain.is_zero() {
+            return self.stop_watching(came, came, watch);
+        }
+        begin_draining(&self.shared);
+        let until = came + drain;
+        let mut stopping_from = until;
+        loop {
+            let now = Instant::now();
+            if now >= until {
+                break;
+            }
+            let wait = until.saturating_duration_since(now);
+            let Some(watch) = watch else {
+                thread::sleep(wait);
+                continue;
+            };
+            match watch.wait_for(wait) {
+                None => {}
+                Some(Ok(again)) => {
+                    let within = self.shared.app.server_config().stop_timeout.as_millis();
+                    info!(self.shared.app.logs().server, "keratine: {} came again while draining; stopping within {} ms", shutdown::name(again), within);
+                    stopping_from = Instant::now();
+                    break;
+                }
+                Some(Err(error)) => {
+                    error!(self.shared.app.logs().server, "keratine: waiting for a second signal failed, so the drain ends: {}", error);
+                    stopping_from = Instant::now();
+                    break;
+                }
+            }
+        }
+        self.stop_watching(came, stopping_from, watch)
+    }
+
+    /// Drains for `drain`, then stops, as `stop_on` does after its signal, for tests that can't send one.
+    #[cfg(test)]
+    pub(crate) fn stop_after(self, drain: Duration) -> Stopped {
+        self.drain_then_stop(Instant::now(), drain, None)
+    }
+
+    /// Stops, with `stop_timeout` counted from `started` and `took` from `began`.
+    fn stop_watching(self, began: Instant, started: Instant, watch: Option<&shutdown::Watch>) -> Stopped {
         let Server { shared, threads, .. } = self;
         let deadline = started + shared.app.server_config().stop_timeout;
-        let watch = shutdown.and_then(shutdown::Watch::new);
         shared.stopping.store(true, Ordering::SeqCst);
         shared.stop.raise();
         while shared.open.count() > 0 && Instant::now() < deadline {
-            rest(watch.as_ref(), deadline);
+            rest(watch, deadline);
         }
         let cut = shared.open.cut_all();
         if cut > 0 {
@@ -569,7 +634,7 @@ impl Server {
         shared.quitting.store(true, Ordering::SeqCst);
         shared.quit.raise();
         while threads.iter().any(|thread| !thread.is_finished()) && Instant::now() < deadline {
-            rest(watch.as_ref(), deadline);
+            rest(watch, deadline);
         }
         // A thread still in a handler is let go, and ends with the process.
         for thread in threads {
@@ -581,8 +646,17 @@ impl Server {
         shared.jobs.lock().unwrap().turns.clear();
         let conns = mem::take(&mut *shared.h2s.lock().unwrap());
         h2::finish(&conns);
-        Stopped { took: started.elapsed(), cut, signal: None }
+        Stopped { took: began.elapsed(), cut, signal: None }
     }
+}
+
+/// When `stop_on` begins to drain: from now each HTTP/1.1 response says `Connection: close`, and each HTTP/2 connection
+/// says the first GOAWAY of two, at once for those open now and with its first answer for those that open later;
+/// the listeners stay open, and every connection is served as before.
+fn begin_draining(shared: &Shared) {
+    shared.draining.store(true, Ordering::SeqCst);
+    let conns = shared.h2s.lock().unwrap().clone();
+    h2::go_away_soon_all(shared, &conns);
 }
 
 /// Waits a little, up to `deadline`, for the requests in hand; a second signal meanwhile ends the process.
@@ -1246,8 +1320,8 @@ fn serve(shared: &Shared, mut conn: Conn, mut head: Head, mut body: Vec<u8>) {
         request.set_remote_addr(conn.peer.to_string());
         request.set_secure(conn.link.is_secure());
         let response = shared.app.handle(request);
-        // Read after the handler, so that a server that began to stop meanwhile says so in this response.
-        let keep_alive = head.keep_alive && !shared.stopping.load(Ordering::SeqCst);
+        // Read after the handler, so that a server that began to drain or to stop meanwhile says so in this response.
+        let keep_alive = head.keep_alive && !shared.draining.load(Ordering::SeqCst) && !shared.stopping.load(Ordering::SeqCst);
         let head_only = head.method == Method::Head;
         if write_response(&mut conn.link, response, head_only, keep_alive, head.is_http10, true).is_err() || !keep_alive {
             conn.link.close();

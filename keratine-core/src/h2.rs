@@ -412,6 +412,10 @@ fn answer(shared: &Shared, job: Job) {
     let _ = state.proto.respond(id, status, &fields, body, now);
     if shared.stopping.load(Ordering::SeqCst) {
         state.proto.go_away(ErrorCode::NO_ERROR);
+    } else if shared.draining.load(Ordering::SeqCst) {
+        // A connection opened while the server drains is told with its first answer, as an HTTP/1.1 one is with
+        // `Connection: close`, so that its client has had one request served before it goes elsewhere (#62).
+        state.proto.go_away_soon();
     }
     settle(&mut state, now);
     if state.is_closed {
@@ -565,6 +569,26 @@ pub(crate) fn go_away_all(shared: &Shared, conns: &[Arc<H2Conn>]) {
             continue;
         }
         state.proto.go_away(ErrorCode::NO_ERROR);
+        settle(&mut state, now);
+        if state.is_closed {
+            conn.is_closed.store(true, Ordering::SeqCst);
+            continue;
+        }
+        rearm(shared, conn, &state);
+    }
+}
+
+/// When the server begins to drain (#62): each connection says the first of RFC 9113's two GOAWAYs (6.8), which names
+/// no last stream, so that its client opens its next streams on a new connection, and the streams already on their
+/// way are still answered. `go_away_all` sends the second when the drain ends and the server stops.
+pub(crate) fn go_away_soon_all(shared: &Shared, conns: &[Arc<H2Conn>]) {
+    let now = Instant::now();
+    for conn in conns {
+        let mut state = conn.state.lock().unwrap();
+        if state.is_closed || state.linger_until.is_some() {
+            continue;
+        }
+        state.proto.go_away_soon();
         settle(&mut state, now);
         if state.is_closed {
             conn.is_closed.store(true, Ordering::SeqCst);

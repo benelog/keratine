@@ -81,21 +81,26 @@ impl<'s> Watch<'s> {
     /// Waits up to `wait`, and ends the process at once if a second signal comes meanwhile, with the status that a
     /// shell gives a process that the signal killed, as its default action would have.
     pub(crate) fn wait(&self, wait: Duration) {
+        match self.wait_for(wait) {
+            None => {}
+            Some(Ok(signal)) => {
+                eprintln!("keratine: {} came again while stopping; ending at once", name(signal));
+                std::process::exit(128 + signal.number() as i32);
+            }
+            Some(Err(_)) => std::process::exit(1),
+        }
+    }
+
+    /// Waits up to `wait` for another signal, and takes it: `None` if none came, as when the wait was interrupted.
+    pub(crate) fn wait_for(&self, wait: Duration) -> Option<io::Result<Signal>> {
         let mut tokens = Vec::new();
         if self.poll.wait(&mut tokens, wait, true).is_err() {
             std::thread::sleep(wait);
-            return;
+            return None;
         }
         if tokens.is_empty() {
-            return;
+            return None;
         }
-        let status = match self.shutdown.wait() {
-            Ok(signal) => {
-                eprintln!("keratine: {} came again while stopping; ending at once", name(signal));
-                128 + signal.number() as i32
-            }
-            Err(_) => 1,
-        };
-        std::process::exit(status);
+        Some(self.shutdown.wait())
     }
 }

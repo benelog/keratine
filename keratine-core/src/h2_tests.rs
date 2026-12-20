@@ -386,6 +386,80 @@ fn an_idle_connection_and_a_stopping_server_say_goaway() {
     assert_eq!((answers[0].status.as_str(), answers[0].body.as_slice()), ("200", &b"slow"[..]));
 }
 
+/// Reads frames until stream `id` has ended or been reset, and gives its answer with the last stream of each GOAWAY
+/// in the order they came, and whether each came before the answer's end.
+fn answer_and_goaways(client: &mut H2Client, id: u32) -> (Answer, Vec<(u32, bool)>) {
+    let mut answer = Answer::default();
+    let mut goaways = Vec::new();
+    while !answer.ended && answer.reset.is_none() {
+        let Some((header, payload)) = client.frame() else { break };
+        match header.kind {
+            frame::SETTINGS if header.flags & frame::ACK == 0 => {
+                let mut out = Vec::new();
+                write::settings(&mut out, true, &[]);
+                client.send(&out);
+            }
+            frame::HEADERS if header.stream == id => {
+                for field in client.decoder.decode(&payload).unwrap() {
+                    if field.name == b":status" {
+                        answer.status = String::from_utf8_lossy(&field.value).to_string();
+                    }
+                }
+                answer.ended |= header.flags & frame::END_STREAM != 0;
+            }
+            frame::DATA if header.stream == id => {
+                answer.body.extend_from_slice(&payload);
+                answer.ended |= header.flags & frame::END_STREAM != 0;
+            }
+            frame::RST_STREAM if header.stream == id => answer.reset = Some(frame::rst_stream(&payload).unwrap()),
+            frame::GOAWAY => {
+                let goaway = frame::goaway(&payload).unwrap();
+                assert_eq!(goaway.code, ErrorCode::NO_ERROR.0);
+                goaways.push((goaway.last_stream, !answer.ended));
+            }
+            _ => {}
+        }
+    }
+    (answer, goaways)
+}
+
+/// The last streams of the GOAWAYs that come until the server closes.
+fn goaways_until_closed(client: &mut H2Client) -> Vec<u32> {
+    let mut found = Vec::new();
+    while let Some((header, payload)) = client.frame() {
+        if header.kind == frame::GOAWAY {
+            found.push(frame::goaway(&payload).unwrap().last_stream);
+        }
+    }
+    found
+}
+
+#[test]
+fn a_drain_says_goaway_for_no_last_stream_then_the_last_one() {
+    let server = h2_app(quick());
+    let port = server.port();
+    // A stream in hand as the drain begins: GOAWAY for 2^31 - 1 comes before its answer, which is whole.
+    let mut client = H2Client::connect(port, &[]);
+    client.get(1, "/slow");
+    thread::sleep(Duration::from_millis(100));
+    let stopping = thread::spawn(move || server.stop_after(Duration::from_millis(700)));
+    let (answer, goaways) = answer_and_goaways(&mut client, 1);
+    assert_eq!((answer.status.as_str(), answer.body.as_slice()), ("200", &b"slow"[..]));
+    assert_eq!(goaways, vec![(0x7fff_ffff, true)]);
+    // During the drain, a new connection is accepted and answered, and the same GOAWAY follows its first answer.
+    let mut fresh = H2Client::connect(port, &[]);
+    fresh.get(1, "/hello/b");
+    let (answer, goaways) = answer_and_goaways(&mut fresh, 1);
+    assert_eq!(answer.status, "200");
+    assert!(goaways.is_empty(), "{:?}", goaways);
+    // When the drain ends, each gets the GOAWAY that names its last stream, and is closed.
+    assert_eq!(goaways_until_closed(&mut client), vec![1]);
+    assert_eq!(goaways_until_closed(&mut fresh), vec![0x7fff_ffff, 1]);
+    let stopped = stopping.join().unwrap();
+    assert_eq!(stopped.cut, 0);
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "a new connection was taken after the drain");
+}
+
 #[test]
 fn a_flood_of_pings_is_bounded() {
     let server = h2_app(quick());

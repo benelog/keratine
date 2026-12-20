@@ -420,6 +420,53 @@ fn stop_cuts_what_is_left_at_its_deadline() {
 }
 
 #[test]
+fn a_drain_keeps_accepting_and_says_connection_close_then_stops() {
+    let server = slow_app(300, ServerConfig { workers: 2, ..ServerConfig::default() });
+    let port = server.port();
+    // A kept-alive connection that has had its answer and waits for its next request.
+    let mut kept = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    kept.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    kept.write_all(b"GET /hello/a HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let first = read_response(&mut kept);
+    assert!(!first.contains("Connection: close"), "{}", first);
+    // A request in hand as the drain begins.
+    let asking = std::thread::spawn(move || exchange(port, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n"));
+    std::thread::sleep(Duration::from_millis(100));
+
+    let stopping = std::thread::spawn(move || server.stop_after(Duration::from_millis(600)));
+    std::thread::sleep(Duration::from_millis(100));
+    // During the drain, a new connection is accepted and served, and told to close.
+    let fresh = exchange(port, "GET /hello/b HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(fresh.starts_with("HTTP/1.1 200 OK\r\n") && fresh.contains("Connection: close\r\n") && fresh.ends_with("Hello, b"), "{}", fresh);
+    // So is the kept-alive connection's next request, which then closes.
+    kept.write_all(b"GET /hello/c HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let next = read_response(&mut kept);
+    assert!(next.contains("Connection: close\r\n") && next.ends_with("Hello, c"), "{}", next);
+    let mut rest = [0u8; 16];
+    assert!(matches!(kept.read(&mut rest), Ok(0)), "the connection stayed open after Connection: close");
+    // The request in hand as the drain began is told to close too.
+    let answer = asking.join().unwrap();
+    assert!(answer.contains("Connection: close\r\n") && answer.ends_with("slow"), "{}", answer);
+    // After the drain, the port is closed.
+    let stopped = stopping.join().unwrap();
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "a new connection was taken after the drain");
+    assert_eq!(stopped.cut, 0);
+    assert!(stopped.took >= Duration::from_millis(600) && stopped.took < Duration::from_millis(1500), "took {:?}", stopped.took);
+}
+
+#[test]
+fn stop_timeout_counts_from_the_drain_s_end() {
+    let server = slow_app(5000, ServerConfig { workers: 2, stop_timeout: Duration::from_millis(300), ..ServerConfig::default() });
+    let port = server.port();
+    let asking = std::thread::spawn(move || exchange(port, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n"));
+    std::thread::sleep(Duration::from_millis(200));
+    let stopped = server.stop_after(Duration::from_millis(400));
+    assert_eq!(stopped.cut, 1);
+    assert!(stopped.took >= Duration::from_millis(700) && stopped.took < Duration::from_millis(1400), "took {:?}", stopped.took);
+    assert_eq!(asking.join().unwrap(), "");
+}
+
+#[test]
 fn an_idle_server_stops_at_once() {
     let server = slow_app(0, ServerConfig { workers: 4, ..ServerConfig::default() });
     let port = server.port();

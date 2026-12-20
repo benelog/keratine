@@ -161,6 +161,9 @@ enum Lookup {
 /// client knows is closed.
 const REMEMBERED: usize = 128;
 
+/// The highest stream id there is, 2^31 - 1, which the first GOAWAY of a graceful shutdown names (RFC 9113, 6.8).
+const LAST_STREAM_ID: u32 = 0x7fff_ffff;
+
 /// A connection error: the code for GOAWAY, and why.
 type Fault = (ErrorCode, &'static str);
 
@@ -202,6 +205,8 @@ pub struct ServerConnection {
     failure: Option<H2Error>,
     /// The last stream that the server's GOAWAY said it would answer.
     last_stream: Option<u32>,
+    /// Whether the server has sent its first GOAWAY of two, which names no last stream yet (`go_away_soon`).
+    is_going_away: bool,
     client_went_away: bool,
     events: Vec<Event>,
     /// Since when no stream has been open.
@@ -252,6 +257,7 @@ impl ServerConnection {
             resets: 0,
             failure: None,
             last_stream: None,
+            is_going_away: false,
             client_went_away: false,
             events: Vec::new(),
             quiet_since: now,
@@ -304,6 +310,17 @@ impl ServerConnection {
         if self.last_stream.is_none() && self.failure.is_none() {
             write::goaway(&mut self.output, self.highest, code.0, &[]);
             self.last_stream = Some(self.highest);
+        }
+    }
+
+    /// Sends GOAWAY with `NO_ERROR` and the highest stream id there is, once, before `go_away`: the first of RFC 9113's
+    /// two GOAWAYs (6.8), which tells the client to open no new stream here while the server still takes those
+    /// already on their way. Nothing else changes, so the connection goes on until `go_away` names the last stream, or
+    /// the client closes it.
+    pub fn go_away_soon(&mut self) {
+        if !self.is_going_away && self.last_stream.is_none() && self.failure.is_none() {
+            write::goaway(&mut self.output, LAST_STREAM_ID, ErrorCode::NO_ERROR.0, &[]);
+            self.is_going_away = true;
         }
     }
 

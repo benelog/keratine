@@ -10,6 +10,7 @@
 //! todo --cert chain.pem --key key.pem      # HTTPS on 8443 too, with h2 by ALPN; --https-port moves it
 //! todo --otel http://localhost:4000        # traces to an OTLP/HTTP collector, such as Spider Sense
 //! todo --workers 4               # threads that run handlers; 4 a processor by default
+//! todo --drain 15                # after SIGTERM, go on serving for 15 s first, as under Kubernetes; 0 by default
 //! todo --log /var/log/todo.log   # the rolling log file; logs/todo.log by default
 //! TODO_LOG=debug,keratine=warn todo        # log levels, info by default
 //! ```
@@ -26,7 +27,8 @@
 //!
 //! SIGTERM, which `docker stop`, Cloud Run and Kubernetes send, or Ctrl-C stops it gracefully: the ports close, the
 //! requests in hand finish within 5 seconds, the traces and logs that wait are sent, and it exits 0. A second signal
-//! ends it at once.
+//! ends it at once. With `--drain`, it first goes on accepting and serving for that long, each response telling its
+//! client to go elsewhere, and a second signal ends the drain.
 
 mod repository;
 mod routes;
@@ -50,8 +52,9 @@ use repository::TodoRepository;
 
 /// How long, in milliseconds, each of the traces and the log records that wait may take to reach the collector once
 /// the server has stopped, and then the logs to reach the console and the file: with `stop_timeout`'s 5 seconds, the
-/// program ends within 8, inside the 10 that Cloud Run gives it after SIGTERM. Milliseconds, since a `Duration`
-/// constant would need `const_eval`.
+/// program ends within 8, inside the 10 that Cloud Run gives it after SIGTERM, and `--drain` comes before all of it,
+/// so that `--drain 15` ends within 23 of the 30 that Kubernetes gives. Milliseconds, since a `Duration` constant would
+/// need `const_eval`.
 const FLUSH_MILLIS: u64 = 1000;
 
 struct Settings {
@@ -59,6 +62,8 @@ struct Settings {
     db_url: String,
     otel_url: Option<String>,
     workers: Option<usize>,
+    /// How long it goes on serving after SIGTERM, before it stops.
+    drain: Duration,
     log_path: String,
     /// HTTPS's port, and the certificate chain and its key in PEM files; HTTPS is served only with both files.
     https_port: u16,
@@ -72,6 +77,7 @@ fn read_settings() -> Result<Settings, String> {
         db_url: std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:todo.db".to_string()),
         otel_url: None,
         workers: None,
+        drain: Duration::ZERO,
         log_path: "logs/todo.log".to_string(),
         https_port: 8443,
         cert: None,
@@ -91,6 +97,9 @@ fn read_settings() -> Result<Settings, String> {
             ("--key", Some(path)) => settings.key = Some(path),
             ("--workers", Some(count)) => {
                 settings.workers = Some(count.parse().ok().filter(|&count| count > 0).ok_or(format!("not a count: {}", count))?)
+            }
+            ("--drain", Some(seconds)) => {
+                settings.drain = Duration::from_secs(seconds.parse().map_err(|_| format!("not a count of seconds: {}", seconds))?)
             }
             (other, _) => return Err(format!("unknown or incomplete option: {}", other)),
         }
@@ -216,7 +225,7 @@ fn main() {
     // HTTP/2 beside HTTP/1.1: by ALPN over TLS, for a browser, and with prior knowledge in cleartext, for a proxy in
     // front or `curl --http2-prior-knowledge`.
     let defaults = ServerConfig { http2: true, ..ServerConfig::default() };
-    app.config(ServerConfig { workers: settings.workers.unwrap_or(defaults.workers), ..defaults });
+    app.config(ServerConfig { workers: settings.workers.unwrap_or(defaults.workers), drain_after_signal: settings.drain, ..defaults });
     let listens = match listens(&settings) {
         Ok(listens) => listens,
         Err(message) => {
@@ -235,7 +244,7 @@ fn main() {
     if let Some(secure) = server.addresses().get(1) {
         info!(log, "Todo: https://localhost:{}", secure.port());
     }
-    // Serves until SIGTERM or SIGINT, then stops within `stop_timeout`.
+    // Serves until SIGTERM or SIGINT, then for `--drain` more, then stops within `stop_timeout`.
     let stopped = server.stop_on(shutdown);
     info!(log, "Todo stopped in {} ms", stopped.took.as_millis());
     // Then what waits to be sent: the traces, metrics and log records for the collector, and the logs.
