@@ -63,7 +63,7 @@ Rejected:
 
 ### Constant time and wiping
 
-Every function that touches a secret has had its machine code read, in the test harnesses: SHA-1, SHA-256, SHA-384 and SHA-512 with their block buffers and padding, HMAC and HKDF, the AEADs, X25519 and P-256 ECDH, and in `kera-tls` the drawing of the scalars, the handshake, the key schedule, the key exchange, the key share after a HelloRetryRequest, Finished both ways, KeyUpdate, the record protection and the drops that wipe a connection.
+Every function that touches a secret has had its machine code read, in the test harnesses: SHA-1, SHA-256, SHA-384 and SHA-512 with their block buffers and padding, HMAC and HKDF, the AEADs, X25519 and P-256 ECDH, ECDSA signing on P-256 and the reading of its key, and in `kera-tls` the drawing of the scalars, the handshake, the key schedule, the key exchange, the key share after a HelloRetryRequest, Finished both ways, KeyUpdate, the record protection and the drops that wipe a connection.
 `tools/constant-time.sh` lists their conditional jumps, calls and indexed accesses, `tools/constant-time.txt` is the listing as it was last read, and `tools/README.md` says how to read it and how to run the check again after a compiler change, so that only what changed has to be read.
 In SHA-2, HMAC and HKDF, which use wrapping arithmetic, the only conditional jumps are the stack check, loop counters, overflow and bounds checks of public indices (multiplications such as `i * 4`, unrolled with a constant `i`, that the compiler didn't fold), the lengths of keys and messages, and the allocator's paths on a buffer's size.
 Their only indexed accesses are the message schedule and the round constants by the round's counter, and the allocator's tables by size class, so nothing there had to change.
@@ -94,7 +94,7 @@ What is wiped:
 
 - In `kera-sha`, the state and the block buffer of every hasher, the message schedule after each block, HMAC's outer pad and the pads and key copy that `new` makes, and HKDF-Expand's intermediate blocks.
 - In `kera-aead`, AES's round keys and the words of their expansion, GHASH's key H, ChaCha20-Poly1305's key, the first block of ChaCha20 that gives the one-time key, and Poly1305's one-time key and block buffer.
-- In `kera-ecc`, the clamped copy of an X25519 scalar and the limbs of a P-256 scalar, after the ladder.
+- In `kera-ecc`, the clamped copy of an X25519 scalar and the limbs of a P-256 scalar, after the ladder; for a signature, the private key's scalar when the key is dropped, the scalar that the DER readers copy out, RFC 6979's K and V, and each nonce, its inverse, its bytes, the scalar's limbs and the sum e + r·d once s is made ("ECDSA signing on P-256 (#37)").
 - In `kera-tls`, the X25519 and P-256 scalars in `ClientSecrets`, the shared secret, every secret of the key schedule from the early secret to the application traffic secrets, kept in a `Secret` that wipes itself, the traffic keys and IVs as they are expanded, and each direction's IV.
 
 What isn't:
@@ -148,3 +148,62 @@ Each was compiled from its crates.io source with the compiler bootstrapped on 19
 
 What a port gains is review that ours never had; what it costs is that a port is unproved code in our tree that has to follow upstream, and that every crate here was written for rustc's optimizer and `core::arch`, so its portable path is the one fewest people use.
 `log`: a port that calls `log::debug!` would need a `log` shim, which #24's comment of 20 December describes; none of the crates tried here needed one, since rustls' `logging` feature is optional.
+
+## ECDSA signing on P-256 (#37)
+
+A TLS 1.3 server proves that it owns its certificate by signing the handshake in CertificateVerify (RFC 8446, 4.4.3), so server-side TLS needs a signer; this is the first of three steps to HTTPS in the server, before the server handshake (#38) and HTTPS itself (#39).
+`kera-ecc`'s `P256PrivateKey` signs with ECDSA on P-256 and SHA-256, `ecdsa_secp256r1_sha256`, since every public CA issues P-256 certificates and the curve's secret arithmetic was already here for ECDH.
+`sign_sha256(message)` and `sign_prehashed(&digest)` return a `P256Signature`, whose `to_der()` is the `Ecdsa-Sig-Value` that TLS and X.509 carry and whose `to_bytes()` is the fixed `r || s` of JWS.
+Signing can't fail on any input, so it returns the signature and not a `Result`: a zero r or s, and a k·G that the ladder reports as the point at infinity, which can't happen for a k in range, each take the next nonce.
+
+The arithmetic is FIPS 186-5's (6.4.1): e is the hash read as a number modulo n, R = k·G, r is R's x modulo n, and s = k⁻¹(e + r·d) modulo n.
+k·G is `p256_ecdh.rs`'s ladder over its complete addition formulas, and arithmetic modulo n is that file's Montgomery product and masked addition with n's constants in place of p's: `mul` and `add` there became `montgomery_mul` and `add_mod` with the modulus as a parameter, so the field and the order share one product.
+`ecdsa.rs`'s `Modulus` was not reused, since it branches on its values, which verification's are public and a signer's are not.
+k⁻¹ is k^(n - 2), by Fermat's little theorem, whose exponent is public, so its bits steer the loop and k doesn't; a Euclidean inverse would branch on k.
+
+**The nonce** is RFC 6979's (3.2), an HMAC-DRBG over `kera-sha`'s HMAC-SHA-256 whose seed is the private scalar and the hash.
+With a 256-bit order and SHA-256, one block of HMAC output is a whole candidate, bits2int takes it as it is, and bits2octets is the hash modulo n; a candidate out of [1, n - 1], which comes about once in 2^32, and a candidate that gave a zero r or s, are followed by RFC 6979's update of K and V and the next block.
+No random bytes are mixed in (RFC 6979, 3.6).
+A deterministic nonce makes no signature depend on the quality of `/dev/urandom` at that moment, where a nonce that repeats or leaks a few bits gives the key away, and it is what RFC 6979's vectors test.
+What the random bytes would add is a defence against faults induced while signing, which needs an attacker at the machine, and two signatures of one message that differ; CertificateVerify's content holds the client's random, so a TLS server never signs the same message twice anyway.
+They would also give `kera-ecc` a source of randomness, which it doesn't have, and signatures that no vector can pin.
+
+**Reading the key.**
+rustls-pki-types reads PEM into `PrivateKeyDer`, and `P256PrivateKey::from_pkcs8_der` and `from_sec1_der` take the DER of its `Pkcs8` and `Sec1` forms, so `kera-ecc` stays a crate of std, `kera-sha` and `kera-wipe`, and its tests take pki-types as a `test_deps` to read OpenSSL's PEM as a caller would.
+`der.rs` reads PKCS #8 (RFC 5958) and SEC 1's `ECPrivateKey` (RFC 5915) strictly, with DER's shortest lengths, nothing left over, the algorithm id-ecPublicKey and the curve named as secp256r1, and a scalar of exactly 32 bytes, as RFC 5915 gives it.
+A key for another curve or algorithm, such as a P-384 or Ed25519 key, is `UnsupportedKey`, DER that isn't such a key is `InvalidPrivateKey`, and a scalar that is zero or not below n is `InvalidSecretKey`.
+SEC 1 standing alone has to name its curve, as RFC 5915 says its implementations always do, since nothing else says which curve it is; inside PKCS #8 the algorithm names it and OpenSSL leaves it out.
+A public key in the DER, which OpenSSL always writes, has to be the one that the scalar makes, and a key whose two halves disagree is `InvalidPrivateKey`.
+The key gives its public key, for a caller to compare with its certificate's, has no `Debug` but one that prints the public key, and is not `Clone`, so that its scalar has one place to be wiped from.
+
+**Constant time.**
+The secrets are d, k, RFC 6979's K and V, k⁻¹, and everything computed from them before r and s.
+`tools/constant-time.sh` lists `p256_sign`'s functions, the key's, the DER readers', `montgomery`'s conversions between bytes and limbs, and the HMAC and SHA-256 under the nonces as the kera-ecc harness links them, and the listing was read on 20 December 2026, function by function.
+No conditional jump, indexed access or division depends on a secret.
+`sign` branches on the tag of `multiply_base`'s `Result` and on whether r or s is zero, all public; `Nonces::next` branches on whether it has started and on `scalar`'s verdict, which is computed by masks; `invert_n` branches and indexes on the bits of n - 2 by its counter; `montgomery_mul`, now with the modulus as a parameter, has no jump but the stack check; and the DER readers branch on tags, lengths, versions and object identifiers, and move the scalar in four registers without comparing it.
+`montgomery::from_be_slice`, `write_be` and `to_be_bytes`, which the secret scalar of ECDH already passed through, were not listed before, since `p256_ecdh`'s pattern doesn't match them; they are now, and branch and index only on lengths and constant offsets.
+The HMAC and SHA-256 in this harness are the same, line for line, as the kera-sha harness's, which were read before.
+`mul_n`, `reduce_n`, `add_mod`, `mask`, `is_zero` and the drops of the key, the nonces and the scalar read from DER are inlined everywhere and have no symbol, so they were read in their callers.
+
+**What is wiped**: the key's scalar when it is dropped, the scalar that the DER readers copy out, RFC 6979's K and V when the nonces are dropped, and in `sign` each nonce's limbs and bytes, its Montgomery form and inverse, the sum e + r·d, and the scalar's limbs and Montgomery form once s is made.
+As for the rest of the crypto, what a move or a register leaves behind isn't: the reading of the machine code found copies of the scalar in the frames of the DER readers and of `from_parts`, the sum e + r·d before its reduction in `sign`'s, and the copies of `HmacSha256` that hold K's outer pad in `hmac`'s.
+
+**Tests.**
+RFC 6979's A.2.5 is the source of truth: the key's public key, k for "sample" and "test" with SHA-256, and r and s, which the signer gives to the byte, in DER and as 64 bytes.
+Every signature made in the tests is checked by `P256PublicKey::verify_sha256`, signing the same message twice gives the same bytes, and a hash above n is reduced.
+Two keys made by OpenSSL 3.5.5 for the tests, one PKCS #8 from `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256` and one SEC 1 from `openssl ecparam -name prime256v1 -genkey -noout`, are read from their PEM through pki-types, give the public keys that `openssl pkey -pubout` prints, and sign "Keratine signs with P-256" to the bytes that OpenSSL's own RFC 6979 signer gives, through Python's `cryptography` 46.0.5 with `ECDSA(SHA256(), deterministic_signing=True)`, which also gives A.2.5's r and s.
+The PKCS #8 key's signature was checked with OpenSSL by hand, which printed `Verified OK`, and `Verification failure` once a byte was added to the message:
+
+```sh
+printf 'Keratine signs with P-256' > message.txt
+echo 304402206944a3315ec42fcbbdb9666d80267cb11fcf1f9361f629603ca0ce730126afee0220295eba12fb6c2ab15a32347292e2ca1573e4eef212f92fa0c128b5882d0f17cb | xxd -r -p > signature.der
+openssl pkey -in pkcs8.pem -pubout -out public.pem
+openssl dgst -sha256 -verify public.pem -signature signature.der message.txt
+```
+
+The SEC 1 key's signature was checked the same way.
+Keys for P-384 and Ed25519, both forms cut at every length, a byte left over, a public key that doesn't match, a SEC 1 key without its curve, a version other than 1, a 31-byte scalar, a long-form length where the short one would do, and scalars of 0 and n are refused.
+Wycheproof's ECDSA vectors are for verifying, and stay with verification.
+
+**Left out**: P-384 keys, which no step to HTTPS needs; Ed25519, which no public CA issues; making keys, which `openssl` does; and RSA keys.
+Signing with RSA needs the private exponent in constant time, with CRT and blinding against faults and timing, and `kera-rsa`'s `BigUint` was written for public values and branches on them, so an RSA signer means a constant-time big-number arithmetic of its own; P-256 certificates serve every browser, so RSA keys wait until a user needs one.

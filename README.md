@@ -27,7 +27,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 * **Traced with OpenTelemetry, if asked.**
   `keratine-otel` turns each request and each SQL statement into OpenTelemetry spans and sends them over OTLP/HTTP, so any collector, or [Spider Sense](https://spider-sense.benelog.net) on a developer's machine, shows what was slow and which request ran which queries.
 * **Standalone pieces.**
-  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH and ECDSA P-256 and P-384 (`kera-ecc`), signature algorithms for rustls-webpki (`kera-webpki-algs`), a TLS 1.3 client (`kera-tls`), HPACK for HTTP/2 (`kera-hpack`), HTTP/2's frames, streams and flow control without I/O (`kera-h2`), a wipe for secrets (`kera-wipe`) and templates compiled to Rust (`kera-template`) depend on nothing but std, each other and the crates ported under `third_party/`, so any Rattle program can take them alone.
+  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH, ECDSA P-256 and P-384 verification and ECDSA P-256 signing (`kera-ecc`), signature algorithms for rustls-webpki (`kera-webpki-algs`), a TLS 1.3 client (`kera-tls`), HPACK for HTTP/2 (`kera-hpack`), HTTP/2's frames, streams and flow control without I/O (`kera-h2`), a wipe for secrets (`kera-wipe`) and templates compiled to Rust (`kera-template`) depend on nothing but std, each other and the crates ported under `third_party/`, so any Rattle program can take them alone.
 * **Skills for coding agents.**
   Two Agent Skills, for the framework and for the standalone crates, install into Claude Code and Codex from this repository as a plugin marketplace ("AI coding agents" below).
 
@@ -48,7 +48,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `kera-sha` | `kera_sha` | SHA-1, SHA-256, SHA-384 and SHA-512, HMAC-SHA-256 and HMAC-SHA-384, HKDF, and PBKDF2-HMAC-SHA-256 |
 | `kera-rsa` | `kera_rsa` | RSA public keys (PEM, DER), OAEP encryption, PSS and PKCS #1 v1.5 signature verification, and base64 |
 | `kera-aead` | `kera_aead` | AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 |
-| `kera-ecc` | `kera_ecc` | X25519 and P-256 ECDH key exchange, and ECDSA P-256 and P-384 signature verification |
+| `kera-ecc` | `kera_ecc` | X25519 and P-256 ECDH key exchange, ECDSA P-256 and P-384 signature verification, and ECDSA P-256 signing with SHA-256 and RFC 6979's nonces, with its private key read from PKCS #8 or SEC 1 |
 | `kera-webpki-algs` | `kera_webpki_algs` | ECDSA P-256 and P-384, RSA PKCS #1 v1.5 and RSASSA-PSS over `kera-ecc` and `kera-rsa`, as rustls-webpki's signature algorithms |
 | `kera-tls` | `kera_tls` | A TLS 1.3 client over any `Read + Write`, whose server certificates rustls-webpki 0.104.0-alpha.9 checks against the trust anchors of a PEM bundle, KeyUsage included |
 | `kera-otlp` | `kera_otlp` | OpenTelemetry spans, W3C trace context, and an exporter over OTLP/HTTP in JSON |

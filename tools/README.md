@@ -37,5 +37,7 @@ A function passes if each jump, index and call is on a public value:
 A jump or an index on anything computed from a key, a plaintext, a hash state, a scalar or a field element fails, and so does a division by such a value.
 A generic function appears once for each type it is used at, under one name.
 A function is in a harness only if a test reaches it, so a function that touches a secret and that no test calls, as `ClientSecrets::generate` was until #41, needs a test before a pattern can list it; `branches.py` says `no function matches` when nothing does.
+A small function or a `Drop` may be inlined everywhere and have no symbol at all, as `kera_ecc::p256_sign`'s `mul_n` and `reduce_n` and the drops of its key and nonces are, so its code is read in its callers' listings, and a wipe shows there as a call to `kera_wipe::wipe`.
+A function in another module that a secret passes through, such as `kera_ecc::montgomery::to_be_bytes`, needs a pattern of its own, since the pattern of the module that calls it doesn't match it.
 
 `notes/decisions/crypto.md` ("Constant time and wiping") says what was found and when.

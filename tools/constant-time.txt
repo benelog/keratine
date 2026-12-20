@@ -1675,6 +1675,915 @@
   call   +0x221: call <core::panicking::failed_operator_at>
   -- 5 jumps, 8 calls, 0 indexed accesses, 0 divisions
 
+== kera_ecc::p256_sign::impl-P256PrivateKey::from_bytes  (938 bytes, 231 instructions)
+  jump   +0x010: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x024: call <kera_ecc::p256_ecdh::p256_public_key>
+  jump   +0x030: jne +0x74  (forward, after test %ecx,%ecx)
+  call   +0x128: call <kera_ecc::p256::impl-P256PublicKey::from_sec1>
+  jump   +0x137: jne +0x187  (forward, after test %ecx,%ecx)
+  -- 3 jumps, 2 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::montgomery::to_be_bytes  (92 bytes, 18 instructions)
+  jump   +0x007: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x039: call <kera_ecc::montgomery::write_be>
+  -- 1 jumps, 1 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::montgomery::from_be_slice  (1732 bytes, 346 instructions)
+  jump   +0x01a: jne +0x209  (forward, after test %rcx,%rcx)
+  jump   +0x024: jne +0x235  (forward, after cmp $0x30,%rsi)
+  jump   +0x03b: jne +0x268  (forward, after test %rcx,%rcx)
+  jump   +0x044: jb +0x294  (forward, after test %rsi,%rsi)
+  jump   +0x04e: jb +0x2c0  (forward, after cmp $0x8,%rsi)
+  jump   +0x05b: ja +0x2ec  (forward, after cmp %rsi,%rcx)
+  index  +0x061: mov (%rdi,%rcx,1),%rcx
+  jump   +0x079: jne +0x322  (forward, after test %rdx,%rdx)
+  jump   +0x083: jb +0x34e  (forward, after cmp $0x8,%rsi)
+  jump   +0x091: jb +0x37a  (forward, after cmp $0x8,%rdx)
+  jump   +0x09e: ja +0x3a6  (forward, after cmp %rdx,%r8)
+  jump   +0x0a7: ja +0x3a6  (forward, after cmp %rsi,%rdx)
+  index  +0x0ad: mov (%rdi,%r8,1),%rdx
+  jump   +0x0c8: jne +0x3dc  (forward, after test %rdx,%rdx)
+  jump   +0x0d2: jb +0x408  (forward, after cmp $0x10,%rsi)
+  jump   +0x0e0: jb +0x434  (forward, after cmp $0x8,%rdx)
+  jump   +0x0ed: ja +0x460  (forward, after cmp %rdx,%r9)
+  jump   +0x0f6: ja +0x460  (forward, after cmp %rsi,%rdx)
+  index  +0x0fc: mov (%rdi,%r9,1),%rdx
+  jump   +0x117: jne +0x496  (forward, after test %rdx,%rdx)
+  jump   +0x121: jb +0x4c2  (forward, after cmp $0x18,%rsi)
+  jump   +0x12f: jb +0x4ee  (forward, after cmp $0x8,%rdx)
+  jump   +0x13c: ja +0x51a  (forward, after cmp %rdx,%r10)
+  jump   +0x145: ja +0x51a  (forward, after cmp %rsi,%rdx)
+  index  +0x14b: mov (%rdi,%r10,1),%rdx
+  jump   +0x166: jne +0x550  (forward, after test %rdx,%rdx)
+  jump   +0x170: jb +0x57c  (forward, after cmp $0x20,%rsi)
+  jump   +0x17e: jb +0x5a8  (forward, after cmp $0x8,%rdx)
+  jump   +0x18b: ja +0x5d4  (forward, after cmp %rdx,%rbx)
+  jump   +0x194: ja +0x5d4  (forward, after cmp %rsi,%rdx)
+  index  +0x19a: mov (%rdi,%rbx,1),%rdx
+  jump   +0x1b5: jne +0x60a  (forward, after test %rdx,%rdx)
+  jump   +0x1bf: jb +0x636  (forward, after cmp $0x28,%rsi)
+  jump   +0x1cd: jb +0x662  (forward, after cmp $0x8,%rdx)
+  jump   +0x1da: ja +0x68e  (forward, after cmp %rdx,%rbp)
+  jump   +0x1e3: ja +0x68e  (forward, after cmp %rsi,%rdx)
+  index  +0x1e9: mov (%rdi,%rbp,1),%rdi
+  jump   +0x225: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x22b: call <core::panicking::failed_operator_at>
+  jump   +0x258: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x25e: call <std::rt::assertion_failed>
+  jump   +0x284: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x28a: call <core::panicking::failed_operator_at>
+  jump   +0x2b0: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x2b6: call <core::panicking::failed_operator_at>
+  jump   +0x2dc: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x2e2: call <core::panicking::failed_operator_at>
+  jump   +0x312: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x318: call <core::panicking::abort>
+  jump   +0x33e: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x344: call <core::panicking::failed_operator_at>
+  jump   +0x36a: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x370: call <core::panicking::failed_operator_at>
+  jump   +0x396: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x39c: call <core::panicking::failed_operator_at>
+  jump   +0x3cc: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x3d2: call <core::panicking::abort>
+  jump   +0x3f8: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x3fe: call <core::panicking::failed_operator_at>
+  jump   +0x424: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x42a: call <core::panicking::failed_operator_at>
+  jump   +0x450: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x456: call <core::panicking::failed_operator_at>
+  jump   +0x486: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x48c: call <core::panicking::abort>
+  jump   +0x4b2: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x4b8: call <core::panicking::failed_operator_at>
+  jump   +0x4de: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x4e4: call <core::panicking::failed_operator_at>
+  jump   +0x50a: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x510: call <core::panicking::failed_operator_at>
+  jump   +0x540: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x546: call <core::panicking::abort>
+  jump   +0x56c: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x572: call <core::panicking::failed_operator_at>
+  jump   +0x598: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x59e: call <core::panicking::failed_operator_at>
+  jump   +0x5c4: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x5ca: call <core::panicking::failed_operator_at>
+  jump   +0x5fa: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x600: call <core::panicking::abort>
+  jump   +0x626: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x62c: call <core::panicking::failed_operator_at>
+  jump   +0x652: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x658: call <core::panicking::failed_operator_at>
+  jump   +0x67e: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x684: call <core::panicking::failed_operator_at>
+  jump   +0x6b4: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x6ba: call <core::panicking::abort>
+  -- 57 jumps, 26 calls, 6 indexed accesses, 0 divisions
+== kera_wipe::wipe_u64  (54 bytes, 15 instructions)
+  jump   +0x007: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x019: je +0x2c  (forward, after test %rdx,%rdx)
+  call   +0x02c: call <core::hint::black_box>
+  -- 2 jumps, 1 calls, 0 indexed accesses, 0 divisions
+== kera_wipe::wipe  (51 bytes, 15 instructions)
+  jump   +0x007: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x019: je +0x29  (forward, after test %rdx,%rdx)
+  call   +0x029: call <core::hint::black_box>
+  -- 2 jumps, 1 calls, 0 indexed accesses, 0 divisions
+== kera_sha::sha256  (326 bytes, 66 instructions)
+  jump   +0x00a: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x0d2: call <kera_sha::blocks::impl-Blocks::update>
+  call   +0x133: call <kera_sha::sha256::impl-Sha256::finish>
+  -- 1 jumps, 2 calls, 0 indexed accesses, 0 divisions
+== kera_sha::blocks::impl-Blocks::update  (892 bytes, 197 instructions)
+  jump   +0x00d: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x032: jbe +0x16d  (forward, after test %rsi,%rsi)
+  jump   +0x040: ja +0x1c8  (forward, after cmp $0x40,%rsi)
+  jump   +0x05f: ja +0x1f5  (forward, after cmp %r8,%rsi)
+  jump   +0x06c: ja +0x224  (forward, after cmp %r8,%rsi)
+  jump   +0x076: ja +0x224  (forward, after cmp $0x40,%r8)
+  jump   +0x087: ja +0x260  (forward, after cmp %rcx,%rdi)
+  jump   +0x090: jne +0x29c  (forward, after cmp %rdi,%r8)
+  jump   +0x099: jbe +0xc7  (forward, after test %rdi,%rdi)
+  call   +0x0b3: call <rattle_copy>
+  jump   +0x0d5: ja +0x2d8  (forward, after cmp %r8,%rsi)
+  jump   +0x0e5: ja +0x307  (forward, after cmp %rcx,%rdi)
+  jump   +0x0fd: jae +0x10a  (forward, after cmp $0x40,%rcx)
+  call   +0x160: call <kera_sha::sha256::impl-Compress-for-State::compress>
+  jump   +0x171: jb +0x19c  (forward, after cmp $0x40,%rbx)
+  call   +0x17f: call <kera_sha::sha256::impl-Compress-for-State::compress>
+  jump   +0x188: jb +0x32e  (forward, after cmp $0x40,%rbx)
+  jump   +0x19a: jae +0x173  (back, after cmp $0x40,%rbx)
+  jump   +0x1a0: ja +0x355  (forward, after cmp $0x40,%rbx)
+  jump   +0x1a9: jbe +0x1b9  (forward, after test %rbx,%rbx)
+  call   +0x1b4: call <rattle_copy>
+  call   +0x1e1: call <core::panicking::failed_operator_at>
+  call   +0x20b: call <core::panicking::failed_operator_at>
+  call   +0x247: call <core::panicking::abort>
+  call   +0x283: call <core::panicking::abort>
+  call   +0x2bf: call <core::panicking::abort>
+  call   +0x2ee: call <core::panicking::failed_operator_at>
+  call   +0x324: call <core::panicking::abort>
+  call   +0x34b: call <core::panicking::abort>
+  call   +0x372: call <core::panicking::abort>
+  -- 17 jumps, 13 calls, 0 indexed accesses, 0 divisions
+== kera_sha::sha256::impl-Compress-for-State::compress  (1474 bytes, 356 instructions)
+  jump   +0x010: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x02c: call <rattle_fill>
+  call   +0x039: call <kera_sha::blocks::word_at>
+  call   +0x051: call <kera_sha::blocks::word_at>
+  call   +0x069: call <kera_sha::blocks::word_at>
+  call   +0x081: call <kera_sha::blocks::word_at>
+  call   +0x099: call <kera_sha::blocks::word_at>
+  call   +0x0b1: call <kera_sha::blocks::word_at>
+  call   +0x0c9: call <kera_sha::blocks::word_at>
+  call   +0x0e1: call <kera_sha::blocks::word_at>
+  call   +0x0f9: call <kera_sha::blocks::word_at>
+  call   +0x111: call <kera_sha::blocks::word_at>
+  call   +0x129: call <kera_sha::blocks::word_at>
+  call   +0x141: call <kera_sha::blocks::word_at>
+  call   +0x159: call <kera_sha::blocks::word_at>
+  call   +0x171: call <kera_sha::blocks::word_at>
+  call   +0x189: call <kera_sha::blocks::word_at>
+  call   +0x1a1: call <kera_sha::blocks::word_at>
+  jump   +0x1ba: jae +0x2b8  (forward, after cmp $0x40,%rdx)
+  jump   +0x1c8: jb +0x454  (forward, after cmp $0xf,%rdx)
+  jump   +0x1d6: jae +0x474  (forward, after cmp $0x40,%rsi)
+  index  +0x1dc: mov 0x20(%rsp,%rsi,4),%edi
+  jump   +0x1eb: jae +0x48f  (forward, after cmp $0x40,%rsi)
+  index  +0x1f1: mov 0x20(%rsp,%rsi,4),%esi
+  jump   +0x202: jae +0x4ad  (forward, after cmp $0x40,%rsi)
+  index  +0x208: mov 0x20(%rsp,%rsi,4),%esi
+  jump   +0x219: jae +0x4cb  (forward, after cmp $0x40,%rsi)
+  index  +0x21f: mov 0x20(%rsp,%rsi,4),%esi
+  jump   +0x22a: jb +0x4e9  (forward, after cmp $0x2,%rdx)
+  jump   +0x238: jae +0x50c  (forward, after cmp $0x40,%r8)
+  index  +0x23e: mov 0x20(%rsp,%r8,4),%r8d
+  jump   +0x252: jae +0x52a  (forward, after cmp $0x40,%r8)
+  index  +0x258: mov 0x20(%rsp,%r8,4),%r8d
+  jump   +0x268: jb +0x548  (forward, after cmp $0x10,%rdx)
+  jump   +0x276: jae +0x56b  (forward, after cmp $0x40,%r8)
+  index  +0x27c: mov 0x20(%rsp,%r8,4),%r8d
+  jump   +0x28c: jae +0x589  (forward, after cmp $0x40,%rdi)
+  index  +0x292: mov 0x20(%rsp,%rdi,4),%edi
+  jump   +0x2a0: jae +0x5a7  (forward, after cmp $0x40,%rdx)
+  index  +0x2a6: mov %r8d,0x20(%rsp,%rdx,4)
+  jump   +0x2b2: jb +0x1c0  (back, after cmp $0x40,%rdx)
+  jump   +0x305: jae +0x3bb  (forward, after cmp $0x40,%r13)
+  index  +0x34c: mov (%rbx,%r13,4),%ebx
+  index  +0x352: mov 0x20(%rsp,%r13,4),%ebx
+  jump   +0x3b5: jb +0x30b  (back, after cmp $0x40,%r13)
+  call   +0x441: call <kera_wipe::wipe_u32>
+  call   +0x46a: call <core::panicking::failed_operator_at>
+  call   +0x485: call <core::slice::out_of_bounds>
+  call   +0x4a3: call <core::slice::out_of_bounds>
+  call   +0x4c1: call <core::slice::out_of_bounds>
+  call   +0x4df: call <core::slice::out_of_bounds>
+  call   +0x502: call <core::panicking::failed_operator_at>
+  call   +0x520: call <core::slice::out_of_bounds>
+  call   +0x53e: call <core::slice::out_of_bounds>
+  call   +0x561: call <core::panicking::failed_operator_at>
+  call   +0x57f: call <core::slice::out_of_bounds>
+  call   +0x59d: call <core::slice::out_of_bounds>
+  call   +0x5b8: call <core::slice::out_of_bounds>
+  -- 17 jumps, 30 calls, 11 indexed accesses, 0 divisions
+== kera_sha::blocks::word_at  (393 bytes, 84 instructions)
+  jump   +0x012: jne +0xae  (forward, after test %rdx,%rdx)
+  jump   +0x01b: jae +0xd1  (forward, after cmp %rsi,%rcx)
+  index  +0x021: movzbl (%rdi,%rcx,1),%edx
+  jump   +0x02c: jae +0xef  (forward, after cmp %rsi,%r8)
+  index  +0x032: movzbl (%rdi,%r8,1),%r8d
+  jump   +0x03b: ja +0x10d  (forward, after cmp $0xfffffffffffffffd,%rcx)
+  jump   +0x048: jae +0x12d  (forward, after cmp %rsi,%r9)
+  index  +0x04e: movzbl (%rdi,%r9,1),%r9d
+  jump   +0x057: ja +0x14b  (forward, after cmp $0xfffffffffffffffc,%rcx)
+  jump   +0x064: jae +0x16b  (forward, after cmp %rsi,%rcx)
+  index  +0x06a: movzbl (%rdi,%rcx,1),%edi
+  -- 7 jumps, 0 calls, 4 indexed accesses, 0 divisions
+== kera_wipe::wipe_u32  (54 bytes, 15 instructions)
+  jump   +0x007: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x019: je +0x2c  (forward, after test %rdx,%rdx)
+  call   +0x02c: call <core::hint::black_box>
+  -- 2 jumps, 1 calls, 0 indexed accesses, 0 divisions
+== kera_sha::sha256::impl-Sha256::finish  (1486 bytes, 276 instructions)
+  jump   +0x00a: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x05b: call <kera_sha::blocks::impl-Blocks::finish>
+  jump   +0x0a1: jne +0x3ce  (forward, after test %rcx,%rcx)
+  jump   +0x0b8: jne +0x3ee  (forward, after test %rcx,%rcx)
+  call   +0x0e0: call <rattle_copy>
+  jump   +0x0f9: jne +0x40e  (forward, after test %rcx,%rcx)
+  jump   +0x113: jne +0x42e  (forward, after test %rcx,%rcx)
+  call   +0x13b: call <rattle_copy>
+  jump   +0x154: jne +0x44e  (forward, after test %rcx,%rcx)
+  jump   +0x16e: jne +0x46e  (forward, after test %rcx,%rcx)
+  call   +0x196: call <rattle_copy>
+  jump   +0x1af: jne +0x48e  (forward, after test %rcx,%rcx)
+  jump   +0x1c9: jne +0x4ae  (forward, after test %rcx,%rcx)
+  call   +0x1f1: call <rattle_copy>
+  jump   +0x20a: jne +0x4ce  (forward, after test %rcx,%rcx)
+  jump   +0x224: jne +0x4ee  (forward, after test %rcx,%rcx)
+  call   +0x24c: call <rattle_copy>
+  jump   +0x265: jne +0x50e  (forward, after test %rcx,%rcx)
+  jump   +0x27f: jne +0x52e  (forward, after test %rcx,%rcx)
+  call   +0x2a7: call <rattle_copy>
+  jump   +0x2c0: jne +0x54e  (forward, after test %rcx,%rcx)
+  jump   +0x2da: jne +0x56e  (forward, after test %rcx,%rcx)
+  call   +0x302: call <rattle_copy>
+  jump   +0x31b: jne +0x58e  (forward, after test %rcx,%rcx)
+  jump   +0x335: jne +0x5ae  (forward, after test %rcx,%rcx)
+  call   +0x35d: call <rattle_copy>
+  call   +0x39f: call <kera_wipe::wipe_u32>
+  call   +0x3ae: call <kera_wipe::wipe>
+  call   +0x3e4: call <core::panicking::failed_operator_at>
+  call   +0x404: call <core::panicking::failed_operator_at>
+  call   +0x424: call <core::panicking::failed_operator_at>
+  call   +0x444: call <core::panicking::failed_operator_at>
+  call   +0x464: call <core::panicking::failed_operator_at>
+  call   +0x484: call <core::panicking::failed_operator_at>
+  call   +0x4a4: call <core::panicking::failed_operator_at>
+  call   +0x4c4: call <core::panicking::failed_operator_at>
+  call   +0x4e4: call <core::panicking::failed_operator_at>
+  call   +0x504: call <core::panicking::failed_operator_at>
+  call   +0x524: call <core::panicking::failed_operator_at>
+  call   +0x544: call <core::panicking::failed_operator_at>
+  call   +0x564: call <core::panicking::failed_operator_at>
+  call   +0x584: call <core::panicking::failed_operator_at>
+  call   +0x5a4: call <core::panicking::failed_operator_at>
+  call   +0x5c4: call <core::panicking::failed_operator_at>
+  -- 17 jumps, 27 calls, 0 indexed accesses, 0 divisions
+== kera_sha::blocks::impl-Blocks::finish  (608 bytes, 131 instructions)
+  jump   +0x00b: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x032: ja +0x1bf  (forward, after cmp $0xfffffffffffffffe,%rcx)
+  jump   +0x043: jbe +0x1dc  (forward, after cmp $0x38,%rcx)
+  jump   +0x04d: ja +0x1e9  (forward, after cmp $0x78,%rcx)
+  jump   +0x066: jb +0x209  (forward, after cmp $0x1,%rcx)
+  jump   +0x074: ja +0x226  (forward, after cmp $0xfffffffffffffff7,%rcx)
+  call   +0x081: call <alloc::alloc::allocate>
+  jump   +0x0a9: jne +0xf5  (forward, after cmp %rcx,%rbx)
+  call   +0x0de: call <alloc::vec::buffer::resize_or_abort>
+  index  +0x0fa: movb $0x80,(%rdi,%rbx,1)
+  jump   +0x112: jb +0x243  (forward, after cmp $0x1,%rcx)
+  call   +0x123: call <alloc::vec::editing::impl-Vec-T-A::resize>
+  call   +0x162: call <alloc::vec::editing::with_clones>
+  call   +0x18f: call <kera_sha::blocks::impl-Blocks::update>
+  call   +0x1b1: call <alloc::vec::buffer::deallocate_in>
+  call   +0x1d2: call <core::panicking::failed_operator_at>
+  call   +0x1ff: call <core::panicking::failed_operator_at>
+  call   +0x21c: call <core::panicking::failed_operator_at>
+  call   +0x239: call <core::panicking::failed_operator_at>
+  call   +0x256: call <core::panicking::failed_operator_at>
+  -- 8 jumps, 11 calls, 1 indexed accesses, 0 divisions
+== kera_ecc::montgomery::from_be_slice  (1192 bytes, 236 instructions)
+  jump   +0x018: jne +0x161  (forward, after test %rcx,%rcx)
+  jump   +0x022: jne +0x18d  (forward, after cmp $0x20,%rsi)
+  jump   +0x039: jne +0x1c0  (forward, after test %rcx,%rcx)
+  jump   +0x042: jb +0x1ec  (forward, after test %rsi,%rsi)
+  jump   +0x04c: jb +0x218  (forward, after cmp $0x8,%rsi)
+  jump   +0x059: ja +0x244  (forward, after cmp %rsi,%rcx)
+  index  +0x05f: mov (%rdi,%rcx,1),%rcx
+  jump   +0x077: jne +0x27a  (forward, after test %rdx,%rdx)
+  jump   +0x081: jb +0x2a6  (forward, after cmp $0x8,%rsi)
+  jump   +0x08f: jb +0x2d2  (forward, after cmp $0x8,%rdx)
+  jump   +0x09c: ja +0x2fe  (forward, after cmp %rdx,%r8)
+  jump   +0x0a5: ja +0x2fe  (forward, after cmp %rsi,%rdx)
+  index  +0x0ab: mov (%rdi,%r8,1),%rdx
+  jump   +0x0c6: jne +0x334  (forward, after test %rdx,%rdx)
+  jump   +0x0d0: jb +0x360  (forward, after cmp $0x10,%rsi)
+  jump   +0x0de: jb +0x38c  (forward, after cmp $0x8,%rdx)
+  jump   +0x0eb: ja +0x3b8  (forward, after cmp %rdx,%r9)
+  jump   +0x0f4: ja +0x3b8  (forward, after cmp %rsi,%rdx)
+  index  +0x0fa: mov (%rdi,%r9,1),%rdx
+  jump   +0x115: jne +0x3ee  (forward, after test %rdx,%rdx)
+  jump   +0x11f: jb +0x41a  (forward, after cmp $0x18,%rsi)
+  jump   +0x12d: jb +0x446  (forward, after cmp $0x8,%rdx)
+  jump   +0x13a: ja +0x472  (forward, after cmp %rdx,%r10)
+  jump   +0x143: ja +0x472  (forward, after cmp %rsi,%rdx)
+  index  +0x149: mov (%rdi,%r10,1),%rdi
+  jump   +0x17d: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x183: call <core::panicking::failed_operator_at>
+  jump   +0x1b0: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x1b6: call <std::rt::assertion_failed>
+  jump   +0x1dc: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x1e2: call <core::panicking::failed_operator_at>
+  jump   +0x208: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x20e: call <core::panicking::failed_operator_at>
+  jump   +0x234: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x23a: call <core::panicking::failed_operator_at>
+  jump   +0x26a: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x270: call <core::panicking::abort>
+  jump   +0x296: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x29c: call <core::panicking::failed_operator_at>
+  jump   +0x2c2: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x2c8: call <core::panicking::failed_operator_at>
+  jump   +0x2ee: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x2f4: call <core::panicking::failed_operator_at>
+  jump   +0x324: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x32a: call <core::panicking::abort>
+  jump   +0x350: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x356: call <core::panicking::failed_operator_at>
+  jump   +0x37c: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x382: call <core::panicking::failed_operator_at>
+  jump   +0x3a8: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x3ae: call <core::panicking::failed_operator_at>
+  jump   +0x3de: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x3e4: call <core::panicking::abort>
+  jump   +0x40a: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x410: call <core::panicking::failed_operator_at>
+  jump   +0x436: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x43c: call <core::panicking::failed_operator_at>
+  jump   +0x462: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x468: call <core::panicking::failed_operator_at>
+  jump   +0x498: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x49e: call <core::panicking::abort>
+  -- 39 jumps, 18 calls, 4 indexed accesses, 0 divisions
+== kera_ecc::p256_ecdh::p256_public_key  (654 bytes, 150 instructions)
+  jump   +0x010: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x021: call <kera_ecc::p256_ecdh::multiply_base>
+  jump   +0x030: jne +0x9b  (forward, after test %ecx,%ecx)
+  call   +0x0c3: call <rattle_fill>
+  -- 2 jumps, 2 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::p256_ecdh::multiply_base  (310 bytes, 54 instructions)
+  jump   +0x00b: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x059: call <kera_ecc::montgomery::to_be_bytes>
+  call   +0x0bc: call <kera_ecc::montgomery::to_be_bytes>
+  call   +0x0ee: call <kera_ecc::p256_ecdh::multiply>
+  -- 1 jumps, 3 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::montgomery::write_be  (1711 bytes, 326 instructions)
+  jump   +0x00b: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x02e: jne +0x280  (forward, after test %rcx,%rcx)
+  jump   +0x038: jne +0x2a0  (forward, after cmp $0x20,%rbx)
+  jump   +0x04f: jne +0x2c7  (forward, after test %rcx,%rcx)
+  jump   +0x058: jb +0x2e7  (forward, after test %rbx,%rbx)
+  jump   +0x062: jb +0x307  (forward, after cmp $0x8,%rbx)
+  jump   +0x07a: jne +0x327  (forward, after test %rdx,%rdx)
+  jump   +0x083: jb +0x347  (forward, after test %rbx,%rbx)
+  jump   +0x08c: ja +0x367  (forward, after cmp %rbx,%rcx)
+  jump   +0x0ac: jne +0x394  (forward, after cmp $0x8,%rdx)
+  call   +0x0b6: call <rattle_copy>
+  jump   +0x0cf: jne +0x3c1  (forward, after test %rcx,%rcx)
+  jump   +0x0d9: jb +0x3e1  (forward, after cmp $0x8,%rbx)
+  jump   +0x0e7: jb +0x401  (forward, after cmp $0x8,%rcx)
+  jump   +0x102: jne +0x421  (forward, after test %rdx,%rdx)
+  jump   +0x10c: jb +0x441  (forward, after cmp $0x8,%rbx)
+  jump   +0x119: ja +0x461  (forward, after cmp %rdx,%rcx)
+  jump   +0x122: ja +0x461  (forward, after cmp %rbx,%rdx)
+  jump   +0x140: jne +0x48e  (forward, after cmp $0x8,%rdx)
+  call   +0x14a: call <rattle_copy>
+  jump   +0x163: jne +0x4bb  (forward, after test %rcx,%rcx)
+  jump   +0x16d: jb +0x4db  (forward, after cmp $0x10,%rbx)
+  jump   +0x17b: jb +0x4fb  (forward, after cmp $0x8,%rcx)
+  jump   +0x196: jne +0x51b  (forward, after test %rdx,%rdx)
+  jump   +0x1a0: jb +0x53b  (forward, after cmp $0x10,%rbx)
+  jump   +0x1ad: ja +0x55b  (forward, after cmp %rdx,%rcx)
+  jump   +0x1b6: ja +0x55b  (forward, after cmp %rbx,%rdx)
+  jump   +0x1d4: jne +0x588  (forward, after cmp $0x8,%rdx)
+  call   +0x1de: call <rattle_copy>
+  jump   +0x1f7: jne +0x5b5  (forward, after test %rcx,%rcx)
+  jump   +0x201: jb +0x5d5  (forward, after cmp $0x18,%rbx)
+  jump   +0x20f: jb +0x5f5  (forward, after cmp $0x8,%rcx)
+  jump   +0x22a: jne +0x615  (forward, after test %rdx,%rdx)
+  jump   +0x234: jb +0x635  (forward, after cmp $0x18,%rbx)
+  jump   +0x241: ja +0x655  (forward, after cmp %rdx,%rcx)
+  jump   +0x24a: ja +0x655  (forward, after cmp %rbx,%rdx)
+  jump   +0x268: jne +0x682  (forward, after cmp $0x8,%rdx)
+  call   +0x272: call <rattle_copy>
+  call   +0x296: call <core::panicking::failed_operator_at>
+  call   +0x2bd: call <std::rt::assertion_failed>
+  call   +0x2dd: call <core::panicking::failed_operator_at>
+  call   +0x2fd: call <core::panicking::failed_operator_at>
+  call   +0x31d: call <core::panicking::failed_operator_at>
+  call   +0x33d: call <core::panicking::failed_operator_at>
+  call   +0x35d: call <core::panicking::failed_operator_at>
+  call   +0x38a: call <core::panicking::abort>
+  call   +0x3b7: call <core::panicking::abort>
+  call   +0x3d7: call <core::panicking::failed_operator_at>
+  call   +0x3f7: call <core::panicking::failed_operator_at>
+  call   +0x417: call <core::panicking::failed_operator_at>
+  call   +0x437: call <core::panicking::failed_operator_at>
+  call   +0x457: call <core::panicking::failed_operator_at>
+  call   +0x484: call <core::panicking::abort>
+  call   +0x4b1: call <core::panicking::abort>
+  call   +0x4d1: call <core::panicking::failed_operator_at>
+  call   +0x4f1: call <core::panicking::failed_operator_at>
+  call   +0x511: call <core::panicking::failed_operator_at>
+  call   +0x531: call <core::panicking::failed_operator_at>
+  call   +0x551: call <core::panicking::failed_operator_at>
+  call   +0x57e: call <core::panicking::abort>
+  call   +0x5ab: call <core::panicking::abort>
+  call   +0x5cb: call <core::panicking::failed_operator_at>
+  call   +0x5eb: call <core::panicking::failed_operator_at>
+  call   +0x60b: call <core::panicking::failed_operator_at>
+  call   +0x62b: call <core::panicking::failed_operator_at>
+  call   +0x64b: call <core::panicking::failed_operator_at>
+  call   +0x678: call <core::panicking::abort>
+  call   +0x6a5: call <core::panicking::abort>
+  -- 34 jumps, 34 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::p256_ecdh::multiply  (1806 bytes, 302 instructions)
+  jump   +0x00e: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x020: call <kera_ecc::p256_ecdh::scalar>
+  jump   +0x02b: jne +0x43  (forward, after test %r10b,%r10b)
+  call   +0x0a2: call <kera_ecc::montgomery::impl-Modulus-L::new>
+  call   +0x0ff: call <kera_ecc::montgomery::impl-Modulus-L::mul>
+  call   +0x181: call <kera_ecc::montgomery::impl-Modulus-L::mul>
+  call   +0x1b2: call <kera_ecc::montgomery::from_be_slice>
+  call   +0x1ec: call <kera_ecc::montgomery::impl-Modulus-L::mul>
+  call   +0x20e: call <kera_ecc::montgomery::from_be_slice>
+  call   +0x248: call <kera_ecc::montgomery::impl-Modulus-L::mul>
+  call   +0x308: call <kera_ecc::p256_ecdh::ladder>
+  call   +0x377: call <kera_wipe::wipe_u64>
+  call   +0x38c: call <kera_ecc::p256_ecdh::invert>
+  call   +0x409: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0x485: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0x502: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0x57e: call <kera_ecc::p256_ecdh::montgomery_mul>
+  jump   +0x5d2: jne +0x5e7  (forward, after test %rcx,%rcx)
+  call   +0x5ef: call <kera_ecc::montgomery::to_be_bytes>
+  call   +0x60f: call <kera_ecc::montgomery::to_be_bytes>
+  -- 3 jumps, 17 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::p256_ecdh::scalar  (206 bytes, 47 instructions)
+  jump   +0x007: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x012: call <kera_ecc::montgomery::from_be_slice>
+  call   +0x075: call <kera_ecc::p256_ecdh::subtract_limbs>
+  jump   +0x0a8: je +0xb4  (forward, after cmp $0x1,%rdx)
+  -- 2 jumps, 2 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::p256_ecdh::subtract_limbs  (174 bytes, 53 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::p256_ecdh::ladder  (660 bytes, 127 instructions)
+  jump   +0x010: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x0dc: jae +0x21e  (forward, after cmp %rbx,%r13)
+  jump   +0x0f1: jae +0x279  (forward, after cmp $0x4,%rcx)
+  index  +0x0fc: mov (%rax,%rcx,8),%rcx
+  call   +0x11f: call <kera_ecc::p256_ecdh::conditional_swap>
+  call   +0x139: call <kera_ecc::p256_ecdh::point_add>
+  call   +0x1b0: call <kera_ecc::p256_ecdh::point_add>
+  call   +0x210: call <kera_ecc::p256_ecdh::conditional_swap>
+  jump   +0x218: jb +0xe2  (back, after cmp %rbx,%r13)
+  call   +0x28a: call <core::slice::out_of_bounds>
+  -- 4 jumps, 5 calls, 1 indexed accesses, 0 divisions
+== kera_ecc::p256_ecdh::conditional_swap  (427 bytes, 121 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::p256_ecdh::point_add  (8650 bytes, 1267 instructions)
+  jump   +0x00e: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x06c: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0x0d5: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0x13e: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0x1a5: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x1e2: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x22b: call <kera_ecc::p256_ecdh::select>
+  call   +0x292: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x2cf: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x318: call <kera_ecc::p256_ecdh::select>
+  call   +0x395: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0x3ff: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x43c: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x485: call <kera_ecc::p256_ecdh::select>
+  call   +0x4bd: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x534: call <kera_ecc::p256_ecdh::select>
+  call   +0x56c: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x5d4: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x611: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x65a: call <kera_ecc::p256_ecdh::select>
+  call   +0x6c2: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x6ff: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x748: call <kera_ecc::p256_ecdh::select>
+  call   +0x7c5: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0x832: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x86f: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x8b8: call <kera_ecc::p256_ecdh::select>
+  call   +0x8f0: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x967: call <kera_ecc::p256_ecdh::select>
+  call   +0x99f: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0xa06: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0xa41: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0xa85: call <kera_ecc::p256_ecdh::select>
+  call   +0xaec: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0xb27: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0xb6b: call <kera_ecc::p256_ecdh::select>
+  call   +0xbe8: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0xc55: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0xc90: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0xcd4: call <kera_ecc::p256_ecdh::select>
+  call   +0xd0c: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0xd83: call <kera_ecc::p256_ecdh::select>
+  call   +0xdbb: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0xe34: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0xe6c: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0xee3: call <kera_ecc::p256_ecdh::select>
+  call   +0xf1b: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0xf8b: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0xfc6: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x100a: call <kera_ecc::p256_ecdh::select>
+  call   +0x107a: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x10b5: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x10f9: call <kera_ecc::p256_ecdh::select>
+  call   +0x112e: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x11a5: call <kera_ecc::p256_ecdh::select>
+  call   +0x11dd: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x124a: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x1285: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x12c9: call <kera_ecc::p256_ecdh::select>
+  call   +0x1339: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x1374: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x13b8: call <kera_ecc::p256_ecdh::select>
+  call   +0x1428: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x1463: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x14a7: call <kera_ecc::p256_ecdh::select>
+  call   +0x1520: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0x1558: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x15cf: call <kera_ecc::p256_ecdh::select>
+  call   +0x1607: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x163c: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x16b3: call <kera_ecc::p256_ecdh::select>
+  call   +0x16eb: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x175b: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x1796: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x17da: call <kera_ecc::p256_ecdh::select>
+  call   +0x184a: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x1885: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x18c9: call <kera_ecc::p256_ecdh::select>
+  call   +0x1933: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x196e: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x19b2: call <kera_ecc::p256_ecdh::select>
+  call   +0x1a1f: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x1a5a: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x1a9e: call <kera_ecc::p256_ecdh::select>
+  call   +0x1ad6: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x1b4d: call <kera_ecc::p256_ecdh::select>
+  call   +0x1b85: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x1c02: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0x1c7f: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0x1cb7: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x1d2e: call <kera_ecc::p256_ecdh::select>
+  call   +0x1d66: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x1dd3: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0x1e50: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0x1ec0: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x1efb: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x1f3f: call <kera_ecc::p256_ecdh::select>
+  call   +0x1fab: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0x2028: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0x2098: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x20d3: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x2117: call <kera_ecc::p256_ecdh::select>
+  -- 1 jumps, 101 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::p256_ecdh::montgomery_mul  (1482 bytes, 428 instructions)
+  jump   +0x010: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x57a: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x5b1: call <kera_ecc::p256_ecdh::select>
+  -- 1 jumps, 2 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::p256_ecdh::select  (103 bytes, 33 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::p256_ecdh::add_limbs  (196 bytes, 53 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::p256_ecdh::invert  (455 bytes, 94 instructions)
+  jump   +0x00b: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x04f: call <kera_ecc::p256_ecdh::subtract_limbs>
+  jump   +0x097: jae +0x18c  (forward, after cmp %rbx,%rbp)
+  call   +0x0e1: call <kera_ecc::p256_ecdh::montgomery_mul>
+  jump   +0x108: jae +0x1ac  (forward, after cmp $0x4,%rcx)
+  index  +0x10e: mov (%rsp,%rcx,8),%rcx
+  jump   +0x123: jne +0x94  (back, after cmp $0x1,%rcx)
+  call   +0x167: call <kera_ecc::p256_ecdh::montgomery_mul>
+  jump   +0x186: jb +0x9d  (back, after cmp %rbx,%rbp)
+  call   +0x1bd: call <core::slice::out_of_bounds>
+  -- 5 jumps, 4 calls, 1 indexed accesses, 0 divisions
+== kera_ecc::p256_sign::impl-P256PrivateKey::from_pkcs8_der  (79 bytes, 18 instructions)
+  jump   +0x007: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x011: call <kera_ecc::der::parse_pkcs8>
+  call   +0x045: call <kera_ecc::p256_sign::impl-P256PrivateKey::from_parts>
+  -- 1 jumps, 2 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::der::parse_pkcs8  (1069 bytes, 285 instructions)
+  jump   +0x00c: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x017: call <kera_ecc::der::element>
+  jump   +0x022: jne +0x3c  (forward, after test %rdi,%rdi)
+  jump   +0x03f: je +0x50  (forward, after test %rsi,%rsi)
+  call   +0x058: call <kera_ecc::der::element>
+  jump   +0x069: jne +0x83  (forward, after test %rdx,%rdx)
+  jump   +0x087: jne +0x9c  (forward, after cmp $0x1,%rcx)
+  jump   +0x08c: jbe +0x3a7  (forward, after test %rcx,%rcx)
+  jump   +0x09a: jbe +0xab  (forward, after cmp $0x1,%r8d)
+  jump   +0x0ae: jbe +0x3c5  (forward, after test %rcx,%rcx)
+  call   +0x0c0: call <kera_ecc::der::element>
+  jump   +0x0d8: jne +0xf2  (forward, after test %rbp,%rbp)
+  call   +0x0fd: call <kera_ecc::der::element>
+  jump   +0x111: jne +0x12b  (forward, after test %rdx,%rdx)
+  jump   +0x138: jb +0x3e3  (forward, after cmp %rdi,%rbx)
+  jump   +0x147: ja +0x403  (forward, after cmp %rbx,%rdx)
+  call   +0x176: call <core::lang::rust::impls::impl-LoosePartialEq-b-U-for-T::eq>
+  jump   +0x180: je +0x1ad  (forward, after test %dl,%dl)
+  call   +0x1a1: call <core::lang::rust::impls::impl-LoosePartialEq-b-U-for-T::eq>
+  jump   +0x1ab: jne +0x1bc  (forward, after test %dl,%dl)
+  call   +0x1cb: call <kera_ecc::der::element>
+  jump   +0x1de: jne +0x1f8  (forward, after cmpq $0x0,0x8(%rsp))
+  call   +0x200: call <kera_ecc::der::optional>
+  jump   +0x20b: jne +0x222  (forward, after test %rcx,%rcx)
+  call   +0x22a: call <kera_ecc::der::optional>
+  jump   +0x23a: jne +0x254  (forward, after test %rcx,%rcx)
+  jump   +0x257: jne +0x264  (forward, after test %rsi,%rsi)
+  jump   +0x25c: je +0x273  (forward, after test %rbx,%rbx)
+  jump   +0x262: je +0x273  (forward, after cmpl $0x1,(%rsp))
+  call   +0x27d: call <kera_ecc::der::parse_ec_private_key>
+  jump   +0x299: jne +0x2bb  (forward, after test %dl,%dl)
+  jump   +0x2da: je +0x37d  (forward, after test %rbx,%rbx)
+  call   +0x2e8: call <kera_ecc::der::bit_string_point>
+  jump   +0x2f6: je +0x304  (forward, after test %rdx,%rdx)
+  call   +0x319: call <kera_wipe::wipe>
+  jump   +0x333: je +0x369  (forward, after test %rdx,%rdx)
+  call   +0x33f: call <core::lang::rust::impls::impl-LoosePartialEq-b-U-for-T::eq>
+  jump   +0x349: jne +0x369  (forward, after test %dl,%dl)
+  call   +0x355: call <kera_wipe::wipe>
+  call   +0x3bb: call <core::slice::out_of_bounds>
+  call   +0x3d9: call <core::slice::out_of_bounds>
+  call   +0x3f9: call <core::panicking::failed_operator_at>
+  call   +0x423: call <core::panicking::abort>
+  -- 25 jumps, 18 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::der::element  (861 bytes, 183 instructions)
+  jump   +0x00b: jb +0x1d  (forward, after cmp $0x2,%rsi)
+  jump   +0x010: jbe +0x147  (forward, after test %rsi,%rsi)
+  jump   +0x01b: je +0x26  (forward, after cmp %ecx,%edx)
+  jump   +0x02a: jbe +0x16e  (forward, after cmp $0x1,%rsi)
+  jump   +0x037: ja +0x54  (forward, after cmp $0x7f,%ecx)
+  jump   +0x041: jb +0x195  (forward, after cmp $0x2,%rsi)
+  jump   +0x060: jne +0xa5  (forward, after cmp $0x81,%r9d)
+  jump   +0x066: jb +0xa5  (forward, after cmp $0x3,%rsi)
+  jump   +0x06c: jbe +0x1cb  (forward, after cmp $0x2,%rsi)
+  jump   +0x07e: jb +0xa5  (forward, after cmp $0x80,%r9d)
+  jump   +0x084: jbe +0x1f2  (forward, after cmp $0x2,%rsi)
+  jump   +0x092: jb +0x219  (forward, after cmp $0x3,%rsi)
+  jump   +0x0b1: jne +0x109  (forward, after cmp $0x82,%r9d)
+  jump   +0x0b7: jb +0x109  (forward, after cmp $0x4,%rsi)
+  jump   +0x0bd: jbe +0x24f  (forward, after cmp $0x2,%rsi)
+  jump   +0x0cb: je +0x109  (forward, after test %r9d,%r9d)
+  jump   +0x0d1: jbe +0x276  (forward, after cmp $0x2,%rsi)
+  jump   +0x0e4: jbe +0x29d  (forward, after cmp $0x3,%rsi)
+  jump   +0x0f9: jb +0x2c4  (forward, after cmp $0x4,%rsi)
+  jump   +0x115: jbe +0x120  (forward, after cmp %r8,%rdx)
+  jump   +0x123: ja +0x2f7  (forward, after cmp %r8,%rdx)
+  jump   +0x12c: ja +0x32a  (forward, after cmp %r8,%rdx)
+  jump   +0x15e: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x164: call <core::slice::out_of_bounds>
+  jump   +0x185: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x18b: call <core::slice::out_of_bounds>
+  jump   +0x1bb: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x1c1: call <core::panicking::abort>
+  jump   +0x1e2: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x1e8: call <core::slice::out_of_bounds>
+  jump   +0x209: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x20f: call <core::slice::out_of_bounds>
+  jump   +0x23f: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x245: call <core::panicking::abort>
+  jump   +0x266: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x26c: call <core::slice::out_of_bounds>
+  jump   +0x28d: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x293: call <core::slice::out_of_bounds>
+  jump   +0x2b4: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x2ba: call <core::slice::out_of_bounds>
+  jump   +0x2e7: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x2ed: call <core::panicking::abort>
+  jump   +0x31a: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x320: call <core::panicking::abort>
+  jump   +0x34d: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x353: call <core::panicking::abort>
+  -- 34 jumps, 12 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::der::optional  (115 bytes, 37 instructions)
+  jump   +0x007: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x010: je +0x69  (forward, after test %rsi,%rsi)
+  jump   +0x015: je +0x69  (forward, after test %rdi,%rdi)
+  jump   +0x021: jne +0x69  (forward, after cmp %r8d,%ecx)
+  call   +0x02f: call <kera_ecc::der::element>
+  jump   +0x04c: jne +0x58  (forward, after test %rdx,%rdx)
+  -- 5 jumps, 1 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::der::parse_ec_private_key  (835 bytes, 258 instructions)
+  jump   +0x00c: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x01b: call <kera_ecc::der::element>
+  jump   +0x026: jne +0x40  (forward, after test %rdi,%rdi)
+  jump   +0x043: je +0x54  (forward, after test %rsi,%rsi)
+  call   +0x05c: call <kera_ecc::der::element>
+  jump   +0x06d: jne +0x87  (forward, after test %rdx,%rdx)
+  jump   +0x08b: jne +0x9e  (forward, after cmp $0x1,%rcx)
+  jump   +0x090: jbe +0x2f8  (forward, after test %rcx,%rcx)
+  jump   +0x09c: je +0xad  (forward, after cmp $0x1,%edx)
+  call   +0x0b2: call <kera_ecc::der::element>
+  jump   +0x0c0: jne +0xda  (forward, after test %r13,%r13)
+  call   +0x0e2: call <kera_ecc::der::optional>
+  jump   +0x0f2: jne +0x10c  (forward, after test %rcx,%rcx)
+  call   +0x114: call <kera_ecc::der::optional>
+  jump   +0x11f: jne +0x139  (forward, after test %rcx,%rcx)
+  jump   +0x13c: je +0x14d  (forward, after test %rsi,%rsi)
+  jump   +0x150: je +0x20e  (forward, after test %rbx,%rbx)
+  call   +0x17c: call <kera_ecc::der::element>
+  jump   +0x194: jne +0x1ab  (forward, after test %r10,%r10)
+  jump   +0x1ae: je +0x1bf  (forward, after test %rsi,%rsi)
+  call   +0x1e8: call <core::lang::rust::impls::impl-LoosePartialEq-b-U-for-T::eq>
+  jump   +0x1fd: jne +0x224  (forward, after test %r10b,%r10b)
+  jump   +0x213: je +0x224  (forward, after cmpb $0x0,(%rsp))
+  jump   +0x228: je +0x239  (forward, after cmp $0x20,%r12)
+  jump   +0x23c: je +0x2ac  (forward, after test %rdi,%rdi)
+  call   +0x246: call <kera_ecc::der::element>
+  jump   +0x251: jne +0x26b  (forward, after test %rdi,%rdi)
+  jump   +0x26e: je +0x27f  (forward, after test %rsi,%rsi)
+  call   +0x282: call <kera_ecc::der::bit_string_point>
+  jump   +0x28d: jne +0x2a7  (forward, after test %r8,%r8)
+  jump   +0x2bb: jne +0x316  (forward, after cmp $0x20,%r12)
+  jump   +0x2c0: jbe +0x2ec  (forward, after test %r12,%r12)
+  call   +0x30c: call <core::slice::out_of_bounds>
+  call   +0x339: call <core::panicking::abort>
+  -- 23 jumps, 11 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::der::bit_string_point  (154 bytes, 43 instructions)
+  jump   +0x007: jne +0xd  (forward, after test %rsi,%rsi)
+  jump   +0x037: jne +0x48  (forward, after cmp %r9d,%r8d)
+  jump   +0x03c: je +0x51  (forward, after test %rcx,%rcx)
+  jump   +0x046: je +0x51  (forward, after cmp %edx,%ecx)
+  jump   +0x055: jb +0x67  (forward, after cmp $0x1,%rsi)
+  jump   +0x08d: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x093: call <core::panicking::abort>
+  -- 6 jumps, 1 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::p256_sign::impl-P256PrivateKey::from_parts  (1367 bytes, 299 instructions)
+  jump   +0x00b: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x031: jne +0x5f  (forward, after test %cl,%cl)
+  jump   +0x065: jne +0x77  (forward, after test %cl,%cl)
+  call   +0x094: call <kera_ecc::p256_sign::impl-P256PrivateKey::from_bytes>
+  jump   +0x0a3: jne +0x10a  (forward, after test %ecx,%ecx)
+  call   +0x128: call <kera_wipe::wipe>
+  jump   +0x1cc: je +0x312  (forward, after test %rcx,%rcx)
+  call   +0x1fa: call <kera_ecc::p256::impl-P256PublicKey::to_sec1>
+  call   +0x22b: call <core::lang::rust::impls::impl-LoosePartialEq-b-U-for-T::eq>
+  call   +0x249: call <alloc::vec::buffer::deallocate_in>
+  jump   +0x256: jne +0x312  (forward, after test %r10b,%r10b)
+  call   +0x269: call <kera_wipe::wipe>
+  call   +0x278: call <kera_wipe::wipe>
+  call   +0x494: call <kera_wipe::wipe>
+  -- 6 jumps, 8 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::p256_sign::impl-P256PrivateKey::from_sec1_der  (84 bytes, 19 instructions)
+  jump   +0x007: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x016: call <kera_ecc::der::parse_ec_private_key>
+  call   +0x04a: call <kera_ecc::p256_sign::impl-P256PrivateKey::from_parts>
+  -- 1 jumps, 2 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::p256_sign::impl-P256PrivateKey::sign_sha256  (157 bytes, 40 instructions)
+  jump   +0x009: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x01c: call <kera_sha::sha256>
+  call   +0x04a: call <kera_ecc::p256_sign::sign>
+  -- 1 jumps, 2 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::p256_sign::sign  (3102 bytes, 459 instructions)
+  jump   +0x010: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x025: call <kera_ecc::montgomery::from_be_slice>
+  call   +0x09f: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x0df: call <kera_ecc::p256_ecdh::select>
+  call   +0x100: call <kera_ecc::montgomery::to_be_bytes>
+  call   +0x13b: call <kera_ecc::p256_sign::impl-Nonces::new>
+  call   +0x18e: call <kera_ecc::montgomery::from_be_slice>
+  call   +0x262: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0x333: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0x360: call <kera_ecc::p256_sign::impl-Nonces::next>
+  call   +0x3cd: call <kera_ecc::montgomery::write_be>
+  call   +0x422: call <kera_ecc::p256_ecdh::multiply_base>
+  call   +0x476: call <kera_wipe::wipe>
+  jump   +0x47e: jne +0xc07  (forward, after test %r13b,%r13b)
+  call   +0x505: call <kera_ecc::montgomery::from_be_slice>
+  call   +0x57f: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x5bf: call <kera_ecc::p256_ecdh::select>
+  call   +0x693: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0x6c3: call <kera_ecc::p256_sign::invert_n>
+  call   +0x797: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0x823: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0x89d: call <kera_ecc::p256_ecdh::add_limbs>
+  call   +0x8d8: call <kera_ecc::p256_ecdh::subtract_limbs>
+  call   +0x91c: call <kera_ecc::p256_ecdh::select>
+  call   +0x9a8: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0xa64: call <kera_ecc::p256_ecdh::montgomery_mul>
+  call   +0xa99: call <kera_wipe::wipe_u64>
+  call   +0xaab: call <kera_wipe::wipe_u64>
+  call   +0xabd: call <kera_wipe::wipe_u64>
+  call   +0xacf: call <kera_wipe::wipe_u64>
+  jump   +0xadf: jne +0xb0d  (forward, after test %rdi,%rdi)
+  jump   +0xaec: jne +0xb0d  (forward, after test %rdi,%rdi)
+  jump   +0xaf9: jne +0xb0d  (forward, after test %rdi,%rdi)
+  jump   +0xb06: jne +0xb0d  (forward, after test %rdi,%rdi)
+  jump   +0xb18: jne +0xb46  (forward, after test %rdi,%rdi)
+  jump   +0xb25: jne +0xb46  (forward, after test %rdi,%rdi)
+  jump   +0xb32: jne +0xb46  (forward, after test %rdi,%rdi)
+  jump   +0xb3f: jne +0xb46  (forward, after test %rdi,%rdi)
+  call   +0xb53: call <kera_wipe::wipe_u64>
+  call   +0xb65: call <kera_wipe::wipe_u64>
+  call   +0xb72: call <kera_ecc::montgomery::to_be_bytes>
+  call   +0xb93: call <kera_ecc::montgomery::to_be_bytes>
+  call   +0xbae: call <kera_wipe::wipe>
+  call   +0xbbd: call <kera_wipe::wipe>
+  call   +0xc14: call <kera_wipe::wipe_u64>
+  -- 10 jumps, 35 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::p256_sign::impl-Nonces::new  (564 bytes, 99 instructions)
+  jump   +0x00b: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x0e7: call <kera_ecc::p256_sign::hmac>
+  call   +0x125: call <kera_ecc::p256_sign::hmac>
+  call   +0x1a6: call <kera_ecc::p256_sign::hmac>
+  call   +0x1e4: call <kera_ecc::p256_sign::hmac>
+  -- 1 jumps, 4 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::p256_sign::hmac  (434 bytes, 80 instructions)
+  jump   +0x00e: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x027: call <kera_sha::hmac::impl-HmacSha256::new>
+  jump   +0x0ce: jae +0xfc  (forward, after cmp %r12,%rcx)
+  index  +0x0d8: mov 0x8(%rbp,%rcx,8),%rdx
+  index  +0x0dd: mov 0x0(%rbp,%rcx,8),%rcx
+  call   +0x0ef: call <kera_sha::blocks::impl-Blocks::update>
+  jump   +0x0fa: jb +0xd0  (back, after cmp %r12,%rcx)
+  call   +0x19b: call <kera_sha::hmac::impl-HmacSha256::finish>
+  -- 3 jumps, 3 calls, 2 indexed accesses, 0 divisions
+== kera_sha::hmac::impl-HmacSha256::new  (1027 bytes, 150 instructions)
+  jump   +0x00b: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x061: jbe +0xac  (forward, after cmp $0x40,%rsi)
+  call   +0x06d: call <kera_sha::sha256>
+  jump   +0x0af: jbe +0xc1  (forward, after test %rsi,%rsi)
+  call   +0x0bc: call <rattle_copy>
+  jump   +0x17e: jae +0x1aa  (forward, after cmp $0x40,%rdx)
+  index  +0x184: movzbl 0x20(%rsp,%rdx,1),%edi
+  index  +0x18c: mov %dil,0x60(%rsp,%rdx,1)
+  index  +0x191: movzbl 0x20(%rsp,%rdx,1),%edi
+  index  +0x199: mov %dil,0xa0(%rsp,%rdx,1)
+  jump   +0x1a8: jb +0x180  (back, after cmp $0x40,%rdx)
+  call   +0x1b2: call <kera_sha::sha256::impl-Sha256::new>
+  call   +0x241: call <kera_sha::blocks::impl-Blocks::update>
+  call   +0x250: call <kera_wipe::wipe>
+  call   +0x25f: call <kera_wipe::wipe>
+  -- 5 jumps, 6 calls, 4 indexed accesses, 0 divisions
+== kera_sha::sha256::impl-Sha256::new  (174 bytes, 40 instructions)
+  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
+== kera_sha::hmac::impl-HmacSha256::finish  (1020 bytes, 171 instructions)
+  jump   +0x00a: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x1e9: call <kera_sha::sha256::impl-Sha256::finish>
+  call   +0x2fa: call <kera_sha::blocks::impl-Blocks::update>
+  call   +0x31c: call <kera_sha::blocks::impl-Blocks::update>
+  call   +0x399: call <kera_sha::sha256::impl-Sha256::finish>
+  call   +0x3bb: call <kera_wipe::wipe>
+  call   +0x3ca: call <kera_wipe::wipe_u32>
+  call   +0x3dc: call <kera_wipe::wipe>
+  -- 1 jumps, 7 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::p256_sign::impl-Nonces::next  (398 bytes, 88 instructions)
+  jump   +0x008: jl <_overflow>  (out, after cmp %r15,%rsp)
+  jump   +0x016: je +0x9d  (forward, after test %ecx,%ecx)
+  call   +0x04f: call <kera_ecc::p256_sign::hmac>
+  call   +0x085: call <kera_ecc::p256_sign::hmac>
+  call   +0x0be: call <kera_ecc::p256_sign::hmac>
+  call   +0x0df: call <kera_ecc::montgomery::from_be_slice>
+  call   +0x139: call <kera_ecc::p256_ecdh::subtract_limbs>
+  jump   +0x16c: jne +0x11  (back, after cmp $0x1,%rdi)
+  -- 3 jumps, 5 calls, 0 indexed accesses, 0 divisions
+== kera_ecc::p256_sign::invert_n  (621 bytes, 109 instructions)
+  jump   +0x00e: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x0c6: call <kera_ecc::p256_ecdh::montgomery_mul>
+  jump   +0x0eb: jae +0x230  (forward, after cmp %rbx,%rbp)
+  call   +0x142: call <kera_ecc::p256_ecdh::montgomery_mul>
+  jump   +0x19e: jae +0x252  (forward, after cmp $0x4,%rcx)
+  index  +0x1a4: mov 0x20(%rsp,%rcx,8),%rcx
+  jump   +0x1ba: jne +0xe8  (back, after cmp $0x1,%rcx)
+  call   +0x20c: call <kera_ecc::p256_ecdh::montgomery_mul>
+  jump   +0x22a: jb +0xf1  (back, after cmp %rbx,%rbp)
+  call   +0x263: call <core::slice::out_of_bounds>
+  -- 5 jumps, 4 calls, 1 indexed accesses, 0 divisions
+== kera_ecc::p256_sign::impl-fmt-Debug-for-P256PrivateKey::fmt  (145 bytes, 38 instructions)
+  jump   +0x008: jl <_overflow>  (out, after cmp %r15,%rsp)
+  call   +0x023: call <std::fmt::builders::impl-Formatter-b::debug_struct>
+  call   +0x047: call <std::fmt::builders::impl-DebugStruct::field>
+  jump   +0x055: jne +0x84  (forward, after test %ecx,%ecx)
+  jump   +0x060: je +0x70  (forward, after test %ecx,%ecx)
+  call   +0x07f: call <std::fmt::builders::impl-Entries-a-b::push_str>
+  -- 3 jumps, 3 calls, 0 indexed accesses, 0 divisions
 == kera_ecc::x25519::x25519_public_key  (72 bytes, 14 instructions)
   jump   +0x007: jl <_overflow>  (out, after cmp %r15,%rsp)
   call   +0x038: call <kera_ecc::x25519::x25519>
@@ -1855,183 +2764,108 @@
   jump   +0x058: jb +0x46  (back, after cmp %rsi,%r8)
   jump   +0x05c: jne +0x68  (forward, after test %edx,%edx)
   -- 4 jumps, 1 calls, 1 indexed accesses, 0 divisions
-== kera_ecc::p256_ecdh::p256_public_key  (918 bytes, 184 instructions)
-  jump   +0x010: jl <_overflow>  (out, after cmp %r15,%rsp)
-  call   +0x06d: call <kera_ecc::montgomery::to_be_bytes>
-  call   +0x0e5: call <kera_ecc::montgomery::to_be_bytes>
-  call   +0x129: call <kera_ecc::p256_ecdh::multiply>
-  jump   +0x138: jne +0x1a3  (forward, after test %ecx,%ecx)
-  call   +0x1cb: call <rattle_fill>
-  -- 2 jumps, 4 calls, 0 indexed accesses, 0 divisions
-== kera_ecc::p256_ecdh::multiply  (1530 bytes, 270 instructions)
-  jump   +0x00e: jl <_overflow>  (out, after cmp %r15,%rsp)
-  call   +0x020: call <kera_ecc::p256_ecdh::scalar>
-  jump   +0x02b: jne +0x43  (forward, after test %r10b,%r10b)
-  call   +0x0a2: call <kera_ecc::montgomery::impl-Modulus-L::new>
-  call   +0x0ff: call <kera_ecc::montgomery::impl-Modulus-L::mul>
-  call   +0x181: call <kera_ecc::montgomery::impl-Modulus-L::mul>
-  call   +0x1b2: call <kera_ecc::montgomery::from_be_slice>
-  call   +0x1ec: call <kera_ecc::montgomery::impl-Modulus-L::mul>
-  call   +0x20e: call <kera_ecc::montgomery::from_be_slice>
-  call   +0x248: call <kera_ecc::montgomery::impl-Modulus-L::mul>
-  call   +0x308: call <kera_ecc::p256_ecdh::ladder>
-  call   +0x377: call <kera_wipe::wipe_u64>
-  call   +0x38c: call <kera_ecc::p256_ecdh::invert>
-  call   +0x3c4: call <kera_ecc::p256_ecdh::mul>
-  call   +0x3fb: call <kera_ecc::p256_ecdh::mul>
-  call   +0x433: call <kera_ecc::p256_ecdh::mul>
-  call   +0x46a: call <kera_ecc::p256_ecdh::mul>
-  jump   +0x4be: jne +0x4d3  (forward, after test %rcx,%rcx)
-  call   +0x4db: call <kera_ecc::montgomery::to_be_bytes>
-  call   +0x4fb: call <kera_ecc::montgomery::to_be_bytes>
-  -- 3 jumps, 17 calls, 0 indexed accesses, 0 divisions
-== kera_ecc::p256_ecdh::scalar  (206 bytes, 47 instructions)
-  jump   +0x007: jl <_overflow>  (out, after cmp %r15,%rsp)
-  call   +0x012: call <kera_ecc::montgomery::from_be_slice>
-  call   +0x075: call <kera_ecc::p256_ecdh::subtract_limbs>
-  jump   +0x0a8: je +0xb4  (forward, after cmp $0x1,%rdx)
-  -- 2 jumps, 2 calls, 0 indexed accesses, 0 divisions
-== kera_ecc::p256_ecdh::subtract_limbs  (174 bytes, 53 instructions)
-  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
-== kera_ecc::p256_ecdh::ladder  (660 bytes, 127 instructions)
-  jump   +0x010: jl <_overflow>  (out, after cmp %r15,%rsp)
-  jump   +0x0dc: jae +0x21e  (forward, after cmp %rbx,%r13)
-  jump   +0x0f1: jae +0x279  (forward, after cmp $0x4,%rcx)
-  index  +0x0fc: mov (%rax,%rcx,8),%rcx
-  call   +0x11f: call <kera_ecc::p256_ecdh::conditional_swap>
-  call   +0x139: call <kera_ecc::p256_ecdh::point_add>
-  call   +0x1b0: call <kera_ecc::p256_ecdh::point_add>
-  call   +0x210: call <kera_ecc::p256_ecdh::conditional_swap>
-  jump   +0x218: jb +0xe2  (back, after cmp %rbx,%r13)
-  call   +0x28a: call <core::slice::out_of_bounds>
-  -- 4 jumps, 5 calls, 1 indexed accesses, 0 divisions
-== kera_ecc::p256_ecdh::conditional_swap  (427 bytes, 121 instructions)
-  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
-== kera_ecc::p256_ecdh::point_add  (7684 bytes, 1155 instructions)
-  jump   +0x00e: jl <_overflow>  (out, after cmp %r15,%rsp)
-  call   +0x027: call <kera_ecc::p256_ecdh::mul>
-  call   +0x04b: call <kera_ecc::p256_ecdh::mul>
-  call   +0x06f: call <kera_ecc::p256_ecdh::mul>
-  call   +0x09e: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x113: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x15c: call <kera_ecc::p256_ecdh::select>
-  call   +0x18b: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x200: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x249: call <kera_ecc::p256_ecdh::select>
-  call   +0x281: call <kera_ecc::p256_ecdh::mul>
-  call   +0x2b3: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x328: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x371: call <kera_ecc::p256_ecdh::select>
-  call   +0x3a9: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x420: call <kera_ecc::p256_ecdh::select>
-  call   +0x458: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x488: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x4fd: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x546: call <kera_ecc::p256_ecdh::select>
-  call   +0x576: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x5eb: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x634: call <kera_ecc::p256_ecdh::select>
-  call   +0x66c: call <kera_ecc::p256_ecdh::mul>
-  call   +0x6a1: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x716: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x75f: call <kera_ecc::p256_ecdh::select>
-  call   +0x797: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x80e: call <kera_ecc::p256_ecdh::select>
-  call   +0x846: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x875: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x8e8: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x92c: call <kera_ecc::p256_ecdh::select>
-  call   +0x95b: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x9ce: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0xa12: call <kera_ecc::p256_ecdh::select>
-  call   +0xa4a: call <kera_ecc::p256_ecdh::mul>
-  call   +0xa7f: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0xaf2: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0xb36: call <kera_ecc::p256_ecdh::select>
-  call   +0xb6e: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0xbe5: call <kera_ecc::p256_ecdh::select>
-  call   +0xc1d: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0xc51: call <kera_ecc::p256_ecdh::mul>
-  call   +0xc89: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0xd00: call <kera_ecc::p256_ecdh::select>
-  call   +0xd38: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0xd70: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0xde3: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0xe27: call <kera_ecc::p256_ecdh::select>
-  call   +0xe5f: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0xed2: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0xf16: call <kera_ecc::p256_ecdh::select>
-  call   +0xf4b: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0xfc2: call <kera_ecc::p256_ecdh::select>
-  call   +0xffa: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x102f: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x10a2: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x10e6: call <kera_ecc::p256_ecdh::select>
-  call   +0x111e: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x1191: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x11d5: call <kera_ecc::p256_ecdh::select>
-  call   +0x120d: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x1280: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x12c4: call <kera_ecc::p256_ecdh::select>
-  call   +0x12f8: call <kera_ecc::p256_ecdh::mul>
-  call   +0x1330: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x13a7: call <kera_ecc::p256_ecdh::select>
-  call   +0x13df: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x1414: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x148b: call <kera_ecc::p256_ecdh::select>
-  call   +0x14c3: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x14fb: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x156e: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x15b2: call <kera_ecc::p256_ecdh::select>
-  call   +0x15ea: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x165d: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x16a1: call <kera_ecc::p256_ecdh::select>
-  call   +0x16d3: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x1746: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x178a: call <kera_ecc::p256_ecdh::select>
-  call   +0x17bf: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x1832: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x1876: call <kera_ecc::p256_ecdh::select>
-  call   +0x18ae: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x1925: call <kera_ecc::p256_ecdh::select>
-  call   +0x195d: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x1995: call <kera_ecc::p256_ecdh::mul>
-  call   +0x19cd: call <kera_ecc::p256_ecdh::mul>
-  call   +0x1a05: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x1a7c: call <kera_ecc::p256_ecdh::select>
-  call   +0x1ab4: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x1adc: call <kera_ecc::p256_ecdh::mul>
-  call   +0x1b14: call <kera_ecc::p256_ecdh::mul>
-  call   +0x1b4c: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x1bbf: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x1c03: call <kera_ecc::p256_ecdh::select>
-  call   +0x1c2a: call <kera_ecc::p256_ecdh::mul>
-  call   +0x1c62: call <kera_ecc::p256_ecdh::mul>
-  call   +0x1c9a: call <kera_ecc::p256_ecdh::add_limbs>
-  call   +0x1d0d: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x1d51: call <kera_ecc::p256_ecdh::select>
-  -- 1 jumps, 101 calls, 0 indexed accesses, 0 divisions
-== kera_ecc::p256_ecdh::mul  (1421 bytes, 398 instructions)
-  jump   +0x00d: jl <_overflow>  (out, after cmp %r15,%rsp)
-  call   +0x541: call <kera_ecc::p256_ecdh::subtract_limbs>
-  call   +0x577: call <kera_ecc::p256_ecdh::select>
-  -- 1 jumps, 2 calls, 0 indexed accesses, 0 divisions
-== kera_ecc::p256_ecdh::select  (103 bytes, 33 instructions)
-  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
-== kera_ecc::p256_ecdh::add_limbs  (196 bytes, 53 instructions)
-  -- 0 jumps, 0 calls, 0 indexed accesses, 0 divisions
-== kera_ecc::p256_ecdh::invert  (332 bytes, 78 instructions)
+== kera_ecc::montgomery::write_be  (2507 bytes, 474 instructions)
   jump   +0x00b: jl <_overflow>  (out, after cmp %r15,%rsp)
-  call   +0x04f: call <kera_ecc::p256_ecdh::subtract_limbs>
-  jump   +0x097: jae +0x114  (forward, after cmp %rbx,%rbp)
-  call   +0x0ab: call <kera_ecc::p256_ecdh::mul>
-  jump   +0x0d2: jae +0x134  (forward, after cmp $0x4,%rcx)
-  index  +0x0d4: mov (%rsp,%rcx,8),%rcx
-  jump   +0x0e9: jne +0x94  (back, after cmp $0x1,%rcx)
-  call   +0x0f3: call <kera_ecc::p256_ecdh::mul>
-  jump   +0x112: jb +0x9d  (back, after cmp %rbx,%rbp)
-  call   +0x145: call <core::slice::out_of_bounds>
-  -- 5 jumps, 4 calls, 1 indexed accesses, 0 divisions
+  jump   +0x02e: jne +0x3a8  (forward, after test %rcx,%rcx)
+  jump   +0x038: jne +0x3c8  (forward, after cmp $0x30,%rbx)
+  jump   +0x04f: jne +0x3ef  (forward, after test %rcx,%rcx)
+  jump   +0x058: jb +0x40f  (forward, after test %rbx,%rbx)
+  jump   +0x062: jb +0x42f  (forward, after cmp $0x8,%rbx)
+  jump   +0x07a: jne +0x44f  (forward, after test %rdx,%rdx)
+  jump   +0x083: jb +0x46f  (forward, after test %rbx,%rbx)
+  jump   +0x08c: ja +0x48f  (forward, after cmp %rbx,%rcx)
+  jump   +0x0ac: jne +0x4bc  (forward, after cmp $0x8,%rdx)
+  call   +0x0b6: call <rattle_copy>
+  jump   +0x0cf: jne +0x4e9  (forward, after test %rcx,%rcx)
+  jump   +0x0d9: jb +0x509  (forward, after cmp $0x8,%rbx)
+  jump   +0x0e7: jb +0x529  (forward, after cmp $0x8,%rcx)
+  jump   +0x102: jne +0x549  (forward, after test %rdx,%rdx)
+  jump   +0x10c: jb +0x569  (forward, after cmp $0x8,%rbx)
+  jump   +0x119: ja +0x589  (forward, after cmp %rdx,%rcx)
+  jump   +0x122: ja +0x589  (forward, after cmp %rbx,%rdx)
+  jump   +0x140: jne +0x5b6  (forward, after cmp $0x8,%rdx)
+  call   +0x14a: call <rattle_copy>
+  jump   +0x163: jne +0x5e3  (forward, after test %rcx,%rcx)
+  jump   +0x16d: jb +0x603  (forward, after cmp $0x10,%rbx)
+  jump   +0x17b: jb +0x623  (forward, after cmp $0x8,%rcx)
+  jump   +0x196: jne +0x643  (forward, after test %rdx,%rdx)
+  jump   +0x1a0: jb +0x663  (forward, after cmp $0x10,%rbx)
+  jump   +0x1ad: ja +0x683  (forward, after cmp %rdx,%rcx)
+  jump   +0x1b6: ja +0x683  (forward, after cmp %rbx,%rdx)
+  jump   +0x1d4: jne +0x6b0  (forward, after cmp $0x8,%rdx)
+  call   +0x1de: call <rattle_copy>
+  jump   +0x1f7: jne +0x6dd  (forward, after test %rcx,%rcx)
+  jump   +0x201: jb +0x6fd  (forward, after cmp $0x18,%rbx)
+  jump   +0x20f: jb +0x71d  (forward, after cmp $0x8,%rcx)
+  jump   +0x22a: jne +0x73d  (forward, after test %rdx,%rdx)
+  jump   +0x234: jb +0x75d  (forward, after cmp $0x18,%rbx)
+  jump   +0x241: ja +0x77d  (forward, after cmp %rdx,%rcx)
+  jump   +0x24a: ja +0x77d  (forward, after cmp %rbx,%rdx)
+  jump   +0x268: jne +0x7aa  (forward, after cmp $0x8,%rdx)
+  call   +0x272: call <rattle_copy>
+  jump   +0x28b: jne +0x7d7  (forward, after test %rcx,%rcx)
+  jump   +0x295: jb +0x7f7  (forward, after cmp $0x20,%rbx)
+  jump   +0x2a3: jb +0x817  (forward, after cmp $0x8,%rcx)
+  jump   +0x2be: jne +0x837  (forward, after test %rdx,%rdx)
+  jump   +0x2c8: jb +0x857  (forward, after cmp $0x20,%rbx)
+  jump   +0x2d5: ja +0x877  (forward, after cmp %rdx,%rcx)
+  jump   +0x2de: ja +0x877  (forward, after cmp %rbx,%rdx)
+  jump   +0x2fc: jne +0x8a4  (forward, after cmp $0x8,%rdx)
+  call   +0x306: call <rattle_copy>
+  jump   +0x31f: jne +0x8d1  (forward, after test %rcx,%rcx)
+  jump   +0x329: jb +0x8f1  (forward, after cmp $0x28,%rbx)
+  jump   +0x337: jb +0x911  (forward, after cmp $0x8,%rcx)
+  jump   +0x352: jne +0x931  (forward, after test %rdx,%rdx)
+  jump   +0x35c: jb +0x951  (forward, after cmp $0x28,%rbx)
+  jump   +0x369: ja +0x971  (forward, after cmp %rdx,%rcx)
+  jump   +0x372: ja +0x971  (forward, after cmp %rbx,%rdx)
+  jump   +0x390: jne +0x99e  (forward, after cmp $0x8,%rdx)
+  call   +0x39a: call <rattle_copy>
+  call   +0x3be: call <core::panicking::failed_operator_at>
+  call   +0x3e5: call <std::rt::assertion_failed>
+  call   +0x405: call <core::panicking::failed_operator_at>
+  call   +0x425: call <core::panicking::failed_operator_at>
+  call   +0x445: call <core::panicking::failed_operator_at>
+  call   +0x465: call <core::panicking::failed_operator_at>
+  call   +0x485: call <core::panicking::failed_operator_at>
+  call   +0x4b2: call <core::panicking::abort>
+  call   +0x4df: call <core::panicking::abort>
+  call   +0x4ff: call <core::panicking::failed_operator_at>
+  call   +0x51f: call <core::panicking::failed_operator_at>
+  call   +0x53f: call <core::panicking::failed_operator_at>
+  call   +0x55f: call <core::panicking::failed_operator_at>
+  call   +0x57f: call <core::panicking::failed_operator_at>
+  call   +0x5ac: call <core::panicking::abort>
+  call   +0x5d9: call <core::panicking::abort>
+  call   +0x5f9: call <core::panicking::failed_operator_at>
+  call   +0x619: call <core::panicking::failed_operator_at>
+  call   +0x639: call <core::panicking::failed_operator_at>
+  call   +0x659: call <core::panicking::failed_operator_at>
+  call   +0x679: call <core::panicking::failed_operator_at>
+  call   +0x6a6: call <core::panicking::abort>
+  call   +0x6d3: call <core::panicking::abort>
+  call   +0x6f3: call <core::panicking::failed_operator_at>
+  call   +0x713: call <core::panicking::failed_operator_at>
+  call   +0x733: call <core::panicking::failed_operator_at>
+  call   +0x753: call <core::panicking::failed_operator_at>
+  call   +0x773: call <core::panicking::failed_operator_at>
+  call   +0x7a0: call <core::panicking::abort>
+  call   +0x7cd: call <core::panicking::abort>
+  call   +0x7ed: call <core::panicking::failed_operator_at>
+  call   +0x80d: call <core::panicking::failed_operator_at>
+  call   +0x82d: call <core::panicking::failed_operator_at>
+  call   +0x84d: call <core::panicking::failed_operator_at>
+  call   +0x86d: call <core::panicking::failed_operator_at>
+  call   +0x89a: call <core::panicking::abort>
+  call   +0x8c7: call <core::panicking::abort>
+  call   +0x8e7: call <core::panicking::failed_operator_at>
+  call   +0x907: call <core::panicking::failed_operator_at>
+  call   +0x927: call <core::panicking::failed_operator_at>
+  call   +0x947: call <core::panicking::failed_operator_at>
+  call   +0x967: call <core::panicking::failed_operator_at>
+  call   +0x994: call <core::panicking::abort>
+  call   +0x9c1: call <core::panicking::abort>
+  -- 50 jumps, 50 calls, 0 indexed accesses, 0 divisions
 
 == kera_tls::stream::connect  (401 bytes, 72 instructions)
   jump   +0x00c: jl <_overflow>  (out, after cmp %r15,%rax)

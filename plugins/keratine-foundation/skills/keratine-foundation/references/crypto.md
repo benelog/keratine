@@ -125,8 +125,7 @@ match cipher.open(&nonce, aad, &sealed) {                  // nonce, associated 
 
 ## kera-ecc
 
-X25519 and P-256 ECDH, and ECDSA signature verification on P-256 and P-384.
-It does not sign.
+X25519 and P-256 ECDH, ECDSA signature verification on P-256 and P-384, and ECDSA signing on P-256 with SHA-256.
 
 ```rust
 use kera_ecc::{x25519_public_key, x25519_shared_secret, EccError};
@@ -165,7 +164,26 @@ key.verify_sha384(message, der_signature)?;                // verify_prehashed a
   A raw `r || s` signature, as JWS's ES256 has, goes to `verify_components`.
 - A shared secret is not a key.
   Pass it through `hkdf_sha256_extract` and `hkdf_sha256_expand`, then wipe it.
-- There is no P-384 or P-521 ECDH, no Ed25519, and no signing on any curve.
+
+```rust
+use kera_ecc::{P256PrivateKey, P256Signature};
+
+let key = P256PrivateKey::from_pkcs8_der(der)?;            // PEM's PRIVATE KEY; from_sec1_der for EC PRIVATE KEY
+let key = P256PrivateKey::from_bytes(&scalar)?;            // or the scalar, 32 big-endian bytes in [1, n - 1]
+key.public_key();                                          // &P256PublicKey, to compare with the certificate's
+let signature: P256Signature = key.sign_sha256(message);   // ecdsa_secp256r1_sha256, as TLS 1.3 signs
+let signature = key.sign_prehashed(&digest);               // over a SHA-256 hash, &[u8; 32]
+signature.to_der();                                        // Vec<u8>, the Ecdsa-Sig-Value of TLS and X.509
+signature.to_bytes();                                      // [u8; 64], r || s, as JWS's ES256
+```
+
+- Reading PEM is rustls-pki-types' work: `PrivateKeyDer::from_pem_slice(pem)` gives `Pkcs8(k)`, passed on as `k.secret_pkcs8_der()`, or `Sec1(k)`, as `k.secret_sec1_der()`.
+  A key for another curve or algorithm is `UnsupportedKey`, DER that isn't such a key, or whose public key doesn't match its scalar, is `InvalidPrivateKey`, and a scalar of 0 or n and above is `InvalidSecretKey`.
+- Signing can't fail, so it returns the signature, not a `Result`.
+  The nonce is RFC 6979's, so the same key and message always give the same signature, and no random number is drawn.
+- The key wipes its scalar on drop, is not `Clone`, and its `Debug` prints the public key alone.
+- Making a key is `openssl`'s work: `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out key.pem`.
+- There is no P-384 or P-521 ECDH, no Ed25519, and no signing but ECDSA on P-256 with SHA-256.
 
 ## kera-rsa
 
@@ -230,7 +248,7 @@ impl Drop for SessionKey {
 |---|---|---|
 | `kera_sha` | `HkdfError` | a unit struct: too much output asked of HKDF-Expand |
 | `kera_aead` | `AeadError` | `Forged`, `TooLong`, `KeyLength` |
-| `kera_ecc` | `EccError` | `InvalidPublicKey`, `BadSignature`, `WeakSharedSecret`, `InvalidSecretKey` |
+| `kera_ecc` | `EccError` | `InvalidPublicKey`, `BadSignature`, `WeakSharedSecret`, `InvalidSecretKey`, `InvalidPrivateKey`, `UnsupportedKey` |
 | `kera_rsa` | `RsaError` | a message, read with `message()` |
 
 All four implement `std::error::Error` and `Display`, so `?` carries them into any error type with a `From` for them, and `map_err(|e| e.to_string())` turns one into a message.
@@ -238,7 +256,7 @@ Don't tell a caller on the network why a tag or a signature failed; one answer f
 
 ## What is not here
 
-- Signing of any kind, private-key RSA, and key generation.
+- Signing other than ECDSA on P-256 with SHA-256, private-key RSA, and key generation.
 - Ed25519, P-521, P-384 ECDH, SHA-3, BLAKE, MD5, AES-CBC, AES-CTR and bare ChaCha20.
 - Password hashing other than PBKDF2-HMAC-SHA-256: no bcrypt, scrypt or Argon2.
 - A random number generator beyond `kera_rsa::random_bytes`.

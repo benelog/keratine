@@ -37,7 +37,7 @@ Before relying on a function that this skill does not show, find it there with `
 | Render HTML or text from typed templates | `kera_template` | `@keratine//kera-template:kera_template` | [references/template.md](references/template.md) |
 | SHA-1, SHA-256, SHA-384, SHA-512, HMAC, HKDF, PBKDF2 | `kera_sha` | `@keratine//kera-sha:kera_sha` | [references/crypto.md](references/crypto.md) |
 | AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 | `kera_aead` | `@keratine//kera-aead:kera_aead` | [references/crypto.md](references/crypto.md) |
-| X25519 and P-256 key exchange, ECDSA P-256 and P-384 verification | `kera_ecc` | `@keratine//kera-ecc:kera_ecc` | [references/crypto.md](references/crypto.md) |
+| X25519 and P-256 key exchange, ECDSA P-256 and P-384 verification, ECDSA P-256 signing | `kera_ecc` | `@keratine//kera-ecc:kera_ecc` | [references/crypto.md](references/crypto.md) |
 | RSA public keys, OAEP encryption, PSS and PKCS #1 v1.5 verification, base64 | `kera_rsa` | `@keratine//kera-rsa:kera_rsa` | [references/crypto.md](references/crypto.md) |
 | Overwrite a secret with zeros | `kera_wipe` | `@keratine//kera-wipe:kera_wipe` | [references/crypto.md](references/crypto.md) |
 | Open a TLS 1.3 connection as a client | `kera_tls` | `@keratine//kera-tls:kera_tls` | [references/tls.md](references/tls.md) |
@@ -185,8 +185,8 @@ It needs `template_sources` in `BUILD.bazel` and two changed attributes on the b
   Rattle proves each crate memory safe.
   That the crypto runs in constant time on its secrets was checked by reading its machine code, and is not a proof.
   Some functions also have functional contracts that the build proves: the JSON parser and writer, and `escape_html`.
-- **Verification only, client only.**
-  `kera-ecc` and `kera-rsa` verify signatures and do not sign, RSA has the public half alone, and `kera-tls` is a client with no server side.
+- **One signer, client only.**
+  `kera-ecc` signs with ECDSA on P-256 and SHA-256 and with nothing else, `kera-rsa` verifies signatures and does not sign, RSA has the public half alone, and `kera-tls` is a client with no server side.
   When the user needs what is missing, say so; do not improvise a primitive.
 
 ## When something fails

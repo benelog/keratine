@@ -35,10 +35,24 @@ list "$bin/kera-aead/kera_aead_test_harness" \
     '^kera_aead::(aes|bitsliced|gcm|chacha20|poly1305|chacha20poly1305)::' \
     '^kera_aead::equal_in_constant_time$'
 
-# X25519 and ECDH on P-256; ECDSA verification works on public values and is left out.
+# X25519 and ECDH on P-256; ECDSA signing on P-256, with its nonces, its private key, the DER readers that copy the
+# scalar out of a key, the conversions between bytes and limbs that the scalars pass through, and the HMAC and SHA-256
+# of the nonces, as this harness links them; ECDSA verification works on public values and is left out. The drops that
+# wipe the nonces' state, a key and a scalar read from DER are inlined into their callers, as calls to
+# `kera_wipe::wipe`.
 list "$bin/kera-ecc/kera_ecc_test_harness" \
     '^kera_ecc::(field25519|x25519)::' \
-    '^kera_ecc::p256_ecdh::'
+    '^kera_ecc::p256_ecdh::' \
+    '^kera_ecc::montgomery::(from_be_bytes|from_be_slice|to_be_bytes|write_be)$' \
+    '^kera_ecc::p256_sign::(sign|invert_n|hmac)$' \
+    '^kera_ecc::p256_sign::impl-Nonces::' \
+    '^kera_ecc::p256_sign::impl-P256PrivateKey::' \
+    '^kera_ecc::p256_sign::impl-fmt-Debug-for-P256PrivateKey::fmt$' \
+    '^kera_ecc::der::(parse_pkcs8|parse_sec1|parse_ec_private_key|element|optional|bit_string_point)$' \
+    '^kera_sha::hmac::impl-HmacSha256::' \
+    '^kera_sha::(blocks|sha256)::' \
+    '^kera_sha::sha256$' \
+    '^kera_wipe::wipe'
 
 # TLS: the key schedule and the record protection; drawing the scalars, and the handshake, which holds them and the
 # schedule; the key exchange, the new key share after a HelloRetryRequest, and Finished both ways, with the comparison

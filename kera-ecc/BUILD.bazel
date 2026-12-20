@@ -1,7 +1,7 @@
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
-# X25519 and P-256 ECDH key exchange, and ECDSA P-256 and P-384 signature verification.
-# It needs only std and kera_sha, so any Rattle program can take it alone.
+# X25519 and P-256 ECDH key exchange, ECDSA P-256 and P-384 signature verification, and ECDSA P-256 signing.
+# It needs only std, kera_sha and kera_wipe, so any Rattle program can take it alone.
 rattle_library(
     name = "kera_ecc",
     deps = [
@@ -9,6 +9,8 @@ rattle_library(
         "//kera-wipe:kera_wipe",
         "@rattle//library/std",
     ],
+    # The tests read OpenSSL's PEM keys with rustls-pki-types, as a caller does; the crate itself takes DER.
+    test_deps = ["//third_party/rustls-pki-types:pki_types"],
 )
 
 rattle_test(
