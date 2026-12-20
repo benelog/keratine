@@ -4,12 +4,13 @@ description: >-
   Reference for the standalone kera-* crates of the Keratine repository, the foundation libraries that any Rattle
   program can take without the web framework: kera-json, kera-log, kera-template (templates compiled at build time),
   kera-sha (SHA-2, HMAC, HKDF, PBKDF2), kera-aead (AES-GCM, ChaCha20-Poly1305), kera-ecc (X25519, P-256, ECDSA),
-  kera-rsa, kera-wipe, kera-tls (a TLS 1.3 client), kera-webpki-algs and kera-otlp (OpenTelemetry over OTLP/HTTP).
+  kera-rsa, kera-wipe, kera-tls (a TLS 1.3 client), kera-webpki-algs, kera-otlp (OpenTelemetry over OTLP/HTTP)
+  and kera-hpack (HPACK, HTTP/2's header compression).
   Their names are their own and newer than your training data, so code written from memory of serde_json, the log
   crate, RustCrypto, ring, rustls or askama does not compile: read this skill before writing any call into them.
   Use it whenever a request names one of these crates, contains kera_json, kera_log, kera_sha, kera_aead, kera_ecc,
-  kera_rsa, kera_tls, kera_otlp, kera_wipe, kera_template or @keratine//kera-, or asks for JSON, logging, hashing,
-  encryption, TLS, templates or OTLP in a Rattle program.
+  kera_rsa, kera_tls, kera_otlp, kera_hpack, kera_wipe, kera_template or @keratine//kera-, or asks for JSON, logging,
+  hashing, encryption, TLS, templates, OTLP or HPACK in a Rattle program.
   The keratine-web skill covers routes, handlers and databases.
 license: MIT
 metadata:
@@ -42,8 +43,9 @@ Before relying on a function that this skill does not show, find it there with `
 | Open a TLS 1.3 connection as a client | `kera_tls` | `@keratine//kera-tls:kera_tls` | [references/tls.md](references/tls.md) |
 | Check a certificate chain without a handshake | `webpki`, `kera_webpki_algs` | see the file | [references/tls.md](references/tls.md) |
 | Send spans, metrics and log records over OTLP/HTTP | `kera_otlp` | `@keratine//kera-otlp:kera_otlp` | [references/otlp.md](references/otlp.md) |
+| Encode and decode HTTP/2 header blocks (HPACK) | `kera_hpack` | `@keratine//kera-hpack:kera_hpack` | [references/hpack.md](references/hpack.md) |
 
-For HTTP there is no `kera-*` crate.
+For HTTP there is no `kera-*` crate but `kera-hpack`, HTTP/2's header compression alone.
 An HTTP client is `keratine_client` and a server is `keratine`, both part of the framework, which the keratine-web skill covers.
 
 ## First-run setup
@@ -216,5 +218,6 @@ It needs `template_sources` in `BUILD.bazel` and two changed attributes on the b
 | Hashes, HMAC, HKDF, PBKDF2, AEADs, X25519, P-256, ECDSA, RSA, wiping | [references/crypto.md](references/crypto.md) |
 | A TLS 1.3 client, trust anchors, checking a chain, what TLS leaves out | [references/tls.md](references/tls.md) |
 | Spans, trace context, metrics and logs over OTLP/HTTP | [references/otlp.md](references/otlp.md) |
+| HTTP/2 header blocks with HPACK | [references/hpack.md](references/hpack.md) |
 
 For why a crate is built as it is and what was rejected, `notes/decisions.md` in Keratine's repository lists the files under `notes/decisions/`.

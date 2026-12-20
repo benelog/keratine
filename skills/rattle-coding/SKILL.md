@@ -286,6 +286,15 @@ These came from proving rustls-webpki, rustls-pki-types and untrusted as the dia
 - **Plant a bug before trusting a proof that came easily.**
   Most of `parse_head`'s contract proved with no answer at all, from its callees' contracts; removing its `Host` check, and then its framing check, made the build refuse exactly the clauses they guard.
   `keratine-mysql`'s `text_row` proved with no answer too, and removing its check for bytes left after the last value made the build refuse its `exact` clause.
+- **A table that a spec reads should be a constant array of integers, looked up with `get_elem?`.**
+  `kera-hpack`'s specs name `const CODES: [u32; 257]` in `huffman.rt` as `huffman-CODES`, from `Rattle.kera_hpack.types`, and a `CODES.get(s)` in the code gives a fact about `huffman-CODES-value`; the default tactic joined the two.
+  With the spec's lookup written `get_or huffman-CODES s 0`, `next_symbol`'s clause stayed open; written `or_zero (get_elem? huffman-CODES s)`, with `or_zero` a two-line spec, it proved with no answer.
+- **A struct with no `impl Model` is a record of its fields in clauses,** so `kera-hpack`'s `Table` contracts say `self.now.entries` and `self.now.capacity`.
+- **`tt` is built in, and importing it is an error:** ``module `RattleGenerated.Prelude` has no `tt` that can be named from here``.
+- **`omega only ()` doesn't parse** (``expected an expression, found `)` ``); state the fact first, as `let positive : 0 < 128 = omega in`.
+- **`way.zzz` lists an arm's facts,** as `known.zzz` lists a goal's, in `elim known.after-if-x.branch [ inl way ↦ way.zzz | … ]`.
+- **A planted bug under a handwritten answer breaks the answer first.**
+  Removing `decode`'s padding check made the build stop at ``record `needs.huffman-decode-known-25` has no field `if-pending-power` ``, a name in the answer, not at the clause; with the answer deleted, the build refused the `returns` goal, the Huffman clause itself.
 
 ### Constant time in the dialect
 

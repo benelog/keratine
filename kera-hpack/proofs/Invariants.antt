@@ -1,0 +1,60 @@
+-- What each loop keeps, and why each ends.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kera_hpack.crate.given use
+    block-decode_block-given, huffman-decode-given, huffman-next_symbol-given, reader-impl-Reader-a-integer-given,
+    table-evict-given
+from Rattle.kera_hpack.specs.Hpack use High, codes, codes_width, list_size, number, sizes, varint
+from RattleGenerated.Prelude use List, length, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from native.List use take
+
+-- ---- reader.rt
+
+abbrev pub reader-impl-Reader-a-integer {𝓁} : reader-impl-Reader-a-integer-given {𝓁, _}
+reader-impl-Reader-a-integer = record {
+  loop-count = λ now.
+      (done : List ℕ) × (now.args.self.old ≡ done ++ now.self.old) × High done × (length done ≡ now.count)
+      × (now.count ≤ 5) × (now.weight ≡ 128 ^ now.count) × (varint done < now.weight)
+      × (now.value ≡ now.max + varint done) × (now.max ≤ now.prefix);
+  loop-count-measure = λ now. 5 - now.count;
+}
+
+-- ---- huffman.rt
+
+abbrev pub huffman-decode {𝓁} : huffman-decode-given {𝓁, _}
+huffman-decode = record {
+  loop-i = λ now.
+      (now.i ≤ length now.coded.now) × (now.held ≤ 29) × (now.pending < 2 ^ now.held)
+      × (8 * now.i ≡ codes_width now.text + now.held)
+      × (number (take now.i now.coded.now) ≡ codes now.text * 2 ^ now.held + now.pending);
+  loop-i-measure = λ now. length now.coded - now.i;
+  symbols = λ now.
+      (now.i ≤ length now.coded.now) × (now.held ≤ 37) × (now.pending < 2 ^ now.held)
+      × (8 * now.i ≡ codes_width now.text + now.held)
+      × (number (take now.i now.coded.now) ≡ codes now.text * 2 ^ now.held + now.pending);
+  symbols-measure = λ now. now.held;
+}
+
+abbrev pub huffman-next_symbol {𝓁} : huffman-next_symbol-given {𝓁, _}
+huffman-next_symbol = record {
+  loop-length = λ now. (5 ≤ now.length) × (now.held < 64);
+  loop-length-measure = λ now. 31 - now.length;
+}
+
+-- ---- table.rt
+
+abbrev pub table-evict {𝓁} : table-evict-given {𝓁, _}
+table-evict = record {
+  loop-size = λ now. (now.size.old ≡ sizes now.entries.old) × (now.size.old ≤ now.args.size.old);
+  loop-size-measure = λ now. length now.entries;
+}
+
+-- ---- block.rt
+
+abbrev pub block-decode_block {𝓁} : block-decode_block-given {𝓁, _}
+block-decode_block = record {
+  loop-reader = λ now. (now.weight ≡ list_size now.fields) × (now.weight ≤ now.max_list);
+  loop-reader-measure = λ now. length now.reader;
+}

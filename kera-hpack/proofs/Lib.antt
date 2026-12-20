@@ -1,0 +1,235 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Steps
+
+use Rattle.kera_hpack.crate.needs as needs
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from Rattle.kera_hpack.specs.Hpack use codes, codes_width, code, field_size, number, sizes, list_size, varint
+from Rattle.kera_hpack.crate.proofs.Steps use
+    byte-bound, byte-step, codes-snoc, codes_width-snoc, continued-snoc, high-snoc, list_size-snoc, number-snoc,
+    sizes-snoc, string-front, symbol-bound, symbol-step, three-fronts, varint-snoc
+from RattleGenerated.Prelude use
+    List, None, Ok, Some, [], inl, inr, length, ℕ, refl, ◌%◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌^◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.Bits use two-pow-le-two-pow, two-pow-lt-two-pow
+from native.List use length-append, length-take_of_le, take, take-append-drop, take_of_length-le
+from native.Nat use mod-eq_of_lt, mod-lt, mul-le-mul_left, mul_comm, pow-suc
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc)
+
+-- ---- reader.rt
+
+pub reader-impl-Reader-a-take-returns-clause-taken {𝓁} : needs.reader-impl-Reader-a-take-returns-clause-taken-goal {𝓁}
+reader-impl-Reader-a-take-returns-clause-taken known part found =
+    let rest = known.fields_of-self.rest.now in
+    let count = known.args.count in
+    let fits : count ≤ length rest = omega only (known.if-count-len.is, known.len.ensures.value) in
+    let is_part : part ≡ known.split_at-part.result.0 = grind_qf (found) in
+    let front : part.now ≡ take count rest = ap (λ p. p.now) is_part ∙ known.split_at-part.ensures.front in
+    ( grind_qf (known.fields_of-self.is, known.end-self, known.split_at-part.ensures.rest, front, take-append-drop count rest)
+    , rw front (length-take_of_le count rest fits)
+    )
+
+-- ---- huffman.rt
+
+pub huffman-power-returns {𝓁} : needs.huffman-power-returns-goal {𝓁}
+huffman-power-returns known =
+    let below : 2 ^ known.args.exponent < 2 ^ 64 = two-pow-lt-two-pow known.args.exponent 64 known.requires in
+    grind_qf (mod-eq_of_lt below)
+
+pub huffman-decode-overflow_mul-pending {𝓁} : needs.huffman-decode-overflow_mul-pending-goal {𝓁}
+huffman-decode-overflow_mul-pending known =
+    let kept = known.loop-i.invariant in
+    let small : 2 ^ known.loop-i.held ≤ 2 ^ 29 = two-pow-le-two-pow known.loop-i.held 29 kept.1 in
+    omega only (kept.2, small)
+
+pub huffman-decode-overflow_add-pending {𝓁} : needs.huffman-decode-overflow_add-pending-goal {𝓁}
+huffman-decode-overflow_add-pending known =
+    let kept = known.loop-i.invariant in
+    let small : 2 ^ known.loop-i.held ≤ 2 ^ 29 = two-pow-le-two-pow known.loop-i.held 29 kept.1 in
+    omega only (kept.2, small, known.ranges-coded.value)
+
+pub huffman-decode-symbols-init {𝓁} : needs.huffman-decode-symbols-init-goal {𝓁}
+huffman-decode-symbols-init known =
+    let kept = known.loop-i.invariant in
+    let coded = known.args.coded.now in
+    let i = known.loop-i.i in
+    let byte = known.element-coded.value in
+    let text = known.loop-i.text in
+    let read : take (i + 1) coded ≡ take i coded ++ [ byte ] = take_next coded i known.element-coded.is in
+    let grown : number (take (i + 1) coded) ≡ number (take i coded) * 256 + byte =
+        ap number read ∙ number-snoc (take i coded) byte in
+    let joined : number (take (i + 1) coded) ≡ codes text * 2 ^ (known.loop-i.held + 8) + known.pending.result =
+        grown ∙ ap (λ n. n * 256 + byte) kept.4 ∙ byte-step (codes text) known.loop-i.pending known.loop-i.held byte
+          ∙ ap (λ p. codes text * 2 ^ (known.loop-i.held + 8) + p) (sym known.pending.is) in
+    ( omega only (known.i.is, known.loop-i-test.is, known.len.ensures.value)
+    , omega only (known.held.is, kept.1)
+    , rw known.held.is (rw known.pending.is (byte-bound known.loop-i.pending known.loop-i.held byte kept.2 known.ranges-coded.value))
+    , omega only (known.i.is, known.held.is, kept.3)
+    , rw (known.i.is, known.held.is) joined
+    )
+
+pub huffman-decode-symbols-preserved {𝓁} : needs.huffman-decode-symbols-preserved-goal {𝓁}
+huffman-decode-symbols-preserved known =
+    let kept = known.symbols.invariant in
+    let symbol = known.in-Some.field-0.0 in
+    let length = known.in-Some.field-0.1 in
+    let held = known.symbols.held in
+    let pending = known.symbols.pending in
+    let text = known.symbols.text in
+    let rest = held - length in
+    let found = known.next_symbol-symbol.ensures.value symbol length known.in-Some.is in
+    let power_is : known.power.result ≡ 2 ^ rest = known.power.ensures.value ∙ ap (λ h. 2 ^ h) known.held-2.is in
+    let low : known.pending-2.result ≡ pending % 2 ^ rest = known.pending-2.is ∙ ap (λ p. pending % p) power_is in
+    let text_is : known.borrow-push.new ≡ text ++ [ symbol ] = known.push.ensures.value in
+    let width : codes_width known.borrow-push.new ≡ codes_width text + length =
+        ap codes_width text_is ∙ codes_width-snoc text symbol ∙ ap (λ w. codes_width text + w) found.2 in
+    let value : codes known.borrow-push.new ≡ codes text * 2 ^ length + pending / 2 ^ rest =
+        ap codes text_is ∙ codes-snoc text symbol ∙ ap (λ w. codes text * 2 ^ w + code symbol) found.2
+          ∙ ap (λ c. codes text * 2 ^ length + c) found.3 in
+    ( kept.0
+    , omega only (known.held-2.is, kept.1)
+    , rw (low, known.held-2.is) (symbol-bound pending rest)
+    , omega only (width, kept.3, known.held-2.is, found.1)
+    , rw (low, value, known.held-2.is) (kept.4 ∙ symbol-step (codes text) pending held length found.1)
+    )
+
+pub huffman-decode-returns {𝓁} : needs.huffman-decode-returns-goal {𝓁}
+huffman-decode-returns known text found =
+    let kept = known.loop-i.invariant in
+    let coded = known.args.coded.now in
+    let held = known.loop-i.held in
+    let same : text ≡ known.loop-i.text = grind_qf (found) in
+    let all : length coded ≤ known.loop-i.i = omega only (known.loop-i-test.is, known.len.ensures.value) in
+    let whole : take known.loop-i.i coded ≡ coded = take_of_length-le coded all in
+    let pad : known.loop-i.pending ≡ 2 ^ held - 1 = known.if-pending-power.is ∙ ap (λ p. p - 1) known.power-else-held-gt7.ensures.value in
+    rw same
+      ( held
+      , known.if-held-gt7.is
+      , omega only (kept.0, kept.3, all)
+      , sym (ap number whole) ∙ kept.4 ∙ ap (λ p. codes known.loop-i.text * 2 ^ held + p) pad
+      )
+
+-- ---- reader.rt: integers
+
+pub reader-impl-Reader-a-integer-returns-then-byte-lt128 {𝓁} : needs.reader-impl-Reader-a-integer-returns-then-byte-lt128-goal {𝓁}
+reader-impl-Reader-a-integer-returns-then-byte-lt128 known value found =
+    let kept = known.loop-count.invariant in
+    let done = kept.0 in
+    let byte = known.in_ok-byte.field-0 in
+    let count = known.loop-count.count in
+    let read : known.loop-count.self ≡ byte ∷ known.borrow-u8.new = known.u8-byte.ensures.value byte known.in_ok-byte.is in
+    let same : value ≡ known.value-2.result = grind_qf (found) in
+    let power : 128 ^ length done ≡ known.loop-count.weight = ap (λ n. 128 ^ n) kept.3 ∙ sym kept.5 in
+    let sum : value ≡ known.args.max + varint (done ++ [ byte ]) =
+        grind (same, known.value-2.is, kept.7, varint-snoc done byte, power,
+          mul_comm (byte % 128) known.loop-count.weight) in
+    ( done ++ [ byte ]
+    , kept.1 ∙ ap (λ r. done ++ r) read ∙ sym (append_assoc done [ byte ] known.borrow-u8.new)
+        ∙ ap (λ r. (done ++ [ byte ]) ++ r) (sym known.end-self)
+    , inr
+        ( subst (λ p. known.args.max ≤ p) known.prefix.is kept.8
+        , continued-snoc done byte kept.2 known.if-byte-lt128.is
+        , omega only (length-append done [ byte ], kept.3, known.loop-count-test.is)
+        , sum
+        )
+    )
+
+pub reader-impl-Reader-a-integer-loop-count-preserved {𝓁} : needs.reader-impl-Reader-a-integer-loop-count-preserved-goal {𝓁}
+reader-impl-Reader-a-integer-loop-count-preserved known =
+    let kept = known.loop-count.invariant in
+    let done = kept.0 in
+    let byte = known.in_ok-byte.field-0 in
+    let count = known.loop-count.count in
+    let weight = known.loop-count.weight in
+    let read : known.loop-count.self ≡ byte ∷ known.borrow-u8.new = known.u8-byte.ensures.value byte known.in_ok-byte.is in
+    let power : 128 ^ length done ≡ weight = ap (λ n. 128 ^ n) kept.3 ∙ sym kept.5 in
+    let grown : varint (done ++ [ byte ]) ≡ varint done + weight * (byte % 128) =
+        varint-snoc done byte ∙ ap (λ w. varint done + w * (byte % 128)) power in
+    let positive : 0 < 128 = omega in
+    let digit : byte % 128 ≤ 127 = omega only (mod-lt byte positive) in
+    let most : weight * (byte % 128) ≤ weight * 127 = mul-le-mul_left weight digit in
+    ( done ++ [ byte ]
+    , kept.1 ∙ ap (λ r. done ++ r) read ∙ sym (append_assoc done [ byte ] known.borrow-u8.new)
+    , high-snoc done byte kept.2 known.if-byte-lt128.is
+    , omega only (length-append done [ byte ], kept.3, known.count.is)
+    , omega only (known.count.is, known.loop-count-test.is)
+    , known.weight.is ∙ ap (λ w. w * 128) kept.5 ∙ sym (pow-suc 128 count) ∙ ap (λ n. 128 ^ n) (omega only (known.count.is))
+    , omega only (grown, most, kept.6, known.weight.is)
+    , known.value-2.is ∙ ap (λ v. v + (byte % 128) * weight) kept.7
+        ∙ grind (grown, mul_comm (byte % 128) weight)
+    , kept.8
+    )
+
+-- ---- table.rt
+
+pub table-impl-Table-insert-invariant_of-self-2 {𝓁} : needs.table-impl-Table-insert-invariant_of-self-2-goal {𝓁}
+table-impl-Table-insert-invariant_of-self-2 known =
+    let old = known.ranges.self-invariant.fits in
+    let capacity = known.args.self.old.capacity in
+    let room : known.size.result ≤ capacity =
+        elim known.after-if-len-capacity.branch [
+          | inl way ↦
+              omega only (known.size.is, known.len-2.ensures.value, known.len-3.ensures.value, known.len.ensures.value,
+                way.if-len-capacity.is, way.len-then-len-capacity.ensures.value, way.len-then-len-capacity-2.ensures.value,
+                way.if-len-capacity-then-len-capacity.is, way.len-then-len-capacity-3.ensures.value,
+                way.len-then-len-capacity-4.ensures.value, way.if-capacity.is)
+          | inr way ↦ absurd (grind_qf (way.fits-is, known.if-not-fits.is))
+        ] in
+    let evicted = known.evict-2.ensures.value in
+    let grown : sizes known.borrow-push.new ≡ sizes known.borrow-evict-2.new + (32 + length known.args.name + length known.args.value) =
+        ap sizes known.push.ensures.value ∙ sizes-snoc known.borrow-evict-2.new (known.args.name, known.args.value) in
+    record {
+      fits =
+        ( grind_qf (grown, evicted.0, known.size.is, known.len-2.ensures.value, known.len-3.ensures.value)
+        , omega only (evicted.1, room)
+        , old.2
+        , old.3
+        )
+    }
+
+-- ---- block.rt
+
+pub block-decode_block-loop-reader-preserved {𝓁} : needs.block-decode_block-loop-reader-preserved-goal {𝓁}
+block-decode_block-loop-reader-preserved known =
+    let kept = known.loop-reader.invariant in
+    elim known.after-if-first-ge32.branch [
+      | inl way ↦ rw (way.weight-is, way.fields-is) kept
+      | inr way ↦
+          let added = way.add_field-weight.ensures.value way.in_ok-weight.field-0 way.in_ok-weight.is in
+          let grown : list_size way.borrow-push.new ≡ list_size known.loop-reader.fields + field_size way.in_ok-field.field-0 =
+              ap list_size way.push.ensures.value ∙ list_size-snoc known.loop-reader.fields way.in_ok-field.field-0 in
+          rw (way.weight-is, way.fields-is) (grind_qf (added.0, grown, kept.0), added.1)
+    ]
+
+pub block-literal_name-returns-then-index-eq0 {𝓁} : needs.block-literal_name-returns-then-index-eq0-goal {𝓁}
+block-literal_name-returns-then-index-eq0 known name found =
+    let read = known.string.ensures.value name found in
+    (read.0 ∷ (read.1 ++ read.2), string-front known.args.reader.old read.0 read.1 read.2 known.args.reader.new read.3)
+
+pub block-representation-returns-then-first-ge64 {𝓁} : needs.block-representation-returns-then-first-ge64-goal {𝓁}
+block-representation-returns-then-first-ge64 known field found =
+    let index = known.integer-index-then-first-ge64.ensures.value known.in_ok-index-2.field-0 known.in_ok-index-2.is in
+    let name = known.literal_name-name.ensures.value known.in_ok-name-2.field-0 known.in_ok-name-2.is in
+    let value = known.string-value.ensures.value known.in_ok-value.field-0 known.in_ok-value.is in
+    let last = value.0 ∷ (value.1 ++ value.2) in
+    ( index.0 ++ (name.0 ++ last)
+    , three-fronts known.args.reader.old known.borrow-integer-then-first-ge64.new known.borrow-literal_name.new
+        known.args.reader.new index.0 name.0 last index.1 name.1
+        (string-front known.borrow-literal_name.new value.0 value.1 value.2 known.args.reader.new value.3)
+    )
+
+pub block-representation-returns {𝓁} : needs.block-representation-returns-goal {𝓁}
+block-representation-returns known field found =
+    let index = known.integer-index-2.ensures.value known.in_ok-index-3.field-0 known.in_ok-index-3.is in
+    let name = known.literal_name-name-2.ensures.value known.in_ok-name-3.field-0 known.in_ok-name-3.is in
+    let value = known.string-value-2.ensures.value known.in_ok-value-2.field-0 known.in_ok-value-2.is in
+    let last = value.0 ∷ (value.1 ++ value.2) in
+    ( index.0 ++ (name.0 ++ last)
+    , three-fronts known.args.reader.old known.borrow-integer-2.new known.borrow-literal_name-2.new
+        known.args.reader.new index.0 name.0 last index.1 name.1
+        (string-front known.borrow-literal_name-2.new value.0 value.1 value.2 known.args.reader.new value.3)
+    )

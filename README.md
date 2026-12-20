@@ -26,7 +26,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 * **Traced with OpenTelemetry, if asked.**
   `keratine-otel` turns each request and each SQL statement into OpenTelemetry spans and sends them over OTLP/HTTP, so any collector, or [Spider Sense](https://spider-sense.benelog.net) on a developer's machine, shows what was slow and which request ran which queries.
 * **Standalone pieces.**
-  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH and ECDSA P-256 and P-384 (`kera-ecc`), signature algorithms for rustls-webpki (`kera-webpki-algs`), a TLS 1.3 client (`kera-tls`), a wipe for secrets (`kera-wipe`) and templates compiled to Rust (`kera-template`) depend on nothing but std, each other and the crates ported under `third_party/`, so any Rattle program can take them alone.
+  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH and ECDSA P-256 and P-384 (`kera-ecc`), signature algorithms for rustls-webpki (`kera-webpki-algs`), a TLS 1.3 client (`kera-tls`), HPACK for HTTP/2 (`kera-hpack`), a wipe for secrets (`kera-wipe`) and templates compiled to Rust (`kera-template`) depend on nothing but std, each other and the crates ported under `third_party/`, so any Rattle program can take them alone.
 * **Skills for coding agents.**
   Two Agent Skills, for the framework and for the standalone crates, install into Claude Code and Codex from this repository as a plugin marketplace ("AI coding agents" below).
 
@@ -51,6 +51,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `kera-webpki-algs` | `kera_webpki_algs` | ECDSA P-256 and P-384, RSA PKCS #1 v1.5 and RSASSA-PSS over `kera-ecc` and `kera-rsa`, as rustls-webpki's signature algorithms |
 | `kera-tls` | `kera_tls` | A TLS 1.3 client over any `Read + Write`, whose server certificates rustls-webpki checks against the trust anchors of a PEM bundle |
 | `kera-otlp` | `kera_otlp` | OpenTelemetry spans, W3C trace context, and an exporter over OTLP/HTTP in JSON |
+| `kera-hpack` | `kera_hpack` | HPACK, HTTP/2's header compression: a decoder with a proved reader of what a peer sends, and an encoder |
 | `kera-wipe` | `kera_wipe` | Overwrites secrets with zeros, in calls that the optimizer keeps |
 | `kera-template` | `kera_template` | HTML and text templates, compiled at build time into typed Rust functions |
 | `example-todo` | | A todo list with a JSON API and a page from a template, on SQLite, MySQL or PostgreSQL by a URL |
@@ -408,7 +409,7 @@ Every crate builds, and every test passes, with the compiler bootstrapped from R
 
 | What | Verdict |
 |---|---|
-| `kera-json`, `kera-log`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-webpki-algs`, `kera-tls`, `kera-wipe`, `kera-otlp`, `kera-template` and its compiler, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-sqlite`, `keratine-otel`, `keratine-test` | Proved memory safe, every module, with their tests |
+| `kera-json`, `kera-log`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-webpki-algs`, `kera-tls`, `kera-wipe`, `kera-otlp`, `kera-hpack`, `kera-template` and its compiler, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-sqlite`, `keratine-otel`, `keratine-test` | Proved memory safe, every module, with their tests |
 | `third_party/rustcrypto-sha2` and `third_party/cfg-if`, RustCrypto's SHA-2 compression ported to weigh against `kera-sha` (#24), which nothing else uses | Proved memory safe, with their tests |
 | `third_party/rustls-webpki`, `third_party/rustls-pki-types` and `third_party/untrusted`, ported for `kera-tls` (#25), and the shims `third_party/zeroize` and `third_party/base64` | Proved memory safe, with their tests; pki-types' one unsafe call, whose `requires` its `proofs/` proves |
 | `keratine-mysql`'s, `keratine-postgres`'s, `kera-tls`'s and `keratine-client`'s `live_check` | Executables with an unconditional verdict |
@@ -431,6 +432,7 @@ So are the MySQL driver's packet framing, field reader and rows, and "What is pr
 
 `kera-json`'s parser and writer are plain Rattle too: the parser is total with its 128-level bound in the proof, it accepts exactly what a twin of RFC 8259's grammar accepts, and parsing what the writer wrote gives the value back, for every value without floats.
 "What is proved about JSON" in `notes/decisions/proofs.md` says what is claimed about numbers and why floats are left out of the round trip.
+`kera-hpack`'s decoder is plain Rattle with contracts as well, and total: it never reads past a block, accepts Huffman code only with at most 7 bits of EOS's padding, keeps its dynamic table within the limit the caller set, accepts only indices that name an entry, and stops at the caller's limit on a header list; "What is proved about HPACK" lists the claims, and the crate encodes and decodes every example of RFC 7541's Appendix C.
 The rest of Keratine is proved memory safe, with no functional contract.
 The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, in plain TCP and over TLS 1.3, also with `require_secure_transport=ON`, and against MariaDB 11, and the example serves its API on SQLite, on MySQL and on PostgreSQL, with only its URL changed.
 The PostgreSQL driver passes its live check against PostgreSQL 17, with SCRAM-SHA-256, streamed and fetched results, and batches pipelined and rewritten; `keratine-postgres/README.md` lists the runs.

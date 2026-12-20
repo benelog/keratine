@@ -1,0 +1,212 @@
+//! The static table (RFC 7541, Appendix A) and the dynamic table (RFC 7541, 2.3.2 and 4), with eviction by size.
+//!
+//! `Table`'s ghost field is the claim that its size is the sum of its entries' sizes, never more than its capacity,
+//! which is never more than the limit that its owner set; every function that changes a table is proved to keep it.
+//! `get`'s contract is that an index it accepts names an entry. Every function is total.
+
+use crate::reader::HpackError;
+
+ghost { use Rattle.kera_hpack.specs.Hpack as spec };
+
+/// How many entries the static table has; the dynamic table's indices start after it.
+pub(crate) const STATIC_LENGTH: u64 = 61;
+
+/// No limit on a table's size is above this, the largest `SETTINGS_HEADER_TABLE_SIZE`, so sizes never overflow.
+pub(crate) const MAX_LIMIT: usize = 0xffff_ffff;
+
+/// RFC 7541, Appendix A: each entry's name and value, the entry of index 1 first.
+const STATIC: [(&[u8], &[u8]); 61] = [
+    (b":authority", b""),
+    (b":method", b"GET"),
+    (b":method", b"POST"),
+    (b":path", b"/"),
+    (b":path", b"/index.html"),
+    (b":scheme", b"http"),
+    (b":scheme", b"https"),
+    (b":status", b"200"),
+    (b":status", b"204"),
+    (b":status", b"206"),
+    (b":status", b"304"),
+    (b":status", b"400"),
+    (b":status", b"404"),
+    (b":status", b"500"),
+    (b"accept-charset", b""),
+    (b"accept-encoding", b"gzip, deflate"),
+    (b"accept-language", b""),
+    (b"accept-ranges", b""),
+    (b"accept", b""),
+    (b"access-control-allow-origin", b""),
+    (b"age", b""),
+    (b"allow", b""),
+    (b"authorization", b""),
+    (b"cache-control", b""),
+    (b"content-disposition", b""),
+    (b"content-encoding", b""),
+    (b"content-language", b""),
+    (b"content-length", b""),
+    (b"content-location", b""),
+    (b"content-range", b""),
+    (b"content-type", b""),
+    (b"cookie", b""),
+    (b"date", b""),
+    (b"etag", b""),
+    (b"expect", b""),
+    (b"expires", b""),
+    (b"from", b""),
+    (b"host", b""),
+    (b"if-match", b""),
+    (b"if-modified-since", b""),
+    (b"if-none-match", b""),
+    (b"if-range", b""),
+    (b"if-unmodified-since", b""),
+    (b"last-modified", b""),
+    (b"link", b""),
+    (b"location", b""),
+    (b"max-forwards", b""),
+    (b"proxy-authenticate", b""),
+    (b"proxy-authorization", b""),
+    (b"range", b""),
+    (b"referer", b""),
+    (b"refresh", b""),
+    (b"retry-after", b""),
+    (b"server", b""),
+    (b"set-cookie", b""),
+    (b"strict-transport-security", b""),
+    (b"transfer-encoding", b""),
+    (b"user-agent", b""),
+    (b"vary", b""),
+    (b"via", b""),
+    (b"www-authenticate", b""),
+];
+
+/// The dynamic table: the entries that a block added, the newest last, and how large they may grow.
+#[derive(Drop)]
+pub struct Table {
+    /// Each entry's name and value, the oldest first, so the newest has index 62.
+    entries: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The sum of the entries' sizes, each 32 bytes more than its name and value (RFC 7541, 4.1).
+    size: usize,
+    /// The table's maximum size (RFC 7541, 4.2), which a dynamic table size update sets.
+    capacity: usize,
+    /// The most that an update may set: the decoder's `SETTINGS_HEADER_TABLE_SIZE`.
+    limit: usize,
+    ghost fits: { (size ≡ spec.sizes entries) × (size ≤ capacity) × (capacity ≤ limit) × (limit ≤ types.table-MAX_LIMIT) },
+}
+
+impl Table {
+    /// An empty table whose capacity and limit are `limit`, or `MAX_LIMIT` if that is less.
+    #[total]
+    pub fn new(limit: usize) -> Table {
+        let limit = if limit > MAX_LIMIT { MAX_LIMIT } else { limit };
+        Table { entries: Vec::new(), size: 0, capacity: limit, limit }
+    }
+
+    /// How many entries the dynamic table has.
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.entries }
+    {
+        self.entries.len()
+    }
+
+    #[total]
+    pub fn size(&self) -> usize
+        ensures { (result ≡ self.now.size) × (result ≤ self.now.capacity) }
+    {
+        self.size
+    }
+
+    #[total]
+    pub fn capacity(&self) -> usize
+        ensures { (result ≡ self.now.capacity) × (result ≤ self.now.limit) }
+    {
+        self.capacity
+    }
+
+    #[total]
+    pub fn limit(&self) -> usize
+        ensures { (result ≡ self.now.limit) × (result ≤ types.table-MAX_LIMIT) }
+    {
+        self.limit
+    }
+
+    /// The name and value of the entry of `index`, which counts the static table's entries from 1 and then the
+    /// dynamic table's from the newest.
+    #[total]
+    pub fn get(&self, index: u64) -> Result<(&[u8], &[u8]), HpackError>
+        ensures { (name value : _) → result ≡ Ok (name, value) → spec.Names self.now.entries index name.now value.now }
+    {
+        if index == 0 {
+            return Err(HpackError::BadIndex);
+        }
+        if index <= STATIC_LENGTH {
+            return match STATIC.get((index - 1) as usize) {
+                Some(&(name, value)) => Ok((name, value)),
+                None => Err(HpackError::BadIndex),
+            };
+        }
+        let back = index - STATIC_LENGTH - 1;
+        if back >= self.entries.len() as u64 {
+            return Err(HpackError::BadIndex);
+        }
+        match self.entries.get(self.entries.len() - 1 - back as usize) {
+            Some((name, value)) => Ok((name.as_slice(), value.as_slice())),
+            None => Err(HpackError::BadIndex),
+        }
+    }
+
+    /// Adds an entry (RFC 7541, 4.4): the oldest are evicted until it fits, and one larger than the capacity empties
+    /// the table and isn't added.
+    #[total]
+    pub fn insert(&mut self, name: Vec<u8>, value: Vec<u8>) {
+        let fits = name.len() <= self.capacity
+            && value.len() <= self.capacity - name.len()
+            && 32 <= self.capacity - name.len() - value.len();
+        if !fits {
+            evict(&mut self.entries, &mut self.size, 0);
+            return;
+        }
+        let size = 32 + name.len() + value.len();
+        evict(&mut self.entries, &mut self.size, self.capacity - size);
+        self.entries.push((name, value));
+        self.size += size;
+    }
+
+    /// Sets the capacity, as a dynamic table size update does (RFC 7541, 6.3), evicting what no longer fits; a
+    /// capacity above the limit is refused.
+    #[total]
+    pub fn set_capacity(&mut self, capacity: u64) -> Result<(), HpackError> {
+        if capacity > self.limit as u64 {
+            return Err(HpackError::TableSizeTooLarge);
+        }
+        evict(&mut self.entries, &mut self.size, capacity as usize);
+        self.capacity = capacity as usize;
+        Ok(())
+    }
+
+    /// Sets the limit, as a new `SETTINGS_HEADER_TABLE_SIZE` does, and lowers the capacity to it if it was above.
+    /// Says whether it did, since the peer's encoder then has to start its next block with an update.
+    #[total]
+    pub fn set_limit(&mut self, limit: usize) -> bool {
+        let limit = if limit > MAX_LIMIT { MAX_LIMIT } else { limit };
+        let lowered = self.capacity > limit;
+        if lowered {
+            evict(&mut self.entries, &mut self.size, limit);
+            self.capacity = limit;
+        }
+        self.limit = limit;
+        lowered
+    }
+}
+
+/// Evicts the oldest entries until their sizes add up to at most `target`.
+#[total]
+fn evict(entries: &mut Vec<(Vec<u8>, Vec<u8>)>, size: &mut usize, target: usize)
+    requires { size.old ≡ spec.sizes entries.old }
+    ensures { (size.new ≡ spec.sizes entries.new) × (size.new ≤ target) × (size.new ≤ size.old) }
+{
+    while *size > target {
+        let (name, value) = entries.remove(0);
+        *size -= 32 + name.len() + value.len();
+    }
+}

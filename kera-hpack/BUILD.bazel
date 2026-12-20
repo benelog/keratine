@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# HPACK (RFC 7541), the header compression of HTTP/2. It needs nothing but std, so any Rattle program can take it alone.
+rattle_library(
+    name = "kera_hpack",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "kera_hpack_test",
+    size = "small",
+    crate = ":kera_hpack",
+)

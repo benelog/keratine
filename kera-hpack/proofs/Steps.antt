@@ -1,0 +1,109 @@
+-- Facts about the specs of `specs/Hpack.antt`, for the proofs of `src/*.rt`: what each one becomes when a list grows
+-- by one at its end, which is how the loops build them.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], inl, inr, length, ℕ, refl, ⊤,
+    ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌++◌, ◌/◌, ◌^◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.kera_hpack.specs.Hpack use
+    Continued, High, codes, codes_width, code, code_length, entry_size, field_size, list_size, number, sizes, varint
+from native.List use length-append
+from native.Nat use add-mul, div-add-mod', mod-lt, mul-add, mul_assoc, mul_comm, pow-add, pow-suc
+from native.Bits use two-pow-pos
+from std.List use append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- Integers
+
+pub varint-snoc : (done : List ℕ) (byte : ℕ) → varint (done ++ [ byte ]) ≡ varint done + 128 ^ length done * (byte % 128)
+varint-snoc [] byte = grind
+varint-snoc (first ∷ rest) byte =
+    let step = varint-snoc rest byte in
+    let power : 128 ^ suc (length rest) ≡ 128 ^ length rest * 128 = pow-suc 128 (length rest) in
+    grind (step, power, mul-add 128 (varint rest) (128 ^ length rest * (byte % 128)),
+      mul_assoc 128 (128 ^ length rest) (byte % 128), mul_comm 128 (128 ^ length rest))
+
+pub high-snoc : (done : List ℕ) (byte : ℕ) → High done → 128 ≤ byte → High (done ++ [ byte ])
+high-snoc [] byte _ high = (high, tt)
+high-snoc (first ∷ rest) byte all high = (all.0, high-snoc rest byte all.1 high)
+
+pub continued-snoc : (done : List ℕ) (byte : ℕ) → High done → byte < 128 → Continued (done ++ [ byte ])
+continued-snoc [] byte _ low = low
+continued-snoc (first ∷ []) byte all low = (all.0, low)
+continued-snoc (first ∷ (next ∷ rest)) byte all low = (all.0, continued-snoc (next ∷ rest) byte all.1 low)
+
+-- ---- Huffman code
+
+pub codes_width-snoc : (text : List ℕ) (symbol : ℕ) → codes_width (text ++ [ symbol ]) ≡ codes_width text + code_length symbol
+codes_width-snoc [] symbol = grind
+codes_width-snoc (first ∷ rest) symbol = grind (codes_width-snoc rest symbol)
+
+pub codes-snoc : (text : List ℕ) (symbol : ℕ)
+    → codes (text ++ [ symbol ]) ≡ codes text * 2 ^ code_length symbol + code symbol
+codes-snoc [] symbol = grind
+codes-snoc (first ∷ rest) symbol =
+    let width = codes_width-snoc rest symbol in
+    let power : 2 ^ (codes_width rest + code_length symbol) ≡ 2 ^ codes_width rest * 2 ^ code_length symbol =
+        pow-add 2 (codes_width rest) (code_length symbol) in
+    grind (codes-snoc rest symbol, width, power,
+      add-mul (code first * 2 ^ codes_width rest) (codes rest) (2 ^ code_length symbol),
+      mul_assoc (code first) (2 ^ codes_width rest) (2 ^ code_length symbol))
+
+pub number-snoc : (bytes : List ℕ) (byte : ℕ) → number (bytes ++ [ byte ]) ≡ number bytes * 256 + byte
+number-snoc [] byte = grind
+number-snoc (first ∷ rest) byte =
+    let long : length (rest ++ [ byte ]) ≡ length rest + 1 = length-append rest [ byte ] in
+    let power : 256 ^ suc (length rest) ≡ 256 ^ length rest * 256 = pow-suc 256 (length rest) in
+    grind (number-snoc rest byte, long, power, add-mul (first * 256 ^ length rest) (number rest) 256,
+      mul_assoc first (256 ^ length rest) 256)
+
+-- Reading a byte puts 8 more bits below the ones held.
+pub byte-step : (done pending held byte : ℕ)
+    → (done * 2 ^ held + pending) * 256 + byte ≡ done * 2 ^ (held + 8) + (pending * 256 + byte)
+byte-step done pending held byte =
+    let power : 2 ^ (held + 8) ≡ 2 ^ held * 2 ^ 8 = pow-add 2 held 8 in
+    grind (power, add-mul (done * 2 ^ held) pending 256, mul_assoc done (2 ^ held) 256)
+
+pub byte-bound : (pending held byte : ℕ) → pending < 2 ^ held → byte < 256 → pending * 256 + byte < 2 ^ (held + 8)
+byte-bound pending held byte below small =
+    let power : 2 ^ (held + 8) ≡ 2 ^ held * 2 ^ 8 = pow-add 2 held 8 in
+    grind (power)
+
+-- Decoding a symbol of `length` bits from the top of the `held` bits takes them off.
+pub symbol-step : (done pending held length : ℕ) → length ≤ held
+    → done * 2 ^ held + pending
+        ≡ (done * 2 ^ length + pending / 2 ^ (held - length)) * 2 ^ (held - length) + pending % 2 ^ (held - length)
+symbol-step done pending held length fits =
+    let rest = held - length in
+    let whole : held ≡ length + rest = omega only (fits) in
+    let power : 2 ^ held ≡ 2 ^ length * 2 ^ rest = ap (λ n. 2 ^ n) whole ∙ pow-add 2 length rest in
+    grind (power, div-add-mod' pending (2 ^ rest), add-mul (done * 2 ^ length) (pending / 2 ^ rest) (2 ^ rest),
+      mul_assoc done (2 ^ length) (2 ^ rest))
+
+pub symbol-bound : (pending rest : ℕ) → pending % 2 ^ rest < 2 ^ rest
+symbol-bound pending rest = mod-lt pending (two-pow-pos rest)
+
+-- ---- Tables
+
+pub sizes-snoc : (entries : List (List ℕ × List ℕ)) (entry : List ℕ × List ℕ)
+    → sizes (entries ++ [ entry ]) ≡ sizes entries + entry_size entry
+sizes-snoc [] entry = grind
+sizes-snoc (first ∷ rest) entry = grind (sizes-snoc rest entry)
+
+pub list_size-snoc : (fields : List (List ℕ × List ℕ × Bool)) (field : List ℕ × List ℕ × Bool)
+    → list_size (fields ++ [ field ]) ≡ list_size fields + field_size field
+list_size-snoc [] field = grind
+list_size-snoc (first ∷ rest) field = grind (list_size-snoc rest field)
+
+-- ---- Reading from the front
+
+pub string-front : (old : List ℕ) (first : ℕ) (size coded new : List ℕ) → old ≡ first ∷ (size ++ (coded ++ new))
+    → old ≡ (first ∷ (size ++ coded)) ++ new
+string-front old first size coded new read = read ∙ ap (λ r. first ∷ r) (sym (append_assoc size coded new))
+
+pub three-fronts : (old one two new front_one front_two front_three : List ℕ)
+    → old ≡ front_one ++ one → one ≡ front_two ++ two → two ≡ front_three ++ new
+    → old ≡ (front_one ++ (front_two ++ front_three)) ++ new
+three-fronts old one two new front_one front_two front_three first second third =
+    first ∙ ap (λ r. front_one ++ r) (second ∙ ap (λ r. front_two ++ r) third ∙ sym (append_assoc front_two front_three new))
+      ∙ sym (append_assoc front_one (front_two ++ front_three) new)

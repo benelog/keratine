@@ -1,0 +1,105 @@
+-- HPACK (RFC 7541) on lists of bytes: what the contracts of `src/reader.rt`, `huffman.rt`, `table.rt` and `block.rt`
+-- say.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], length, ℕ, ⊤,
+    ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌++◌, ◌^◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
+from Rattle.kera_hpack.types use huffman-CODES, huffman-LENGTHS
+
+-- ---- Integers (5.1)
+
+-- Bytes of seven bits each, the lowest first, read as one number; the high bit of each is a flag, not part of it.
+abbrev pub varint : List ℕ → ℕ
+varint [] = 0
+varint (byte ∷ rest) = byte % 128 + 128 * varint rest
+
+-- Every byte but the last has its high bit set, and the last hasn't.
+abbrev pub Continued : List ℕ → Type 0
+Continued [] = ⊥
+Continued (byte ∷ []) = byte < 128
+Continued (byte ∷ (next ∷ rest)) = (128 ≤ byte) × Continued (next ∷ rest)
+
+-- Every byte has its high bit set.
+abbrev pub High : List ℕ → Type 0
+High [] = ⊤
+High (byte ∷ rest) = (128 ≤ byte) × High rest
+
+-- An integer whose prefix, the low N bits of its first byte, is `prefix`, and whose further bytes are `front`;
+-- `max` is 2^N - 1. A prefix below `max` is the value. One that is all ones is followed by at most five bytes, and
+-- the value is `max` and what they carry.
+abbrev pub Integer : ℕ → ℕ → List ℕ → ℕ → Type 0
+Integer max prefix front value =
+    ((prefix < max) × (front ≡ []) × (value ≡ prefix))
+      ⊎ ((max ≤ prefix) × Continued front × (length front ≤ 5) × (value ≡ max + varint front))
+
+-- ---- Huffman code (5.2 and Appendix B)
+
+abbrev pub or_zero : Option ℕ → ℕ
+or_zero None = 0
+or_zero (Some n) = n
+
+-- A symbol's code, and its length in bits: the tables of `src/huffman.rt`, which are Appendix B's.
+abbrev pub code : ℕ → ℕ
+code symbol = or_zero (get_elem? huffman-CODES symbol)
+
+abbrev pub code_length : ℕ → ℕ
+code_length symbol = or_zero (get_elem? huffman-LENGTHS symbol)
+
+-- How many bits the codes of `symbols` take, one after another.
+abbrev pub codes_width : List ℕ → ℕ
+codes_width [] = 0
+codes_width (symbol ∷ rest) = code_length symbol + codes_width rest
+
+-- The codes of `symbols`, one after another, as one number.
+abbrev pub codes : List ℕ → ℕ
+codes [] = 0
+codes (symbol ∷ rest) = code symbol * 2 ^ codes_width rest + codes rest
+
+-- Bytes read as one number, the first the most significant.
+abbrev pub number : List ℕ → ℕ
+number [] = 0
+number (byte ∷ rest) = byte * 256 ^ length rest + number rest
+
+-- `text` is what the Huffman-coded `coded` decodes to: the bits of `coded` are the codes of `text`, one after another,
+-- and then `pad` bits of padding, fewer than 8 and each 1. EOS's code is thirty ones, so these are its first bits.
+abbrev pub Huffman : List ℕ → List ℕ → Type 0
+Huffman coded text =
+    (pad : ℕ) × (pad ≤ 7) × (8 * length coded ≡ codes_width text + pad)
+      × (number coded ≡ codes text * 2 ^ pad + (2 ^ pad - 1))
+
+-- ---- String literals (5.2)
+
+-- The bytes `coded` of a string literal whose first byte is `first` are `text`, or code it if the high bit is set.
+abbrev pub Literal : ℕ → List ℕ → List ℕ → Type 0
+Literal first coded text = ((first < 128) × (text ≡ coded)) ⊎ ((128 ≤ first) × Huffman coded text)
+
+-- ---- Tables (2.3 and 4)
+
+-- An entry's size: its name's and value's lengths and 32 (4.1).
+abbrev pub entry_size : List ℕ × List ℕ → ℕ
+entry_size entry = 32 + length entry.0 + length entry.1
+
+-- The size of a dynamic table: its entries' sizes, added.
+abbrev pub sizes : List (List ℕ × List ℕ) → ℕ
+sizes [] = 0
+sizes (entry ∷ rest) = entry_size entry + sizes rest
+
+-- `index` names an entry of the tables, whose name and value are `name` and `value`: one of the static table's 61,
+-- or one of the dynamic table's `entries`, which are the oldest first, counted from 62 at the newest (2.3.3).
+abbrev pub Names : List (List ℕ × List ℕ) → ℕ → List ℕ → List ℕ → Type 0
+Names entries index name value =
+    ((1 ≤ index) × (index ≤ 61))
+      ⊎ ((62 ≤ index) × (index - 62 < length entries)
+          × (get_elem? entries (length entries - 1 - (index - 62)) ≡ Some (name, value)))
+
+-- ---- Header lists
+
+-- A decoded field's size, as `SETTINGS_MAX_HEADER_LIST_SIZE` counts it: its name's and value's lengths and 32.
+abbrev pub field_size : List ℕ × List ℕ × Bool → ℕ
+field_size field = 32 + length field.0 + length field.1
+
+abbrev pub list_size : List (List ℕ × List ℕ × Bool) → ℕ
+list_size [] = 0
+list_size (field ∷ rest) = field_size field + list_size rest

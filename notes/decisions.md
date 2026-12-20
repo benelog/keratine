@@ -11,8 +11,9 @@ A file is meant to be read whole, so one that grows past about 300 lines is spli
 - `decisions/server.md`, the server, its observers and logging: "The server", "Observers, and OpenTelemetry in a crate of its own", "Logging: `kera-log`, a logger passed as a value".
 - `decisions/client.md`, the HTTP client: "An HTTP client: `keratine-client`".
 - `decisions/template.md`, templates: "Templates: `kera-template`".
-- `decisions/proofs.md`, what is proved: "What is proved about HTTP", "What is proved about MySQL", "What is proved about JSON".
+- `decisions/proofs.md`, what is proved: "What is proved about HTTP", "What is proved about MySQL", "What is proved about JSON", "What is proved about HPACK".
 - `decisions/crypto.md`, the crypto under TLS: "TLS: the primitives, then `kera-x509` and `kera-tls`", "Porting RustCrypto and rustls (#24)".
+- `decisions/http2.md`, HTTP/2: "HPACK: `kera-hpack` (#28)".
 - `decisions/tls.md`, certificates and TLS: "`kera-x509`", "`kera-tls`", "rustls-webpki in place of kera-x509 (#25)".
 
 ## Rattle's Rust dialect first, contracts where they pay

@@ -125,3 +125,43 @@ What these claims assume:
 
 Rejected: a parser written against a twin of RFC 8259's ABNF instead of these functions.
 The functions are the grammar, a short read each, and stating the parser against them kept the proofs to one lemma for each branch of the code.
+
+## What is proved about HPACK
+
+Everything that reads what a peer's HPACK encoder sent is plain Rattle with contracts, in `kera-hpack/src/reader.rt`, `huffman.rt`, `table.rt` and `block.rt`, and the build proves each contract against the definitions in `kera-hpack/specs/Hpack.antt`.
+`lib.rs` only keeps a `Decoder`'s state between blocks and turns the decoded triples into `Field`s, and the encoder is dialect code.
+Every function in those four modules is `#[total]`: it ends and never panics, whatever the bytes, so no peer can abort the program through a header block.
+These are the attacks that RFC 7541, section 7, names: a block that decodes to far more than it weighs, a table larger than the decoder allowed, an index past the table, and Huffman code with bad padding or EOS.
+
+What each contract says, in the words of `specs/Hpack.antt`:
+
+- **Decoding never reads past its input.**
+  Each read of `Reader`, whose contracts see it as the bytes not yet read, takes a front of what is left and leaves the rest.
+  `integer` returns a value only if the bytes it took are what `Integer` says: a prefix below 2^N - 1 is the value and takes nothing more, and one equal to it is followed by one to five bytes, each but the last with its high bit set, and the value is 2^N - 1 plus their seven bits each, the lowest first.
+  `string` took a byte, an integer with a 7-bit prefix whose value is the length of exactly the bytes that follow, and those bytes, and it returns them, or, if the first byte's high bit is set, what they decode to (`Literal`).
+  A representation takes a front too, so each pass of `decode_block`'s loop takes at least one byte, which is why it ends.
+- **An accepted Huffman string is codes and then at most 7 bits of EOS.**
+  `huffman::decode` returns `text` only if the input's bits, read as one number, are the codes of `text` one after another and then `pad` bits, at most 7, each 1 (`Huffman`).
+  EOS's code is thirty ones, so those are its first bits.
+  The codes are Appendix B's, as `CODES` and `LENGTHS` hold them, and `text` holds bytes, so EOS, symbol 256, isn't among them; and no code is the start of another, so no other text fits the same bits.
+- **The dynamic table never passes its limit.**
+  `Table`'s ghost field `fits` says that its size is the sum of its entries' sizes, each 32 bytes more than its name and value (`sizes`), and that the size is at most the capacity, which is at most the limit, which is at most 2^32 - 1.
+  Every function that changes a table is proved to keep it: `insert` evicts the oldest until the entry fits and empties the table for one that can't, `set_capacity` refuses a size above the limit, and `set_limit` evicts down to a lower one.
+- **An index that decoding accepts names an entry.**
+  `Table::get` returns a name and a value only if the index is from 1 to 61, the static table's, or is 62 plus `k` for a `k` below the number of dynamic entries, and the name and the value are the `k`-th newest entry's (`Names`).
+- **A decoded list stays within its limit.**
+  `decode_block` returns fields only if their sizes, each 32 bytes more than its name and value, add up to at most the limit it was given (`list_size`).
+
+A bug planted in each place was refused by the clause it breaks: padding left unchecked, or allowed 8 bits; a symbol taken without checking its code, or its code's length; an integer that keeps the continuation bit, or takes a sixth byte; a size update one above the limit; an insert that evicts too little; an index one past its entry, and index 62 answered from the static table; the list's limit check weakened to leave out the field's own size; and eviction that stops a byte early.
+
+What these claims assume, and what they leave out:
+
+- `get` doesn't claim which static entry an index from 1 to 61 names: a constant array of string pairs has no value that a spec can name, only a proof.
+  The static table's entries are tested, since Appendix C's examples use them.
+- Nothing claims that the decoder accepts every valid block, nor that the canonical lookup in `next_symbol` finds every code; Appendix C and a string of all 256 bytes test that.
+- Which representation a first byte selects, and that a literal with incremental indexing is the entry it adds, is code that a reader checks against RFC 7541, section 6, and that Appendix C tests.
+- The encoder is proved memory safe and no more; that the decoder reads back what it writes is tested, with every example of Appendix C.
+- Rattle's own trust base applies, as for HTTP.
+
+Rejected: a twin of the whole decoder, a function in `specs/` from a block and a table to fields and a table, as JSON's parser has.
+It would restate `block.rt` with its six forms, and the claims above are the ones that stop the attacks; each fits in a few lines.

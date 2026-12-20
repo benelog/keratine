@@ -1,0 +1,160 @@
+//! The primitives of a header block (RFC 7541, 5), read from the front: integers with an N-bit prefix, and string
+//! literals, plain or Huffman-coded.
+//!
+//! Each read takes a front of what is left and leaves the rest, so nothing is read past the end of the block; the
+//! contracts say so against `specs/Hpack.antt`, and the build proves them. Every function is total.
+
+use core::marker::Model;
+
+use crate::huffman;
+
+ghost { use Rattle.kera_hpack.specs.Hpack as spec };
+
+/// The most bytes that an integer may take after its prefix. Five carry 35 bits, more than any `u32`, so every value
+/// that HTTP/2 can set fits, and no input can make the sum overflow.
+pub(crate) const MAX_CONTINUATION: usize = 5;
+
+/// Why a header block was refused. Any of them is a `COMPRESSION_ERROR` in HTTP/2, which ends the connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HpackError {
+    /// The block ended inside a representation.
+    Truncated,
+    /// An integer took more than five bytes after its prefix.
+    IntegerTooLong,
+    /// An index was 0, or past the end of the dynamic table.
+    BadIndex,
+    /// A Huffman-coded string had padding longer than 7 bits or not all ones, held EOS, or a code that isn't one.
+    BadHuffman,
+    /// A dynamic table size update asked for more than the decoder allows.
+    TableSizeTooLarge,
+    /// A dynamic table size update came after a header field.
+    LateSizeUpdate,
+    /// The decoder lowered its table's size, and the block didn't start with the update that says so.
+    MissingSizeUpdate,
+    /// The fields decode to more than the limit on a header list.
+    ListTooLarge,
+    /// An earlier block failed, which leaves the dynamic table unknown, so the decoder takes no more.
+    Failed,
+}
+
+impl HpackError {
+    #[total]
+    pub fn message(self) -> &'static str {
+        match self {
+            HpackError::Truncated => "an HPACK block ended inside a field",
+            HpackError::IntegerTooLong => "an HPACK integer is too long",
+            HpackError::BadIndex => "an HPACK index names no entry",
+            HpackError::BadHuffman => "an HPACK string has a bad Huffman code or padding",
+            HpackError::TableSizeTooLarge => "an HPACK table size update is above the limit",
+            HpackError::LateSizeUpdate => "an HPACK table size update comes after a field",
+            HpackError::MissingSizeUpdate => "an HPACK block lacks the table size update that the decoder needs",
+            HpackError::ListTooLarge => "an HPACK header list is larger than the limit",
+            HpackError::Failed => "an earlier HPACK block failed",
+        }
+    }
+}
+
+/// Reads the representations of one header block from the front. Contracts see it as the bytes not yet read.
+#[derive(Clone, Copy)]
+pub struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Model for Reader<'a> {
+    ghost Value = { List ℕ };
+    ghost Reader = { λ rest. rest.now };
+}
+
+impl<'a> Reader<'a> {
+    #[total]
+    pub fn new(bytes: &'a [u8]) -> Reader<'a>
+        ensures { result ≡ bytes.now }
+    {
+        Reader { rest: bytes }
+    }
+
+    #[total]
+    pub fn remaining(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.rest.len()
+    }
+
+    /// The next `count` bytes.
+    #[total]
+    pub fn take(&mut self, count: usize) -> Result<&'a [u8], HpackError>
+        ensures taken { (part : _) → result ≡ Ok part → (self.old ≡ part.now ++ self.new) × (length part.now ≡ count) }
+    {
+        if count > self.rest.len() {
+            return Err(HpackError::Truncated);
+        }
+        let (part, rest) = self.rest.split_at(count);
+        self.rest = rest;
+        Ok(part)
+    }
+
+    #[total]
+    pub fn u8(&mut self) -> Result<u8, HpackError>
+        ensures { (value : ℕ) → result ≡ Ok value → self.old ≡ value ∷ self.new }
+    {
+        match self.rest.split_first() {
+            Some((&first, rest)) => {
+                self.rest = rest;
+                Ok(first)
+            }
+            None => Err(HpackError::Truncated),
+        }
+    }
+
+    /// An integer (RFC 7541, 5.1) whose prefix is the low bits of `first` that `max` masks, `max` being 2^N - 1 for
+    /// an N-bit prefix. A prefix below `max` is the value; one equal to it is followed by at most five bytes, seven
+    /// bits each, the lowest first, every one but the last with its high bit set.
+    #[total]
+    pub fn integer(&mut self, first: u8, max: u8) -> Result<u64, HpackError>
+        ensures {
+            (value : ℕ) → result ≡ Ok value
+              → (front : List ℕ) × (self.old ≡ front ++ self.new) × spec.Integer max (bit_and first max) front value
+        }
+    {
+        let prefix = first & max;
+        if prefix < max {
+            return Ok(prefix as u64);
+        }
+        let mut value: u64 = max as u64;
+        let mut weight: u64 = 1;
+        let mut count: usize = 0;
+        while count < MAX_CONTINUATION {
+            let byte = self.u8()?;
+            value += (byte % 128) as u64 * weight;
+            if byte < 128 {
+                return Ok(value);
+            }
+            weight *= 128;
+            count += 1;
+        }
+        Err(HpackError::IntegerTooLong)
+    }
+
+    /// A string literal (RFC 7541, 5.2): a byte whose high bit says whether it is Huffman-coded and whose other seven
+    /// are the prefix of its length, then that many bytes, decoded if they are Huffman-coded.
+    #[total]
+    pub fn string(&mut self) -> Result<Vec<u8>, HpackError>
+        ensures {
+            (text : List ℕ) → result ≡ Ok text
+              → (first : ℕ) × (size coded : List ℕ) × (self.old ≡ first ∷ (size ++ (coded ++ self.new)))
+                  × spec.Integer 127 (bit_and first 127) size (length coded) × spec.Literal first coded text
+        }
+    {
+        let first = self.u8()?;
+        let length = self.integer(first, 0x7f)?;
+        if length > self.rest.len() as u64 {
+            return Err(HpackError::Truncated);
+        }
+        let coded = self.take(length as usize)?;
+        if first >= 0x80 {
+            huffman::decode(coded)
+        } else {
+            Ok(coded.to_vec())
+        }
+    }
+}

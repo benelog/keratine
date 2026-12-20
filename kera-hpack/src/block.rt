@@ -1,0 +1,107 @@
+//! Decoding a header block (RFC 7541, 3 and 6): its representations, in order, against a dynamic table that lasts
+//! from block to block.
+//!
+//! `decode_block` is total, so no block can panic the program, whatever its bytes. It reads through `Reader`, whose
+//! contracts say that each read takes a front of what is left, and looks up indices with `Table::get`, whose contract
+//! says that an index it accepts names an entry. Its own contract is that the fields it returns weigh no more than
+//! the limit on a header list.
+
+use crate::reader::{HpackError, Reader};
+use crate::table::Table;
+
+ghost { use Rattle.kera_hpack.specs.Hpack as spec };
+
+/// A decoded field: its name, its value, and whether it was never to be indexed (RFC 7541, 6.2.3).
+pub type Decoded = (Vec<u8>, Vec<u8>, bool);
+
+/// Decodes `block` into its fields, updating `table` as it goes.
+///
+/// The fields' sizes, each 32 bytes more than its name and value as `SETTINGS_MAX_HEADER_LIST_SIZE` counts them, may
+/// add up to `max_list`. `update_required` says that the block has to start with a dynamic table size update, as it
+/// does after the decoder lowered its limit. On an error, `table` may have changed, and the connection has to end.
+#[total]
+pub fn decode_block(table: &mut Table, block: &[u8], max_list: usize, update_required: bool) -> Result<Vec<Decoded>, HpackError>
+    ensures { (fields : _) → result ≡ Ok fields → spec.list_size fields ≤ max_list }
+{
+    let mut reader = Reader::new(block);
+    let mut fields: Vec<Decoded> = Vec::new();
+    let mut weight: usize = 0;
+    let mut updated = false;
+    while reader.remaining() > 0 {
+        let first = reader.u8()?;
+        if first >= 0x20 && first < 0x40 {
+            // A dynamic table size update (6.3), which may only come before the first field.
+            if fields.len() > 0 {
+                return Err(HpackError::LateSizeUpdate);
+            }
+            let capacity = reader.integer(first, 0x1f)?;
+            table.set_capacity(capacity)?;
+            updated = true;
+        } else {
+            if update_required && !updated {
+                return Err(HpackError::MissingSizeUpdate);
+            }
+            let field = representation(&mut reader, table, first)?;
+            weight = add_field(weight, &field, max_list)?;
+            fields.push(field);
+        }
+    }
+    if update_required && !updated {
+        return Err(HpackError::MissingSizeUpdate);
+    }
+    Ok(fields)
+}
+
+/// The field that a representation starting with `first` gives: indexed (6.1), or a literal with incremental
+/// indexing, without indexing or never indexed (6.2), whose name is indexed or a literal.
+#[total]
+fn representation(reader: &mut Reader, table: &mut Table, first: u8) -> Result<Decoded, HpackError>
+    ensures { (field : _) → result ≡ Ok field → (front : List ℕ) × (reader.old ≡ front ++ reader.new) }
+{
+    if first >= 0x80 {
+        let index = reader.integer(first, 0x7f)?;
+        let (name, value) = table.get(index)?;
+        return Ok((name.to_vec(), value.to_vec(), false));
+    }
+    if first >= 0x40 {
+        let index = reader.integer(first, 0x3f)?;
+        let name = literal_name(reader, table, index)?;
+        let value = reader.string()?;
+        table.insert(name.clone(), value.clone());
+        return Ok((name, value, false));
+    }
+    let never = first >= 0x10;
+    let index = reader.integer(first, 0x0f)?;
+    let name = literal_name(reader, table, index)?;
+    let value = reader.string()?;
+    Ok((name, value, never))
+}
+
+/// A literal's name: a string literal if `index` is 0, and otherwise the name of the entry of `index`.
+#[total]
+fn literal_name(reader: &mut Reader, table: &Table, index: u64) -> Result<Vec<u8>, HpackError>
+    ensures { (name : _) → result ≡ Ok name → (front : List ℕ) × (reader.old ≡ front ++ reader.new) }
+{
+    if index == 0 {
+        return reader.string();
+    }
+    let (name, _) = table.get(index)?;
+    Ok(name.to_vec())
+}
+
+/// `weight` with `field`'s size added, if that is at most `max_list`.
+#[total]
+fn add_field(weight: usize, field: &Decoded, max_list: usize) -> Result<usize, HpackError>
+    ensures { (sum : ℕ) → result ≡ Ok sum → (sum ≡ weight + spec.field_size field.now) × (sum ≤ max_list) }
+{
+    let name = field.0.len();
+    let value = field.1.len();
+    if name > max_list || value > max_list - name || 32 > max_list - name - value {
+        return Err(HpackError::ListTooLarge);
+    }
+    let size = 32 + name + value;
+    if weight > max_list - size {
+        return Err(HpackError::ListTooLarge);
+    }
+    Ok(weight + size)
+}
