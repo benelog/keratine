@@ -693,6 +693,21 @@ fn keeps_a_whole_response_that_a_late_reset_follows() {
 }
 
 #[test]
+fn holds_a_closed_stream_until_it_is_released() {
+    let (mut h2, mut peer) = open();
+    let reset = h2.open_stream(&get(), true).unwrap();
+    assert_eq!((h2.active_streams(), h2.held_streams()), (2, 2));
+    // One stream ends and the other is reset by the server: neither is open, and both are kept until released.
+    h2.receive(&peer.headers(1, &[(":status", "200")], true)).unwrap();
+    h2.receive(&raw(4, frame::RST_STREAM, 0, reset, &[0, 0, 0, 2])).unwrap();
+    assert_eq!((h2.active_streams(), h2.held_streams()), (0, 2));
+    h2.release(1);
+    assert_eq!(h2.held_streams(), 1);
+    h2.release(reset);
+    assert_eq!(h2.held_streams(), 0);
+}
+
+#[test]
 fn takes_no_error_after_the_response_as_the_end_of_the_request() {
     let mut h2 = Connection::new(Config::default());
     h2.receive(&settings(&[])).unwrap();

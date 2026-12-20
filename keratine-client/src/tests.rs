@@ -1456,3 +1456,88 @@ fn a_body_dropped_halfway_resets_its_http2_stream_and_the_connection_goes_on() {
     drop(client);
     assert_eq!(server.join().unwrap(), Err(kera_h2::ErrorCode::CANCEL.0));
 }
+
+/// How the server ends a stream that the caller holds: the rest of its body with END_STREAM, or RST_STREAM.
+#[derive(Clone, Copy, PartialEq)]
+enum HeldEnd {
+    Whole,
+    Reset,
+}
+
+/// A server that sends the first request's head, ends that stream as `end` says once told to, and then answers each
+/// later request whole until the client closes. Gives back how many more connections came.
+fn serve_a_held_stream(end: HeldEnd) -> (u16, std::sync::mpsc::Sender<()>, JoinHandle<usize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (go, told) = std::sync::mpsc::channel::<()>();
+    let handle = thread::spawn(move || {
+        let mut peer = H2Peer::accept(&listener);
+        let held = peer.requests(1).remove(0);
+        peer.head(held.id, &[(":status", "200"), ("content-length", "4")], false);
+        told.recv().unwrap();
+        match end {
+            HeldEnd::Whole => peer.data(held.id, b"held", true),
+            HeldEnd::Reset => peer.reset(held.id, kera_h2::ErrorCode::INTERNAL_ERROR),
+        }
+        while let Some(request) = peer.requests(1).pop() {
+            peer.head(request.id, &[(":status", "200")], false);
+            peer.data(request.id, echo(&request).as_bytes(), true);
+        }
+        listener.set_nonblocking(true).unwrap();
+        let mut more = 0;
+        while listener.accept().is_ok() {
+            more += 1;
+        }
+        more
+    });
+    (port, go, handle)
+}
+
+/// A stream that the caller holds keeps its connection in the pool, however long it has closed in the protocol: the
+/// pool's sweep for another origin doesn't close it, and a request to its own origin takes it.
+fn a_held_stream_keeps_its_connection(end: HeldEnd) {
+    let (port, go, server) = serve_a_held_stream(end);
+    let (other_port, other) = serve_h2_at_once(1);
+    let config = ClientConfig { idle_timeout: Duration::from_millis(200), ..h2_client().config().clone() };
+    let client = h2_client().with_config(config);
+    let mut held = client.send_streaming(&Request::get(&url(port, "/held")).unwrap()).unwrap();
+    assert!(held.is_http2());
+    go.send(()).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    // This request reads what came while the connection waited, the held stream's end among it, so the held stream
+    // has closed in the protocol; this request's stream is then released, while the caller still holds the other.
+    let during = client.get(&url(port, "/during")).unwrap();
+    assert!(during.reused_connection());
+    assert_eq!(during.text().unwrap(), "GET /during 0");
+    // The caller holds the stream past `idle_timeout` without reading.
+    thread::sleep(Duration::from_millis(300));
+    // A request to another origin sweeps the pool, and the held stream's connection stays: the pool holds both.
+    assert_eq!(client.get(&url(other_port, "/other")).unwrap().text().unwrap(), "GET /other 0");
+    assert_eq!(client.http2_connections(), 2);
+    // A request to its own origin takes it.
+    let also = client.get(&url(port, "/also")).unwrap();
+    assert!(also.reused_connection());
+    assert_eq!(also.text().unwrap(), "GET /also 0");
+    match end {
+        HeldEnd::Whole => assert_eq!(read_all(&mut held, 100).unwrap(), b"held"),
+        HeldEnd::Reset => assert!(matches!(read_all(&mut held, 100), Err(ClientError::Http2(_)))),
+    }
+    drop(held);
+    let next = client.get(&url(port, "/next")).unwrap();
+    assert!(next.reused_connection());
+    assert_eq!(next.text().unwrap(), "GET /next 0");
+    assert_eq!(client.http2_connections(), 2);
+    drop(client);
+    assert_eq!(server.join().unwrap(), 0);
+    assert_eq!(other.join().unwrap().1, 0);
+}
+
+#[test]
+fn a_held_stream_that_ended_keeps_its_connection_past_the_idle_timeout() {
+    a_held_stream_keeps_its_connection(HeldEnd::Whole);
+}
+
+#[test]
+fn a_held_stream_that_the_server_reset_keeps_its_connection_past_the_idle_timeout() {
+    a_held_stream_keeps_its_connection(HeldEnd::Reset);
+}

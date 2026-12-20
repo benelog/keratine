@@ -48,7 +48,8 @@ struct Shared {
     reading: bool,
     /// Why the connection can't be used any more: its end, an error of the socket, or a connection error.
     failure: Option<ClientError>,
-    /// When the last stream was released, for the pool's idle timeout.
+    /// When the last stream that a caller held was released, for the pool's idle timeout. It counts only while no
+    /// stream is held, so opening one doesn't touch it.
     idle_since: Instant,
     /// How long the rest of a TLS record may take, once part of it has come.
     read_timeout: Duration,
@@ -139,6 +140,26 @@ impl Shared {
             if self.failure.is_none() && since.elapsed() >= self.read_timeout {
                 self.failure = Some(ClientError::Io("a TLS record of the HTTP/2 connection stopped halfway".to_string()));
             }
+        }
+    }
+
+    /// Whether no caller holds a stream of the connection. A stream is held from `open_stream` until it is released,
+    /// whatever its state, so one that has closed in the protocol, by its end or the server's reset, is held until its
+    /// caller has taken what came; `active_streams`, which counts only open streams, is for the server's limit.
+    fn holds_no_stream(&self) -> bool {
+        self.h2.held_streams() == 0
+    }
+
+    /// Whether the connection has held no stream for `idle_timeout`.
+    fn idled_out(&self, idle_timeout: Duration) -> bool {
+        self.holds_no_stream() && self.idle_since.elapsed() >= idle_timeout
+    }
+
+    /// Releases stream `id`, and marks the time if it was the last that a caller held.
+    fn release(&mut self, id: u32) {
+        self.h2.release(id);
+        if self.holds_no_stream() {
+            self.idle_since = Instant::now();
         }
     }
 }
@@ -244,7 +265,7 @@ impl H2Connection {
     }
 
     /// Reads whatever has come while the connection was idle, such as a GOAWAY, and says whether a new request may
-    /// use it: it hasn't failed or gone away, and it hasn't been idle longer than `idle_timeout`.
+    /// use it: it hasn't failed or gone away, and it hasn't held no stream for longer than `idle_timeout`.
     pub(crate) fn is_usable(&self, idle_timeout: Duration) -> bool {
         let Ok(mut shared) = self.lock() else { return false };
         // The read takes only what has come, so it doesn't wait; a thread with the reader's turn reads for itself.
@@ -252,26 +273,22 @@ impl H2Connection {
             shared.read_once();
         }
         shared.check_stall();
-        let idle = shared.h2.active_streams() == 0;
-        shared.failure.is_none() && shared.h2.is_open() && !(idle && shared.idle_since.elapsed() >= idle_timeout)
+        shared.failure.is_none() && shared.h2.is_open() && !shared.idled_out(idle_timeout)
     }
 
-    /// Whether the connection has failed, gone away or idled past `idle_timeout`, as far as can be seen without
+    /// Whether the connection has failed, gone away or held no stream for `idle_timeout`, as far as can be seen without
     /// waiting: one whose lock another thread holds is in use, and hasn't ended. Reads nothing, for the pool's sweep.
     pub(crate) fn has_ended(&self, idle_timeout: Duration) -> bool {
         match self.shared.try_lock() {
-            Ok(shared) => {
-                let idle = shared.h2.active_streams() == 0 && !shared.reading;
-                shared.failure.is_some() || !shared.h2.is_open() || (idle && shared.idle_since.elapsed() >= idle_timeout)
-            }
+            Ok(shared) => shared.failure.is_some() || !shared.h2.is_open() || (!shared.reading && shared.idled_out(idle_timeout)),
             Err(_) => false,
         }
     }
 
-    /// Whether no request is using the connection.
+    /// Whether no request is using the connection: no caller holds a stream of it, and no thread is reading it.
     pub(crate) fn is_idle(&self) -> bool {
         match self.lock() {
-            Ok(shared) => shared.h2.active_streams() == 0 && !shared.reading,
+            Ok(shared) => shared.holds_no_stream() && !shared.reading,
             Err(_) => true,
         }
     }
@@ -341,11 +358,8 @@ impl H2Connection {
         if held > 0 {
             shared.h2.consume(id, held);
         }
-        shared.h2.release(id);
+        shared.release(id);
         let _ = shared.flush();
-        if shared.h2.active_streams() == 0 {
-            shared.idle_since = Instant::now();
-        }
         drop(shared);
         self.changed.notify_all();
     }
@@ -599,11 +613,8 @@ impl H2Body {
             // What is left is the caller's, so the stream gives back what it held and goes.
             shared.h2.consume(id, self.held);
             self.held = 0;
-            shared.h2.release(id);
+            shared.release(id);
             self.open = false;
-            if shared.h2.active_streams() == 0 {
-                shared.idle_since = Instant::now();
-            }
         }
         let _ = shared.flush();
         drop(shared);

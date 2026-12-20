@@ -223,6 +223,12 @@ impl Connection {
         self.streams.iter().filter(|stream| !stream.state.is_closed()).count()
     }
 
+    /// How many streams this side still keeps, from `open_stream` until `release` or `reset`, whatever their state: a
+    /// stream that has closed is kept until the caller has taken its response, which `active_streams` doesn't count.
+    pub fn held_streams(&self) -> usize {
+        self.streams.len()
+    }
+
     /// Whether `open_stream` would take a stream now.
     pub fn can_open_stream(&self) -> bool {
         let limit = self.peer_max_streams.min(self.config.max_concurrent_streams) as usize;

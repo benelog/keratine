@@ -192,6 +192,7 @@ A server that chooses HTTP/2 gets one connection for its origin, and every reque
 Threads that start at once on an origin with no connection wait, within `connect_timeout`, for the one that opens it, rather than each opening their own; if the server chooses HTTP/1.1, they open their own, and later requests to that origin don't wait.
 A stream that the server refused, by `REFUSED_STREAM` or a GOAWAY below it, is sent again on a new connection whatever its method, since the server did not act on it.
 A request waits within `head_timeout` for a free stream if the server's `SETTINGS_MAX_CONCURRENT_STREAMS` are all in use.
+An HTTP/2 connection is idle, for `idle_timeout`, `idle_connections()` and `close_idle()`, only while no request holds a stream of it, so a body from `send_streaming` that has fully come but not been read keeps its connection.
 Over HTTP/2, the request's `Host` becomes `:authority`, names go in lower case, and `Keep-Alive`, `Proxy-Connection`, `Upgrade`, and `TE` other than `trailers` are left out, since they belong to HTTP/1.1's connections.
 
 ## Errors
