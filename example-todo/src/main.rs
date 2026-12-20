@@ -7,6 +7,7 @@
 //! todo --db postgres://user:password@127.0.0.1:5432/todo
 //! todo --db http://127.0.0.1:8099           # a libSQL server; libsql://db.turso.io?authToken=… for Turso
 //! todo --port 9090
+//! todo --cert chain.pem --key key.pem      # HTTPS on 8443 too, with h2 by ALPN; --https-port moves it
 //! todo --otel http://localhost:4000        # traces to an OTLP/HTTP collector, such as Spider Sense
 //! todo --workers 4               # threads that run handlers; 32 by default
 //! todo --log /var/log/todo.log   # the rolling log file; logs/todo.log by default
@@ -30,13 +31,14 @@ mod todo;
 
 use kera_log::{error, info, Console, Logger, Pattern, RollingFile};
 use kera_otlp::Endpoint;
-use keratine::ServerConfig;
+use keratine::{Listen, ServerConfig};
 use keratine_db::{scheme_of, Database, DbError, Drivers, PoolConfig};
 use keratine_libsql::LibsqlDriver;
 use keratine_mysql::MySqlDriver;
 use keratine_otel::{Otel, OtelConfig};
 use keratine_postgres::PostgresDriver;
 use keratine_sqlite::SqliteDriver;
+use keratine_tls::Tls;
 
 use repository::TodoRepository;
 
@@ -46,6 +48,10 @@ struct Settings {
     otel_url: Option<String>,
     workers: Option<usize>,
     log_path: String,
+    /// HTTPS's port, and the certificate chain and its key in PEM files; HTTPS is served only with both files.
+    https_port: u16,
+    cert: Option<String>,
+    key: Option<String>,
 }
 
 fn read_settings() -> Result<Settings, String> {
@@ -55,6 +61,9 @@ fn read_settings() -> Result<Settings, String> {
         otel_url: None,
         workers: None,
         log_path: "logs/todo.log".to_string(),
+        https_port: 8443,
+        cert: None,
+        key: None,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -65,12 +74,18 @@ fn read_settings() -> Result<Settings, String> {
             ("--db", Some(url)) => settings.db_url = url,
             ("--otel", Some(url)) => settings.otel_url = Some(url),
             ("--log", Some(path)) => settings.log_path = path,
+            ("--https-port", Some(port)) => settings.https_port = port.parse().map_err(|_| format!("not a port: {}", port))?,
+            ("--cert", Some(path)) => settings.cert = Some(path),
+            ("--key", Some(path)) => settings.key = Some(path),
             ("--workers", Some(count)) => {
                 settings.workers = Some(count.parse().ok().filter(|&count| count > 0).ok_or(format!("not a count: {}", count))?)
             }
             (other, _) => return Err(format!("unknown or incomplete option: {}", other)),
         }
         i += 2;
+    }
+    if settings.cert.is_some() != settings.key.is_some() {
+        return Err("--cert and --key go together".to_string());
     }
     Ok(settings)
 }
@@ -83,6 +98,17 @@ fn open_database(settings: &Settings) -> Result<Database, DbError> {
         None => format!("sqlite:{}", settings.db_url),
     };
     drivers.open(&url, PoolConfig::default())
+}
+
+/// Where to listen: HTTP on `--port`, and HTTPS on `--https-port` with `--cert` and `--key`, whose mistakes are
+/// found here, before either port is open.
+fn listens(settings: &Settings) -> Result<Vec<Listen>, String> {
+    let mut listens = vec![Listen::plain(&format!("0.0.0.0:{}", settings.port))];
+    if let (Some(cert), Some(key)) = (&settings.cert, &settings.key) {
+        let tls = Tls::from_pem_files(cert, key).map_err(|error| error.to_string())?;
+        listens.push(Listen::tls(&format!("0.0.0.0:{}", settings.https_port), tls));
+    }
+    Ok(listens)
 }
 
 /// Tracing, if `--otel` or the environment asks for it.
@@ -156,12 +182,23 @@ fn main() {
     if let Some(otel) = &otel {
         app.observe(otel.clone());
     }
-    // HTTP/2 with prior knowledge beside HTTP/1.1, for a proxy in front or `curl --http2-prior-knowledge`.
+    // HTTP/2 beside HTTP/1.1: by ALPN over TLS, for a browser, and with prior knowledge in cleartext, for a proxy in
+    // front or `curl --http2-prior-knowledge`.
     let defaults = ServerConfig { http2: true, ..ServerConfig::default() };
     app.config(ServerConfig { workers: settings.workers.unwrap_or(defaults.workers), ..defaults });
-    match app.start(settings.port) {
+    let listens = match listens(&settings) {
+        Ok(listens) => listens,
+        Err(message) => {
+            error!(log, "cannot serve HTTPS: {}", message);
+            std::process::exit(1);
+        }
+    };
+    match app.serve(listens) {
         Ok(server) => {
             info!(log, "Todo: http://localhost:{}", server.port());
+            if let Some(secure) = server.addresses().get(1) {
+                info!(log, "Todo: https://localhost:{}", secure.port());
+            }
             server.join();
         }
         Err(error) => {

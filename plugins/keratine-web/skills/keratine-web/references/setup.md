@@ -97,6 +97,7 @@ A crate is used in code by the name after the colon.
 | An HTTP client, for `http` and `https` | `@keratine//keratine-client:keratine_client` |
 | Tracing with OpenTelemetry | `@keratine//keratine-otel:keratine_otel`, `@keratine//kera-otlp:kera_otlp` |
 | Responses sent as gzip, where no proxy compresses | `@keratine//keratine-gzip:keratine_gzip` |
+| HTTPS on the server, with HTTP/2 by ALPN | `@keratine//keratine-tls:keratine_tls` |
 | JSON types named directly (`kera_json::Json`) | `@keratine//kera-json:kera_json`; `keratine` passes `Json`, `ToJson`, `FromJson` and `JsonError` on, so a handler needs no more |
 | Logging | `@keratine//kera-log:kera_log` |
 | Templates | `@keratine//kera-template:kera_template`, and `template_sources` (see [observability-and-pages.md](observability-and-pages.md)) |
@@ -162,7 +163,7 @@ bazel test //...              # every rattle_test
 - The first build in a project proves Rattle's standard library in the project's own output base, about a quarter of an hour on 8 cores. Later builds reuse it.
 - Do not start a build while files are still being written: a `mod` whose file does not exist yet fails the build.
 - The executable is `bazel-bin/app`, an x86-64 Linux binary. Rattle's library cannot start a process, and there is no cross-compilation, so the machine that runs it is x86-64 Linux with AVX2 too.
-- The server listens on plain HTTP. In production a proxy in front terminates TLS, compresses, and buffers large uploads. Where the one in front doesn't compress, as Cloud Run's doesn't, `app.after(keratine_gzip::filter)` does (see [web.md](web.md#compression)).
+- The server listens on plain HTTP, and on HTTPS with `keratine-tls` (see [web.md](web.md#https)). In production a proxy in front may still terminate TLS, for what `keratine-tls` leaves out such as reloading certificates and ACME, and buffers large uploads. Where the one in front doesn't compress, as Cloud Run's doesn't, `app.after(keratine_gzip::filter)` does (see [web.md](web.md#compression)).
 - Arguments and the environment are read with `std::env::args()` and `std::env::var(...)`, as `example-todo` does for `--port`, `--db` and `DATABASE_URL`.
 - On Cloud Run, a program that looks up a host by name (a database, an API through `keratine_client`, an OpenTelemetry collector) needs the second-generation execution environment: `gcloud run deploy --execution-environment gen2`. The first generation, the default, runs containers under gVisor, where Rattle's std loses every name server's answer, and the program fails at its first lookup with `failed to lookup address information: no name server answered`, often after `cannot resolve HOST:`. A server that calls nothing by name runs on either.
 

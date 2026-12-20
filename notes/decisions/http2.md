@@ -198,8 +198,8 @@ Rejected:
 ## HTTP/2 in the server: prior knowledge (#36)
 
 `keratine-core` serves HTTP/2 over cleartext TCP to a client that opens with the 24-byte preface (RFC 9113, 3.3), beside HTTP/1.1 on the same port, when `ServerConfig::http2` is on.
-The server has no TLS yet, so it can't be offered `h2` by ALPN; what it can serve is what a proxy speaks to the server behind it, such as Envoy, HAProxy with `proto h2` or nginx's `grpc_pass`, and what a gRPC client speaks without TLS.
-A browser gains nothing: it takes HTTP/2 only over TLS, which #39 brings, and hands this code its connections.
+In cleartext it serves what a proxy speaks to the server behind it, such as Envoy, HAProxy with `proto h2` or nginx's `grpc_pass`, and what a gRPC client speaks without TLS.
+A browser takes HTTP/2 only over TLS, which `keratine-tls` brought in #39: a connection whose handshake chose `h2` by ALPN comes to this code the same way, its bytes through the TLS layer ("HTTPS: TLS from a crate beside the server (#39)" in `decisions/server.md`).
 
 Who gains: a proxy that multiplexes many clients' requests onto a few connections to the server gets them answered at once instead of one at a time on each connection, and a gRPC client without TLS can call the server.
 Who doesn't: a browser, and a client that sends one request at a time, which gets the same answer over HTTP/1.1 in fewer bytes; `notes/load.md` measured the two.
@@ -207,6 +207,9 @@ Who doesn't: a browser, and a client that sends one request at a time, which get
 **Off by default.**
 HTTP/2 adds a surface that has been attacked many times (Rapid Reset, CONTINUATION floods, HPACK bombs, settings floods), and a server that browsers reach directly gains nothing from it, so an application turns it on when a proxy or a gRPC client in front speaks it.
 `example-todo` turns it on, so `curl --http2-prior-knowledge` reaches it.
+Over TLS the default is the other way, decided on 20 December 2026 (#39): the TLS port offers `h2` and `http/1.1` by ALPN with no setting, and `keratine_tls::Tls::http2(false)` turns `h2` off for that port.
+The two differ because of who chooses: over TLS the client asks for `h2` by ALPN and the server agrees, so only a client that speaks HTTP/2 gets it, and a browser, which gains from it, gets it with nothing set; in cleartext the first bytes choose for any client, with no question asked, which suits a proxy that the operator put there and nothing else.
+The limits below hold the same over both.
 
 **The protocol is `kera-h2`'s, fed from bytes.**
 `kera_h2::ServerConnection` beside the client's `Connection`, in new modules: `server.rs` takes the bytes that came and gives whole requests as events and the bytes to send, with no socket, thread or clock of its own, so the tests drive it frame by frame and TLS can hand it connections later.
@@ -284,7 +287,6 @@ The one it failed, 3.5 #2, sends bytes that aren't the preface and expects GOAWA
 
 Left out:
 
-- `h2` over TLS, which is what browsers need; it waits on #39, which hands this code the connections that ALPN chose.
 - The `Upgrade: h2c` of RFC 7540, which RFC 9113 removed.
 - Server push: the server never sends PUSH_PROMISE.
 - gRPC's own framing and response trailers, extended CONNECT for WebSockets (RFC 8441), and priorities (RFC 9218).

@@ -20,6 +20,9 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   `send_streaming` gives a body as an `io::Read` as it comes, as large as it likes or without end, while a reader that falls behind holds an HTTP/2 server at the stream's window.
 * **HTTP/2 behind a proxy.**
   With `ServerConfig::http2` on, the server also speaks HTTP/2 with prior knowledge on the same port, as Envoy, HAProxy, nginx's `grpc_pass` and gRPC clients without TLS do, and runs a connection's streams on as many workers as are free; its limits answer Rapid Reset, CONTINUATION floods, HPACK bombs and settings floods.
+* **HTTPS, and HTTP/2 for browsers.**
+  `keratine-tls` puts `kera-tls`'s TLS 1.3 under a listener, so one server serves cleartext on one port and HTTPS on another, and a handshake runs on a parked connection that holds no thread.
+  The TLS port offers `h2` and `http/1.1` by ALPN, so a browser gets HTTP/2 with no setting; a program that serves no HTTPS builds none of the TLS stack.
 * **Plain functions.**
   A handler is `Fn(&Request) -> Result<Response, HttpError>`, registered as a closure or a function name, and what runs is what the code registers.
 * **Failures are values.**
@@ -43,7 +46,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 
 | Module | Crate | What it is |
 |---|---|---|
-| `keratine-core` | `keratine` | The HTTP/1.1 server, with HTTP/2 by prior knowledge when asked, routing, requests, responses and filters |
+| `keratine-core` | `keratine` | The HTTP/1.1 server, with HTTP/2 by prior knowledge when asked and by ALPN under `keratine-tls`, routing, requests, responses and filters |
 | `keratine-db` | `keratine_db` | Values, rows, the `Connection` trait, a connection pool, transactions, and `Drivers`, which picks a driver by a URL |
 | `keratine-sqlite` | `keratine_sqlite` | The SQLite driver, over SQLite's C library |
 | `keratine-mysql` | `keratine_mysql` | The MySQL driver, in Rattle |
@@ -53,6 +56,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `keratine-client` | `keratine_client` | An HTTP/1.1 client over TCP and over TLS 1.3, with a proved response parser, and HTTP/2 over TLS when the server chooses it |
 | `keratine-otel` | `keratine_otel` | OpenTelemetry traces of requests and their SQL statements |
 | `keratine-gzip` | `keratine_gzip` | A filter that sends responses as gzip, where no proxy in front compresses them |
+| `keratine-tls` | `keratine_tls` | HTTPS for the server: TLS 1.3 from `kera-tls` under a listener, with `h2` and `http/1.1` by ALPN |
 | `keratine-static` | `keratine_static` | Static files built into the program, served with a type by extension, an `ETag` and 304s |
 | `kera-json` | `kera_json` | JSON values, parsing and writing |
 | `kera-log` | `kera_log` | Logging: levels, named loggers, appenders, rolling files and patterns, with a logger passed as a value |
@@ -147,6 +151,7 @@ The first build proves Rattle's standard library and the crates it uses, which t
 | gzip compression | `@keratine//kera-gzip:kera_gzip` |
 | Dates, zones as fixed offsets, RFC 3339 | `@keratine//kera-time:kera_time` |
 | Responses sent as gzip, with no proxy in front | `@keratine//keratine-gzip:keratine_gzip` |
+| HTTPS for the server, with HTTP/2 by ALPN | `@keratine//keratine-tls:keratine_tls`, and see "HTTPS" below |
 | Static files inside the executable | `@keratine//keratine-static:keratine_static`, `@keratine//kera-embed:kera_embed`, and see "Static files" below |
 
 The SQLite driver links SQLite's C library, so a program that uses it takes three more steps:
@@ -323,6 +328,26 @@ A file is found in a table by its path, so `/static/../anything` and every other
 Its `Content-Type` comes from its extension, `application/octet-stream` when the table doesn't know it, and its `ETag` is the SHA-256 that the build computed, so a request whose `If-None-Match` names it gets a 304 with no body.
 `example-todo` serves its stylesheet this way, and `notes/decisions/static.md` says why.
 
+## HTTPS
+
+The server serves TLS 1.3 itself, through `keratine-tls`, with a P-256 certificate and its chain in PEM files, such as Let's Encrypt's `fullchain.pem` and `privkey.pem` for an ECDSA certificate:
+
+```rust
+use keratine::{Listen, ServerConfig};
+use keratine_tls::Tls;
+
+let tls = Tls::from_pem_files("fullchain.pem", "privkey.pem")?;   // every mistake in them is an error here
+app.serve(vec![Listen::plain("0.0.0.0:8080"), Listen::tls("0.0.0.0:8443", tls)])?.join();
+```
+
+`serve` takes any number of listeners, so a health check or a proxy may keep cleartext on one port while browsers use the other, and it opens no port if a listener's TLS can't start.
+A handler tells HTTPS from cleartext with `req.is_secure()` or `req.scheme()`, for a redirect or a `Secure` cookie.
+The TLS port offers `h2` and then `http/1.1` by ALPN, so a browser gets HTTP/2 with no setting, and `Tls::http2(false)` offers `http/1.1` alone; `ServerConfig::http2`, which serves HTTP/2 with prior knowledge in cleartext, stays off by default, since there the first bytes choose for any client.
+`example-todo` serves HTTPS on 8443 beside HTTP with `--cert chain.pem --key key.pem`, and `keratine-tls/README.md` has the commands that make a certificate for `localhost` and fetch its API with `curl --cacert`.
+
+A proxy in front is still better for reloading a certificate without a restart, several certificates chosen by `server_name`, ACME, client certificates, TLS 1.2 for old clients, an RSA certificate, and large uploads from many clients, which it buffers to disk.
+Redirecting cleartext to HTTPS is a `before` filter that the application writes, as `notes/decisions/server.md` ("HTTPS: TLS from a crate beside the server (#39)") says with the rest.
+
 ## Tracing
 
 One `Otel` value observes both tiers: `App::observe` gives it every request, and `Database::observed` every statement.
@@ -485,7 +510,7 @@ Every crate builds, and every test passes, with the compiler bootstrapped from R
 
 | What | Verdict |
 |---|---|
-| `kera-json`, `kera-log`, `kera-time`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-webpki-algs`, `kera-tls`, `kera-wipe`, `kera-gzip`, `kera-otlp`, `kera-hpack`, `kera-h2`, `kera-template` and its compiler, `kera-embed` and its tool, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-libsql`, `keratine-sqlite`, `keratine-otel`, `keratine-gzip`, `keratine-static`, `keratine-test` | Proved memory safe, every module, with their tests |
+| `kera-json`, `kera-log`, `kera-time`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-webpki-algs`, `kera-tls`, `kera-wipe`, `kera-gzip`, `kera-otlp`, `kera-hpack`, `kera-h2`, `kera-template` and its compiler, `kera-embed` and its tool, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-libsql`, `keratine-sqlite`, `keratine-otel`, `keratine-gzip`, `keratine-static`, `keratine-tls`, `keratine-test` | Proved memory safe, every module, with their tests |
 | `third_party/rustcrypto-sha2` and `third_party/cfg-if`, RustCrypto's SHA-2 compression ported to weigh against `kera-sha` (#24), which nothing else uses | Proved memory safe, with their tests |
 | `third_party/rustls-webpki` 0.104.0-alpha.9 (#34), `third_party/rustls-pki-types` 1.16.0 and `third_party/untrusted` 0.9.0, ported for `kera-tls` (#25), and the shims `third_party/zeroize` and `third_party/base64` | Proved memory safe, with their tests; pki-types' one unsafe call, whose `requires` its `proofs/` proves |
 | `keratine-mysql`'s, `keratine-postgres`'s, `keratine-libsql`'s, `kera-tls`'s and `keratine-client`'s `live_check`, and `kera-tls`'s `live_server` | Executables with an unconditional verdict |
@@ -521,6 +546,7 @@ Both live checks also run nested transactions, isolation levels and read-only tr
 `TlsStream::handshake_times` gives how long a handshake's key exchange, chain, CertificateVerify and key schedule took, which the live check prints; `notes/load.md` has them against an RSA chain and an ECDSA one.
 Its server answers RFC 8448's ClientHello with the trace's ServerHello and handshake keys, serves its own client over each suite and both groups, and serves `curl --tlsv1.3` and `openssl s_client -tls1_3`, which reports the ALPN protocol that it chose.
 Its live check also passes against `github.com`, `example.com` and `www.rfc-editor.org`, whose chains need P-384 keys.
+`example-todo` with a certificate serves its API over HTTPS to `curl --cacert`, over HTTP/2 by ALPN and over HTTP/1.1 with `--http1.1`, and to `keratine-client` in its tests, and a client that stalls in the handshake is closed at `head_timeout` while others are served; `keratine-tls/README.md` lists the run.
 `keratine-client`'s live check (`bazel run //keratine-client:live_check`) fetches `http://example.com/` and `https://www.google.com/`, and pages framed by `Content-Length` over both, each twice, the second time over the connection that the first one kept.
 `https://www.google.com/`, `https://github.com/` and `https://example.com/` choose HTTP/2, and four fetches at once from four threads share the origin's one connection.
 Four more at once on a new client, which has no connection yet, open one between them: one thread opens it and the others wait for it.

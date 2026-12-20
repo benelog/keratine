@@ -13,6 +13,7 @@ pub struct Request {
     body: Vec<u8>,
     path_params: Vec<(String, String)>,
     remote_addr: Option<String>,
+    is_secure: bool,
 }
 
 impl Request {
@@ -35,6 +36,7 @@ impl Request {
             body: Vec::new(),
             path_params: Vec::new(),
             remote_addr: None,
+            is_secure: false,
         }
     }
 
@@ -73,6 +75,16 @@ impl Request {
 
     pub(crate) fn headers_mut(&mut self) -> &mut Headers {
         &mut self.headers
+    }
+
+    /// A request that came over TLS, or not, as a test builds one.
+    pub fn with_secure(mut self, is_secure: bool) -> Request {
+        self.is_secure = is_secure;
+        self
+    }
+
+    pub(crate) fn set_secure(&mut self, is_secure: bool) {
+        self.is_secure = is_secure;
     }
 
     pub(crate) fn set_remote_addr(&mut self, address: String) {
@@ -122,6 +134,21 @@ impl Request {
     }
 
     /// Whether the client asked for JSON in its `Accept` header.
+    /// Whether the request came over TLS, to the server itself: a proxy in front that ends TLS says so in a header,
+    /// such as `X-Forwarded-Proto`, which the application reads if it trusts the proxy.
+    pub fn is_secure(&self) -> bool {
+        self.is_secure
+    }
+
+    /// `https` for a request that came over TLS, and `http` otherwise, as `is_secure` tells.
+    pub fn scheme(&self) -> &'static str {
+        if self.is_secure {
+            "https"
+        } else {
+            "http"
+        }
+    }
+
     pub fn accepts_json(&self) -> bool {
         match self.headers.get("Accept") {
             Some(accept) => accept.contains("application/json"),

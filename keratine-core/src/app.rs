@@ -6,7 +6,7 @@ use kera_log::{info, Level, Logger};
 
 use crate::observe::{Outcome, Refused, RequestObserver};
 use crate::router::{split_path, Lookup, PathPattern, Router};
-use crate::server::{self, Server, ServerConfig};
+use crate::server::{self, Listen, Server, ServerConfig};
 use crate::{HttpError, Method, Request, Response, Status};
 
 /// What a handler returns.
@@ -326,12 +326,19 @@ impl App {
 
     /// Serves the app on every interface at `port`; port 0 picks a free one, which `Server::port` tells.
     pub fn start(self, port: u16) -> io::Result<Server> {
-        server::start(self, &format!("0.0.0.0:{}", port))
+        server::start(self, vec![Listen::plain(&format!("0.0.0.0:{}", port))])
     }
 
     /// Serves the app at `address`, such as `127.0.0.1:8080`.
     pub fn start_at(self, address: &str) -> io::Result<Server> {
-        server::start(self, address)
+        server::start(self, vec![Listen::plain(address)])
+    }
+
+    /// Serves the app at each of `listens`, such as cleartext on one port and TLS on another:
+    /// `app.serve(vec![Listen::plain("0.0.0.0:8080"), Listen::tls("0.0.0.0:8443", tls)])`. Each secure layer starts
+    /// before any port is opened, so a mistake in one fails here, with nothing listening.
+    pub fn serve(self, listens: Vec<Listen>) -> io::Result<Server> {
+        server::start(self, listens)
     }
 }
 

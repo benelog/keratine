@@ -40,6 +40,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
 
 - `bazel test //...` builds, proves and tests everything; the programs that link SQLite get a verdict that assumes its C functions.
 - `bazel run //example-todo:todo` serves the example on port 8080.
+  With `-- --cert $PWD/chain.pem --key $PWD/leaf.key` it serves HTTPS on 8443 too, with HTTP/2 by ALPN; `keratine-tls/README.md` makes a certificate and fetches it with `curl --cacert`.
   With `-- --otel http://localhost:4000` it sends traces to a Spider Sense started with `java -jar spider-sense.jar`.
 - `bazel run //keratine-mysql:live_check -- mysql://kera:kerapw@127.0.0.1:3307/keratine?allow_public_key_retrieval=true` checks the MySQL driver against a live server.
   `keratine-mysql/README.md` has the runs that cover each authentication path.
@@ -50,6 +51,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
 - `bazel run //kera-tls:live_server -- CHAIN_PEM KEY_PEM [PORT] [CONNECTIONS] [ALPN]` serves a page over TLS 1.3 on the loopback for `curl --tlsv1.3` and `openssl s_client -tls1_3`; `kera-tls/README.md` has the commands that make a certificate and fetch the page.
 - `bazel run //keratine-client:live_check` fetches `http://example.com/` and `https://www.google.com/` with the HTTP client, the second over HTTP/2 and four times at once over one connection, then four times at once on a new client, which opens one, and reads each as it comes with `send_streaming`, to its end and dropped halfway; other URLs can follow `--`.
 - `bazel run //keratine-core/bench:load -- 127.0.0.1:8080 /health 10 50 10` loads a running server over HTTP/1.1 with 50 kept-alive connections and then over HTTP/2 with 10 streams on each, and prints each rate; `notes/load.md` has the numbers.
+- `bazel run //keratine-tls/bench:load -- $PWD/ca.pem 127.0.0.1:8080 localhost:8443 /health 10 50` loads a running server in cleartext and over TLS on kept-alive connections, then over TLS with a handshake for each request; `notes/load.md` has the numbers.
 - `bazel run //kera-aead/bench:bench -- 5` measures how fast each AEAD seals, in turn; `notes/load.md` has the numbers.
 - `bazel run //kera-webpki-algs:bench -- CHAIN_PEM HOST` times rustls-webpki checking a chain with Keratine's signature algorithms; `notes/load.md` has the numbers.
 - `bazel run //kera-gzip/check -- OUT_DIR FILE...` compresses files with `kera-gzip` and times it, for `gunzip -c` to check; `notes/decisions/gzip.md` has the numbers.

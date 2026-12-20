@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# HTTPS for Keratine's server: TLS 1.3 from kera-tls under a listener, as `Listen::tls(address, Tls::from_pem_files(..)?)`,
+# with h2 and http/1.1 by ALPN. It is the one crate that knows both keratine-core and kera-tls, so a program that serves
+# no HTTPS builds and proves none of the TLS stack.
+rattle_library(
+    name = "keratine_tls",
+    test_deps = ["//keratine-client:keratine_client"],
+    deps = [
+        "//kera-tls:kera_tls",
+        "//kera-wipe:kera_wipe",
+        "//keratine-core:keratine",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "keratine_tls_test",
+    size = "small",
+    crate = ":keratine_tls",
+)

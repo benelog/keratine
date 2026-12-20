@@ -241,6 +241,25 @@ HTTP/2 pays where requests take time: a proxy that puts many clients on a few co
 
 h2load wasn't installed; the load tool above uses the client of #29 instead.
 
+## HTTPS: handshakes and kept-alive requests (#39)
+
+Measured on 20 December 2026 on the same 8-core machine, with `example-todo` built by `bazel build //example-todo:todo` (a dev build, not O3) with its default 32 workers, SQLite in a fresh file, and `--cert` and `--key` for the P-256 certificate that `keratine-tls/README.md` makes.
+The client was `bazel run //keratine-tls/bench:load -- ca.pem 127.0.0.1:18080 localhost:18443 /health 10 50`: 10 seconds each, with 50 threads, in cleartext on kept-alive connections, then over TLS 1.3 on kept-alive connections, then over TLS with a new connection, and so a full handshake, for each request, all with `kera-tls`'s client on the same machine.
+The machine was shared with other sessions' builds: the load average was 25 when the first run began, 36 between the runs and 45 at the end, so the figures are a floor and vary by a tenth between the two runs.
+
+| `GET /health` | First run | Second run |
+|---|---|---|
+| Cleartext, kept alive | 67,304/s, p50 0.20 ms, p99 15.3 ms | 71,783/s, p50 0.19 ms, p99 13.5 ms |
+| TLS 1.3, kept alive | 45,996/s, p50 0.30 ms, p99 21.8 ms | 40,642/s, p50 0.33 ms, p99 25.5 ms |
+| TLS 1.3, a handshake each | 1,391/s, p50 32.0 ms, p99 119.6 ms | 1,585/s, p50 27.2 ms, p99 119.3 ms |
+
+Every request got a 200.
+Over kept-alive connections TLS costs about a third of the rate, for a request that the server answers in a fraction of a millisecond: each request and response is a record, sealed and opened with AES-128-GCM, and the 50 client threads do the same work on the same cores.
+A handshake each is about 1,500 a second, with the client's key exchange, ECDSA verification and chain check on the same cores as the server's.
+
+The server's own cost of a handshake: `openssl s_time -connect 127.0.0.1:18443 -new -time 10` made 2,238 handshakes, one at a time, while the server's process took 4.61 seconds of CPU time by `/proc/PID/stat`, so about 2.1 ms of one core each in this dev build, for the X25519 exchange, the P-256 signature of CertificateVerify, the key schedule and the records.
+That is about 480 handshakes a second on one core, and what a flood of handshakes can take of the machine: `notes/decisions/server.md` ("HTTPS: TLS from a crate beside the server (#39)") says what bounds it.
+
 ## Batches on a libSQL server
 
 Measured on 20 December 2026 for #50, on the same machine, shared with other builds, against `sqld` 0.24.33 in a container on the loopback, over plain HTTP, by `bazel run //keratine-libsql:live_check`.

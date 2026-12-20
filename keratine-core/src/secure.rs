@@ -1,0 +1,216 @@
+//! What a listener may put under its connections, such as TLS, without keratine-core knowing it: a crate beside it,
+//! `keratine-tls`, implements `Secure` over `kera-tls`, so that a program that serves no HTTPS builds and proves no
+//! TLS. `notes/decisions/server.md` ("HTTPS: TLS from a crate beside the server (#39)") says why.
+//!
+//! The layer does no IO. The server reads the socket and hands the layer what came, takes the application's bytes out
+//! of it, and sends what the layer gives to send, so a connection that waits in the middle of a handshake is parked
+//! like one that waits for its request, and holds no thread.
+
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpStream};
+
+/// A secure layer for a listener's connections, such as `keratine_tls::Tls`.
+pub trait Secure: Send + Sync {
+    /// Called once as the server starts, before its ports are open, with the application protocols that it speaks,
+    /// in its order, as ALPN names them: `h2`, then `http/1.1`. The layer offers those of them that it is set to, and
+    /// the server speaks whichever the handshake chose. An error stops the start.
+    fn start(&mut self, protocols: &[&[u8]]) -> io::Result<()>;
+    /// The layer of a connection just accepted.
+    fn open(&self) -> io::Result<Box<dyn SecureConnection>>;
+}
+
+/// One connection's secure layer: fed the bytes that came from the peer, and giving the bytes to send to it.
+pub trait SecureConnection: Send {
+    /// Takes bytes that came from the peer, in pieces of any size. After an error, what `take_output` gives (an alert)
+    /// is sent if it can be without waiting, and the connection is closed.
+    fn received(&mut self, bytes: &[u8]) -> io::Result<()>;
+    /// Whether the handshake is still going; application data moves only once it isn't.
+    fn is_handshaking(&self) -> bool;
+    /// Copies application data that has come into `buffer`, and gives how much; 0 if none waits.
+    fn read(&mut self, buffer: &mut [u8]) -> usize;
+    /// Protects application data into the output.
+    fn write(&mut self, data: &[u8]) -> io::Result<()>;
+    /// Takes the bytes to send, in order.
+    fn take_output(&mut self) -> Vec<u8>;
+    /// Puts the end of the connection into the output, as TLS's close_notify, once.
+    fn close(&mut self);
+    /// Whether the peer has said that it is done, as TLS's close_notify does; nothing more comes from it.
+    fn has_peer_closed(&self) -> bool;
+    /// The application protocol that the handshake chose, as ALPN names it, if it chose one.
+    fn protocol(&self) -> Option<&[u8]>;
+}
+
+/// The most bytes that one call of `SecureConnection::write` is given, so that a large response is protected and sent
+/// a piece at a time instead of doubled in memory.
+const PIECE: usize = 64 * 1024;
+
+/// A connection's socket, with the secure layer over it if it came to a secure listener.
+pub(crate) struct Link {
+    pub(crate) stream: TcpStream,
+    secure: Option<Box<dyn SecureConnection>>,
+}
+
+/// What a read of the socket gave.
+pub(crate) enum Arrived {
+    /// This many bytes came, which for a secure connection go to `Link::open` before the application sees them.
+    Bytes(usize),
+    /// Nothing more for now.
+    Nothing,
+    /// The peer has closed its side.
+    Ended,
+    /// The connection broke.
+    Failed,
+}
+
+impl Link {
+    pub(crate) fn new(stream: TcpStream, secure: Option<Box<dyn SecureConnection>>) -> Link {
+        Link { stream, secure }
+    }
+
+    pub(crate) fn is_secure(&self) -> bool {
+        self.secure.is_some()
+    }
+
+    pub(crate) fn is_handshaking(&self) -> bool {
+        match &self.secure {
+            Some(secure) => secure.is_handshaking(),
+            None => false,
+        }
+    }
+
+    /// The protocol that ALPN chose.
+    pub(crate) fn protocol(&self) -> Option<&[u8]> {
+        match &self.secure {
+            Some(secure) => secure.protocol(),
+            None => None,
+        }
+    }
+
+    /// Reads the socket once into `raw`.
+    pub(crate) fn read_raw(&mut self, raw: &mut [u8]) -> Arrived {
+        loop {
+            match self.stream.read(raw) {
+                Ok(0) => return Arrived::Ended,
+                Ok(count) => return Arrived::Bytes(count),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Arrived::Nothing,
+                Err(_) => return Arrived::Failed,
+            }
+        }
+    }
+
+    /// Hands bytes that came from the peer to `take`, through the layer if there is one, which may then have bytes to
+    /// send, such as a handshake's flight, for `pending`. `false` if the layer failed, with its alert in `pending`.
+    pub(crate) fn open<F: FnMut(&[u8])>(&mut self, came: &[u8], mut take: F) -> bool {
+        let Some(secure) = self.secure.as_mut() else {
+            take(came);
+            return true;
+        };
+        if secure.received(came).is_err() {
+            return false;
+        }
+        let mut plain = [0u8; 16384];
+        loop {
+            let read = secure.read(&mut plain);
+            match plain.get(..read) {
+                Some(part) if read > 0 => take(part),
+                _ => return true,
+            }
+        }
+    }
+
+    /// What the layer has to send of its own, such as a handshake's flight or an alert.
+    pub(crate) fn pending(&mut self) -> Vec<u8> {
+        match self.secure.as_mut() {
+            Some(secure) => secure.take_output(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Whether the peer has said that it is done.
+    pub(crate) fn has_peer_closed(&self) -> bool {
+        match &self.secure {
+            Some(secure) => secure.has_peer_closed(),
+            None => false,
+        }
+    }
+
+    /// The bytes that go on the wire for `data`: `data` itself, or what the layer protects of it, after anything that
+    /// the layer already had to send.
+    pub(crate) fn wire(&mut self, data: Vec<u8>) -> io::Result<Vec<u8>> {
+        let Some(secure) = self.secure.as_mut() else { return Ok(data) };
+        if !data.is_empty() {
+            secure.write(&data)?;
+        }
+        Ok(secure.take_output())
+    }
+
+    /// Sends `bytes` of the application. The socket doesn't block, so what doesn't go at once is finished in blocking
+    /// mode within `write_timeout` if `may_wait`, and is an error otherwise.
+    pub(crate) fn send(&mut self, bytes: &[u8], may_wait: bool) -> io::Result<()> {
+        let Some(secure) = self.secure.as_mut() else { return send_raw(&mut self.stream, bytes, may_wait) };
+        for piece in bytes.chunks(PIECE) {
+            secure.write(piece)?;
+            let output = secure.take_output();
+            send_raw(&mut self.stream, &output, may_wait)?;
+        }
+        Ok(())
+    }
+
+    /// Sends bytes that are already on the wire's terms, such as what `pending` gave.
+    pub(crate) fn send_raw(&mut self, bytes: &[u8], may_wait: bool) -> io::Result<()> {
+        send_raw(&mut self.stream, bytes, may_wait)
+    }
+
+    /// Puts the layer's end into what waits to be sent, once the handshake is done, and gives what waits.
+    pub(crate) fn closing_bytes(&mut self) -> Vec<u8> {
+        match self.secure.as_mut() {
+            Some(secure) => {
+                if !secure.is_handshaking() {
+                    secure.close();
+                }
+                secure.take_output()
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Closes the connection: the layer's end goes first if the socket takes it at once, then both sides are shut.
+    pub(crate) fn close(&mut self) {
+        let last = self.closing_bytes();
+        if !last.is_empty() {
+            let _ = send_raw(&mut self.stream, &last, false);
+        }
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+/// Writes bytes to a socket that doesn't block. What doesn't go at once is finished in blocking mode, within
+/// `write_timeout`, if `may_wait`; otherwise it is an error.
+pub(crate) fn send_raw(stream: &mut TcpStream, bytes: &[u8], may_wait: bool) -> io::Result<()> {
+    let mut sent = 0;
+    let mut is_blocking = false;
+    let result = loop {
+        let Some(rest) = bytes.get(sent..) else { break Ok(()) };
+        if rest.is_empty() {
+            break Ok(());
+        }
+        match stream.write(rest) {
+            Ok(0) => break Err(io::Error::new(io::ErrorKind::WriteZero, "the client took no bytes")),
+            Ok(count) => sent += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && may_wait && !is_blocking => {
+                if let Err(error) = stream.set_nonblocking(false) {
+                    break Err(error);
+                }
+                is_blocking = true;
+            }
+            // In blocking mode, this is `write_timeout` running out.
+            Err(error) => break Err(error),
+        }
+    };
+    if is_blocking {
+        stream.set_nonblocking(true)?;
+    }
+    result
+}

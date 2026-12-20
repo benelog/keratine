@@ -173,7 +173,7 @@ app.log_requests();
 app.start(8080)?.join();
 ```
 
-The crate of `keratine-core` is `keratine`: `App`, `Request`, `Response`, `HttpError`, `Status`, `Method`, `Headers`, `Cookie`, `SameSite`, `Server`, `ServerConfig`, `HandlerResult`, `RequestObserver`, and `Json`, `ToJson`, `FromJson`, `JsonError` passed on from `kera_json`.
+The crate of `keratine-core` is `keratine`: `App`, `Request`, `Response`, `HttpError`, `Status`, `Method`, `Headers`, `Cookie`, `SameSite`, `Server`, `ServerConfig`, `Listen`, `HandlerResult`, `RequestObserver`, and `Json`, `ToJson`, `FromJson`, `JsonError` passed on from `kera_json`.
 [references/web.md](references/web.md) has every method.
 
 JSON is code that the type writes:
@@ -222,7 +222,7 @@ The keratine-foundation skill has the rest of `kera_json`.
 - The server writes `Content-Length`, `Date` and `Connection` itself and drops a handler's. A header whose name is not a token, or whose line holds a CR, an LF or a NUL, is left out, so a value from input cannot add a header.
 - A `Cookie` starts as `Path=/; HttpOnly; SameSite=Lax`. `expire_cookie(name)` tells the client to drop one.
 - A request's body is read whole before the handler runs, up to `ServerConfig::max_body_bytes` (10 MiB by default, 413 beyond), and a response's body is held in memory. There is no streaming either way.
-- The server speaks HTTP/1.1 over plain TCP, and HTTP/2 with prior knowledge too with `ServerConfig { http2: true, .. }`, for a proxy or a gRPC client in front; browsers take HTTP/2 only over TLS. TLS and large uploads from many clients belong to a proxy in front. Compression does too, or, where nothing in front compresses (Cloud Run, a server facing its clients), `app.after(keratine_gzip::filter)` from `@keratine//keratine-gzip:keratine_gzip`.
+- The server speaks HTTP/1.1, and HTTPS with `@keratine//keratine-tls:keratine_tls`: `app.serve(vec![Listen::plain("0.0.0.0:8080"), Listen::tls("0.0.0.0:8443", Tls::from_pem_files("fullchain.pem", "privkey.pem")?)])`, with a P-256 certificate. The TLS port offers HTTP/2 by ALPN by default (`Tls::http2(false)` turns it off); in cleartext, HTTP/2 with prior knowledge is off by default (`ServerConfig { http2: true, .. }` for a proxy or a gRPC client in front). Certificate reloading, several certificates, ACME and large uploads from many clients belong to a proxy in front. Compression does too, or, where nothing in front compresses (Cloud Run, a server facing its clients), `app.after(keratine_gzip::filter)` from `@keratine//keratine-gzip:keratine_gzip`.
 - Core has no sessions, multipart forms, CORS or WebSocket. Each is application code over `Request` and `Response`, or a proxy's job; do not invent a method for one.
 - Static files are built into the program by `embedded_files` (`@keratine//kera-embed:embed.bzl`) and served by `keratine_static::StaticFiles`, not read with `std::fs`, which finds nothing under `bazel run`; see references/web.md, "Static files".
 - Statuses are `Status` constants (`Status::CREATED`), or `Status(418)` for one without a constant.

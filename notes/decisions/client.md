@@ -5,7 +5,7 @@ One part of the decisions; `notes/decisions.md` lists the others.
 ## An HTTP client: `keratine-client`
 
 `keratine-client` sends HTTP/1.1 requests over TCP, and over `kera-tls` for `https`, and reads whole responses, or gives a body as a reader as it comes ("A body as a reader").
-It is a crate of its own beside `keratine-core`, so that the server doesn't take TLS, and it depends on `keratine-core` for the framing and the field parsing that are already proved there.
+It is a crate of its own beside `keratine-core`, so that `keratine-core` doesn't take TLS, which the server gets only through `keratine-tls` (#39), and it depends on `keratine-core` for the framing and the field parsing that are already proved there.
 A connection whose response leaves it open waits in a pool for the next request to the same origin ("Kept-alive connections").
 Over TLS, the client offers `h2` and then `http/1.1` by ALPN, and speaks HTTP/2 to a server that chooses it, as "HTTP/2 in the client" in `decisions/http2.md` says; "HTTP/2, in steps" below says why it came last.
 

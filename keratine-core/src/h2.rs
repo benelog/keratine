@@ -1,6 +1,7 @@
 //! HTTP/2 over cleartext TCP with prior knowledge (RFC 9113, 3.3): a connection whose first bytes are the client's
 //! preface is handed here from the HTTP/1.1 path with every byte it has read, and `kera_h2::ServerConnection` does
-//! the protocol, fed from bytes and giving bytes to send, so that TLS can later hand it connections too.
+//! the protocol, fed from bytes and giving bytes to send. A TLS connection whose handshake chose `h2` by ALPN comes
+//! the same way, and its bytes go through its secure layer (`secure.rs`) both ways.
 //!
 //! The connection is shared, as an `Arc<H2Conn>`, between the thread that reads it and the workers that run its
 //! requests: its socket and its protocol state sit behind one lock, held only to read, to answer, and to write what
@@ -13,8 +14,8 @@
 //! on as many workers at once as are free, `workers` still bounds the requests being handled in all, and
 //! `SETTINGS_MAX_CONCURRENT_STREAMS` bounds those of one connection.
 
-use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::io;
+use std::net::{Shutdown, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,7 @@ use kera_h2::{ErrorCode, Event, Field, RequestHead, ServerConnection};
 
 use crate::date::http_date_now;
 use crate::poll::Interest;
+use crate::secure::{Arrived, Link};
 use crate::server::{park_h2, queue_jobs, Shared, READS_PER_TURN};
 use crate::{Method, Refused, Request, Response, ServerConfig, Status};
 
@@ -36,6 +38,8 @@ const HIGH_WATER: usize = 256 * 1024;
 /// One HTTP/2 connection, shared by the thread that reads it and the workers that answer its streams.
 pub(crate) struct H2Conn {
     peer: String,
+    /// Whether it came over a secure layer, for `Request::is_secure`.
+    is_secure: bool,
     fd: RawFd,
     /// Set once the socket is shut, so that the server's list can let it go without its lock.
     is_closed: AtomicBool,
@@ -43,7 +47,7 @@ pub(crate) struct H2Conn {
 }
 
 struct State {
-    stream: TcpStream,
+    link: Link,
     proto: ServerConnection,
     /// Bytes that the socket hasn't taken yet.
     unsent: Vec<u8>,
@@ -81,15 +85,16 @@ pub(crate) fn protocol_config(config: &ServerConfig) -> kera_h2::ServerConfig {
 
 impl H2Conn {
     /// Takes a connection whose first bytes, `read`, start with the client's preface.
-    pub(crate) fn start(stream: TcpStream, peer: SocketAddr, is_watched: bool, read: &[u8], config: &ServerConfig) -> (Arc<H2Conn>, Vec<Event>) {
+    pub(crate) fn start(link: Link, peer: SocketAddr, is_watched: bool, read: &[u8], config: &ServerConfig) -> (Arc<H2Conn>, Vec<Event>) {
         let now = Instant::now();
-        let fd = stream.as_raw_fd();
+        let fd = link.stream.as_raw_fd();
+        let is_secure = link.is_secure();
         let mut proto = ServerConnection::new(protocol_config(config), now);
         let _ = proto.receive(read, now);
         let events = proto.take_events();
-        let mut state = State { stream, proto, unsent: Vec::new(), stalled_since: None, token: None, is_watched, linger_until: None, is_closed: false };
+        let mut state = State { link, proto, unsent: Vec::new(), stalled_since: None, token: None, is_watched, linger_until: None, is_closed: false };
         settle(&mut state, now);
-        let conn = H2Conn { peer: peer.to_string(), fd, is_closed: AtomicBool::new(state.is_closed), state: Mutex::new(state) };
+        let conn = H2Conn { peer: peer.to_string(), is_secure, fd, is_closed: AtomicBool::new(state.is_closed), state: Mutex::new(state) };
         (Arc::new(conn), events)
     }
 
@@ -137,9 +142,10 @@ fn interest_of(state: &State) -> Interest {
     }
 }
 
+/// Closes the connection, after close_notify or an alert if the socket takes it at once.
 fn close(state: &mut State) {
     if !state.is_closed {
-        let _ = state.stream.shutdown(Shutdown::Both);
+        state.link.close();
         state.is_closed = true;
         state.unsent = Vec::new();
     }
@@ -150,7 +156,14 @@ fn flush(state: &mut State, now: Instant) {
     if state.is_closed {
         return;
     }
-    let output = state.proto.take_output();
+    // Over TLS, the frames are sealed into records after what the layer had to send of its own.
+    let output = match state.link.wire(state.proto.take_output()) {
+        Ok(output) => output,
+        Err(_) => {
+            close(state);
+            return;
+        }
+    };
     if !output.is_empty() {
         if state.unsent.is_empty() {
             state.stalled_since = Some(now);
@@ -160,7 +173,7 @@ fn flush(state: &mut State, now: Instant) {
     let mut sent = 0;
     while sent < state.unsent.len() {
         let Some(rest) = state.unsent.get(sent..) else { break };
-        match state.stream.write(rest) {
+        match io::Write::write(&mut state.link.stream, rest) {
             Ok(0) => {
                 close(state);
                 return;
@@ -190,7 +203,17 @@ fn settle(state: &mut State, now: Instant) {
         return;
     }
     if state.proto.failure().is_some() || state.proto.is_finished() {
-        let _ = state.stream.shutdown(Shutdown::Write);
+        // Over TLS, close_notify goes after the last frames, and the side is shut once it has gone.
+        let last = state.link.closing_bytes();
+        if !last.is_empty() {
+            state.stalled_since = Some(now);
+            state.unsent.extend_from_slice(&last);
+            flush(state, now);
+            if state.is_closed || !state.unsent.is_empty() {
+                return;
+            }
+        }
+        let _ = state.link.stream.shutdown(Shutdown::Write);
         state.linger_until = Some(now + Duration::from_millis(LINGER_MILLIS));
     }
 }
@@ -218,24 +241,28 @@ pub(crate) fn ready(shared: &Shared, conn: Arc<H2Conn>) {
         let mut chunk = [0u8; 16384];
         let mut reads = 0;
         while reads < READS_PER_TURN && !state.is_closed && state.unsent.len() <= HIGH_WATER {
-            match state.stream.read(&mut chunk) {
-                Ok(0) => {
-                    close(&mut state);
-                    break;
-                }
-                Ok(count) => {
+            match state.link.read_raw(&mut chunk) {
+                Arrived::Bytes(count) => {
                     if state.linger_until.is_none() {
+                        let Some(came) = chunk.get(..count) else { break };
+                        let State { link, proto, .. } = &mut *state;
                         // A connection error is in the output as GOAWAY, which `settle` sends before it lingers.
-                        let _ = state.proto.receive(&chunk[..count], now);
+                        let is_open = link.open(came, |bytes| {
+                            let _ = proto.receive(bytes, now);
+                        });
+                        // A layer that failed has its alert waiting, which `close` sends if it can.
+                        if !is_open || state.link.has_peer_closed() {
+                            close(&mut state);
+                            break;
+                        }
                     }
                     if count < chunk.len() {
                         break;
                     }
                     reads += 1;
                 }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => {
+                Arrived::Nothing => break,
+                Arrived::Ended | Arrived::Failed => {
                     close(&mut state);
                     break;
                 }
@@ -283,7 +310,7 @@ pub(crate) fn serve(shared: &Shared, job: Job) {
     let (id, response, head_only) = match event {
         Event::Request { stream, head, body } => {
             let head_only = head.method.as_slice() == b"HEAD";
-            match request_of(head, body, &conn.peer) {
+            match request_of(head, body, &conn.peer, conn.is_secure) {
                 Ok(request) => (stream, shared.app.handle(request), head_only),
                 Err((status, method, target)) => {
                     (stream, refusal(shared, &conn, status, method, target.as_deref(), started), false)
@@ -334,7 +361,7 @@ fn asked(head: &RequestHead) -> (Option<Method>, Option<String>) {
 /// fields in the order they came, `:authority` as `host` when there is no `host`, and the `cookie` fields that
 /// HTTP/2 may split joined into one (8.2.3). A request that the HTTP/1.1 path would refuse is refused alike: a
 /// method that no route can name (501), a target that is no path, text that isn't UTF-8, and no host (400).
-fn request_of(head: RequestHead, body: Vec<u8>, peer: &str) -> Result<Request, (Status, Option<Method>, Option<String>)> {
+fn request_of(head: RequestHead, body: Vec<u8>, peer: &str, is_secure: bool) -> Result<Request, (Status, Option<Method>, Option<String>)> {
     let RequestHead { method, path, authority, fields, .. } = head;
     let Some(method) = std::str::from_utf8(&method).ok().and_then(Method::parse) else {
         return Err((Status::NOT_IMPLEMENTED, None, None));
@@ -381,6 +408,7 @@ fn request_of(head: RequestHead, body: Vec<u8>, peer: &str) -> Result<Request, (
         request.headers_mut().add("cookie", &cookies.join("; "));
     }
     request.set_remote_addr(peer.to_string());
+    request.set_secure(is_secure);
     Ok(request)
 }
 

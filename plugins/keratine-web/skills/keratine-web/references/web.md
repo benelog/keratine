@@ -89,6 +89,7 @@ The body has been read in full before the handler runs.
 | The method, the decoded path, the raw query string | `method()`, `path()`, `query_string()` | |
 | A header, in any case | `header(name) -> Option<&str>`, `headers()`, `content_type()` | |
 | The peer's address | `remote_addr() -> Option<&str>` | `None` for a request that a test built |
+| Whether it came over TLS, to this server | `is_secure() -> bool`, `scheme() -> &str` (`"https"` or `"http"`) | `false` for a request that a test built, unless `with_secure(true)` |
 | Whether `Accept` names JSON | `accepts_json()` | |
 | `{name}` of the route | `path_param(name) -> Result<&str, HttpError>` | 500 if the pattern has no such name |
 | `{name}` as an integer | `path_param_i64(name) -> Result<i64, HttpError>` | 404 |
@@ -290,15 +291,36 @@ server.join();                            // waits for it; server.stop() ends it
 | `body_timeout` | 60 s | The whole body; 408 |
 | `write_timeout` | 30 s | A write of the response waiting for the client |
 | `idle_timeout` | 10 s | A kept-alive connection waiting for its next request |
-| `http2` | `false` | Also serve HTTP/2 with prior knowledge (a client that opens with the preface), as a proxy or a gRPC client without TLS speaks |
+| `http2` | `false` | Also serve HTTP/2 with prior knowledge on a cleartext port (a client that opens with the preface), as a proxy or a gRPC client without TLS speaks. A TLS port offers HTTP/2 by ALPN whatever this says |
 | `max_concurrent_streams` | 100 | Streams open at once on one HTTP/2 connection, counting those being handled |
 
 - Port 0 picks a free port, which `server.port()` tells; a test that needs a real socket uses it.
 - `stop` stops accepting, closes idle connections, lets requests in flight finish, and waits for the threads; HTTP/2 connections get GOAWAY, and their requests that no worker began are refused with `REFUSED_STREAM`.
 - With `http2` on, a connection that opens with HTTP/2's preface (`curl --http2-prior-knowledge`) is served over HTTP/2, and others over HTTP/1.1 as before. Handlers, filters and observers see the same `Request`: `:authority` arrives as `Host`, split `cookie` fields as one. A malformed HTTP/2 head is reset with `PROTOCOL_ERROR`; what HTTP/1.1 answers with 400, 408, 413 or 501 is answered alike.
+- HTTPS comes from `keratine-tls` (`@keratine//keratine-tls:keratine_tls`), a crate beside core, with a P-256 certificate and its chain in PEM; see [HTTPS](#https).
 - A handler blocks its worker, so `workers` is also the most handlers running at once. A handler that waits on a slow service holds one for that long.
 - The parser refuses what two HTTP implementations could read two ways: `Content-Length` with `Transfer-Encoding`, conflicting lengths, whitespace before a header's colon, folded lines, and HTTP/1.1 without `Host`. Those get a 400 before any filter runs.
 - `app.log_requests()` logs each request's method, path, status and time at `INFO` to `keratine.requests`, and `app.logger(logger)` says where Keratine's own messages go; see [observability-and-pages.md](observability-and-pages.md).
+
+## HTTPS
+
+```rust
+use keratine::{Listen, ServerConfig};
+use keratine_tls::Tls;
+
+let tls = Tls::from_pem_files("fullchain.pem", "privkey.pem")?;   // TlsSetupError for a wrong file, chain or key
+let server = app.serve(vec![Listen::plain("0.0.0.0:8080"), Listen::tls("0.0.0.0:8443", tls)])?;
+println!("https://localhost:{}", server.addresses()[1].port());
+server.join();
+```
+
+- `serve` takes one or more listeners, each cleartext or TLS, served by the same workers; `start(port)` is `serve` with one cleartext listener. Every TLS listener starts before any port opens, so a failure leaves nothing listening. `server.addresses()` gives each bound address in order, and `server.port()` the first's.
+- The certificate is P-256 (ECDSA), leaf first, then its chain; the key is PKCS #8 or SEC 1 (`openssl ecparam -genkey`). RSA certificates and TLS 1.2 are not served. `Tls::from_pem(chain, key)` takes bytes, and `Tls::new(config)` a `kera_tls::ServerConfig` built otherwise.
+- ALPN offers `h2` then `http/1.1`, so a browser and `curl` get HTTP/2 with no setting; `Tls::http2(false)` offers `http/1.1` alone. `ServerConfig::http2` is about cleartext only and stays off by default: there the first bytes choose for any client, while over TLS the client asks.
+- The handshake counts against `head_timeout`: a client that stalls in it is closed then, and holds no worker meanwhile. Each handshake costs the server about 2 ms of one core; a flood is bounded by `workers` and is a firewall's or a proxy's to limit by address.
+- `req.is_secure()` and `req.scheme()` tell a handler that its request came over TLS, for a redirect or a `Secure` cookie. Behind a proxy that ends TLS, read its `X-Forwarded-Proto` instead, if the proxy is trusted.
+- Redirecting cleartext to HTTPS is a `before` filter on the cleartext app's requests: `if !req.is_secure() { Some(Response::redirect(..)) }`.
+- Left to a proxy in front: reloading a certificate without a restart, several certificates by host name, ACME, client certificates, TLS 1.2 and RSA certificates.
 
 ## Observers
 
@@ -386,7 +408,7 @@ None of these has a method in `keratine`, so do not write one from memory of ano
 
 | Wanted | What to do |
 |---|---|
-| TLS on the server, HTTP/2 for browsers | A proxy in front (nginx, Caddy, a load balancer); `http2: true` lets the proxy speak HTTP/2 to the server |
+| TLS on the server, HTTP/2 for browsers | `keratine-tls` (see [HTTPS](#https)), or a proxy in front (nginx, Caddy, a load balancer) for what it leaves out; `http2: true` lets such a proxy speak HTTP/2 to the server in cleartext |
 | Compression | A proxy in front, or `app.after(keratine_gzip::filter)` where none compresses (see [Compression](#compression)) |
 | Static files | The proxy, or `keratine-static` over files that the build writes into the program (see [Static files](#static-files)) |
 | Sessions, CSRF tokens | Application code over `Cookie` and a store |

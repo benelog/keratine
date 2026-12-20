@@ -17,6 +17,7 @@ embedded_files(
 )
 
 # A todo list with a JSON API and one page, on SQLite by default, or on MySQL, PostgreSQL or a libSQL server with --db URL.
+# With --cert and --key it serves HTTPS too, through keratine-tls, on --https-port (8443).
 # SQLite is C, so the program names the C library in cc_deps, and its verdict assumes the contracts of
 # keratine_sqlite's foreign functions.
 rattle_binary(
@@ -26,7 +27,11 @@ rattle_binary(
     cc_deps = ["//keratine-sqlite:sqlite_shim"],
     axioms = ["keratine_sqlite"],
     foreign_stack = 1048576,
-    test_deps = ["//keratine-test:keratine_test"],
+    test_deps = [
+        "//kera-tls:kera_tls",
+        "//keratine-client:keratine_client",
+        "//keratine-test:keratine_test",
+    ],
     deps = [
         ":todo_static",
         "//kera-json:kera_json",
@@ -42,6 +47,7 @@ rattle_binary(
         "//keratine-postgres:keratine_postgres",
         "//keratine-sqlite:keratine_sqlite",
         "//keratine-static:keratine_static",
+        "//keratine-tls:keratine_tls",
         "@rattle//library/std",
     ],
 )

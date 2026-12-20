@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Loads a server in cleartext and over TLS with kept-alive connections, then over TLS with a handshake for each
+# request, and prints each rate: `bazel run //keratine-tls/bench:load -- CA_PEM HOST:PORT HOST:TLS_PORT PATH [SECONDS] [CONNECTIONS]`.
+rattle_binary(
+    name = "load",
+    root = "main.rs",
+    srcs = ["main.rs"],
+    deps = [
+        "//kera-tls:kera_tls",
+        "@rattle//library/std",
+    ],
+)

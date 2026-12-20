@@ -189,6 +189,55 @@ Cloud Run's front end terminates TLS and doesn't compress what a container answe
 
 What it costs is in `notes/load.md` ("gzip filter: keratine-gzip"): about 0.25 ms of CPU time for `example-todo`'s page with three todos, and 2.3 ms for its page with a thousand, 155,803 bytes that go out as 5,245.
 
+## HTTPS: TLS from a crate beside the server (#39)
+
+The server listened in cleartext only, so HTTPS needed a proxy in front, and a browser, which speaks HTTP/2 only over TLS, could never reach it over HTTP/2.
+`kera-tls` answers handshakes as a state machine fed bytes since #38, and this puts it under the server.
+
+**Where TLS lives: in `keratine-tls`, beside the server.**
+Decided on 20 December 2026, after measuring both ways.
+One way was for `keratine-core` to take `kera-tls`, so that every application builds and proves the TLS stack whether it serves HTTPS or not; the other was a server written over a layer that a crate beside it supplies.
+What the first costs: on 4 cores, with std already proved and no cache, proving the crates that `keratine-core` takes above std (kera-h2, kera-hpack, kera-json, kera-log, kera-time and keratine-core, with their tests) took 98 s and 574 s of actions, and proving the twelve crates of `kera-tls` and under it that `keratine-core` doesn't take (kera-aead, kera-ecc, kera-rsa, kera-sha, kera-webpki-algs, kera-wipe, webpki, pki-types, untrusted, base64, zeroize and kera-tls) took 111 s and 681 s of actions, so the first build of a program that serves no HTTPS would have about doubled above std.
+What the second costs: `secure.rs` in `keratine-core`, about 220 lines, of which two traits, `Secure` for a listener and `SecureConnection` for one connection, are the API, and `Link` carries a connection's socket with its `Option<Box<dyn SecureConnection>>` through the HTTP/1.1 and HTTP/2 paths.
+`Box<dyn T>` and `Arc<dyn T>` work in the dialect now (#38 found it), so the layer is a trait object chosen at run time per listener, with no generic parameter on `Server` and no enum that names TLS, and it proved with no change.
+So the second was taken: it costs a trait, and it follows "A module names what it is tied to" and the precedent of `keratine-gzip` and `keratine-otel`, crates that know core and one thing more.
+`keratine-tls` is the one crate that knows both, about 160 lines that pass `kera_tls::ServerConnection`'s calls through and give `ServerConfig::from_pem`'s errors at startup; the cost is one more label for a program that serves HTTPS.
+
+How it fits the server ("The server" above):
+
+- **The handshake runs on a parked connection.**
+  A connection accepted by a TLS listener gets its layer from `Secure::open` and is parked like any other; the worker that gets its event reads what came, feeds it to the layer, and sends what the layer answers, such as the server's flight.
+  The flight is a few kilobytes into a new socket's empty buffer, so it goes at once; one that doesn't is finished within `write_timeout`, as a response is.
+- **The handshake counts against `head_timeout`.**
+  A client that stalls in it is closed when that runs out, without a word, as an idle connection is, and holds no worker meanwhile; the first request gets `head_timeout` again from the handshake's end.
+  A deadline of its own was weighed and left out: a handshake is one round trip, and one more setting would bound nothing that `head_timeout` doesn't.
+- **What is decrypted goes into the same `Inbox`.**
+  The proved framing and head parser (`wire.rt`, `head.rt`) read the same bytes as in cleartext, and a response goes out as records, sealed 64 KiB at a time so that a large body isn't doubled in memory, within `write_timeout` as before.
+  `100 Continue` and the refusals go through the layer too, in one write or not at all.
+- **Closing sends close_notify where it can without waiting.**
+  A connection closed after `Connection: close`, a refusal, an idle timeout or the client's own close_notify sends close_notify in one write if the socket takes it; a client that cuts the connection without one is closed as a cleartext one is.
+  A handshake that fails sends its alert the same way, which is what cleartext sent to the TLS port gets: one alert record in the clear, then the close.
+- **ALPN chooses the protocol, never the first bytes.**
+  The server offers `h2` and then `http/1.1`, and a connection whose handshake chose `h2` goes to `h2.rs` with what it has read, its bytes through the layer both ways; RFC 9113 (3.2) has HTTP/2 over TLS chosen by ALPN alone, so the preface's test of the first bytes is for cleartext listeners only.
+  Over HTTP/2, close_notify goes after the last GOAWAY, before the server shuts its side.
+- **One server, several listeners.**
+  `App::serve(vec![Listen::plain(..), Listen::tls(..)])` serves cleartext and TLS from one set of workers, so a health check or a proxy may keep the first; every layer's `start` runs before any port is bound, so a mistake fails with nothing listening, and `Tls::from_pem_files` has already refused a wrong chain or key when it was built.
+  `Request::is_secure` and `scheme` tell a handler which listener its request came to, for a redirect or a `Secure` cookie; a proxy in front that ends TLS says so in a header, such as `X-Forwarded-Proto`, which the application reads if it trusts the proxy.
+- **`h2` over TLS is on by default, `h2` in cleartext off.**
+  Decided by the user on 20 December 2026: a browser gets HTTP/2 with no setting, and `Tls::http2(false)` offers `http/1.1` alone on that port, while `ServerConfig::http2` (#36) stays off; over TLS the client asks for `h2` by ALPN and the server agrees, while in cleartext the first bytes choose for any client ("HTTP/2 in the server: prior knowledge (#36)" in `decisions/http2.md`).
+
+**What bounds handshakes.**
+A handshake costs the server an X25519 or P-256 key exchange and an ECDSA signature, about 2.1 ms of one core in a dev build (`notes/load.md`, "HTTPS: handshakes and kept-alive requests (#39)").
+It runs on a worker, so `workers` bounds the handshakes being computed at once, and a flood of ClientHellos can take at most the workers' share of the cores, slowing other requests as a flood of requests would, with no state but a parked connection's few kilobytes until its `head_timeout`.
+Nothing bounds how many handshakes one peer starts, nor connections in all but the process's descriptors, as for cleartext ("The server" above); a firewall or a proxy that limits connections by address is the remedy, as for any flood.
+A ClientHello is at most 64 KiB (`kera-tls`), and application data is read out of the layer as each read is fed, so a peer can't make the layer hold more than a record.
+
+Left out, as the issue asked: reloading a certificate without a restart, several certificates chosen by `server_name`, client certificates, ACME, and redirecting cleartext to HTTPS, which is a `before` filter that the application writes; a proxy in front is still the place for those, for TLS 1.2 and RSA certificates, which `kera-tls` doesn't serve, and for large uploads from many clients.
+
+Tests: `keratine-tls/src/tests.rs` serves the same app in cleartext and over TLS on the loopback with a certificate made by OpenSSL, and checks `keratine-client` over HTTP/1.1 and over HTTP/2 chosen by ALPN with four requests at once on one connection, bodies of 300,000 bytes both ways, `kera-tls`'s client offering no protocol, `http/1.1` alone, and both against `Tls::http2(false)`, close_notify after `Connection: close` and after the client's own, four clients that stall in the handshake against two workers while another is served, cleartext sent to the TLS port, clients that close halfway through a ClientHello and through a request, and a wrong chain, key or path.
+A missing close_notify, planted in `Link::close`, failed four of them.
+`example-todo`'s `serves_the_api_over_https_to_keratine_client` creates and lists todos over HTTPS through `keratine-client`, and every cleartext test of `keratine-core` passes unchanged.
+
 ## Logging: `kera-log`, a logger passed as a value
 
 Keratine and its applications wrote with `eprintln!`: no level, no logger name, no file and no rotation.

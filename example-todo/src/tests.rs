@@ -1,6 +1,11 @@
-use keratine::{App, Json};
+use std::sync::Arc;
+
+use kera_tls::TrustAnchors;
+use keratine::{App, Json, Listen, ServerConfig};
+use keratine_client::Client;
 use keratine_sqlite::SqliteOptions;
 use keratine_test::TestClient;
+use keratine_tls::Tls;
 
 use crate::repository::TodoRepository;
 use crate::routes;
@@ -85,4 +90,81 @@ fn renders_the_list_on_the_server_with_titles_escaped() {
     let page = client.get("/");
     page.assert_contains(r#"<li class="done"><input type="checkbox" aria-label="Done" checked><span>&lt;script&gt;alert(1)&lt;/script&gt;</span>"#);
     assert!(!page.text().contains("Nothing to do.</li>"));
+}
+
+// The test CA, and a chain and key for localhost and 127.0.0.1 that it signed, as `keratine-tls`'s tests made them
+// with OpenSSL 3.5.5 on 20 December 2026, valid for ten years.
+const CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBpjCCAU2gAwIBAgIUc6BpCaZ0dnXn6st1dZdCvgAF9vkwCgYIKoZIzj0EAwIw
+ITEfMB0GA1UEAwwWS2VyYXRpbmUgSFRUUFMgVGVzdCBDQTAeFw0yNjEyMjAwNzU4
+MTRaFw0zNjEyMTcwNzU4MTRaMCExHzAdBgNVBAMMFktlcmF0aW5lIEhUVFBTIFRl
+c3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASQt3Ml7iCL9Btt2a2/Y3/V
+8S5KQwdmCMTXFe4mlJ7Cfc8bIO+LFqmNdLzni+fsVbcs7/PCInGttwJvdsABMb1k
+o2MwYTAdBgNVHQ4EFgQUb/4npC2qB/XyiUlDaJXYO+TEXAswHwYDVR0jBBgwFoAU
+b/4npC2qB/XyiUlDaJXYO+TEXAswDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8E
+BAMCAQYwCgYIKoZIzj0EAwIDRwAwRAIgfUtCRx9Gly45DMJPCZ4I/dpMdI6exrYP
+M4hhqIZyjRkCIAFFlJ3PJ4TKQiEzm41+Ot1gY7gtmt11x1+Ibum1AORu
+-----END CERTIFICATE-----
+";
+
+/// For localhost and 127.0.0.1, signed by the CA above, then the CA: `chain.pem`.
+const CHAIN_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIByTCCAXCgAwIBAgIUMXM9C0JnvuUxV9hXHciu7ecljUkwCgYIKoZIzj0EAwIw
+ITEfMB0GA1UEAwwWS2VyYXRpbmUgSFRUUFMgVGVzdCBDQTAeFw0yNjEyMjAwNzU4
+MTRaFw0zNjEyMTcwNzU4MTRaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqG
+SM49AgEGCCqGSM49AwEHA0IABEP3zU9l3TrOPzYrb8LbsVuiB6yWOpcvHGDB2Hqs
+1LUjvyqEV4BCU6XTnTHHEnhosxMHH4Jfyjen6vOD6EALswyjgZIwgY8wDAYDVR0T
+AQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwGgYD
+VR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMB0GA1UdDgQWBBQkDVU4gM8SDs3f3UxK
+bgt+yMYf0TAfBgNVHSMEGDAWgBRv/iekLaoH9fKJSUNoldg75MRcCzAKBggqhkjO
+PQQDAgNHADBEAiA/q+iwb+UnL/Syv31jxRh0nEketf9Kt4YZVuaOSBhH9wIgOwk6
+I2dw5QvVa8bFWrTADSaRW0Y936slE14tp9zA/bQ=
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIBpjCCAU2gAwIBAgIUc6BpCaZ0dnXn6st1dZdCvgAF9vkwCgYIKoZIzj0EAwIw
+ITEfMB0GA1UEAwwWS2VyYXRpbmUgSFRUUFMgVGVzdCBDQTAeFw0yNjEyMjAwNzU4
+MTRaFw0zNjEyMTcwNzU4MTRaMCExHzAdBgNVBAMMFktlcmF0aW5lIEhUVFBTIFRl
+c3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASQt3Ml7iCL9Btt2a2/Y3/V
+8S5KQwdmCMTXFe4mlJ7Cfc8bIO+LFqmNdLzni+fsVbcs7/PCInGttwJvdsABMb1k
+o2MwYTAdBgNVHQ4EFgQUb/4npC2qB/XyiUlDaJXYO+TEXAswHwYDVR0jBBgwFoAU
+b/4npC2qB/XyiUlDaJXYO+TEXAswDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8E
+BAMCAQYwCgYIKoZIzj0EAwIDRwAwRAIgfUtCRx9Gly45DMJPCZ4I/dpMdI6exrYP
+M4hhqIZyjRkCIAFFlJ3PJ4TKQiEzm41+Ot1gY7gtmt11x1+Ibum1AORu
+-----END CERTIFICATE-----
+";
+
+/// The leaf's key, in SEC 1, as `openssl ecparam -genkey` writes it.
+const KEY_PEM: &str = "\
+-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIAqGmPX8IJKunhQKKfcbUrIdmQiOWxXmJ5R832UYmD5RoAoGCCqGSM49
+AwEHoUQDQgAEQ/fNT2XdOs4/NitvwtuxW6IHrJY6ly8cYMHYeqzUtSO/KoRXgEJT
+pdOdMccSeGizEwcfgl/KN6fq84PoQAuzDA==
+-----END EC PRIVATE KEY-----
+";
+
+#[test]
+fn serves_the_api_over_https_to_keratine_client() {
+    let mut app = app();
+    // No setting: the TLS port offers h2 by ALPN on its own.
+    app.config(ServerConfig { workers: 2, ..ServerConfig::default() });
+    let tls = Tls::from_pem(CHAIN_PEM.as_bytes(), KEY_PEM.as_bytes()).unwrap();
+    let server = app.serve(vec![Listen::plain("127.0.0.1:0"), Listen::tls("127.0.0.1:0", tls)]).unwrap();
+    let base = format!("https://localhost:{}/api/todos", server.addresses()[1].port());
+    let client = Client::with_anchors(Arc::new(TrustAnchors::from_pem(CA_PEM).unwrap()));
+
+    let empty = client.get(&base).unwrap();
+    assert!(empty.is_http2());
+    assert_eq!((empty.status(), empty.text().unwrap()), (200, "[]"));
+    let body = Json::object().with("title", "serve it over TLS").to_string().into_bytes();
+    let request = keratine_client::Request::post(&base).unwrap().header("Content-Type", "application/json").body(body);
+    let created = client.send(&request).unwrap();
+    assert_eq!(created.status(), 201);
+    let listed = client.get(&base).unwrap();
+    assert!(listed.text().unwrap().contains("serve it over TLS"));
+    // The same todos in cleartext, from the same server.
+    let plain = Client::new().get(&format!("http://127.0.0.1:{}/api/todos", server.port())).unwrap();
+    assert!(plain.text().unwrap().contains("serve it over TLS"));
+    server.stop();
 }

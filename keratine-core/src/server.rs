@@ -12,11 +12,16 @@
 //!
 //! With `ServerConfig::http2`, a connection whose first bytes are HTTP/2's preface goes to `h2.rs` with every byte
 //! read so far, and is parked in the same table; its requests run on the workers as jobs.
+//!
+//! A listener may put a secure layer, such as TLS from `keratine-tls`, under its connections (`secure.rs`). The
+//! handshake runs as the bytes come, on a parked connection like any other, against `head_timeout`; what the layer
+//! lets through goes into the same `Inbox`, so the proved parser reads the same bytes, and a connection whose
+//! handshake chose `h2` by ALPN goes to `h2.rs`.
 
 use std::collections::VecDeque;
-use std::io::{self, Read, Write};
+use std::io;
 use std::mem;
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,6 +34,7 @@ use crate::date::http_date_now;
 use crate::h2::{self, H2Conn, Job};
 use crate::head::{self, Refusal};
 use crate::poll::{Interest, Poll, Signal};
+use crate::secure::{Arrived, Link, Secure};
 use crate::wire::{self, Chunk, Inbox};
 use kera_h2::rules::Preface;
 use crate::{App, Method, Refused, Request, Response, Status};
@@ -51,9 +57,10 @@ pub struct ServerConfig {
     pub write_timeout: Duration,
     /// How long a kept-alive connection may wait for its next request, before its head_timeout starts.
     pub idle_timeout: Duration,
-    /// Serve HTTP/2 to a client that opens with its preface, without TLS and without asking (RFC 9113, 3.3), as a
-    /// proxy or a gRPC client does. Off by default: browsers speak HTTP/2 only over TLS, so a server that they reach
-    /// directly gains nothing from it.
+    /// Serve HTTP/2 on a cleartext listener to a client that opens with its preface, without asking (RFC 9113, 3.3),
+    /// as a proxy or a gRPC client does. Off by default: there the first bytes choose for any client, and HTTP/2 adds
+    /// a surface that has been attacked many times. A TLS listener offers `h2` by ALPN whatever this says, since there
+    /// the client asks for it and the server agrees; `keratine_tls::Tls::http2(false)` turns that off.
     pub http2: bool,
     /// The most streams that one HTTP/2 connection may have open, counting those whose requests are being handled.
     pub max_concurrent_streams: u32,
@@ -75,10 +82,12 @@ impl Default for ServerConfig {
     }
 }
 
-/// The tokens of the listener and of the signal to stop; a connection's is its slot's generation and index, which
-/// never reach these.
-const LISTENER: u64 = u64::MAX;
+/// The tokens of the signal to stop and of the listeners, the first listener's and the next ones' below it; a
+/// connection's is its slot's generation and index, which never reach these.
 const STOP: u64 = u64::MAX - 1;
+const FIRST_LISTENER: u64 = u64::MAX - 3;
+/// The most listeners that one server has.
+const MAX_LISTENERS: usize = 16;
 /// The token of the signal that a job waits; it is armed once for each job, so it wakes one worker each time.
 const JOBS: u64 = u64::MAX - 2;
 /// The most connections that one turn of the poller accepts, and the most reads a worker makes of one connection
@@ -95,8 +104,8 @@ const SWEEP_MILLIS: u64 = 100;
 
 pub(crate) struct Shared {
     pub(crate) app: App,
-    listener: TcpListener,
-    /// The listener, for the poller.
+    listeners: Vec<Listening>,
+    /// The listeners, for the poller.
     accepting: Poll,
     /// The parked connections and the signal to stop, for the workers.
     pub(crate) waiting: Poll,
@@ -131,8 +140,32 @@ enum Waiting {
     Http2(Arc<H2Conn>),
 }
 
+/// A bound listener, and the layer that it puts under its connections.
+struct Listening {
+    listener: TcpListener,
+    secure: Option<Box<dyn Secure>>,
+}
+
+/// Where the server listens: an address such as `0.0.0.0:8080`, in cleartext or under a secure layer such as TLS.
+pub struct Listen {
+    address: String,
+    secure: Option<Box<dyn Secure>>,
+}
+
+impl Listen {
+    /// Cleartext at `address`, such as `0.0.0.0:8080`; port 0 picks a free one, which `Server::addresses` tells.
+    pub fn plain(address: &str) -> Listen {
+        Listen { address: address.to_string(), secure: None }
+    }
+
+    /// Under `secure` at `address`, such as `keratine_tls::Tls` at `0.0.0.0:8443`.
+    pub fn tls<S: Secure + 'static>(address: &str, secure: S) -> Listen {
+        Listen { address: address.to_string(), secure: Some(Box::new(secure)) }
+    }
+}
+
 struct Conn {
-    stream: TcpStream,
+    link: Link,
     peer: SocketAddr,
     inbox: Inbox,
     phase: Phase,
@@ -144,6 +177,8 @@ struct Conn {
     is_watched: bool,
     /// Until its first request: the first bytes, which may be HTTP/2's preface.
     opening: Option<Vec<u8>>,
+    /// Until the server has seen its secure layer's handshake end.
+    awaits_handshake: bool,
 }
 
 enum Phase {
@@ -154,17 +189,38 @@ enum Phase {
 
 /// A running server. `join` waits for it, and `stop` ends it.
 pub struct Server {
-    address: SocketAddr,
+    addresses: Vec<SocketAddr>,
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
 }
 
-pub(crate) fn start(app: App, address: &str) -> io::Result<Server> {
-    let listener = TcpListener::bind(address)?;
-    let local = listener.local_addr()?;
-    listener.set_nonblocking(true)?;
+fn listener_token(index: usize) -> u64 {
+    FIRST_LISTENER - index as u64
+}
+
+pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
+    if listens.is_empty() || listens.len() > MAX_LISTENERS {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a server listens on 1 to 16 addresses"));
+    }
+    // The application protocols, for ALPN, in the server's order; a layer may offer fewer.
+    let protocols: Vec<&[u8]> = vec![&b"h2"[..], &b"http/1.1"[..]];
+    let mut listens = listens;
+    // Every layer starts before any port is open, so that a mistake in one stops the server before it listens.
+    for listen in listens.iter_mut() {
+        if let Some(secure) = listen.secure.as_mut() {
+            secure.start(&protocols)?;
+        }
+    }
     let accepting = Poll::new()?;
-    accepting.add(listener.as_raw_fd(), Interest::Always, LISTENER)?;
+    let mut listeners = Vec::with_capacity(listens.len());
+    let mut addresses = Vec::with_capacity(listens.len());
+    for (index, listen) in listens.into_iter().enumerate() {
+        let listener = TcpListener::bind(listen.address.as_str())?;
+        addresses.push(listener.local_addr()?);
+        listener.set_nonblocking(true)?;
+        accepting.add(listener.as_raw_fd(), Interest::Always, listener_token(index))?;
+        listeners.push(Listening { listener, secure: listen.secure });
+    }
     let waiting = Poll::new()?;
     let stop = Signal::new()?;
     // Once raised, it stays readable, so every worker wakes for it.
@@ -176,7 +232,7 @@ pub(crate) fn start(app: App, address: &str) -> io::Result<Server> {
     let count = app.server_config().workers.max(1);
     let shared = Arc::new(Shared {
         app,
-        listener,
+        listeners,
         accepting,
         waiting,
         stop,
@@ -186,7 +242,7 @@ pub(crate) fn start(app: App, address: &str) -> io::Result<Server> {
         jobs_signal,
         h2s: Mutex::new(Vec::new()),
     });
-    let mut server = Server { address: local, shared, threads: Vec::with_capacity(count + 1) };
+    let mut server = Server { addresses, shared, threads: Vec::with_capacity(count + 1) };
     // Named, so that a log's `%thread` tells the poller from the workers.
     let poller = server.shared.clone();
     let mut spawned = thread::Builder::new().name("keratine-poller".to_string()).spawn(move || poll_loop(&poller));
@@ -212,12 +268,22 @@ pub(crate) fn start(app: App, address: &str) -> io::Result<Server> {
 }
 
 impl Server {
+    /// The port of the first address that it listens on.
     pub fn port(&self) -> u16 {
-        self.address.port()
+        self.address().port()
     }
 
+    /// The first address that it listens on.
     pub fn address(&self) -> SocketAddr {
-        self.address
+        match self.addresses.first() {
+            Some(address) => *address,
+            None => SocketAddr::from(([0, 0, 0, 0], 0)),
+        }
+    }
+
+    /// Every address that it listens on, in the order that `App::serve` was given them.
+    pub fn addresses(&self) -> &[SocketAddr] {
+        &self.addresses
     }
 
     /// Waits until the server stops, which for most programs is forever.
@@ -262,14 +328,20 @@ fn poll_loop(shared: &Shared) {
             thread::sleep(Duration::from_millis(50));
             continue;
         }
-        if tokens.contains(&LISTENER) && !accept_some(shared, config) {
-            let _ = shared.accepting.change(shared.listener.as_raw_fd(), Interest::Paused, LISTENER);
+        let mut has_failed = false;
+        for index in 0..shared.listeners.len() {
+            if tokens.contains(&listener_token(index)) && !accept_some(shared, config, index) {
+                has_failed = true;
+            }
+        }
+        if has_failed {
+            listen_all(shared, Interest::Paused);
             resume_accepting = Some(Instant::now() + Duration::from_millis(ACCEPT_PAUSE_MILLIS));
         }
         let now = Instant::now();
         if resume_accepting.is_some_and(|resume| resume <= now) {
             resume_accepting = None;
-            let _ = shared.accepting.change(shared.listener.as_raw_fd(), Interest::Always, LISTENER);
+            listen_all(shared, Interest::Always);
         }
         let due = shared.parked.lock().unwrap().earliest.is_some_and(|earliest| earliest <= now);
         if due {
@@ -300,20 +372,43 @@ fn poll_loop(shared: &Shared) {
     drop(waiting);
 }
 
-/// Accepts the connections that are waiting, up to a turn's worth; `false` if accept failed and should rest.
-fn accept_some(shared: &Shared, config: &ServerConfig) -> bool {
+/// Watches every listener for `interest`: when accept fails, they rest together.
+fn listen_all(shared: &Shared, interest: Interest) {
+    for (index, listening) in shared.listeners.iter().enumerate() {
+        let _ = shared.accepting.change(listening.listener.as_raw_fd(), interest, listener_token(index));
+    }
+}
+
+/// Accepts the connections that are waiting at one listener, up to a turn's worth; `false` if accept failed and
+/// should rest.
+fn accept_some(shared: &Shared, config: &ServerConfig, index: usize) -> bool {
+    let Some(listening) = shared.listeners.get(index) else { return true };
     for _ in 0..ACCEPTS_PER_TURN {
-        match shared.listener.accept() {
+        match listening.listener.accept() {
             Ok((stream, peer)) => {
                 if stream.set_nonblocking(true).is_err() {
                     continue;
                 }
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_write_timeout(Some(config.write_timeout));
+                let secure = match &listening.secure {
+                    Some(secure) => match secure.open() {
+                        Ok(layer) => Some(layer),
+                        Err(error) => {
+                            error!(shared.app.logs().server, "keratine: a secure connection could not begin: {}", error);
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+                // The handshake counts against `head_timeout`, and the first request gets it again once it is done.
                 let deadline = Instant::now() + config.head_timeout;
                 let started = Instant::now();
-                let opening = if config.http2 { Some(Vec::new()) } else { None };
-                let conn = Conn { stream, peer, inbox: Inbox::new(), phase: Phase::Head, deadline, started, is_watched: false, opening };
+                // Over TLS, HTTP/2 is chosen by ALPN, never by the first bytes (RFC 9113, 3.2 and 3.3).
+                let opening = if config.http2 && secure.is_none() { Some(Vec::new()) } else { None };
+                let awaits_handshake = secure.is_some();
+                let link = Link::new(stream, secure);
+                let conn = Conn { link, peer, inbox: Inbox::new(), phase: Phase::Head, deadline, started, is_watched: false, opening, awaits_handshake };
                 park(shared, conn);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
@@ -345,7 +440,7 @@ fn park_waiting(shared: &Shared, mut waiting: Waiting) {
         return;
     }
     let (fd, interest, is_watched) = match &waiting {
-        Waiting::Http1(conn) => (conn.stream.as_raw_fd(), Interest::Once, conn.is_watched),
+        Waiting::Http1(conn) => (conn.link.stream.as_raw_fd(), Interest::Once, conn.is_watched),
         Waiting::Http2(conn) => match conn.interest() {
             Some((interest, is_watched)) => (conn.fd(), interest, is_watched),
             None => return,
@@ -471,6 +566,9 @@ fn expire(shared: &Shared, now: Instant) {
                 Phase::Head => None,
             };
             refuse(shared, &mut conn, Failure::TimedOut, asked);
+        } else {
+            // An idle connection, or one whose handshake stalled, is closed without a word but close_notify.
+            conn.link.close();
         }
     }
 }
@@ -481,32 +579,65 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
     let mut has_ended = false;
     let mut reads = 0;
     while reads < READS_PER_TURN {
-        match conn.stream.read(&mut chunk) {
-            Ok(0) => {
+        let count = match conn.link.read_raw(&mut chunk) {
+            Arrived::Bytes(count) => count,
+            Arrived::Nothing => break,
+            Arrived::Ended => {
                 has_ended = true;
                 break;
             }
-            Ok(count) => {
-                conn.inbox.extend(&chunk[..count]);
-                if let Some(opening) = conn.opening.as_mut() {
-                    let wanted = kera_h2::PREFACE.len().saturating_sub(opening.len()).min(count);
-                    opening.extend_from_slice(&chunk[..wanted]);
+            Arrived::Failed => return,
+        };
+        let Some(came) = chunk.get(..count) else { return };
+        let Conn { link, inbox, opening, .. } = &mut conn;
+        let is_open = link.open(came, |bytes| {
+            inbox.extend(bytes);
+            if let Some(opening) = opening.as_mut() {
+                let wanted = kera_h2::PREFACE.len().saturating_sub(opening.len()).min(bytes.len());
+                if let Some(first) = bytes.get(..wanted) {
+                    opening.extend_from_slice(first);
                 }
-                if count < chunk.len() {
-                    break;
-                }
-                reads += 1;
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-            Err(_) => return,
+        });
+        if !is_open {
+            // The layer refused what came, as TLS refuses cleartext: its alert goes if the socket takes it at once.
+            conn.link.close();
+            return;
+        }
+        if count < chunk.len() {
+            break;
+        }
+        reads += 1;
+    }
+    // What the layer answers, such as the server's flight of a handshake, which a new socket takes at once.
+    let answer = conn.link.pending();
+    if !answer.is_empty() && conn.link.send_raw(&answer, true).is_err() {
+        return;
+    }
+    if conn.link.has_peer_closed() {
+        has_ended = true;
+    }
+    if conn.awaits_handshake {
+        if conn.link.is_handshaking() {
+            if !has_ended {
+                park(shared, conn);
+            }
+            return;
+        }
+        // The first request gets `head_timeout` from the handshake's end, as a new connection does from its accept.
+        // `h2` was offered only if the layer chose to, so its choice is served whatever `http2` says.
+        conn.awaits_handshake = false;
+        conn.started = Instant::now();
+        conn.deadline = conn.started + config.head_timeout;
+        if conn.link.protocol().is_some_and(|protocol| protocol == &b"h2"[..]) {
+            return begin_h2(shared, conn);
         }
     }
     match advance(&mut conn, config) {
         Step::Ready(head, body) => serve(shared, conn, head, body),
         Step::Http2 => begin_h2(shared, conn),
-        // A peer that has gone can't finish its request; it is closed without a word.
-        Step::Wait if has_ended => {}
+        // A peer that has gone can't finish its request; it is closed without a word, but close_notify over TLS.
+        Step::Wait if has_ended => conn.link.close(),
         Step::Wait => park(shared, conn),
         Step::Refuse(failure, asked) => refuse(shared, &mut conn, failure, asked),
     }
@@ -515,7 +646,7 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
 /// Hands a connection that opened with HTTP/2's preface to `h2.rs`, with every byte it has read.
 fn begin_h2(shared: &Shared, mut conn: Conn) {
     let read = conn.inbox.take(conn.inbox.len()).unwrap_or_default();
-    let (h2_conn, events) = H2Conn::start(conn.stream, conn.peer, conn.is_watched, &read, shared.app.server_config());
+    let (h2_conn, events) = H2Conn::start(conn.link, conn.peer, conn.is_watched, &read, shared.app.server_config());
     shared.h2s.lock().unwrap().push(h2_conn.clone());
     h2::begin(shared, h2_conn, events);
 }
@@ -564,10 +695,11 @@ fn serve(shared: &Shared, mut conn: Conn, mut head: Head, mut body: Vec<u8>) {
             request.headers_mut().add(name, value);
         }
         request.set_remote_addr(conn.peer.to_string());
+        request.set_secure(conn.link.is_secure());
         let response = shared.app.handle(request);
         let head_only = head.method == Method::Head;
-        if write_response(&mut conn.stream, response, head_only, keep_alive, head.is_http10, true).is_err() || !keep_alive {
-            let _ = conn.stream.shutdown(Shutdown::Both);
+        if write_response(&mut conn.link, response, head_only, keep_alive, head.is_http10, true).is_err() || !keep_alive {
+            conn.link.close();
             return;
         }
         let wait = if conn.inbox.len() == 0 { config.idle_timeout + config.head_timeout } else { config.head_timeout };
@@ -661,7 +793,7 @@ fn advance(conn: &mut Conn, config: &ServerConfig) -> Step {
             return Step::Refuse(Failure::Answer(Status::PAYLOAD_TOO_LARGE), Some(Asked::of(&head)));
         }
         let has_body = head.is_chunked || head.content_length.unwrap_or(0) > 0;
-        if has_body && head.expects_continue && conn.inbox.len() == 0 && !send_continue(&mut conn.stream) {
+        if has_body && head.expects_continue && conn.inbox.len() == 0 && !send_continue(&mut conn.link) {
             return Step::Refuse(Failure::Closed, None);
         }
         conn.deadline = Instant::now() + config.body_timeout;
@@ -687,15 +819,9 @@ fn advance(conn: &mut Conn, config: &ServerConfig) -> Step {
 
 /// Writes `100 Continue` without waiting; `false` if the socket didn't take it all at once, which a client that
 /// has read its earlier responses never causes.
-fn send_continue(stream: &mut TcpStream) -> bool {
+fn send_continue(link: &mut Link) -> bool {
     const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
-    loop {
-        match stream.write(CONTINUE) {
-            Ok(count) => return count == CONTINUE.len(),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return false,
-        }
-    }
+    link.send(CONTINUE, false).is_ok()
 }
 
 /// Answers a request that can't be served, without waiting for the client, and closes the connection. The app's
@@ -716,9 +842,9 @@ fn refuse(shared: &Shared, conn: &mut Conn, failure: Failure, asked: Option<Aske
             elapsed: conn.started.elapsed(),
         });
         let response = Response::text(status.reason()).with_status(status);
-        let _ = write_response(&mut conn.stream, response, false, false, false, false);
+        let _ = write_response(&mut conn.link, response, false, false, false, false);
     }
-    let _ = conn.stream.shutdown(Shutdown::Both);
+    conn.link.close();
 }
 
 fn is_token_byte(byte: u8) -> bool {
@@ -762,7 +888,7 @@ fn parse_head(raw: &[u8]) -> Result<Head, Failure> {
 /// in blocking mode, within `write_timeout`, if `may_wait`. A refusal passes `false`: it is a few bytes, and the
 /// poller, which sends a 408, must never wait.
 fn write_response(
-    stream: &mut TcpStream,
+    link: &mut Link,
     mut response: Response,
     head_only: bool,
     keep_alive: bool,
@@ -801,33 +927,5 @@ fn write_response(
     if !head_only && !status.forbids_body() {
         out.extend_from_slice(&body);
     }
-    send(stream, &out, may_wait)
-}
-
-fn send(stream: &mut TcpStream, bytes: &[u8], may_wait: bool) -> io::Result<()> {
-    let mut sent = 0;
-    let mut is_blocking = false;
-    let result = loop {
-        let Some(rest) = bytes.get(sent..) else { break Ok(()) };
-        if rest.is_empty() {
-            break Ok(());
-        }
-        match stream.write(rest) {
-            Ok(0) => break Err(io::Error::new(io::ErrorKind::WriteZero, "the client took no bytes")),
-            Ok(count) => sent += count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock && may_wait && !is_blocking => {
-                if let Err(error) = stream.set_nonblocking(false) {
-                    break Err(error);
-                }
-                is_blocking = true;
-            }
-            // In blocking mode, this is `write_timeout` running out.
-            Err(error) => break Err(error),
-        }
-    };
-    if is_blocking {
-        stream.set_nonblocking(true)?;
-    }
-    result
+    link.send(&out, may_wait)
 }

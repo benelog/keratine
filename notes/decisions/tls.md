@@ -195,7 +195,7 @@ A `WouldBlock` in the middle of a record, between records, and in the middle of 
 
 **Against other clients**, on 20 December 2026, with OpenSSL 3.5.5 and curl 8.18.0 on the loopback, `live_server` served a page with a P-256 certificate made by `openssl` for `localhost` and `127.0.0.1`, signed by a CA made the same way; `kera-tls/README.md` has the commands.
 `openssl s_client -tls1_3 -alpn h2,http/1.1` reported `ALPN protocol: h2` from a server that prefers it and `http/1.1` from one that offers it alone, `Peer signature type: ecdsa_secp256r1_sha256` and `Verify return code: 0 (ok)`, with X25519 by default and with `-groups P-256`; `curl --tlsv1.3 --cacert` fetched the page over each of the three suites and printed `HTTP/1.1 200`; and `openssl s_client -tls1_2` got protocol_version.
-A curl offered `h2` by a server that prefers it speaks HTTP/2, which `live_server`'s page doesn't; serving HTTP/2 is #39's.
+A curl offered `h2` by a server that prefers it speaks HTTP/2, which `live_server`'s page doesn't; `keratine-tls` serves it since #39.
 
 ## rustls-webpki in place of kera-x509 (#25)
 

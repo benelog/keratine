@@ -219,6 +219,9 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   A crate in the middle of the graph is tried unproved through a scratch `rattle_binary` with `proved = False` that names it alone, which analyses nothing above it; the crates' own `rattle_test`s run unproved the same way.
 - **`unproved = [...]` doesn't leave out what other modules call.**
   Its doc says the theorem leaves a module out "but for what the others use", and with `unproved = ["rules", "request"]` on `kera-h2`, whose `server.rs` calls both, `kera_h2.tests` still failed with `` `request-decimal` has goals that its tactic doesn't prove ``; it is no way to build above contracts that aren't proved yet.
+- **A comment doesn't make a crate's proof cold again.**
+  To time the cold build of a set of crates (#39), a comment appended to each root and a build with `--disk_cache=` still found 23 of 94 actions in the output base's action cache, which a comment had left with the same inputs; appending `#[allow(dead_code)] fn measure_three() -> u32 { 3 }` instead ran all 94.
+  The first such build may also check the theorems of `core` and `std` again, about 18 minutes of action time, even after builds that took them from the disk cache, so time a second run, or count only the crates' own actions in `bazel info output_base`'s `command.profile.gz`.
 
 ### A `.rt` module in a `.rs` crate
 
@@ -258,6 +261,8 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   Whether `recv` fails depends on what the code before it left in `r9`, so a probe that works proves nothing; `recv_from` sets all six, and `notes/decisions/client.md` ("Names on Cloud Run's first generation (#49)") has the rest.
 - **std's DNS steps can be called one at a time.**
   `std::net::dns::Resolver::of_system()` gives what `/etc/resolv.conf` says, and `std::net::dns::message::{Name, answer_to}` build a question and read an answer, so a probe of a few dozen lines in the dialect found the failing call above with no copy of std.
+- **A trait object from another crate, with `&mut self` methods, proved with no answer.**
+  `keratine-core`'s `Secure` and `SecureConnection` (#39), held as `Option<Box<dyn SecureConnection>>` in a struct that crosses threads and implemented in `keratine-tls` over `kera_tls::ServerConnection`, with a method that returns `Option<&[u8]>`, proved as they were written; a callback that fills two fields of the same struct was passed as a generic `F: FnMut(&[u8])` after `let Conn { link, inbox, .. } = &mut conn;`, not as a `&mut dyn FnMut`.
 
 ### Porting a crate from crates.io
 
