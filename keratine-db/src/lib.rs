@@ -39,7 +39,7 @@
 //! })?;
 //! ```
 //!
-//! `notes/decisions.md`, "keratine-db as a whole", says why the types are these.
+//! `notes/decisions/keratine-db.md`, "keratine-db as a whole", says why the types are these.
 
 mod connection;
 mod database;

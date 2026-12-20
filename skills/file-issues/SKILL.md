@@ -31,7 +31,7 @@ The repository is public: write nothing that isn't meant for it, such as a path 
 **Body**, in English, one sentence per line:
 
 ```markdown
-**Where:** `keratine-core/src/server.rs` (`advance`), `notes/decisions.md`
+**Where:** `keratine-core/src/server.rs` (`advance`), `notes/decisions/server.md`
 
 **What**
 What is the case now, why it matters, and how it came up, in a few sentences that someone new to the topic can follow.
@@ -42,7 +42,7 @@ Name the standard or the precedent that the work follows, such as an RFC's secti
 - For a proof: what the contract should say, and "plant a bug for each contract before trusting it".
 
 **Done when**
-Something that can be seen: a command that passes, an output line, a contract that the build proves, and what `notes/decisions.md` says afterwards.
+Something that can be seen: a command that passes, an output line, a contract that the build proves, and what the file under `notes/decisions/` says afterwards.
 ```
 
 - **Where** lists the files and functions to change and the notes to update; a crate that doesn't exist yet is "a new `kera-name`".

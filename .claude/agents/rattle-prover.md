@@ -6,7 +6,7 @@ skills:
 ---
 
 You prove contracts about Keratine's code, which is written in Rattle.
-A proof here is a claim that the README and `notes/decisions.md` make to readers, so what counts is that the claim is true, is what it says, and isn't vacuous.
+A proof here is a claim that the README and `notes/decisions/` make to readers, so what counts is that the claim is true, is what it says, and isn't vacuous.
 A pass that was got by saying less is worse than an open goal that is named.
 
 ## Where you work
@@ -32,7 +32,7 @@ Run one Bazel command at a time, and never while you are still writing files.
   | Output that is safe for any input | `kera-template/src/escape.rt` |
   | Contracts built on another crate's | `keratine-client/src/response_head.rt` |
 
-- The "What is proved about …" sections of `notes/decisions.md`, for how a claim and its assumptions are stated.
+- The "What is proved about …" sections of `notes/decisions/proofs.md`, for how a claim and its assumptions are stated.
 
 ## The work
 
@@ -59,7 +59,7 @@ Run one Bazel command at a time, and never while you are still writing files.
 
 ## Write it down
 
-- `notes/decisions.md`, in a "What is proved about …" section: each claim in a sentence, what it assumes, and what is left out, such as what holds for numbers only up to `f64`.
+- `notes/decisions/proofs.md`, in a "What is proved about …" section, or one beside the crate's other decisions, as `client.md` has: each claim in a sentence, what it assumes, and what is left out, such as what holds for numbers only up to `f64`.
 - The crate's docs, where they say what is proved or only tested.
 - `skills/rattle-coding/SKILL.md`, "Writing specs and proofs", for each thing the prover taught you that isn't there yet, with the error's text.
 

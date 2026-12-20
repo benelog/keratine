@@ -1,7 +1,7 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
 
 # RustCrypto's sha2 0.11.3, its portable backend unchanged, compiled as the Rust dialect to weigh a port against
-# kera-sha (#24). Nothing else depends on it; notes/decisions.md ("Porting RustCrypto and rustls") says what was found.
+# kera-sha (#24). Nothing else depends on it; notes/decisions/crypto.md ("Porting RustCrypto and rustls") says what was found.
 rattle_library(
     name = "rustcrypto_sha2",
     test_deps = ["//kera-sha:kera_sha"],

@@ -46,7 +46,7 @@ list "$bin/kera-tls/kera_tls_test_harness" \
     '^kera_tls::cipher::impl-Protection::' \
     '^kera_tls::handshake::impl-Client-a::(shared_secret|key_exchange)$'
 
-# RustCrypto's sha2, its portable backend as ported for #24 (notes/decisions.md, "Porting RustCrypto and rustls"), and
+# RustCrypto's sha2, its portable backend as ported for #24 (notes/decisions/crypto.md, "Porting RustCrypto and rustls"), and
 # the hashers around it.
 list "$bin/third_party/rustcrypto-sha2/rustcrypto_sha2_test_harness" \
     '^rustcrypto_sha2::sha(256|512)::soft::' \

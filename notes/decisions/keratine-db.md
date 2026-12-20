@@ -1,0 +1,184 @@
+# Decisions: `keratine-db`
+
+One part of the decisions; `notes/decisions.md` lists the others.
+
+## keratine-db as a whole (#27)
+
+`keratine-db` grew a step at a time: the pool and transactions, observers, `insert`, `query_each` and `execute_many`, drivers picked by URL, named parameters.
+Each step had followed one of Spring's templates, so the review of the whole set its types beside `JdbcTemplate`, `NamedParameterJdbcTemplate` and `TransactionTemplate`, and changed what didn't line up.
+
+| Spring | keratine-db |
+|---|---|
+| `JdbcTemplate`, over a `DataSource` | `Database`, over the pool |
+| `NamedParameterJdbcTemplate`, over a `JdbcTemplate` | the same `Database`, given a `NamedParams` (#31) |
+| the connection that a transaction binds to its thread | `PooledConnection`, which the code holds |
+| `TransactionTemplate::execute(callback)` | `transaction(closure)`, on a `Database` or on a connection |
+| `TransactionDefinition`: isolation level, read-only | `TransactionOptions`, given to `transaction_with` |
+| `TransactionStatus`: rollback-only, savepoints | `Transaction`: `set_rollback_only`, and `transaction` again for a savepoint |
+| `JdbcTemplate::setFetchSize` | `Database::with_fetch` and `PooledConnection::set_fetch` |
+| `update` returns a count, and a `KeyHolder` takes the key | `execute` returns a count, and `insert` returns the key |
+| `InvalidDataAccessApiUsageException` | `ErrorKind::Usage` |
+
+### The transaction is held, not found
+
+A `JdbcTemplate` asks for its connection at each call, and inside a transaction it is given the one bound to the thread.
+That is why one template serves inside and outside a transaction, and why Spring needs no type for a statement in one.
+Here the closure of `transaction` gets the transaction and runs its statements on it, as before, and a thread-local was rejected for three reasons.
+
+- A `query_each` callback could run a statement on the connection whose result is still open, which MySQL's protocol can't do.
+  With `&mut` on the connection that doesn't compile; with a connection found at run time it would be an error in the middle of a result, or a panic, which aborts the process.
+- A statement on another thread, or on a `Database` that a function was handed, would be outside the transaction without a word in the code that says so.
+- Nothing else in Keratine is found at run time ("No reflection and no lookup by name" in `AGENTS.md`), and what `keratine-otel` keeps in a thread-local only describes a request and decides nothing.
+
+A statement run on the `Database` from inside the closure takes another connection and commits by itself, which is what `PROPAGATION_REQUIRES_NEW` asks for by a name; on a pool of one it waits for the connection that the transaction holds until `acquire_timeout`.
+
+### Two lists of the same methods, and no trait for them
+
+`execute`, `query`, `query_one`, `query_map`, `insert`, `query_each` and `execute_many` stood in six places: `Database`, `PooledConnection`, `Transaction`, `NamedDatabase`, `NamedTransaction`, and a `_named` twin of each on `PooledConnection`, private to the crate.
+They now stand in two: `Database`, the pool, shared by cloning, whose methods take `&self`, and `PooledConnection`, one connection for one thread, whose methods take `&mut self`.
+
+- **`Transaction` has no list.**
+  It dereferences to its `PooledConnection`, as the `Transaction` of `rusqlite` and of `sqlx` does to its connection, so `tx.execute(…)` is the connection's method, and what a connection gains a transaction has.
+  Its own methods are `TransactionStatus`'s: `set_rollback_only` and `is_rollback_only`.
+- **The named types are gone (#31).**
+  #27 left four lists, with `NamedDatabase` beside `Database` and `NamedConnection` beside `PooledConnection`; the form of the placeholders is now said by the parameters, through the `Params` trait ("Named parameters" in `drivers.md`).
+- **A connection's methods are one line each:** bind the parameters, and call one of five private `run_*` methods with both texts, the SQL to run and the SQL that the application wrote, which is what the observer sees.
+- **The pool's list is one line a method:** take a connection, call its method of the same name, give it back.
+
+A trait for the list, as `JdbcOperations` is, was weighed and rejected.
+
+- The two levels differ in their receiver, and one trait has one, which is what sets this apart from `Params`, whose two kinds differ only in what they hand on.
+  A `Database` is shared, so its methods take `&self`; a connection belongs to one caller, and `&mut self` is what keeps a `query_each` callback off it.
+  `sqlx` has such a trait, `Executor`, implemented for `&Pool` and `&mut Connection` with `self` by value; its cost is that a statement takes its executor as an argument, and a transaction has to be borrowed again by hand at each call, `&mut *tx`.
+  Giving a connection `&self` methods needs a cell inside, which makes the exclusive use a failure at run time.
+- A trait's methods need an import at each call site, which Java's don't, and `query_map` and `query_each` are generic, so the trait couldn't be a `dyn` one whole.
+- Java has the interface for proxies and mocks.
+  Keratine has no proxies, and a test stands in for a database one level down, with a `Connect` of its own, as the tests of `keratine-db` and `keratine-otel` do.
+
+What the trait would have given an application, a function that runs inside a transaction or outside, the two types give: a function that takes `&mut PooledConnection` takes a `&mut Transaction` too, by deref, and one that takes `&mut Transaction` says that it must run in one, as `PROPAGATION_MANDATORY` does.
+A macro that writes the pool's list from the connection's was rejected: seven one-line methods are easier to read, and to find, than the macro that would make them.
+
+### One file a type, and one way to the driver
+
+`pool.rs` held the pool, `Database`, `PooledConnection`, `Transaction` and the named twins.
+It is now `pool.rs` (the connections, their count, and who waits), `database.rs`, `pooled.rs`, `transaction.rs`, `params.rs` for the two traits of parameters, and `named.rs` for `NamedParams` and the parser.
+The five `run_*` methods each repeated the steps around a call of the driver: read the clock, call, tell the observer, mark the connection broken after a connection error.
+`PooledConnection::observed` does these now for every call that reaches a driver, the transaction's own included.
+
+### Transactions go through the driver
+
+`BEGIN`, `COMMIT` and `ROLLBACK` were strings sent by `execute_batch`.
+They are methods of `Connection` now, `begin(options)`, `commit` and `rollback`, as they are of a JDBC connection, with `savepoint`, `rollback_to_savepoint` and `release_savepoint`; the defaults send standard SQL.
+
+- **Options have no SQL in common,** so each driver starts a transaction its own way.
+  PostgreSQL takes `BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY`; MySQL takes `SET TRANSACTION ISOLATION LEVEL …`, which holds for the next transaction alone, and then `START TRANSACTION READ ONLY`; SQLite runs every transaction as serializable, so each level is met, and a read-only one turns `PRAGMA query_only` on until it ends.
+  A level that a database lacks becomes the next stronger one, as the SQL standard allows.
+  The trait's default refuses options with a `Usage` error, so a driver that hasn't written its `begin` fails loudly instead of running at another level.
+- **On MySQL, starting and ending a transaction costs a third of the round trips.**
+  Its `execute_batch` turns multi-statements on and off around the script, so `BEGIN` and `COMMIT` took three round trips each; as methods they are one COM_QUERY each.
+  The live check counts, by the session's status, one `Com_begin`, one `Com_commit` and no `Com_set_option` for a transaction.
+- **A transaction inside another is a savepoint,** Spring's `PROPAGATION_NESTED`: `tx.transaction(…)` sends `SAVEPOINT keratine_1`, and an `Err` from its closure rolls back to it and leaves the outer transaction to go on, if the outer closure handles that error.
+  This is what PostgreSQL needs for a statement that may fail inside a transaction, since any error aborts the whole.
+  Explicit `savepoint` and `rollback_to` methods on `Transaction` were rejected: a savepoint that the code forgets to release or roll back is a leak, and a closure can't forget.
+  The name is the pool's, made from the depth, so no text of the application's is spliced into SQL; rolling back also releases the savepoint, so a loop of failures doesn't pile them up.
+  A nested transaction takes no options, since a savepoint has the isolation of its transaction.
+- **A savepoint that can't be ended poisons its transaction.**
+  If the rollback to it fails, or its release, what the inner closure did is still there while its caller was told that it failed, and an outer closure that swallowed the error would commit it; so the outer `COMMIT` becomes a `ROLLBACK` and an error, as Spring's `UnexpectedRollbackException` is.
+- **PostgreSQL's silent rollback is an error.**
+  The server answers the `COMMIT` of a transaction that an error aborted with `ROLLBACK` and no error, so a closure that swallowed a failed statement was told that its changes were kept.
+  The driver now returns SQLSTATE 25P02 from that `commit`, as PostgreSQL's JDBC driver does (`raiseExceptionOnSilentRollback`).
+- **`transaction` on a connection.**
+  `PooledConnection::transaction` is where the work is done, and `Database::transaction` takes a connection and calls it, so a caller that holds a connection can start one.
+- **`set_rollback_only`** rolls back a transaction whose closure returns `Ok`, for a dry run or a test that leaves nothing behind.
+  An `Err` already rolls back, with an error type of the caller's, so nothing else of `TransactionStatus` was needed.
+- **No timeout.**
+  `TransactionDefinition` has one, which Spring turns into each statement's query timeout; the drivers have no statement timeout yet, and a transaction's can come with it.
+- **Observers see `StatementKind::Transaction`,** with the SQL that standard SQL would use, such as `BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY`, whatever the driver sent.
+  They were `Batch` before, which was true of how they were sent and not of what they were.
+
+Checked on 20 December 2026 against MySQL 8.4, MariaDB 11 and PostgreSQL 17 by the live checks: a failed and a marked inner transaction undone with the outer one committed, `READ COMMITTED` seeing another connection's commit where `REPEATABLE READ` doesn't, and a change refused in a read-only transaction (MySQL's 1792, PostgreSQL's 25006).
+`keratine-sqlite`'s tests check the same on SQLite, with SQLITE_READONLY for the refused change.
+
+### One answer for each question
+
+- **The new row's key is `insert`'s alone.**
+  `execute` returned an `Executed` with `rows_affected` and `last_insert_id`, and `insert` returned the key too.
+  The field was `None` on PostgreSQL, so code that read it ran on two databases of three, which is what `insert` had been added to end.
+  `execute` now returns the count, a `u64`, as `JdbcTemplate::update` returns an `int`, and `Connection::insert` has no default: each driver says where its key comes from.
+- **The fetch is a setting, not an argument.**
+  `query_each_with(sql, params, fetch, each)` stood beside `query_each` on three types, and the named types had no way to say it.
+  As Spring's fetch size is a property of the template, `db.with_fetch(Fetch::Cursor(1000))` is a `Database` over the same pool whose `query_each` fetches that way, in its transactions too, and `connection.set_fetch` sets it for a connection that the caller holds.
+  One `query_each` with a `Fetch` argument at every call was the other way; it was rejected because most calls would say `Fetch::Configured`, and a batch job picks its fetch for the job, not for a statement.
+
+### A kind for the caller's own mistakes
+
+A `:name` with no value was an `ErrorKind::Statement`, as a database's refusal is, and a URL that no driver reads was a `Connection` error, which an application may take as worth trying again.
+`ErrorKind::Usage`, after Spring's `InvalidDataAccessApiUsageException`, is for what the program asked wrongly and no database saw: mistakes in named SQL, a batch whose lists differ, a URL or an option that can't be read, options on a nested transaction or for a driver without them.
+An application treats it as a bug or a bad configuration: it never retries it, and it never comes from a request's input unless the application built SQL from that input.
+
+### A kind for a transaction that lost to another (#30)
+
+With isolation levels came the failures that they cause: a database refuses a transaction that it can't order with another one, and each says so with a code of its own, which reached the application as `ErrorKind::Statement`, as a syntax error does.
+`ErrorKind::Concurrency`, after Spring's `ConcurrencyFailureException`, is the one kind for them, and `DbError::is_concurrency_failure` asks for it.
+It says that nothing is wrong with the statement and that the whole transaction, run again, may pass.
+
+| | Deadlock's victim | Can't be ordered | A lock that isn't free |
+|---|---|---|---|
+| PostgreSQL | 40P01 | 40001 | 55P03, for `NOWAIT` and `lock_timeout` |
+| MySQL | 1213 | | 1205, the lock wait timeout, and 3572, `NOWAIT` |
+| MariaDB | 1213 | 1020, "record has changed since last read" | 1205 |
+| SQLite | | 517, SQLITE_BUSY_SNAPSHOT | SQLITE_BUSY and SQLITE_LOCKED, by the low byte of the code |
+
+- **One kind, not three.**
+  Spring has `CannotAcquireLockException`, `DeadlockLoserDataAccessException` and others below the one; an application does the same with each, so the columns above stay in `code()` and `sql_state()` for whoever wants them.
+- **Not `Connection`.**
+  A connection error is worth another try as well, but the pool closes the connection that reports one, and these leave the connection in step with the server.
+- **The whole transaction is what runs again.**
+  A deadlock's victim and a serialization failure have already lost their transaction; after MySQL's lock wait timeout only the statement is undone and the transaction is still open.
+  Either way the closure returns the error, `transaction` rolls back, and the application starts over, so the two cases need no telling apart.
+- **`keratine-db` has no `transaction` that retries.**
+  The closure's error type is the caller's, so `transaction` can't see whether an `E` is a concurrency failure without asking every `E` for a way back to its `DbError`.
+  How often to try and how long to wait between is a policy, and whether the closure may run twice, with what it does outside the database, only the application knows.
+  Spring leaves the loop out of `TransactionTemplate` too, to `spring-retry`; here it is a `loop` around `transaction`, which `README.md` shows.
+- **SQLite's busy timeout comes first.**
+  A statement waits `busy_timeout`, five seconds by default, before SQLITE_BUSY, so the kind shows only after that; SQLITE_BUSY_SNAPSHOT, a transaction that read before another wrote and then writes, comes at once, since no waiting cures it.
+
+Checked on 20 December 2026 by the live checks, each with two connections: on PostgreSQL 17 a deadlock (40P01), a row changed since it was read at `REPEATABLE READ` (40001) and `FOR UPDATE NOWAIT` on a locked row (55P03); on MySQL 8.4 and MariaDB 11.8 a deadlock (1213) and a lock wait of one second that ran out (1205).
+The row changed since it was read is where the two differ: MySQL let the later update through, and MariaDB, whose `innodb_snapshot_isolation` is on by default, refused it with 1020.
+In each deadlock one transaction passed and the other got the kind, and the one that lost passed when it ran again.
+`keratine-sqlite`'s tests hold the write lock on one connection and see SQLITE_BUSY on another, and SQLITE_BUSY_SNAPSHOT after a read that another connection's write made stale.
+
+### Rows and values
+
+- **`Row::get` still scans the columns at each call.**
+  Reading the last of twelve columns, by a name in another case, took 49 ns, against 9 ns for `get_at`; making a row of four values took 74 ns, and a round trip to a server on the same machine 50,000 ns or more.
+  A map from names to indices, shared by a result's rows, was rejected: it has to fold case and hash at each call too, and for a dozen names that costs more than the scan.
+  Where the scan could ever show, `get_at` skips it.
+- **Integers convert both ways.**
+  A parameter could be an `i64`, `i32` or `u32`, and a column read as `i64` or `i32`, so a count couldn't be read as a `usize`, and a `u32` that went in couldn't come out.
+  `i8`, `i16`, `i32`, `u8`, `u16` and `u32` go in as they are, and a column reads as any of those, or as `u64` or `usize`, if its value fits; a value that doesn't is a `Conversion` error that names the value and the type.
+  A `u64` or `usize` has no `From`: one above `i64::MAX` has no `Int` to become, and a conversion that could fail is the caller's to write, with `i64::try_from`.
+  `f32` is left out both ways, since a `DOUBLE` doesn't fit it; DECIMAL and dates stay text ("MySQL details" in `drivers.md`).
+- **`get_at` names its column in a conversion error,** as `get` did.
+
+### The pool checked a connection at every use
+
+The review found one thing that the issue hadn't listed.
+The pool asked the driver `is_alive` each time it handed out a resting connection, and that is a round trip, COM_PING or a Sync, so every statement outside a transaction cost two.
+`PoolConfig::validation_interval`, half a second by default as HikariCP's is, skips the check for a connection that came back less than that ago.
+A connection that dies inside the interval fails its statement with a `Connection` error and is closed, as one that dies during a statement always was.
+
+2,000 statements through a pool of one, on 20 December 2026, against containers on the same machine:
+
+| | MySQL 8.4 | MariaDB 11 | PostgreSQL 17 |
+|---|---|---|---|
+| checked at every use | 282 ms | 251 ms | 289 ms |
+| checked after a rest | 96 ms | 109 ms | 149 ms |
+
+### Kept as they were
+
+- **`Value` has five variants,** with no boolean and no date: a boolean is an `Int` on all three databases, and a date type would bring a calendar ("Times in `example-todo`" in `drivers.md`).
+- **`query_one` gives the first row** and says nothing of a second, where `queryForObject` throws; whether more than one row is a mistake is the query's to say, with `LIMIT 1` or a unique key.
+- **`NamedParams::expand` copies the values** into the list that a driver takes, at each call; a statement has a few, and the copy is small beside the statement.
+- **The pool never closes a connection for being idle or old.**
+  A server that closes one first is found by the check, after the rest that made the server close it.

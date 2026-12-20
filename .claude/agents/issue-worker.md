@@ -26,8 +26,8 @@ You don't push, merge or close the issue; the session that started you lands the
 3. Read before you write:
    - `AGENTS.md`, for the design principles.
    - The `rattle-coding` skill, which is loaded with you; if you don't see its text, read `skills/rattle-coding/SKILL.md`.
-   - The sections of `notes/decisions.md` that the issue's **Where** concerns.
-     The file is long, so find them with `grep -n '^#' notes/decisions.md` and read those.
+   - The files under `notes/decisions/` that the issue's **Where** concerns.
+     `notes/decisions.md` lists which file has which section, and each is short enough to read whole.
    - Rattle's own skill, at the path that `claim.sh` printed, before any contract or proof.
      The Rattle checkout is not yours to change.
 
@@ -57,7 +57,7 @@ You don't push, merge or close the issue; the session that started you lands the
 
 In the same commit as the code:
 
-- `notes/decisions.md`: why it is built this way and what was rejected, and for a proof, what each claim says and what it assumes.
+- `notes/decisions/`, in the file of the subject, as `notes/decisions.md` lists them: why it is built this way and what was rejected, and for a proof, what each claim says and what it assumes.
 - `README.md`, where it lists what Keratine can do.
 - `AGENTS.md`, "Building", for a new command.
 - The crate's `README.md`, for a live check's result, with the date and the server's version.

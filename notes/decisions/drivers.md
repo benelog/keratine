@@ -1,0 +1,175 @@
+# Decisions: the database drivers
+
+One part of the decisions; `notes/decisions.md` lists the others.
+
+## SQLite through C, MySQL in Rattle
+
+SQLite is a storage engine, not a protocol, so the only way to use it is its C library, linked from the amalgamation.
+A C shim passes handles as integers and copies text into Rattle slices, so the Rattle side has no raw pointers, and the trusted surface is the shim plus SQLite itself.
+A verified program lists `keratine_sqlite` in its `axioms`, and `example-todo` does.
+Its `rattle_test` lists `todo` as well: the test harness is a crate of its own, and Rattle's rules want every crate that brings C, through an `extern` block or `cc_deps`, named in the axioms.
+
+The axioms say that each C function is safe at any arguments, which is stronger than what the shim gives: a handle has to be one that SQLite made and that is still open, used by one thread at a time.
+Checking every handle against a table in C was rejected, since it would add a lock and global state to a shim meant to do one SQLite call each, to guard calls that only one private module makes.
+Writing the handle's life into `requires` clauses was rejected for now: `ffi.rs` is in the dialect, which takes no contracts, and a verdict with axioms refuses an import whose header has a type with ghost parameters, which such a clause would need.
+
+MySQL is a network protocol, and its client side is small: a handshake, two authentication plugins, the text protocol and prepared statements.
+Written in Rattle, the code that parses what a server sends is inside what Rattle proves.
+Wrapping libmysqlclient was rejected: it brings OpenSSL, zlib and zstd, a CMake build, GPL licensing, and global and thread-local state that Rattle's FFI contracts can't describe.
+
+## MySQL details
+
+- Parameters always go through server-side prepared statements, so a parameter never becomes SQL text.
+  Each connection keeps the statements it prepared, by their SQL text, so a statement used again skips COM_STMT_PREPARE and its round trip.
+  It keeps at most `statement_cache` of them (64 by default), and no more than the server's `max_prepared_stmt_count`, which it reads when it connects; the one used longest ago is closed to make room, and all are closed when the connection is dropped.
+  The map's hasher has a random key, since an application may build SQL from input and a fixed seed would let a client fill one bucket.
+  If the server says a kept statement is gone (error 1243, or 1615 to prepare again), the driver prepares it again and retries, which is safe because the execution failed; if the server is full (1461), it closes every statement it keeps and tries once more.
+  `statement_cache=0` closes each statement after its one use, as the driver did before.
+- Multi-statements are off for the connection, and `execute_batch` turns them on for its one call with `COM_SET_OPTION`.
+  Stacked queries are then impossible in `query` and `execute`, even with SQL built by concatenation.
+- `caching_sha2_password`'s full authentication needs TLS or the server's RSA key.
+  Over TLS the password goes as it is, NUL-terminated, inside the encrypted connection, as MySQL's own client sends it.
+  Without TLS, the key comes from `server_public_key`, or from the server when `allow_public_key_retrieval` is set, which trusts the network, as Connector/J's option of the same name does.
+- TLS is off by default, as it was before it existed, and `tls=preferred` or `tls=required` turns it on.
+  MySQL's default is preferred, but its generated certificates name no host, so a default that checks certificates would break every container, and one that doesn't would protect nothing.
+  Both modes check the chain, against `tls_ca` or the system's bundle, and the host name unless `tls_verify_host=false`; there is no mode that encrypts without checking, as MySQL's `REQUIRED` does, since anyone on the path could then read the password.
+  `preferred` uses TLS if the server's greeting offers it; once SSLRequest is sent, a failed handshake fails the connection, with no fallback to plain TCP.
+- DECIMAL, dates and times come back as text, so no precision is lost to a float or a time zone.
+  A BIGINT UNSIGNED above `i64::MAX` comes back as text too.
+
+## One URL picks the database
+
+Moving an application from SQLite to MySQL or PostgreSQL should change its configuration, not its code, as a JDBC URL does in Java.
+Three things kept that from being true, and each now has one answer for every driver.
+
+- **Which driver.**
+  `keratine_db::Drivers` holds the drivers that a program names in code, `Drivers::new().with(SqliteDriver).with(MySqlDriver).with(PostgresDriver)`, and `open(url, config)` hands the URL to the one whose scheme it starts with: `sqlite:`, `mysql://` (or `mariadb://`), `postgres://` (or `postgresql://`).
+  It is a lookup at run time, which the design principles otherwise avoid, but of a different kind than reflection: what can run is still only what the code registered, and the URL picks among those as a request's path picks among routes.
+  A crate that depended on every driver and matched on the scheme itself was rejected: it would link SQLite's C into every program, even one that only talks to PostgreSQL, and make every verdict conditional.
+  JDBC's global registry, filled by static initializers, was rejected for the same reason that Keratine has no DI container: a program builds what it uses by calling constructors.
+  `DbUrl` takes apart `scheme://user:password@host:port/database?options` for any driver that wants it; the MySQL driver keeps its own parser, which predates it and reads the same URLs.
+  `Connect::connection_limit` lets a connector cap its pool, so `sqlite::memory:` gets one connection whichever way it is opened.
+- **Placeholders.**
+  The application writes `?` on every database, and the PostgreSQL driver numbers them as `$1`, `$2`, … as PostgreSQL's JDBC driver does.
+  It skips strings (with E'…' escapes), quoted identifiers, both kinds of comment and dollar quotes, and takes `??` for PostgreSQL's `?` operators, as JDBC does.
+  SQL with no `?` goes as it is, so SQL written with `$1` still works, and the server counts its parameters.
+- **The new row's key.**
+  SQLite and MySQL report the last insert id with every INSERT; PostgreSQL has nothing like it, and `lastval()` was rejected because it fails, and aborts the transaction, in a session that used no sequence.
+  `insert(sql, params, key)` returns the key on every database: the SQLite and MySQL drivers take the id that the INSERT's reply reports, and the PostgreSQL driver appends `RETURNING key`, as JDBC's generated keys do on PostgreSQL.
+  The column is named by the caller, since PostgreSQL can't say which column is the key, and a plain name goes unquoted, so that PostgreSQL folds its case as it folded the table's.
+
+What still differs is SQL that the databases spell differently, such as a table's definition (`AUTOINCREMENT`, `AUTO_INCREMENT`, `GENERATED ALWAYS AS IDENTITY`).
+That is the application's to write, by `db.target().system`, as `example-todo` does for its one table; a dialect layer that rewrote DDL was rejected as a query builder in disguise.
+
+## Large results and batches
+
+Batch jobs read results larger than memory and write rows by the hundred thousand, and Connector/J has options for both: `setFetchSize(Integer.MIN_VALUE)` to stream, `useCursorFetch` with a fetch size to read from a server-side cursor, and `rewriteBatchedStatements` to send an INSERT batch as one statement of many rows.
+`keratine_db` takes them as two methods that every driver has, so a job that uses them runs on each database unchanged.
+
+- **`query_each(sql, params, each)`** hands each row to a callback as it is read and keeps none, and returns how many there were.
+  A callback rather than an iterator, since the rows borrow the connection, and a callback can't run another statement on it while the result is open, which is what MySQL's protocol requires; a `Row` that the caller wants to keep it copies.
+  An error from the callback stops the reading: the driver reads and drops what the server still sends, or closes the cursor, so the connection stays in step, and returns that error.
+  `Fetch` says how rows come: `Stream`, the whole result at once and read a row at a time (Connector/J's `Integer.MIN_VALUE`); `Cursor(n)`, at most `n` rows for each request; or `Configured`, the default, which is `Cursor` if the URL has `fetch_size=N` and `Stream` without it.
+  It is a setting of the `Database` or the connection, `db.with_fetch(Fetch::Cursor(1000))`, as the fetch size is of a `JdbcTemplate` ("keratine-db as a whole" in `keratine-db.md`).
+  The driver's default reads every row first, so a driver that can't stream still runs the same code.
+- **MySQL's cursor** is COM_STMT_EXECUTE with `CURSOR_TYPE_READ_ONLY`, then COM_STMT_FETCH for `n` rows until the server says it sent the last; it needs a prepared statement, so a query with no parameters is prepared too, and kept as any other.
+  The server keeps the rows in a temporary table, as the article on Connector/J's options notes, which costs the server and frees the client; streaming costs the client nothing either, but holds the server's locks and the connection until the last row is read.
+  A callback that stops early closes the cursor with COM_STMT_RESET.
+  Connector/J also needs `useCursorFetch=true` beside the fetch size; here `fetch_size` alone says it, since a fetch size means nothing without a cursor.
+- **PostgreSQL's fetch size** is Execute with a row limit, which stops with PortalSuspended, followed by Flush in place of Sync, so that the unnamed portal stays open for the next Execute.
+  PostgreSQL's JDBC driver honours a fetch size only inside a transaction, since its Sync ends the implicit one; with Flush it works outside one too.
+  Without a fetch size the server sends everything, and the driver still hands over one row at a time.
+- **`execute_many(sql, batch)`** runs one statement for each list of parameters, as `addBatch` and `executeBatch` do, and returns the rows changed in all.
+  On MySQL with `rewrite_batched_statements=true`, an INSERT or REPLACE of one row becomes statements of many rows, `VALUES (?, ?), (?, ?), …`, each as large as `max_allowed_packet` and the 65,535 parameters of a prepared statement allow, read from the server on the first batch.
+  The rows stay parameters of a server-side prepared statement, as they do with Connector/J's `useServerPrepStmts=true`, so no value becomes SQL text.
+  A tail such as `ON DUPLICATE KEY UPDATE b = VALUES(b)` is kept; a `?` or `LAST_INSERT_ID` in it, INSERT … SELECT, and SQL that already has several rows are not rewritten.
+  Connector/J also joins other statements, such as UPDATE, with `;` into one multi-statement query, which needs the parameters written into SQL text; that was rejected, so they run a row at a time, one round trip each, on a kept prepared statement.
+  Pipelining them without waiting for each answer was rejected too: after an error, the statements already sent would still run, outside a transaction too.
+- **PostgreSQL's batch** needs no rewriting to save round trips: after one Parse, Bind and Execute for each row go together, a thousand rows for each round trip with Flush between, and one Sync at the end, as PostgreSQL's JDBC driver batches.
+  `rewrite_batched_inserts=true`, after the JDBC driver's `reWriteBatchedInserts`, also sends an INSERT's rows as statements of many rows, so that the server runs one statement for many rows: 20,000 rows took 0.13 s rewritten against 0.33 s pipelined.
+  As in the JDBC driver, a statement takes 128 rows at most, in sizes that are powers of two (128, 64, …, 1), so that a connection keeps at most eight statements for one INSERT, and 32,767 parameters at most.
+  The statements of different sizes go in the same pipeline under the same Sync, so a rewritten batch is all or nothing as well.
+  A tail such as `ON CONFLICT (id) DO UPDATE SET name = excluded.name`, or `RETURNING`, is kept; a `?` in it, INSERT … SELECT, `DEFAULT VALUES`, a statement after a `WITH`, and SQL that already has several rows are not rewritten.
+  After an error the server skips everything up to the Sync, and everything before it rolls back, so outside a transaction a batch is all or nothing; MySQL's and SQLite's batches keep the rows before the error unless a transaction rolls them back, so a job that needs all or nothing runs its batch in `transaction`.
+- **Spring Batch's caveats for PostgreSQL** (its "Database Tips and Tricks" appendix) don't carry over as they are.
+  With the JDBC driver, a fetch size streams only on a connection that is not in auto-commit mode, and otherwise the whole result is read into memory; here `query_each` never keeps the rows, and a fetch size works in auto-commit too, by Flush.
+  A reader that locks its rows (`SELECT … FOR UPDATE SKIP LOCKED`) and a writer on another connection wait on each other there; here the callback of `query_each` can't run a statement on the connection that holds the locks, so the pattern is to lock a chunk and change it in one transaction, `SELECT … FOR UPDATE SKIP LOCKED LIMIT n` with `query` and the updates on the same `Transaction`, until the query finds no row.
+  PostgreSQL aborts a transaction at any error, so a statement that failed in `transaction` can't be retried in it; a statement that may fail goes in a transaction of its own inside, `tx.transaction(…)`, which is a savepoint that the failure rolls back to ("keratine-db as a whole" in `keratine-db.md`).
+- `useServerPrepStmts` and `cachePrepStmts` need no option here: the MySQL driver always prepares statements with parameters on the server and keeps them by their SQL text (`statement_cache`), and the PostgreSQL driver keeps its parsed statements the same way.
+
+Measured on one machine against containers, with every statement in its own autocommit transaction:
+
+| | MySQL 8.4 | MariaDB 11 | PostgreSQL 17 |
+|---|---|---|---|
+| INSERT, a row at a time | 2,000 rows in 9.5 s | 2,000 rows in 6.6 s | |
+| INSERT, `execute_many` | 98,000 rows in 2.0 s, rewritten into 5 statements | 98,000 rows in 1.2 s | 20,000 rows in 0.23 s, and 0.13 s rewritten |
+| `query_each`, streamed | 100,001 rows in 0.38 s | 100,001 rows in 0.17 s | 20,000 rows in 0.025 s |
+| `query_each`, `Cursor(1000)` | 100,001 rows in 0.30 s, 101 fetches | 100,001 rows in 0.19 s | 20,000 rows in 0.044 s |
+
+## PostgreSQL in Rattle
+
+Like MySQL, PostgreSQL is a network protocol whose client side is small, so `keratine-postgres` speaks protocol 3.0 itself, with no libpq.
+libpq would have brought OpenSSL and Kerberos, global state that Rattle's FFI contracts can't describe, and a second crate whose verdict assumes C.
+
+- Every `execute` and `query` goes over the extended protocol, Parse, Bind, Describe, Execute and Sync in one write and one round trip, so a parameter never becomes SQL text and a call runs one statement: Parse refuses a second one.
+  `execute_batch` uses the simple protocol, which runs a script.
+- Each connection keeps up to `statement_cache` statements parsed under names of its own (`keratine_1`, …), by their SQL text, as the MySQL driver keeps its prepared statements; the one used longest ago is closed to make room, and its Close rides in the next round's write.
+  A kept statement that the server lost (SQLSTATE 26000, after `DISCARD ALL`) or that no longer fits its table (0A000, "cached plan must not change result type") is parsed again and run once more, but only outside a transaction, since inside one the error has already aborted it.
+- Parameters go as text with no type, and the server reads each as the type its place wants.
+  So `params![true]`, which is `Int(1)`, binds to a BOOLEAN column, and the SQL that works on SQLite and MySQL works here.
+  Sending typed parameters (int8 for an `Int`) was rejected for that reason: `done = $1` with an int8 is an error on a BOOLEAN column.
+  A blob goes in binary, as the raw bytes of a bytea.
+- Results come in text: integers to `Int`, floats to `Float`, booleans to `Int` 1 or 0, bytea to `Blob`, and the rest, NUMERIC and dates included, to `Text`, as MySQL's DECIMAL and dates do.
+- Authentication is SCRAM-SHA-256, PostgreSQL's default since 14, which proves the client knows the password without sending it, and has the server prove that it knows it too; a server that sends AuthenticationOk without that proof, once SCRAM started, is refused.
+  PBKDF2 went into `kera-sha` and base64 encoding beside the decoding in `kera-rsa`, since both are general.
+  The iteration count comes from the server, so it is capped at a million rounds.
+  A password in clear is sent only over TLS, and md5 is refused: PostgreSQL deprecates it, and a server that asks for it can be asked to use SCRAM.
+  The password is not normalized by SASLprep, so a password that SASLprep would change, which takes non-ASCII characters, fails to log in.
+- `sslmode` takes libpq's names, but every mode that uses TLS checks the server's chain, for the reason given for MySQL; `prefer` and `require` check the host name too, so `require` is libpq's `verify-full`, and `verify-ca` skips the host.
+  Bytes that arrive between the server's `S` and the TLS handshake are refused, since they didn't come through TLS (CVE-2021-23222 in libpq).
+- A NUL in SQL, a statement's name or a startup parameter is refused before anything is sent, since the protocol's C strings would end there and the rest would be read as the message's next fields.
+- The message reader is dialect code; like MySQL's, it is the candidate for `.rt` contracts that say it never reads past a message.
+
+## Named parameters
+
+`Database` and `PooledConnection` take SQL with `:name` placeholders when the parameters are a `NamedParams`, as Spring's `NamedParameterJdbcTemplate` takes a map, and `named_params! { id: 7, done: true }` builds one.
+The methods are the ones that take `?` placeholders, `execute`, `query`, `query_one`, `query_map`, `insert`, `query_each` and `execute_many`: each takes any `Params`, which `&[Value]` and `&NamedParams` both are.
+`keratine-db` turns the SQL into the `?` form before a driver sees it, so `Connection` is unchanged and every driver has named parameters with no code of its own.
+SQLite could bind `:name` itself, but MySQL and PostgreSQL bind by position, and one form keeps the three alike; the PostgreSQL driver then numbers the `?`s as `$1`, `$2`, … as it does for any SQL.
+
+- **The parameters say the form, and no type does (#31).**
+  A `_named` twin of each method was rejected first: it doubled every type's methods.
+  Then came a type of its own, as in Spring: `NamedDatabase` from `db.named()`, and a `NamedConnection` from `tx.named()`, each with the whole list of methods again.
+  Spring needs the second class because of Java: `update(String, Object...)` can't tell a `Map` of names from an argument, and a transaction's connection is bound to its thread, so there is no second type for a connection at all.
+  Here the connection is held, so `NamedDatabase` needed `NamedConnection` as its mirror, and the two forms at two levels made four lists.
+  A trait says it once: `Params::bind(sql, run)` calls `run` with the SQL in its `?` form and the values in order, and `&NamedParams` expands the SQL first where `&[Value]` hands it on.
+  Spring's own newer `JdbcClient` takes both kinds of parameters in one client as well.
+  One transaction runs both forms, statement by statement, since the form is each call's own.
+  The price is a type parameter in each method's signature, `execute<P: Params>`, and that an empty `&[]` has to say its element type.
+  SQL written with `:name`s and given a `&[Value]` goes to the driver as it is, as it did before when the wrong type was asked: the database refuses it, or SQLite binds its own names by position.
+- **A batch has a trait of its own.**
+  `execute_many` takes a `BatchParams`: a list of values for each run, or a `NamedParams` for each.
+- **The parser follows Spring's.**
+  A name is a `:` followed by an ASCII letter or `_`, then letters, digits and `_`; nothing inside `'...'`, `"..."`, `` `...` `` or a `--` or `/* */` comment is one, and `::` stays, as PostgreSQL's cast.
+  A `\` escapes no quote, which is right for SQLite and standard SQL but not for MySQL's default mode, so `'it\'s :x'` is misread there; a doubled quote, `'it''s'`, works in both.
+  MySQL's `#` comments are not skipped either, as Spring doesn't, since `#` means nothing in SQLite.
+- **Mistakes fail before anything runs.**
+  A name with no value, a `?` beside names, and an empty list each return a `DbError` of kind `Usage`, and no statement is sent or observed.
+  `IN ()` is not SQL, and expanding an empty list to `NULL` was rejected, since `x NOT IN (NULL)` matches no row where the caller meant every row.
+  A value that the SQL doesn't name is ignored, as Spring ignores it, so one `NamedParams` can serve several statements.
+- **A list is one `?` per element.**
+  `list(ids)` makes `IN (:ids)` into `IN (?, ?, ?)`; a `Value` gained no list variant, since a list is only a way to write the SQL and never a column's value.
+  Each length is another SQL text, so the MySQL driver's statement cache keeps one statement per length used.
+  `execute_many` with a `NamedParams` for each run refuses a batch whose lists differ in length, since its runs would then be different statements.
+- **Observers see the SQL as written.**
+  A statement's span shows its `:name`s, so the same query with lists of different lengths is one statement in a viewer, and the names say more than `?`s do.
+- **Names are found by a scan of a `Vec`.**
+  A statement has a few parameters, so a map would cost more than it saves, and the application, not a client, picks the names.
+  The SQL is parsed again at each call, which is linear in its length; Spring keeps an LRU cache of parsed SQL, and one can come here if a profile shows the parse.
+
+## Times in `example-todo`
+
+Rattle's std has `SystemTime`, `Instant` and `Duration`, and no calendar type, and `keratine-db` reads MySQL's DATETIME as text.
+So a todo keeps `created_at` as milliseconds since the Unix epoch in an `INTEGER` or `BIGINT` column, which reads back the same from every database and is what JavaScript's `Date` takes.
+The application reads the clock and passes the time to `TodoRepository::add`, as Spider Silk's example passes `now` to `Card.create`, instead of leaving it to a column default that differs between the databases.
+A calendar type would be a `kera-*` crate of its own, worth writing when something needs dates and not only instants.

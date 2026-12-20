@@ -197,7 +197,7 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   The harness is a crate of its own, and `todo` brings C through its `cc_deps`, so the test lists both: `axioms = ["keratine_sqlite", "todo"]`.
   The binary itself needs only `["keratine_sqlite"]`, since a binary's own crate is always allowed.
 - **`axioms` with no contracts states that every argument is safe.**
-  The verdict prints each foreign function as an axiom with no `requires`, which says it is safe at any arguments; for C that takes a handle, that holds only of the handles the Rattle side made, so write down what makes it true (see `notes/decisions.md`).
+  The verdict prints each foreign function as an axiom with no `requires`, which says it is safe at any arguments; for C that takes a handle, that holds only of the handles the Rattle side made, so write down what makes it true (see `notes/decisions/drivers.md`).
 - **Another module takes a Rattle crate by its label.**
   A scratch module with `bazel_dep(name = "keratine")` and `local_path_override` built `@keratine//keratine-core:keratine` proved, and ran; its root `.bazelrc` still had to point at Rattle with `--override_module`, since only the root module may.
   One that used `keratine-sqlite` also needed the `rules_rust` block in its own `MODULE.bazel`, `build --@rules_rust//rust/toolchain/channel=nightly`, and `cc_deps` and `axioms` on its binary.

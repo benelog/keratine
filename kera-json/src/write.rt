@@ -18,8 +18,8 @@ const INDENT: &str = "  ";
 /// `value` as JSON text, compact or indented by two spaces a level.
 ///
 /// Parsing the text gives `value` back, if `value` is one that the text can say: at most 128 levels of arrays and
-/// objects, strings that are UTF-8, integers that fit in an `i64`, and no floats. `notes/decisions.md` says why
-/// floats are left out.
+/// objects, strings that are UTF-8, integers that fit in an `i64`, and no floats. `notes/decisions/proofs.md` says
+/// why floats are left out.
 pub(crate) fn text(value: &Json, pretty: bool) -> String
     ensures { result ≡ twin.write pretty [] value.now }
     ensures reads_back { twin.Readable 128 value.now → reading.parse result ≡ Some value.now }

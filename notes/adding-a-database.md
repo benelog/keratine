@@ -4,7 +4,7 @@ This note is for whoever adds a fourth database to Keratine, such as Oracle, SQL
 It says what a driver is, what each method has to do so that an application moves to the new database by changing its URL alone, and what the SQLite, MySQL and PostgreSQL drivers already decided, so that a new one doesn't decide it again differently.
 Oracle is the running example, since it is the database most often asked for and differs from the other three in the most places.
 
-`notes/decisions.md` has the reasons behind the three drivers; this note is the checklist that follows from them.
+`notes/decisions/drivers.md` has the reasons behind the three drivers; this note is the checklist that follows from them.
 
 ## What a driver is
 
@@ -41,12 +41,12 @@ keratine-oracle/
 
 ## First decision: the protocol in Rattle, or a C library
 
-The three drivers took two roads, and `notes/decisions.md` ("SQLite through C, MySQL in Rattle", "PostgreSQL in Rattle") explains each.
+The three drivers took two roads, and `notes/decisions/drivers.md` ("SQLite through C, MySQL in Rattle", "PostgreSQL in Rattle") explains each.
 
 - **The protocol in Rattle,** as MySQL and PostgreSQL: the code that reads what the server sends is inside what Rattle proves, the binary needs no foreign code, and its verdict assumes nothing.
   This is the default, and a protocol whose client side is small and documented should take it.
 - **A C library through a shim,** as SQLite: only when there is no protocol, or writing it is out of proportion.
-  A new dependency on C needs its reason in `notes/decisions.md`, and every program that links the driver names it in `axioms` and its C library in `cc_deps`, as `example-todo` does for SQLite.
+  A new dependency on C needs its reason in `notes/decisions/drivers.md`, and every program that links the driver names it in `axioms` and its C library in `cc_deps`, as `example-todo` does for SQLite.
 
 For Oracle the choice is hard either way:
 
@@ -56,7 +56,7 @@ For Oracle the choice is hard either way:
 - ODPI-C, Oracle's open-source C layer, would make the Rattle side as thin as SQLite's, but it loads Oracle Instant Client at run time, a closed binary that can't be built from source as SQLite's amalgamation is.
   The verdict would then assume all of Instant Client, and every machine that runs the program needs it installed.
 
-Write down which was chosen and why in `notes/decisions.md` before the code, as "SQLite through C, MySQL in Rattle" does.
+Write down which was chosen and why in `notes/decisions/drivers.md` before the code, as "SQLite through C, MySQL in Rattle" does.
 If it is C, keep to the shim's rules in `AGENTS.md`: handles as integers, text as slices, no raw pointer on the Rattle side, and one module (`ffi.rs`) that holds every foreign function.
 
 ## The contract of each method
@@ -185,7 +185,7 @@ Say in the docs whether a batch that fails part way keeps the rows before the er
 - The URL is `scheme://user:password@host:port/database?option=value&…`, and `keratine_db::DbUrl::parse` takes it apart, with percent-decoding and IPv6 hosts in brackets.
   Oracle's would be `oracle://user:password@host:1521/service_name`.
 - Options are in snake_case, as the other drivers' are, and keep the names they already have where they mean the same: `statement_cache`, `fetch_size`, and TLS options in the database's own words where it has them (`sslmode` for PostgreSQL); an unknown option is ignored, and a bad value is an error.
-- TLS is off by default, as MySQL's is, and every mode that uses it checks the server's chain with `kera-x509` and, unless it is turned off, the host name; there is no mode that encrypts without checking (see "MySQL details" in `notes/decisions.md`).
+- TLS is off by default, as MySQL's is, and every mode that uses it checks the server's chain with `kera-x509` and, unless it is turned off, the host name; there is no mode that encrypts without checking (see "MySQL details" in `notes/decisions/drivers.md`).
   `kera-tls` speaks TLS 1.3 only, which Oracle's TCPS supports from 23ai; Oracle's own network encryption (not TLS) would be a new piece of work.
 - The `Debug` of the options leaves out the password.
 - A password goes in clear only over TLS; a login that proves the password without sending it, as SCRAM does, is preferred, and one that is broken, as md5 is in PostgreSQL, is refused.
@@ -231,5 +231,5 @@ Move it to `.rt` once the driver works, and read Rattle's own skill before writi
 
 - `README.md`: the module table, "Using Keratine in your project", "A database", and the Status table, with what was proved and which live runs passed.
 - `AGENTS.md`: the line under "Design Principles" that names the drivers, and the `live_check` command under "Building".
-- `notes/decisions.md`: the road taken in "First decision", and anything that differs from the three drivers.
+- `notes/decisions/drivers.md`: the road taken in "First decision", and anything that differs from the three drivers.
 - `example-todo/src/repository.rs`: the table's definition for the new database, and `example-todo/BUILD.bazel` and `src/main.rs`: the driver in `Drivers`.

@@ -9,8 +9,8 @@
 //! multiplies with integer multiplications whose carries never reach the bits that are kept, Poly1305 works in fixed
 //! limbs and picks its last reduction by a mask, and tags are compared by OR-ing the XOR of every byte. Constant time is a goal that is tested, not proved: Rattle proves memory safety, not
 //! timing, and its optimizer could bring back a branch. The tests check the results; the absence of secret-dependent
-//! branches was checked by reading the code and the disassembly of the inner functions, as `notes/decisions.md` says,
-//! and `tools/constant-time.sh` lists what to read again after a compiler change.
+//! branches was checked by reading the code and the disassembly of the inner functions, as
+//! `notes/decisions/crypto.md` says, and `tools/constant-time.sh` lists what to read again after a compiler change.
 //!
 //! A key's expanded form, GHASH's key and Poly1305's one-time key are wiped with `kera_wipe` when they are dropped.
 //!

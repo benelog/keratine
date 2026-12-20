@@ -1,0 +1,127 @@
+# Decisions: what is proved
+
+One part of the decisions; `notes/decisions.md` lists the others.
+
+## What is proved about HTTP
+
+Everything that looks at a request's bytes or writes a response's head is plain Rattle with contracts, in `keratine-core/src/wire.rt`, `head.rt` and `percent.rt`, and the build proves each contract against the definitions in `keratine-core/specs/`.
+`server.rs` and `poll.rs` stay in the dialect and only move bytes between the socket and those functions.
+Every function there is `#[total]`: it ends and never panics, whatever the bytes, so no request can abort the server through the parser.
+
+What each contract says, in the words of `specs/`:
+
+- **A head is framed at its first empty line.**
+  `Inbox::take_head` returns `Some(head)` only if the bytes it held were `head` followed by what it keeps, and `head` ends in CR LF CR LF with no CR LF CR LF earlier (`IsHead`).
+  It returns `None` only if there is no CR LF CR LF in what it holds, and then it keeps everything.
+  The search starts where the last one stopped, which the ghost invariant `Clear` makes sound, so a head that arrives a byte at a time is still searched in linear time.
+- **A body takes exactly its bytes.**
+  `Inbox::take` returns exactly `count` bytes from the front, or nothing.
+- **A chunked body is the chunks' data.**
+  Each `Data` step took a size line, the data and a CR LF, and nothing else, and the body grew by exactly that data (`ChunkLine`).
+  The size line has one to fifteen hexadecimal digits whose value is the data's length, then nothing or an extension after `;`, and no CR, LF or NUL but its CR LF.
+  The `Last` step took a size line of 0 and a trailer section: lines with no CR, LF or NUL, then an empty line (`Section`).
+  Every other step took nothing, and the body never grows past its limit.
+- **An accepted head has no ambiguity.**
+  If `parse_head` accepts a head, no LF in it is followed by a space or a tab (`unfolded`), the method is a token, the target starts with `/`, every field's name is a token and its value has no CR, LF or NUL (`AllFields`).
+  Every `Content-Length` field gives the same decimal length, and that is the length that `parse_head` returns (`OneLength`); there is no length unless there is such a field.
+  No accepted head has both `Content-Length` and `Transfer-Encoding` (`lengths_and_codings`), a chunked one has no length, and an HTTP/1.1 one has a `Host`.
+- **No value can add a header to a response.**
+  `head_bytes` writes a status line and fields as lines that are not empty and have no CR, LF or NUL, each ended by CR LF, and then an empty line (`Section`).
+  A line that has one is left out, so a header value taken from a request can't end its line early, add a header, or end the head and start a body.
+- **Percent decoding undoes percent encoding.**
+  `percent_encode` and `percent_decode` each return what their twin in `specs/Percent.antt` gives, and `round_trip`'s contract is that decoding what `percent_encode` wrote gives back the text, with or without `+` as a space.
+
+What these claims assume:
+
+- They are about the bytes that the functions are given.
+  That `server.rs` passes them what the socket delivered, in order, and serves the request that `parse_head` returned, is plain dialect code that a reader checks; Rattle proves it memory safe, not that it does this.
+- `parse_head` doesn't claim that it accepts every valid head, only what an accepted one is like; tests check that it accepts the usual ones.
+  Nor does it claim anything of `Connection` or `Expect`, which only decide whether to keep the connection open or to send `100 Continue`.
+- The strings turn into Rust `String`s in `server.rs`, which refuses a name, a value or a target that isn't UTF-8.
+- Rattle's own trust base applies: its prover, AnTT, the backend and the library's contracts, as `rattle/docs/THREAT_MODEL.md` describes.
+
+Rejected: proving the request parser equal to a twin of the whole grammar, as `zlib` does for DEFLATE.
+The claims above are the ones that stop smuggling and injection, and each is short enough to read in one place; a twin of RFC 9112 would be longer than the parser, and a reader would have to trust it instead.
+
+## What is proved about MySQL
+
+Everything that looks at the bytes a MySQL server sends is plain Rattle with contracts, in `keratine-mysql/src/frame.rt`, `fields.rt`, `rows.rt` and `replies.rt`, and the build proves each contract against the definitions in `keratine-mysql/specs/`.
+`packet.rs` stays in the dialect and only moves bytes between the socket (or TLS) and an `Inbox`, and `connection.rs` decides what to send and turns the values that `rows.rt` splits out into `Value`s.
+Every function in those four modules is `#[total]`: it ends and never panics, whatever the bytes, so no server and nothing on the network between can abort the program there.
+This matters most when TLS is off, since then anyone on the path can write those bytes.
+
+What each contract says, in the words of `specs/`:
+
+- **A packet is its frames, and nothing more.**
+  `Inbox::take_packet` returns a payload only if the bytes it held were `bytes` followed by what it keeps, and `bytes` are frames numbered from the sequence number it was given, each a 3-byte length, that number and exactly that many bytes, where every frame but the last carries 0xffffff bytes and the last fewer, and the payload is their bodies joined (`Packet`).
+  It moves the sequence number past those frames, counting modulo 256.
+  When it returns nothing, or refuses a frame that has another number, it keeps every byte and the number as they were.
+  `frame::frame`, which frames what the driver sends, gives exactly such bytes for its payload, so a payload of 0xffffff bytes is followed by an empty frame.
+- **A field takes exactly its bytes.**
+  Each read of `Reader`, whose contracts see it as the bytes not yet read, takes a front of what is left and leaves the rest: `take` takes `count` bytes or refuses, and nothing is read past the end of the payload.
+  A 2-, 3-, 4- or 8-byte integer is that many bytes, the lowest first (`Int`).
+  A length-encoded integer is one byte below 0xfb, or 0xfc, 0xfd or 0xfe and then two, three or eight bytes (`LenInt`); 0xfb is NULL where a text row allows it, and 0xff is refused.
+  A length-encoded string is such an integer and then exactly that many bytes (`LenBytes`); a length past the end of the payload is refused.
+- **A row has one value per column, or is refused.**
+  `text_row` returns exactly as many cells as the result has columns, and the payload is exactly those cells one after another, each 0xfb for NULL or a length-encoded string, with nothing left over (`TextRow`).
+  `binary_row` returns one cell per column type, and the payload is 0x00, a NULL bitmap of `(columns + 9) / 8` bytes, and then exactly the values that aren't NULL, each as its column's type says: the fixed size of the integer and float types, a length byte and that many bytes for dates and times, or a length-encoded string (`BinaryValues`).
+  A row with a byte too many or too few is refused, where the old reader ignored what was left.
+
+What these claims assume:
+
+- They are about the bytes that the functions are given.
+  That `packet.rs` passes `Inbox` what the transport delivered, in order, and hands each payload to the parser that the protocol's state calls for, is dialect code that a reader checks; Rattle proves it memory safe, not that it does this.
+- `binary_row` doesn't claim which cells are NULL: that a cell is `None` exactly when its bit in the bitmap is set is tested, not proved.
+  Nor do the contracts say anything of the values' meaning: turning a cell into an integer, a float, a date's text or a string is `connection.rs`, in the dialect, from cells whose sizes the contracts fixed.
+- `replies.rt` (the greeting, OK, ERR, EOF, column definitions, the reply to COM_STMT_PREPARE and a switch of plugin) claims only that it is total; each field it reads is read through `Reader`, so the field claims above hold for it.
+- None of this makes a server honest: a server, or anyone on a network without TLS, can still send wrong values in well-formed packets.
+- Rattle's own trust base applies, as for HTTP.
+
+Rejected: reading a packet with `read_exact` on the socket and the framing beside the IO, as before, which left the length, the sequence number and the continuation to dialect code that no contract stated.
+A take that returns nothing until a whole packet has arrived lets the framing be a pure function of the bytes; `packet.rs` reads at least 16 KiB at a time, and more when more is waiting, so a packet of many frames isn't taken apart again for every read.
+
+## What is proved about JSON
+
+`Request::body_json` hands any client's bytes to `kera-json`, so its parser is held to what the HTTP parser is.
+`kera-json/src/parse.rt` and `write.rt` are plain Rattle, and the build proves their contracts against the twins in `kera-json/specs/Parse.antt` and `Write.antt`.
+`value.rs`, which has `Json::parse`, `to_compact`, `to_pretty`, the accessors and the `Clone`, `PartialEq` and `Debug` impls, stays in the dialect and calls them, with no `requires` for it to meet.
+
+What the contracts say:
+
+- **The parser ends and never panics.**
+  Every function in `parse.rt` is `#[total]`, whatever the bytes.
+  Arrays and objects nest at most 128 levels: `array` and `object` fail at depth 128, and `value`'s contract is stated against the twin `value (128 - depth)`, whose argument is how many more levels it allows, so the bound is part of what is proved, not a comment.
+- **What an accepted text is.**
+  `parse` returns `Ok(json)` exactly when the twin `parse` gives `json`, and an error exactly when it gives nothing.
+  The twin is RFC 8259's grammar written as functions on bytes: whitespace is space, tab, CR and LF; one value, then nothing but whitespace to the end of the text; `true`, `false` and `null`; strings whose control characters are escaped, whose escapes are the RFC's, whose `\u` escapes pair surrogates and refuse a lone one, and whose decoded bytes are UTF-8; numbers with an optional minus, an integer part with no leading zero, and an optional fraction and exponent; arrays and objects with commas between their items.
+  An object keeps its fields in order, duplicate names included.
+- **What `write` writes.**
+  `write` appends what its twin gives: compact, or each item on a line of its own indented two spaces a level.
+  A string escapes `"`, `\`, the control characters, and U+2028 and U+2029, which end a line in JavaScript.
+- **Writing and parsing back gives the value.**
+  `text`, which `to_compact` and `to_pretty` call, has the contract `reads_back`: if the value is `Readable 128`, the twin `parse` of the text is the value.
+  `Readable` asks for at most 128 levels of arrays and objects, strings and names that are UTF-8, integers that fit in an `i64`, and no floats.
+  Every Rust `String` is UTF-8 and every `i64` fits, but the twin's values are unbounded lists and integers, so the contract states those as premises instead of reading them from the code's range facts.
+  A build with the writer's `\n` escape changed to `\r`, in the code and its twin alike, fails this proof, so it is not vacuous; changing the depth check from `>=` to `>`, or accepting text after the value, fails the parser's.
+
+What is claimed about numbers, whose text and `f64` don't map one to one:
+
+- A numeral with no fraction and no exponent is an `Int` if its value fits in an `i64`, from -9223372036854775808 to 9223372036854775807 (`integer` and `signed` in `specs/Parse.antt`).
+- Any other numeral, one with a fraction or an exponent or one too large for an `i64`, is a `Float` whose value is `float_of binary64` of the numeral: Rattle's spec of `str::parse::<f64>`, the nearest `f64` with ties to even.
+  So `1.0` is a float and `1` an integer, many numerals give the same float, and one too large for an `f64`, such as `1e400`, gives an infinity.
+- An `Int` is written in decimal, so it reads back as the same `Int`; that is in `reads_back`.
+- A finite `Float` is written as the shortest digits that read back as it, which is what `f64`'s `Display` gives (`float_digits` in Rattle's specs, with no exponent), followed by `.0` if they have no point, so that it reads back as a float and not as an integer.
+  NaN and the infinities have no JSON text and are written as `null`, as JavaScript does, so they read back as `Null`.
+- What is not proved is that a finite float reads back as itself.
+  The writer's half and the parser's half are each proved against their twins, so the gap is a statement about Rattle's specs alone: that `float_of binary64` of `float_text x` is `x`.
+  Rattle proves `reads_back` for `Display`'s digits themselves; what is missing is that the twin's grammar accepts those digits, which needs the shape of `float_digits`, and that `.0` leaves `float_of`'s rounding unchanged, which needs `round` to depend only on the ratio it is given.
+  `Readable` leaves floats out instead of assuming either.
+
+What these claims assume:
+
+- `reads_back` is about the twin's values, which the code's `Json` values are; that `PartialEq` on `Json` is that equality is dialect code that a reader checks.
+- The error that `parse` returns names a `Problem` and a byte position, and the contracts say nothing of which one.
+- Rattle's own trust base applies, as for HTTP.
+
+Rejected: a parser written against a twin of RFC 8259's ABNF instead of these functions.
+The functions are the grammar, a short read each, and stating the parser against them kept the proofs to one lemma for each branch of the code.

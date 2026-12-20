@@ -5,11 +5,11 @@
 //! function that is never inlined, and then hands the slice to `black_box`. Rattle's optimizer works within a
 //! function, and a store through a parameter is what the caller sees, so the stores stay; what follows the call can't
 //! make them dead, since the caller only sees a call. That is how this compiler behaves, not a promise of the
-//! language: `tools/constant-time.sh` lists the loop, and `notes/decisions.md` says why an `asm fn`, which would be
-//! one, was not taken.
+//! language: `tools/constant-time.sh` lists the loop, and `notes/decisions/crypto.md` says why an `asm fn`, which
+//! would be one, was not taken.
 //!
 //! A wipe clears the memory that it is given and nothing else: copies that a move left behind, registers, and the
-//! stack of functions that held the secret are not cleared. `notes/decisions.md` says which secrets are wiped.
+//! stack of functions that held the secret are not cleared. `notes/decisions/crypto.md` says which secrets are wiped.
 
 use core::hint::black_box;
 

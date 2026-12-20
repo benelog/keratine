@@ -1,0 +1,139 @@
+# Decisions: the crypto under TLS
+
+One part of the decisions; `notes/decisions.md` lists the others.
+
+## TLS: the primitives, then `kera-x509` and `kera-tls`
+
+A TLS 1.3 client, for MySQL on an untrusted network and for outgoing HTTPS.
+Its primitives are crates of their own, so that a program takes only what it needs, and issue #8 has the plan.
+The first phase, the primitives:
+
+- `kera-sha` has SHA-384 and SHA-512 (one compression function), HMAC-SHA-384, and HKDF-Extract and HKDF-Expand over SHA-256 and SHA-384.
+- `kera-aead` has AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305, each a key type with `seal` and `open`.
+- `kera-ecc` has X25519, ECDH on P-256, and ECDSA P-256 verification; ECDSA P-384 verification came later, for `kera-x509` (see `tls.md`).
+- `kera-rsa` verifies RSASSA-PSS and RSASSA-PKCS1-v1_5 signatures with SHA-256 and SHA-384.
+
+The second phase is `kera-x509` for certificates and `kera-tls` for the handshake, the key schedule and the record layer, and TLS in the MySQL driver; `tls.md` has what was decided there.
+HKDF-Expand-Label belongs to `kera-tls`, since its label format is TLS's own.
+
+Each crate is tested against the vectors of its specification (FIPS 180-4 and 197, the GCM specification, RFC 4231, 5869, 7748 and 8439) and against Wycheproof cases copied into the tests as hexadecimal constants, with the file and the tcId, since a test can't fetch them and Rattle has no `include_bytes!`.
+Every crate is proved memory safe, with no module left out.
+
+`seal` returns a `Result`, where the plan had a plain `Vec`, because a plaintext longer than one nonce may cover would wrap the block counter, and a panic would abort the process.
+`open` checks the tag before it decrypts, and returns no plaintext when the tag is wrong.
+
+The ciphers and X25519 handle secrets, so they have to run in constant time, which Rattle can't prove; that is a tested goal, not a claim.
+AES uses no table: it is bitsliced, and its S-box is a circuit of logic gates on whole words, as "AES-GCM's speed" below says.
+GHASH multiplies 64-bit halves with integer multiplications whose carries can't reach the bits that are kept, Poly1305 uses fixed 26-bit limbs and picks its last reduction by a mask, X25519 is a Montgomery ladder with swaps by masks over 51-bit limbs, and tags are compared by OR-ing the XOR of every byte.
+Rust's dialect checks every `+` and `*` for overflow, and each check is a conditional jump on the operands, which here are secret.
+Such a jump never fires, but it is still a branch on a secret, so the limb arithmetic of Poly1305 and of X25519's field uses `wrapping_*`, with comments that bound each sum.
+The check was by reading the disassembly of the test harnesses that `bazel test` builds, function by function, with `nm` for the addresses and `objdump -d` for the code; `tools/constant-time.sh` now makes that listing, as "Constant time and wiping" below says.
+In `poly1305::block`, `chacha20::quarter_round`, `field25519`'s operations, `conditional_swap` and the ladder, the only conditional jumps left are the stack check, loop counters, and bounds and index arithmetic over public counts.
+The u128 product, `core::ops::mul::impl-Mul-for-u128::mul`, does all three of its partial products whatever the values, and `wrapping_mul` on `u128` compiles inline with no check.
+That holds for this compiler and these builds; another optimizer could change it, so the check has to be repeated when the compiler changes.
+A test of timing was left out, since on a shared machine it would fail at random or prove nothing.
+
+#### AES-GCM's speed
+
+The first AES computed its S-box as x^254 in GF(2^8), eight bytes at a time, and GHASH multiplied bit by bit; in the test harness AES-128-GCM sealed about 1.7 MB a second against ChaCha20-Poly1305's 44, so `kera-tls` preferred ChaCha20.
+Now AES is bitsliced as BearSSL's `aes_ct64` is: four blocks spread over eight `u64`s so that word `i` holds bit `i` of every byte, the S-box as Boyar and Peralta's circuit of 113 XORs, ANDs and NOTs, and ShiftRows and MixColumns as shifts and rotations (`kera-aead/src/bitsliced.rs`).
+The key stream runs the same rounds on `Simd<u64, 4>`, sixteen blocks for the work of four, and interleaves the nonce once per message, so that only the counter is spread into each batch.
+GHASH is BearSSL's `ghash_ctmul64`: each operand split into four parts whose bits are four apart, so that an integer `imul` gives a carry-less product, Karatsuba's three products for each half of the 128-bit product, the high half from bit-reversed operands, and four blocks multiplied by H^4 to H and summed before one reduction.
+The byte-wise AES of the first version stays for the key expansion and as the tests' reference: the bitsliced rounds are checked against it on random blocks for both key sizes, the sixteen-block path against the four-block one across a wrap of the counter, and GHASH against the bit-by-bit product, besides every vector of the specifications and Wycheproof.
+
+Its constant time was checked as the rest was, with `tools/constant-time.sh` on the test harness and by hand on the O3 benchmark: `sub_bytes`, `sub_bytes_wide`, `mix_round`, `mix_round_wide`, `ortho`, `products` and `reduce` have no jump but the stack check and no indexed access, and the functions around them jump and index only on loop counters, lengths and the round number.
+
+`kera-aead/bench` measures it, as `notes/load.md` records: in a build like the test harness's AES-128-GCM seals about 1.45 times as fast as ChaCha20-Poly1305, and 25 to 38 times as fast as before; with `o3 = True` the two are even, within a few percent either way.
+Rattle's dev build compiles each small function as a call and keeps vectors in pairs of 128-bit registers, so ShiftRows and the rotations are written out in macros, which made the dev build about 40% faster.
+At O3 the rounds take a little under half the time, by the difference between AES-128 and AES-256, and GHASH most of the rest; its 96 multiplications a block bound it.
+
+Rejected:
+- `asm fn` with AES-NI and PCLMULQDQ, which would be fastest: Rattle's assembly logic has neither (its README says "There is no AES, SHA or ADX", and its mnemonics have no carry-less multiplication), and a program with foreign code can't have an `asm fn` anyway, as "Constant time and wiping" says.
+- AES with byte shuffles (`swizzle_dyn`, which can compile to `pshufb`), not tried: each table's constants would have to be derived and checked, and the bitsliced circuit, which the tests check against the byte-wise AES, already reached the goal.
+- The bitsliced rounds on `u64` alone: in a dev build they did about as well, 1.35 to 1.5 times ChaCha20-Poly1305, but at O3 only about 0.55 times, against even with the vectors.
+- Fixslicing (Adomnicai and Peyrin, 2020), which would drop ShiftRows from three rounds in four: about a tenth faster, for round keys and MixColumns in four variants that would need their own derivation and tests.
+- Tables, which leak through the cache.
+
+ECDSA verification and the RSA signatures work on public values only, the key, the hash and the signature, so they branch freely.
+ECDSA reads uncompressed SEC1 points, checks that they lie on the curve, and reads DER signatures strictly: shortest lengths, positive minimal integers, nothing left over.
+P-256 and P-384 share one implementation over a field of `L` 64-bit limbs, by const generics: Montgomery arithmetic in `montgomery.rs`, and the Jacobian formulas and Shamir's trick in `ecdsa.rs`, with four limbs for P-256 and six for P-384, so that each curve adds only its constants and its key type.
+Rejected: a copy of the P-256 code with six limbs, which would have doubled the code that a reader checks for the same formulas.
+PKCS #1 v1.5 builds the one encoding a message has and compares it whole, so it refuses a DigestInfo without its NULL, which Wycheproof calls acceptable.
+PSS takes the salt as long as the hash, as TLS 1.3 requires.
+
+### Constant time and wiping
+
+Every function that touches a secret has had its machine code read, in the test harnesses: SHA-1, SHA-256, SHA-384 and SHA-512 with their block buffers and padding, HMAC and HKDF, the AEADs, X25519 and P-256 ECDH, and `kera-tls`'s key schedule, key exchange and record protection.
+`tools/constant-time.sh` lists their conditional jumps, calls and indexed accesses, `tools/constant-time.txt` is the listing as it was last read, and `tools/README.md` says how to read it and how to run the check again after a compiler change, so that only what changed has to be read.
+In SHA-2, HMAC and HKDF, which use wrapping arithmetic, the only conditional jumps are the stack check, loop counters, overflow and bounds checks of public indices (multiplications such as `i * 4`, unrolled with a constant `i`, that the compiler didn't fold), the lengths of keys and messages, and the allocator's paths on a buffer's size.
+Their only indexed accesses are the message schedule and the round constants by the round's counter, and the allocator's tables by size class, so nothing there had to change.
+In `kera-tls`, the key schedule branches on the hash's kind, on lengths and on `Result`s; removing a record's padding branches on the plaintext's last bytes, as RFC 8446 (5.4) allows.
+
+Rattle's std has no volatile write, and an optimizer may drop a store that nothing reads again, which is what a wipe before a value dies is.
+`kera-wipe`'s `wipe`, `wipe_u32` and `wipe_u64` store zeros through the slice they are given, in a function marked `#[inline(never)]`, and then pass the slice to `black_box`.
+Rattle's optimizer works within a function and removes assignments that nothing needs, but not calls, and inside `wipe` the stores through its parameter are what its caller sees, so they stay; the caller sees only a call, so what follows it can't make them dead.
+In the harnesses every `Drop` that wipes calls `kera_wipe::wipe`, whose machine code is the loop of stores, and `tools/constant-time.sh` lists both, so a compiler that inlined it or dropped the stores would show in the diff.
+That rests on how this compiler optimizes, not on the language's semantics, in which the stores are dead.
+It is a crate of its own because `kera-sha`, `kera-aead`, `kera-ecc` and `kera-tls` all need it, and a wipe is no part of any of them.
+
+Rejected: an `asm fn` for the wipe, which is what the issue asked to try.
+It works: a loop of `mov` of zero, with the contract that every element is zero afterwards, proved against the code for elements of any size by a proof adapted from Rattle's `tests/programs/assembly`, is never inlined, and showed in every `Drop` as a call to its `asm-code`.
+But Rattle refuses a verdict for a program that has both an `asm fn` and foreign code: `example-todo`, which links SQLite and reaches `kera-sha` and `kera-tls` through the MySQL driver, failed with "a proved program with foreign code can't have `kera_wipe::wipe`, since it is an `asm fn`".
+A wipe in the crypto crates would cost every application that uses SQLite its verdict, so the plain function was taken; when Rattle allows `asm fn`s beside foreign code, the `asm fn` is the better wipe.
+
+What is wiped:
+
+- In `kera-sha`, the state and the block buffer of every hasher, the message schedule after each block, HMAC's outer pad and the pads and key copy that `new` makes, and HKDF-Expand's intermediate blocks.
+- In `kera-aead`, AES's round keys and the words of their expansion, GHASH's key H, ChaCha20-Poly1305's key, the first block of ChaCha20 that gives the one-time key, and Poly1305's one-time key and block buffer.
+- In `kera-ecc`, the clamped copy of an X25519 scalar and the limbs of a P-256 scalar, after the ladder.
+- In `kera-tls`, the X25519 and P-256 scalars in `ClientSecrets`, the shared secret, every secret of the key schedule from the early secret to the application traffic secrets, kept in a `Secret` that wipes itself, the traffic keys and IVs as they are expanded, and each direction's IV.
+
+What isn't:
+
+- Copies that a move leaves behind: moving a value copies its bytes, and only the place where it is dropped is wiped, so `Sha256::finish(self)` leaves a copy of the hasher in its caller's frame.
+  A `Vec` moves only its pointer, which is why `Secret` holds one.
+- Registers and stack slots of the computations, such as the ladders' points, the AES and ChaCha20 states, GHASH's accumulator, and values returned by value, such as a digest or the shared secret before `kera-tls` wraps it.
+  Later calls reuse that stack, but nothing clears it on purpose.
+- What a caller holds: a key passed to `Aes128Gcm::new` or `hmac_sha256` is the caller's to wipe, and plaintexts aren't wiped.
+- Memory that a `Vec` gave back as it grew; the secrets are made at their full length, so theirs don't grow.
+
+## Porting RustCrypto and rustls (#24)
+
+Keratine's crypto and TLS were written from scratch, so on 20 December 2026 RustCrypto's crates, rustls-webpki and rustls were tried as the Rust dialect, which keeps the verdict, unlike a crate compiled by rustc and linked as foreign code.
+Each was compiled from its crates.io source with the compiler bootstrapped on 19 December, unproved first, until the first error that a port would have to change code for; apart from sha2's, the sources and those runs are not kept, and the versions are those of that day.
+
+- **`sha2` 0.11.3 → kera-sha: its compression functions are ported, the crate is not.**
+  `third_party/rustcrypto-sha2` holds sha2's `consts.rs` and its portable backends unchanged, but for `load_rk` in `soft/unroll.rs`: sha2 asserts `R < len` in a `const` block, which the dialect refuses as a constant that depends on a generic parameter, and reads the constant through a raw pointer, with `read_volatile` off x86, which Rattle's library doesn't have; it indexes instead.
+  The other backend, `soft/compact.rs`, compiled unchanged, but sha2 picks it only by a `--cfg` that a Rattle build can't set.
+  The hashers around the compression functions, the block buffer and the padding, are Keratine's: sha2's come from `digest`, `block-buffer` and `hybrid-array`, which size arrays with `typenum`, and `typenum` 1.20.1 doesn't compile, since its signed and unsigned integers compute their constants from their generic parameters (`const I8: i8 = -((U::U8 - 1) as i8) - 1`, 15 such constants).
+  sha2's other backends need `core::arch`, `asm!` and `cpufeatures`, which the dialect has none of.
+  It is proved memory safe, passes the FIPS 180-4 vectors that kera-sha passes, and agrees with kera-sha at every length up to 300 bytes, whole and in pieces.
+  `tools/constant-time.sh` lists it: the compression functions jump only on the count of blocks and index nothing, and the hashers jump only on lengths and bounds of constant indices.
+  `bench` hashes 64 MiB with each; on a machine under load, best of six, sha2's unrolled rounds were about as fast as kera-sha for SHA-256 and 1.1 times as fast for SHA-512 in a build like the test harness's, and 1.2 and 1.4 times as fast with `o3 = True` (287 against 239 MiB/s, and 422 against 299).
+  Rattle's dev build doesn't inline sha2's `#[inline(always)]` scheduled rounds, which stay a call each, and still kept pace.
+  Keep kera-sha: the gain is in speed, which the hashes don't limit here, and kera-sha also wipes its state and buffer when they are dropped, which the port's hashers, Keratine's own, don't; its unrolled rounds are the thing to borrow if hashing ever shows in a profile.
+- **AES-GCM and ChaCha20-Poly1305 → kera-aead: blocked by `typenum`.**
+  `aes-gcm` 0.11.1 and `chacha20poly1305` 0.11.0 build on `aead`, `cipher` and `universal-hash`, which take their sizes from `crypto-common` and so from `hybrid-array` and `typenum`; `aes`, `polyval`, `poly1305` and `chacha20` choose their backends with `cpufeatures`.
+  Their portable backends could be taken alone, as sha2's were, but then the modes, the tag and the API around them would be Keratine's again, and kera-aead's bitsliced AES and GHASH are already BearSSL's constant-time designs.
+  Keep kera-aead.
+- **P-256, P-384 and X25519 → kera-ecc: blocked.**
+  `p256` and `p384` 0.14.0 build on `elliptic-curve` 0.14.3, which requires `hybrid-array`; `x25519-dalek` 3.0.0 builds on `curve25519-dalek` 5.1.0, which requires `curve25519-dalek-derive`, a procedural macro, and `cpufeatures`.
+  `p384` adds P-384 field arithmetic from `fiat-crypto`, generated and proved by Coq, which is plain Rust and the best candidate to take alone if P-384 ECDH or P-521 is wanted.
+  Keep kera-ecc.
+- **RSA → kera-rsa: blocked.**
+  `rsa` 0.10.0 requires `crypto-common`, `digest` and `sha2`'s API, so `hybrid-array` and `typenum` again, besides `crypto-bigint` and `crypto-primes`.
+  Keep kera-rsa.
+- **zeroize → kera-wipe: blocked by the language.**
+  `zeroize` 1.9.2 wipes with volatile writes behind an inline-assembly optimization barrier; Rattle's library has neither `ptr::write_volatile` nor `ptr::read_volatile`, and the dialect has no `asm!`, so kera-wipe's wipe in a function that is never inlined is still what this compiler allows.
+  For a port that names `zeroize`, a shim with its `Zeroize` trait and `Zeroizing` wrapper over kera-wipe compiled in place of it, as rustls-pki-types and rustls use them.
+  Keep kera-wipe.
+- **rustls-webpki → kera-x509: it compiles.**
+  `rustls-webpki` 0.103.17 has no unsafe code, and with `rustls-pki-types` 1.16.0 and `untrusted` 0.9.0 it compiled in the dialect, with `alloc` and `std`, after three changes: its and pki-types' 27 `include_bytes!` of DER files written out as byte arrays, which a script does, two lines of pki-types (a match arm that binds `&&str` where the dialect wants `*s`, and a `R: BufRead + ?Sized` parameter given a `dyn BufRead`, which the dialect refuses, written as `&mut dyn BufRead`), and the zeroize shim.
+  It brings what kera-x509 lacks, nameConstraints, CRLs and years of fuzzing, and its signature algorithms are a trait, so kera-ecc and kera-rsa can supply them.
+  It wasn't proved or run against certificates here; porting it, and proving it, is #25, which "rustls-webpki in place of kera-x509" in `tls.md` describes.
+- **rustls → kera-tls: not yet.**
+  `rustls` 0.23.49 forbids unsafe code and its build script does nothing without the `read_buf` feature, but with the shims above, `subtle` 2.6.1 with `core_hint_black_box` (its default reads through `read_volatile`), and `once_cell` 1.21.3 with its two `clone_from` overrides removed (the dialect makes a provided method final), it stopped at `Arc<dyn Trait>`: its verifiers, certificate resolvers, session stores, signing keys and time provider are `Arc<dyn …>` in ten fields, and the dialect has `Box<dyn T>` alone.
+  That is its plug-in design throughout, not a few lines, so kera-tls stays until the dialect has `Arc<dyn T>`; then server-side TLS and resumption are the reason to try again.
+
+What a port gains is review that ours never had; what it costs is that a port is unproved code in our tree that has to follow upstream, and that every crate here was written for rustc's optimizer and `core::arch`, so its portable path is the one fewest people use.
+`log`: a port that calls `log::debug!` would need a `log` shim, which #24's comment of 20 December describes; none of the crates tried here needed one, since rustls' `logging` feature is optional.

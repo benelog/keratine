@@ -37,4 +37,4 @@ A function passes if each jump, index and call is on a public value:
 A jump or an index on anything computed from a key, a plaintext, a hash state, a scalar or a field element fails, and so does a division by such a value.
 A generic function appears once for each type it is used at, under one name.
 
-`notes/decisions.md` ("Constant time and wiping") says what was found and when.
+`notes/decisions/crypto.md` ("Constant time and wiping") says what was found and when.

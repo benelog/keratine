@@ -3,7 +3,7 @@
 rustls-webpki 0.103.17, with rustls-pki-types 1.16.0 (`../rustls-pki-types`) and untrusted 0.9.0 (`../untrusted`), taken from crates.io on 20 December 2026 and compiled as Rattle's Rust dialect, with the features `alloc` and `std` and without `ring` or `aws-lc-rs`.
 The unit tests come from the repository's tag `v/0.103.17`, whose `src/` matches the crate's but for `test_utils.rs`, which is left out.
 Each crate keeps its licence file: ISC for webpki and untrusted, MIT or Apache-2.0 for pki-types.
-`notes/decisions.md` ("rustls-webpki in place of kera-x509") says why it is here and what it replaced.
+`notes/decisions/tls.md` ("rustls-webpki in place of kera-x509") says why it is here and what it replaced.
 
 ## What was changed
 

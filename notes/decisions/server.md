@@ -1,0 +1,172 @@
+# Decisions: the server, its observers and logging
+
+One part of the decisions; `notes/decisions.md` lists the others.
+
+## The server
+
+Worker threads wait on every connection at once with `epoll`, and a poller thread accepts connections and closes those whose time is up.
+A connection that waits for bytes, whether it is new, kept alive between requests, or halfway through a head or a body, is parked in a table and holds no thread.
+Its socket is in an `epoll` set that reports it once and then not until it is armed again (`EPOLLONESHOT`), and all the workers wait on that set.
+The worker that gets the event reads what has come, and `wire.rt` and `head.rt` take what they can from the bytes, as before.
+If that makes a whole request, the same worker runs the app and writes the response; either way it then closes the connection or parks it again, arming its event itself.
+So `workers` bounds requests being read, handled and answered, not connections, and `notes/load.md` measured a server with four workers answering `/health` in a fraction of a millisecond while a thousand clients held connections open without sending.
+
+The first server gave each worker a connection to serve in turn, which was the simplest model with no readiness I/O.
+A client that stalled held a worker, so as many stalled clients as there were workers stopped the server for `head_timeout`, and kept-alive connections used up workers while they idled.
+
+The timeouts bound the whole of each part, not each read, and the poller keeps them now.
+The head has `head_timeout` (10 seconds) to arrive in all, the body `body_timeout` (60 seconds), and a request that runs out gets a 408; an idle kept-alive connection gets `idle_timeout` more and is closed without a word.
+The first version had only a timeout per read, of 30 seconds: a byte every 29 seconds would have held a worker for days.
+The poller sleeps until the earliest deadline it knows of, at most a quarter of a second, and looks through the table only when one has passed.
+A worker that parks a connection doesn't wake it, so a deadline can be kept up to a quarter of a second late.
+
+How the pieces fit:
+
+- **Sockets don't block, and what can't wait doesn't.**
+  The poller writes only a 408, and that and the other refusals (a 400, a 413, `100 Continue`) go in one write or not at all.
+  A client that hasn't read its earlier responses can fill its socket's buffer, and then a `100 Continue` that doesn't fit closes the connection instead of waiting.
+- **A worker writes in blocking mode only when it has to.**
+  A response that fits in the socket's buffer goes in one write; a larger one turns blocking on for the rest, within `write_timeout`, and off again.
+- **A worker serves requests that a client sent ahead.**
+  After a response, the bytes already read may hold the next request whole, and the worker serves it without parking, since `epoll` reports only bytes that are still in the socket.
+- **A token can't reach the wrong connection.**
+  A slot's token carries its generation, so an event for a connection that has gone finds nothing.
+  The event is armed with the table's lock held, so no thread can take the connection before it is in its slot, and only the holder of the lock closes a parked one.
+- **Accept failing doesn't spin.**
+  When the process runs out of descriptors, accept fails while connections wait in the backlog, and a level-triggered listener would wake the poller over and over; it stops listening for 50 ms instead.
+- **`stop`** raises an `eventfd` that stays readable, so every thread wakes; the parked connections are closed, and requests being handled finish with `Connection: close`.
+
+Options weighed:
+
+- **`epoll` from Rattle's std, in the dialect.**
+  Taken.
+  `std::os::linux` has `epoll_create1`, `epoll_ctl_add`, `epoll_ctl_mod`, `epoll_wait` and `eventfd2` as plain functions over byte buffers, with contracts, and `TcpStream` has `set_nonblocking` and `as_raw_fd`.
+  `keratine-core/src/poll.rs` wraps them in about 150 lines, whose only `unsafe` hands each new descriptor to an `OwnedFd`, and the build proved the calls' `requires` (the command's number in `may_pass`, the buffer's size) with no proof written.
+  So keratine-core stays proved with no axioms, and nothing new calls C.
+- **A small C shim over `epoll`.**
+  Rejected: std had what was needed, and a shim would have added axioms to the verdict of every program that serves HTTP, and a C file to a crate that had none.
+- **Waiting for an `epoll` wrapper in Rattle's std, with types for events and interest.**
+  Not needed to fix the problem; `poll.rs` is private to keratine-core and small enough to give way to one.
+- **A poller that reads every connection and queues whole requests for the workers.**
+  Tried first, and rejected: each request crossed threads twice, and `/health` with kept-alive clients ran about a quarter slower than on the old server.
+  Workers that wait on the set themselves read and answer in one thread, as the old server did.
+- **A thread per connection.**
+  Rejected: a thousand stalled clients would be a thousand threads, each with its stack, and a flood would make more.
+- **Writing responses from the event loop too, so that a worker never holds a connection.**
+  Rejected for now: a response would have to be written in pieces as the socket takes them, for a gain only against clients that don't read, which `write_timeout` already bounds.
+  A worker that holds a connection while writing is the one remaining way a slow client holds a thread.
+- **An `async` runtime.**
+  Rejected: Rattle has none, and handlers that are plain functions are simpler to write and to prove.
+
+What remains: a parked connection's buffered bytes count against nothing but its own limits, so a thousand clients that each send most of a 10 MiB body hold up to 10 GiB between them.
+`max_body_bytes` is the knob, and a proxy in front, which buffers to disk, is the remedy for large uploads from many clients.
+Nor is there a limit on connections but the process's descriptors; when they run out, new connections wait in the backlog.
+
+The parser refuses anything that two HTTP implementations could read two ways, since that is how requests are smuggled past a proxy: `Content-Length` with `Transfer-Encoding`, conflicting lengths, whitespace before a header's colon, folded lines, and a missing `Host` in HTTP/1.1.
+
+## Observers, and OpenTelemetry in a crate of its own
+
+A developer who writes a handler wants to see what it did: how long each request took, which SQL it ran, and how often, so that an N+1 is found before it ships.
+OpenTelemetry is the common form for that, and a viewer such as Spider Sense, a collector and UI in one jar, already reads it.
+
+A JVM gets traces from an agent that rewrites bytecode as classes load, so the application changes nothing.
+Rattle has no such moment: a program is compiled and proved ahead of time, and Keratine looks nothing up by name at run time.
+So a Keratine application is traced only where it hands something a tracer, and that is two calls in `main`.
+
+`keratine-core` and `keratine-db` know nothing of OpenTelemetry.
+Each offers an observer trait instead, `RequestObserver` with `App::observe` and `StatementObserver` with `Database::observed`, which costs an empty `Vec` or a `None` when nothing observes.
+`keratine-otel` is the one crate that knows both tiers, and it implements both traits on one `Otel`, so neither tier depends on the other, as before.
+`kera-otlp` has what isn't Keratine's: ids, W3C trace context, spans, the OTLP JSON encoding and the exporter, over std and `kera-json` alone.
+
+- **The router names the route.**
+  A span is named after the route's pattern, such as `GET /api/todos/{id}`, since a name per path would make a viewer group every id apart; so `Router::find` now returns the pattern with the handler.
+  A request that no route took, a 404 or a `before` filter's answer, is named after its method alone, as the conventions say.
+- **The current span lives in a thread-local.**
+  The server serves a request on one thread from its first byte to its last, so the request's span is in a thread-local from `started` to `finished`, and a statement's observer reads it there for its parent.
+  Passing it through `Request` was rejected, since `Database` is called from code that holds no request, as a repository is.
+  `RequestObserver`'s documentation states the thread rule, since a server that one day serves requests on readiness I/O would break it.
+- **Statements are observed in the pool.**
+  `PooledConnection` times every call that reaches the driver, in one method, so a transaction's `BEGIN`, `COMMIT` and savepoints are spans too, of `StatementKind::Transaction`.
+  Wrapping a driver's `Connection` was rejected, as it would need every driver's options type to name the wrapper; a driver now only says what it connects to, in `Connect::target`.
+  The SQL goes into `db.query.text` with its `?` or `:name` placeholders; the parameters never leave the process.
+- **The exporter never blocks a request.**
+  A span goes into a bounded queue, and a thread of its own sends batches every half second, or at 512 spans, over a new connection each.
+  Past 4,096 waiting spans it drops them and counts them, and a collector that isn't running is said once on standard error, not once a batch.
+- **JSON, not protobuf.**
+  OTLP/HTTP takes either, `kera-json` already writes JSON, and a protobuf encoder would be a new crate for no gain on a developer's machine.
+  Ids are hex, as OTLP's JSON form says, and 64-bit numbers are strings, as protobuf's JSON mapping says.
+- **Ids come from SplitMix64.**
+  A trace id names a trace and guards nothing, so it needs to be unlikely to collide, not unpredictable; one seed from `/dev/urandom` and an atomic counter make ids without a system call or a lock.
+- **A refused request is observed too.**
+  A request that the server answers before it is whole, a 400, 408, 413, 431 or 501, never reaches `App::handle`, so the server tells the observers itself, through `RequestObserver::refused`, before it sends the error.
+  It carries the method and target when the head was read, and `keratine-otel` makes it a server span of its own trace, named `HTTP` with the method `_OTHER` when the head couldn't be read.
+  A connection that closes between requests, or idles out, is not a request and is not reported.
+- **Sampling follows the caller.**
+  A request whose `traceparent` says unsampled sends nothing, and every other request is traced, which is right for development; a ratio sampler can come when a production deployment needs one.
+- **Configuration is OpenTelemetry's.**
+  `Otel::from_env` reads `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_SERVICE_NAME` and `OTEL_SDK_DISABLED`, and gives `None` without an endpoint, so an application that is not asked to trace doesn't.
+- **A remote collector is reached over TLS 1.3.**
+  An `https://` endpoint goes through `kera-tls`, with the chain checked against the system's bundle, or the PEM file that `OTEL_EXPORTER_OTLP_CERTIFICATE` names, and the certificate against the endpoint's host, as the MySQL driver checks its server.
+  The certificates are read at the first batch, not at startup, so a missing bundle is said by the exporter once, as a collector that is down is, and doesn't stop the application.
+  `bazel run //kera-otlp:live_check -- URL [CA_FILE]` posts one span; on 20 December 2026 it was taken by a local TLS 1.3 server with a private P-256 CA, by host name and by IP address, and refused with the system's bundle alone.
+
+Checked on 20 December 2026 against Spider Sense 0.1.0 standalone, which reads OTLP/JSON: `example-todo --otel http://localhost:4000` showed each route as an endpoint, each statement with the routes that ran it, a caller's `traceparent` joined, and a request's queries as children of its span.
+A scratch program that ran one `SELECT` 20 times a request was named by `findings` as an N+1, with its traces.
+
+- **Metrics are what spans don't show.**
+  A pool that is full shows as requests that wait with no slow statement, so `Database::observed` shows the observer the pool, through a `PoolView` that holds no connection, and `keratine-otel` sends `db.client.connection.count` by state, `.max` and `.pending_requests`, as OpenTelemetry's conventions name them.
+  Beside them go `http.server.request.duration` and `db.client.operation.duration`, histograms with the conventions' bounds, so that a viewer that keeps no spans still has latency.
+  Sums and histograms are cumulative from the start of the process, so a batch that is lost loses no count, and they go every 5 seconds from a thread of their own to `/v1/metrics` beside `/v1/traces`, or where `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` says.
+  On 20 December 2026, six requests at once over a pool of two, with Spider Sense standalone reading, were named by `findings` as `pool-exhausted`, with 2 of 2 connections used and 4 callers waiting.
+
+- **Logs go beside traces.**
+  An `Otel` is a `kera_log::Appender`, which sends each record to `/v1/logs` as an OTLP log record, and a `kera_log::Context`, which adds `trace_id` and `span_id` to a record made while a request is served, so a file's pattern prints them with `%X{trace_id}` (#20).
+  A record carries the trace and span of the request on its thread, from the thread-local that the spans use, as its own `traceId` and `spanId`, not as attributes.
+  Records are grouped into one instrumentation scope per logger name, since Spider Sense reads the scope as the logger, and the logger's thread goes as `thread.name`.
+  A 5xx's record carries `exception.type` and `exception.message`, through `Logger::log_with`; Rattle has no stack walking, so there is no `exception.stacktrace`.
+  The endpoint is `/v1/logs` beside `/v1/traces`, or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, and `OTEL_LOGS_EXPORTER=none` sends none; the console and the file still get every record.
+- **A request's own line is in its trace.**
+  `log_requests` writes the line before the observers hear that the request ended, so the thread-local still holds its span, and a file's line and the collector's record both carry its trace id.
+  On 20 December 2026, `example-todo --otel http://localhost:4000` against Spider Sense 1.0.0 standalone, with its table renamed under it to force a 500, showed the 5xx's record under `keratine.app` with the trace and span of the request, `exception.type` and `exception.message`, and its request line under `keratine.requests` in the same trace; the trace's page listed the record beside its two spans, and standard error printed the same message as before.
+- **One batcher for spans and records.**
+  `Exporter` and `LogExporter` are the same queue and thread over a different encoder, so both drop past `max_queue` rather than block the thread that made them.
+  Their own failures go to standard error with `eprintln!`, never to a logger, so that a collector that is down can't feed its failure back into the logs it fails to take.
+
+## Logging: `kera-log`, a logger passed as a value
+
+Keratine and its applications wrote with `eprintln!`: no level, no logger name, no file and no rotation.
+`kera-log` is the logging crate, std alone, with what Logback gives a JVM application as the bar.
+
+- **A logger is a value, not a global.**
+  The application builds it in `main` and passes it on, as it does a `Database`, and `App::logger` takes it for Keratine's own messages.
+  Three shapes were weighed on 20 December 2026 (#20): a value, macros over a global logger installed once, as Rust's `log` crate does, and Keratine's own messages alone.
+  A global was rejected because AGENTS.md wants no global state and no lookup at run time, and because a test that wants a logger of its own would share one with every other test in the process; a value costs a parameter, and a test builds one with an appender that keeps its lines.
+- **Levels are read once per named logger.**
+  `log.named("todo.repository")` takes the level of the longest name that is the logger's own or an ancestor's, as Logback's `<logger name=...>` does, so `enabled` is one comparison and a record that is off is never formatted: the macros check it before `format!`.
+  Levels are fixed when the logger is built; changing them at run time, as Logback's JMX does, is not offered, since it would need a lock or an atomic per logger for a feature that a development server rarely needs.
+  The spec string, such as `info,todo.repository=debug`, is RUST_LOG's form; the application decides where it comes from, and `example-todo` reads `TODO_LOG`.
+- **Appenders are the root's.**
+  Every logger writes to every appender of the logger it was named from; Logback's per-logger appenders and additivity were left out, as a small application has one console and one file.
+- **A failing appender never panics.**
+  A panic aborts the process, so an appender returns its failure, and the logger says it once on standard error, drops records while it lasts, and says when the appender works again.
+  `RollingFile` closes its file after a failure and opens it again at the next record, so a directory made again or a disk with room works again; a file deleted while open is still written, unseen, as Logback's is, until the next roll.
+- **Rolling is by size, by day, or both, in UTC.**
+  Rattle's std has no calendar or time zone, so days are UTC, computed from the records' own times with the same calendar arithmetic as `keratine-core`'s `Date` header, copied since a `kera-*` crate depends on no `keratine-*` one.
+  An archive is named by the day its records began and an index within that day, as `todo.2026-12-20.0.log`, and the next index is read from the directory, so archives of an earlier run are counted and, with `keep` or `keep_days`, deleted with the rest.
+  A file left by an earlier run counts as begun on the day it was last changed, so a daily file rolls at the first record of a later day even across a restart.
+  Rolling happens on the thread that logs, under the appender's lock; an asynchronous appender and compressed archives are out of scope.
+- **Patterns are Logback's, parsed once.**
+  `Pattern::parse` refuses an unknown conversion word, so a typo shows at startup and not as a blank column.
+  `%d` takes Logback's letters (`yyyy`, `MM`, `dd`, `HH`, `mm`, `ss`, `SSS`, quoted text and `X` for the zone, always `Z`), and `%logger{n}` shortens names as Logback does.
+- **The console's default prints what Keratine printed before.**
+  `Logger::console` writes `%msg%n`, and Keratine's messages keep their text, `keratine:` included, so an application that sets no logger sees the same lines; a file pattern with `%logger` shows the name beside it.
+- **The server names its threads.**
+  `keratine-poller` and `keratine-worker-N`, through the dialect's `thread::Builder`, so `%thread` tells them apart; a thread with no name prints as `thread-N` from its id.
+  If Linux refuses one of them, the threads already started are stopped and `start` returns the error, where `thread::spawn` would have panicked.
+- **No appender keeps records in memory.**
+  One would grow without bound in a server, so the crates' tests each define their own, and only `Console` and `RollingFile` are public.
+- **Context fields are a trait.**
+  A `Context` adds key-values to every record, which `%X{key}` prints; `keratine-otel`'s `Otel` is one, adding the trace and span ids that it keeps in a thread-local (#20).
+- **A call can add attributes to its own record.**
+  `Logger::log_with(level, message, &[("exception.type", "HttpError")])` gives an appender key-values for that record alone, which patterns don't print and OpenTelemetry's appender sends as attributes.
+  They are `&str` pairs, not typed values, as a record is plain text everywhere else in `kera-log`.

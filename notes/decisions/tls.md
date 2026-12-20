@@ -1,0 +1,153 @@
+# Decisions: certificates and TLS
+
+One part of the decisions; `notes/decisions.md` lists the others.
+The primitives under these two crates are in `crypto.md`.
+
+## `kera-x509`
+
+`kera-x509` reads a certificate's DER into what server authentication needs: names as their encoded bytes, validity as Unix seconds, the key (RSA, P-256 or P-384), basicConstraints, keyUsage, extKeyUsage and subjectAltName's dNSNames and iPAddresses.
+It knows RSA PKCS #1 v1.5 and RSASSA-PSS with SHA-256 or SHA-384, and ECDSA with SHA-256 or SHA-384 by a P-256 or P-384 key, since X.509's ECDSA identifiers name the hash and the curve is the key's; any other algorithm or key, such as P-521 or Ed25519, is read and then refused when a signature by it is checked, so a bundle's anchors with other keys are kept and do no harm.
+The DER reader is strict: one-byte tags, definite lengths in their shortest form, nothing left over, and a certificate of at most 64 KiB.
+The parser doesn't recurse; the path search recurses at most eight intermediates deep, takes at most 16 certificates from a server, and checks at most 64 signatures, so a server that sends many certificates with the same names can't make it slow.
+
+The search goes from the leaf through any intermediate whose subject is the issuer wanted, so the order the server sends and an extra or cross-signed certificate don't matter, and it stops at the first anchor whose subject matches and whose key verifies.
+Each certificate on the path has to be within its dates and have no critical extension that the crate doesn't read; each intermediate has to be a CA by basicConstraints, have keyCertSign if it has keyUsage, and allow the intermediates below it by its pathLenConstraint.
+An anchor is a name and a key, as RFC 5280 treats it: its dates and its own signature aren't checked, but one that says it isn't a CA signs nothing.
+A leaf that is itself an anchor, byte for byte, is trusted as it is, which is how a test or a private server pins one self-signed certificate.
+
+Host names follow RFC 6125: a dNSName matches exactly, ignoring ASCII case and a trailing dot, or by a wildcard that is the whole leftmost label and stands for one label, with at least two labels after it.
+An IP address matches only an iPAddress, and the subject's common name is never used.
+Rejected: the common-name fallback, which RFC 6125 discourages and browsers dropped, and which would let `MySQL_Server_..._Certificate` look like a host name.
+Names are compared as bytes, not by RFC 5280's normalization, since issuers encode a child's issuer name by copying their own subject, and normalization brings Unicode case folding into the trusted path.
+Revocation (CRL and OCSP) was left out: it needs network fetches during a handshake, and a client that ignores a fetch that fails, as most do, gains little; nameConstraints and certificate policies were left out too, so an intermediate with critical nameConstraints is refused rather than half-checked.
+
+Many public chains need a P-384 key: `github.com`, `example.com` and `www.rfc-editor.org` failed with "an issuer's key is of an unsupported kind", while `www.google.com`, whose chain is RSA up to a P-256 leaf, passed.
+So `kera-ecc` gained ECDSA P-384 verification (issue #9), and all four now pass the live check.
+A P-384 signature still fits DER's short length form: its SEQUENCE holds at most 2 + 49 + 2 + 49 = 102 bytes, and DER forbids the long form below 128, so the reader stays as strict as for P-256 and refuses Wycheproof's long-form cases; only P-521 would need the long form.
+P-384 is tested against 60 cases of Wycheproof's `ecdsa_secp384r1_sha384_test.json`, up to three of each kind by result and flags and the cases about lengths in the long form, overflowing lengths, padded integers and non-minimal tags.
+All 504 of that file's cases passed once in a scratch program, which isn't kept, since the tests can't read the file.
+P-384 ECDH as a key-exchange group was left out: no server met so far asks for it, and a constant-time six-limb field would need its own reading of the disassembly.
+
+The tests use a small PKI made with OpenSSL 3.5 for them (an RSA root with a GeneralizedTime notAfter, a P-256 intermediate signed with RSA-PSS and a path length of 0, leaves signed with ECDSA SHA-256 and SHA-384), pasted in as PEM constants with the script in a comment, and RFC 8448's self-signed RSA certificate.
+A second PKI, made the same way, has a P-384 root and intermediate that sign with SHA-384, a P-256 leaf that the intermediate signs with SHA-384, a P-384 leaf that it signs with SHA-256, and a self-signed P-521 root whose key is read as unsupported.
+They cover the good chains and each refusal: expired and not yet valid, wrong host, a changed signature and a changed name, an intermediate that isn't a CA, an unknown algorithm (ECDSA with SHA-512), a path too long for pathLenConstraint, a missing intermediate or anchor, and every truncation of a certificate's DER.
+
+## `kera-tls`
+
+`kera-tls` is a TLS 1.3 client over any `Read + Write`: `connect(stream, &config)` runs the handshake and gives a `TlsStream`, which reads and writes application data.
+It offers TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256 and TLS_AES_256_GCM_SHA384, in that order, since RFC 8446 makes the first mandatory and `kera-aead` seals it at least as fast as ChaCha20 ("AES-GCM's speed" in `crypto.md`); the groups X25519 and secp256r1, with a share for X25519 only; and the signature schemes ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, rsa_pss_rsae_sha256 and rsa_pss_rsae_sha384, plus rsa_pkcs1_sha256 and rsa_pkcs1_sha384, which RFC 8446 lets a client list for certificates and which CertificateVerify may not use.
+A TLS 1.3 ECDSA scheme names the curve as well as the hash, so a CertificateVerify whose scheme's curve isn't the leaf key's is refused with illegal_parameter, even where the signature would verify as X.509's ECDSA does.
+It sends server_name for a DNS name and never for an address, and uses middlebox compatibility mode: a random 32-byte session id and a ChangeCipherSpec before its second flight.
+
+ALPN (RFC 7301) is offered when `TlsConfig::alpn_protocols` names protocols, and `TlsStream::alpn_protocol` gives the server's choice.
+The names are checked before the ClientHello is built, each 1 to 255 bytes, and a configuration that breaks that fails with internal_error before anything but the alert is sent, since a builder that returned a `Result` would burden every caller for a mistake in code.
+EncryptedExtensions' answer has to name exactly one protocol, of those offered: an answer to an offer that wasn't made is unsupported_extension, a protocol that wasn't offered illegal_parameter, and a list of any other length or an empty name decode_error.
+A server may choose none, and then the stream has `None`; deciding whether to go on is the caller's, as RFC 7301 leaves it.
+EncryptedExtensions now refuses an extension that comes twice, with illegal_parameter, as ServerHello already did; the others are still checked for form and ignored, since a server that used server_name sends it back empty.
+`TlsStream::buffered` says how much decrypted data hasn't been read, so that a caller that keeps the connection can tell that the server sent more than a response.
+The tests check the extension in the ClientHello, names that can't be sent, and each answer and refusal of `read_encrypted_extensions`; the trace replays offer nothing, since RFC 8448's handshake has no ALPN.
+On 20 December 2026, `live_check` offered `http/1.1` to `www.google.com` and `github.com`, and both chose it.
+
+A HelloRetryRequest may ask for secp256r1's share, for a cookie, or both; one that asks for a group that wasn't offered, or for X25519 again, is refused with illegal_parameter.
+Sending only an X25519 share costs a round trip with a server that wants P-256, and MySQL 8.4 is one: its OpenSSL setup offers P-256 and not X25519, and refuses a client that offers only X25519 with handshake_failure.
+Sending both shares at once was rejected for now, since it would add a P-256 scalar multiplication to every connection, including the many to servers that take X25519, to save a round trip on a connection that a pool keeps.
+So `kera-ecc` gained ECDH on P-256 in this phase: field arithmetic modulo p in four 64-bit limbs whose carries and reductions are taken by masks, the complete addition formulas of Renes, Costello and Batina (2016, Algorithm 4), which need no case for infinity or for doubling, and a Montgomery ladder with swaps by masks.
+It is tested against RFC 5903's group-19 example and RFC 8448's HelloRetryRequest trace; the formulas were first checked in Python against affine arithmetic.
+The disassembly of `kera_ecc_test`'s harness was read as for phase 1: in `p256_ecdh`'s `mul`, `select`, `add_limbs`, `subtract_limbs`, `conditional_swap` and `point_add` the only conditional jump is the stack check; `ladder` adds its loop counter and the bounds check of `scalar[i / 64]`, `invert` the bits of its public exponent, and `scalar` and `multiply` the verdicts on a scalar out of range and on a Z of zero.
+
+The transcript is kept as the bytes of every handshake message and hashed when a hash is needed, five or six times in a handshake of a few kilobytes; a running hash would need hashers that can be cloned and would complicate the HelloRetryRequest rewrite to message_hash.
+Messages may span records and records may hold several messages, but none may span a change of keys.
+A record of more than 2^14 + 256 bytes, or a plaintext of more than 2^14 + 1, is refused with record_overflow; padding is removed by scanning from the end; a handshake message is at most 256 KiB.
+Every error that this client detects sends its alert, under the keys of the moment, before the error is returned: a certificate error maps to certificate_expired, unknown_ca, unsupported_certificate, certificate_unknown or bad_certificate.
+After the handshake, NewSessionTicket is read and ignored, KeyUpdate changes the server's key and, if asked, the client's, and close_notify ends `read` with 0.
+A stream that ends without close_notify is an error of kind `UnexpectedEof`, since the data could have been cut; `www.google.com` closes that way after `Connection: close`, so an HTTP client has to rely on the response's own length.
+`close` sends close_notify; dropping a `TlsStream` sends nothing, since a write in `drop` could block.
+
+Rejected, for the first version: TLS 1.2 and older, whose CBC suites and RSA key exchange are the parts that broke; session resumption and 0-RTT, whose early data can be replayed and which a pooled connection gains little from; client certificates, so a CertificateRequest gets an empty Certificate; record padding on send; and server-side TLS, which a reverse proxy does better for now.
+`TlsConfig::insecure_skip_verification` turns off the chain and host checks, but CertificateVerify is still checked against the leaf's key; it exists for tests.
+
+Secrets are the X25519 and P-256 scalars, the key schedule's secrets and the traffic keys.
+X25519, P-256 ECDH and the AEADs aim at constant time as their crates describe, SHA-2, HMAC and HKDF use wrapping arithmetic with no branch on their data, which their disassembly confirms ("Constant time and wiping" in `crypto.md`), and Finished is compared by `equal_in_constant_time`.
+Not constant time: removing a record's padding, whose length the peer chose and RFC 8446 (5.4) allows to show, and everything about certificates and signatures, which are public.
+Secrets are wiped from memory when they are dropped, within the limits that "Constant time and wiping" in `crypto.md` gives.
+
+The tests replay RFC 8448's traces against the client.
+Section 3, the simple 1-RTT handshake, is checked step by step (HKDF labels, X25519, every secret of the key schedule, both Finished values, the traffic keys and IVs, and the protection of each record) and then whole: with the trace's ClientHello, randoms and key, fed the server's records, the client writes the trace's records byte for byte, its application data and close_notify included, and reads the server's.
+Section 5, the HelloRetryRequest to P-256, is replayed whole in the same way.
+Hand-made servers cover the rest: a changed record, a wrong Finished, a forged CertificateVerify, an untrusted, expired or misnamed certificate, a server without TLS 1.3, a retry for a group not offered, a retry with only a cookie, an oversized record, an alert from the server, and messages split across records after a ChangeCipherSpec; each checks the alert that the client sends.
+A CertificateVerify by a P-384 leaf, signed with OpenSSL, is accepted under ecdsa_secp384r1_sha384 and refused under ecdsa_secp256r1_sha256.
+`bazel run //kera-tls:live_check -- www.google.com 443` fetches a page with the system's bundle, and so do runs that offer each suite alone, and runs against `github.com`, `example.com` and `www.rfc-editor.org`, whose chains need P-384.
+
+## rustls-webpki in place of kera-x509 (#25)
+
+On 20 December 2026 rustls-webpki 0.103.17 was ported as the Rust dialect, with rustls-pki-types 1.16.0 and untrusted 0.9.0, under `third_party/`, and `kera-tls` checks a server's chain with it.
+`third_party/rustls-webpki/README.md` lists every change; each is marked `Keratine:` in place.
+
+### What the port needed
+
+#24 found three changes; proving it took five more, since #24 compiled without proofs.
+
+- `include_bytes!`: `third_party/write-out-bytes.py` writes each one out as a byte string, marked with the file it came from, so the vendored sources stay upstream's otherwise and the script runs again on a new version.
+- `const_eval = True` on pki-types and webpki, whose constants call `const fn`s and build ranges.
+- pki-types' `PemObjectFilter: PemObject` supertrait was dropped: with the blanket `impl<T: PemObjectFilter> PemObject for T`, the dialect's trait solver went round between the two ("the bounds here lead back to themselves").
+- pki-types' PEM reader is generic over a sized reader, where it took `&mut dyn BufRead` and coerced `ReadIter`'s reader to one; the prover can't yet follow a coercion to a `dyn` that borrows from a value whose type may not be `'static`.
+- pki-types has two unsafe blocks, which #24's "no unsafe code" missed, since only webpki forbids it.
+  `mem::transmute` of `[u16; 8]` to `[u8; 16]` became a loop that copies the bytes.
+  `str::from_utf8_unchecked` in `strip_trailing_dot` stays, since it is in a `const fn` and Rattle's `str::from_utf8` isn't one; `third_party/rustls-pki-types/proofs/Lib.antt` proves its `requires`, that UTF-8 without its last byte, a full stop, is still UTF-8, from the library's `took_last`.
+- Tests that need what Rattle can't build are off: webpki's that make certificates with rcgen, which builds on ring or aws-lc-rs, and pki-types' one that runs under Valgrind.
+
+All three crates and their tests are proved memory safe, every module, with that one proof by hand.
+
+### Keratine's signature algorithms: `kera-webpki-algs`
+
+webpki takes its signature algorithms as `&dyn pki_types::SignatureVerificationAlgorithm`, so `kera-webpki-algs` implements the trait over `kera-ecc`, `kera-rsa` and `kera-sha`, with the algorithms of `webpki::ring` but Ed25519: ECDSA P-256 and P-384 with SHA-256 or SHA-384, RSA PKCS #1 v1.5 with SHA-256, SHA-384 or SHA-512, with NULL parameters or none, and RSASSA-PSS with SHA-256, SHA-384 or SHA-512.
+Like ring's, they take RSA moduli of 2048 to 8192 bits (3072 for `rsa_pkcs1_3072_8192_sha384`) and odd exponents from 3 to 2^33 - 1, and read the key as a PKCS #1 RSAPublicKey whose INTEGERs are positive and minimal, for which `kera-rsa` gained `PublicKey::from_pkcs1_der`; `kera-x509` took any key of 512 bits or more.
+`kera-rsa`'s `SignatureHash` gained SHA-512, which webpki's tests and some certificates use.
+The crate depends on pki-types and not on webpki, so that webpki's own tests can take it: `src/keratine_alg_tests.rs` runs webpki's `alg_tests.rs`, Chromium's signature vectors that webpki runs against ring and aws-lc-rs, against these algorithms, and all 40 pass with the results that ring gets.
+
+Each algorithm is a function, `ecdsa_p256_sha256()` for ring's `ECDSA_P256_SHA256`, and `all_verification_algs()` gives a new `Vec` of them, because three statics that ring's design uses can't be proved yet:
+
+- a pointer to another crate's static that holds a `dyn`, whose vtable is function pointers ("a pointer to a static ... whose value another crate doesn't show");
+- a constant or static that holds pki-types' `AlgorithmIdentifier`, whose private field is a pointer ("a constant or a static with another crate's private field that holds a pointer"), so the algorithms hold the identifiers' bytes and make an `AlgorithmIdentifier` when webpki asks;
+- a crate's tests that take a crate that takes it: `rattle_library` builds a crate with its `.tests`, so `kera-webpki-algs`' own tests can't take webpki, and kera-x509's test chains run through webpki in the test crate `kera-webpki-algs/chains` instead.
+
+### Panics on input
+
+A panic aborts the process, and the dialect checks overflow, so the ported code was read for what a peer's certificate can reach.
+
+- Every read of DER goes through untrusted, which bounds its index with `checked_add`, and webpki's path budget (100 signatures, 200,000 path-building calls, 250,000 name-constraint comparisons) counts down with `checked_sub`.
+- The `unwrap`s and `unreachable!`s on the path are behind the checks that their comments name: a path's intermediates are indexed below `MAX_SUB_CA_COUNT`, which `push` checks; a time's month comes from two digits checked for range; a DNS name is skipped by a length checked before.
+- Arithmetic on time is bounded by four-digit years, and the counters of a DNS name by its length.
+- webpki 0.103's `OidDecoder` shifts by 8 bits where an OID's arcs have 7, and its test expects the wrong value (`[0x84, 0x37]` as 999 where it is 487); that can't panic, since the shift drops bits and the add fills the zeroed byte, and it only misnames the EKUs that `KeyPurposeId`'s `Debug` and `RequiredEkuNotFoundContext` list.
+  The bug was fixed upstream in rustls/webpki#401, which shifts by 7, and rustls/webpki#478 then made a longer arc than a `usize` saturate rather than wrap; both are on main and in 0.104.0-alpha.9 but not in the 0.103 line, whose 0.103.17 is the latest, so the port takes them in place, marked `Keratine:` (#33).
+  A shift by 7 can't panic either, for the same reason, so the saturation is taken for the value: an arc of 2^133 wraps to 0 with the shift, where it saturates to `usize::MAX`, and `keratine_oid_tests` checks both that and 1.2.840.113549.1.1.11.
+- No `HashMap` is keyed by a peer's data; the one `BTreeMap` holds a CRL's serials, which the application loads.
+- `kera-webpki-algs/chains` checks every truncation of a leaf's DER, in a process of its own that a panic would fail.
+
+### What changes in kera-tls
+
+`TlsConfig::new` still takes `kera_x509::TrustAnchors`, and turns each anchor into webpki's `TrustAnchor` once, which took 0.7 to 3 ms for the system's 112.
+The handshake parses the leaf with `EndEntityCert`, checks the chain with `verify_for_usage` for serverAuth at the configuration's time, the host with `verify_is_valid_for_subject_name`, and CertificateVerify with `EndEntityCert::verify_signature` and the algorithm of its scheme; a scheme whose key doesn't fit the leaf's, a curve or an RSA scheme with an ECDSA key, is illegal_parameter.
+`TlsError::Certificate` holds webpki's `Error`, mapped to the same alerts as before; `peer_certificates` gives `CertificateDer`s; `keratine-client` reports a bundle it can't read as `ClientError::Io`, since that is no TLS error.
+
+What a server now meets that it didn't:
+
+- nameConstraints are checked, where kera-x509 refused an intermediate that marked them critical;
+- RSA keys under 2048 bits are refused, so RFC 8448's 1024-bit trace replays in the tests with `SmallRsa`, an algorithm of the tests' own, and a test checks that the default algorithms refuse it;
+- a leaf that is itself an anchor is no longer trusted as it is: webpki checks its signature with the anchor's key, so a pinned self-signed certificate still works if it is valid and its key is one these algorithms take;
+- an anchor that says it isn't a CA signs as one, as RFC 5280 treats anchors and webpki does;
+- webpki's list of eight distrusted CA keys, the `src/data/distrusted/*.spki.der` that its 0.103.17 added, ends any path through them;
+- an EKU list without serverAuth is refused, as before, with webpki's reason.
+
+Revocation stays out: webpki checks CRLs that the caller gives, and kera-tls gives none, for the reason "`kera-x509`" gives.
+
+Speed is the same: `bazel run //kera-webpki-algs:bench -- CHAIN_PEM HOST` checks www.google.com's chain, a P-256 leaf under an RSA-2048 intermediate under GTS Root R1's RSA-4096 key, against the system's bundle, and on a machine whose load average was 20 to 40 the best of six runs was 63 ms for kera-x509 and 72 ms for webpki, nearly all of it in `kera-rsa`'s two verifications.
+The live check passed against `www.google.com`, `github.com`, `example.com` and `www.rfc-editor.org`, and `keratine-client`'s against `example.com` and `www.google.com`.
+
+### Whether kera-x509 goes
+
+It goes.
+Nothing checks a chain, a host or a signature with it any more, and webpki does all that it did, and nameConstraints, CRLs and the review that comes with rustls.
+What is left is `TrustAnchors`, which reads a PEM bundle for `kera-tls`'s configuration, and `X509Error`, its errors; `keratine-client`, `kera-otlp`, `keratine-mysql` and `keratine-postgres` name the type.
+Moving `TrustAnchors` into `kera-tls` over pki-types' PEM reader, and then deleting `kera-x509`, is the next step; it wasn't taken here because `keratine-mysql` and `keratine-postgres` were being rewritten for #27 at the same time.
+Its test chains already live on in `kera-webpki-algs/chains`, with what each test expects in webpki's terms.

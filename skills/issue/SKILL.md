@@ -76,7 +76,7 @@ git push origin HEAD:main
 ```
 
 - The tests run after the rebase, because the rebase brought in what other sessions landed; Bazel reruns only what that touches.
-- A conflict in `notes/decisions.md` or `README.md` is two sessions adding sentences near each other: keep both.
+- A conflict in a file under `notes/decisions/` or in `README.md` is two sessions adding sentences near each other: keep both.
 - If the push is refused, another session landed first: fetch, rebase, test and push again, and never force.
 - The commit's subject says what the change does, with no prefix, its body says in sentences what now holds, and `Closes #N.` stands on a line of its own.
   Attribution lines follow the user's own instructions.

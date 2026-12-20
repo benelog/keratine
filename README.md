@@ -266,7 +266,7 @@ rattle_binary(
 
 With `mod templates;` in `src/main.rs`, a handler calls `templates::index(&todos)`, which returns `Html` with every value escaped.
 A misspelt field is a compile error, and a `.txt` template prints values without escaping.
-`notes/decisions.md` has the whole syntax, under "Templates".
+`notes/decisions/template.md` has the whole syntax, under "Templates".
 
 ## Tracing
 
@@ -384,12 +384,12 @@ The verdict also trusts SQLite and the shim in `keratine-sqlite/c/`, the backend
 `keratine-core`'s HTTP framing, head parser, response heads and percent-encoding are plain Rattle with functional contracts, which the build proves.
 So is `kera-template`'s `escape_html`: its output holds none of `&`, `<`, `>`, `"` and `'` except as the first character of the five references it writes, and decodes back to its input; the rest of `kera-template` is dialect code, proved memory safe.
 The crypto crates' constant time, and that their secrets are wiped, are checked by reading their machine code, which `tools/constant-time.sh` lists (`tools/README.md`).
-"What is proved about HTTP" in `notes/decisions.md` lists each claim and what it assumes.
-`keratine-client` reuses that framing, and its response-head parser is plain Rattle with contracts that the build proves as well; "An HTTP client" in `notes/decisions.md` lists them.
+"What is proved about HTTP" in `notes/decisions/proofs.md` lists each claim and what it assumes.
+`keratine-client` reuses that framing, and its response-head parser is plain Rattle with contracts that the build proves as well; "An HTTP client" in `notes/decisions/client.md` lists them.
 So are the MySQL driver's packet framing, field reader and rows, and "What is proved about MySQL" lists those claims.
 
 `kera-json`'s parser and writer are plain Rattle too: the parser is total with its 128-level bound in the proof, it accepts exactly what a twin of RFC 8259's grammar accepts, and parsing what the writer wrote gives the value back, for every value without floats.
-"What is proved about JSON" in `notes/decisions.md` says what is claimed about numbers and why floats are left out of the round trip.
+"What is proved about JSON" in `notes/decisions/proofs.md` says what is claimed about numbers and why floats are left out of the round trip.
 The rest of Keratine is proved memory safe, with no functional contract.
 The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, in plain TCP and over TLS 1.3, also with `require_secure_transport=ON`, and against MariaDB 11, and the example serves its API on SQLite, on MySQL and on PostgreSQL, with only its URL changed.
 The PostgreSQL driver passes its live check against PostgreSQL 17, with SCRAM-SHA-256, streamed and fetched results, and batches pipelined and rewritten; `keratine-postgres/README.md` lists the runs.
@@ -398,4 +398,4 @@ Both live checks also run nested transactions, isolation levels and read-only tr
 Its live check also passes against `github.com`, `example.com` and `www.rfc-editor.org`, whose chains need P-384 keys.
 `keratine-client`'s live check (`bazel run //keratine-client:live_check`) fetches `http://example.com/` and `https://www.google.com/`, both chunked, and pages framed by `Content-Length` over both, each twice, the second time over the connection that the first one kept.
 
-`notes/decisions.md` explains each piece and what was rejected.
+`notes/decisions.md` and the files under `notes/decisions/` explain each piece and what was rejected.

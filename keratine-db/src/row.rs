@@ -35,7 +35,7 @@ impl Row {
     /// If two columns have the name, as `a.id` and `b.id` of a join do, it is the first; give one an alias.
     ///
     /// The columns are scanned at each call. A result has few of them, and the scan costs less than the row's values
-    /// did to make (`notes/decisions.md`, "keratine-db as a whole"); `get_at` skips it.
+    /// did to make (`notes/decisions/keratine-db.md`, "keratine-db as a whole"); `get_at` skips it.
     pub fn value(&self, name: &str) -> Result<&Value, DbError> {
         for (i, column) in self.columns.iter().enumerate() {
             if column.eq_ignore_ascii_case(name) {

@@ -5,7 +5,8 @@
 //! operations at every step, field arithmetic modulo 2^255 - 19 in fixed 51-bit limbs with no branch on their
 //! values, and swaps by masks. Constant time is a goal that is tested, not proved: Rattle proves memory safety, not
 //! timing, and its optimizer could bring back a branch. The tests check the results; the absence of secret-dependent
-//! branches was checked by reading the code and the disassembly of the inner functions, as `notes/decisions.md` says.
+//! branches was checked by reading the code and the disassembly of the inner functions, as
+//! `notes/decisions/crypto.md` says.
 //!
 //! ECDH on P-256 handles a secret scalar too, and is written the same way, with field arithmetic whose reductions
 //! are picked by masks, complete addition formulas, and a ladder with swaps by masks (`p256_ecdh.rs`).

@@ -14,7 +14,7 @@ You don't fix code, and you don't replace `tools/constant-time.txt`; the session
 ## Read first
 
 - `tools/README.md`: what the two scripts print, and "What a reader checks", which is the rule you judge by.
-- "Constant time and wiping" in `notes/decisions.md`: what was found before, and when.
+- "Constant time and wiping" in `notes/decisions/crypto.md`: what was found before, and when.
 - "Constant time in the dialect" in `skills/rattle-coding/SKILL.md`: the ways dialect code becomes a branch without looking like one.
 
 ## The reading

@@ -52,7 +52,7 @@ A `POST` spends most of its time committing, so saving the preparations of its t
 With the first server, which timed out each read after 30 seconds, `/health` waited 29.8 seconds for a worker.
 With `head_timeout`, it waited 9.7 seconds, and every stalled client got a 408 at 10 seconds.
 
-Measured again on 20 December 2026, after waiting connections moved out of the worker threads (`notes/decisions.md`, "The server"), with `todo --workers 4` on SQLite.
+Measured again on 20 December 2026, after waiting connections moved out of the worker threads (`notes/decisions/server.md`, "The server"), with `todo --workers 4` on SQLite.
 A Python client opened a thousand connections and held them, then timed 100 requests to `/health`, each on a new connection that it closed.
 
 | Held connections | `/health`, 100 requests | Still open after |

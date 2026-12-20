@@ -19,8 +19,8 @@
 //! The crate depends on nothing but std, `kera_sha`, `kera_rsa` and `kera_ecc`.
 //!
 //! `kera_tls` no longer checks chains with it: rustls-webpki does, and `kera_tls` takes only `TrustAnchors` from
-//! here, to read a PEM bundle. `notes/decisions.md` ("rustls-webpki in place of kera-x509") says why the crate is to
-//! go.
+//! here, to read a PEM bundle. `notes/decisions/tls.md` ("rustls-webpki in place of kera-x509") says why the crate
+//! is to go.
 
 mod certificate;
 mod chain;

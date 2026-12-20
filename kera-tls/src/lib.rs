@@ -25,7 +25,7 @@
 //!
 //! The crate depends on std, the other `kera_*` crates and the Rust-dialect ports of rustls-webpki and
 //! rustls-pki-types under `third_party/`. `kera_x509` is left for `TrustAnchors` alone, which reads the PEM bundle
-//! that a configuration's anchors come from; `notes/decisions.md` says why.
+//! that a configuration's anchors come from; `notes/decisions/tls.md` says why.
 
 mod cipher;
 mod codec;

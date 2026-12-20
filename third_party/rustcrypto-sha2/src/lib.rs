@@ -6,8 +6,8 @@
 //! `typenum`, which the dialect refuses, and its other backends use `core::arch`, `asm!` and `cpufeatures`.
 //! So the hashers below, with their buffering and padding, are Keratine's, around sha2's compression functions.
 //!
-//! It exists to weigh a port against `kera-sha`, which `notes/decisions.md` ("Porting RustCrypto and rustls") does; nothing
-//! else depends on it.
+//! It exists to weigh a port against `kera-sha`, which `notes/decisions/crypto.md` ("Porting RustCrypto and rustls")
+//! does; nothing else depends on it.
 
 #![targets("x86_64-linux")]
 

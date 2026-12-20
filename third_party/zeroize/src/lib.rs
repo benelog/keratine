@@ -1,9 +1,9 @@
 //! A stand-in for the `zeroize` crate, over `kera_wipe`, for ported crates that name it.
 //!
 //! `zeroize` 1.9 wipes with volatile writes behind an inline-assembly barrier, and Rattle has neither, so it doesn't
-//! compile (`notes/decisions.md`, "Porting RustCrypto and rustls"). This crate is Keratine's, not a copy: it has the
-//! part of zeroize's API that `rustls-pki-types` uses, the `Zeroize` trait and the `Zeroizing` wrapper, and wipes
-//! through `kera_wipe`, whose stores stay because they are made in a function that is never inlined.
+//! compile (`notes/decisions/crypto.md`, "Porting RustCrypto and rustls"). This crate is Keratine's, not a copy: it
+//! has the part of zeroize's API that `rustls-pki-types` uses, the `Zeroize` trait and the `Zeroizing` wrapper, and
+//! wipes through `kera_wipe`, whose stores stay because they are made in a function that is never inlined.
 //!
 //! As with zeroize, a wipe clears the bytes that a value holds now; copies left by moves and reallocations are not
 //! reached. Unlike zeroize, a `Vec`'s spare capacity is not wiped, since that needs unsafe code.
