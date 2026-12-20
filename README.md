@@ -3,7 +3,7 @@
 Segment by segment, proven.
 
 Keratine is a web framework written in [Rattle](https://github.com/anthropics/rattle), the Rust-like language whose compiler proves memory safety, and functional contracts where they are written.
-A handler is a plain function that the code registers, and the call stack from the socket to a handler is short enough to read.
+It serves HTTP/1.1 and HTTP/2, in cleartext and over TLS 1.3, with routing, filters, an HTTP client, templates compiled at build time, one database layer over SQLite, MySQL, PostgreSQL and libSQL, and tracing with OpenTelemetry.
 
 A rattlesnake's rattle is made of keratin, one segment added at each shed.
 
