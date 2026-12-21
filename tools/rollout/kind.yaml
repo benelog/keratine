@@ -1,0 +1,6 @@
+# One node, whose kube-proxy routes the NodePort that run.sh loads from the host, at the node's own address.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: keratine-rollout
+nodes:
+  - role: control-plane

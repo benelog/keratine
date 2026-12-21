@@ -41,3 +41,16 @@ A small function or a `Drop` may be inlined everywhere and have no symbol at all
 A function in another module that a secret passes through, such as `kera_ecc::montgomery::to_be_bytes`, needs a pattern of its own, since the pattern of the module that calls it doesn't match it.
 
 `notes/decisions/crypto.md` ("Constant time and wiping") says what was found and when.
+
+## A rollout on Kubernetes
+
+`tools/rollout/run.sh TODO_BINARY [DRAIN...]` rolls `example-todo` out on a kind cluster under load, once for each `--drain` given, and prints how many requests failed in each, as `notes/decisions/stopping.md` ("Draining before stopping, for Kubernetes (#62)") records.
+It needs `docker`, `kind` and `kubectl` on the path, makes the cluster `keratine-rollout` from `kind.yaml` if it isn't there and leaves it up, puts the binary into an image of `ubuntu:24.04`, and applies `todo.yaml`, three replicas behind a NodePort.
+`tools/rollout/load.py HOST:PORT PATH SECONDS [THREADS]` is the load: kept-alive connections that follow `Connection: close` and retry nothing, so that every failure counts once, by kind and by whether its connection was new.
+
+```sh
+bazel build --config=release //example-todo:todo
+cp -L bazel-bin/example-todo/todo /tmp/todo
+tools/rollout/run.sh /tmp/todo 0 15
+kind delete cluster --name keratine-rollout
+```

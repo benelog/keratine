@@ -108,6 +108,24 @@ With `begin_draining` left out of the drain, which then only waited, the shell t
 
 Checked by hand on 20 December 2026, with Rattle at 3237c1496 and curl 8.18.0: `example-todo` with `--drain 3` answered `curl -i` with `200 OK` and `Connection: close` 0.5 and 2.5 seconds after `kill -TERM`, and `curl --http2-prior-knowledge` with a 200 over HTTP/2; at 3.26 seconds curl's connection was refused (exit 7), and the program exited 0 at 3.27; with `--drain 30`, a second SIGINT 0.3 seconds after the first ended the drain, and the program exited 0 at 0.34.
 
+**Measured on a rollout (#89).**
+The 15 seconds above were reasoned from the platform's documents; on 21 December 2026 a rollout counted what the drain saves.
+`tools/rollout/run.sh` made a kind v0.33.0 cluster, one node of Kubernetes v1.37.0 with kube-proxy in iptables mode, under Docker 29.10.1 on the 8-processor machine of #59, and ran `example-todo` built with `--config=release` in `ubuntu:24.04`: three replicas, rolled one at a time (`maxSurge: 1`, `maxUnavailable: 0`), with `/ready` probed each second, `limits.cpu: 1` and the default grace period of 30 seconds.
+`tools/rollout/load.py` loaded it from the host through the Service's NodePort at the node's address, so that kube-proxy chose each connection's pod: 20 kept-alive connections sent `GET /api/todos` for 75 seconds, each following `Connection: close` and opening a new connection after a failure, retrying nothing, and `kubectl rollout restart` came 10 seconds in and took 3 to 4.
+
+| `--drain` | Runs | Requests | Failed in each run |
+|---|---|---|---|
+| 0 | 4 | 322,000 to 344,000 each | 68, 45, 42 and 42: refused on a new connection 29, 15, 13 and 10 times, and closed before an answer on a kept-alive one 39, 30, 29 and 32 times |
+| 3 | 2 | 338,000 each | 0 and 0 |
+| 15 | 4 | 319,000 to 343,000 each | 0 in each |
+
+With no drain every failure came within the 3 seconds of the rollout, and each old pod logged `Todo stopped in 20 ms`.
+A refusal is kube-proxy still sending a new connection to a pod whose port had closed; a close before an answer is a kept-alive connection that the stop closed while its client's next request was on the way, which a client that retries an idempotent request, as Go's and the browsers' do, would hide, and one that sent a POST can't.
+With a drain each old pod logged `Todo stopped in 3012 ms` or `in 15024 ms`, and its kept-alive connections were told `Connection: close` and moved, so nothing failed.
+On kind, kube-proxy runs on the one node and learns of the endpoints' removal within a second, so 3 seconds sufficed there; a cloud load balancer in front, which learns from health checks some seconds apart, wasn't measured, so the advice stays at 15, which costs a rollout 15 seconds of each old pod and nothing else.
+On Cloud Run, the same day, [til](https://github.com/benelog/til) at Keratine 6ace08d, which ends with `stop_on` and no drain, ran as a revision of `--cpu 1` with no traffic on the second generation: after three requests and 15 minutes idle, Cloud Run took the instance away with SIGTERM, and it logged `keratine: SIGTERM came; stopping within 5000 ms` and its own `stopped` line 10 ms later, well inside the 10 seconds before SIGKILL.
+On the first generation it didn't start, as "Names on Cloud Run's first generation (#49)" in `decisions/client.md` says, so its stop there wasn't seen; #56's `docker stop` under `runsc` is what stands for it.
+
 ## A drain from code, and a readiness route (#75)
 
 #62's drain came only after a signal, through `stop_on`: `Server::stop` never drained, and `stop_after(drain)` was there for tests alone, so a program that stopped for a reason of its own, such as a deploy hook, couldn't ask for one.
