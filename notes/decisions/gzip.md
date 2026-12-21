@@ -51,9 +51,26 @@ A filter that compresses each response is where a fast level would pay, and a le
 So a fast level is worth an issue, but the speed-ups below come first: they would bring level 6 toward zlib's own time at no cost in bytes, and a fast level on a matcher twice as slow as zlib's would take about the time of zlib's level 6.
 Until then there is still no `Level`, which only the filter would call and which it doesn't need to work.
 
+### The CRC table, made once (#85)
+
+`crc32` built its table of 256 entries at every call, eight shifts for each, so every `gzip` paid for it, and so does every dynamic response that `keratine-gzip` compresses.
+The table is now a `static`, computed by the same function, made a `const fn`, when the crate is compiled: it is 1 KiB of the executable's read-only data, `kera_gzip::crc::TABLE` in `nm`, and the loop of `crc32` at O3 reads it with no other work per call.
+
+- **The compiler computes it, and Rattle doesn't prove that run,** but the tests' CRCs of known inputs, from Greg Cook's catalogue and zlib, would fail on a wrong table, and so would every gzip that `gunzip` reads.
+- **The rule needs `const_eval = True`.**
+  Without it the theorem step refused the static (`skills/rattle-coding/SKILL.md`, "Lessons from Keratine's builds"); with it, the crate's steps wait for the codegen interfaces of std, its only dependency.
+- **A table of 256 numbers written out was rejected,** since the short function that computes it is its definition and can be read; and **a table made on the first call**, behind a `OnceLock` or an atomic, was rejected, since every call would then test it, and the compiler's copy costs nothing at run time.
+
+It was measured with `check_o3` and `check` built before and after the change and run in turns, twelve pairs at O3 twice and ten in a dev build, on the 8-core machine while three other sessions built; `notes/load.md` ("gzip CRC table: kera-gzip (#85)") has the runs.
+Building the table cost about 0.9 µs a call at O3 and 3 µs in a dev build: `crc32` of 1.5 KB went from a median of 6.2 µs to 5.3 at a load average of 6.9 to 8.3, from 8.0 to 6.4 at one of 21 to 25, and from 9.9 µs to 6.7 in a dev build.
+That is about 3% of a `gzip` of 1.5 KB at O3, which took 31 to 64 µs and whose spread hides it, and 5% in a dev build, where the median went from 64 µs to 61; at 64 KB, which takes 5 to 8 ms at O3, it is lost in both.
+So the fixed cost that #53 saw on small bodies was mostly elsewhere.
+
 ### Later speed-ups
 
-- `crc32` builds its table of 256 entries at each call, one byte at a time; a table made once in a `const`, or slicing by 8, would be faster.
+- `crc32` reads its table a byte at a time, and each byte waits for the load that the one before it needs, so it takes 3.5 ns a byte at O3, about 5 µs of a 1.5 KB `gzip`'s 33; slicing by 8 would take several bytes at a step.
+- The matcher's two chain tables hold a `usize` per entry and are filled at each call: 32 KiB for a body of 1.5 KB and 512 KiB for one of 64 KB, where zlib's entries have 16 bits; positions as `u32`, or `u16` offsets in the window, would fill a half or a quarter.
+- `write_block` builds the fixed code's 288 and 30 lengths as two `Vec`s for every block, to cost the fixed form, which could be a `static` as the CRC table is; and a block's tokens start in an empty `Vec` that grows by doubling.
 - The matcher compares a byte at a time; comparing eight at a time, as a `u64`, would be faster on long matches.
 
 Nothing in the crate is secret, so `tools/constant-time.sh` doesn't cover it.

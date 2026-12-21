@@ -259,7 +259,7 @@ Before `ClientSecrets::generate` stopped computing a P-256 public key on every c
 ## gzip: kera-gzip
 
 Measured on 20 December 2026 for #51, on the same machine, shared with other builds: the load average was 35 to 46.
-`bazel run //kera-gzip/check -- OUT_DIR FILE...` compresses each file five times and gives the fastest in CPU time; `check_o3` is the same with `o3 = True`.
+`bazel run //kera-gzip/check -- OUT_DIR FILE...` compressed each file five times and gave the fastest in CPU time; `check_o3` is the same with `o3 = True`.
 zlib 1.3.1 was timed through Python's `zlib.compress`, the fastest of 20 calls in `time.process_time`, and its sizes have gzip's 18 bytes of header and trailer in place of zlib's 6.
 
 | `htmx.min.js`, 50,917 bytes | Bytes | CPU time |
@@ -273,6 +273,25 @@ zlib 1.3.1 was timed through Python's `zlib.compress`, the fastest of 20 calls i
 
 The two builds ran in turn, dev first; so `kera-gzip` compresses at about 11 MB a second of CPU time, in about one and a half times zlib's time at the same level, and the O3 build was no faster than the machine's noise.
 Over 385 files, 17,463,511 bytes of source, executables and random bytes, it wrote 6,965,632 bytes against GNU gzip's 6,973,310.
+
+## gzip CRC table: kera-gzip (#85)
+
+Measured on 21 December 2026 for #85, on the same machine, while three other sessions built and proved.
+`check_o3` and `check` were built at the commit before the change and after it, with the `check` of #85, which gives one call's CPU time of `gzip` and of `crc32` alone, each the fastest of five runs of as many calls as take 20 ms; the two builds ran in turns, before and after, and the load average was read before each.
+The inputs are the first 1,536 and 65,536 bytes of `notes/decisions/*.md` at `aa80f0a`, in name order, one after another, which compress to 804 and 24,191 bytes, and `gunzip -c` gave both back.
+Each cell is the median of the runs, with the fastest and the slowest.
+
+| Build, load average | `gzip`, 1.5 KB | `crc32`, 1.5 KB | `gzip`, 64 KB | `crc32`, 64 KB |
+|---|---|---|---|---|
+| O3 before, 6.9 to 8.3, 12 runs | 33.5 µs (31.8 to 44.0) | 6.17 µs (5.87 to 6.82) | 5.60 ms (5.32 to 6.61) | 234 µs (222 to 291) |
+| O3 after | 35.5 µs (31.2 to 38.6) | 5.32 µs (4.98 to 6.29) | 5.41 ms (5.15 to 7.06) | 232 µs (210 to 289) |
+| O3 before, 21 to 25, 12 runs | 42.9 µs (31.8 to 63.6) | 8.00 µs (6.04 to 9.13) | 7.05 ms (5.63 to 7.52) | 288 µs (224 to 311) |
+| O3 after | 42.2 µs (32.3 to 51.3) | 6.38 µs (5.09 to 6.95) | 7.01 ms (5.29 to 8.34) | 287 µs (232 to 304) |
+| Dev before, 20 to 23, 10 runs | 64.2 µs (61.9 to 85.6) | 9.89 µs (9.12 to 11.64) | 7.75 ms (7.14 to 22.34) | 296 µs (278 to 306) |
+| Dev after | 61.2 µs (57.9 to 76.2) | 6.74 µs (5.64 to 7.23) | 7.86 ms (7.26 to 14.96) | 291 µs (270 to 297) |
+
+So the table cost about 0.9 µs a call at O3 and 3 µs in a dev build, which `crc32` of 1.5 KB shows in 33 of the 34 pairs; `gzip`'s own spread on the loaded machine is wider than that, and at 64 KB the saving is a few parts in ten thousand.
+`crc32` itself takes about 3.5 ns a byte at O3, a sixth of a 1.5 KB `gzip`.
 
 ## gzip filter: keratine-gzip
 

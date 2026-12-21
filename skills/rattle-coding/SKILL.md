@@ -260,6 +260,9 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **`std::os::linux::clock_gettime` has a `requires` that dialect code proves.**
   A timing binary in `kera-gzip/check` was refused with ``error: `cpu_seconds` has goals that proofs/ doesn't answer``, for `clock_gettime-requires-clause-buffer_2` (a 16-byte buffer) and `clock_gettime-requires-clause-may_pass`.
   A `proofs/Lib.antt` in the binary's package with `pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic` answered both, as `kera-aead/bench` does.
+- **A `static` that the crate's own `const fn` computes needs `const_eval = True` too.**
+  Rattle's reference asks for it when a constant runs another crate's `const fn`, but `static TABLE: [u32; 256] = table();` in `kera-gzip` (#85), whose `table` is a `const fn` of the same crate that fills an array in two `while` loops, stopped the theorem step with ``error: the codegen interfaces don't describe `generated_7f443bcd057b90f4`, so one is out of date, or a constant needs it and the crate's rule lacks `const_eval = True` ``.
+  With the flag the crate proved as written, and the table was 1 KiB of read-only data, `kera_gzip::crc::TABLE` in `nm`, which the O3 loop reads.
 - **A `&mut self` call can't take an argument that borrows the same value.**
   Rust's two-phase borrows don't exist: `random.bytes(random.below(90))`, with both methods on `&mut self`, was refused with `this is mutably borrowed while it is already borrowed` (#47).
   Compute the argument into a local first, or give the type a method that does both.
