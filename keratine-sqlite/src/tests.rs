@@ -799,3 +799,60 @@ fn an_upsert_that_updates_gives_the_updated_rows_id() {
     assert_eq!(db.insert("INSERT INTO word (name) VALUES (?) -- ON CONFLICT DO UPDATE", params!["여섯"], "id").unwrap(), 6);
     assert_eq!(db.insert("INSERT INTO word (name) VALUES ('do update ' || ?)", params!["일곱"], "id").unwrap(), 7);
 }
+
+#[test]
+fn a_new_connection_reads_while_another_writes() {
+    use keratine_db::{PoolConfig, TransactionOptions};
+    use std::time::{Duration, Instant};
+
+    let file = TempDb::new("open-beside");
+    let options = SqliteOptions::file(&file.path).busy_timeout(Duration::from_secs(2));
+    let mut writer = options.open().unwrap();
+    writer.execute_batch(schema()).unwrap();
+    writer.execute("INSERT INTO deck (name) VALUES (?)", params!["committed"]).unwrap();
+    writer.begin(&TransactionOptions::new()).unwrap();
+    writer.execute("INSERT INTO deck (name) VALUES (?)", params!["not yet"]).unwrap();
+    let started = Instant::now();
+    let mut reader = options.open().unwrap();
+    let rows = reader.query("SELECT name FROM deck", params![]).unwrap();
+    let waited = started.elapsed();
+    assert_eq!((rows.len(), rows[0].get::<String>("name").unwrap()), (1, "committed".to_string()));
+    assert!(waited < Duration::from_secs(1), "{:?}", waited);
+    writer.rollback().unwrap();
+
+    // Through a pool, inside a write transaction of the same thread.
+    let db = keratine_db::Database::new(options, PoolConfig { max_connections: 2, ..PoolConfig::default() });
+    let started = Instant::now();
+    db.transaction(|tx| {
+        tx.execute("INSERT INTO deck (name) VALUES (?)", params!["in the pool"])?;
+        assert_eq!(names(&db), vec!["committed".to_string()]);
+        Ok::<(), DbError>(())
+    })
+    .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn a_new_file_opened_at_once_is_in_wal_mode() {
+    use std::sync::{Arc, Barrier};
+
+    const THREADS: usize = 4;
+    for round in 0..60 {
+        let file = TempDb::new(&format!("open-new-{}", round));
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut threads = Vec::new();
+        for _ in 0..THREADS {
+            // Options made apart share no turn, as two processes don't.
+            let options = SqliteOptions::file(&file.path);
+            let barrier = barrier.clone();
+            threads.push(std::thread::spawn(move || -> Result<String, DbError> {
+                barrier.wait();
+                let mut connection = options.open()?;
+                connection.query("PRAGMA journal_mode", params![])?[0].get::<String>("journal_mode")
+            }));
+        }
+        for thread in threads {
+            assert_eq!(thread.join().unwrap().unwrap(), "wal");
+        }
+    }
+}

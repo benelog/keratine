@@ -77,6 +77,12 @@ So the connections that one `SqliteOptions` opens take turns to write in Rattle,
   A writer that comes while the turn is free takes it at once, ahead of one that has been woken and not yet run, as the pool's handoff does ("The pool's size, and its handoff (#66)" in `decisions/keratine-db.md`); tickets served in order were rejected, since a condition variable can't wake the one ticket that is next, and waking every waiter at each commit would wake dozens of threads for one to run.
   The busy timeout bounds how long a writer can lose.
 - **A private in-memory database has no turn,** since each connection has its own.
+- **A new connection asks for WAL mode without the turn (#111).**
+  `sqlite3_stmt_readonly` says that `PRAGMA journal_mode = WAL` may write, even on a database that is in WAL mode already, where it writes nothing and takes no lock; so each new connection waited for the turn, and a read that made the pool open one while a transaction wrote failed after the busy timeout, even in the transaction's own thread.
+  `open` now runs that PRAGMA itself, before the `setup` statements, outside the turn; a `PRAGMA journal_mode` that a program gives to `setup` still takes it.
+  On a file that isn't in WAL mode yet, SQLite's lock orders the connections that change it, from one process or several, but its busy handler doesn't: each holds a lock to read, which neither can raise while the other holds its own, and SQLite fails one with `SQLITE_BUSY` at once.
+  So `open` tries again a millisecond later, until the busy timeout: four processes that opened 300 new files at the same moments failed 38 of 1,200 times before, and none of 2,400 after, all in WAL mode.
+  Asking for the mode first, and setting it under the turn only where it isn't WAL, was rejected: `PRAGMA journal_mode` alone isn't read-only to `sqlite3_stmt_readonly` either, and two processes share no turn, so the second try is needed all the same.
 
 These were rejected:
 

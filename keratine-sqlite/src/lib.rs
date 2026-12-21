@@ -33,6 +33,9 @@ const SQLITE_BLOB: i32 = 4;
 const SQLITE_BUSY: i32 = 5;
 const SQLITE_TXN_WRITE: i32 = 2;
 
+/// How long a new connection waits before it tries again to put a file in WAL mode that another is doing it to.
+const WAL_RETRY_MILLIS: u64 = 1;
+
 /// Where a database is and how each connection to it is set up.
 ///
 /// The connections that these options open on a file, and on their clones, share one turn to write: a pool's
@@ -42,6 +45,8 @@ const SQLITE_TXN_WRITE: i32 = 2;
 pub struct SqliteOptions {
     path: String,
     busy_timeout: Duration,
+    /// Whether each new connection puts the database in WAL mode, before `setup`.
+    wal: bool,
     setup: Vec<String>,
     statement_cache: usize,
     /// `None` for a private in-memory database, which each connection has to itself.
@@ -54,7 +59,8 @@ impl SqliteOptions {
         SqliteOptions {
             path: String::from(path),
             busy_timeout: Duration::from_secs(5),
-            setup: vec![String::from("PRAGMA journal_mode = WAL"), String::from("PRAGMA foreign_keys = ON")],
+            wal: true,
+            setup: vec![String::from("PRAGMA foreign_keys = ON")],
             statement_cache: 64,
             turn: Some(Arc::new(WriteTurn::default())),
         }
@@ -65,6 +71,7 @@ impl SqliteOptions {
         SqliteOptions {
             path: String::from(":memory:"),
             busy_timeout: Duration::from_secs(5),
+            wal: false,
             setup: vec![String::from("PRAGMA foreign_keys = ON")],
             statement_cache: 64,
             turn: None,
@@ -113,6 +120,9 @@ impl SqliteOptions {
             holds_turn: false,
             turn_timeout: self.busy_timeout,
         };
+        if self.wal {
+            connection.use_wal()?;
+        }
         for sql in &self.setup {
             connection.execute_batch(sql)?;
         }
@@ -520,6 +530,32 @@ impl SqliteConnection {
     fn step_to_end(&self, statement: &Statement) -> Result<(), DbError> {
         while self.step(statement)? {}
         Ok(())
+    }
+
+    /// Puts the database in WAL mode, if it can be and isn't yet, without the turn to write (#111).
+    ///
+    /// `sqlite3_stmt_readonly` says that this PRAGMA may write, but on a database in WAL mode already, as all but the
+    /// first connection to it finds it, it writes nothing and takes no lock, so it doesn't wait for a writer.
+    /// On a new file it takes SQLite's own lock. Of two connections that do so at once, from this process or another,
+    /// one can fail with SQLITE_BUSY without a wait in the busy handler, since both hold a lock to read that neither
+    /// can raise while the other does; it lets go of its own as it fails, and tries again until the busy timeout.
+    fn use_wal(&mut self) -> Result<(), DbError> {
+        let started = Instant::now();
+        loop {
+            match self.set_wal() {
+                Err(error) if error.is_concurrency_failure() && started.elapsed() < self.turn_timeout => {
+                    std::thread::sleep(Duration::from_millis(WAL_RETRY_MILLIS));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn set_wal(&mut self) -> Result<(), DbError> {
+        match self.prepare("PRAGMA journal_mode = WAL", false)?.0 {
+            Some(statement) => self.step_to_end(&statement),
+            None => Ok(()),
+        }
     }
 
     /// Takes the turn to write before `statement` runs, if the database has one, this connection doesn't hold it, and
