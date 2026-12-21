@@ -4,8 +4,9 @@
 //! A connection that waits for bytes (a new one, a kept-alive one between requests, or one whose head or body is still
 //! arriving) is parked in a table, its socket in an `epoll` set that reports it once and then not until it is armed
 //! again. The one that gets a connection's event reads what has come; if that makes a whole request, it runs the app
-//! and writes the response, and either way it then closes the connection or parks it again. So a connection holds a
-//! thread only while its bytes are read, its request handled and its answer written.
+//! and writes the response, and either way it then closes the connection or parks it again. A response that the socket
+//! doesn't take whole is parked with its connection too, until the socket takes more (#101). So a connection holds a
+//! thread only while its bytes are read, its request is handled and its answer moves.
 //!
 //! The tables, their sets and the workers are split into shards, about one for each processor (#59): the poller gives
 //! each new connection to the next shard in turn, and each worker waits on its own shard's set alone, so that no lock
@@ -52,7 +53,7 @@ use crate::h2::{self, H2Conn, Job};
 use kera_h2::Event;
 use crate::head::{self, Refusal};
 use crate::poll::{Interest, Poll, Signal};
-use crate::secure::{Arrived, Link, Secure};
+use crate::secure::{Arrived, Link, Outgoing, Secure};
 use crate::shutdown::{self, Shutdown};
 use crate::wire::{self, Chunk, Inbox};
 use kera_h2::rules::Preface;
@@ -74,7 +75,8 @@ pub struct ServerConfig {
     pub head_timeout: Duration,
     /// How long the body may take to arrive, in all.
     pub body_timeout: Duration,
-    /// How long a write of the response may wait for the client.
+    /// How long a response may wait with its client taking none of it, before its connection is closed. It bounds each
+    /// wait and not the whole response, so a slow download of a large file goes on, and holds no worker.
     pub write_timeout: Duration,
     /// How long a kept-alive connection may wait for its next request, before its head_timeout starts.
     pub idle_timeout: Duration,
@@ -108,8 +110,8 @@ pub struct ServerConfig {
     pub max_connections: usize,
     /// The most bytes of request bodies that the server holds at once, over every connection and both protocols: a
     /// body counts from its head, at its `Content-Length` or as its bytes come if it has none, until its response has
-    /// been written. One that finds no room is answered 503 with `Retry-After`, before its client sends it if it waits for
-    /// `100 Continue`. By default a quarter of the memory that the process may use, as the control group's
+    /// been written, or as much of it as the client takes at once. One that finds no room is answered 503 with
+    /// `Retry-After`, before its client sends it if it waits for `100 Continue`. By default a quarter of the memory that the process may use, as the control group's
     /// `memory.max` or the machine's says, or 1 GiB if neither says; never less than `max_body_bytes`.
     pub max_buffered_bytes: usize,
     /// The most HTTP/2 requests that have come whole and wait for a worker, over every connection; one past it is
@@ -181,6 +183,9 @@ const WORKERS_PER_SHARD: usize = 4;
 /// before it serves or parks it.
 const ACCEPTS_PER_TURN: usize = 64;
 pub(crate) const READS_PER_TURN: usize = 8;
+/// The most bytes of a response that a worker sends in one turn, so that a client that takes a large one as fast as it
+/// comes doesn't keep the worker from the others; the rest waits its turn in the `epoll` set (#101).
+const SENT_PER_TURN: usize = 1024 * 1024;
 /// How long the poller stops accepting after accept fails, as it does when the process is out of descriptors.
 const ACCEPT_PAUSE_MILLIS: u64 = 50;
 /// How often, at most, `stop` looks whether the requests in hand are done.
@@ -652,7 +657,7 @@ struct Conn {
     shard: usize,
     inbox: Inbox,
     phase: Phase,
-    /// When the head or the body now arriving has to be in.
+    /// When the head or the body now arriving has to be in, or the response being sent has to have moved.
     deadline: Instant,
     /// When the server began to wait for the request now arriving, for observers of one that it refuses.
     started: Instant,
@@ -670,6 +675,9 @@ enum Phase {
     Head,
     /// The head has been read; a chunked body gathers its chunks here.
     Body(Head, Vec<u8>),
+    /// A response that the socket hasn't taken whole, and whether the connection is kept after it. Nothing is read until
+    /// it has gone, so the requests that the client sent ahead wait for it.
+    Answer(Outgoing, bool),
 }
 
 /// A running server. `join` waits for it, `stop` ends it, `stop_after` drains and then ends it, and `stop_on` ends it
@@ -1374,6 +1382,8 @@ pub(crate) fn park_h2(shared: &Shared, conn: Arc<H2Conn>) {
 fn park_waiting(shared: &Shared, waiting: Waiting) {
     if let Some(refused) = park_or_refuse(shared, waiting) {
         match refused {
+            // Nothing may follow a part of a response, nor say that it is whole.
+            Waiting::Http1(mut conn) if matches!(conn.phase, Phase::Answer(..)) => conn.link.cut(),
             Waiting::Http1(mut conn) => conn.link.close(),
             Waiting::Http2(conn) => conn.close(),
         }
@@ -1399,7 +1409,10 @@ fn park_or_refuse(shared: &Shared, mut waiting: Waiting) -> Option<Waiting> {
         }
     }
     let (fd, interest, is_watched) = match &waiting {
-        Waiting::Http1(conn) => (conn.link.stream.as_raw_fd(), Interest::Once, conn.is_watched),
+        Waiting::Http1(conn) => {
+            let interest = if matches!(conn.phase, Phase::Answer(..)) { Interest::OnceWriting } else { Interest::Once };
+            (conn.link.stream.as_raw_fd(), interest, conn.is_watched)
+        }
         Waiting::Http2(conn) => match conn.interest() {
             Some((interest, is_watched)) => (conn.fd(), interest, is_watched),
             // It has closed.
@@ -1676,8 +1689,8 @@ pub(crate) fn rearm(shared: &Shared, fd: RawFd, interest: Interest, token: u64) 
     }
 }
 
-/// Closes the parked connections whose deadline has passed: a request that had begun gets a 408, and an idle
-/// connection is just closed.
+/// Closes the parked connections whose deadline has passed: a request that had begun gets a 408, an idle connection is
+/// just closed, and a response whose client takes none of it is cut.
 fn expire(shared: &Shared, shard: &Shard, now: Instant) {
     let mut late = Vec::new();
     {
@@ -1700,11 +1713,15 @@ fn expire(shared: &Shared, shard: &Shard, now: Instant) {
         shard.set_earliest(earliest);
     }
     for mut conn in late {
+        if matches!(conn.phase, Phase::Answer(..)) {
+            look_again(shared, conn);
+            continue;
+        }
         let has_begun = matches!(conn.phase, Phase::Body(..)) || conn.inbox.len() > 0;
         if has_begun {
             let asked = match &conn.phase {
                 Phase::Body(head, _) => Some(Asked::of(head)),
-                Phase::Head => None,
+                Phase::Head | Phase::Answer(..) => None,
             };
             refuse(shared, &mut conn, Failure::TimedOut, asked);
         } else {
@@ -1714,8 +1731,33 @@ fn expire(shared: &Shared, shard: &Shard, now: Instant) {
     }
 }
 
-/// Reads what has come on a connection whose event fired, and serves its request, parks it again, or closes it.
+/// A response's time is up. Linux says that a socket can be written only once about a third of its buffer is free, which
+/// for a slow client may take longer than `write_timeout`, so the socket is asked: if it takes some, the response gets its
+/// time again. The poller fills what is free, less than that third, so that the next look finds room only if the client
+/// has read since; what follows the response is left to a worker.
+fn look_again(shared: &Shared, mut conn: Conn) {
+    let is_moving = match &mut conn.phase {
+        Phase::Answer(out, _) => conn.link.push(out, SENT_PER_TURN).is_ok_and(|pushed| pushed.is_done || pushed.moved > 0),
+        _ => false,
+    };
+    if !is_moving {
+        return conn.link.cut();
+    }
+    conn.deadline = Instant::now() + shared.app.server_config().write_timeout;
+    park(shared, conn);
+}
+
+/// Does what a connection whose event fired waited for: sends more of its response, or reads what has come, and then
+/// serves its request, parks it again, or closes it.
 fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
+    if let Phase::Answer(..) = conn.phase {
+        if let Phase::Answer(out, keep_alive) = mem::replace(&mut conn.phase, Phase::Head) {
+            if let Some((conn, head, body)) = send_on(shared, conn, out, keep_alive, false) {
+                serve(shared, conn, head, body);
+            }
+        }
+        return;
+    }
     let mut chunk = [0u8; 8192];
     let mut has_ended = false;
     let mut reads = 0;
@@ -1873,43 +1915,74 @@ fn help(shared: &Shared, config: &ServerConfig, own: usize, tokens: &mut Vec<u64
     true
 }
 
-/// Serves a request that has arrived, and any whole one that the client sent after it, then parks the connection
-/// or closes it.
-fn serve(shared: &Shared, mut conn: Conn, mut head: Head, mut body: Vec<u8>) {
-    let config = shared.app.server_config();
+/// Serves a request that has arrived, and any whole one that the client sent after it, until the connection is parked,
+/// for more bytes or for its client to take the response, or closed.
+fn serve(shared: &Shared, conn: Conn, head: Head, body: Vec<u8>) {
+    let mut next = Some((conn, head, body));
+    while let Some((conn, head, body)) = next {
+        next = answer(shared, conn, head, body);
+    }
+}
+
+/// Runs the app on one request and sends its response, and gives the connection back with its next request if that has
+/// come whole.
+fn answer(shared: &Shared, mut conn: Conn, head: Head, body: Vec<u8>) -> Option<(Conn, Head, Vec<u8>)> {
     // Past the first request, the preface is an HTTP/1.1 request like any other.
     conn.opening = None;
-    loop {
-        let mut request = Request::new(head.method, &head.target).with_body(body);
-        for (name, value) in &head.headers {
-            request.headers_mut().add(name, value);
-        }
-        request.set_remote_addr(conn.peer.to_string());
-        request.set_secure(conn.link.is_secure());
-        let response = shared.app.handle(request);
-        // Read after the handler, so that a server that began to drain or to stop meanwhile says so in this response.
-        let keep_alive = head.keep_alive && !shared.draining.load(Ordering::SeqCst) && !shared.stopping.load(Ordering::SeqCst);
-        let head_only = head.method == Method::Head;
-        let written = write_response(&mut conn.link, response, head_only, keep_alive, head.is_http10, true);
-        // The body has been answered, so its room goes back.
-        conn.held.release();
-        if written.is_err() || !keep_alive {
-            conn.link.close();
-            return;
-        }
-        let wait = if conn.inbox.len() == 0 { config.idle_timeout + config.head_timeout } else { config.head_timeout };
-        conn.started = Instant::now();
-        conn.deadline = conn.started + wait;
-        match advance(&mut conn, config) {
-            Step::Ready(next_head, next_body) => {
-                head = next_head;
-                body = next_body;
+    let mut request = Request::new(head.method, &head.target).with_body(body);
+    for (name, value) in &head.headers {
+        request.headers_mut().add(name, value);
+    }
+    request.set_remote_addr(conn.peer.to_string());
+    request.set_secure(conn.link.is_secure());
+    let response = shared.app.handle(request);
+    // Read after the handler, so that a server that began to drain or to stop meanwhile says so in this response.
+    let keep_alive = head.keep_alive && !shared.draining.load(Ordering::SeqCst) && !shared.stopping.load(Ordering::SeqCst);
+    let out = response_bytes(response, head.method == Method::Head, keep_alive, head.is_http10);
+    send_on(shared, conn, Outgoing::new(out), keep_alive, true)
+}
+
+/// Sends what the socket takes of a response: once it has all gone, what follows it, as `after_answer` says; until then
+/// the connection is parked with the rest, and closed if the client takes nothing for `write_timeout`.
+fn send_on(shared: &Shared, mut conn: Conn, mut out: Outgoing, keep_alive: bool, is_first: bool) -> Option<(Conn, Head, Vec<u8>)> {
+    let pushed = conn.link.push(&mut out, SENT_PER_TURN);
+    // The request has been answered and dropped with its body, so the body's room goes back, however long the client takes.
+    conn.held.release();
+    match pushed {
+        Ok(pushed) if pushed.is_done => after_answer(shared, conn, keep_alive),
+        Ok(pushed) => {
+            if is_first || pushed.moved > 0 {
+                conn.deadline = Instant::now() + shared.app.server_config().write_timeout;
             }
-            Step::Wait => return park(shared, conn),
-            Step::Refuse(failure, asked) => return refuse(shared, &mut conn, failure, asked),
-            Step::Http2 => return,
+            conn.phase = Phase::Answer(out, keep_alive);
+            park(shared, conn);
+            None
+        }
+        Err(_) => {
+            conn.link.cut();
+            None
         }
     }
+}
+
+/// A response has gone whole: closes the connection, parks it for its next request, or gives it back with that request
+/// if the client sent it ahead.
+fn after_answer(shared: &Shared, mut conn: Conn, keep_alive: bool) -> Option<(Conn, Head, Vec<u8>)> {
+    if !keep_alive {
+        conn.link.close();
+        return None;
+    }
+    let config = shared.app.server_config();
+    let wait = if conn.inbox.len() == 0 { config.idle_timeout + config.head_timeout } else { config.head_timeout };
+    conn.started = Instant::now();
+    conn.deadline = conn.started + wait;
+    match advance(&mut conn, config) {
+        Step::Ready(head, body) => return Some((conn, head, body)),
+        Step::Wait => park(shared, conn),
+        Step::Refuse(failure, asked) => refuse(shared, &mut conn, failure, asked),
+        Step::Http2 => {}
+    }
+    None
 }
 
 // ---- Requests, from the bytes in a connection's inbox
@@ -2029,7 +2102,7 @@ fn advance(conn: &mut Conn, config: &ServerConfig) -> Step {
 /// has read its earlier responses never causes.
 fn send_continue(link: &mut Link) -> bool {
     const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
-    link.send(CONTINUE, false).is_ok()
+    link.send(CONTINUE).is_ok()
 }
 
 /// Answers a request that can't be served, without waiting for the client, and closes the connection. The app's
@@ -2049,7 +2122,7 @@ fn refuse(shared: &Shared, conn: &mut Conn, failure: Failure, asked: Option<Aske
             peer: &peer,
             elapsed: conn.started.elapsed(),
         });
-        let _ = write_response(&mut conn.link, refusal(status), false, false, false, false);
+        let _ = conn.link.send(&response_bytes(refusal(status), false, false, false));
     }
     conn.link.close();
 }
@@ -2101,17 +2174,8 @@ fn parse_head(raw: &[u8]) -> Result<Head, Failure> {
 
 // ---- Responses
 
-/// Writes a response. The socket doesn't block, so a response that doesn't fit in its buffer at once is finished
-/// in blocking mode, within `write_timeout`, if `may_wait`. A refusal passes `false`: it is a few bytes, and the
-/// poller, which sends a 408, must never wait.
-fn write_response(
-    link: &mut Link,
-    mut response: Response,
-    head_only: bool,
-    keep_alive: bool,
-    is_http10: bool,
-    may_wait: bool,
-) -> io::Result<()> {
+/// A response's bytes on an HTTP/1.1 connection: its head, and its body unless the request's method was HEAD.
+fn response_bytes(mut response: Response, head_only: bool, keep_alive: bool, is_http10: bool) -> Vec<u8> {
     let status = response.status();
     let body = response.take_body();
     let mut lines: Vec<Vec<u8>> = Vec::with_capacity(response.headers().iter().count() + 4);
@@ -2144,5 +2208,5 @@ fn write_response(
     if !head_only && !status.forbids_body() {
         out.extend_from_slice(&body);
     }
-    link.send(&out, may_wait)
+    out
 }

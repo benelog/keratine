@@ -53,6 +53,30 @@ pub(crate) struct Link {
     secure: Option<Box<dyn SecureConnection>>,
 }
 
+/// A response on its way to the client, which may take it over many turns of the workers (#101).
+pub(crate) struct Outgoing {
+    /// The application's bytes, and how many of them have gone: to the socket, or into `sealed` under a secure layer.
+    data: Vec<u8>,
+    at: usize,
+    /// The piece that the secure layer has protected last, and how much of it the socket has taken.
+    sealed: Vec<u8>,
+    sealed_at: usize,
+}
+
+impl Outgoing {
+    pub(crate) fn new(data: Vec<u8>) -> Outgoing {
+        Outgoing { data, at: 0, sealed: Vec::new(), sealed_at: 0 }
+    }
+}
+
+/// What `Link::push` did.
+pub(crate) struct Pushed {
+    /// The socket has taken the whole response.
+    pub(crate) is_done: bool,
+    /// How many bytes the socket took this time.
+    pub(crate) moved: usize,
+}
+
 /// What a read of the socket gave.
 pub(crate) enum Arrived {
     /// This many bytes came, which for a secure connection go to `Link::open` before the application sees them.
@@ -148,16 +172,58 @@ impl Link {
         Ok(secure.take_output())
     }
 
-    /// Sends `bytes` of the application. The socket doesn't block, so what doesn't go at once is finished in blocking
-    /// mode within `write_timeout` if `may_wait`, and is an error otherwise.
-    pub(crate) fn send(&mut self, bytes: &[u8], may_wait: bool) -> io::Result<()> {
-        let Some(secure) = self.secure.as_mut() else { return send_raw(&self.stream, bytes, may_wait) };
+    /// Sends `bytes` of the application, which the socket has to take at once: it doesn't block, and what doesn't fit is
+    /// an error.
+    pub(crate) fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let Some(secure) = self.secure.as_mut() else { return send_raw(&self.stream, bytes, false) };
         for piece in bytes.chunks(PIECE) {
             secure.write(piece)?;
             let output = secure.take_output();
-            send_raw(&self.stream, &output, may_wait)?;
+            send_raw(&self.stream, &output, false)?;
         }
         Ok(())
+    }
+
+    /// Sends what the socket takes of `out` now, without waiting, and stops once it has taken `limit` bytes or a little
+    /// more. Under a secure layer a piece is protected once the one before it has gone, so that a large response isn't
+    /// doubled in memory, however slowly the client takes it.
+    pub(crate) fn push(&mut self, out: &mut Outgoing, limit: usize) -> io::Result<Pushed> {
+        let mut moved = 0;
+        loop {
+            let is_sealed = out.sealed_at < out.sealed.len();
+            if !is_sealed && out.at >= out.data.len() {
+                return Ok(Pushed { is_done: true, moved });
+            }
+            if moved >= limit {
+                return Ok(Pushed { is_done: false, moved });
+            }
+            if !is_sealed {
+                if let Some(secure) = self.secure.as_mut() {
+                    let end = out.at.saturating_add(PIECE).min(out.data.len());
+                    if let Some(piece) = out.data.get(out.at..end) {
+                        secure.write(piece)?;
+                    }
+                    out.at = end;
+                    out.sealed = secure.take_output();
+                    out.sealed_at = 0;
+                    continue;
+                }
+            }
+            let rest = if is_sealed {
+                out.sealed.get(out.sealed_at..)
+            } else {
+                out.data.get(out.at..out.at.saturating_add(limit).min(out.data.len()))
+            };
+            let Some(taken) = write_once(&self.stream, rest.unwrap_or_default())? else {
+                return Ok(Pushed { is_done: false, moved });
+            };
+            moved += taken;
+            if is_sealed {
+                out.sealed_at += taken;
+            } else {
+                out.at += taken;
+            }
+        }
     }
 
     /// Sends bytes that are already on the wire's terms, such as what `pending` gave.
@@ -178,6 +244,11 @@ impl Link {
         }
     }
 
+    /// Closes the connection in the middle of a response, without the layer's end, which would say that it is whole.
+    pub(crate) fn cut(&mut self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+
     /// Closes the connection: the layer's end goes first if the socket takes it at once, then both sides are shut.
     pub(crate) fn close(&mut self) {
         let last = self.closing_bytes();
@@ -185,6 +256,20 @@ impl Link {
             let _ = send_raw(&self.stream, &last, false);
         }
         let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+/// Writes once to a socket that doesn't block, and gives how much it took; `None` if it takes nothing now.
+fn write_once(stream: &TcpStream, bytes: &[u8]) -> io::Result<Option<usize>> {
+    let mut writer = stream;
+    loop {
+        match writer.write(bytes) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "the client took no bytes")),
+            Ok(count) => return Ok(Some(count)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error) => return Err(error),
+        }
     }
 }
 

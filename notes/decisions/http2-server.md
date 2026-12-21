@@ -43,7 +43,7 @@ The client's work found the same difficulty without `Arc<dyn T>`; as there, the 
 **Nothing waits on the socket.**
 Bytes that the socket doesn't take wait in the connection, which is armed for writing (`EPOLLOUT`) until they have gone; past 256 KiB of them it stops reading, so a client that doesn't read can't make the server answer more.
 A connection whose bytes haven't moved in `write_timeout` is closed.
-Over HTTP/1.1 a worker writes a large response in blocking mode within `write_timeout`; over HTTP/2 that would hold the lock that every stream of the connection needs, so one client that stopped reading could hold as many workers as it had streams.
+Finishing a write in blocking mode, as HTTP/1.1 did until #101, would over HTTP/2 hold the lock that every stream of the connection needs, so one client that stopped reading could hold as many workers as it had streams.
 
 **The same `Request` and `Response`.**
 `:method`, `:path` and `:authority` make the request that a handler gets over HTTP/1.1: `:authority` becomes `host` when the request has none, and a `host` that differs from it is refused (8.3.1); the `cookie` fields that HTTP/2 may split are joined with `; ` (8.2.3); and the fields come in the order they came, in lower case, which `Headers` reads in any case.

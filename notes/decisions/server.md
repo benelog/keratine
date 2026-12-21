@@ -9,7 +9,7 @@ Worker threads wait on every connection at once with `epoll`, and a poller threa
 A connection that waits for bytes, whether it is new, kept alive between requests, or halfway through a head or a body, is parked in a table and holds no thread.
 Its socket is in an `epoll` set that reports it once and then not until it is armed again (`EPOLLONESHOT`), and the workers wait on that set; since #59 there is a set and a table for each shard, and each worker waits on its own shard's ("Shards of workers, and how many (#59)" below).
 The worker that gets the event reads what has come, and `wire.rt` and `head.rt` take what they can from the bytes, as before.
-If that makes a whole request, the same worker runs the app and writes the response; either way it then closes the connection or parks it again, arming its event itself.
+If that makes a whole request, the same worker runs the app and writes the response, or as much of it as the socket takes; either way it then closes the connection or parks it again, arming its event itself.
 So `workers` bounds requests being read, handled and answered, not connections, and `notes/load.md` measured a server with four workers answering `/health` in a fraction of a millisecond while a thousand clients held connections open without sending.
 
 The first server gave each worker a connection to serve in turn, which was the simplest model with no readiness I/O.
@@ -26,8 +26,13 @@ How the pieces fit:
 - **Sockets don't block, and what can't wait doesn't.**
   The poller writes only a 408, and that and the other refusals (a 400, a 413, `100 Continue`) go in one write or not at all.
   A client that hasn't read its earlier responses can fill its socket's buffer, and then a `100 Continue` that doesn't fit closes the connection instead of waiting.
-- **A worker writes in blocking mode only when it has to.**
-  A response that fits in the socket's buffer goes in one write; a larger one turns blocking on for the rest, within `write_timeout`, and off again.
+- **A response that the socket doesn't take whole is parked with its connection (#101).**
+  A response that fits in the socket's buffer goes in one write, as before; what is left of a larger one waits in the connection (`Phase::Answer`), whose event is armed for writing alone, and a worker sends more each time the socket has room.
+  A worker sends at most a MiB of it a turn, so that clients that read as fast as it writes don't keep the workers either.
+  Nothing is read from the connection until the response has gone, so requests sent ahead wait for it, and are then served from the bytes already read.
+  `write_timeout` bounds the wait for the client to take any of it, and starts again when it has, so a slow download goes on for as long as its client reads.
+  Linux reports room only once about a third of the socket's buffer is free, so a slow client can be reading and bring no event within `write_timeout`; the poller therefore tries a write when the time is up, and cuts the connection only if the socket takes nothing.
+  A response cut that way has no close_notify over TLS, so its client can't take it for a whole one.
 - **A worker serves requests that a client sent ahead.**
   After a response, the bytes already read may hold the next request whole, and the worker serves it without parking, since `epoll` reports only bytes that are still in the socket.
 - **A token can't reach the wrong connection.**
@@ -57,8 +62,10 @@ Options weighed:
 - **A thread per connection.**
   Rejected: a thousand stalled clients would be a thousand threads, each with its stack, and a flood would make more.
 - **Writing responses from the event loop too, so that a worker never holds a connection.**
-  Rejected for now: a response would have to be written in pieces as the socket takes them, for a gain only against clients that don't read, which `write_timeout` already bounds.
-  A worker that holds a connection while writing is the one remaining way a slow client holds a thread.
+  Rejected at first, for a gain only against clients that don't read, which `write_timeout` was thought to bound; it bounded each write and not the response, so two clients that read 32 MiB at 600 KB/s held both workers of a server and `/health` went unanswered (#101).
+  The workers do it now, as above, and not the poller, for the reason that they read.
+- **A deadline for the whole response, with the worker still blocked (#101).**
+  Rejected: it would cut a large file on its way to a slow but honest client, and as many slow clients as workers would still stop the server until it ran out.
 - **An `async` runtime.**
   Rejected: Rattle has none, and handlers that are plain functions are simpler to write and to prove.
 

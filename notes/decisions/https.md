@@ -21,12 +21,12 @@ How it fits the server ("The server" in `decisions/server.md`):
 
 - **The handshake runs on a parked connection.**
   A connection accepted by a TLS listener gets its layer from `Secure::open` and is parked like any other; the worker that gets its event reads what came, feeds it to the layer, and sends what the layer answers, such as the server's flight.
-  The flight is a few kilobytes into a new socket's empty buffer, so it goes at once; one that doesn't is finished within `write_timeout`, as a response is.
+  The flight is a few kilobytes into a new socket's empty buffer, so it goes at once; one that doesn't is finished in blocking mode, each write within `write_timeout`.
 - **The handshake counts against `head_timeout`.**
   A client that stalls in it is closed when that runs out, without a word, as an idle connection is, and holds no worker meanwhile; the first request gets `head_timeout` again from the handshake's end.
   A deadline of its own was weighed and left out: a handshake is one round trip, and one more setting would bound nothing that `head_timeout` doesn't.
 - **What is decrypted goes into the same `Inbox`.**
-  The proved framing and head parser (`wire.rt`, `head.rt`) read the same bytes as in cleartext, and a response goes out as records, sealed 64 KiB at a time so that a large body isn't doubled in memory, within `write_timeout` as before.
+  The proved framing and head parser (`wire.rt`, `head.rt`) read the same bytes as in cleartext, and a response goes out as records, sealed 64 KiB at a time so that a large body isn't doubled in memory; a piece is sealed once the socket has taken the one before, and the rest waits unsealed with the parked connection (#101).
   `100 Continue` and the refusals go through the layer too, in one write or not at all.
 - **Closing sends close_notify where it can without waiting.**
   A connection closed after `Connection: close`, a refusal, an idle timeout or the client's own close_notify sends close_notify in one write if the socket takes it; a client that cuts the connection without one is closed as a cleartext one is.

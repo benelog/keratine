@@ -996,6 +996,126 @@ fn a_shard_whose_workers_are_all_held_is_helped_by_the_others() {
     server.stop();
 }
 
+/// The body of `/large`: more than the socket's buffers on both sides hold, so a client that reads none of it stops it.
+fn large_body() -> Vec<u8> {
+    (0..32 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect()
+}
+
+/// `hello_app` with `/large`, on `config`.
+fn large_app(config: ServerConfig) -> Server {
+    let mut app = hello_app();
+    app.get("/large", |_: &Request| Ok(Response::bytes("application/octet-stream", large_body())));
+    app.config(config);
+    app.start_at("127.0.0.1:0").unwrap()
+}
+
+/// Connects, asks for `/large` with `after` sent behind it, and reads only the answer's first byte.
+fn begin_large(port: u16, after: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.write_all(format!("GET /large HTTP/1.1\r\nHost: x\r\n\r\n{}", after).as_bytes()).unwrap();
+    let mut first = [0u8; 1];
+    stream.read_exact(&mut first).unwrap();
+    assert_eq!(first[0], b'H');
+    stream
+}
+
+/// Reads a connection to its end and gives the first response's body and what came after it.
+fn large_and_rest(stream: &mut TcpStream) -> (Vec<u8>, String) {
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).unwrap();
+    let head = out.windows(4).position(|window| window == b"\r\n\r\n").unwrap() + 4;
+    let mut body = out.split_off(head);
+    let rest = body.split_off(body.len().min(32 * 1024 * 1024));
+    (body, String::from_utf8_lossy(&rest).to_string())
+}
+
+#[test]
+fn clients_that_read_a_large_response_slowly_hold_no_worker() {
+    let server = large_app(ServerConfig { workers: 2, ..ServerConfig::default() });
+    let port = server.port();
+    // More slow readers than workers, each with a request sent ahead (#101).
+    let ahead = "GET /hello/next HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let mut slow: Vec<TcpStream> = (0..3).map(|_| begin_large(port, ahead)).collect();
+    std::thread::sleep(Duration::from_millis(100));
+    for index in 0..5 {
+        let started = Instant::now();
+        let mut other = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        other.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        other.write_all(format!("GET /hello/{} HTTP/1.1\r\nHost: x\r\n\r\n", index).as_bytes()).unwrap();
+        let reply = read_response(&mut other);
+        assert!(reply.ends_with(&format!("Hello, {}", index)), "after {:?}: {}", started.elapsed(), reply);
+        assert!(started.elapsed() < Duration::from_secs(1), "took {:?}", started.elapsed());
+        // The slow ones go on meanwhile, a piece at a time.
+        for stream in &mut slow {
+            let mut piece = vec![0u8; 100_000];
+            stream.read_exact(&mut piece).unwrap();
+        }
+    }
+    // Each gets every byte in the end, and only then the answer to the request behind it.
+    let whole = large_body();
+    for stream in &mut slow {
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).unwrap();
+        let end = out.windows(9).rposition(|window| window == b"HTTP/1.1 ").unwrap();
+        assert!(out.ends_with(b"Hello, next"));
+        assert!(whole.ends_with(&out[..end]) && end > 30 * 1024 * 1024, "{} bytes", end);
+    }
+    server.stop();
+}
+
+#[test]
+fn a_response_is_cut_once_its_client_takes_nothing_and_not_while_it_reads() {
+    let write_timeout = Duration::from_millis(400);
+    let server = large_app(ServerConfig { workers: 2, write_timeout, ..ServerConfig::default() });
+    let port = server.port();
+    let shared = server.shared();
+    // One reads nothing more, and one 256 KiB each 20 ms, which takes several times write_timeout for all of it.
+    let mut stopped = begin_large(port, "");
+    let stopped_at = Instant::now();
+    let mut steady = begin_large(port, "GET /hello/next HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    let started = Instant::now();
+    let mut out = vec![b'H'];
+    let mut piece = vec![0u8; 256 * 1024];
+    let mut cut_after = None;
+    loop {
+        let count = steady.read(&mut piece).unwrap();
+        if count == 0 {
+            break;
+        }
+        out.extend_from_slice(&piece[..count]);
+        if cut_after.is_none() && shared.connections() == 1 {
+            cut_after = Some(stopped_at.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(started.elapsed() > write_timeout * 3, "took {:?}", started.elapsed());
+    assert!(out.ends_with(b"Hello, next") && out.len() > 32 * 1024 * 1024, "{} bytes", out.len());
+    // The one that read nothing was let go meanwhile, with its response short.
+    let cut_after = cut_after.expect("the client that stopped reading wasn't cut");
+    assert!(cut_after >= write_timeout / 2 && cut_after < Duration::from_secs(2), "after {:?}", cut_after);
+    let mut short = Vec::new();
+    let _ = stopped.read_to_end(&mut short);
+    assert!(short.len() < 32 * 1024 * 1024, "{} bytes", short.len());
+    server.stop();
+}
+
+#[test]
+fn stop_lets_a_parked_response_finish() {
+    let server = large_app(ServerConfig { workers: 2, stop_timeout: Duration::from_secs(5), ..ServerConfig::default() });
+    let mut slow = begin_large(server.port(), "");
+    std::thread::sleep(Duration::from_millis(100));
+    let reading = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        large_and_rest(&mut slow)
+    });
+    let stopped = server.stop();
+    let (body, rest) = reading.join().unwrap();
+    assert!(body == large_body() && rest.is_empty(), "{} bytes, then {}", body.len(), rest);
+    assert_eq!(stopped.cut, 0);
+    assert!(stopped.took >= Duration::from_millis(400) && stopped.took < Duration::from_secs(4), "took {:?}", stopped.took);
+}
+
 #[test]
 fn every_shard_times_out_and_stops_its_connections() {
     // Sixteen workers wait in up to four shards, and eight connections go to them in turn (#59).

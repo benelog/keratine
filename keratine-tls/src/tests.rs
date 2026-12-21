@@ -190,6 +190,50 @@ fn h2_is_offered_by_alpn_with_no_setting() {
 }
 
 #[test]
+fn clients_that_read_a_large_response_slowly_hold_no_worker() {
+    // More than the socket's buffers on both sides hold, over HTTP/1.1, as many times as there are workers (#101).
+    let size = 32 * 1024 * 1024u32;
+    let mut app = App::new();
+    app.get("/health", |_: &Request| Ok(Response::text("ok")));
+    app.get("/large", move |_: &Request| {
+        Ok(Response::bytes("application/octet-stream", (0..size).map(|i| (i % 251) as u8).collect::<Vec<u8>>()))
+    });
+    app.config(ServerConfig { workers: 2, ..ServerConfig::default() });
+    let server = app.serve(vec![Listen::tls("127.0.0.1:0", tls())]).unwrap();
+    let port = server.port();
+    let mut slow: Vec<_> = (0..2)
+        .map(|_| {
+            let mut tls = connect(port);
+            tls.write_all(b"GET /large HTTP/1.1\r\nHost: localhost\r\n\r\nGET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+            let mut first = [0u8; 1];
+            tls.read_exact(&mut first).unwrap();
+            tls
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(100));
+    for _ in 0..3 {
+        let started = Instant::now();
+        let mut other = connect(port);
+        other.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut answer = Vec::new();
+        other.read_to_end(&mut answer).unwrap();
+        assert!(answer.starts_with(b"HTTP/1.1 200 OK\r\n") && answer.ends_with(b"ok"));
+        assert!(started.elapsed() < Duration::from_secs(1), "took {:?}", started.elapsed());
+    }
+    // Every record of a response that waited opens in its order, and the next request's answer follows it.
+    for tls in &mut slow {
+        let mut out = Vec::new();
+        tls.read_to_end(&mut out).unwrap();
+        let start = out.windows(4).position(|window| window == b"\r\n\r\n").unwrap() + 4;
+        let body = &out[start..start + size as usize];
+        assert!(body.iter().enumerate().all(|(i, &byte)| byte == (i % 251) as u8));
+        let next = &out[start + size as usize..];
+        assert!(next.starts_with(b"HTTP/1.1 200 OK\r\n") && next.ends_with(b"ok"));
+    }
+    server.stop();
+}
+
+#[test]
 fn a_client_that_offers_only_http1_gets_it() {
     let server = server(ServerConfig { workers: 2, ..ServerConfig::default() });
     let tls = connect_offering(tls_port(&server), &[&b"http/1.1"[..]]);

@@ -290,7 +290,7 @@ server.join();                            // waits for it; server.stop() ends it
 | `max_body_bytes` | 10 MiB | The body; 413 beyond |
 | `head_timeout` | 10 s | The whole head; 408 when it runs out |
 | `body_timeout` | 60 s | The whole body; 408 |
-| `write_timeout` | 30 s | A write of the response waiting for the client |
+| `write_timeout` | 30 s | How long a response waits with its client taking none of it, before the connection is cut; it starts again each time the client takes some, so a slow download goes on. A response that waits holds no worker, but stays in memory until its client has read it |
 | `idle_timeout` | 10 s | A kept-alive connection waiting for its next request |
 | `http2` | `false` | Also serve HTTP/2 with prior knowledge on a cleartext port (a client that opens with the preface), as a proxy or a gRPC client without TLS speaks. A TLS port offers HTTP/2 by ALPN whatever this says |
 | `max_concurrent_streams` | 100 | Streams open at once on one HTTP/2 connection, counting those being handled. Of these, one connection's handlers take at most `workers_per_connection` workers at once, and connections with requests waiting take turns for the workers, one request a turn |

@@ -1255,3 +1255,28 @@ A Python client sent one `POST` with a chunked body, which the server reads whol
 Both grow with the bytes, since the inbox holds at most the 64 KiB of a turn's reads when small chunks fill it; what is gone is the copy of what follows, up to 64 KiB for each chunk, about 35 times the rest of the work.
 A MiB of such chunks from one connection now costs about 8 ms of a processor, where it cost 250.
 In one inbox that holds a MiB of them at once, as a caller of `keratine::wire` could have, 175,000 chunks took 8 seconds before.
+
+## Slow readers over HTTP/1.1 (#101)
+
+Measured on 22 December 2026 on the same 8-core machine, with `example-todo` at `--config=release`, before #117 and #101 and after both.
+
+**`/health` while two clients read slowly.**
+The server had `--workers 2` and four todos whose titles are 8 MB each, so that `/api/todos` answers 32 MB; two `curl --limit-rate 600K` asked for it, and 2 seconds later three `curl -m 5` asked for `/health`, one after another.
+
+| | Before | After |
+|---|---|---|
+| Cleartext | none in 5 s, then 5.0 s, once the slow clients had been stopped, then 0.7 ms | 0.5, 0.7, 0.7 ms |
+| TLS | none in 5 s, twice, then 20 ms, once they had been stopped | 15, 10, 15 ms |
+
+The slow clients got 7.4 MB each in 12 seconds in every run, and a client that read at full speed got the same bytes, by SHA-256, before and after, over both.
+
+**The rate of `/health`.**
+`keratine-core/bench:load` with 50 kept-alive connections over HTTP/1.1, nine rounds of 4 or 5 seconds in which the two builds took turns, four with the old one first and five that alternated which went first.
+The machine was very busy, with three other sessions building and a load average of 19 to 60, so the rounds spread by a third.
+
+| | Before | After |
+|---|---|---|
+| Requests per second, mean of nine | 156,000 (127,000 to 177,000) | 162,000 (130,000 to 184,000) |
+| Processor time a request, mean of five | 43.4 µs (40.3 to 45.9) | 44.3 µs (37.7 to 50.2) |
+
+The difference is within the noise, which would hide one of a few percent.
