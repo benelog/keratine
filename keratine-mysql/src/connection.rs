@@ -571,7 +571,6 @@ fn status_of(reply: &Reply) -> u16 {
     }
 }
 
-/// An authentication exchange, after the handshake response: switches of plugin, and the steps of caching_sha2.
 /// Sends SSLRequest, the first 32 bytes of the handshake response with CLIENT_SSL, and runs TLS on the socket.
 fn start_tls(channel: &mut Channel, options: &MySqlOptions, capabilities: u32) -> Result<(), DbError> {
     let mut request = Vec::with_capacity(32);
@@ -593,9 +592,15 @@ fn start_tls(channel: &mut Channel, options: &MySqlOptions, capabilities: u32) -
     channel.start_tls(&config)
 }
 
-fn authenticate(channel: &mut Channel, options: &MySqlOptions, first_plugin: String, first_scramble: Vec<u8>, is_tls: bool) -> Result<(), DbError> {
+/// An authentication exchange, after the handshake response: switches of plugin, and the steps of caching_sha2.
+///
+/// The server's RSA key is taken only as the one answer to a request for it, which only `allow_public_key_retrieval`
+/// sends. One that comes unasked is refused before anything made from the password is written, since whoever sent it
+/// could read what is encrypted to it.
+pub(crate) fn authenticate(channel: &mut Channel, options: &MySqlOptions, first_plugin: String, first_scramble: Vec<u8>, is_tls: bool) -> Result<(), DbError> {
     let mut plugin = first_plugin;
     let mut scramble = first_scramble;
+    let mut asked_for_key = false;
     loop {
         let packet = channel.read_packet()?;
         match packet.first() {
@@ -603,6 +608,7 @@ fn authenticate(channel: &mut Channel, options: &MySqlOptions, first_plugin: Str
             Some(&0xff) => return Err(parse_err(&packet)),
             Some(&0xfe) => {
                 let (name, data) = replies::parse_auth_switch(&packet)?;
+                asked_for_key = false;
                 plugin = String::from_utf8_lossy(&name).to_string();
                 scramble = data;
                 let answer = auth::scramble_for(&plugin, &options.password, &scramble)?;
@@ -624,6 +630,7 @@ fn authenticate(channel: &mut Channel, options: &MySqlOptions, first_plugin: Str
                         channel.write_packet(&auth::encrypted_password(&options.password, &scramble, pem)?)?;
                     } else if options.allow_public_key_retrieval {
                         channel.write_packet(&[2])?;
+                        asked_for_key = true;
                     } else {
                         return Err(DbError::connection(
                             "the server wants caching_sha2_password's full authentication, which without TLS needs its RSA key: \
@@ -632,6 +639,10 @@ fn authenticate(channel: &mut Channel, options: &MySqlOptions, first_plugin: Str
                     }
                     continue;
                 }
+                if !asked_for_key {
+                    return Err(broken("the MySQL server sent an RSA key that the driver didn't ask for, so the password was not encrypted to it"));
+                }
+                asked_for_key = false;
                 let pem = String::from_utf8_lossy(data).to_string();
                 channel.write_packet(&auth::encrypted_password(&options.password, &scramble, &pem)?)?;
             }

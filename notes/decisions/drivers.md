@@ -121,6 +121,8 @@ Both remedies that #90 named were measured at O3 against #72's build, and neithe
 - `caching_sha2_password`'s full authentication needs TLS or the server's RSA key.
   Over TLS the password goes as it is, NUL-terminated, inside the encrypted connection, as MySQL's own client sends it.
   Without TLS, the key comes from `server_public_key`, or from the server when `allow_public_key_retrieval` is set, which trusts the network, as Connector/J's option of the same name does.
+  The driver takes a key only as the one answer to its own request for it, which only that option sends (#97).
+  Until then it encrypted the password to any key that came, so a server that sent its own unasked got the password with the option off, with `server_public_key` set, and even inside TLS; now that is a connection error, before anything made from the password is written, and a switch of plugins ends an open request.
 - TLS is off by default, as it was before it existed, and `tls=preferred` or `tls=required` turns it on.
   MySQL's default is preferred, but its generated certificates name no host, so a default that checks certificates would break every container, and one that doesn't would protect nothing.
   Both modes check the chain, against `tls_ca` or the system's bundle, and the host name unless `tls_verify_host=false`; there is no mode that encrypts without checking, as MySQL's `REQUIRED` does, since anyone on the path could then read the password.

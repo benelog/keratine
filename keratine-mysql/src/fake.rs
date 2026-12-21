@@ -4,6 +4,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crate::fields::{put_lenenc, put_lenenc_bytes};
 use crate::frame::{self, Inbox};
@@ -49,6 +50,21 @@ impl Peer {
         let bytes = frame::frame(payload, &mut self.sequence);
         self.stream.write_all(&bytes).unwrap();
     }
+
+    fn play(&mut self, steps: Vec<Step>) -> Vec<Vec<u8>> {
+        let mut read = Vec::new();
+        for step in steps {
+            match step {
+                Step::Send(payload) => self.send(&payload),
+                Step::Read => read.extend(self.read()),
+            }
+        }
+        let _ = self.stream.set_read_timeout(Some(Duration::from_millis(500)));
+        while let Some(packet) = self.read() {
+            read.push(packet);
+        }
+        read
+    }
 }
 
 fn column(name: &str, kind: u8) -> Vec<u8> {
@@ -65,30 +81,62 @@ fn column(name: &str, kind: u8) -> Vec<u8> {
     out
 }
 
-const OK: [u8; 7] = [0x00, 0, 0, 0x02, 0x00, 0, 0];
+pub(crate) const OK: [u8; 7] = [0x00, 0, 0, 0x02, 0x00, 0, 0];
+
+/// The greeting, whose scramble is `abcdefghijklmnopqrst`, of a server that offers `plugin`.
+fn greeting(plugin: &str) -> Vec<u8> {
+    // protocol 41, secure connection, plugin auth and its length-encoded data, transactions, multi-results and
+    // deprecated EOF, which is what the driver asks for.
+    let capabilities: u32 = 0x1 | 0x4 | 0x200 | 0x2000 | 0x8000 | 0x2_0000 | 0x4_0000 | 0x8_0000 | 0x20_0000 | 0x100_0000;
+    let mut greeting = vec![10u8];
+    greeting.extend_from_slice(b"8.4.0-fake\0");
+    greeting.extend_from_slice(&7u32.to_le_bytes());
+    greeting.extend_from_slice(b"abcdefgh");
+    greeting.push(0);
+    greeting.extend_from_slice(&(capabilities as u16).to_le_bytes());
+    greeting.push(45);
+    greeting.extend_from_slice(&2u16.to_le_bytes());
+    greeting.extend_from_slice(&((capabilities >> 16) as u16).to_le_bytes());
+    greeting.push(21);
+    greeting.extend_from_slice(&[0u8; 10]);
+    greeting.extend_from_slice(b"ijklmnopqrst\0");
+    greeting.extend_from_slice(plugin.as_bytes());
+    greeting.push(0);
+    greeting
+}
+
+/// A step of a login that `log_in` plays: a packet that the server sends, or one that it waits for.
+pub(crate) enum Step {
+    Send(Vec<u8>),
+    Read,
+}
+
+/// Greets one client with caching_sha2_password, reads its handshake response and plays `steps`; returns every packet
+/// that the client sent after that response, up to the end of the connection or half a second of silence.
+pub(crate) fn log_in(listener: TcpListener, steps: Vec<Step>) -> JoinHandle<Vec<Vec<u8>>> {
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut peer = Peer { stream, inbox: Inbox::new(), sequence: 0 };
+        peer.send(&greeting("caching_sha2_password"));
+        peer.read().unwrap();
+        peer.play(steps)
+    })
+}
+
+/// `log_in` from after the handshake response, for a test that calls the driver's `authenticate` itself.
+pub(crate) fn play(listener: TcpListener, steps: Vec<Step>) -> JoinHandle<Vec<Vec<u8>>> {
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        Peer { stream, inbox: Inbox::new(), sequence: 0 }.play(steps)
+    })
+}
 
 /// Serves one connection on `listener`, and says what it saw when the client quits.
 pub(crate) fn serve(listener: TcpListener, script: Script) -> JoinHandle<Seen> {
     std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         let mut peer = Peer { stream, inbox: Inbox::new(), sequence: 0 };
-        // protocol 41, secure connection, plugin auth and its length-encoded data, transactions, multi-results and
-        // deprecated EOF, which is what the driver asks for.
-        let capabilities: u32 = 0x1 | 0x4 | 0x200 | 0x2000 | 0x8000 | 0x2_0000 | 0x4_0000 | 0x8_0000 | 0x20_0000 | 0x100_0000;
-        let mut greeting = vec![10u8];
-        greeting.extend_from_slice(b"8.4.0-fake\0");
-        greeting.extend_from_slice(&7u32.to_le_bytes());
-        greeting.extend_from_slice(b"abcdefgh");
-        greeting.push(0);
-        greeting.extend_from_slice(&(capabilities as u16).to_le_bytes());
-        greeting.push(45);
-        greeting.extend_from_slice(&2u16.to_le_bytes());
-        greeting.extend_from_slice(&((capabilities >> 16) as u16).to_le_bytes());
-        greeting.push(21);
-        greeting.extend_from_slice(&[0u8; 10]);
-        greeting.extend_from_slice(b"ijklmnopqrst\0");
-        greeting.extend_from_slice(b"mysql_native_password\0");
-        peer.send(&greeting);
+        peer.send(&greeting("mysql_native_password"));
         peer.read().unwrap(); // the handshake response
         peer.send(&OK);
 

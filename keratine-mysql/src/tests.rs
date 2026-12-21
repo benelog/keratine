@@ -1,15 +1,17 @@
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
 
-use keratine_db::{Connection, Value};
+use keratine_db::{Connection, DbError, ErrorKind, Value};
 
 use crate::auth::{caching_sha2_password, native_password};
-use crate::connection::{binary_values, text_values};
+use crate::connection::{authenticate, binary_values, text_values};
 use crate::fields::{put_lenenc, put_lenenc_bytes, Malformed, Reader};
 use crate::frame::{self, Inbox, OutOfOrder};
 use crate::protocol::{parse_err, BINARY_CHARSET, TYPE_DATETIME, TYPE_LONGLONG, TYPE_NEWDECIMAL, TYPE_TIME, TYPE_TINY, TYPE_VAR_STRING, UNSIGNED_FLAG};
 use crate::replies::{parse_column, Column};
 use crate::rows::{binary_row, text_row};
-use crate::fake::{self, Script};
+use crate::fake::{self, Script, Step};
+use crate::packet::Channel;
 use crate::{MySqlOptions, TlsMode};
 
 fn hex(bytes: &[u8]) -> String {
@@ -375,4 +377,96 @@ fn rewritten_batches_fit_the_packet_and_the_parameters() {
     let wide = row_insert("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").unwrap();
     let many: Vec<Vec<Value>> = (0..10_000).map(|_| vec![Value::Null; 10]).collect();
     assert_eq!(wide.chunk_end(&many, 0, 1 << 30), MAX_PARAMETERS / 10);
+}
+
+/// An RSA key of 2048 bits, made for these tests with `openssl genrsa 2048 | openssl rsa -pubout`.
+const SERVER_KEY: &str = "-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA7b62idAi+xaX9kPCji70
+ZKHWQAhD5UnQDWinHTzVyKZxQBynC7B0RG2PyP67AbH/d/5K7/vh2JrINRJ0kNLI
+TwVYlm8fV7lfBlFbY++gpVzZ0l7a8faKU6gEXCdCiWMJVd8EkipZgtDtTbKqFupX
+HuScaAMFLCHN+XME0GexEcaAh35sKzung+uWflSm1QAKgspSKiC4gM5ft18Er9g1
+OvH+yCEq5qvqPVioLyKXwBFiHIEBLe2rdgHNtJd8rWbMI4bX7N2VgSNZmT1ZDzbk
+XAgfPlJghTrEZKmFF+e9WKSn1l0UAaeIdw66bWmdt/Ky39yNedTF7wLmO/quVLlT
+YQIDAQAB
+-----END PUBLIC KEY-----
+";
+
+/// The packet that hands over the server's RSA key.
+fn key_packet() -> Step {
+    Step::Send([&[1u8][..], SERVER_KEY.as_bytes()].concat())
+}
+
+/// Logs in to a server that plays `steps`: how it went, and what the client sent after its handshake response.
+fn login(options: impl FnOnce(MySqlOptions) -> MySqlOptions, steps: Vec<Step>) -> (Result<(), DbError>, Vec<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = fake::log_in(listener, steps);
+    let base = MySqlOptions::new("127.0.0.1", port, "app", "secret").statement_cache(0).connect_timeout(Duration::from_secs(5));
+    let opened = options(base).open().map(|_| ());
+    (opened, server.join().unwrap())
+}
+
+#[test]
+fn a_key_that_was_asked_for_encrypts_the_password() {
+    let steps = vec![Step::Send(vec![1, 4]), Step::Read, key_packet(), Step::Read, Step::Send(fake::OK.to_vec())];
+    let (opened, sent) = login(|options| options.allow_public_key_retrieval(true), steps);
+    opened.unwrap();
+    // The request for the key, and the password encrypted to it.
+    assert_eq!(sent[0], vec![2]);
+    assert_eq!(sent[1].len(), 256);
+    assert_eq!(sent.len(), 2);
+}
+
+#[test]
+fn a_key_that_was_not_asked_for_is_refused_before_the_password() {
+    // Whether or not the option would have let the driver ask.
+    for allowed in [false, true] {
+        let (opened, sent) = login(|options| options.allow_public_key_retrieval(allowed), vec![key_packet()]);
+        assert!(sent.is_empty(), "{} packets, the first of {} bytes", sent.len(), sent[0].len());
+        let refused = opened.unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Connection);
+        assert!(refused.message().contains("didn't ask for"), "{}", refused.message());
+    }
+    // With a configured key, whether before the driver used it or after.
+    let (opened, sent) = login(|options| options.server_public_key(SERVER_KEY), vec![key_packet()]);
+    assert!(opened.is_err() && sent.is_empty());
+    let (opened, sent) = login(|options| options.server_public_key(SERVER_KEY), vec![Step::Send(vec![1, 4]), Step::Read, key_packet()]);
+    assert!(opened.is_err());
+    assert_eq!(sent.len(), 1);
+    // One request takes one key.
+    let twice = vec![Step::Send(vec![1, 4]), Step::Read, key_packet(), Step::Read, key_packet()];
+    let (opened, sent) = login(|options| options.allow_public_key_retrieval(true), twice);
+    assert!(opened.is_err());
+    assert_eq!(sent.iter().map(|packet: &Vec<u8>| packet.len()).collect::<Vec<usize>>(), vec![1, 256]);
+    // A switch of plugins, which starts the exchange again, ends the request.
+    let switch = [&[0xfeu8][..], b"caching_sha2_password\0ABCDEFGHIJKLMNOPQRST\0"].concat();
+    let switched = vec![Step::Send(vec![1, 4]), Step::Read, Step::Send(switch), Step::Read, key_packet()];
+    let (opened, sent) = login(|options| options.allow_public_key_retrieval(true), switched);
+    assert!(opened.is_err());
+    assert_eq!(sent.iter().map(|packet: &Vec<u8>| packet.len()).collect::<Vec<usize>>(), vec![1, 32]);
+}
+
+#[test]
+fn over_tls_the_password_goes_as_it_is_and_no_key_is_taken() {
+    // The exchange after a TLS handshake, on a plain socket: `is_tls` is what `authenticate` goes by.
+    let run = |steps: Vec<Step>| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = fake::play(listener, steps);
+        let options = MySqlOptions::new("127.0.0.1", port, "app", "secret").allow_public_key_retrieval(true);
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut channel = Channel::new(stream).unwrap();
+        let outcome = authenticate(&mut channel, &options, "caching_sha2_password".to_string(), b"abcdefghijklmnopqrst".to_vec(), true);
+        drop(channel);
+        (outcome, server.join().unwrap())
+    };
+    let (outcome, sent) = run(vec![Step::Send(vec![1, 4]), Step::Read, Step::Send(fake::OK.to_vec())]);
+    outcome.unwrap();
+    assert_eq!(sent, vec![b"secret\0".to_vec()]);
+    let (outcome, sent) = run(vec![key_packet()]);
+    assert!(outcome.is_err() && sent.is_empty());
+    let (outcome, sent) = run(vec![Step::Send(vec![1, 4]), Step::Read, key_packet()]);
+    assert!(outcome.is_err());
+    assert_eq!(sent.len(), 1);
 }

@@ -34,6 +34,7 @@ After the trust anchors moved from `kera-x509` into `kera-tls` (#32), the same r
 After webpki was taken again at 0.104.0-alpha.9, which checks KeyUsage (#34), the runs over TLS against MySQL 8.4.11 gave the same results on 20 December 2026: the full path and the fast path with the container's CA and `tls=preferred` passed over TLS 1.3, the host checked and the system bundle were refused as `CertNotValidForName` and `UnknownIssuer`, and the wrong password with code 1045; the container's CA and server certificate carry no KeyUsage, so the new checks pass them by.
 After `kera-tls` came to keep a stream usable on `WouldBlock` (#45), every run of the table below over TLS against MySQL 8.4.11 gave the same results on 20 December 2026, with `require_secure_transport=ON` as well, and the plain runs passed against MySQL 8.4.11 and MariaDB 11.
 The deadlock check failed in 3 of 10 runs with `tls=preferred`, as `both transactions of the deadlock passed`, where 6 runs on the commit before passed; the check races, since nothing makes the second thread wait until the first holds its row, so it can take both rows in turn before the first starts.
+After the driver came to refuse an RSA key that it hadn't asked for (#97), every run of the two tables below but those with `require_secure_transport=ON` gave the same results against MySQL 8.4.11 on 22 December 2026, and MariaDB 11.8.10 passed; the wrong password needs `allow_public_key_retrieval=true` to reach the server's 1045, since a password that misses the server's cache takes the full path.
 
 ### MySQL 8.4, `caching_sha2_password`
 
@@ -51,7 +52,7 @@ URL=mysql://kera:kerapw@127.0.0.1:3307/keratine
 | Full authentication, wrong key | `flush; live_check $URL other-key.pem` | refused, code 1045 |
 | Full authentication, no key | `flush; live_check $URL` | refused, naming both options |
 | Fast path, password cached | `live_check $URL` right after a run that passed | passes |
-| Wrong password | `live_check mysql://kera:wrong@127.0.0.1:3307/keratine` | refused, code 1045 |
+| Wrong password | `live_check "mysql://kera:wrong@127.0.0.1:3307/keratine?allow_public_key_retrieval=true"` | refused, code 1045 |
 
 `FLUSH PRIVILEGES` empties the server's cache of passwords, so the next login takes the full path.
 
