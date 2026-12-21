@@ -16,9 +16,18 @@
 //! With `embedded_files(..., gzip = True)`, the build keeps a gzip copy of each file that shrinks, and a client whose
 //! `Accept-Encoding` takes gzip gets the copy as it is, with `Content-Encoding: gzip` and the copy's own strong
 //! `ETag`; nothing is compressed at run time, and every response for such a file says `Vary: Accept-Encoding`.
+//!
+//! A GET with one byte range gets it in a 206, of the copy when the copy is sent, and one whose ranges miss every byte
+//! gets a 416; several ranges get the whole file, and an `If-Range` that isn't the tag of what is sent gets it too.
 
 use kera_embed::{Embedded, Files};
-use keratine::{HandlerResult, HttpError, Request, Response, Status};
+use keratine::{HandlerResult, HttpError, Method, Request, Response, Status};
+
+mod range;
+pub use range::{byte_range, if_range_holds, Ranged};
+
+const PARTIAL_CONTENT: Status = Status(206);
+const RANGE_NOT_SATISFIABLE: Status = Status(416);
 
 /// The type of a file whose extension isn't in the table.
 pub const UNKNOWN_TYPE: &str = "application/octet-stream";
@@ -116,6 +125,13 @@ impl StaticFiles {
     /// A file with a gzip copy goes as the copy to a request whose `Accept-Encoding` takes gzip, with
     /// `Content-Encoding: gzip` and the copy's tag (`gzip_etag`), and every response for it, 304s too, says
     /// `Vary: Accept-Encoding`, since the same URL is sent both ways.
+    ///
+    /// A GET's `Range` is read over the bytes that are sent, the copy's or the file's (RFC 9110, 14): one satisfiable
+    /// byte range is a 206 with `Content-Range`, a range that has no byte of them is a 416 with
+    /// `Content-Range: bytes */LENGTH`, and anything else, several ranges among it, is the whole 200, as `byte_range`
+    /// says. An `If-Range` is compared strongly with the tag of the bytes that are sent, and the whole 200 goes if it
+    /// isn't that tag; `If-None-Match` is read first, so a tag that it names is still a 304. A HEAD's `Range` is ignored,
+    /// since the RFC defines ranges for GET alone, and 200s and 206s say `Accept-Ranges: bytes`.
     pub fn serve_path(&self, req: &Request, path: &str) -> HandlerResult {
         let Some(file) = self.files.find(path) else {
             return Err(HttpError::not_found(&format!("no file {}", path)));
@@ -129,19 +145,57 @@ impl StaticFiles {
             None => (file.bytes(), file.sha256()),
         };
         let tag = format!("\"{}\"", digest);
+        let ranged = requested_range(req, digest, bytes.len());
         let response = if none_match(&req.headers().get_all("If-None-Match"), digest) {
             Response::empty(Status::NOT_MODIFIED)
-        } else if packed.is_some() {
-            Response::bytes(self.content_type(path), bytes.to_vec()).with_header("Content-Encoding", "gzip")
+        } else if ranged == Ranged::Unsatisfiable {
+            // It has no body, so it has no `Content-Encoding`, as a 304 has none.
+            Response::empty(RANGE_NOT_SATISFIABLE).with_header("Content-Range", &format!("bytes */{}", bytes.len()))
         } else {
-            Response::bytes(self.content_type(path), bytes.to_vec())
+            let whole = || Response::bytes(self.content_type(path), bytes.to_vec());
+            let response = match ranged {
+                // `byte_range` keeps `start < end <= bytes.len()`; were it wrong, the whole file would go.
+                Ranged::Part { start, end } => match bytes.get(start..end) {
+                    Some(part) if !part.is_empty() => Response::bytes(self.content_type(path), part.to_vec())
+                        .with_status(PARTIAL_CONTENT)
+                        .with_header("Content-Range", &format!("bytes {}-{}/{}", start, end - 1, bytes.len())),
+                    _ => whole(),
+                },
+                _ => whole(),
+            };
+            let response = response.with_header("Accept-Ranges", "bytes");
+            if packed.is_some() { response.with_header("Content-Encoding", "gzip") } else { response }
         };
-        let response = response.with_header("ETag", &tag);
-        if file.gzip().is_some() {
-            return Ok(response.add_header("Vary", "Accept-Encoding"));
-        }
-        Ok(response)
+        Ok(Self::finish(file, response, &tag))
     }
+
+    /// Adds the fields that every response for `file` has: its `ETag`, and `Vary` if it has a gzip copy.
+    fn finish(file: &Embedded, response: Response, tag: &str) -> Response {
+        let response = response.with_header("ETag", tag);
+        if file.gzip().is_some() {
+            return response.add_header("Vary", "Accept-Encoding");
+        }
+        response
+    }
+}
+
+/// What `req` asks of a representation of `length` bytes whose tag has the opaque part `opaque`: a GET with one `Range`
+/// field, and no `If-Range` or one that holds, gets what `byte_range` reads in it, and every other request the whole.
+fn requested_range(req: &Request, opaque: &str, length: usize) -> Ranged {
+    if req.method() != Method::Get {
+        return Ranged::Whole;
+    }
+    let ranges = req.headers().get_all("Range");
+    // Range is no list, so two fields are no valid one.
+    if ranges.len() != 1 {
+        return Ranged::Whole;
+    }
+    let Some(range) = ranges.first() else { return Ranged::Whole };
+    let conditions = req.headers().get_all("If-Range");
+    if !conditions.is_empty() && !if_range_holds(&conditions, opaque) {
+        return Ranged::Whole;
+    }
+    byte_range(range, length)
 }
 
 /// The strong entity tag of `file`: its SHA-256 in quotes, which changes whenever its bytes do.

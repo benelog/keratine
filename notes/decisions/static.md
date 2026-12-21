@@ -32,10 +32,10 @@ Keratine takes that step, settled on the points below.
   The whole digest is sent: 64 bytes a response cost less than an argument about how many bits are enough.
 - **`If-None-Match` is compared weakly, as RFC 9110 (13.1.2) says.**
   `"x"`, `W/"x"` and `*` each give a 304 with the `ETag` and no body, so a client that got the file as gzip through `keratine-gzip`, which weakens the tag, still revalidates; the list is read as RFC 9110's grammar of entity tags (8.8.3), so a comma inside a tag is not a separator, and a field that stops following it matches nothing from there on, which costs at worst a whole 200.
-- **No `Last-Modified`, no `Cache-Control`, no `Range`, no directory index.**
+- **No `Last-Modified`, no `Cache-Control`, no directory index.**
   A file in a Bazel sandbox has no date that means anything, and the `ETag` already validates.
   A default `Cache-Control` was left out: a long `max-age` would keep a stale stylesheet after a release, since the names don't change with the content, and without one a browser revalidates and gets a 304, which is what the tag is for; a route that wants one maps the result, as `keratine-web`'s skill shows.
-  A `Range` gets the whole file in a 200, which RFC 9110 (14.2) allows, as every other response of core does.
+  A `Range` got the whole file in a 200 at first, which RFC 9110 (14.2) allows, until "Byte ranges (#86)" below.
 - **The type comes from a table by extension, which an application adds to.**
   `with_type("glb", "model/gltf-binary")` adds a type or replaces the table's, case aside; any extension that neither knows is `application/octet-stream`, which `example-todo`'s `X-Content-Type-Options: nosniff` keeps a browser from guessing at.
   The table has til's types, `.webmanifest` as `application/manifest+json` among them, and the common ones for fonts, images, audio, video and WebAssembly.
@@ -86,3 +86,43 @@ So the copies are made once, where the bytes are made.
   `example-todo`'s stylesheet of 1,497 bytes has a copy of 667, the same bytes as the filter wrote, and the O3 executable grew by 4,496 bytes, the copy's literal and the code that sends it; at O3, 3,000 compressed requests by `curl` took 7% longer than 3,000 plain ones, against 56% before, and a profile found no sample in `kera_gzip` (`notes/load.md`, "Static files sent as the build's gzip copies (#73)").
 
 How it is checked: `kera-embed/check` builds its files with and without `gzip = True` and finds a copy only of the file that shrinks, equal to `kera_gzip::gzip` of the file; `keratine-static`'s tests send the copy, its tag, its 304s and its `Vary` for each way of writing `Accept-Encoding`, and `//keratine-static:gunzip_test` runs `gunzip` on the body that a client gets and compares it with the file.
+
+## Byte ranges (#86)
+
+A client that resumes a download, or a browser that seeks in an audio or video file, sends `Range`, and got the whole file every time.
+RFC 9110 (14) defines `Range`, `206 Partial Content`, `Content-Range`, `If-Range` and `416 Range Not Satisfiable`, and `keratine-static` now answers them, for GET, as below.
+
+- **One range is a 206, none is a 416, and anything else is the whole file in a 200.**
+  `byte_range(value, length)` reads the field as RFC 9110's `ranges-specifier` (14.1.1) with the unit `bytes`, case aside, and says `Part`, `Unsatisfiable` or `Whole`.
+  One satisfiable range, of an int-range such as `bytes=0-499`, an open-ended one such as `bytes=9500-`, or a suffix such as `bytes=-500` (14.1.2), is a 206 with `Content-Range: bytes FIRST-LAST/LENGTH` and those bytes.
+  A list in which no range has a byte of the representation, such as `bytes=3-` of a file of 3 bytes or `bytes=-0`, is a 416 with `Content-Range: bytes */LENGTH` (14.4) and no body.
+  A list in which only one range is satisfiable is answered with that one, as the RFC says a 206 holds the satisfiable ranges.
+  200s and 206s say `Accept-Ranges: bytes` (14.3), so a client knows before it asks.
+- **Several ranges get the whole file, not `multipart/byteranges`.**
+  RFC 9110 (14.2) lets a server ignore `Range`, and a multipart answer would need a boundary, a head for each part and a length summed over them, for clients that are rare: a resumed download and a seeking player each ask for one range.
+  The whole file is at most the bytes that a 200 sends anyway, and it is in memory, so the cost of ignoring several ranges is bounded by the file; coalescing ranges that touch into one was left out for the same reason.
+- **A field that doesn't follow the grammar is ignored, and nothing panics.**
+  Every byte of `Range` and `If-Range` comes from a client, so `byte_range` returns `Whole` for another unit, a missing `=`, a range with no `-`, a byte that isn't a digit, a last position before its first (14.1.1 calls that invalid), and a list with no range at all, and the client gets a 200.
+  Two `Range` fields are ignored too, since `Range` is no list and two fields are no valid one.
+  A position too long for a `u64` counts as `u64::MAX`, which leaves each answer as the true number would: a first position past the end, a last position clamped to the end, a suffix that takes the whole file.
+  Reading is one pass with no allocation, so a long list of small ranges, the attack of RFC 9110 (17.15), costs a scan of a field that the server's limit on heads already bounds, and then a whole 200.
+  A HEAD's `Range` is ignored, as RFC 9110 (14.2) asks, since ranges are defined for GET alone.
+- **A range is over the bytes that are sent: the gzip copy's, when it is sent.**
+  RFC 9110 (14.1.2) counts a range in the selected representation's bytes, and a client that takes gzip selects the copy (`gzip.md`, "gzip copies made at build time (#73)"), so its 206 has the copy's bytes with `Content-Encoding: gzip`, the copy's strong `ETag`, and `Content-Range` over the copy's length, and its 416 names that length.
+  So a download resumed with the same `Accept-Encoding` gets the rest of the same bytes, and its `If-Range` with the copy's tag holds.
+  Ignoring `Accept-Encoding` when `Range` is present, to give ranges of the file alone, was rejected: the same URL would then send the copy whole and the file in parts, under two tags, and a client that resumed the copy with a range would get the file's bytes after the copy's.
+  The 416 of a copy has no `Content-Encoding`, as its 304 has none, since it has no body to decode.
+- **`If-Range` holds only for the strong tag of the representation that is sent.**
+  RFC 9110 (13.1.5) compares it strongly, so `W/"..."` never holds, and the tag compared is the copy's for a client that takes gzip and the file's for one that doesn't: a client that resumes with the tag of the other representation gets the whole one that it now selects, in a 200.
+  A date never holds, since no file has a `Last-Modified` for it to be compared with (13.1.5 asks a date to be compared with one); a client that saved a date gets the whole file, which is what an `If-Range` that fails sends.
+  An `If-Range` that doesn't hold sends the whole file even when the range would have been a 416, since the `Range` is then ignored; two `If-Range` fields don't hold.
+  `If-None-Match` is read first, as RFC 9110 (13.2.2) orders the preconditions, so a client that has the file gets its 304 whatever `Range` it sends.
+- **An empty file's suffix range gets the empty file in a 200.**
+  RFC 9110 (14.1.2) calls `bytes=-1` satisfiable for a representation of no bytes, but a 206's `Content-Range` names a first and a last byte and can't say none, so the whole, empty, file goes; `bytes=0-` of it is a 416.
+- **The status line of a 416 has no reason phrase.**
+  `keratine-core`'s `Status::reason` has none for 416, so HTTP/1.1 writes `416 ` and nothing after it, which RFC 9112 (4) allows, since a client reads the code alone; `keratine-static` uses `Status(206)` and `Status(416)` as `keratine-gzip` uses `Status(206)`, and core gained no constant for them.
+- **`keratine-gzip`'s filter passes a 206 on.**
+  It leaves a 206, and any response with `Content-Range`, alone (`gzip.md`, "A range is of the bytes sent"), so a range of a file with no copy goes out as the file's bytes with no `Content-Encoding`, which the 206 itself says.
+  When the filter compresses a whole 200 of such a file, the response still says `Accept-Ranges: bytes`, and its tag is weak; an `If-Range` with that tag never holds, so a client that resumes with it gets the whole response again, and one that sends `Range` alone gets a 206 of the file's bytes, which says that it is not gzip.
+
+How it is checked: `keratine-static`'s tests answer a range, an open-ended and a suffix range, several, ranges past the end with a 416, fields that don't follow the grammar, `If-Range` with the tag and with every other validator, `If-None-Match` before `Range`, a HEAD, a range of the copy and of the file with the copy's and the file's tags, and a 206 through `keratine-gzip`'s filter; `byte_range` is read over the examples of RFC 9110 (14.1.2) and at the edges, an empty representation and positions too long for a `u64`.

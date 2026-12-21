@@ -3,8 +3,9 @@ load("//kera-embed:embed.bzl", "embedded_files")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 # Static files for a Keratine application, built into the program by kera-embed's `embedded_files` and served from
-# memory, with a type by extension, an ETag and 304s: `app.get("/static/*", move |req| files.serve(req))`. It takes
-# keratine-gzip for its reading of Accept-Encoding, to send the gzip copies that `embedded_files(gzip = True)` makes.
+# memory, with a type by extension, an ETag, 304s and byte ranges: `app.get("/static/*", move |req| files.serve(req))`.
+# It takes keratine-gzip for its reading of Accept-Encoding, to send the gzip copies that `embedded_files(gzip = True)`
+# makes.
 rattle_library(
     name = "keratine_static",
     test_deps = [

@@ -1,7 +1,7 @@
 use keratine::{App, Method, Request};
-use keratine_test::TestClient;
+use keratine_test::{TestClient, TestResponse};
 
-use crate::{etag, gzip_etag, none_match, StaticFiles, UNKNOWN_TYPE};
+use crate::{byte_range, etag, gzip_etag, if_range_holds, none_match, Ranged, StaticFiles, UNKNOWN_TYPE};
 
 /// SHA-256 of "abc", the content of testdata/abc.txt, from FIPS 180-2, Appendix B.1.
 const ABC_TAG: &str = "\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"";
@@ -263,4 +263,265 @@ fn keratine_gzip_passes_the_copy_on_as_it_is() {
     plain.assert_status(200).assert_header("ETag", &tag);
     assert!(plain.header("Content-Encoding").is_none());
     assert_eq!(plain.response().headers().get_all("Vary"), vec!["Accept-Encoding"]);
+}
+
+/// A GET of `target` with `fields`, each added as one more field, so that a name may come twice.
+fn get_with(app: &App, target: &str, fields: &[(&str, &str)]) -> TestResponse {
+    let mut request = Request::new(Method::Get, target);
+    for (name, value) in fields {
+        request = request.with_header(name, value);
+    }
+    TestClient::new(app).send(request)
+}
+
+#[test]
+fn one_range_gets_a_206_with_its_bytes() {
+    let app = app(files());
+    for (range, content_range, body) in [
+        ("bytes=0-1", "bytes 0-1/3", "ab"),
+        ("bytes=1-1", "bytes 1-1/3", "b"),
+        ("bytes=0-2", "bytes 0-2/3", "abc"),
+        // A last position past the end stops at the end (RFC 9110, 14.1.2).
+        ("bytes=1-99", "bytes 1-2/3", "bc"),
+        // The unit is matched without regard to case (14.1).
+        ("BYTES=2-2", "bytes 2-2/3", "c"),
+    ] {
+        let response = get_with(&app, "/static/abc.txt", &[("Range", range)]);
+        response
+            .assert_status(206)
+            .assert_header("Content-Range", content_range)
+            .assert_header("Content-Type", "text/plain; charset=utf-8")
+            .assert_header("ETag", ABC_TAG)
+            .assert_header("Accept-Ranges", "bytes");
+        assert_eq!(response.text(), body, "{}", range);
+    }
+    // The whole file says that ranges are taken.
+    TestClient::new(&app).get("/static/abc.txt").assert_status(200).assert_header("Accept-Ranges", "bytes");
+}
+
+#[test]
+fn an_open_ended_range_runs_to_the_end() {
+    let app = app(files());
+    for (range, content_range, body) in [("bytes=1-", "bytes 1-2/3", "bc"), ("bytes=0-", "bytes 0-2/3", "abc"), ("bytes=2-", "bytes 2-2/3", "c")] {
+        let response = get_with(&app, "/static/abc.txt", &[("Range", range)]);
+        response.assert_status(206).assert_header("Content-Range", content_range);
+        assert_eq!(response.text(), body, "{}", range);
+    }
+}
+
+#[test]
+fn a_suffix_range_takes_the_last_bytes() {
+    let app = app(files());
+    // A suffix longer than the file is the whole file, as a range (RFC 9110, 14.1.2).
+    for (range, content_range, body) in
+        [("bytes=-1", "bytes 2-2/3", "c"), ("bytes=-2", "bytes 1-2/3", "bc"), ("bytes=-3", "bytes 0-2/3", "abc"), ("bytes=-50", "bytes 0-2/3", "abc")]
+    {
+        let response = get_with(&app, "/static/abc.txt", &[("Range", range)]);
+        response.assert_status(206).assert_header("Content-Range", content_range);
+        assert_eq!(response.text(), body, "{}", range);
+    }
+}
+
+#[test]
+fn a_range_past_the_end_gets_a_416() {
+    let app = app(files());
+    for range in ["bytes=3-", "bytes=3-3", "bytes=5-9", "bytes=-0", "bytes=3-5, 7-", "bytes=99999999999999999999999-"] {
+        let response = get_with(&app, "/static/abc.txt", &[("Range", range)]);
+        // A 416 says the representation's length (RFC 9110, 14.4).
+        response.assert_status(416).assert_header("Content-Range", "bytes */3").assert_header("ETag", ABC_TAG);
+        assert!(response.response().body().is_empty(), "{}", range);
+        assert!(response.header("Accept-Ranges").is_none());
+    }
+}
+
+#[test]
+fn several_ranges_get_the_whole_file() {
+    let app = app(files());
+    for range in ["bytes=0-0,-1", "bytes=0-0, 2-2", "bytes=0-1,1-2", "bytes=0-, 0-"] {
+        let response = get_with(&app, "/static/abc.txt", &[("Range", range)]);
+        response.assert_status(200).assert_header("ETag", ABC_TAG);
+        assert!(response.header("Content-Range").is_none());
+        assert_eq!(response.text(), "abc", "{}", range);
+    }
+    // Of several, the one that has bytes is answered alone, since the others name none.
+    let one = get_with(&app, "/static/abc.txt", &[("Range", "bytes=0-0, 9-, -0")]);
+    one.assert_status(206).assert_header("Content-Range", "bytes 0-0/3");
+    assert_eq!(one.text(), "a");
+}
+
+#[test]
+fn a_range_that_isn_t_valid_gets_the_whole_file() {
+    let app = app(files());
+    for range in [
+        "bytes=2-1",
+        "items=0-1",
+        "bytes=a-b",
+        "bytes=",
+        "bytes=,",
+        "bytes=0-1-2",
+        "bytes 0-1",
+        "bytes = 0-1",
+        "bytes=--1",
+        "bytes=1",
+        "bytes=0-0, x",
+        "=0-1",
+        "",
+    ] {
+        let response = get_with(&app, "/static/abc.txt", &[("Range", range)]);
+        response.assert_status(200);
+        assert_eq!(response.text(), "abc", "{}", range);
+    }
+    // Range is no list, so two fields are ignored together.
+    let two = get_with(&app, "/static/abc.txt", &[("Range", "bytes=0-0"), ("Range", "bytes=1-1")]);
+    two.assert_status(200);
+    assert_eq!(two.text(), "abc");
+}
+
+#[test]
+fn if_range_with_the_tag_gets_the_range() {
+    let app = app(files());
+    for value in [ABC_TAG.to_string(), format!(" {} ", ABC_TAG)] {
+        let response = get_with(&app, "/static/abc.txt", &[("Range", "bytes=1-"), ("If-Range", &value)]);
+        response.assert_status(206).assert_header("Content-Range", "bytes 1-2/3");
+        assert_eq!(response.text(), "bc");
+    }
+}
+
+#[test]
+fn if_range_with_another_validator_gets_the_whole_file() {
+    let app = app(files());
+    let other = "\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae\"".to_string();
+    for value in [
+        other,
+        // If-Range compares strongly (RFC 9110, 13.1.5), so the weak form of the same tag doesn't hold.
+        format!("W/{}", ABC_TAG),
+        // A date can't hold, since no file here has a Last-Modified.
+        "Sat, 19 Dec 2026 00:00:00 GMT".to_string(),
+        "\"".to_string(),
+        "".to_string(),
+        "*".to_string(),
+    ] {
+        let response = get_with(&app, "/static/abc.txt", &[("Range", "bytes=1-"), ("If-Range", &value)]);
+        response.assert_status(200).assert_header("ETag", ABC_TAG);
+        assert_eq!(response.text(), "abc", "{}", value);
+    }
+    // Two fields don't hold, even if each is the tag.
+    get_with(&app, "/static/abc.txt", &[("Range", "bytes=1-"), ("If-Range", ABC_TAG), ("If-Range", ABC_TAG)]).assert_status(200);
+    // An If-Range that doesn't hold, over a range past the end, still gets the whole file and not a 416.
+    get_with(&app, "/static/abc.txt", &[("Range", "bytes=9-"), ("If-Range", "\"x\"")]).assert_status(200);
+}
+
+#[test]
+fn if_none_match_is_read_before_range() {
+    let app = app(files());
+    let response = get_with(&app, "/static/abc.txt", &[("Range", "bytes=1-"), ("If-None-Match", ABC_TAG)]);
+    response.assert_status(304);
+    assert!(response.response().body().is_empty());
+    assert!(response.header("Content-Range").is_none());
+}
+
+#[test]
+fn a_head_s_range_is_ignored() {
+    let app = app(files());
+    let request = Request::new(Method::Head, "/static/abc.txt").with_header("Range", "bytes=1-");
+    let response = TestClient::new(&app).send(request);
+    response.assert_status(200).assert_header("Accept-Ranges", "bytes");
+    assert!(response.header("Content-Range").is_none());
+}
+
+#[test]
+fn a_range_is_of_the_gzip_copy_when_the_copy_is_sent() {
+    let app = gzip_app();
+    let (copy, gzip_tag, tag) = copy_of("style.css");
+    let plain = keratine_static_testdata::files().find("style.css").unwrap().bytes();
+
+    // The gzip member's header of ten bytes, then its trailer of CRC-32 and length (RFC 1952, 2.2 and 2.3).
+    let head = get_with(&app, "/static/style.css", &[("Accept-Encoding", "gzip"), ("Range", "bytes=0-9")]);
+    head.assert_status(206)
+        .assert_header("Content-Encoding", "gzip")
+        .assert_header("Content-Range", &format!("bytes 0-9/{}", copy.len()))
+        .assert_header("ETag", &gzip_tag)
+        .assert_header("Vary", "Accept-Encoding");
+    assert_eq!(head.response().body(), &copy[..10]);
+    assert_eq!(&head.response().body()[..2], &[0x1f_u8, 0x8b_u8][..]);
+    let tail = get_with(&app, "/static/style.css", &[("Accept-Encoding", "gzip"), ("Range", "bytes=-8"), ("If-Range", &gzip_tag)]);
+    tail.assert_status(206).assert_header("Content-Range", &format!("bytes {}-{}/{}", copy.len() - 8, copy.len() - 1, copy.len()));
+    assert_eq!(tail.response().body(), &copy[copy.len() - 8..]);
+    // ISIZE, the trailer's last four bytes, is the file's length, least significant byte first.
+    assert_eq!(&tail.response().body()[4..], &(plain.len() as u32).to_le_bytes()[..]);
+
+    // The file's own tag names the other representation, so a client that takes gzip gets the whole copy.
+    let other = get_with(&app, "/static/style.css", &[("Accept-Encoding", "gzip"), ("Range", "bytes=0-9"), ("If-Range", &tag)]);
+    other.assert_status(200).assert_header("Content-Encoding", "gzip").assert_header("ETag", &gzip_tag);
+    assert_eq!(other.response().body(), &copy[..]);
+
+    // A range past the copy's end is a 416 with the copy's length, and no Content-Encoding, since it has no body.
+    let past = get_with(&app, "/static/style.css", &[("Accept-Encoding", "gzip"), ("Range", &format!("bytes={}-", copy.len()))]);
+    past.assert_status(416).assert_header("Content-Range", &format!("bytes */{}", copy.len())).assert_header("Vary", "Accept-Encoding");
+    assert!(past.header("Content-Encoding").is_none());
+
+    // A client that doesn't take gzip gets a range of the file, under the file's tag.
+    let file = get_with(&app, "/static/style.css", &[("Range", "bytes=0-9"), ("If-Range", &tag)]);
+    file.assert_status(206)
+        .assert_header("Content-Range", &format!("bytes 0-9/{}", plain.len()))
+        .assert_header("ETag", &tag)
+        .assert_header("Vary", "Accept-Encoding");
+    assert!(file.header("Content-Encoding").is_none());
+    assert_eq!(file.response().body(), &plain[..10]);
+}
+
+#[test]
+fn keratine_gzip_passes_a_206_on_as_it_is() {
+    let mut app = app(files());
+    app.after(keratine_gzip::filter);
+    let plain = keratine_static_testdata::files().find("style.css").unwrap().bytes();
+    assert!(plain.len() > 600);
+    let response = get_with(&app, "/static/style.css", &[("Accept-Encoding", "gzip"), ("Range", "bytes=0-599")]);
+    response.assert_status(206).assert_header("Content-Range", &format!("bytes 0-599/{}", plain.len()));
+    assert!(response.header("Content-Encoding").is_none());
+    assert_eq!(response.response().body(), &plain[..600]);
+}
+
+/// The examples of RFC 9110, 14.1.2, over its representation of 10000 bytes.
+#[test]
+fn reads_the_rfc_s_byte_ranges() {
+    assert_eq!(byte_range("bytes=0-499", 10000), Ranged::Part { start: 0, end: 500 });
+    assert_eq!(byte_range("bytes=500-999", 10000), Ranged::Part { start: 500, end: 1000 });
+    assert_eq!(byte_range("bytes=-500", 10000), Ranged::Part { start: 9500, end: 10000 });
+    assert_eq!(byte_range("bytes=9500-", 10000), Ranged::Part { start: 9500, end: 10000 });
+    // The first and last bytes are two ranges, which get the whole representation here.
+    assert_eq!(byte_range("bytes=0-0,-1", 10000), Ranged::Whole);
+    // The RFC's other ways of naming the second 500 bytes are two ranges each too.
+    assert_eq!(byte_range("bytes=500-600,601-999", 10000), Ranged::Whole);
+    assert_eq!(byte_range("bytes=500-700,601-999", 10000), Ranged::Whole);
+}
+
+#[test]
+fn reads_byte_ranges_at_the_edges() {
+    // In an empty representation no int-range is satisfiable, and a suffix range is, but has no byte to send.
+    assert_eq!(byte_range("bytes=0-", 0), Ranged::Unsatisfiable);
+    assert_eq!(byte_range("bytes=-1", 0), Ranged::Whole);
+    assert_eq!(byte_range("bytes=-0", 0), Ranged::Unsatisfiable);
+    // Positions too large for a u64.
+    assert_eq!(byte_range("bytes=99999999999999999999999-", 10), Ranged::Unsatisfiable);
+    assert_eq!(byte_range("bytes=0-99999999999999999999999", 10), Ranged::Part { start: 0, end: 10 });
+    assert_eq!(byte_range("bytes=-99999999999999999999999", 10), Ranged::Part { start: 0, end: 10 });
+    assert_eq!(byte_range("bytes=99999999999999999999999-1", 10), Ranged::Whole);
+    assert_eq!(byte_range("bytes=18446744073709551615-18446744073709551615", usize::MAX), Ranged::Unsatisfiable);
+    assert_eq!(byte_range("bytes=18446744073709551614-", usize::MAX), Ranged::Part { start: usize::MAX - 1, end: usize::MAX });
+    // Empty list elements are skipped, and whitespace around commas is allowed (RFC 9110, 5.6.1).
+    assert_eq!(byte_range("bytes=,\t1-2 ,", 10), Ranged::Part { start: 1, end: 3 });
+    assert_eq!(byte_range("bytes=+1-2", 10), Ranged::Whole);
+    assert_eq!(byte_range("bytes=1-+2", 10), Ranged::Whole);
+}
+
+#[test]
+fn reads_if_range() {
+    let tag = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert!(if_range_holds(&[ABC_TAG], tag));
+    assert!(!if_range_holds(&[], tag));
+    assert!(!if_range_holds(&["\"\""], tag));
+    assert!(!if_range_holds(&["\"ba7816bf\""], tag));
+    assert!(!if_range_holds(&[&format!("\"{}\"x", tag)], tag));
+    assert!(!if_range_holds(&[&format!("\"{}\", \"x\"", tag)], tag));
 }

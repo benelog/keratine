@@ -46,7 +46,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   `server.stop_on(shutdown)` closes the ports when `docker stop`, Cloud Run, Kubernetes or systemd sends SIGTERM, lets the requests in hand finish within `stop_timeout` (5 seconds), and returns, so `main` can send what its tracer and its logger hold and exit 0; a second signal ends it at once.
   Under Kubernetes, which goes on sending new connections for some seconds after the signal, `drain_after_signal` keeps serving them first, with `Connection: close` and HTTP/2's GOAWAY telling each client to go elsewhere, so that a rollout sends none of them to a closed port.
 * **One executable, its static files inside.**
-  Rattle has no `include_bytes!`, so `embedded_files` writes a package's `static/` into a crate at build time, and `keratine-static` serves it from memory with a type by extension, an `ETag` that the build computed, and a 304 for a client that has the file.
+  Rattle has no `include_bytes!`, so `embedded_files` writes a package's `static/` into a crate at build time, and `keratine-static` serves it from memory with a type by extension, an `ETag` that the build computed, a 304 for a client that has the file, and a 206 for one that asks for a byte range.
   With `gzip = True` the build also keeps a gzip copy of each file that shrinks, which a client that takes gzip gets with no compression at run time.
 * **Standalone pieces.**
   JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH, ECDSA P-256 and P-384 verification and ECDSA P-256 signing (`kera-ecc`), signature algorithms for rustls-webpki (`kera-webpki-algs`), a TLS 1.3 client and server (`kera-tls`), HPACK for HTTP/2 (`kera-hpack`), HTTP/2's frames, streams and flow control without I/O (`kera-h2`), a wipe for secrets (`kera-wipe`), the processors and the memory that a control group allows (`kera-cgroup`), dates, fixed-offset zones and RFC 3339 (`kera-time`), gzip compression (`kera-gzip`), files built into a program (`kera-embed`) and templates compiled to Rust (`kera-template`) depend on nothing but std, each other and the crates ported under `third_party/`, so any Rattle program can take them alone.
@@ -68,7 +68,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `keratine-otel` | `keratine_otel` | OpenTelemetry traces of requests and their SQL statements |
 | `keratine-gzip` | `keratine_gzip` | A filter that sends responses as gzip, where no proxy in front compresses them |
 | `keratine-tls` | `keratine_tls` | HTTPS for the server: TLS 1.3 from `kera-tls` under a listener, with `h2` and `http/1.1` by ALPN |
-| `keratine-static` | `keratine_static` | Static files built into the program, served with a type by extension, an `ETag` and 304s |
+| `keratine-static` | `keratine_static` | Static files built into the program, served with a type by extension, an `ETag`, 304s and byte ranges |
 | `kera-json` | `kera_json` | JSON values, parsing and writing |
 | `kera-log` | `kera_log` | Logging: levels, named loggers, appenders, rolling files and patterns, with a logger passed as a value, and appenders written from a thread of their own |
 | `kera-time` | `kera_time` | Instants, the Gregorian calendar from 0000 to 9999, zones as fixed offsets, and RFC 3339 read with any offset and written in UTC |
@@ -393,6 +393,7 @@ app.get("/static/*", move |req: &Request| files.serve(req));
 A file is found in a table by its path, so `/static/../anything` and every other path that the build didn't write answer 404.
 Its `Content-Type` comes from its extension, `application/octet-stream` when the table doesn't know it, and its `ETag` is the SHA-256 that the build computed, so a request whose `If-None-Match` names it gets a 304 with no body.
 With `gzip = True`, a client that takes gzip gets the build's copy, with `Content-Encoding: gzip`, `Vary: Accept-Encoding` and the copy's own `ETag`, and nothing is compressed at run time.
+A GET with one byte range in `Range` gets those bytes in a 206, of the copy when the copy is sent, and a range past the end a 416; several ranges get the whole file, and so does an `If-Range` that isn't the `ETag` of what is sent.
 `example-todo` serves its stylesheet this way, and `notes/decisions/static.md` says why.
 
 ## HTTPS
