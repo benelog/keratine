@@ -517,6 +517,15 @@ impl Appender for Otel {
         exporter.export(item);
         Ok(())
     }
+
+    /// Sends the log records that are queued and waits for them up to `timeout`, so `Logger::flush` reaches the
+    /// collector as it reaches the console and the file. Spans and metrics are no logger's, and wait for `Otel::flush`.
+    fn flush(&self, timeout: Duration) -> bool {
+        match &self.inner.logs {
+            Some(exporter) => exporter.flush(timeout),
+            None => true,
+        }
+    }
 }
 
 /// Adds `trace_id` and `span_id` to every record made while a request is served, so a pattern prints them with

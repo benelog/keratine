@@ -48,6 +48,7 @@ It is watched only while the server stops; one that comes during the flush after
 
 **After the server: the traces, then the logs, then exit.**
 `example-todo` stops the server, logs that it stopped, flushes `keratine-otel` with `Otel::flush` and a second, which waits up to that for the spans and again for the log records, then its console and its file with `Logger::flush` and a second, and returns, which exits 0.
+Since #81, `Logger::flush` sends the records that wait for the collector too, so a program that forgets `Otel::flush` loses its last spans and metrics but no log record ("Observers, and OpenTelemetry in a crate of its own" in `decisions/observers.md`).
 The traces go after the server, since the requests that finish while it stops make spans and records too.
 The logs, written from threads of their own by `kera-log`'s `Async` ("Writing logs from a thread of their own (#58)" in `decisions/logging.md`), are flushed after them, since the collector's appender can still log, and they hold the line that says the server stopped.
 With `stop_timeout`'s 5 seconds, the stop takes at most 8, inside the 10 that Cloud Run gives after SIGTERM.

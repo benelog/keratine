@@ -1,4 +1,7 @@
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use kera_otlp::{ExporterConfig, Sink};
@@ -441,4 +444,97 @@ fn sends_logs_beside_the_traces() {
     assert_eq!(config.logs.unwrap().path, "/v1/logs");
     let exact = crate::OtelConfig::new("shop", kera_otlp::Endpoint::traces("http://localhost:4318/traces").unwrap());
     assert!(exact.logs.is_none());
+}
+
+/// An OTLP/HTTP collector on the loopback, run by the test: it keeps each request's path and body, in the order they
+/// came, and answers each with 200, as `HttpSink` expects of its one request a connection.
+fn collector() -> (u16, Arc<Mutex<Vec<(String, String)>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let kept = received.clone();
+    // The handle is dropped, which detaches the thread; it ends with the test's process.
+    let _ = thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(stream) => stream,
+                Err(_) => continue,
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            // Kept before the answer, so a sink that has read the answer finds its body here.
+            if let Some(request) = read_request(&mut stream) {
+                kept.lock().unwrap().push(request);
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        }
+    });
+    (port, received)
+}
+
+/// The path and the body of one request, read as far as its `Content-Length`.
+fn read_request(stream: &mut TcpStream) -> Option<(String, String)> {
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let count = stream.read(&mut buffer).ok()?;
+        if count == 0 {
+            return None;
+        }
+        request.extend_from_slice(&buffer[..count]);
+        let text = String::from_utf8_lossy(&request).to_string();
+        if let Some(end) = text.find("\r\n\r\n") {
+            let length: usize = text[..end].lines().find_map(|line: &str| line.strip_prefix("Content-Length: "))?.parse().ok()?;
+            if request.len() >= end + 4 + length {
+                let path = text.split(' ').nth(1)?.to_string();
+                return Some((path, text[end + 4..end + 4 + length].to_string()));
+            }
+        }
+    }
+}
+
+/// The paths that the collector has had requests at, in order.
+fn paths(received: &Arc<Mutex<Vec<(String, String)>>>) -> Vec<String> {
+    received.lock().unwrap().iter().map(|(path, _): &(String, String)| path.clone()).collect()
+}
+
+#[test]
+fn logger_flush_reaches_the_collector() {
+    let (port, received) = collector();
+    let mut config = crate::OtelConfig::new("shop", kera_otlp::Endpoint::base(&format!("http://127.0.0.1:{}", port)).unwrap());
+    config.metrics = None;
+    // A record or a span waits a minute for others, so within the test only a flush sends it.
+    config.exporter = ExporterConfig { max_queue: 1000, max_batch: 1000, interval: Duration::from_secs(60) };
+    let otel = Otel::start(config);
+    let root = kera_log::Logger::builder().appender(otel.clone()).context(otel.clone()).build();
+    let log = root.named("shop");
+    let mut app = App::new();
+    app.get("/health", |_: &Request| Ok(Response::text("ok")));
+    app.observe(otel.clone());
+    assert_eq!(app.handle(Request::new(Method::Get, "/health")).status().code(), 200);
+    for i in 0..5 {
+        kera_log::info!(log, "record {}", i);
+    }
+    kera_log::error!(log, "the last one");
+
+    // The logger's flush alone, with no `otel.flush`, sends every record.
+    assert!(root.flush(Duration::from_secs(10)));
+    let mut messages = Vec::new();
+    for (path, body) in received.lock().unwrap().iter() {
+        assert_eq!(path, "/v1/logs");
+        let json = Json::parse(body).unwrap();
+        let resource = json.get("resourceLogs").unwrap().at(0).unwrap().clone();
+        for scope in resource.get("scopeLogs").unwrap().as_array().unwrap() {
+            assert_eq!(scope.get("scope").unwrap().str_field("name").unwrap(), "shop");
+            for record in scope.get("logRecords").unwrap().as_array().unwrap() {
+                messages.push(record.get("body").unwrap().str_field("stringValue").unwrap());
+            }
+        }
+    }
+    assert_eq!(messages, vec!["record 0", "record 1", "record 2", "record 3", "record 4", "the last one"]);
+    // A second flush, with nothing queued, sends nothing.
+    assert!(root.flush(Duration::from_secs(10)));
+    assert_eq!(paths(&received), vec!["/v1/logs"]);
+    // The request's span is no logger's: it waits for `otel.flush`, which a program still calls.
+    assert!(otel.flush(Duration::from_secs(10)));
+    assert_eq!(paths(&received), vec!["/v1/logs", "/v1/traces"]);
 }

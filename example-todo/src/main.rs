@@ -252,14 +252,15 @@ fn main() {
     // Serves until SIGTERM or SIGINT, then for `--drain` more, then stops within `stop_timeout`.
     let stopped = server.stop_on(shutdown);
     info!(log, "Todo stopped in {} ms", stopped.took.as_millis());
-    // Then what waits to be sent: the traces, metrics and log records for the collector, and the logs.
+    // Then what waits to be sent. The traces and metrics are no logger's, so `Otel::flush` sends them, with the log
+    // records queued so far.
     if let Some(otel) = &otel {
         if !otel.flush(Duration::from_millis(FLUSH_MILLIS)) {
             let _ = writeln!(std::io::stderr(), "some traces or log records didn't reach the collector");
         }
     }
-    // Last, the console and the file, which write from threads of their own: after the collector's appender has had its
-    // last record, and with "stopped" among what they hold.
+    // Last, every appender: the console and the file, which write from threads of their own and hold "stopped", and the
+    // collector's, whose own flush sends what it has (#81), so a program without `otel.flush` loses spans, not records.
     if !root.flush(Duration::from_millis(FLUSH_MILLIS)) {
         let _ = writeln!(std::io::stderr(), "some log records weren't written");
     }

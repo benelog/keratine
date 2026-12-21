@@ -146,7 +146,7 @@ if let Some(otel) = &otel {
   ```
 - **The protocol is OTLP/HTTP in JSON.** A collector that takes only gRPC or protobuf needs its HTTP receiver turned on.
 - **Exporting never blocks a request.** Spans leave on a thread of their own in batches, and are dropped and counted past 4,096 waiting. A collector that is down is said once on standard error.
-- **A program that ends** calls `otel.flush(Duration::from_secs(5))` first, and so does a server once `stop_on` has returned (see [web.md](web.md#stopping)); there `Duration::from_secs(1)` keeps it within Cloud Run's 10 s, since `flush` waits up to its timeout for the traces and again for the log records.
+- **A program that ends** calls `otel.flush(Duration::from_secs(5))` first, and so does a server once `stop_on` has returned (see [web.md](web.md#stopping)); there `Duration::from_secs(1)` keeps it within Cloud Run's 10 s, since `flush` waits up to its timeout for the traces and again for the log records. `root.flush(timeout)`, which comes after it, sends the log records that the `Otel` appender holds as well, so a program that forgets `otel.flush` loses its last spans and metrics but no record.
 - **Sampling follows the caller.** A request whose `traceparent` says unsampled sends nothing, and every other request is traced. There is no ratio sampler.
 
 To see the traces on a developer's machine, [Spider Sense](https://spider-sense.benelog.net) standalone is a collector and a UI in one jar:

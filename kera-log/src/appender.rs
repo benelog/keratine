@@ -31,7 +31,8 @@ pub trait Appender: Send + Sync {
     }
 
     /// Waits up to `timeout` until what it was given is written, and says whether it all was. An appender that
-    /// writes before `append` returns has nothing to wait for, as is the default.
+    /// writes before `append` returns has nothing to wait for, as is the default; one that queues and writes from a
+    /// thread of its own, as `Async` does, waits here for that thread, so `Logger::flush` covers it.
     fn flush(&self, timeout: Duration) -> bool {
         let _ = timeout;
         true

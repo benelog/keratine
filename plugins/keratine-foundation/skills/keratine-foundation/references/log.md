@@ -203,6 +203,7 @@ let log = Logger::builder().context(Trace).appender(memory.clone()).build();
 A `Record` has the public fields `time_millis` (since 1970, UTC), `level`, `logger`, `thread`, `message`, `fields` (from the contexts) and `attributes` (from `log_with`), and `record.field(key)` reads one context field.
 Both traits need `Send + Sync`, and `append` takes `&self`, so an appender keeps its state behind a `Mutex`.
 `Appender` has two more methods with defaults: `append_all(&[Record])`, which `Async` calls with what was queued and which by default calls `append` for each, and `flush(timeout) -> bool`, which by default has nothing to wait for.
+An appender that queues records itself and sends them from a thread of its own, as `keratine-otel`'s `Otel` does, waits in `flush` until what it queued is sent, so `Logger::flush` covers it.
 The crate has no appender that keeps records in memory, since one would grow without bound in a server: a test defines its own, as above.
 
 `Clock` is the third trait, with `SystemClock` as the default and `ManualClock::new(millis)`, with `set` and `advance`, for tests of rolling and of `%d`.

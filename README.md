@@ -227,8 +227,8 @@ fn main() {
     let stopped = server.stop_on(shutdown);
     // Not `eprintln!`, which panics, and so ends the process with SIGILL, when standard error is on a full disk.
     let _ = writeln!(std::io::stderr(), "stopped in {} ms", stopped.took.as_millis());
-    // Here a program flushes its traces, as `otel.flush(timeout)`, then its logs, as `log.flush(timeout)`, and returns,
-    // which exits 0.
+    // Here a program flushes its traces and metrics, as `otel.flush(timeout)`, then every appender, the collector's
+    // included, as `log.flush(timeout)`, and returns, which exits 0.
 }
 ```
 
@@ -454,6 +454,7 @@ let log = Logger::builder()
 ```
 
 A 5xx's record carries `exception.type` and `exception.message`; `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` moves the records elsewhere, and `OTEL_LOGS_EXPORTER=none` keeps them home.
+`log.flush(timeout)` sends the records that wait for the collector, as it writes those for the console and the file, and `otel.flush(timeout)` is still what sends the spans and the metrics.
 
 ### Trying it on a developer's machine
 
