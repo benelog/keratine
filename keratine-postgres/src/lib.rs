@@ -16,6 +16,7 @@
 //!   and one Sync at the end, so outside a transaction a batch is all or nothing; with `rewrite_batched_inserts`, an
 //!   INSERT's rows also go as statements of up to 128 rows, as the JDBC driver's `reWriteBatchedInserts` sends them;
 //! - `insert` with the generated key, by appending `RETURNING key`, as PostgreSQL's JDBC driver does;
+//! - no COPY to or from the client: `COPY … FROM STDIN` is an error, and what `COPY … TO STDOUT` sends is dropped;
 //! - TLS 1.3 by `kera_tls`, as `sslmode` asks, with the server's certificate checked.
 //!
 //! Values come back as `keratine_db` has them: integers as `Int`, floats as `Float`, a boolean as `Int` 1 or 0, bytea as

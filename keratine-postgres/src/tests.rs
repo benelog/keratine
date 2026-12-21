@@ -2,13 +2,13 @@ use std::net::TcpListener;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use keratine_db::{params, Connection, Database, DbError, DbTarget, ErrorKind, PoolConfig, Value};
+use keratine_db::{params, Connection, Database, DbError, DbTarget, ErrorKind, Fetch, PoolConfig, Value};
 
 use crate::connection::{data_row, row_description, server_error};
 use crate::fake::{self, Answer};
 use crate::message::{float_text, Fields, Writer};
 use crate::scram::Scram;
-use crate::sql::{number_placeholders, returning_column, rows_of_tag, value_of, with_returning, BOOL, BYTEA, FLOAT8, INT4, INT8};
+use crate::sql::{is_copy, number_placeholders, returning_column, rows_of_tag, value_of, with_returning, BOOL, BYTEA, FLOAT8, INT4, INT8};
 use crate::{PostgresOptions, SslMode};
 use keratine_db::Connect;
 
@@ -27,12 +27,24 @@ fn placeholders_are_numbered_outside_quotes_and_comments() {
     assert_eq!(numbered("SELECT /* ? /* ? */ ? */ ?"), ("SELECT /* ? /* ? */ ? */ $1".to_string(), 1));
     assert_eq!(numbered("SELECT $$ ? $$, $tag$ ? $$ ? $tag$, ?"), ("SELECT $$ ? $$, $tag$ ? $$ ? $tag$, $1".to_string(), 1));
     assert_eq!(numbered("SELECT data ?? 'key', ?"), ("SELECT data ? 'key', $1".to_string(), 1));
+    // A carriage return ends a line comment, as a line feed does.
+    assert_eq!(numbered("SELECT 1 -- ?\r, ?"), ("SELECT 1 -- ?\r, $1".to_string(), 1));
     // PostgreSQL's own numbering passes through, with no `?` to count.
     assert_eq!(numbered("SELECT $1, a$b FROM t"), ("SELECT $1, a$b FROM t".to_string(), 0));
     assert_eq!(numbered("SELECT '한글 ?', ?"), ("SELECT '한글 ?', $1".to_string(), 1));
     // Strings and comments left open run to the end.
     assert_eq!(numbered("SELECT 'open ?"), ("SELECT 'open ?".to_string(), 0));
     assert_eq!(numbered("SELECT ? /* open ?"), ("SELECT $1 /* open ?".to_string(), 1));
+}
+
+#[test]
+fn a_copy_is_known_by_its_first_word() {
+    for sql in ["COPY t FROM STDIN", " \t\x0b\n;; copy(SELECT 1) TO STDOUT", "/* a /* b */ */ -- c\rCopy t FROM STDIN", "COPY"] {
+        assert!(is_copy(sql), "{}", sql);
+    }
+    for sql in ["", "-- COPY t FROM STDIN", "SELECT 1; COPY t FROM STDIN", "COPYING", "copy$t", "\"COPY\"", "WITH copy AS (SELECT 1) SELECT * FROM copy", "한글"] {
+        assert!(!is_copy(sql), "{}", sql);
+    }
 }
 
 #[test]
@@ -383,5 +395,45 @@ fn a_check_leaves_the_statements_their_own_timeout() {
         // The check's limit is shorter than the statement takes in one case, and longer than it may in the other.
         assert!(connection.is_alive(Duration::from_millis(if passes { 200 } else { 5000 })));
         assert_eq!(connection.execute_batch("DELETE FROM t").is_ok(), passes);
+    }
+}
+
+#[test]
+fn a_refused_copy_ends_at_one_ready_for_query() {
+    type Path = fn(&mut dyn Connection, &str) -> Result<(), DbError>;
+    let paths: [(&str, Path); 6] = [
+        ("execute", |one, sql| one.execute(sql, &[]).map(|_| ())),
+        ("query", |one, sql| one.query(sql, &[]).map(|_| ())),
+        ("query_each", |one, sql| one.query_each(sql, &[], Fetch::Stream, &mut |_| Ok(())).map(|_| ())),
+        ("query_each with a fetch size", |one, sql| one.query_each(sql, &[], Fetch::Cursor(10), &mut |_| Ok(())).map(|_| ())),
+        ("execute_many", |one, sql| one.execute_many(sql, &[vec![], vec![], vec![]]).map(|_| ())),
+        ("execute_batch", |one, sql| one.execute_batch(sql)),
+    ];
+    for (label, path) in paths {
+        for (sql, state) in [("COPY t FROM STDIN", "57014"), ("COPY a_view FROM STDIN", "42809")] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let row = |n: &str| {
+                let described = [&[0u8, 1][..], b"n\0", &[0, 0, 0, 0, 0, 0, 0, 0, 0, 23, 0, 4, 0xff, 0xff, 0xff, 0xff, 0, 0]].concat();
+                let data = [&[0u8, 1, 0, 0, 0, 1][..], n.as_bytes()].concat();
+                let bound = [fake::message(b'1', &[]), fake::message(b'2', &[]), fake::message(b'T', &described)].concat();
+                Answer::at_once(&[bound, fake::message(b'D', &data), fake::complete("SELECT 1"), fake::ready(b'I')])
+            };
+            let answers = vec![Answer::at_once(&[fake::ready(b'E')]), row("1"), row("2")];
+            let server = fake::converse(listener, answers);
+            // The driver and the server that wait for each other end here.
+            let mut one = PostgresOptions::new("127.0.0.1", port, "app", "").read_timeout(Duration::from_secs(3)).open().unwrap();
+            let refused = path(&mut one, sql).unwrap_err();
+            assert_eq!(refused.sql_state(), Some(state), "{} of {}: {}", label, sql, refused);
+            assert_eq!(one.in_transaction().unwrap(), Some(true));
+            for n in [1i64, 2] {
+                let rows = one.query(&format!("SELECT {}", n), &[]).unwrap();
+                assert_eq!(rows[0].get::<i64>("n").unwrap(), n);
+                assert_eq!(one.in_transaction().unwrap(), Some(false));
+            }
+            drop(one);
+            // One round for each, and no Sync beside them.
+            assert_eq!(server.join().unwrap(), vec![sql, "SELECT 1", "SELECT 2"]);
+        }
     }
 }

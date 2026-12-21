@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use keratine_db::{named_params, params, Connection, Database, DbError, Drivers, ErrorKind, Fetch, Isolation, PoolConfig, PooledConnection, TransactionOptions, Value};
-use keratine_postgres::{PostgresDriver, PostgresOptions};
+use keratine_postgres::{PostgresConnection, PostgresDriver, PostgresOptions};
 
 /// How many times this session's connection parsed a statement that it named, as the server shows them.
-fn named_statements(connection: &mut keratine_postgres::PostgresConnection) -> Result<i64, DbError> {
+fn named_statements(connection: &mut PostgresConnection) -> Result<i64, DbError> {
     let rows = connection.query("SELECT count(*) AS n FROM pg_prepared_statements WHERE name LIKE 'keratine_%'", &[])?;
     rows.first().ok_or_else(|| DbError::statement("no count"))?.get::<i64>("n")
 }
@@ -99,6 +99,7 @@ fn check(url: &str) -> Result<(), DbError> {
     println!("pool {:?}", db.state());
     transactions(&db)?;
     aborted(&db)?;
+    copies(&options)?;
     left_open(url)?;
     concurrency(&db)?;
     pool_checks(url)?;
@@ -250,6 +251,67 @@ fn aborted(db: &Database) -> Result<(), DbError> {
     assert_eq!(swallowed.sql_state(), Some("25P02"));
     assert_eq!(db.query_one("SELECT 1 AS n", params![])?.unwrap().get::<i64>("n")?, 1);
     Ok(())
+}
+
+/// COPY to and from the client, which the driver refuses or drops, on each path that runs a statement: the error comes
+/// back, the transaction status is right, and the statements after it on the connection get their own rows. A view
+/// can't be copied into, which the server says after it has asked for the data and before it reads any.
+fn copies(options: &PostgresOptions) -> Result<(), DbError> {
+    // A server that waits for the driver, as the driver waits for it, ends the check here.
+    let options = options.clone().read_timeout(Duration::from_secs(5));
+    let mut setup = options.open()?;
+    setup.execute_batch(
+        "DROP TABLE IF EXISTS keratine_copy CASCADE; CREATE TABLE keratine_copy (id BIGINT); CREATE VIEW keratine_copied AS SELECT id FROM keratine_copy",
+    )?;
+    type Path = fn(&mut PostgresConnection, &str) -> Result<(), DbError>;
+    let paths: [(&str, Path); 7] = [
+        ("execute", |one, sql| one.execute(sql, &[]).map(|_| ())),
+        ("query", |one, sql| one.query(sql, &[]).map(|_| ())),
+        ("query_each, streamed", |one, sql| one.query_each(sql, &[], Fetch::Stream, &mut |_| Ok(())).map(|_| ())),
+        ("query_each, 10 at a time", |one, sql| one.query_each(sql, &[], Fetch::Cursor(10), &mut |_| Ok(())).map(|_| ())),
+        ("execute_many, once", |one, sql| one.execute_many(sql, &[vec![]]).map(|_| ())),
+        ("execute_many, three times", |one, sql| one.execute_many(sql, &[vec![], vec![], vec![]]).map(|_| ())),
+        ("execute_batch", |one, sql| one.execute_batch(sql)),
+    ];
+    for (label, path) in paths {
+        for sql in ["COPY keratine_copy FROM STDIN", "/* a comment */ copy keratine_copied FROM STDIN", "COPY keratine_copy TO STDOUT"] {
+            let mut one = options.open()?;
+            let mut next = 0i64;
+            // Two statements, since one ReadyForQuery too many shows at the second.
+            let mut in_step = |one: &mut PostgresConnection, open: bool| -> Result<(), DbError> {
+                assert_eq!(one.in_transaction()?, Some(open));
+                if open {
+                    one.execute_batch("ROLLBACK")?;
+                }
+                for _ in 0..2 {
+                    next += 1;
+                    let rows = one.query("SELECT ?::bigint AS n", params![next])?;
+                    assert_eq!(rows.iter().map(|row| row.get::<i64>("n")).collect::<Result<Vec<i64>, DbError>>()?, vec![next]);
+                    assert_eq!(one.in_transaction()?, Some(false));
+                }
+                Ok(())
+            };
+            for in_transaction in [false, true] {
+                if in_transaction {
+                    one.execute_batch("BEGIN")?;
+                }
+                let started = Instant::now();
+                let outcome = path(&mut one, sql);
+                println!("{} of {:?}, in a transaction: {}: {:?} in {:?}", label, sql, in_transaction, outcome, started.elapsed());
+                match outcome {
+                    Ok(()) => assert!(sql.ends_with("STDOUT")),
+                    Err(error) => {
+                        assert!(sql.ends_with("STDIN"));
+                        assert_eq!(error.kind(), ErrorKind::Statement);
+                        let expected = if sql.contains("keratine_copied") { "42809" } else { "57014" };
+                        assert_eq!(error.sql_state(), Some(expected));
+                    }
+                }
+                in_step(&mut one, in_transaction)?;
+            }
+        }
+    }
+    setup.execute_batch("DROP TABLE keratine_copy CASCADE")
 }
 
 /// Transactions that statements outside `transaction` left open: the pool rolls each back, so the next caller of a pool

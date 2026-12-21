@@ -57,7 +57,8 @@ fn skip_quoted(bytes: &[u8], from: usize) -> Option<usize> {
             }
             Some(bytes.len())
         }
-        b'-' if next == Some(b'-') => match bytes[from..].iter().position(|&b| b == b'\n') {
+        // A carriage return ends one too, as in PostgreSQL's own lexer.
+        b'-' if next == Some(b'-') => match bytes[from..].iter().position(|&b| b == b'\n' || b == b'\r') {
             Some(end) => Some(from + end + 1),
             None => Some(bytes.len()),
         },
@@ -130,6 +131,24 @@ pub(crate) fn number_placeholders(sql: &str) -> (String, usize) {
         Ok(text) => (text, count),
         Err(_) => (String::from(sql), 0),
     }
+}
+
+/// Whether `sql` is a COPY, whose first word says so, after any spaces, comments and empty statements.
+pub(crate) fn is_copy(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end;
+        } else if bytes[i].is_ascii_whitespace() || bytes[i] == 0x0b || bytes[i] == b';' {
+            // PostgreSQL's lexer takes a vertical tab for a space, which `is_ascii_whitespace` doesn't.
+            i += 1;
+        } else {
+            let word = bytes[i..].iter().take_while(|&&c| is_identifier_char(c) || c == b'$').count();
+            return bytes[i..i + word].eq_ignore_ascii_case(b"COPY");
+        }
+    }
+    false
 }
 
 /// The rows that a command tag counts, such as `INSERT 0 3` or `UPDATE 2`; 0 for a command that counts none.

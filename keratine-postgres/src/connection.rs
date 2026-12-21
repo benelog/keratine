@@ -480,7 +480,8 @@ impl PostgresConnection {
                         return Ok(());
                     }
                 }
-                // COPY FROM STDIN waits for data; refuse it, and the server answers with an error.
+                // COPY FROM STDIN waits for data; refuse it, and the server answers with an error. While it waits it
+                // drops a Sync, so in the extended protocol a COPY goes with Flush, and its Sync after this.
                 b'G' => send(&mut self.channel, |out| out.copy_fail("COPY FROM STDIN is not supported"))?,
                 // COPY TO STDOUT's data has nowhere to go.
                 b'H' | b'd' | b'c' | b'W' => {}
@@ -586,7 +587,8 @@ impl PostgresConnection {
 
     /// One statement with `?` placeholders, in one round trip: Parse if the statement isn't kept, Bind, Describe,
     /// Execute and Sync. Its rows go to `sink`; with `fetch_rows`, Execute asks for that many at a time, with Flush in
-    /// place of Sync until the last, so that the portal stays open between them.
+    /// place of Sync until the last, so that the portal stays open between them. A COPY goes with Flush too, and Sync
+    /// once it has ended: the server drops a Sync that comes while it waits for a COPY's data.
     fn run(&mut self, sql: &str, params: &[Value], fetch_rows: u32, sink: &mut Sink) -> Result<Outcome, DbError> {
         let text = PostgresConnection::numbered(sql, params.len())?;
         let mut outcome = self.run_once(&text, params, fetch_rows, sink)?;
@@ -602,13 +604,14 @@ impl PostgresConnection {
 
     /// `run` without the retry; says whether to retry.
     fn run_once(&mut self, text: &str, params: &[Value], fetch_rows: u32, sink: &mut Sink) -> Result<(Outcome, bool), DbError> {
+        let flushes = fetch_rows > 0 || sql::is_copy(text);
         let mut out = Writer::new();
         let (name, is_new, closes) = self.begin_query(&mut out, text)?;
         let written = (|| {
             out.bind(&name, params)?;
             out.describe_portal()?;
             out.execute(fetch_rows)?;
-            if fetch_rows > 0 { out.flush() } else { out.sync() }
+            if flushes { out.flush() } else { out.sync() }
         })();
         if let Err(error) = written {
             self.abandon(text, &name, is_new, closes);
@@ -616,7 +619,7 @@ impl PostgresConnection {
         }
         self.channel.write_all(out.bytes())?;
         let mut outcome = Outcome::default();
-        if fetch_rows == 0 {
+        if !flushes {
             self.read(&mut outcome, sink, Until::Ready)?;
         } else {
             self.read(&mut outcome, sink, Until::ExecuteEnds)?;
@@ -649,6 +652,8 @@ impl PostgresConnection {
         // Each statement keeps its name for the whole pipeline only if the cache holds them all at once; otherwise the
         // unnamed statement is parsed again whenever the text changes.
         let named = self.statements.capacity >= distinct.len();
+        // A COPY's runs go one at a time: a server that waits for a COPY's data ends the session at a Bind.
+        let chunk = if distinct.iter().any(|text| sql::is_copy(text)) { 1 } else { BATCH_CHUNK };
         let mut closes = std::mem::take(&mut self.to_close);
         let mut statements: Vec<(&str, String, bool)> = Vec::new();
         if named {
@@ -673,7 +678,7 @@ impl PostgresConnection {
         while start < runs.len() && write_error.is_none() {
             let mut end = start;
             let mut written = Ok(());
-            while end < runs.len() && end - start < BATCH_CHUNK && out.bytes().len() < BATCH_BYTES {
+            while end < runs.len() && end - start < chunk && out.bytes().len() < BATCH_BYTES {
                 let (text, params) = runs[end];
                 written = (|| {
                     let name = if named {

@@ -211,6 +211,12 @@ libpq would have brought OpenSSL and Kerberos, global state that Rattle's FFI co
 
 - Every `execute` and `query` goes over the extended protocol, Parse, Bind, Describe, Execute and Sync in one write and one round trip, so a parameter never becomes SQL text and a call runs one statement: Parse refuses a second one.
   `execute_batch` uses the simple protocol, which runs a script.
+- **COPY to or from the client is not supported, and goes with Flush in place of Sync (#112).**
+  The driver answers a `COPY … FROM STDIN` with CopyFail, so its caller gets SQLSTATE 57014, and drops the data of a `COPY … TO STDOUT`.
+  A server that waits for a COPY's data ignores a Sync, and after the error it skips everything up to one, so `execute` and `query`, whose Sync went out with Execute, waited for ever.
+  Now a statement whose first word is COPY is sent as one with a fetch size is, with Flush, and its Sync goes once the COPY has ended, so there is one Sync and one ReadyForQuery however it ends, for one round trip more.
+  A second Sync after the CopyFail, as #112 proposed, was tried and rejected: PostgreSQL refuses a COPY into a view after it has asked for the data and before it reads anything, so it answers the first Sync and the second too, and the next statement on the connection got no rows.
+  In `execute_many` a COPY's runs go one at a time, since a Bind that comes while the server waits for data ends the session ("protocol synchronization was lost").
 - Each connection keeps up to `statement_cache` statements parsed under names of its own (`keratine_1`, …), by their SQL text, as the MySQL driver keeps its prepared statements; the one used longest ago is closed to make room, and its Close rides in the next round's write.
   A kept statement that the server lost (SQLSTATE 26000, after `DISCARD ALL`) or that no longer fits its table (0A000, "cached plan must not change result type") is parsed again and run once more, but only outside a transaction, since inside one the error has already aborted it.
 - Parameters go as text with no type, and the server reads each as the type its place wants.
