@@ -666,7 +666,7 @@ fn answer(shared: &Shared, job: Job) {
 
 /// Tells the observers of a request that the server refused, and gives the response that says so.
 fn refusal(shared: &Shared, conn: &H2Conn, status: Status, method: Option<Method>, target: Option<&str>, started: Instant) -> Response {
-    shared.app.report_refused(&Refused { status, method, target, peer: &conn.peer, elapsed: started.elapsed() });
+    shared.app.report_refused(&Refused { status, method, target, peer: &conn.peer, is_secure: conn.is_secure, elapsed: started.elapsed() });
     refusal_of(status)
 }
 

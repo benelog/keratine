@@ -38,6 +38,10 @@ Each offers an observer trait instead, `RequestObserver` with `App::observe` and
 - **A refused request is observed too.**
   A request that the server answers before it is whole, a 400, 408, 413, 431 or 501, never reaches `App::handle`, so the server tells the observers itself, through `RequestObserver::refused`, before it sends the error.
   It carries the method and target when the head was read, and `keratine-otel` makes it a server span of its own trace, named `HTTP` with the method `_OTHER` when the head couldn't be read.
+  It says whether the connection was TLS too, as `is_secure` and `scheme()`, since there is no `Request` to ask, so `url.scheme` is `https` over TLS in the span and in the metric of a refused request as of a served one (#119).
+  Until then `keratine-otel` wrote the literal `http` for every request, though `Request::scheme` knew.
+  The field is a `bool` and not the scheme's text, so that an observer asks the same two questions of a `Refused` as of a `Request`.
+  `keratine-tls`'s tests check it, with an `Otel` on a server that listens in cleartext and over TLS, over HTTP/1.1 and HTTP/2; the certificates are there, and `keratine-tls` takes `keratine-otel` for its tests alone.
   A connection that closes between requests, or idles out, is not a request and is not reported.
 - **Sampling follows the caller.**
   A request whose `traceparent` says unsampled sends nothing, and every other request is traced, which is right for development; a ratio sampler can come when a production deployment needs one.

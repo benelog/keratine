@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use crate::request::scheme_of;
 use crate::{HttpError, Method, Request, Response, Status};
 
 /// What a `RequestObserver` learns of a request once its response is final.
@@ -26,9 +27,18 @@ pub struct Refused<'a> {
     pub target: Option<&'a str>,
     /// The peer's address, as `Request::remote_addr` gives it.
     pub peer: &'a str,
+    /// Whether it came over TLS, to the server itself, as `Request::is_secure` gives it.
+    pub is_secure: bool,
     /// The time from when the server began to wait for the request's head, which on a kept-alive connection
     /// includes the wait for the client to start it.
     pub elapsed: Duration,
+}
+
+impl Refused<'_> {
+    /// `https` for a request that came over TLS, and `http` otherwise, as `Request::scheme` gives it.
+    pub fn scheme(&self) -> &'static str {
+        scheme_of(self.is_secure)
+    }
 }
 
 /// Sees each request that `App::handle` runs, as a tracer or a metrics counter does, without changing it.

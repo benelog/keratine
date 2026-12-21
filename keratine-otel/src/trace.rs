@@ -239,8 +239,8 @@ impl Otel {
     }
 
     /// The attributes of `http.server.request.duration`.
-    fn request_attributes(method: &str, route: Option<&str>, status: Status) -> Vec<(String, Value)> {
-        let mut attributes = vec![(String::from("http.request.method"), Value::from(method)), (String::from("url.scheme"), Value::from("http"))];
+    fn request_attributes(method: &str, scheme: &str, route: Option<&str>, status: Status) -> Vec<(String, Value)> {
+        let mut attributes = vec![(String::from("http.request.method"), Value::from(method)), (String::from("url.scheme"), Value::from(scheme))];
         if let Some(route) = route {
             attributes.push((String::from("http.route"), Value::from(route)));
         }
@@ -323,7 +323,7 @@ impl RequestObserver for Otel {
         let end = current.start.saturating_add(nanos(outcome.elapsed));
         let mut span = Span::new(current.context, current.parent, &name, SpanKind::Server, current.start, end);
         let status = outcome.response.status();
-        span.set("http.request.method", method).set("url.scheme", "http").set("url.path", request.path());
+        span.set("http.request.method", method).set("url.scheme", request.scheme()).set("url.path", request.path());
         if !request.query_string().is_empty() {
             span.set("url.query", request.query_string());
         }
@@ -344,7 +344,7 @@ impl RequestObserver for Otel {
         if let Some(agent) = request.header("User-Agent") {
             span.set("user_agent.original", agent);
         }
-        self.measure(true, Otel::request_attributes(method, outcome.route, status), outcome.elapsed);
+        self.measure(true, Otel::request_attributes(method, request.scheme(), outcome.route, status), outcome.elapsed);
         // A 4xx is the client's mistake, so OpenTelemetry leaves a server span's status unset for it.
         if status.is_server_error() {
             let code = status.code().to_string();
@@ -370,7 +370,7 @@ impl RequestObserver for Otel {
             None => ("HTTP", "_OTHER"),
         };
         let mut span = Span::new(context, None, name, SpanKind::Server, start, end);
-        span.set("http.request.method", method).set("url.scheme", "http");
+        span.set("http.request.method", method).set("url.scheme", refused.scheme());
         if let Some(target) = refused.target {
             let (path, query) = match target.split_once('?') {
                 Some((path, query)) => (path, query),
@@ -383,7 +383,7 @@ impl RequestObserver for Otel {
         }
         span.set("http.response.status_code", refused.status.code());
         span.set("client.address", peer_address(refused.peer));
-        self.measure(true, Otel::request_attributes(method, None, refused.status), refused.elapsed);
+        self.measure(true, Otel::request_attributes(method, refused.scheme(), None, refused.status), refused.elapsed);
         if refused.status.is_server_error() {
             let code = refused.status.code().to_string();
             span.set("error.type", code.as_str());

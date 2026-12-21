@@ -391,6 +391,7 @@ app.observe(Slow);
 
 `Outcome` has `response`, `route` (the pattern that ran, such as `/api/todos/{id}`, or `None`), `error` and `elapsed`.
 `started(&self, &Request)` and `refused(&self, &Refused)` have empty defaults; `refused` is called for a request that the server answered before it was whole.
+`Refused` has `status`, `method` and `target` (`None` if the head couldn't be read), `peer`, `is_secure`, with `scheme()` over it as `Request` has, and `elapsed`.
 `started` and `finished` come on the thread that runs the request, with nothing else on it in between.
 An observer must not panic.
 

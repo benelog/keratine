@@ -243,14 +243,15 @@ fn summarizes_statements() {
 fn a_refused_request_is_a_span_of_its_own() {
     let (_app, otel, keeper) = setup();
     let elapsed = Duration::from_millis(3);
-    otel.refused(&Refused { status: Status::PAYLOAD_TOO_LARGE, method: Some(Method::Post), target: Some("/orders?draft=1"), peer: "127.0.0.1:5000", elapsed });
-    otel.refused(&Refused { status: Status::NOT_IMPLEMENTED, method: None, target: None, peer: "[::1]:5000", elapsed });
+    otel.refused(&Refused { status: Status::PAYLOAD_TOO_LARGE, method: Some(Method::Post), target: Some("/orders?draft=1"), peer: "127.0.0.1:5000", is_secure: true, elapsed });
+    otel.refused(&Refused { status: Status::NOT_IMPLEMENTED, method: None, target: None, peer: "[::1]:5000", is_secure: false, elapsed });
     let spans = spans(&otel, &keeper);
     assert_eq!(spans.len(), 2);
     let large = &spans[0];
     assert_eq!(large.str_field("name").unwrap(), "POST");
     assert_eq!(large.i64_field("kind").unwrap(), 2);
     assert_eq!(text(large, "http.request.method"), "POST");
+    assert_eq!(text(large, "url.scheme"), "https");
     assert_eq!(text(large, "url.path"), "/orders");
     assert_eq!(text(large, "url.query"), "draft=1");
     assert_eq!(text(large, "http.response.status_code"), "413");
@@ -262,6 +263,7 @@ fn a_refused_request_is_a_span_of_its_own() {
     let unknown = &spans[1];
     assert_eq!(unknown.str_field("name").unwrap(), "HTTP");
     assert_eq!(text(unknown, "http.request.method"), "_OTHER");
+    assert_eq!(text(unknown, "url.scheme"), "http");
     assert_eq!(text(unknown, "client.address"), "::1");
     assert_eq!(text(unknown, "error.type"), "501");
     assert_eq!(unknown.get("status").unwrap().i64_field("code").unwrap(), 2);
@@ -333,6 +335,35 @@ fn sends_durations_and_pool_state_as_metrics() {
     let pending = metrics_named(&metrics, "db.client.connection.pending_requests");
     assert_eq!(pending.get("sum").unwrap().get("dataPoints").unwrap().at(0).unwrap().str_field("asInt").unwrap(), "0");
     drop(held);
+}
+
+#[test]
+fn the_scheme_is_the_connections_in_spans_and_metrics() {
+    let (spans_kept, metrics) = (Keeper { bodies: Arc::new(Mutex::new(Vec::new())) }, Keeper { bodies: Arc::new(Mutex::new(Vec::new())) });
+    let config = ExporterConfig { max_queue: 1000, max_batch: 1000, interval: Duration::from_secs(60) };
+    let otel = Otel::with_sinks("shop", spans_kept.clone(), metrics.clone(), Duration::from_secs(60), config);
+    let mut app = App::new();
+    app.get("/health", |_: &Request| Ok(Response::text("ok")));
+    app.observe(otel.clone());
+    app.handle(Request::new(Method::Get, "/health").with_secure(true));
+    app.handle(Request::new(Method::Get, "/health"));
+    let elapsed = Duration::from_millis(3);
+    for is_secure in [true, false] {
+        otel.refused(&Refused { status: Status::PAYLOAD_TOO_LARGE, method: None, target: None, peer: "127.0.0.1:5000", is_secure, elapsed });
+    }
+
+    let schemes: Vec<String> = spans(&otel, &spans_kept).iter().map(|span: &Json| text(span, "url.scheme")).collect();
+    assert_eq!(schemes, vec!["https", "http", "https", "http"]);
+    let requests = metrics_named(&metrics, "http.server.request.duration");
+    let points = requests.get("histogram").unwrap().get("dataPoints").unwrap().clone();
+    let mut seen: Vec<String> = points
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point: &Json| format!("{} {} {}", text(point, "url.scheme"), text(point, "http.response.status_code"), point.str_field("count").unwrap()))
+        .collect();
+    seen.sort();
+    assert_eq!(seen, vec!["http 200 1", "http 413 1", "https 200 1", "https 413 1"]);
 }
 
 #[test]

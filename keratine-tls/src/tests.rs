@@ -17,13 +17,15 @@
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use kera_otlp::{ExporterConfig, Sink};
 use kera_tls::{TlsConfig, TrustAnchors};
-use keratine::{App, Listen, Request, Response, Server, ServerConfig};
+use keratine::{App, Json, Listen, Request, Response, Server, ServerConfig};
 use keratine_client::{Client, ClientConfig};
+use keratine_otel::Otel;
 
 use crate::*;
 
@@ -373,4 +375,148 @@ fn mistakes_in_the_certificate_or_key_fail_before_the_server_starts() {
     assert!(once.start(&[&b"http/1.1"[..]]).is_ok());
     let app = App::new();
     assert!(app.serve(vec![Listen::tls("127.0.0.1:0", once)]).is_err());
+}
+
+/// Keeps what an `Otel` sends.
+#[derive(Clone)]
+struct Keeper {
+    bodies: Arc<Mutex<Vec<String>>>,
+}
+
+impl Keeper {
+    fn new() -> Keeper {
+        Keeper { bodies: Arc::new(Mutex::new(Vec::new())) }
+    }
+}
+
+impl Sink for Keeper {
+    fn send(&mut self, body: &str) -> Result<(), String> {
+        self.bodies.lock().unwrap().push(String::from(body));
+        Ok(())
+    }
+
+    fn describe(&self) -> String {
+        String::from("memory")
+    }
+}
+
+/// `url.scheme` and `http.response.status_code` of a span or a point.
+fn scheme_and_status(of: &Json) -> String {
+    let mut scheme = String::from("-");
+    let mut status = String::from("-");
+    for entry in of.get("attributes").unwrap().as_array().unwrap() {
+        let value = entry.get("value").unwrap();
+        match entry.str_field("key").unwrap().as_str() {
+            "url.scheme" => scheme = value.str_field("stringValue").unwrap(),
+            "http.response.status_code" => status = value.str_field("intValue").unwrap(),
+            _ => {}
+        }
+    }
+    format!("{} {}", scheme, status)
+}
+
+/// What the spans say of a server's requests, and what the points of `http.server.request.duration` say, each sorted.
+/// `ask` gets the ports for cleartext and for TLS.
+fn observed(ask: fn(u16, u16)) -> (Vec<String>, Vec<String>) {
+    let (spans, metrics) = (Keeper::new(), Keeper::new());
+    let minute = Duration::from_secs(60);
+    let config = ExporterConfig { max_queue: 1000, max_batch: 1000, interval: minute };
+    let otel = Otel::with_sinks("shop", spans.clone(), metrics.clone(), minute, config);
+    let mut app = App::new();
+    app.get("/health", |_: &Request| Ok(Response::text("ok")));
+    app.post("/echo", |req: &Request| Ok(Response::bytes("application/octet-stream", req.body().to_vec())));
+    app.observe(otel.clone());
+    app.config(ServerConfig { workers: 2, http2: true, max_body_bytes: 1000, ..ServerConfig::default() });
+    let server = app.serve(vec![Listen::plain("127.0.0.1:0"), Listen::tls("127.0.0.1:0", tls())]).unwrap();
+    ask(server.port(), tls_port(&server));
+    server.stop();
+    assert!(otel.flush(Duration::from_secs(10)));
+
+    let mut in_spans = Vec::new();
+    for body in spans.bodies.lock().unwrap().iter() {
+        let json = Json::parse(body).unwrap();
+        let scope = json.get("resourceSpans").unwrap().at(0).unwrap().get("scopeSpans").unwrap().at(0).unwrap();
+        in_spans.extend(scope.get("spans").unwrap().as_array().unwrap().iter().map(scheme_and_status));
+    }
+    let mut in_metrics = Vec::new();
+    let last = Json::parse(metrics.bodies.lock().unwrap().last().unwrap()).unwrap();
+    let scope = last.get("resourceMetrics").unwrap().at(0).unwrap().get("scopeMetrics").unwrap().at(0).unwrap();
+    for metric in scope.get("metrics").unwrap().as_array().unwrap() {
+        if metric.str_field("name").unwrap() == "http.server.request.duration" {
+            let points = metric.get("histogram").unwrap().get("dataPoints").unwrap();
+            in_metrics.extend(points.as_array().unwrap().iter().map(scheme_and_status));
+        }
+    }
+    in_spans.sort();
+    in_metrics.sort();
+    (in_spans, in_metrics)
+}
+
+/// What a server answers to `request` before it closes the connection.
+fn answer_to<S: Read + Write>(mut stream: S, request: &[u8]) -> String {
+    stream.write_all(request).unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    String::from_utf8(answer).unwrap()
+}
+
+const HEALTH: &[u8] = b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+/// Refused for its length, before any of its body is sent.
+const TOO_LARGE: &[u8] = b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2000\r\n\r\n";
+/// Refused for its head, so the observers learn no method and no target.
+const NO_HOST: &[u8] = b"GET /health HTTP/1.1\r\n\r\n";
+
+#[test]
+fn a_request_over_tls_is_observed_as_https_over_http1() {
+    let (spans, metrics) = observed(|_, port| {
+        assert!(answer_to(connect(port), HEALTH).starts_with("HTTP/1.1 200 "));
+    });
+    assert_eq!((spans, metrics), (vec![String::from("https 200")], vec![String::from("https 200")]));
+}
+
+#[test]
+fn a_request_over_tls_is_observed_as_https_over_http2() {
+    let (spans, metrics) = observed(|_, port| {
+        let response = client(true).get(&format!("https://localhost:{}/health", port)).unwrap();
+        assert!(response.is_http2());
+        assert_eq!(response.status(), 200);
+    });
+    assert_eq!((spans, metrics), (vec![String::from("https 200")], vec![String::from("https 200")]));
+}
+
+#[test]
+fn a_request_refused_over_tls_is_observed_as_https_over_http1() {
+    let (spans, metrics) = observed(|_, port| {
+        assert!(answer_to(connect(port), TOO_LARGE).starts_with("HTTP/1.1 413 "));
+        assert!(answer_to(connect(port), NO_HOST).starts_with("HTTP/1.1 400 "));
+    });
+    let https = vec![String::from("https 400"), String::from("https 413")];
+    assert_eq!((spans, metrics), (https.clone(), https));
+}
+
+#[test]
+fn a_request_refused_over_tls_is_observed_as_https_over_http2() {
+    let (spans, metrics) = observed(|_, port| {
+        let request = keratine_client::Request::post(&format!("https://localhost:{}/echo", port)).unwrap().body(vec![7; 2000]);
+        let response = client(true).send(&request).unwrap();
+        assert!(response.is_http2());
+        assert_eq!(response.status(), 413);
+    });
+    assert_eq!((spans, metrics), (vec![String::from("https 413")], vec![String::from("https 413")]));
+}
+
+#[test]
+fn cleartext_is_observed_as_http_beside_tls() {
+    let (spans, metrics) = observed(|plain, secure| {
+        let cleartext = || {
+            let stream = TcpStream::connect(("127.0.0.1", plain)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream
+        };
+        assert!(answer_to(cleartext(), HEALTH).starts_with("HTTP/1.1 200 "));
+        assert!(answer_to(cleartext(), TOO_LARGE).starts_with("HTTP/1.1 413 "));
+        assert!(answer_to(connect(secure), HEALTH).starts_with("HTTP/1.1 200 "));
+    });
+    let both = vec![String::from("http 200"), String::from("http 413"), String::from("https 200")];
+    assert_eq!((spans, metrics), (both.clone(), both));
 }

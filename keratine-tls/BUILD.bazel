@@ -5,7 +5,11 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 # no HTTPS builds and proves none of the TLS stack.
 rattle_library(
     name = "keratine_tls",
-    test_deps = ["//keratine-client:keratine_client"],
+    test_deps = [
+        "//kera-otlp:kera_otlp",
+        "//keratine-client:keratine_client",
+        "//keratine-otel:keratine_otel",
+    ],
     deps = [
         "//kera-tls:kera_tls",
         "//kera-wipe:kera_wipe",

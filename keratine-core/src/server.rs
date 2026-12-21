@@ -2120,6 +2120,7 @@ fn refuse(shared: &Shared, conn: &mut Conn, failure: Failure, asked: Option<Aske
             method: asked.as_ref().map(|asked: &Asked| asked.method),
             target: asked.as_ref().map(|asked: &Asked| asked.target.as_str()),
             peer: &peer,
+            is_secure: conn.link.is_secure(),
             elapsed: conn.started.elapsed(),
         });
         let _ = conn.link.send(&response_bytes(refusal(status), false, false, false));

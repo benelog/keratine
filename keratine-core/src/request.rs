@@ -142,11 +142,7 @@ impl Request {
 
     /// `https` for a request that came over TLS, and `http` otherwise, as `is_secure` tells.
     pub fn scheme(&self) -> &'static str {
-        if self.is_secure {
-            "https"
-        } else {
-            "http"
-        }
+        scheme_of(self.is_secure)
     }
 
     pub fn accepts_json(&self) -> bool {
@@ -303,4 +299,13 @@ fn all_of(pairs: Vec<(String, String)>, name: &str) -> Vec<String> {
         }
     }
     values
+}
+
+/// The URI scheme of a request, by whether it came over TLS.
+pub(crate) fn scheme_of(is_secure: bool) -> &'static str {
+    if is_secure {
+        "https"
+    } else {
+        "http"
+    }
 }
