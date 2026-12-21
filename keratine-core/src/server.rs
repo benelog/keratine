@@ -701,12 +701,23 @@ pub(crate) fn soft_limit_note(soft: u64, hard: u64, max_connections: usize) -> O
 pub(crate) fn default_max_buffered_bytes() -> usize {
     let group = kera_cgroup::memory_limit();
     let machine = std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| mem_total(&text));
+    buffered_bytes_for(group, machine)
+}
+
+/// `max_buffered_bytes`' default for a control group's limit and a machine's memory, in bytes, either unknown.
+pub(crate) fn buffered_bytes_for(group: Option<u64>, machine: Option<u64>) -> usize {
     let memory = match (group, machine) {
         (Some(group), Some(machine)) => group.min(machine),
         (Some(memory), None) | (None, Some(memory)) => memory,
         (None, None) => return BUFFERED_BYTES_UNKNOWN,
     };
     usize::try_from(memory / 4).unwrap_or(usize::MAX).max(1)
+}
+
+/// What `start` logs of the bytes of request bodies that it holds at most, `max_buffered_bytes` or `max_body_bytes` if
+/// that is more, so that the default that the memory chose shows in every program's log, as the workers do (#80).
+pub(crate) fn buffered_note(limit: usize) -> String {
+    format!("keratine: request bodies held to {} bytes ({} MiB) at once", limit, limit >> 20)
 }
 
 /// The bytes that `/proc/meminfo`'s `MemTotal` line gives, in kB there.
@@ -806,6 +817,7 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
     });
     let mut server = Server { addresses, shared, threads: Vec::with_capacity(count + 1) };
     info!(server.shared.app.logs().server, "keratine: {} workers in {} {}", count, shard_total, if shard_total == 1 { "shard" } else { "shards" });
+    info!(server.shared.app.logs().server, "{}", buffered_note(server.shared.budget.limit));
     // Rattle's std can't raise the soft limit on descriptors to the hard one, as Go and the JVM do, so it says how (#79).
     if let Some((soft, hard)) = descriptor_limits() {
         if let Some(note) = soft_limit_note(soft, hard, server.shared.app.server_config().max_connections) {

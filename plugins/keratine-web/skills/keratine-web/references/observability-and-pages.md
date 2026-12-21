@@ -59,7 +59,7 @@ fn main() {
 
 - The logger is the first argument of every macro: `info!(log, "added {}", id)`. A record whose level is off formats nothing.
 - `root.named("app.repository")` makes a logger of that name; names are absolute, and a logger is cheap to clone into a closure.
-- Keratine's own loggers are `keratine.app` (a 5xx's message, at `ERROR`), `keratine.requests` (each request, with `log_requests`) and `keratine.server` (the startup line `keratine: 32 workers in 8 shards` at `INFO`, a signal and the stop that follows it, and an `accept` or `epoll` failure). `keratine=warn` in the spec quiets all three, the startup line included.
+- Keratine's own loggers are `keratine.app` (a 5xx's message, at `ERROR`), `keratine.requests` (each request, with `log_requests`) and `keratine.server` (the startup lines `keratine: 32 workers in 8 shards` and `keratine: request bodies held to 8141677568 bytes (7764 MiB) at once` at `INFO`, a signal and the stop that follows it, and an `accept` or `epoll` failure). `keratine=warn` in the spec quiets all three, the startup lines included.
 - Without `App::logger`, those messages go to standard error at `INFO` as plain lines.
 - Levels are fixed when the logger is built. `.spec(...)` and `Pattern::parse(...)` return `Result<_, String>`, so a typo shows at startup.
 - A failing appender, such as a file on a full disk, never panics: it says so once on standard error and drops records until it works again.

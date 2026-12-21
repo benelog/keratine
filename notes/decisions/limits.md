@@ -29,7 +29,7 @@ Pausing the reads of a connection that finds no room, in place of a 503, was rej
 The default is a quarter of the smaller of the process's control group's `memory.max`, found through `/proc/self/cgroup`, and the machine's `MemTotal`, or 1 GiB if neither can be read, and never less than `max_body_bytes`, so that one body of the largest size fits when nothing else is held: 128 MiB in Cloud Run's default 512 MiB, a dozen bodies of 10 MiB at once, and 7.6 GiB on the machine that measured it.
 A fixed default was rejected: 1 GiB protects nothing in a container of 512 MiB and refuses uploads needlessly on a large machine.
 Since #67, `kera_cgroup::memory_limit` reads it, and cgroup v1's `memory.limit_in_bytes` too, in the process's group and each above it ("Processors and memory from the control group (#67)" in `decisions/server.md`).
-It bounds bodies only: heads, responses and what handlers make are not counted.
+It bounds bodies only: heads, responses and what handlers make are not counted, and "The byte limit in a container (#80)" below says what that leaves out and checks the limit under `docker run --memory`.
 
 **`max_queued_requests`: 4,096 HTTP/2 requests waiting by default.**
 Over HTTP/1.1 `workers` already is the limit that Jetty's `maxRequestCount` sets: a request waits in its socket, unread, until a worker takes the connection's event, which costs the server nothing, and a 503 there would turn a wait into a failure, so HTTP/1.1 gets no new limit.
@@ -61,3 +61,50 @@ It is a warning, though every start under systemd's default gives it, since it c
 A program that wants to keep the soft limit, as Go's notes say of old C children, needs nothing now; once std can set a limit, the raise goes before `ServerConfig::default()` reads it, which `App::new` calls, and such a program sets the hard limit to the soft one before it starts, as Go's notes advise.
 
 `a_soft_descriptor_limit_below_the_hard_one_is_noted_at_startup` checks the default against `descriptor_limits` and the note's numbers for 1,024 under 524,288, and that a program asking for 100 connections, or limits that are the same, get none; `keratine-core/stop:descriptors_test` starts `serve` under `ulimit -Sn 1024` below the sandbox's hard limit and finds the note in its standard error, and none under a soft limit equal to the hard one.
+
+## The byte limit in a container (#80)
+
+`max_buffered_bytes` had been checked by unit tests alone, so #80 ran `example-todo` under `docker run --memory`, as #67 ran it under `--cpus`.
+`start` now logs the limit it holds bodies to at `INFO`, after the workers, as `keratine: request bodies held to 67108864 bytes (64 MiB) at once`: `max_buffered_bytes`, or `max_body_bytes` if that is more, so the default that the memory chose shows in every program's log.
+`server::buffered_bytes_for` is the default's arithmetic on a group's limit and a machine's memory, which `the_byte_limit_is_a_quarter_of_the_memory_and_is_logged_at_startup` checks at 256 and 512 MiB, at a group above the machine, at neither known, and against what this process's group and `/proc/meminfo` say, with the line's text.
+
+**The runs.**
+On 21 December 2026, with Docker 29.10.1 on cgroup v2 and the 8-processor, 30 GiB machine of #67, `example-todo` built at `1894a4a` with this change (`bazel build //example-todo:todo`, the dev build), its binary mounted into `ubuntu:24.04`, `--cpuset-cpus 6,7` as in #67, and `--memory-swap` equal to `--memory`, so that the container has no swap, as on Cloud Run and Kubernetes' default.
+A client on the host opened 30 connections at once, each posting a JSON todo of 9 MiB (`{"title":"xxx…"}`) to `/api/todos` under the default `max_body_bytes` of 10 MiB, sent each body but its last byte, held them 4 seconds, then sent the last bytes; the handler answers 422, since the title is longer than 200 characters, after `body_json` has parsed it.
+`memory.current` and `memory.peak` were read from the container's group on the host, `system.slice/docker-ID.scope`; an idle server used 4 MiB.
+
+| `--memory` | The server started | The flood | Bodies held, refused | `memory.current` while held | `memory.peak` |
+|---|---|---|---|---|---|
+| 256m | `keratine: request bodies held to 67108864 bytes (64 MiB) at once` | HTTP/1.1, each waiting for `100 Continue` | 7 got `100 Continue`, 23 got 503 at their heads | 70 MiB | 88 MiB |
+| 256m | | HTTP/1.1, each sending its body at once | 7 held; the server answered 23 with 503 and closed them while they sent (`EPIPE` in the client) | 89 MiB | 107 MiB |
+| 256m | | HTTP/2, `curl --http2-prior-knowledge -Z`, 30 streams on one connection | 7 answered 422, 23 got 503 | | 107 MiB |
+| 512m | `keratine: request bodies held to 134217728 bytes (128 MiB) at once` | HTTP/1.1, waiting for `100 Continue` | 14 got it, 16 got 503 | 131 MiB | 132 MiB |
+| 512m | | HTTP/1.1, at once | 14 held, 16 closed after their 503 | 149 MiB | 151 MiB |
+| 512m | | HTTP/2, one connection | 14 answered 422, 16 got 503 | | 168 MiB |
+| 256m, `max_buffered_bytes: usize::MAX` | `… 18446744073709551615 bytes …` | HTTP/1.1, waiting for `100 Continue` | 29 got `100 Continue` | | the OOM killer ended it: exit 137, `OOMKilled=true` |
+
+Every held body was answered once its last byte came, and no container but the last lost its server.
+None of the 503s showed in the container's log, though `example-todo` calls `log_requests`: the request log has only the requests that a handler or the router answered, and a refusal reaches the observers alone, so a server that refuses for its limit says so only to one that is installed, such as `keratine-otel`'s.
+The last row is a scratch build whose `main.rs` turned the limit off, made to see what the same flood does without it: 28 bodies of 9 MiB are 252 MiB, and the kernel killed the server before the client sent their last bytes.
+gVisor wasn't tried: `docker info` on this machine listed only `runc` and `io.containerd.runc.v2` on 21 December 2026, where #67's runs had `runsc` registered, so whether gVisor's v1 layout shows `memory.limit_in_bytes`, as it showed the CPU quota, is unchecked.
+
+**What the limit leaves out, as measured.**
+At the peak, the container held 1.3 to 1.7 times the bytes of bodies that the limit counted: 107 MiB under a limit of 64 MiB, of which 63 MiB were bodies, and 168 MiB under 128 MiB, of which 126 MiB were.
+The rest is what the limit doesn't count:
+
+- **A body's buffer beyond its length, and its copies.**
+  The bytes of a body gather in the connection's `Inbox`, a `Vec` that `extend_from_slice` grows by doubling, and `take` gives the handler that same buffer, splitting off what follows; `body_json` then builds the values, here a `String` of the 9 MiB title.
+  So a body in a handler's hands is held about twice for as long as the handler keeps both, which the peaks above, reached after the last bytes came and the handlers parsed, include.
+- **Kernel buffers.**
+  cgroup v2 charges a socket's buffers to the group too, which is the likeliest reason why the flood that sent its bodies at once held 19 MiB more under 256 MiB than the one that waited for `100 Continue`, with the same bodies held.
+- **Heads**, at most `max_head_bytes` a connection: 12 MiB for the 768 connections of the default under a soft limit of 1,024 descriptors, and over HTTP/2 at most `max_queued_requests` heads waiting, 64 MiB at 16 KiB.
+- **What handlers build**, bounded by the workers: each holds what its handler makes, so 8 workers that each build 10 MiB hold 80 MiB, whatever the limit.
+- **Responses.**
+  Over HTTP/1.1 a worker writes its response, finishing in blocking mode within `write_timeout`, so the responses being sent are bounded by the workers too.
+  Over HTTP/2 a response waits in its stream's `out` in `kera-h2` until the client's window opens, and in the connection's `unsent` until the socket takes it; the connection stops reading past 256 KiB unsent, and `write_timeout` closes it if its client stops reading, but until then one connection can hold the responses of the streams it has open, up to `max_concurrent_streams`, and nothing bounds that sum over the connections in bytes.
+
+**Whether any of it should count.**
+Heads, buffers and handlers' values are bounded already, by `max_head_bytes` and `max_connections`, and by the workers, and the quarter that the default takes leaves the other three quarters for them: the 256 MiB container peaked at 107 MiB with the limit full.
+Counting a buffer's capacity in place of its length was rejected: the capacity changes as bytes come, it would refuse bodies whose pages the kernel never gave, and the factor it adds is under the room the default leaves.
+HTTP/2's responses held for clients that don't read are the one part that grows with the connections and not the workers, and they should be bounded, but not by this limit: a response exists only after its handler has run, so a 503 for it would throw away work already done, and a client that reads slowly would get its responses refused instead of late.
+Bounding them belongs in the ring of jobs, which could stop giving a connection's queued requests to workers while its unsent bytes are past the mark at which it stops reading; that is left for an issue of its own, since it changes `take_job` and `kera-h2`'s `out`, not the budget.

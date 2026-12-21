@@ -26,6 +26,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   `ServerConfig::max_connections` stops accepting at three quarters of `ulimit -n` by default, so the connections run out before the descriptors that the program's files and database need, and the excess waits in the kernel's backlog.
   It follows the soft limit, which Rattle's std can't raise to the hard one as Go and the JVM do, so a server whose soft limit is below its hard one, such as 1,024 under systemd's 524,288, says at startup what it holds `max_connections` at and the `ulimit -n` that raises it.
   `max_buffered_bytes`, a quarter of the memory by default, bounds the request bodies held over every connection and both protocols, and `max_queued_requests` (4,096) the HTTP/2 requests that wait for a worker; past either, a request gets 503 with `Retry-After`, before its client sends its body if it waits for `100 Continue`.
+  The server logs the byte limit it chose at startup; it counts bodies alone, not heads, responses or what handlers build, and "The byte limit in a container (#80)" in `notes/decisions/limits.md` says what that leaves out.
 * **HTTP/2 behind a proxy.**
   With `ServerConfig::http2` on, the server also speaks HTTP/2 with prior knowledge on the same port, as Envoy, HAProxy, nginx's `grpc_pass` and gRPC clients without TLS do, and runs a connection's streams on as many workers as are free, up to all but a quarter of them, with the connections that have requests waiting taking turns, and one worker at a time writing a connection's answers outside its lock, those that finish meanwhile in the same write; its limits answer Rapid Reset, CONTINUATION floods, HPACK bombs and settings floods.
 * **HTTPS, and HTTP/2 for browsers.**
@@ -510,7 +511,7 @@ let repository_log = log.named("todo.repository");
 info!(repository_log, "added {}", id);                           // formats nothing when INFO is off
 ```
 
-Keratine's own messages go to `keratine.app` (a 5xx's message), `keratine.requests` (each request, with `log_requests`) and `keratine.server` (the startup line `keratine: 32 workers in 8 shards` at `INFO`, a signal and the stop that follows it, and an `accept` or `epoll` failure).
+Keratine's own messages go to `keratine.app` (a 5xx's message), `keratine.requests` (each request, with `log_requests`) and `keratine.server` (the startup lines `keratine: 32 workers in 8 shards` and `keratine: request bodies held to 8141677568 bytes (7764 MiB) at once` at `INFO`, a signal and the stop that follows it, and an `accept` or `epoll` failure).
 `Async` writes an appender's records from a thread of its own, through queues of 8,192 records in all, one for each thread that logs so that workers share no lock, which drop request lines rather than slow the server when they are full and hold warnings until there is room, and `log.flush(timeout)` writes what is queued before the program exits; it took the cost of `log_requests` on `example-todo` from about a quarter of its rate to about an eighth (`notes/load.md`).
 Its writer gathers records for 10 ms before it writes them, so a burst of requests wakes it once at most and costs one write a batch, which cut the server's processor time for a `/health` request by about a sixth (`notes/load.md`, "The request log's wakes (#70)").
 Without `App::logger`, they go to standard error at `INFO`, as `%msg%n`, which prints what Keratine printed before it had a logger.
@@ -657,6 +658,8 @@ The crypto crates' constant time, and that their secrets are wiped, are not prov
   - With `--drain 3`, `example-todo` answers `curl` with `Connection: close`, and over HTTP/2, for the 3 seconds after SIGTERM, then refuses a connection and exits 0; "Draining before stopping, for Kubernetes (#62)" in `notes/decisions/stopping.md` lists the runs.
 - **A container's CPU quota:**
   - `example-todo` under `docker run --cpus 1` starts 8 workers in 1 shard, under runc on cgroup v2, in the host's group namespace, and under gVisor's runsc, which shows cgroup v1; with `--cpus 0.5`, `1.5` and a quota above the processors it rounds up and stays under them; "Processors and memory from the control group (#67)" in `notes/decisions/server.md` lists the runs.
+- **A container's memory limit:**
+  - `example-todo` under `docker run --memory 256m` holds request bodies to 64 MiB and under `512m` to 128 MiB, and says so at startup; thirty bodies of 9 MiB at once got 503 past the limit, over HTTP/1.1 and HTTP/2, and the container stayed under 110 and 170 MiB, where with the limit off the OOM killer ended it; "The byte limit in a container (#80)" in `notes/decisions/limits.md` lists the runs.
 - **The HTTP client, `keratine-client`** (`bazel run //keratine-client:live_check`):
   - It fetches `http://example.com/` and `https://www.google.com/`, and pages framed by `Content-Length` over both, each twice, the second time over the connection that the first one kept.
   - `https://www.google.com/`, `https://github.com/` and `https://example.com/` choose HTTP/2, and four fetches at once from four threads share the origin's one connection.

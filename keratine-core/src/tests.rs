@@ -670,6 +670,24 @@ fn the_limits_default_to_the_descriptors_and_the_memory() {
 }
 
 #[test]
+fn the_byte_limit_is_a_quarter_of_the_memory_and_is_logged_at_startup() {
+    use crate::server::{buffered_bytes_for, buffered_note, default_max_buffered_bytes, mem_total};
+    const MIB: u64 = 1 << 20;
+    // `docker run --memory 256m` and `512m` on a machine of 30 GiB, as #80 ran `example-todo`.
+    assert_eq!(buffered_bytes_for(Some(256 * MIB), Some(30 * 1024 * MIB)), 64 << 20);
+    assert_eq!(buffered_bytes_for(Some(512 * MIB), Some(30 * 1024 * MIB)), 128 << 20);
+    // A group's limit above the machine's memory, or none, leaves the machine's; neither known is 1 GiB.
+    assert_eq!(buffered_bytes_for(Some(64 * 1024 * MIB), Some(8 * 1024 * MIB)), 2 << 30);
+    assert_eq!(buffered_bytes_for(None, Some(8 * 1024 * MIB)), 2 << 30);
+    assert_eq!(buffered_bytes_for(None, None), 1 << 30);
+    assert_eq!(buffered_bytes_for(Some(2), None), 1);
+    // Here, what this process's control group and `/proc/meminfo` say.
+    let machine = std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| mem_total(&text));
+    assert_eq!(default_max_buffered_bytes(), buffered_bytes_for(kera_cgroup::memory_limit(), machine));
+    assert_eq!(buffered_note(64 << 20), "keratine: request bodies held to 67108864 bytes (64 MiB) at once");
+}
+
+#[test]
 fn a_soft_descriptor_limit_below_the_hard_one_is_noted_at_startup() {
     use crate::server::{connections_under, descriptor_limits, soft_limit_note};
     // The default follows the soft limit, which `prlimit64` reads with the hard one (#79).
