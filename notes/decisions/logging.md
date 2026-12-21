@@ -95,3 +95,26 @@ A writer that keeps up finds the queue empty at once, so #57's trace of the O3 `
   Waking for a record at the level that waits for room, as the issue suggested, was left out: a warning is rare, and 10 ms is no later than a reader sees it; a record still queued when the process aborts is lost either way.
   What is left of `log_with` is the copy, its allocations and the queue's lock, which every worker shares: 10 to 12% of its samples spun for that lock.
   A queue for each worker, merged by the writer, would end the spinning at the cost of keeping the order across threads by a counter, and was left for when it shows.
+
+## A log file at the file size limit (#77)
+
+A file that reaches the process's file size limit, `ulimit -f` or `RLIMIT_FSIZE`, makes Linux send `SIGXFSZ` to the thread that writes at it, and the signal's default action ends the process, so a server whose log reached the limit died with status 153, every request in flight with it.
+A write that starts below the limit is cut at it with no signal, but `write_all` then writes the rest at the limit, and that write is the one that signals.
+
+- **`RollingFile` drops the record that would pass the limit, and the append fails.**
+  It reads the limit with `prlimit64` each time it opens the file, and before each write it reads the file's length with `fstat`, so a record whose line would take the file past the limit is not written; the lines of a batch before it are, and it and the rest of the batch are dropped.
+  The failure goes the way of a full disk's: the logger says once on standard error, `kera-log: the logs/todo.log appender failed, and records are dropped until it works again: cannot write logs/todo.log: it would pass the file size limit of 65536 bytes`, the file is closed and opened again at the next record, and a record that still fits, or a file made smaller, or a roll, works again.
+  The length comes from `fstat`, not the appender's count, since another process may append to the same file; under no limit nothing is read, so a program with `ulimit -f unlimited`, the usual case, pays no system call for it.
+  `max_size` below the limit makes the file roll before it reaches it, as the roll is decided first.
+- **Ignoring the signal, as the issue asked, can't be done in Rattle's std.**
+  With `SIGXFSZ` ignored, as nginx ignores it, the write fails with `EFBIG` instead and the appender drops it as it drops a write to a full disk (#74), and that would cover every file the process writes, standard error and SQLite's database included.
+  But the library has no `rt_sigaction` in `std::os::linux`, and `rt_sigprocmask_block`, which would block it to the same effect, is private to `std::signal::Signals::new`, whose `Signal` names seven signals, not `SIGXFSZ`.
+  A line of C would do it, but only `keratine-sqlite` calls C, and a signal's disposition is not SQLite's to set; a program that takes `kera-log` alone links no C at all.
+  So the server's startup ignores nothing, and the guard sits in `kera-log`, which is std alone and which any program takes, not in `keratine-core`, which would protect only a Keratine server.
+- **What it doesn't cover.**
+  `Console`, and the server's own `writeln!` to standard error, still die by `SIGXFSZ` when standard error is a regular file that reaches the limit, as `todo 2>todo.err` under `ulimit -f` does; so does SQLite when its database or journal reaches it.
+  Both wait for a way in Rattle's std to set a signal to ignored, which would make the guard above unneeded too.
+- **Tested.**
+  `kera-log`'s tests give the appender a limit by hand, since `prlimit64` may read a limit but not set one, and see a record that would pass it dropped, a batch keep what fits, a line that another process appended counted, and a roll come before the limit.
+  `//example-todo:file_size_limit_test` runs `example-todo` under `ulimit -f 64`, 65,536 bytes, with a log left 300 bytes short of it, and sees it answer 21 requests, keep the file within the limit, say on standard error that records were dropped, and exit 0 on SIGTERM.
+  With the guard turned off, the same test found no answer to its fourth request, as the program had exited with status 153, `SIGXFSZ`'s, after three request lines.

@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+-- The `requires` of `prlimit64`, which `rolling.rs` calls to read the file size limit: a 16-byte buffer, this
+-- process, a resource that may be read, and no new limit.
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

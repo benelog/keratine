@@ -1,5 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::linux;
 use std::sync::Mutex;
 
 use crate::appender::Appender;
@@ -17,6 +18,9 @@ use crate::pattern::Pattern;
 ///
 /// Days come from the records' own times, so a test clock rolls the file. A file left by an earlier run counts as
 /// begun on the day it was last changed. The file's directory is made if it is missing.
+///
+/// A record that would take the file past the process's file size limit (`ulimit -f`) is dropped, and the append fails,
+/// since Linux ends a process that writes at that limit with `SIGXFSZ`, which Rattle's std can't ignore.
 pub struct RollingFile {
     path: String,
     directory: String,
@@ -27,6 +31,8 @@ pub struct RollingFile {
     keep: Option<usize>,
     keep_days: Option<u64>,
     pattern: Pattern,
+    /// A file size limit that tests set in place of the process's, which the library can read but not set.
+    fixed_limit: Option<u64>,
     state: Mutex<State>,
 }
 
@@ -34,6 +40,8 @@ struct State {
     file: Option<File>,
     size: u64,
     day: u64,
+    /// The file size limit (`RLIMIT_FSIZE`) read when the file was opened, or `None` for no limit.
+    limit: Option<u64>,
 }
 
 /// An archive's name, read back: its day as `2026-12-20` and its index.
@@ -66,7 +74,8 @@ impl RollingFile {
             keep: None,
             keep_days: None,
             pattern: Pattern::default_file(),
-            state: Mutex::new(State { file: None, size: 0, day: 0 }),
+            fixed_limit: None,
+            state: Mutex::new(State { file: None, size: 0, day: 0, limit: None }),
         }
     }
 
@@ -96,6 +105,13 @@ impl RollingFile {
 
     pub fn pattern(mut self, pattern: Pattern) -> RollingFile {
         self.pattern = pattern;
+        self
+    }
+
+    /// Takes `bytes` as the file size limit in place of the process's.
+    #[cfg(test)]
+    pub(crate) fn size_limit(mut self, bytes: u64) -> RollingFile {
+        self.fixed_limit = Some(bytes);
         self
     }
 
@@ -172,6 +188,10 @@ impl RollingFile {
                 }
             }
         }
+        state.limit = match self.fixed_limit {
+            Some(limit) => Some(limit),
+            None => file_size_limit(),
+        };
         state.file = Some(file);
         Ok(())
     }
@@ -242,6 +262,13 @@ impl RollingFile {
                 self.write_out(state, &mut pending)?;
                 self.roll(state, today)?;
             }
+            if let Some(limit) = state.limit {
+                if state.size.saturating_add(line.len() as u64) > limit {
+                    // What fits goes in, and this record and those after it in the batch are dropped.
+                    self.write_out(state, &mut pending)?;
+                    return Err(format!("cannot write {}: it would pass the file size limit of {} bytes", self.path, limit));
+                }
+            }
             pending.extend_from_slice(line.as_bytes());
             // Counted before it is written; after a failure the file is opened again and its length read anew.
             state.size = state.size.saturating_add(line.len() as u64);
@@ -258,6 +285,15 @@ impl RollingFile {
             Some(file) => file,
             None => return Err(format!("{} is not open", self.path)),
         };
+        if let Some(limit) = state.limit {
+            // The count of what this appender wrote misses what another process appends, so the file's own length
+            // decides: a write that starts below the limit is cut at it, and write_all's next write would start at it.
+            let size = file.metadata().map_err(|error| format!("cannot read {}: {}", self.path, error))?.len();
+            if size.saturating_add(pending.len() as u64) > limit {
+                pending.clear();
+                return Err(format!("cannot write {}: it would pass the file size limit of {} bytes", self.path, limit));
+            }
+        }
         file.write_all(pending).map_err(|error| format!("cannot write {}: {}", self.path, error))?;
         pending.clear();
         Ok(())
@@ -275,6 +311,25 @@ impl RollingFile {
             state.file = None;
         }
         written
+    }
+}
+
+/// The process's file size limit (`ulimit -f`, `RLIMIT_FSIZE`), or `None` if there is none or Linux doesn't say.
+///
+/// Linux sends `SIGXFSZ` to a process that writes a regular file at or past it, and the signal's default action ends the
+/// process; ignored, the write would fail with `EFBIG`, but Rattle's std has no `rt_sigaction` to ignore it with, so
+/// the appender keeps below the limit instead (#77).
+fn file_size_limit() -> Option<u64> {
+    const RLIMIT_FSIZE: u32 = 1;
+    let mut limits = [0u8; 16];
+    if linux::prlimit64(0, RLIMIT_FSIZE, 0, &mut limits) != 0 {
+        return None;
+    }
+    let mut soft = [0u8; 8];
+    soft.copy_from_slice(&limits[..8]);
+    match u64::from_le_bytes(soft) {
+        u64::MAX => None,
+        soft => Some(soft),
     }
 }
 

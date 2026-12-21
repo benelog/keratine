@@ -70,6 +70,16 @@ sh_test(
     data = [":todo"],
 )
 
+# Under `ulimit -f`, with the log file near the limit (#77): the records that would pass it are dropped, and it answers,
+# and exits 0 on SIGTERM, where SIGXFSZ would have ended it.
+sh_test(
+    name = "file_size_limit_test",
+    size = "small",
+    srcs = ["file_size_limit_test.sh"],
+    args = ["$(rootpath :todo)"],
+    data = [":todo"],
+)
+
 rattle_test(
     name = "todo_test",
     size = "small",

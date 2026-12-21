@@ -518,6 +518,56 @@ fn a_file_appends_to_what_an_earlier_run_wrote() {
 }
 
 #[test]
+fn a_record_past_the_file_size_limit_is_dropped() {
+    let directory = scratch("limit");
+    let path = format!("{}/app.log", directory);
+    fs::write(&path, "before\n").unwrap();
+    let file = RollingFile::new(&path).pattern(Pattern::parse("%msg%n").unwrap()).size_limit(16);
+    assert_eq!(file.append(&at(Level::Info, "four", &[])), Ok(()));
+    // 12 bytes are in the file, so a line of 5 would take it to 17.
+    let refused = file.append(&at(Level::Info, "five", &[])).unwrap_err();
+    assert!(refused.contains("file size limit of 16 bytes"), "{}", refused);
+    assert_eq!(file.append(&at(Level::Info, "abc", &[])), Ok(()));
+    assert_eq!(read(&path), "before\nfour\nabc\n");
+}
+
+#[test]
+fn a_batch_past_the_file_size_limit_keeps_what_fits() {
+    let directory = scratch("limit_batch");
+    let path = format!("{}/app.log", directory);
+    let file = RollingFile::new(&path).pattern(Pattern::parse("%msg%n").unwrap()).size_limit(10);
+    let records = [at(Level::Info, "one", &[]), at(Level::Info, "two", &[]), at(Level::Info, "six", &[]), at(Level::Info, "x", &[])];
+    assert!(file.append_all(&records).is_err());
+    assert_eq!(read(&path), "one\ntwo\n");
+}
+
+#[test]
+fn the_file_size_limit_counts_what_another_process_appended() {
+    let directory = scratch("limit_other");
+    let path = format!("{}/app.log", directory);
+    let file = RollingFile::new(&path).pattern(Pattern::parse("%msg%n").unwrap()).size_limit(10);
+    assert_eq!(file.append(&at(Level::Info, "one", &[])), Ok(()));
+    let mut other = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    std::io::Write::write_all(&mut other, b"other\n").unwrap();
+    assert!(file.append(&at(Level::Info, "two", &[])).is_err());
+    assert_eq!(read(&path), "one\nother\n");
+}
+
+#[test]
+fn a_file_rolls_before_it_reaches_the_file_size_limit() {
+    let directory = scratch("limit_roll");
+    let path = format!("{}/app.log", directory);
+    let clock = ManualClock::new(DEC_20);
+    // The third record would pass the limit, but it rolls first.
+    let log = file_logger(&clock, RollingFile::new(&path).max_size(10).size_limit(12));
+    info!(log, "aaaa");
+    info!(log, "bbbb");
+    info!(log, "cccc");
+    assert_eq!(read(&path), "cccc\n");
+    assert_eq!(read(&format!("{}/app.2026-12-20.0.log", directory)), "aaaa\nbbbb\n");
+}
+
+#[test]
 fn the_file_default_pattern_has_time_level_thread_and_logger() {
     let directory = scratch("default");
     let path = format!("{}/app.log", directory);
