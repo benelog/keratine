@@ -267,6 +267,7 @@ let todo = db.transaction(|tx| {
   })?;
   ```
 
+- **A transaction that the database ended runs nothing more.** After a deadlock on MySQL or `INSERT OR ROLLBACK` on SQLite, every later statement in the closure is an error, and so is `transaction`, even if the closure swallowed the first error. MySQL commits before DDL, so a `CREATE TABLE` inside `transaction` ends it too; run DDL outside.
 - **`tx.set_rollback_only()`** rolls back even if the closure returns `Ok`, for a dry run or a test that leaves nothing behind.
 - **Who may be called where.** A function that takes `&mut Transaction` has to be called in one. A function that takes `&mut PooledConnection` runs inside one, with `tx`, or outside, with `&mut db.connection()?`.
 

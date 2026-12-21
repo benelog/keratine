@@ -549,3 +549,33 @@ fn a_late_reply_is_not_read_as_the_next_statements() {
     drop(db);
     assert_eq!(server.join().unwrap(), vec!["START TRANSACTION", "UPDATE a"]);
 }
+
+#[test]
+fn after_a_deadlock_the_transaction_runs_nothing_more() {
+    let (db, server) = pool_over(vec![
+        Answer::at_once(fake::ok(OPEN)),
+        // A duplicate key undoes its statement alone, which the driver knows without asking.
+        Answer::at_once(fake::err(1062, "Duplicate entry")),
+        Answer::at_once(fake::ok(OPEN)),
+        // A lock wait that ran out may or may not have ended the transaction; here it hasn't.
+        Answer::at_once(fake::err(1205, "Lock wait timeout exceeded")),
+        Answer::at_once(fake::ok(OPEN)),
+        Answer::at_once(fake::ok(OPEN)),
+        Answer::at_once(fake::err(1213, "Deadlock found")),
+        Answer::at_once(fake::ok(IDLE)),
+        Answer::at_once(fake::ok(IDLE)),
+    ]);
+    let outcome: Result<(), DbError> = db.transaction(|tx| {
+        assert!(tx.execute("INSERT a", params![]).unwrap_err().is_unique_violation());
+        tx.execute("INSERT b", params![])?;
+        assert_eq!(tx.execute("UPDATE c", params![]).unwrap_err().code(), Some(1205));
+        tx.execute("INSERT d", params![])?;
+        assert_eq!(tx.execute("UPDATE e", params![]).unwrap_err().code(), Some(1213));
+        assert!(tx.execute("INSERT f", params![]).is_err());
+        Ok(())
+    });
+    assert!(outcome.unwrap_err().is_concurrency_failure());
+    drop(db);
+    let expected = vec!["START TRANSACTION", "INSERT a", "INSERT b", "UPDATE c", "PING", "INSERT d", "UPDATE e", "PING", "ROLLBACK"];
+    assert_eq!(server.join().unwrap(), expected);
+}

@@ -165,36 +165,45 @@ fn transactions(db: &Database) -> Result<(), DbError> {
     db.execute_batch("DROP TABLE keratine_tx")
 }
 
+/// Two transactions of which each holds one row and wants the other's, so that the server ends one of them; that one's
+/// error, from its second UPDATE, goes to `then`, and what its `transaction` returned comes back. With `nested`, the
+/// second UPDATE runs in a savepoint.
+fn deadlock(db: &Database, nested: bool, then: fn(&mut PooledConnection, DbError) -> Result<u64, DbError>) -> Result<DbError, DbError> {
+    let update = "UPDATE keratine_lock SET n = n + 1 WHERE id = ?";
+    let holds = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
+    let run = move |db: Database, holds: Arc<[AtomicBool; 2]>, me: usize| -> Result<u64, DbError> {
+        db.transaction(|tx| {
+            let held = tx.execute(update, params![me as i64 + 1]);
+            holds[me].store(true, Ordering::SeqCst);
+            held?;
+            while !holds[1 - me].load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let wanted = params![2 - me as i64];
+            let second = if nested { tx.transaction(|inner| inner.execute(update, wanted)) } else { tx.execute(update, wanted) };
+            match second {
+                Ok(changed) => Ok(changed),
+                Err(error) => then(tx, error),
+            }
+        })
+    };
+    let (other, flags) = (db.clone(), holds.clone());
+    let second = std::thread::spawn(move || run(other, flags, 1));
+    let first = run(db.clone(), holds, 0);
+    match (first, second.join().unwrap()) {
+        (Err(victim), Ok(_)) | (Ok(_), Err(victim)) => Ok(victim),
+        (Ok(_), Ok(_)) => Err(DbError::statement("both transactions of the deadlock passed")),
+        (Err(first), Err(second)) => Err(DbError::statement(&format!("both transactions of the deadlock failed: {}; {}", first, second))),
+    }
+}
+
 /// Transactions that lose to another one, each of which has to come back as `ErrorKind::Concurrency`.
 fn concurrency(db: &Database) -> Result<(), DbError> {
     db.execute_batch("DROP TABLE IF EXISTS keratine_lock; CREATE TABLE keratine_lock (id BIGINT PRIMARY KEY, n BIGINT NOT NULL)")?;
     db.execute_many("INSERT INTO keratine_lock (id, n) VALUES (?, ?)", &[vec![Value::Int(1), Value::Int(0)], vec![Value::Int(2), Value::Int(0)]])?;
     let update = "UPDATE keratine_lock SET n = n + 1 WHERE id = ?";
 
-    // A deadlock: each of two transactions holds one row and wants the other's, and the server ends one of them.
-    let holds_second = Arc::new(AtomicBool::new(false));
-    let other = db.clone();
-    let flag = holds_second.clone();
-    let second = std::thread::spawn(move || -> Result<u64, DbError> {
-        other.transaction(|tx| {
-            tx.execute(update, params![2])?;
-            flag.store(true, Ordering::SeqCst);
-            tx.execute(update, params![1])
-        })
-    });
-    let first: Result<u64, DbError> = db.transaction(|tx| {
-        tx.execute(update, params![1])?;
-        while !holds_second.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        tx.execute(update, params![2])
-    });
-    let second = second.join().unwrap();
-    let victim = match (first, second) {
-        (Err(victim), Ok(_)) | (Ok(_), Err(victim)) => victim,
-        (Ok(_), Ok(_)) => return Err(DbError::statement("both transactions of the deadlock passed")),
-        (Err(first), Err(second)) => return Err(DbError::statement(&format!("both transactions of the deadlock failed: {}; {}", first, second))),
-    };
+    let victim = deadlock(db, false, |_, error| Err(error))?;
     println!("deadlock: one transaction passed, and the other got {:?}: {}", victim.kind(), victim);
     assert!(victim.is_concurrency_failure());
     assert_eq!(victim.code(), Some(1213));
@@ -205,6 +214,21 @@ fn concurrency(db: &Database) -> Result<(), DbError> {
     })?;
     let counts = db.query_map("SELECT n FROM keratine_lock ORDER BY id", params![], |row| row.get::<i64>("n"))?;
     assert_eq!(counts, vec![2, 2]);
+    // A victim that swallows the error and goes on: its transaction is gone, so nothing after it is written.
+    for nested in [false, true] {
+        let victim = deadlock(db, nested, |tx, error| {
+            assert_eq!(error.code(), Some(1213));
+            let after = tx.execute("INSERT INTO keratine_lock (id, n) VALUES (?, ?)", params![3, 0]);
+            println!("a statement after the deadlock, in the same transaction: {:?}", after);
+            Ok(0)
+        })?;
+        println!("a victim that goes on (in a savepoint: {}): its transaction failed: {}", nested, victim);
+        assert!(victim.is_concurrency_failure());
+        let ids = db.query_map("SELECT id FROM keratine_lock ORDER BY id", params![], |row| row.get::<i64>("id"))?;
+        assert_eq!(ids, vec![1, 2]);
+    }
+    let counts = db.query_map("SELECT n FROM keratine_lock ORDER BY id", params![], |row| row.get::<i64>("n"))?;
+    assert_eq!(counts, vec![4, 4]);
     // A lock wait that runs out: the second connection waits a second for the row that the transaction holds.
     let waited: Result<(), DbError> = db.transaction(|tx| {
         tx.execute(update, params![2])?;

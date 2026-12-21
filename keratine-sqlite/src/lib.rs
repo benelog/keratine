@@ -644,8 +644,11 @@ impl SqliteConnection {
     }
 
     /// Ends a transaction with `sql`, and lets the connection write again if the transaction was read-only.
+    /// A ROLLBACK with no transaction open, after `INSERT OR ROLLBACK` ended it, has nothing to run and is no error, as
+    /// on the other databases.
     fn end(&mut self, sql: &str) -> Result<(), DbError> {
-        let ended = self.run(sql);
+        let is_over = sql == "ROLLBACK" && ffi::ksq_autocommit(self.handle) != 0;
+        let ended = if is_over { Ok(()) } else { self.run(sql) };
         if self.query_only {
             self.query_only = false;
             self.run("PRAGMA query_only = OFF")?;

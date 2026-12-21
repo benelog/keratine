@@ -23,6 +23,10 @@ pub struct PooledConnection {
     /// A savepoint couldn't be rolled back to or released, so the transaction around it must not commit what the
     /// savepoint's closure did: its caller was told that it failed.
     must_roll_back: bool,
+    /// The kind of the last call's error, if it failed.
+    failed: Option<ErrorKind>,
+    /// What every statement is told once the database has ended the transaction by itself, until `transaction` returns.
+    lost: Option<DbError>,
 }
 
 fn no_rows<T>(_: &T) -> Option<u64> {
@@ -35,7 +39,7 @@ fn that_many(rows: &u64) -> Option<u64> {
 
 impl PooledConnection {
     pub(crate) fn new(connection: Box<dyn Connection>, pool: Arc<Pool>, observer: Option<Arc<dyn StatementObserver>>, fetch: Fetch) -> PooledConnection {
-        PooledConnection { connection: Some(connection), pool, observer, fetch, is_broken: false, depth: 0, must_roll_back: false }
+        PooledConnection { connection: Some(connection), pool, observer, fetch, is_broken: false, depth: 0, must_roll_back: false, failed: None, lost: None }
     }
 
     fn inner(&mut self) -> &mut Box<dyn Connection> {
@@ -49,7 +53,8 @@ impl PooledConnection {
     /// broken if it failed with a connection error. Everything that reaches the driver goes through here.
     ///
     /// On a broken connection nothing runs, COMMIT and ROLLBACK included: the reply to the call that failed may still
-    /// come, and the next call would read it as its own.
+    /// come, and the next call would read it as its own. Nor does anything run inside a transaction that the database
+    /// has ended, where it would commit by itself.
     fn observed<T, R, F>(&mut self, written: &str, kind: StatementKind, rows: R, run: F) -> Result<T, DbError>
     where
         R: FnOnce(&T) -> Option<u64>,
@@ -57,6 +62,9 @@ impl PooledConnection {
     {
         if self.is_broken {
             return Err(DbError::connection("an earlier call broke this database connection, so nothing more runs on it"));
+        }
+        if self.depth > 0 {
+            self.check_transaction()?;
         }
         let started = Instant::now();
         let result = run(self.inner());
@@ -68,12 +76,34 @@ impl PooledConnection {
             };
             observer.statement(&StatementEvent { target: &self.pool.target, sql: written, kind, rows, error, elapsed });
         }
-        if let Err(error) = &result {
-            if error.kind() == ErrorKind::Connection {
-                self.is_broken = true;
-            }
+        self.failed = result.as_ref().err().map(|error| error.kind());
+        if self.failed == Some(ErrorKind::Connection) {
+            self.is_broken = true;
         }
         result
+    }
+
+    /// An error if the transaction that `enter` started is no longer open: the database rolled it back, as MySQL does
+    /// with a deadlock's victim and SQLite with `INSERT OR ROLLBACK`, or a statement of the application's ended it, as
+    /// COMMIT does and DDL on MySQL. The error is `Concurrency` if the statement before failed with that.
+    fn check_transaction(&mut self) -> Result<(), DbError> {
+        if let Some(lost) = &self.lost {
+            return Err(lost.clone());
+        }
+        match self.inner().in_transaction() {
+            Ok(Some(false)) => {
+                let kind = if self.failed == Some(ErrorKind::Concurrency) { ErrorKind::Concurrency } else { ErrorKind::Statement };
+                let lost = DbError::new(kind, "the transaction had ended before this: the database rolled it back over an error, or a statement in it ended it");
+                self.lost = Some(lost.clone());
+                Err(lost)
+            }
+            Ok(_) => Ok(()),
+            Err(error) => {
+                // A driver that can't learn it from the database has lost step with it.
+                self.is_broken = true;
+                Err(error)
+            }
+        }
     }
 
     // The five statements below take the SQL twice: `sql` is what the driver runs, with `?` placeholders, and
@@ -179,6 +209,7 @@ impl PooledConnection {
             self.observed(&options.begin_sql(), StatementKind::Transaction, no_rows, |connection| connection.begin(options))?;
             self.depth = 1;
             self.must_roll_back = false;
+            self.lost = None;
             return Ok(None);
         }
         if !options.is_default() {
@@ -208,11 +239,14 @@ impl PooledConnection {
         result
     }
 
-    /// Commits or rolls back the transaction itself.
+    /// Commits or rolls back the transaction itself. One that the database has ended can't be committed, and gets a
+    /// ROLLBACK all the same, for what the driver keeps of it.
     fn end(&mut self, commit: bool) -> Result<(), DbError> {
+        let lost = if commit && !self.is_broken { self.check_transaction().err() } else { None };
         let refused = commit && self.must_roll_back;
         self.must_roll_back = false;
-        let result = if commit && !refused {
+        self.lost = None;
+        let result = if commit && !refused && lost.is_none() {
             self.observed("COMMIT", StatementKind::Transaction, no_rows, |connection| connection.commit())
         } else {
             self.observed("ROLLBACK", StatementKind::Transaction, no_rows, |connection| connection.rollback())
@@ -222,6 +256,9 @@ impl PooledConnection {
             // refuses its COMMIT: end it, or let the connection run nothing more if that can't be known.
             let is_told = matches!(self.inner().in_transaction(), Ok(Some(_)));
             self.is_broken = !(is_told && self.end_what_is_open().is_ok());
+        }
+        if let Some(lost) = lost {
+            return Err(lost);
         }
         if refused {
             return Err(DbError::statement("the transaction was rolled back, since a savepoint inside it could not be ended"));

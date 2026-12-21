@@ -286,7 +286,7 @@ It lost on both databases, 20% of the requests on MySQL and 5 to 7% on PostgreSQ
 
 The unfairness costs a woken caller another wait, which is processor time for a wake that came to nothing, not time that a connection lies unused; giving the connection to whoever runs first keeps the connections busy, which is what a pool that is the bound needs.
 
-## A connection's state between statements (#96, #107)
+## A connection's state between statements (#96, #107, #108)
 
 ### A transaction left open is rolled back on return
 
@@ -321,3 +321,18 @@ The observer isn't shown a refused call, since nothing ran.
   Any failure to end a transaction used to mark it broken, since the transaction might be open still, which now would refuse a holder's next statements too.
   The driver says whether it is: PostgreSQL has ended it when a deferred constraint fails, and SQLite has not, so it is rolled back, and the connection goes on.
   It is broken only if the rollback fails, or if the driver can't tell.
+
+### A transaction that the database ended runs nothing more (#108)
+
+InnoDB rolls the whole transaction back for a deadlock's victim, and SQLite does for `INSERT OR ROLLBACK`.
+A closure that handled that error and went on ran its later statements outside any transaction, each committed by itself, and `transaction` returned `Ok` for a transaction whose first half was gone; with a savepoint inside, it returned an error with the later statements kept.
+
+Before each statement inside `transaction`, and before its `COMMIT`, `PooledConnection` asks the driver whether the transaction is still open, and if it isn't, refuses the statement; `transaction` then returns an error whatever its closure returned.
+
+- **It costs nothing on the way that works,** as on return: only MySQL has to ask, after an error that may have ended the transaction, so a closure that swallows one pays one round trip before its next statement.
+- **The error's kind is `Concurrency` if the statement that ended the transaction failed with that,** so that an application's loop runs the transaction again even if the closure swallowed the deadlock, and `Statement` otherwise.
+- **DDL inside `transaction` on MySQL is refused after its first statement,** since MySQL commits the transaction before each one.
+  That worked before, as statements that commit one by one, which is not what `transaction` promises; such a script goes to `execute_batch`, outside one.
+- **Checking after each statement instead,** and adding to its error, was rejected: on MySQL it would ask after errors that the closure is about to return anyway, when the answer changes nothing.
+- **A `ROLLBACK` still goes to the driver** for a transaction that has ended, since SQLite's turns `PRAGMA query_only` off; there it runs no SQL, which would be an error, and on MySQL and PostgreSQL it does nothing.
+- **libSQL isn't covered for `OR ROLLBACK`:** its driver can't tell without Hrana 3's `get_autocommit`, and says `None`; it refuses by itself what follows a transaction that the server ended.

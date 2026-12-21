@@ -34,7 +34,7 @@ What has not been checked here against a live server: Turso over `libsql://` or 
   `sqld` takes `BEGIN TRANSACTION READONLY` and still runs the changes inside it, and refuses `PRAGMA query_only`, so `begin` refuses them with a `Usage` error rather than run one that isn't.
 - **WebSocket.**
   `wss://` and `ws://` URLs are read as `https://` and `http://`.
-- **A transaction that SQLite rolls back by itself**, as `INSERT OR ROLLBACK` does, is not noticed, so the statements after it run outside a transaction, as they do on `keratine-sqlite`; Hrana 3's `get_autocommit` would let the driver ask.
+- **A transaction that SQLite rolls back by itself**, as `INSERT OR ROLLBACK` does, is not noticed, so the statements after it run outside a transaction, where `keratine-sqlite` refuses them (#108); Hrana 3's `get_autocommit` would let the driver ask.
   The one that the server ends, `TRANSACTION_TIMEOUT`, is noticed, and what follows is refused.
 - **Contracts.**
   The crate is proved memory safe with no contracts; the reader of the server's JSON (`src/wire.rs`) is where one would go.

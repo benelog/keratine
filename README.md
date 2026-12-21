@@ -317,6 +317,7 @@ let moved = loop {
 }?;
 ```
 
+Once the database has ended a transaction by itself, as MySQL does for a deadlock's victim, nothing more runs in it and `transaction` returns an error, even if the closure handled the first one and went on.
 A transaction that a script left open, as `execute_batch("BEGIN; …; COMMIT")` does when a statement in it fails, is rolled back when its connection goes back to the pool, so the next caller never runs inside it.
 
 A function that takes `&mut Transaction` has to be called in one, and a function that takes `&mut PooledConnection` runs inside a transaction, with `tx`, or outside, with `&mut db.connection()?`.

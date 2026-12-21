@@ -9,7 +9,7 @@ With one sentence to a line, of about 150 characters, 60 KB is 400 to 450 lines 
 The limit was 300 lines until 21 December 2026, set when one file of 1,094 lines and 130 KB had become too long to read at once; it split three files that one read took whole.
 
 - `decisions/drivers.md`, the database drivers: "SQLite through C, MySQL in Rattle", "SQLite's statements, kept per connection (#71)", "SQLite's writers take turns (#72)", "`mmap_size` and a lighter turn, measured (#90)", "MySQL details", "One URL picks the database", "Large results and batches", "PostgreSQL in Rattle", "libSQL over HTTP", "Named parameters", "Times in `example-todo`".
-- `decisions/keratine-db.md`, `keratine-db`: "keratine-db as a whole (#27)", "The pool's size, and its handoff (#66)", "Past 16 processors, and a handoff to the woken (#78)", "A connection's state between statements (#96, #107)".
+- `decisions/keratine-db.md`, `keratine-db`: "keratine-db as a whole (#27)", "The pool's size, and its handoff (#66)", "Past 16 processors, and a handoff to the woken (#78)", "A connection's state between statements (#96, #107, #108)".
 - `decisions/building.md`, building a program: "A release build: `--config=release` (#57)".
 - `decisions/server.md`, the server: "The server", "Shards of workers, and how many (#59)", "Processors and memory from the control group (#67)".
 - `decisions/stopping.md`, stopping the server: "Stopping on a signal, within a deadline (#56)", "Draining before stopping, for Kubernetes (#62)", "A drain from code, and a readiness route (#75)".

@@ -858,6 +858,10 @@ impl Connection for Scripted {
         } else if sql == "COMMIT" || sql == "ROLLBACK" {
             session.open = session.keeps_open;
         }
+        if sql.ends_with("deadlocks") {
+            session.open = false;
+            return Err(DbError::new(ErrorKind::Concurrency, "deadlock found"));
+        }
         if sql.ends_with("times out") {
             return Err(DbError::connection("the answer didn't come in time"));
         }
@@ -974,4 +978,61 @@ fn a_commit_that_the_database_refused_leaves_the_connection_sound() {
     drop(connection);
     assert_eq!(log_of(&session), vec!["OPEN", "BEGIN", "INSERT a", "COMMIT", "ROLLBACK", "INSERT b"]);
     assert_eq!(db.state().idle, 1);
+}
+
+#[test]
+fn a_transaction_that_the_database_ended_runs_nothing_more() {
+    let (db, session) = scripted(Session::default());
+    // The closure swallows the error that ended its transaction, and goes on.
+    let mut next = None;
+    let outcome: Result<(), DbError> = db.transaction(|tx| {
+        tx.execute("INSERT a", params![])?;
+        assert!(tx.execute("UPDATE b deadlocks", params![]).is_err());
+        next = tx.execute("INSERT c", params![]).err().map(|error| error.kind());
+        assert!(tx.query("SELECT", params![]).is_err());
+        Ok(())
+    });
+    // Both errors say that the transaction may be run again, as the one that ended it did.
+    assert_eq!(next, Some(ErrorKind::Concurrency));
+    let outcome = outcome.unwrap_err();
+    assert_eq!(outcome.kind(), ErrorKind::Concurrency);
+    assert!(outcome.message().contains("ended before"), "{}", outcome.message());
+    // INSERT c never ran, and the connection is good for the next transaction.
+    db.transaction(|tx| tx.execute("INSERT d", params![])).unwrap();
+    assert_eq!(log_of(&session), vec!["OPEN", "BEGIN", "INSERT a", "UPDATE b deadlocks", "ROLLBACK", "BEGIN", "INSERT d", "COMMIT"]);
+}
+
+#[test]
+fn a_transaction_that_ended_at_its_last_statement_is_not_committed() {
+    let (db, session) = scripted(Session::default());
+    let outcome: Result<(), DbError> = db.transaction(|tx| {
+        let _ = tx.execute("UPDATE deadlocks", params![]);
+        Ok(())
+    });
+    assert_eq!(outcome.unwrap_err().kind(), ErrorKind::Concurrency);
+    // A closure that returns the error itself gets that one.
+    let outcome = db.transaction(|tx| tx.execute("UPDATE deadlocks", params![]));
+    assert_eq!(outcome.unwrap_err().message(), "deadlock found");
+    // A COMMIT of the application's own ends it too, and no other transaction was in its way.
+    let outcome: Result<u64, DbError> = db.transaction(|tx| {
+        tx.execute("COMMIT", params![])?;
+        tx.execute("INSERT a", params![])
+    });
+    assert_eq!(outcome.unwrap_err().kind(), ErrorKind::Statement);
+    let expected = vec!["OPEN", "BEGIN", "UPDATE deadlocks", "ROLLBACK", "BEGIN", "UPDATE deadlocks", "ROLLBACK", "BEGIN", "COMMIT", "ROLLBACK"];
+    assert_eq!(log_of(&session), expected);
+}
+
+#[test]
+fn a_savepoint_in_a_transaction_that_ended_runs_nothing_either() {
+    let (db, session) = scripted(Session::default());
+    let outcome: Result<(), DbError> = db.transaction(|tx| {
+        let inner: Result<u64, DbError> = tx.transaction(|inner| inner.execute("UPDATE deadlocks", params![]));
+        assert_eq!(inner.unwrap_err().message(), "deadlock found");
+        assert!(tx.execute("INSERT a", params![]).is_err());
+        assert!(tx.transaction(|inner| inner.execute("INSERT b", params![])).is_err());
+        Ok(())
+    });
+    assert_eq!(outcome.unwrap_err().kind(), ErrorKind::Concurrency);
+    assert_eq!(log_of(&session), vec!["OPEN", "BEGIN", "SAVEPOINT keratine_1", "UPDATE deadlocks", "ROLLBACK"]);
 }

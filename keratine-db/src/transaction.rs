@@ -132,6 +132,9 @@ impl PooledConnection {
     /// The error type is the caller's, so a handler can return its own errors from inside, as long as a `DbError`
     /// converts into it.
     ///
+    /// A transaction that the database ended before `work` returned, as MySQL ends a deadlock's victim, runs nothing
+    /// more, and is an error here even if `work` swallowed the one that ended it.
+    ///
     /// Inside another transaction, as `tx.transaction(…)`, it is a savepoint, Spring's `PROPAGATION_NESTED`: an `Err`
     /// undoes only what `work` ran, and the outer transaction goes on if its closure handles that error.
     pub fn transaction<T, E, F>(&mut self, work: F) -> Result<T, E>

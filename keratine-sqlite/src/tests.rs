@@ -701,3 +701,40 @@ fn a_commit_that_a_deferred_key_refuses_is_rolled_back() {
     assert_eq!(db.query("SELECT id FROM deck", params![]).unwrap().len(), 1);
     assert_eq!(db.query("SELECT id FROM card", params![]).unwrap().len(), 0);
 }
+
+#[test]
+fn a_transaction_that_or_rollback_ended_runs_nothing_more() {
+    use keratine_db::TransactionOptions;
+
+    let db = SqliteOptions::memory().pool(1);
+    db.execute_batch(schema()).unwrap();
+    let insert = "INSERT INTO deck (name) VALUES (?)";
+    let or_rollback = "INSERT OR ROLLBACK INTO deck (name) VALUES (?)";
+    db.execute(insert, params!["kept"]).unwrap();
+    let mut next = None;
+    let outcome: Result<(), DbError> = db.transaction(|tx| {
+        tx.execute(insert, params!["before"])?;
+        assert!(tx.execute(or_rollback, params!["kept"]).unwrap_err().is_unique_violation());
+        next = Some(tx.execute(insert, params!["after"]));
+        Ok(())
+    });
+    assert!(next.unwrap().is_err());
+    assert!(outcome.is_err());
+    assert_eq!(names(&db), vec!["kept".to_string()]);
+
+    // Inside a savepoint, whose error the outer closure swallows.
+    let outcome: Result<(), DbError> = db.transaction(|tx| {
+        let inner: Result<u64, DbError> = tx.transaction(|inner| inner.execute(or_rollback, params!["kept"]));
+        assert!(inner.unwrap_err().is_unique_violation());
+        let _ = tx.execute(insert, params!["after"]);
+        Ok(())
+    });
+    assert!(outcome.is_err());
+    assert_eq!(names(&db), vec!["kept".to_string()]);
+
+    // A read-only transaction that a COMMIT of the application's own ended lets the connection write again.
+    let outcome: Result<u64, DbError> = db.transaction_with(TransactionOptions::new().read_only(), |tx| tx.execute("COMMIT", params![]));
+    assert!(outcome.is_err());
+    db.execute(insert, params!["written"]).unwrap();
+    assert_eq!(names(&db), vec!["kept".to_string(), "written".to_string()]);
+}
