@@ -743,7 +743,8 @@ fn text_value(bytes: &[u8], column: &Column) -> Value {
         },
         TYPE_BIT => Value::Int(bits_value(bytes)),
         TYPE_DECIMAL | TYPE_NEWDECIMAL => Value::Text(text),
-        _ if column.charset == BINARY_CHARSET && !is_temporal(column.column_type) => Value::Blob(bytes.to_vec()),
+        // JSON is UTF-8 whatever its charset says, which is the binary one for a table's column.
+        _ if column.charset == BINARY_CHARSET && !is_temporal(column.column_type) && column.column_type != TYPE_JSON => Value::Blob(bytes.to_vec()),
         _ => match String::from_utf8(bytes.to_vec()) {
             Ok(text) => Value::Text(text),
             Err(error) => Value::Blob(error.into_bytes()),

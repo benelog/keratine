@@ -51,12 +51,13 @@ fn check(url: &str, key: Option<&str>) -> Result<(), DbError> {
              data VARBINARY(16),
              made DATETIME(6),
              small TINYINT,
-             big BIGINT UNSIGNED
+             big BIGINT UNSIGNED,
+             doc JSON
          )",
     )?;
     let first = db.insert(
-        "INSERT INTO keratine_check (name, score, amount, data, made, small, big) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        params!["한글 이름", 2.5, "12.34", vec![0u8, 255], "2026-03-09 14:05:06.123456", -3, "18446744073709551615"],
+        "INSERT INTO keratine_check (name, score, amount, data, made, small, big, doc) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        params!["한글 이름", 2.5, "12.34", vec![0u8, 255], "2026-03-09 14:05:06.123456", -3, "18446744073709551615", "{\"이름\": [1, 2.5]}"],
         "id",
     )?;
     println!("inserted id {}", first);
@@ -89,6 +90,9 @@ fn check(url: &str, key: Option<&str>) -> Result<(), DbError> {
         assert_eq!(rows[0].get::<i64>("small")?, -3);
         assert_eq!(rows[0].get::<String>("big")?, "18446744073709551615");
         assert_eq!(rows[1].get::<Option<f64>>("score")?, None);
+        // A type of its own on MySQL, whose charset is binary, and LONGTEXT on MariaDB.
+        assert_eq!(rows[0].get::<String>("doc")?, "{\"이름\": [1, 2.5]}");
+        assert_eq!(rows[1].get::<Option<String>>("doc")?, None);
     }
 
     let rolled_back: Result<(), DbError> = db.transaction(|tx| {

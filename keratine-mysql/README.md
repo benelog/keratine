@@ -12,6 +12,8 @@ It prints `all checks passed`, or the error and exits with 1.
 bazel run //keratine-mysql:live_check -- URL [server-key.pem]
 ```
 
+One of those values is a JSON column's, read as a `String` over both protocols (#113, passed on 22 December 2026 against MySQL 8.4.11 and MariaDB 11.8.10; before, MySQL's came as a `Blob`).
+
 Then it checks transactions: a nested one that fails, and one marked to roll back, undone to their savepoints with the outer one committed; `READ COMMITTED` seeing another connection's commit where `REPEATABLE READ` doesn't; and a change refused in a read-only transaction (error 1792).
 By the session's counters, 50 statements and a transaction through a pool of one take no COM_PING and no COM_SET_OPTION, and one `Com_begin` and one `Com_commit`; it also times 2,000 statements with the pool's check at every use and after a rest only.
 These passed against MySQL 8.4 and MariaDB 11 on 20 December 2026 (#27), and again that day with one statement of the nested transactions written with `:name`s (#31).

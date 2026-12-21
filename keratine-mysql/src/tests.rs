@@ -7,7 +7,7 @@ use crate::auth::{caching_sha2_password, native_password};
 use crate::connection::{authenticate, binary_values, text_values};
 use crate::fields::{put_lenenc, put_lenenc_bytes, Malformed, Reader};
 use crate::frame::{self, Inbox, OutOfOrder};
-use crate::protocol::{parse_err, BINARY_CHARSET, TYPE_DATETIME, TYPE_LONGLONG, TYPE_NEWDECIMAL, TYPE_TIME, TYPE_TINY, TYPE_VAR_STRING, UNSIGNED_FLAG};
+use crate::protocol::{parse_err, BINARY_CHARSET, TYPE_DATETIME, TYPE_JSON, TYPE_LONGLONG, TYPE_NEWDECIMAL, TYPE_TIME, TYPE_TINY, TYPE_VAR_STRING, UNSIGNED_FLAG};
 use crate::replies::{parse_column, Column};
 use crate::rows::{binary_row, text_row};
 use crate::fake::{self, Answer, Script, Step};
@@ -179,6 +179,17 @@ fn reads_binary_rows() {
     longer.push(0);
     assert_eq!(binary_row(&longer, &kinds), Err(Malformed::Extra));
     assert_eq!(binary_row(&payload[..payload.len() - 1], &kinds), Err(Malformed::Short));
+}
+
+#[test]
+fn reads_json_as_text() {
+    // MySQL 8.4 gives a JSON column the binary charset, and JSON_OBJECT's result the connection's.
+    let columns = vec![column("doc", TYPE_JSON, 0, BINARY_CHARSET), column("made", TYPE_JSON, 0, 45), column("raw", TYPE_VAR_STRING, 0, BINARY_CHARSET)];
+    let kinds: Vec<u8> = columns.iter().map(|c| c.column_type).collect();
+    let cells = [&[8u8][..], "\"한글\"".as_bytes(), &[2, b'{', b'}', 2, b'{', b'}']].concat();
+    let expected = vec![Value::Text("\"한글\"".to_string()), Value::Text("{}".to_string()), Value::Blob(b"{}".to_vec())];
+    assert_eq!(text_values(&cells, &columns).unwrap(), expected);
+    assert_eq!(binary_values(&[&[0u8, 0][..], &cells].concat(), &kinds, &columns).unwrap(), expected);
 }
 
 #[test]

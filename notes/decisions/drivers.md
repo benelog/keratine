@@ -134,6 +134,9 @@ Both remedies that #90 named were measured at O3 against #72's build, and neithe
   After a script, the reply to the `COM_SET_OPTION` that turns multi-statements off says it, whether the script failed or not.
 - DECIMAL, dates and times come back as text, so no precision is lost to a float or a time zone.
   A BIGINT UNSIGNED above `i64::MAX` comes back as text too.
+- JSON comes back as text by its column type (#113), since its charset doesn't tell it from bytes.
+  MySQL 8.4.11 reported a JSON column, and `JSON_EXTRACT` of it, with the binary charset (63), which makes a `Blob` of any other type, and `JSON_OBJECT`'s result or a subquery's with the connection's (45), in both protocols.
+  MariaDB's JSON is a LONGTEXT, which was read as text before.
 
 ## One URL picks the database
 

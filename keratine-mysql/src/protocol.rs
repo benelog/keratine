@@ -62,6 +62,8 @@ pub(crate) const TYPE_TIME: u8 = 11;
 pub(crate) const TYPE_DATETIME: u8 = 12;
 pub(crate) const TYPE_YEAR: u8 = 13;
 pub(crate) const TYPE_BIT: u8 = 16;
+/// MySQL's JSON; MariaDB's is a LONGTEXT.
+pub(crate) const TYPE_JSON: u8 = 245;
 pub(crate) const TYPE_NEWDECIMAL: u8 = 246;
 pub(crate) const TYPE_BLOB: u8 = 252;
 pub(crate) const TYPE_VAR_STRING: u8 = 253;

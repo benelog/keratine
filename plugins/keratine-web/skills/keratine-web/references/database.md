@@ -195,6 +195,7 @@ let count: usize = row.get_at(0)?;                 // by position, for SELECT CO
 - Column names are compared without regard to ASCII case. If two columns share a name, as `a.id` and `b.id` of a join do, the first is read: give one an alias.
 - Conversions are strict. A text column does not become a number, a NULL does not become a `String`, and an integer that does not fit the type asked for is an error. Each is a `Conversion` error, not a panic.
 - Booleans come back as `Int` 1 or 0. NUMERIC, DECIMAL, dates and timestamps come back as `Text`, so no precision is lost to a float or a time zone; read them as `String` and parse them.
+  JSON columns come back as `Text` too.
 - A new table does best to store a time as milliseconds since the Unix epoch in a BIGINT, as `example-todo` does, since every database stores and returns it alike.
   A time held as text is read as `String` and parsed with `kera_time` (keratine-foundation's `references/time.md`).
   MySQL's DATETIME, SQLite's `datetime()` and PostgreSQL's `timestamp` have no offset, so `kera_time::DateTime::parse(&text)?.instant(Zone::UTC)?` reads them, with the zone they were written in.
