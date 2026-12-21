@@ -107,8 +107,8 @@ pub struct ServerConfig {
     /// the connections run out before the descriptors do; `usize::MAX` for no limit but the descriptors.
     pub max_connections: usize,
     /// The most bytes of request bodies that the server holds at once, over every connection and both protocols: a
-    /// body counts from its head, at its `Content-Length` or as it comes if it has none, until its response has been
-    /// written. One that finds no room is answered 503 with `Retry-After`, before its client sends it if it waits for
+    /// body counts from its head, at its `Content-Length` or as its bytes come if it has none, until its response has
+    /// been written. One that finds no room is answered 503 with `Retry-After`, before its client sends it if it waits for
     /// `100 Continue`. By default a quarter of the memory that the process may use, as the control group's
     /// `memory.max` or the machine's says, or 1 GiB if neither says; never less than `max_body_bytes`.
     pub max_buffered_bytes: usize,
@@ -2012,6 +2012,11 @@ fn advance(conn: &mut Conn, config: &ServerConfig) -> Step {
                 Chunk::TooLarge => return Step::Refuse(Failure::Answer(Status::PAYLOAD_TOO_LARGE), Some(Asked::of(&head))),
                 Chunk::More => break,
             }
+        }
+        // What waits in the inbox is the chunk that is still arriving, which counts as it comes too, so that a client
+        // can't hold most of a large chunk for nothing (#98). Its size line is no body, so one of the largest size fits.
+        if !conn.held.grow_to(body.len().saturating_add(conn.inbox.len()).min(config.max_body_bytes)) {
+            return Step::Refuse(Failure::Answer(Status::SERVICE_UNAVAILABLE), Some(Asked::of(&head)));
         }
     } else if let Some(whole) = conn.inbox.take(head.content_length.unwrap_or(0)) {
         return Step::Ready(head, whole);

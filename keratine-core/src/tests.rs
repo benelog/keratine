@@ -710,6 +710,42 @@ fn bodies_past_the_byte_limit_get_503_until_room_comes_back() {
 }
 
 #[test]
+fn an_unfinished_chunk_counts_against_the_byte_limit_as_it_comes() {
+    let mut app = hello_app();
+    app.config(ServerConfig { workers: 2, max_buffered_bytes: 100, max_body_bytes: 100, body_timeout: Duration::from_secs(3), ..ServerConfig::default() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let port = server.port();
+    let shared = server.shared();
+    // 60 bytes of a chunk of 80 and the 4 of its size line wait for the rest, and count (#98).
+    let body = todo_body(80);
+    let mut slow = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    slow.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    slow.write_all(format!("POST /todos HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n50\r\n{}", &body[..60]).as_bytes()).unwrap();
+    wait_until_held(&shared, 64);
+    // Another unfinished chunk that doesn't fit beside it is refused before its end.
+    let refused = exchange(port, &format!("POST /todos HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n50\r\n{}", &body[..60]));
+    assert!(refused.starts_with("HTTP/1.1 503 ") && refused.contains("Retry-After: 1\r\n"), "{}", refused);
+    assert_eq!(shared.budget.held(), 64);
+    // Once the first has been answered its room comes back.
+    slow.write_all(format!("{}\r\n0\r\n\r\n", &body[60..]).as_bytes()).unwrap();
+    assert!(read_response(&mut slow).starts_with("HTTP/1.1 201 Created\r\n"));
+    wait_until_held(&shared, 0);
+    // A chunk of the largest body fits when no other is held, its size line and its CR LF not counted past the limit.
+    let whole = todo_body(100);
+    slow.write_all(format!("POST /todos HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n64\r\n{}", whole).as_bytes()).unwrap();
+    wait_until_held(&shared, 100);
+    slow.write_all(b"\r\n0\r\n\r\n").unwrap();
+    assert!(read_response(&mut slow).starts_with("HTTP/1.1 201 Created\r\n"));
+    wait_until_held(&shared, 0);
+    // And a connection that goes with its chunk unfinished gives its room back.
+    slow.write_all(b"POST /todos HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n50\r\n0123456789").unwrap();
+    wait_until_held(&shared, 14);
+    drop(slow);
+    wait_until_held(&shared, 0);
+    server.stop();
+}
+
+#[test]
 fn the_limits_default_to_the_descriptors_and_the_memory() {
     let config = ServerConfig::default();
     // `ulimit -n` less a quarter, at most 1,024.
