@@ -670,6 +670,29 @@ fn the_limits_default_to_the_descriptors_and_the_memory() {
 }
 
 #[test]
+fn a_soft_descriptor_limit_below_the_hard_one_is_noted_at_startup() {
+    use crate::server::{connections_under, descriptor_limits, soft_limit_note};
+    // The default follows the soft limit, which `prlimit64` reads with the hard one (#79).
+    if let Some((soft, hard)) = descriptor_limits() {
+        assert!(soft <= hard, "{} {}", soft, hard);
+        assert_eq!(ServerConfig::default().max_connections, connections_under(soft));
+    }
+    // systemd's default for a service: 768 connections where the hard limit would allow 523,264.
+    let note = soft_limit_note(1024, 524_288, 768).unwrap();
+    assert!(note.contains("soft limit of 1024 descriptors holds max_connections' default at 768"), "{}", note);
+    assert!(note.contains("hard limit of 524288 would allow 523264"), "{}", note);
+    assert!(note.contains("`ulimit -n 524288`"), "{}", note);
+    // A program that asked for no limit runs out of descriptors at the soft limit too.
+    assert!(soft_limit_note(1024, 524_288, usize::MAX).is_some());
+    // Nothing to say when the limits are the same, or the program chose fewer connections.
+    assert_eq!(soft_limit_note(524_288, 524_288, 523_264), None);
+    assert_eq!(soft_limit_note(1024, 524_288, 100), None);
+    assert_eq!(connections_under(1024), 768);
+    assert_eq!(connections_under(524_288), 523_264);
+    assert_eq!(connections_under(u64::MAX), usize::MAX);
+}
+
+#[test]
 fn the_workers_and_shards_follow_the_processors_that_the_process_may_use() {
     // The processors are the affinity mask's, no more than the control group's CPU quota (#67).
     let processors = kera_cgroup::available_parallelism().map_or(8, |cores| cores.get());

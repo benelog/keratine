@@ -644,20 +644,56 @@ pub(crate) fn default_workers() -> usize {
 /// `max_connections`' default: the descriptors that `ulimit -n` allows, less a quarter of them, at most 1,024, which
 /// stay for the program's files, its database's connections and the server's own `epoll` sets; no limit if Linux
 /// doesn't say, or allows any number.
+/// It follows the soft limit, which Rattle's std can't raise to the hard one as Go does at startup, so `start` says so
+/// when the soft one holds it lower (#79).
 pub(crate) fn default_max_connections() -> usize {
+    match descriptor_limits() {
+        Some((soft, _)) => connections_under(soft),
+        None => usize::MAX,
+    }
+}
+
+/// The soft and the hard limits on descriptors, `RLIMIT_NOFILE`, with `u64::MAX` for none; `None` if Linux doesn't say.
+/// std's `prlimit64` only reads a limit: its precondition wants the new limit's pointer to be 0.
+pub(crate) fn descriptor_limits() -> Option<(u64, u64)> {
     const RLIMIT_NOFILE: u32 = 7;
     let mut limits = [0u8; 16];
     if linux::prlimit64(0, RLIMIT_NOFILE, 0, &mut limits) != 0 {
-        return usize::MAX;
+        return None;
     }
     let mut soft = [0u8; 8];
     soft.copy_from_slice(&limits[..8]);
-    let soft = u64::from_le_bytes(soft);
-    if soft == u64::MAX {
+    let mut hard = [0u8; 8];
+    hard.copy_from_slice(&limits[8..]);
+    Some((u64::from_le_bytes(soft), u64::from_le_bytes(hard)))
+}
+
+/// `max_connections`' default under a limit of `descriptors`: a quarter less, at most 1,024 less; none for no limit.
+pub(crate) fn connections_under(descriptors: u64) -> usize {
+    if descriptors == u64::MAX {
         return usize::MAX;
     }
-    let kept = (soft / 4).min(MAX_KEPT_DESCRIPTORS);
-    usize::try_from(soft - kept).unwrap_or(usize::MAX).max(1)
+    let kept = (descriptors / 4).min(MAX_KEPT_DESCRIPTORS);
+    usize::try_from(descriptors - kept).unwrap_or(usize::MAX).max(1)
+}
+
+/// What `start` logs when the soft limit on descriptors, and not the program, holds the connections below what the hard
+/// limit would allow: `None` when the two limits are the same, or `max_connections` is already below the soft one's
+/// default.
+pub(crate) fn soft_limit_note(soft: u64, hard: u64, max_connections: usize) -> Option<String> {
+    if soft >= hard || max_connections < connections_under(soft) {
+        return None;
+    }
+    // Linux keeps the hard limit at `/proc/sys/fs/nr_open` or below, so it is a number.
+    Some(format!(
+        "keratine: the soft limit of {} descriptors holds max_connections' default at {}, where the hard limit of {} would allow {}; \
+         `ulimit -n {}` before the server starts, or LimitNOFILE= in its systemd unit, raises it",
+        soft,
+        connections_under(soft),
+        hard,
+        connections_under(hard),
+        hard
+    ))
 }
 
 /// `max_buffered_bytes`' default: a quarter of the memory that the process may use, the smaller of its control group's
@@ -770,6 +806,12 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
     });
     let mut server = Server { addresses, shared, threads: Vec::with_capacity(count + 1) };
     info!(server.shared.app.logs().server, "keratine: {} workers in {} {}", count, shard_total, if shard_total == 1 { "shard" } else { "shards" });
+    // Rattle's std can't raise the soft limit on descriptors to the hard one, as Go and the JVM do, so it says how (#79).
+    if let Some((soft, hard)) = descriptor_limits() {
+        if let Some(note) = soft_limit_note(soft, hard, server.shared.app.server_config().max_connections) {
+            warn!(server.shared.app.logs().server, "{}", note);
+        }
+    }
     // Named, so that a log's `%thread` tells the poller from the workers.
     let poller = server.shared.clone();
     let mut spawned = thread::Builder::new().name("keratine-poller".to_string()).spawn(move || poll_loop(&poller, listeners));

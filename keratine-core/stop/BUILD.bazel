@@ -20,3 +20,12 @@ sh_test(
     args = ["$(rootpath :serve)"],
     data = [":serve"],
 )
+
+# The note at startup when the soft limit on descriptors holds max_connections below the hard one (#79).
+sh_test(
+    name = "descriptors_test",
+    size = "small",
+    srcs = ["descriptors_test.sh"],
+    args = ["$(rootpath :serve)"],
+    data = [":serve"],
+)
