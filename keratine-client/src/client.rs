@@ -27,12 +27,12 @@ use crate::{ClientError, Phase};
 pub struct ClientConfig {
     /// For connecting and the TLS handshake. Looking up the host's name has no timeout of its own.
     pub connect_timeout: Duration,
-    /// For each write of the request.
+    /// For each write of the request, and over HTTP/2 for each wait for the server to take more of its body.
     pub write_timeout: Duration,
     /// For the response's head, from the end of the request.
     pub head_timeout: Duration,
-    /// For the response's body, from the end of its head; for a body read by `send_streaming`, for each wait for more
-    /// of it, since such a body may never end.
+    /// For the response's body, from the end of its head, or of the request if that is later, as it may be over HTTP/2;
+    /// for a body read by `send_streaming`, for each wait for more of it, since such a body may never end.
     pub body_timeout: Duration,
     /// For the response's head and its trailers together: over HTTP/1.1 the bytes of the final head and of the
     /// trailer section's field lines, and over HTTP/2 the size of both field lists, as RFC 9113 (6.5.2) counts it.
@@ -673,6 +673,11 @@ impl Client {
     /// response is dropped before then. Over HTTP/2, what the caller hasn't read holds the server at the stream's
     /// window, and a response dropped before its end resets the stream with `CANCEL`, while the connection goes on.
     /// `body_timeout` bounds each wait for more of the body rather than the whole of it.
+    ///
+    /// A server may send its head before it has read the whole request. Over HTTP/1.1 the request has gone whole before
+    /// its answer is looked at. Over HTTP/2 this returns then, and the reads of the response send the rest of the
+    /// request's body, so that the two can go at once; a caller that needs the request to arrive whole reads the
+    /// response to its end.
     pub fn send_streaming(&self, request: &Request) -> Result<StreamingResponse, ClientError> {
         self.dispatch(request)
     }

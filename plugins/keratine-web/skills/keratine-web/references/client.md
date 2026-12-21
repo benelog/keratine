@@ -106,6 +106,7 @@ fn download(client: &Client, url: &str, file: &mut std::fs::File) -> Result<u64,
 - **Read it to its end, or drop it.** Over HTTP/1.1 the connection goes back to the pool only once the body has been read to its end; dropped before then, the connection is closed, since the rest would be read as the next response. Over HTTP/2 a response dropped before its end resets its stream with `CANCEL`, and the connection goes on.
 - **A slow reader holds the server.** Over HTTP/2 what the caller hasn't read holds the stream's window, 256 KiB, so the server stops there rather than filling memory; four such readers at once fill the connection's window of 1 MiB, and the connection's other streams wait for them. Over HTTP/1.1, TCP holds the server the same way.
 - **`body_timeout` bounds each wait for more of the body**, not the whole of it, since such a body may never end. A caller that wants a deadline for the whole checks the time between reads and drops the response.
+- **Over HTTP/2, a head may come before the request's body has gone**, and the reads of the response then send the rest of it. A caller that needs the request to arrive whole reads the response to its end; one that drops it resets the stream.
 - **A chunk of a chunked HTTP/1.1 body is held whole until it ends**, so one chunk is held to `max_body_bytes`; servers send chunks of a few KiB.
 - After a failure, every later read gives it again.
 
@@ -173,9 +174,9 @@ let client = Client::with_system_anchors()?.with_config(ClientConfig {
 | Field | Default | Bounds |
 |---|---|---|
 | `connect_timeout` | 10 s | Connecting and the TLS handshake. Looking up the host's name has no timeout |
-| `write_timeout` | 30 s | Each write of the request |
+| `write_timeout` | 30 s | Each write of the request; over HTTP/2, each wait for the server to take more of its body |
 | `head_timeout` | 30 s | The whole response head, from the end of the request |
-| `body_timeout` | 60 s | The whole body, from the end of its head; for `send_streaming`, each wait for more of it |
+| `body_timeout` | 60 s | The whole body, from the end of its head, or of the request if that is later; for `send_streaming`, each wait for more of it |
 | `max_head_bytes` | 64 KiB | The response's head and its trailers together |
 | `max_body_bytes` | 16 MiB | The response's body; for `send_streaming`, each chunk of a chunked HTTP/1.1 body |
 | `user_agent` | `keratine-client` | Sent unless the request has its own; empty sends none |
@@ -222,7 +223,7 @@ Do not write calls for these from memory of reqwest or `HttpClient`; each is the
 - **No h2c, no server push, no HTTP/3.** HTTP/2 is over TLS only, by ALPN.
 - **No gRPC framing.** `trailers()` gives gRPC's status, but the length-prefixed messages in the body and their protobuf are the caller's.
 - **No JSON helper.** Set `Content-Type` and pass text, and parse the body with `Json::parse`.
-- **No streamed request body.** A request's body is a `Vec<u8>`, sent whole; only a response's body can be read as it comes, by `send_streaming`.
+- **No streamed request body.** A request's body is a `Vec<u8>`; only a response's body can be read as it comes, by `send_streaming`.
 - **`Content-Length`, `Transfer-Encoding` and `Connection` are the client's own.** A request that sets one is refused when it is sent, as is a header name that is not a token or a value with a CR, an LF or a NUL.
 - **A URL with `user:password@` is refused**, since sending it leaks it, and so is a byte that is not visible ASCII: percent-encode the path and the query with `keratine::percent_encode`.
 - **TLS is 1.3 only**, with the server's chain and host name always checked. There is no switch to turn the check off; a private CA goes in through `with_anchors`.

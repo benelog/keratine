@@ -1579,6 +1579,7 @@ fn a_response_whose_connection_ends_right_after_it_is_returned() {
         let response = client.send(&Request::post(&url(port, "/last")).unwrap().text("once")).unwrap();
         assert_eq!((response.status(), response.text().unwrap()), (200, "POST /last 4"));
     }
+    drop(client);
     server.join().unwrap();
 }
 
@@ -1591,6 +1592,7 @@ fn a_streamed_response_whose_connection_ends_right_after_it_is_returned() {
         assert_eq!(response.status(), 200);
         assert_eq!(read_all(&mut response, 5).unwrap(), b"POST /last 4");
     }
+    drop(client);
     server.join().unwrap();
 }
 
@@ -1674,4 +1676,166 @@ fn an_early_refusal_that_opens_the_windows_is_returned() {
 #[test]
 fn an_early_refusal_that_fails_the_write_is_returned() {
     an_early_refusal_is_returned(Refusal::ClosesUnread);
+}
+
+/// A server that takes one connection and answers each request with `200` as soon as its head has come, and then with
+/// its body as it comes, pausing for `pause` at each DATA frame. It gives the client's window back only for what it has
+/// echoed, so a client that takes nothing of the response while it sends is held once both windows are spent.
+fn serve_echo(pause: Duration) -> (u16, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let mut peer = H2Peer::accept(&listener);
+        let mut connection_window: i64 = 1024 * 1024;
+        let mut stream_window: i64 = 0;
+        let mut id = 0;
+        let mut ended = false;
+        let mut waiting: Vec<u8> = Vec::new();
+        while let Some((header, payload)) = peer.frame() {
+            let ends = header.flags & kera_h2::frame::END_STREAM != 0;
+            match header.kind {
+                kera_h2::frame::HEADERS => {
+                    peer.decoder.decode(&payload).unwrap();
+                    (id, ended, stream_window) = (header.stream, ends, 256 * 1024);
+                    waiting.clear();
+                    peer.head(id, &[(":status", "200")], false);
+                }
+                kera_h2::frame::DATA if header.stream == id => {
+                    thread::sleep(pause);
+                    waiting.extend_from_slice(&payload);
+                    ended = ends;
+                }
+                kera_h2::frame::WINDOW_UPDATE => {
+                    let increment = kera_h2::frame::window_update(&payload).unwrap() as i64;
+                    if header.stream == 0 {
+                        connection_window += increment;
+                    } else if header.stream == id {
+                        stream_window += increment;
+                    }
+                }
+                kera_h2::frame::RST_STREAM if header.stream == id => id = 0,
+                _ => {}
+            }
+            if id == 0 {
+                continue;
+            }
+            while !waiting.is_empty() && stream_window.min(connection_window) > 0 {
+                let count = waiting.len().min(stream_window.min(connection_window) as usize).min(16384);
+                let mut out = Vec::new();
+                kera_h2::write::data(&mut out, id, &waiting[..count], false);
+                kera_h2::write::window_update(&mut out, 0, count as u32);
+                kera_h2::write::window_update(&mut out, id, count as u32);
+                peer.write(&out);
+                waiting.drain(..count);
+                stream_window -= count as i64;
+                connection_window -= count as i64;
+            }
+            if ended && waiting.is_empty() {
+                peer.data(id, b"", true);
+                id = 0;
+            }
+        }
+    });
+    (port, handle)
+}
+
+#[test]
+fn a_body_goes_on_after_an_early_head() {
+    let (port, server) = serve_echo(Duration::from_millis(0));
+    let client = h2_client();
+    // The second is past the 256 KiB that the response may hold, so its data has to be taken while the body goes.
+    for length in [200_000, 2 << 20] {
+        let body = pattern(length);
+        let response = client.send(&Request::post(&url(port, "/echo")).unwrap().body(body.clone())).unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response.body() == body.as_slice(), "{} of {} bytes came back", response.body().len(), length);
+    }
+    assert_eq!(client.http2_connections(), 1);
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_streamed_response_sends_the_rest_of_the_body_as_it_is_read() {
+    let (port, server) = serve_echo(Duration::from_millis(0));
+    let client = h2_client();
+    for length in [200_000, 2 << 20] {
+        let body = pattern(length);
+        let mut response = client.send_streaming(&Request::post(&url(port, "/echo")).unwrap().body(body.clone())).unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(!response.is_ended());
+        let echoed = read_all(&mut response, 10_000).unwrap();
+        assert!(echoed == body, "{} of {} bytes came back", echoed.len(), length);
+    }
+    // One dropped before its body has gone resets its stream, and the connection goes on.
+    let mut dropped = client.send_streaming(&Request::post(&url(port, "/echo")).unwrap().body(pattern(2 << 20))).unwrap();
+    let mut start = vec![0u8; 20_000];
+    dropped.read_exact(&mut start).unwrap();
+    assert!(start == pattern(20_000));
+    drop(dropped);
+    let next = client.send(&Request::post(&url(port, "/next")).unwrap().text("next")).unwrap();
+    assert_eq!(next.text().unwrap(), "next");
+    assert_eq!(client.http2_connections(), 1);
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_response_that_comes_while_the_body_goes_is_held_to_the_limit() {
+    let (port, server) = serve_echo(Duration::from_millis(0));
+    let config = ClientConfig { max_body_bytes: 64 * 1024, ..h2_client().config().clone() };
+    let client = h2_client().with_config(config);
+    let refused = client.send(&Request::post(&url(port, "/echo")).unwrap().body(pattern(2 << 20)));
+    assert_eq!(refused.err(), Some(ClientError::TooLarge("body")));
+    let next = client.send(&Request::post(&url(port, "/next")).unwrap().text("next")).unwrap();
+    assert_eq!(next.text().unwrap(), "next");
+    assert_eq!(client.http2_connections(), 1);
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_body_that_takes_longer_than_body_timeout_to_send_isnt_cut_by_an_early_head() {
+    // 13 DATA frames at 50 ms each, so the body alone takes twice the 300 ms, which count from its end.
+    let (port, server) = serve_echo(Duration::from_millis(50));
+    let config = ClientConfig { body_timeout: Duration::from_millis(300), ..h2_client().config().clone() };
+    let client = h2_client().with_config(config);
+    let body = pattern(200_000);
+    let started = Instant::now();
+    let response = client.send(&Request::post(&url(port, "/echo")).unwrap().body(body.clone())).unwrap();
+    assert!(started.elapsed() > Duration::from_millis(600));
+    assert!(response.body() == body.as_slice());
+    drop(client);
+    server.join().unwrap();
+}
+
+/// A server that sends `200` and then a byte of its body every 50 ms, and never opens the client's windows.
+fn serve_without_windows() -> (u16, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let mut peer = H2Peer::accept(&listener);
+        let id = read_unanswered(&mut peer, 65535);
+        peer.head(id, &[(":status", "200")], false);
+        for _ in 0..20 {
+            peer.data(id, b".", false);
+            thread::sleep(Duration::from_millis(50));
+        }
+        peer.drain();
+    });
+    (port, handle)
+}
+
+#[test]
+fn a_body_whose_windows_stay_shut_times_out_though_the_response_drips() {
+    let (port, server) = serve_without_windows();
+    let config = ClientConfig { write_timeout: Duration::from_millis(400), ..h2_client().config().clone() };
+    let client = h2_client().with_config(config);
+    let started = Instant::now();
+    let failed = client.send(&Request::post(&url(port, "/")).unwrap().body(pattern(200_000)));
+    assert_eq!(failed.err(), Some(ClientError::TimedOut(Phase::Write)));
+    // The response's bytes, each 50 ms, don't put the end off.
+    assert!(started.elapsed() < Duration::from_millis(900), "{:?}", started.elapsed());
+    drop(client);
+    server.join().unwrap();
 }
