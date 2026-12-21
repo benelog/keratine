@@ -845,6 +845,39 @@ On MySQL every run after answered more than the run before it in the same round 
 With the pool of 10, 64 workers answered more than 32 in 1 of 6 rounds; after, in 9 of 16, with a mean 4% higher and a median 7% higher, and a p99 a third longer, since all 50 requests in hand are in MySQL at once.
 On SQLite the pool was never the bound, and the change made no difference beyond the noise: before and after alike, 64 workers answered at least as many as 32, in 8 and 7 rounds of 10.
 
+## The pool past 16 processors, and a handoff to the woken (#78)
+
+Measured on 21 December 2026 from 10:48 to 11:03 on the same 8-core machine as #66, with `example-todo` built by `bazel build --config=release //example-todo:todo` from `fce8196` with a scratch `keratine-db`, not kept, whose pool's size and handoff came from environment variables and which counted as #66's did.
+No machine with 32 processors was at hand, and `docker run --cpus 32` can't give more than the host has, so the server ran with the workers that the default gives on 32 processors, `--workers 128`, on these 8: the runs measure the queue at the pool when the workers outnumber its connections, not a 32-processor machine, whose server would also have 32 shards where this one had 8, and whose database might have processors of its own.
+`/api/todos` was loaded with `keratine-core/bench:load` with `PATH 5 200 1`, 200 kept-alive connections so that every worker had a request, for 5 seconds over HTTP/1.1 and then 5 over HTTP/2 with one stream on each, three todos in a table dropped before each run, the request log on.
+MySQL 8.4.11 was `servers.sh`'s container, in a database of its own, whose `max_connections` is 151; PostgreSQL 17.12 was a container of its own started with `-c max_connections=300`, since a pool of 128 doesn't fit the default 100.
+Three servers took turns, the order turned each round, eight rounds on each database: the pool of 64 that `PoolConfig::default()` gives on 16 processors or more, with the handoff as it is; the same pool where a caller that comes in takes a resting connection only if one is left over the callers that `notify_one` has woken for one and that haven't run yet ("promised" below); and a pool of 128, one connection for each worker, as `example-todo` sizes it.
+The load average was 25 to 36 before the runs and 58 to 160 during them, the runs' own 128 workers and 200 client threads included, so the figures are from a machine whose processors were all taken.
+
+| `GET /api/todos`, 128 workers | Pool of 64 | Pool of 64, promised | Pool of 128 |
+|---|---|---|---|
+| MySQL, HTTP/1.1 | mean 27,676/s, median 27,567/s; p99 49.0 ms | mean 22,178/s, median 22,932/s; p99 46.2 ms | mean 26,460/s, median 26,447/s; p99 32.1 ms |
+| MySQL, HTTP/2 x1 | mean 26,323/s, median 26,166/s; p99 49.3 ms | mean 20,940/s, median 21,173/s; p99 46.5 ms | mean 25,192/s, median 25,402/s; p99 34.4 ms |
+| PostgreSQL, HTTP/1.1 | mean 27,631/s, median 27,927/s; p99 57.0 ms | mean 25,644/s, median 25,956/s; p99 51.4 ms | mean 30,110/s, median 29,976/s; p99 37.7 ms |
+| PostgreSQL, HTTP/2 x1 | mean 26,008/s, median 25,592/s; p99 49.2 ms | mean 24,578/s, median 24,203/s; p99 50.0 ms | mean 27,521/s, median 28,248/s; p99 38.8 ms |
+| `acquire`s that waited | 27 to 34%; 24 to 29% | 83 to 95%; 85 to 96% | none |
+| How long one waited, on average | 4.5 to 7.6 ms; 5.1 to 6.8 ms | 3.0 to 4.9 ms; 3.0 to 3.6 ms | |
+| Wakes that found no connection | 60 to 65%; 59 to 62% | 0 to 1%; 0 to 1% | |
+| How long a connection was out, on average | 1.75 to 2.41 ms; 1.68 to 2.20 ms | 1.54 to 2.02 ms; 1.22 to 1.43 ms | 3.16 to 3.86 ms; 2.56 to 3.00 ms |
+| The server's processor time a request | 79.7 µs; 86.0 µs | 87.2 µs; 86.8 µs | 81.1 µs; 81.9 µs |
+
+The p99 is the median of the runs'; where a cell has two figures, the first is MySQL's and the second PostgreSQL's, a range over the eight runs, or the median of the server's user and system time from `/proc/PID/stat` over the requests of both protocols.
+Every one of the 12.4 million requests got a 200, and no server logged an error.
+
+- **Promised connections lost on both databases.**
+  On MySQL they answered 20% fewer requests over each protocol, fewer in 7 of 8 rounds over HTTP/1.1 and in 8 of 8 over HTTP/2; on PostgreSQL 7% and 5% fewer, in 6 of 8 rounds each.
+  Nearly every `acquire` waited, since a caller that came while anyone was woken for a connection waited too, and a connection given back rested until the woken worker got a processor, among 128 on 8; a wake almost never came to nothing, and a wait was shorter, but the p99 was 6% and 10% shorter at most, over HTTP/1.1, and no shorter over HTTP/2 on PostgreSQL.
+- **A pool of 128 answered no more on MySQL, and 6 to 9% more on PostgreSQL.**
+  On MySQL it answered 4% fewer, fewer in 6 of 8 rounds over HTTP/1.1 and 7 of 8 over HTTP/2; on PostgreSQL 9% and 6% more, in 7 and 5 rounds of 8.
+  With every worker holding a connection, each was out 3.2 to 3.9 ms on MySQL against 1.8 to 2.4, since the queries that had waited at the pool waited in the database or for a processor instead; what it gained on both was a p99 a fifth to a third shorter.
+- **A pool of 128 against PostgreSQL's default `max_connections` fails requests.**
+  The same server with a pool of 128, against `servers.sh`'s PostgreSQL, whose limit is the default 100 with 3 kept for superusers, ran twice at 11:02 and 11:03: the load counted 587 and 619 requests that failed, and the server's log held 120 and 277 answers of 500 with `sorry, too many clients already`, PostgreSQL's 53300, from opening a connection past the limit.
+
 ## Limits on connections, bodies and waiting requests (#63)
 
 Measured on 20 December 2026 on the same 8-core machine, shared with other sessions' builds, with `example-todo` built by `bazel build //example-todo:todo` (a dev build, not O3): without the limits, at `4db1b48`, and with them at their defaults ("Limits on connections, bodies and waiting requests (#63)" in `decisions/limits.md`), which on this machine are 523,264 connections, 7.6 GiB of bodies and 4,096 waiting HTTP/2 requests, so every limit was on and far from its threshold; nothing else differed.

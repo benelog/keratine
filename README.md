@@ -262,7 +262,7 @@ let titles = db.query_map("SELECT title FROM todo ORDER BY id", params![], |row|
 ```
 
 `PoolConfig::default()` opens up to four connections for each processor, counted as the server counts them, with a container's CPU quota, at least 10 and at most 64, which on up to 16 processors is at least the server's default count of workers, so that no handler waits for one; a program that sets its workers sets `max_connections` to match, as `example-todo` does.
-`notes/decisions/keratine-db.md` ("The pool's size, and its handoff (#66)") says why.
+`notes/decisions/keratine-db.md` ("The pool's size, and its handoff (#66)") says why, and "Past 16 processors, and a handoff to the woken (#78)" why the cap stays at 64 there, under PostgreSQL's default of 100 connections, though the server has more workers.
 
 The rest of the code is the same for every database:
 

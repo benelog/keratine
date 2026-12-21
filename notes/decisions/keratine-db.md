@@ -244,3 +244,44 @@ With that, 64 workers answered as many requests as 32 on MySQL within the noise,
 A pool's size belongs to the program, in `PoolConfig`, as HikariCP's `maximumPoolSize` belongs to the `DataSource` and not to the JDBC URL.
 A URL's options are the driver's to read, and an SQLite URL has none, since `?` may be part of a file's name.
 A program that wants the size in its configuration reads it there, beside the URL.
+
+## Past 16 processors, and a handoff to the woken (#78)
+
+#66 left two questions: past 16 processors the default of 64 connections is below the server's default workers, and a caller woken for a returned connection finds it taken by one that came later.
+Neither the default nor the handoff changed; `notes/load.md` ("The pool past 16 processors, and a handoff to the woken (#78)") has the runs.
+
+### What was measured, and what wasn't
+
+No machine with 32 processors was at hand, and a container can't have more processors than its host, so the server ran on 8 with the 128 workers that the default gives on 32, against MySQL and PostgreSQL in containers on the same 8.
+That measures the queue at the pool when the workers outnumber its connections two to one; it doesn't measure a 32-processor machine, whose server has 32 shards, and whose database, on processors of its own, may serve more queries at once than one that shares 8 with the server and the load.
+Each run counted in a scratch pool, as #66's did: how many `acquire`s waited and how long, how many wakes found no connection, and how long each connection was out.
+
+### The default stays at 64
+
+With 128 workers, a pool of 128 answered 4% fewer requests than the pool of 64 on MySQL and 6 to 9% more on PostgreSQL, and its p99 was a fifth to a third shorter on both.
+On these 8 processors, the connections that a larger pool adds wait in the database or for a processor instead of at the pool: on MySQL a connection was out 3.2 to 3.9 ms in place of 1.8 to 2.4.
+
+- **Past about 97, the default would fail requests on PostgreSQL's defaults.**
+  Its `max_connections` is 100, 3 of them kept for superusers, across every client together; the same server with a pool of 128 against it answered hundreds of requests with 500 and PostgreSQL's 53300, `sorry, too many clients already`, since the pool fails the caller whose connection the server refuses.
+  A pool that waits is slower; a pool past the server's limit is wrong.
+- **The cap is a share of a limit that other clients have too,** a second instance of the program, a migration, a person with `psql`, and two instances at 64 already need more than PostgreSQL's 100; only the program knows how many instances it runs, so a size beyond the cap is its to set, as `max_connections`.
+- **What was gained is in the tail, and small.**
+  6 to 9% more requests on one database and fewer on the other doesn't make the case for raising a cap that #66 set under both databases' defaults, and a p99 a third shorter is what an application that needs it gets by setting `max_connections` to its workers, as `example-todo` does.
+- **On a machine whose database has processors of its own, 128 connections may gain more,** up to what Little's law gives for 128 connections over the same time out; that wasn't measured, and the database's limit is the same there.
+
+`example-todo` passes its workers as the pool's size, so on 25 processors or more, at 100 workers and up, it opens more connections than PostgreSQL allows by default and fails requests as the run above did; that is the program's choice to revisit, not the pool's default, and is left to an issue of its own.
+
+### The handoff stays as it is
+
+The remedy that #78 suggested was tried: a caller that comes in takes a resting connection only if one is left over the callers that `notify_one` has woken for one and that haven't run yet, which it counts, and a woken caller takes any.
+It keeps #66's fast path when no one waits, and gives a returned connection to one who waited where one did, without #66's queue that named the waiter.
+It lost on both databases, 20% of the requests on MySQL and 5 to 7% on PostgreSQL, fewer in 6 to 8 rounds of 8.
+
+- **Every `acquire` waited while anyone did:** 83 to 96% of them, against 24 to 34%, since a caller that came during someone's wake found every resting connection promised.
+- **A connection rested until its waiter ran.**
+  With 128 workers on 8 processors a woken thread waits for a processor, and the connection waits with it; under the unfair handoff a thread already running takes it at once.
+  It is #66's lock convoy again, smaller, because any woken waiter may take any promised connection.
+- **What it fixed was little.**
+  Almost no wake came to nothing, where 59 to 65% of wakes had, and a wait was 3 to 5 ms in place of 4.5 to 7.6, but the p99 was at most a tenth shorter, and no shorter over HTTP/2 on PostgreSQL.
+
+The unfairness costs a woken caller another wait, which is processor time for a wake that came to nothing, not time that a connection lies unused; giving the connection to whoever runs first keeps the connections busy, which is what a pool that is the bound needs.
