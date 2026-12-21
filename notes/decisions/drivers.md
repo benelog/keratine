@@ -88,6 +88,26 @@ These were rejected:
 `ksq_stmt_readonly` and `ksq_txn_state` are the shim's 25th and 26th functions, and like the others each takes a handle that the driver made and does one SQLite call.
 `notes/load.md` ("SQLite's writers take turns (#72)") has what the turn changed.
 
+## `mmap_size` and a lighter turn, measured (#90)
+
+#72's profile left two costs in a `POST`: SQLite's `readDbPage` at 5 to 11% of the samples, as each connection read pages again after another had committed, and `WriteTurn::take` at 5.6%.
+Both remedies that #90 named were measured at O3 against #72's build, and neither was taken; `notes/load.md` ("SQLite's `mmap_size` and a lighter turn, measured and not taken (#90)") has the runs.
+
+- **`PRAGMA mmap_size` stays at SQLite's default, 0, and the driver has no option for it.**
+  It can't spare the reads that the profile found, as SQLite 3.55's pager shows.
+  A connection in WAL mode drops its whole page cache when it begins a read transaction after another connection has committed (`pagerBeginReadTransaction`, on the WAL index's `changed`), and reads each page again in `readDbPage`: a page that the WAL holds, as the pages that the last writes touched do, comes from the WAL file with `pread` whatever `mmap_size` says, since only the database file is mapped, and the pages that a `POST` reads are mostly those, the B-tree's pages that the inserts before it rewrote.
+`getPageMMap` also leaves page 1, and in a write transaction such as a `POST`'s `BEGIN IMMEDIATE` every page but those that a cursor only reads, to the copying path.
+  It costs something instead: at that same reset the connection unmaps the whole file (`sqlite3OsUnfetch(pPager->fd, 0, 0)`), to map it again at its next read from it, so under writes each transaction can add an `munmap` and an `mmap`.
+  Measured, a `POST` took 58.1 µs of user time with 256 MiB and 60.3 µs with 16 MiB against 54.0 µs without, at no higher a rate, and a `GET`, which with no writer never drops its cache and reads no page, moved within the noise.
+  An I/O error on a mapped file also comes as `SIGBUS`, which ends the process with every request in flight (SQLite's `mmap.html`), where a failed `pread` is an `SQLITE_IOERR` that the driver returns as a `DbError`.
+  A `SqliteOptions::mmap_size` method and an `mmap_size=N` URL option were written for the measurement and left out, since nothing measured calls for them; a program that wants the map can still ask for it with `setup("PRAGMA mmap_size = 268435456")`.
+- **The turn stays #72's `Mutex<bool>` and `Condvar`.**
+  The lighter turn was an `AtomicBool` taken by compare-and-swap, with the mutex and the condition variable only for the writers that have to sleep, counted so that `give_back` locks and notifies only when one sleeps; std's `Condvar::notify_one` makes a `futex` call each time, waiter or not, and the futex word under it is private to std, so dialect code can't sleep on a word of its own.
+  A second version spun up to 64 times while no writer slept, before it slept.
+  Over HTTP/1.1 both answered fewer `POST`s than #72's turn in the run beside them in 8 of 10 pairs, 21,830/s and 23,022/s against 25,371/s in the second round, with a higher p99, and used the same processor time a request within the noise.
+  A writer that comes while the turn is free takes it ahead of one that has been woken, as #72's turn allows too ("Fast rather than fair" above); with no lock to pass, such writers win more often, and a woken writer that loses sleeps again, which may be why the rate fell, though nothing here measured it.
+  Alone, the lighter turn costs 54 to 103 ns a `take` and `give_back` against 483 to 1,044 ns, in the test harness's dev build, so it saves under a microsecond on a write that no other writer waits for, a hundredth of a `POST`, and nothing once writers queue; a turn that sleeps pays for the sleep and the wake-up, and both versions sleep.
+
 ## MySQL details
 
 - Parameters always go through server-side prepared statements, so a parameter never becomes SQL text.

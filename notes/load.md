@@ -165,6 +165,73 @@ Every one of the 7.9 million `POST`s got a 201, and no server logged an error or
 `GET /api/todos`, which reads outside a transaction and takes no turn, in seven runs of each taking turns the same way, at load averages of 9 to 56: before 140,729, 99,609, 56,450, 59,811, 59,369, 72,858 and 151,520/s over HTTP/1.1, and after 87,223, 88,885, 85,854, 43,427, 58,047, 76,665 and 61,630/s.
 The rate of one binary moved by two times from run to run with the machine's load, while the server's work for each request, counted in the last ten runs, stayed the same in both: 61,500 to 66,400 user-space instructions, 24,900 to 30,300 in the kernel, and 14.8 to 21.8 µs of processor time; every request got a 200.
 
+## SQLite's `mmap_size` and a lighter turn, measured and not taken (#90)
+
+Measured on 21 December 2026 from 10:06 to 10:22, on the 8-core machine of "Release and dev builds of the server (#57)" below, while other sessions proved their crates with `rattle verdict --threads 12` and loaded their own servers: the load average was between 27 and 64 through the runs, and is given for each.
+Before is `example-todo` at `4d06613`, whose SQLite writers take turns through #72's `WriteTurn`, a `Mutex<bool>` and a `Condvar`.
+The candidates ran in one measurement build of the same commit, in which `KERATINE_TURN` chose the turn and `mmap_size=N` in the URL ran `PRAGMA mmap_size = N` on each connection:
+
+- `condvar`, #72's turn as it is;
+- `atomic`, the turn as an `AtomicBool` taken by compare-and-swap, with the `Mutex` and `Condvar` only for the writers that have to sleep, counted, so that a writer that gives the turn back with no sleeper makes no system call;
+- `spin`, `atomic` with up to 64 `spin_loop`s, while no writer sleeps, before it sleeps;
+- `mmap16M` and `mmap256M`, #72's turn with `mmap_size` at 16 MiB and 256 MiB; a run of 10 seconds of `POST`s grows the file to tens of MB.
+
+Both were built by `bazel build --config=release //example-todo:todo`, and the client was `keratine-core/bench:load` at O3 from the before build, with `/api/todos 5 50 10`, and for a `POST` the body `'{"title":"load"}'`: 5 seconds over HTTP/1.1 on 50 kept-alive connections, then 5 over HTTP/2 on 50 connections of 10 streams each.
+Each run started a new server with its defaults on processors 0 to 3 (`taskset -c 0-3`, so 16 workers and a pool of 16), the client on 4 and 5, and two todos in a fresh SQLite file on `/dev/shm`; the candidates took turns in an order and then in its reverse, in each set, and each run waited until no other session's `load` was running.
+`perf` wasn't allowed (`perf_event_paranoid` was 4), so the server's processor time a request is its user and system time from `/proc/PID/stat` over the run, in clock ticks of 10 ms, divided by the requests, and the voluntary context switches a request are summed from `/proc/PID/task/*/status`.
+At these load averages the same before build took about twice the processor time for each request that #84 measured an hour earlier at 33 to 61 (53 µs of user time for a `POST` against 27, and 28 to 34 µs for a `GET` against 15 to 17), so only differences between neighbouring runs mean anything.
+
+The second round, with the before build itself and `GET`s:
+
+| Request | Set, at | Build | HTTP/1.1 | HTTP/2 x10 | Server's processor time a request, user and in all | Context switches a request | Load average |
+|---|---|---|---|---|---|---|---|
+| `POST` | 1, 10:16:53 | before | 25,837/s, p99 17.67 ms | 23,846/s, p99 34.45 ms | 53.1 and 98.5 µs | 1.02 | 27 to 29 |
+| `POST` | 1, 10:17:04 | `atomic` | 20,714/s, p99 26.54 ms | 19,502/s, p99 48.28 ms | 57.5 and 104.7 µs | 0.98 | 29 to 30 |
+| `POST` | 1, 10:17:15 | `spin` | 22,191/s, p99 28.24 ms | 20,342/s, p99 43.57 ms | 54.3 and 98.8 µs | 0.65 | 30 to 34 |
+| `POST` | 1, 10:17:27 | `mmap16M` | 23,809/s, p99 22.65 ms | 19,174/s, p99 41.14 ms | 64.1 and 119.6 µs | 1.11 | 34 |
+| `POST` | 1, 10:17:37 | `mmap256M` | 23,623/s, p99 23.79 ms | 20,002/s, p99 48.15 ms | 58.8 and 106.7 µs | 0.74 | 33 to 34 |
+| `GET` | 1, 10:17:49 | before | 68,790/s, p99 5.88 ms | 87,806/s, p99 13.15 ms | 27.6 and 49.2 µs | 0.49 | 33 to 37 |
+| `GET` | 1, 10:17:59 | `mmap256M` | 80,095/s, p99 4.05 ms | 94,671/s, p99 11.83 ms | 29.1 and 51.2 µs | 0.62 | 35 to 37 |
+| `GET` | 1, 10:18:10 | `mmap256M` | 68,795/s, p99 6.30 ms | 69,690/s, p99 15.93 ms | 30.1 and 53.0 µs | 0.50 | 37 to 39 |
+| `GET` | 1, 10:18:21 | before | 78,367/s, p99 4.59 ms | 74,577/s, p99 17.87 ms | 31.6 and 56.2 µs | 0.69 | 39 to 41 |
+| `POST` | 1, 10:18:32 | `mmap256M` | 22,537/s, p99 23.01 ms | 18,434/s, p99 64.51 ms | 60.1 and 109.3 µs | 0.68 | 41 |
+| `POST` | 1, 10:18:43 | `mmap16M` | 22,829/s, p99 28.24 ms | 19,066/s, p99 50.81 ms | 56.0 and 101.2 µs | 0.58 | 41 to 48 |
+| `POST` | 1, 10:18:59 | `spin` | 19,998/s, p99 27.15 ms | 19,736/s, p99 46.30 ms | 55.5 and 99.5 µs | 0.83 | 46 to 49 |
+| `POST` | 1, 10:19:10 | `atomic` | 20,643/s, p99 33.88 ms | 20,337/s, p99 48.05 ms | 51.4 and 91.9 µs | 0.49 | 45 |
+| `POST` | 1, 10:19:21 | before | 25,233/s, p99 24.28 ms | 23,193/s, p99 34.26 ms | 52.3 and 97.2 µs | 0.77 | 44 to 45 |
+| `POST` | 2, 10:19:32 | before | 25,047/s, p99 20.88 ms | 25,087/s, p99 32.70 ms | 53.3 and 99.0 µs | 1.06 | 44 |
+| `POST` | 2, 10:19:43 | `atomic` | 21,849/s, p99 24.43 ms | 19,122/s, p99 48.90 ms | 53.7 and 99.6 µs | 0.82 | 42 to 44 |
+| `POST` | 2, 10:19:54 | `spin` | 22,115/s, p99 25.89 ms | 18,452/s, p99 55.13 ms | 57.9 and 102.5 µs | 0.67 | 42 to 43 |
+| `POST` | 2, 10:20:05 | `mmap16M` | 23,106/s, p99 27.67 ms | 20,073/s, p99 45.76 ms | 56.7 and 101.6 µs | 0.56 | 44 to 45 |
+| `POST` | 2, 10:20:16 | `mmap256M` | 22,557/s, p99 25.92 ms | 19,398/s, p99 59.91 ms | 55.6 and 100.2 µs | 0.62 | 45 to 46 |
+| `GET` | 2, 10:20:28 | before | 59,667/s, p99 8.20 ms | 53,138/s, p99 22.65 ms | 31.8 and 56.3 µs | 0.38 | 46 to 51 |
+| `GET` | 2, 10:20:39 | `mmap256M` | 56,524/s, p99 8.18 ms | 71,924/s, p99 16.36 ms | 26.8 and 47.3 µs | 0.34 | 49 to 51 |
+| `GET` | 2, 10:20:50 | `mmap256M` | 55,062/s, p99 8.13 ms | 57,435/s, p99 20.69 ms | 29.5 and 52.9 µs | 0.44 | 47 to 49 |
+| `GET` | 2, 10:21:01 | before | 47,020/s, p99 9.87 ms | 35,828/s, p99 31.37 ms | 33.7 and 60.8 µs | 0.53 | 49 to 55 |
+| `POST` | 2, 10:21:15 | `mmap256M` | 24,461/s, p99 25.07 ms | 21,151/s, p99 36.22 ms | 57.8 and 104.7 µs | 0.83 | 54 to 56 |
+| `POST` | 2, 10:21:26 | `mmap16M` | 23,990/s, p99 12.78 ms | 21,114/s, p99 33.69 ms | 64.5 and 125.1 µs | 1.62 | 50 to 54 |
+| `POST` | 2, 10:21:36 | `spin` | 27,782/s, p99 9.26 ms | 22,936/s, p99 36.51 ms | 61.7 and 119.7 µs | 1.90 | 45 to 50 |
+| `POST` | 2, 10:21:47 | `atomic` | 24,112/s, p99 22.98 ms | 20,821/s, p99 40.12 ms | 56.0 and 103.2 µs | 1.11 | 44 to 45 |
+| `POST` | 2, 10:21:58 | before | 25,366/s, p99 12.32 ms | 25,703/s, p99 29.00 ms | 57.2 and 108.5 µs | 1.53 | 41 to 44 |
+
+The first round, from 10:06:35 to 10:13:07 at load averages of 31 to 64, had three sets of `POST`s in the measurement build alone, with `condvar` standing for before; the means over six runs of each:
+
+| Build | HTTP/1.1 | HTTP/2 x10 | Server's processor time a request, user and in all |
+|---|---|---|---|
+| `condvar` | 25,902/s, p99 11.7 to 25.7 ms | 23,293/s | 55.1 and 102.1 µs |
+| `atomic` | 24,602/s, p99 9.3 to 34.3 ms | 21,046/s | 57.0 and 105.5 µs |
+| `spin` | 22,763/s, p99 7.6 to 28.5 ms | 21,644/s | 56.4 and 105.1 µs |
+| `mmap256M` | 23,803/s, p99 2.5 to 22.6 ms | 21,369/s | 58.4 and 110.9 µs |
+
+Neither lighter turn did better than #72's.
+Over HTTP/1.1, `atomic` answered fewer `POST`s than the `condvar` or before run beside it in 8 of 10 pairs, and `spin` in 8 of 10, by means of 21,830/s and 23,022/s against 25,371/s in the second round, with a higher p99 over both protocols; the processor time for each `POST` was the same within the noise, 54.6 and 57.4 µs of user time against 54.0.
+`mmap_size` didn't help either: a `POST` used as much processor time or more with it, 58.1 µs (256 MiB) and 60.3 µs (16 MiB) against 54.0, at no higher a rate, and a `GET`'s 28.9 µs against 31.2 is inside the spread of either, 26.8 to 30.1 against 27.6 to 33.7.
+Every one of the 7.4 million requests got a 200 or a 201, and every server exited with status 0 on SIGTERM; the request log rolled within each run, and only its last file was searched for errors, which held none.
+
+A test that times the turn alone, in the driver's test harness (a dev build, not O3) on processors 0 to 3, gave 483 to 1,044 ns for a `take` and a `give_back` with no other writer under #72's turn, where `notify_one` makes a `futex` call each time, and 54 to 103 ns for `atomic`; with 16 threads that each held the turn for 5 µs, a turn took 7.1 to 8.3 µs under #72's and 6.3 to 8.5 µs under `atomic`.
+So what `atomic` saves is under a microsecond for a write that no other writer waits for, a hundredth of a `POST` here, and nothing once writers queue, as they do under this load.
+"`mmap_size` and a lighter turn, measured (#90)" in `decisions/drivers.md` says why.
+
 ## Stalled clients
 
 40 clients each sent half a request head and stopped.
