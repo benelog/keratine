@@ -1,4 +1,6 @@
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use kera_json::Json;
@@ -43,6 +45,27 @@ pub struct App {
     config: ServerConfig,
     log_requests: bool,
     logs: Logs,
+    draining: Draining,
+}
+
+/// Whether the server that an `App` starts has begun to drain or to stop, for a readiness route that answers 503
+/// meanwhile (#75). `App::draining` gives it before the app starts, so a handler holds a clone of its own, as it holds
+/// a repository, and finds the server by no name.
+#[derive(Clone, Debug)]
+pub struct Draining {
+    flag: Arc<AtomicBool>,
+}
+
+impl Draining {
+    /// False until the server begins to drain, by `Server::stop_after` or by `stop_on` with `drain_after_signal`, or to
+    /// stop, by `stop` or `stop_on`; true from then on.
+    pub fn is_on(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn begin(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+    }
 }
 
 /// The loggers that Keratine's own messages go to, all named from the application's logger.
@@ -77,6 +100,7 @@ impl App {
             config: ServerConfig::default(),
             log_requests: false,
             logs: Logs::of(&Logger::console(Level::Info)),
+            draining: Draining { flag: Arc::new(AtomicBool::new(false)) },
         }
     }
 
@@ -214,6 +238,13 @@ impl App {
 
     pub fn server_config(&self) -> &ServerConfig {
         &self.config
+    }
+
+    /// Reads whether the server that this app starts has begun to drain or to stop, as a readiness route does:
+    /// `let draining = app.draining();`, then `app.get("/ready", move |_| ...)` that answers 503 while
+    /// `draining.is_on()`. Every clone reads the same server.
+    pub fn draining(&self) -> Draining {
+        self.draining.clone()
     }
 
     /// Runs one request through the filters and the router.

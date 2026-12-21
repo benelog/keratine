@@ -31,7 +31,8 @@
 //!
 //! `stop` closes the listeners and the connections that wait for a request, lets the requests in hand finish within
 //! `stop_timeout`, and then cuts what is left; `stop_on` does it when SIGTERM or SIGINT comes (`shutdown.rs`), after
-//! `drain_after_signal`, during which the server goes on accepting and serving and tells each client to go elsewhere.
+//! `drain_after_signal`, during which the server goes on accepting and serving and tells each client to go elsewhere,
+//! and `stop_after` does it after a drain that the program asks for.
 
 use std::collections::VecDeque;
 use std::io;
@@ -193,8 +194,9 @@ pub(crate) struct Shared {
     accepting: Poll,
     /// The parked connections, each in one shard, and the workers, each waiting on one (#59).
     shards: Vec<Shard>,
-    /// Set while `stop_on` drains, before it stops (#62): each response tells its client to go elsewhere, and the
-    /// server goes on accepting.
+    /// Set while `stop_on` or `stop_after` drains, before it stops (#62): each response tells its client to go
+    /// elsewhere, and the server goes on accepting. `App::draining`, which a program reads, is set with it, and by the
+    /// stop too (#75).
     pub(crate) draining: AtomicBool,
     /// Raised when the server begins to stop: the poller closes the listeners and the connections that wait for a
     /// request, and the requests in hand go on.
@@ -597,7 +599,8 @@ enum Phase {
     Body(Head, Vec<u8>),
 }
 
-/// A running server. `join` waits for it, `stop` ends it, and `stop_on` ends it when SIGTERM or SIGINT comes.
+/// A running server. `join` waits for it, `stop` ends it, `stop_after` drains and then ends it, and `stop_on` ends it
+/// when SIGTERM or SIGINT comes.
 pub struct Server {
     addresses: Vec<SocketAddr>,
     shared: Arc<Shared>,
@@ -961,15 +964,26 @@ impl Server {
         self.shared.clone()
     }
 
-    /// Drains for `drain`, then stops, as `stop_on` does after its signal, for tests that can't send one.
-    #[cfg(test)]
-    pub(crate) fn stop_after(self, drain: Duration) -> Stopped {
+    /// Drains for `drain`, then stops as `stop` does, with `stop_timeout` counted from the drain's end: what `stop_on`
+    /// does after its signal, for a program that stops for a reason of its own, such as a deploy hook (#75).
+    ///
+    /// While it drains, the ports stay open and every connection is served, but each HTTP/1.1 response says
+    /// `Connection: close` and each HTTP/2 connection gets a GOAWAY that names no last stream, and `App::draining`
+    /// reads true, so that a readiness route can answer 503. A zero `drain` stops at once, as `stop` does.
+    /// It takes the server, so there is no second call; it watches no signal, so SIGTERM and SIGINT, if `Shutdown`
+    /// took them, wait unread until the process ends, and the drain runs its whole length.
+    pub fn stop_after(self, drain: Duration) -> Stopped {
+        if !drain.is_zero() {
+            let within = self.shared.app.server_config().stop_timeout.as_millis();
+            info!(self.shared.app.logs().server, "keratine: draining for {} ms, then stopping within {} ms", drain.as_millis(), within);
+        }
         self.drain_then_stop(Instant::now(), drain, None)
     }
 
     /// Stops, with `stop_timeout` counted from `started` and `took` from `began`.
     fn stop_watching(self, began: Instant, started: Instant, watch: Option<&shutdown::Watch>) -> Stopped {
         let Server { shared, threads, .. } = self;
+        shared.app.draining().begin();
         let deadline = started + shared.app.server_config().stop_timeout;
         shared.stopping.store(true, Ordering::SeqCst);
         shared.stop.raise();
@@ -1000,11 +1014,12 @@ impl Server {
     }
 }
 
-/// When `stop_on` begins to drain: from now each HTTP/1.1 response says `Connection: close`, and each HTTP/2 connection
+/// When `stop_on` or `stop_after` begins to drain: from now each HTTP/1.1 response says `Connection: close`, and each HTTP/2 connection
 /// says the first GOAWAY of two, at once for those open now and with its first answer for those that open later;
 /// the listeners stay open, and every connection is served as before.
 fn begin_draining(shared: &Shared) {
     shared.draining.store(true, Ordering::SeqCst);
+    shared.app.draining().begin();
     let conns = shared.h2s.lock().unwrap().clone();
     h2::go_away_soon_all(shared, &conns);
 }

@@ -59,6 +59,33 @@ fn refuses_bad_input() {
 }
 
 #[test]
+fn ready_answers_503_while_the_server_drains_and_health_stays_200() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    fn get(port: u16, path: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.write_all(format!("GET {} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", path).as_bytes()).unwrap();
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).unwrap();
+        String::from_utf8_lossy(&out).to_string()
+    }
+
+    let mut app = app();
+    app.config(ServerConfig { workers: 2, ..ServerConfig::default() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let port = server.port();
+    assert!(get(port, "/ready").starts_with("HTTP/1.1 200 OK\r\n"));
+    let stopping = std::thread::spawn(move || server.stop_after(Duration::from_millis(400)));
+    std::thread::sleep(Duration::from_millis(100));
+    let ready = get(port, "/ready");
+    assert!(ready.starts_with("HTTP/1.1 503 Service Unavailable\r\n") && ready.ends_with("draining"), "{}", ready);
+    assert!(get(port, "/health").starts_with("HTTP/1.1 200 OK\r\n"));
+    stopping.join().unwrap();
+}
+
+#[test]
 fn serves_the_page_with_safe_headers() {
     let app = app();
     let mut client = TestClient::new(&app);

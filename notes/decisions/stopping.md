@@ -80,7 +80,7 @@ The remedy in a server is a "lame duck" period, as gRPC's servers, Envoy's drain
 For that long after the signal `stop_on` drains, and then stops as #56's does, with `stop_timeout` counted from the drain's end, so the stop is the same with or without a drain.
 While it drains, the ports stay open and every connection is served as before, but every HTTP/1.1 response carries `Connection: close`, read after the handler as #56's is, and HTTP/2 connections get GOAWAY.
 A kept-alive HTTP/1.1 connection that waits for its next request is left open, and its next request is served and told to close; closing it at the drain's start was rejected, since a request that its client had sent meanwhile would meet the close and have to be sent again, where serving it costs nothing.
-`stop` itself doesn't drain: a program calls it for reasons of its own, and tests call it, while the drain is for what the platform does after its signal.
+`stop` itself doesn't drain: a program calls it for reasons of its own, and tests call it, while the drain is for what the platform does after its signal; a program that wants a drain on a stop of its own calls `stop_after` ("A drain from code, and a readiness route (#75)" below).
 Zero keeps #56's behaviour, and is the default since Cloud Run, where nothing comes after the signal, gives 10 seconds in all, of which `stop_timeout` and `example-todo`'s flushes already take 8.
 
 **HTTP/2: RFC 9113's two GOAWAYs.**
@@ -107,3 +107,28 @@ Ending the process at the second was rejected: Ctrl-C twice on a developer's mac
 With `begin_draining` left out of the drain, which then only waited, the shell test failed at `draining: the answers took 1522 ms`, the kept-alive connection held open until the stop, and both drain tests in the test's process failed.
 
 Checked by hand on 20 December 2026, with Rattle at 3237c1496 and curl 8.18.0: `example-todo` with `--drain 3` answered `curl -i` with `200 OK` and `Connection: close` 0.5 and 2.5 seconds after `kill -TERM`, and `curl --http2-prior-knowledge` with a 200 over HTTP/2; at 3.26 seconds curl's connection was refused (exit 7), and the program exited 0 at 3.27; with `--drain 30`, a second SIGINT 0.3 seconds after the first ended the drain, and the program exited 0 at 0.34.
+
+## A drain from code, and a readiness route (#75)
+
+#62's drain came only after a signal, through `stop_on`: `Server::stop` never drained, and `stop_after(drain)` was there for tests alone, so a program that stopped for a reason of its own, such as a deploy hook, couldn't ask for one.
+Nor could a program see that the server drained, so a readiness route couldn't fail meanwhile, which is how Kubernetes learns sooner than from the endpoints' removal alone that a pod is going, and how many servers pair the two.
+
+**The drain: `Server::stop_after(drain)`, made public.**
+It is `stop_on` after its signal: it drains for `drain`, while the ports stay open and each response says `Connection: close` or GOAWAY, and then stops as `stop` does, with `stop_timeout` counted from the drain's end, and a drain of zero is `stop`.
+It logs `keratine: draining for 15000 ms, then stopping within 5000 ms` to `keratine.server` when it drains, as `stop_on` names its signal, and `Stopped::signal` is `None`.
+A drain on `stop` itself, as `stop(drain)`, was rejected: it would change every caller of `stop`, tests included, to say what `stop_after` already said.
+Like `stop` and `stop_on` it takes the server, so a second call can't happen, and it watches no signal: SIGTERM and SIGINT, if `Shutdown` took them, wait unread, and the drain runs its whole length.
+A stop asked for from a handler, as an admin endpoint would, has to reach `main`, which holds the server; a channel that `main` reads works for a program that doesn't also wait for a signal, and one that waits for both is left for later, since `stop_on` waits on its `signalfd` alone.
+
+**The reading: `App::draining()`, a value the program clones.**
+A handler gets only its `&Request`, and nothing is looked up by name, so the reading is a value that the program takes from the app before it starts and moves into its readiness closure, as it does a repository.
+`Draining` holds an `Arc<AtomicBool>` that the app keeps, and the server sets it when the drain begins, beside the flag that its connections read, and again when the stop begins, so that `is_on()` is false until the server begins to leave, by a drain or by a stop with none, and true from then on.
+`Server::draining() -> bool` was rejected: `stop_on` and `stop_after` take the server, so nothing holds it while it drains, and a handler never holds it.
+A field on `Request` was rejected as well: it would grow every request for the one route that reads it.
+The flag that the connections read stays a field of the server's own, set only by the drain, since an HTTP/2 connection that sees it sends its first GOAWAY, which a stop without a drain doesn't want; the app's is a second store, at the drain and at the stop, and costs the requests nothing.
+`example-todo` serves `/ready` so, beside `/health`, which stays 200 while the server drains, so that a liveness probe doesn't restart a pod that is leaving anyway.
+
+**Tests.**
+`keratine-core/src/tests.rs`'s `a_drain_from_code_fails_a_readiness_route_and_says_connection_close` has `/ready` answer 200 with no `Connection: close` on a kept-alive connection, then calls `stop_after` with 600 ms: the same connection's next `/ready` gets 503 with `Connection: close` and is closed, a new connection's `/ready` gets 503, another's `/hello/b` is served with `Connection: close`, and after the drain the port is refused and the handle still reads true.
+`a_stop_with_no_drain_sets_the_handle_too` checks that `stop` sets it, and `example-todo`'s `ready_answers_503_while_the_server_drains_and_health_stays_200` serves its own routes through a drain of 400 ms.
+With the handle's set at the drain's start left out of `begin_draining`, so that only the stop set it, the first test failed at `assertion failed: seen.is_on()` 150 ms into the drain.

@@ -455,6 +455,63 @@ fn a_drain_keeps_accepting_and_says_connection_close_then_stops() {
 }
 
 #[test]
+fn a_drain_from_code_fails_a_readiness_route_and_says_connection_close() {
+    let mut app = hello_app();
+    // The handle comes from the app before it starts, and the route holds a clone of its own (#75).
+    let draining = app.draining();
+    app.get("/ready", move |_: &Request| {
+        if draining.is_on() {
+            return Ok(Response::text("draining").with_status(Status::SERVICE_UNAVAILABLE));
+        }
+        Ok(Response::text("ready"))
+    });
+    let seen = app.draining();
+    app.config(ServerConfig { workers: 2, ..ServerConfig::default() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let port = server.port();
+    // Before the drain: ready, on a connection that stays open.
+    let mut kept = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    kept.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    kept.write_all(b"GET /ready HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let before = read_response(&mut kept);
+    assert!(before.starts_with("HTTP/1.1 200 OK\r\n") && !before.contains("Connection: close") && before.ends_with("ready"), "{}", before);
+    assert!(!seen.is_on());
+
+    let stopping = std::thread::spawn(move || server.stop_after(Duration::from_millis(600)));
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(seen.is_on());
+    // During the drain: the kept-alive connection's next request is answered 503 and told to close.
+    kept.write_all(b"GET /ready HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let during = read_response(&mut kept);
+    assert!(during.starts_with("HTTP/1.1 503 Service Unavailable\r\n") && during.contains("Connection: close\r\n") && during.ends_with("draining"), "{}", during);
+    let mut rest = [0u8; 16];
+    assert!(matches!(kept.read(&mut rest), Ok(0)), "the connection stayed open after Connection: close");
+    // A new connection is still accepted: its readiness fails, and its other requests are served, each told to close.
+    let probe = exchange(port, "GET /ready HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(probe.starts_with("HTTP/1.1 503 Service Unavailable\r\n") && probe.contains("Connection: close\r\n"), "{}", probe);
+    let fresh = exchange(port, "GET /hello/b HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(fresh.starts_with("HTTP/1.1 200 OK\r\n") && fresh.contains("Connection: close\r\n") && fresh.ends_with("Hello, b"), "{}", fresh);
+    // After the drain, the port is closed, and the handle still reads true.
+    let stopped = stopping.join().unwrap();
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "a new connection was taken after the drain");
+    assert!(seen.is_on());
+    assert_eq!(stopped.cut, 0);
+    assert!(stopped.signal.is_none());
+    assert!(stopped.took >= Duration::from_millis(600) && stopped.took < Duration::from_millis(1500), "took {:?}", stopped.took);
+}
+
+#[test]
+fn a_stop_with_no_drain_sets_the_handle_too() {
+    let mut app = hello_app();
+    let seen = app.draining();
+    app.config(ServerConfig { workers: 2, ..ServerConfig::default() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    assert!(!seen.is_on());
+    server.stop();
+    assert!(seen.is_on());
+}
+
+#[test]
 fn stop_timeout_counts_from_the_drain_s_end() {
     let server = slow_app(5000, ServerConfig { workers: 2, stop_timeout: Duration::from_millis(300), ..ServerConfig::default() });
     let port = server.port();

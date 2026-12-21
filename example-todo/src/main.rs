@@ -28,7 +28,8 @@
 //! SIGTERM, which `docker stop`, Cloud Run and Kubernetes send, or Ctrl-C stops it gracefully: the ports close, the
 //! requests in hand finish within 5 seconds, the traces and logs that wait are sent, and it exits 0. A second signal
 //! ends it at once. With `--drain`, it first goes on accepting and serving for that long, each response telling its
-//! client to go elsewhere, and a second signal ends the drain.
+//! client to go elsewhere, and a second signal ends the drain. `/ready` answers 503 from the drain's start, for a
+//! readiness probe, while `/health` stays 200.
 
 mod repository;
 mod routes;

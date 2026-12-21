@@ -39,7 +39,7 @@ mod url;
 /// The bytes of HTTP/1.1 with no IO, framed with proved contracts; `keratine-client` reads responses with it.
 pub mod wire;
 
-pub use app::{App, HandlerResult};
+pub use app::{App, Draining, HandlerResult};
 pub use error::HttpError;
 pub use headers::Headers;
 pub use kera_json::{FromJson, Json, JsonError, ToJson};

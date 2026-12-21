@@ -47,6 +47,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 * **Stops gracefully on SIGTERM.**
   `server.stop_on(shutdown)` closes the ports when `docker stop`, Cloud Run, Kubernetes or systemd sends SIGTERM, lets the requests in hand finish within `stop_timeout` (5 seconds), and returns, so `main` can send what its tracer and its logger hold and exit 0; a second signal ends it at once.
   Under Kubernetes, which goes on sending new connections for some seconds after the signal, `drain_after_signal` keeps serving them first, with `Connection: close` and HTTP/2's GOAWAY telling each client to go elsewhere, so that a rollout sends none of them to a closed port.
+  A program that stops for a reason of its own drains the same way with `server.stop_after(drain)`, and a readiness route reads `app.draining()` to answer 503 while the server drains.
 * **One executable, its static files inside.**
   Rattle has no `include_bytes!`, so `embedded_files` writes a package's `static/` into a crate at build time, and `keratine-static` serves it from memory with a type by extension, an `ETag` that the build computed, a 304 for a client that has the file, and a 206 for one that asks for a byte range.
   With `gzip = True` the build also keeps a gzip copy of each file that shrinks, which a client that takes gzip gets with no compression at run time.
@@ -237,6 +238,19 @@ fn main() {
 The server closes its ports and the connections that wait for a request at once, so an idle server exits within milliseconds, and a request whose head has come is served whole with `Connection: close`; over HTTP/2 a connection says GOAWAY and answers the streams it has.
 What is still open after `ServerConfig::stop_timeout` is cut, and `stopped.cut` counts it.
 `ServerConfig::drain_after_signal`, zero by default, puts the stop off for that long after the signal, while the server goes on accepting and tells each client to go elsewhere, for Kubernetes, which sends new connections for some seconds after its SIGTERM.
+`server.stop_after(drain)` does the same drain and stop with no signal, for a program that stops for a reason of its own, such as a deploy hook.
+`app.draining()`, taken before the app starts, gives a `Draining` that a readiness route holds and reads with `is_on()`, true from the drain's start, or the stop's, so that the route answers 503 meanwhile:
+
+```rust
+let draining = app.draining();
+app.get("/ready", move |_: &Request| {
+    if draining.is_on() {
+        return Ok(Response::text("draining").with_status(Status::SERVICE_UNAVAILABLE));
+    }
+    Ok(Response::text("ready"))
+});
+```
+
 `notes/decisions/stopping.md` ("Stopping on a signal, within a deadline (#56)") says why it is built so.
 
 ## A database

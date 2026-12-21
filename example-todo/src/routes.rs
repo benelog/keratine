@@ -27,7 +27,16 @@ pub fn build(todos: TodoRepository) -> App {
     let mut app = App::new();
     let page = todos.clone();
     app.get("/", move |_: &Request| Ok(Response::html(templates::index(&page.list(None)?))));
+    // Liveness stays 200 while the server drains; readiness answers 503 from the drain's start, so that Kubernetes takes
+    // the pod out of its Service sooner (#75). The handle comes from the app, not from a lookup by name.
     app.get("/health", |_: &Request| Ok(Response::text("ok")));
+    let draining = app.draining();
+    app.get("/ready", move |_: &Request| {
+        if draining.is_on() {
+            return Ok(Response::text("draining").with_status(Status::SERVICE_UNAVAILABLE));
+        }
+        Ok(Response::text("ready"))
+    });
     // static/, which the build wrote into the program, with an ETag that the build computed.
     let files = StaticFiles::new(todo_static::files());
     app.get("/static/*", move |req: &Request| files.serve(req));

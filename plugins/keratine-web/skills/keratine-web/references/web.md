@@ -280,7 +280,7 @@ app.config(ServerConfig { workers: 8, max_body_bytes: 1 << 20, ..ServerConfig::d
 let server = app.start(8080)?;            // every interface; start_at("127.0.0.1:8080") for one
 // Not println!, which panics when standard output can't be written, as on a full disk, and a panic ends the server.
 let _ = writeln!(std::io::stdout(), "http://localhost:{}", server.port());
-server.join();                            // waits for it; server.stop() ends it instead, and stop_on on a signal
+server.join();                            // waits for it; server.stop() ends it instead, stop_after(drain) after a drain, and stop_on on a signal
 ```
 
 | Field | Default | What it bounds |
@@ -294,7 +294,7 @@ server.join();                            // waits for it; server.stop() ends it
 | `idle_timeout` | 10 s | A kept-alive connection waiting for its next request |
 | `http2` | `false` | Also serve HTTP/2 with prior knowledge on a cleartext port (a client that opens with the preface), as a proxy or a gRPC client without TLS speaks. A TLS port offers HTTP/2 by ALPN whatever this says |
 | `max_concurrent_streams` | 100 | Streams open at once on one HTTP/2 connection, counting those being handled. Of these, one connection's handlers take at most all but a quarter of `workers` at once (24 of 32 workers), and connections with requests waiting take turns for the workers, one request a turn |
-| `stop_timeout` | 5 s | How long `stop` and `stop_on` let the requests in hand finish before they cut what is left |
+| `stop_timeout` | 5 s | How long `stop`, `stop_after` and `stop_on` let the requests in hand finish before they cut what is left |
 | `drain_after_signal` | 0 | How long `stop_on` goes on accepting and serving after the signal, telling each client to go elsewhere, before it stops; for Kubernetes, see [Stopping](#stopping) |
 | `max_connections` | `ulimit -n` less a quarter, at most 1,024 less | Connections open at once over every listener. At the limit the server stops accepting, and new connections wait in the kernel's backlog until one closes; the descriptors left over are the program's, for files and database connections. `usize::MAX` for none but the descriptors. It follows the soft limit, which the server can't raise to the hard one, so when the soft one is lower (1,024 under systemd's default) the server logs at startup a warning that names the `ulimit -n` or `LimitNOFILE=` that raises it |
 | `max_buffered_bytes` | A quarter of the memory (the control group's limit, `memory.max` or v1's `memory.limit_in_bytes`, or the machine's), 1 GiB if unknown; at least `max_body_bytes` | Request bodies held at once over every connection, HTTP/1.1 and HTTP/2: each counts from its head, at its `Content-Length` or as it comes, until its response is written. One that doesn't fit gets 503 with `Retry-After: 1`, before it is sent if the client waits for `100 Continue`. Raise it with `max_body_bytes` for large uploads from many clients |
@@ -328,6 +328,22 @@ let stopped = server.stop_on(shutdown);   // waits for SIGTERM or SIGINT, then s
 - Stopping closes the ports at once, so a new connection is refused, and closes the connections that wait for a request or are halfway through a head. A request whose head has come, its body still arriving included, is served, with `Connection: close`. An HTTP/2 connection sends GOAWAY naming the last stream it answers, and answers its streams, a response that waits for the client's flow-control windows included; a request that no worker began is refused with `REFUSED_STREAM`, which the client may send again.
 - What is still open when `stop_timeout` (5 s) runs out is cut, both ways, with no close_notify over TLS, so its client sees a response end short or not at all; `stopped.cut` counts those. A handler still running then is left to the process's end, which follows when `main` returns.
 - An idle server stops within milliseconds. The 5 s leave room, under Cloud Run's 10 s, for the traces and logs that `main` flushes after: stop the server, then `otel.flush(Duration::from_secs(1))` for the spans and metrics, which no logger holds, then the logs with `root.flush(Duration::from_secs(1))`, which writes what `kera_log::Async` still holds and sends what the `Otel` appender still holds, then return. A program that leaves out `otel.flush` loses the last spans, but no log record.
+- A program that stops for a reason of its own, such as a deploy hook, drains with `server.stop_after(Duration::from_secs(15))`: the same drain and stop as `stop_on`'s after its signal, with `stop_timeout` counted from the drain's end, and no signal watched, so it runs its whole length. It takes the server, so there is no second call, and with a drain of 0 it is `stop()`. `stop_on` and `stop_after` each wait on one thing, so a program that stops on a signal and also from a handler builds the second itself, as a channel that `main` reads, and can't wait on both at once.
+- A readiness route reads whether the server drains with `app.draining()`, taken before the app starts and held by the route as a repository is, never looked up: `is_on()` is false until the drain begins, or the stop for `stop()` and `stop_on` with no drain, and true from then on. Answer 503 while it is on, so that Kubernetes takes the pod out of its Service's endpoints sooner, while the drain still serves what comes:
+
+```rust
+use keratine::{Request, Response, Status};
+
+let draining = app.draining();                    // before app.start; every clone reads the same server
+app.get("/ready", move |_: &Request| {
+    if draining.is_on() {
+        return Ok(Response::text("draining").with_status(Status::SERVICE_UNAVAILABLE));
+    }
+    Ok(Response::text("ready"))
+});
+app.get("/health", |_: &Request| Ok(Response::text("ok")));   // liveness stays 200 while it drains
+```
+
 - The drain, `stop_timeout` and the flushes come one after another, and all of them have to end within the platform's grace period. Leave `drain_after_signal` at 0 on Cloud Run, which sends nothing after SIGTERM and gives 10 s in all. Under Kubernetes, whose default grace period is 30 s, `ServerConfig { drain_after_signal: Duration::from_secs(15), ..ServerConfig::default() }` ends within 23 s with the 5 s `stop_timeout` and the flushes above; raise `terminationGracePeriodSeconds` with a longer drain.
 
 ## HTTPS
