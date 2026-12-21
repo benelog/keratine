@@ -60,7 +60,7 @@ With `log_requests`, each request wrote its line to the console and the file on 
   It swaps the queue for an empty one under the lock and hands the records to `Appender::append_all`, which `Console` makes one `write` and `RollingFile` one `write` between rolls, under one taking of its lock.
   The thread that logs holds the lock for a push, and wakes the writer only when the writer sleeps with no timeout or the queue reaches half its capacity ("When the writer wakes, and how long a record waits (#70)").
 - **Flushing is the program's to call.**
-  `Logger::flush(timeout)` waits until each appender has written what it was given, and says whether all was; a program calls it after its server has stopped and before it exits, since `std::process::exit` runs no destructor, and `example-todo` calls it last in its stop ("Stopping on a signal, within a deadline (#56)" in `decisions/server.md`) and before each exit that follows an error.
+  `Logger::flush(timeout)` waits until each appender has written what it was given, and says whether all was; a program calls it after its server has stopped and before it exits, since `std::process::exit` runs no destructor, and `example-todo` calls it last in its stop ("Stopping on a signal, within a deadline (#56)" in `decisions/stopping.md`) and before each exit that follows an error.
   Dropping an `Async`, with the last clone of its logger, writes what is queued and joins the thread.
   A record still queued when the process dies, as a panic aborts it, is lost, which a synchronous appender would have written.
 - **Rejected.**

@@ -7,7 +7,7 @@
 //!
 //! keratine-core knows no TLS: it offers `Secure`, a layer that a listener puts under its connections, and this crate
 //! is the one that knows both, so a program that serves no HTTPS builds and proves none of the TLS stack.
-//! `notes/decisions/server.md` ("HTTPS: TLS from a crate beside the server (#39)") says why, and what bounds
+//! `notes/decisions/https.md` ("HTTPS: TLS from a crate beside the server (#39)") says why, and what bounds
 //! handshakes.
 //!
 //! The certificate is P-256, with its chain, as `kera_tls::ServerConfig` takes it. ALPN offers `h2` and then

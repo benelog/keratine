@@ -397,7 +397,7 @@ Over kept-alive connections TLS costs about a third of the rate, for a request t
 A handshake each is about 1,500 a second, with the client's key exchange, ECDSA verification and chain check on the same cores as the server's.
 
 The server's own cost of a handshake: `openssl s_time -connect 127.0.0.1:18443 -new -time 10` made 2,238 handshakes, one at a time, while the server's process took 4.61 seconds of CPU time by `/proc/PID/stat`, so about 2.1 ms of one core each in this dev build, for the X25519 exchange, the P-256 signature of CertificateVerify, the key schedule and the records.
-That is about 480 handshakes a second on one core, and what a flood of handshakes can take of the machine: `notes/decisions/server.md` ("HTTPS: TLS from a crate beside the server (#39)") says what bounds it.
+That is about 480 handshakes a second on one core, and what a flood of handshakes can take of the machine: `notes/decisions/https.md` ("HTTPS: TLS from a crate beside the server (#39)") says what bounds it.
 
 ## Batches on a libSQL server
 
@@ -599,7 +599,7 @@ On SQLite the pool was never the bound, and the change made no difference beyond
 
 ## Limits on connections, bodies and waiting requests (#63)
 
-Measured on 20 December 2026 on the same 8-core machine, shared with other sessions' builds, with `example-todo` built by `bazel build //example-todo:todo` (a dev build, not O3): without the limits, at `4db1b48`, and with them at their defaults ("Limits on connections, bodies and waiting requests (#63)" in `decisions/server.md`), which on this machine are 523,264 connections, 7.6 GiB of bodies and 4,096 waiting HTTP/2 requests, so every limit was on and far from its threshold; nothing else differed.
+Measured on 20 December 2026 on the same 8-core machine, shared with other sessions' builds, with `example-todo` built by `bazel build //example-todo:todo` (a dev build, not O3): without the limits, at `4db1b48`, and with them at their defaults ("Limits on connections, bodies and waiting requests (#63)" in `decisions/limits.md`), which on this machine are 523,264 connections, 7.6 GiB of bodies and 4,096 waiting HTTP/2 requests, so every limit was on and far from its threshold; nothing else differed.
 Each run started a new server with its default 32 workers, `http2` on, its request log written through `Async`, and two todos in a fresh SQLite file.
 The client was `keratine-core/bench:load` with `PATH 5 50 10`: 5 seconds over HTTP/1.1 on 50 kept-alive connections, then 5 over HTTP/2 on 50 connections of 10 streams each, so the HTTP/2 runs kept about 470 requests waiting for the workers, each one counted against `max_queued_requests`.
 The two servers took turns, the second round in the other order, with 30 seconds between servers, from 21:21 to 21:24; the load average was between 12 and 20 when each began, much of it the client's own.

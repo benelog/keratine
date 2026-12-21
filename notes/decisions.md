@@ -11,7 +11,10 @@ The limit was 300 lines until 21 December 2026, set when one file of 1,094 lines
 - `decisions/drivers.md`, the database drivers: "SQLite through C, MySQL in Rattle", "SQLite's statements, kept per connection (#71)", "SQLite's writers take turns (#72)", "MySQL details", "One URL picks the database", "Large results and batches", "PostgreSQL in Rattle", "libSQL over HTTP", "Named parameters", "Times in `example-todo`".
 - `decisions/keratine-db.md`, `keratine-db`: "keratine-db as a whole (#27)", "The pool's size, and its handoff (#66)".
 - `decisions/building.md`, building a program: "A release build: `--config=release` (#57)".
-- `decisions/server.md`, the server: "The server", "Shards of workers, and how many (#59)", "Processors and memory from the control group (#67)", "Stopping on a signal, within a deadline (#56)", "Draining before stopping, for Kubernetes (#62)", "Limits on connections, bodies and waiting requests (#63)", "HTTPS: TLS from a crate beside the server (#39)".
+- `decisions/server.md`, the server: "The server", "Shards of workers, and how many (#59)", "Processors and memory from the control group (#67)".
+- `decisions/stopping.md`, stopping the server: "Stopping on a signal, within a deadline (#56)", "Draining before stopping, for Kubernetes (#62)".
+- `decisions/limits.md`, the server's limits: "Limits on connections, bodies and waiting requests (#63)".
+- `decisions/https.md`, HTTPS in the server: "HTTPS: TLS from a crate beside the server (#39)".
 - `decisions/observers.md`, observers and OpenTelemetry: "Observers, and OpenTelemetry in a crate of its own".
 - `decisions/logging.md`, logging: "Logging: `kera-log`, a logger passed as a value", "Writing logs from a thread of their own (#58)", "When the writer wakes, and how long a record waits (#70)".
 - `decisions/client.md`, the HTTP client: "An HTTP client: `keratine-client`", "Names on Cloud Run's first generation (#49)".
@@ -41,7 +44,7 @@ In a server that means one bad request kills every request in flight.
 So every method that reads request input returns a `Result`: `path_param`, `param_i64`, `body_json`, `body_as`.
 `HttpError` converts from any `std::error::Error` with `?`, as a 500 whose message is logged and not sent.
 The only `assert!`s are in route registration, which runs at startup, where failing fast is right.
-A full disk is not input, but `eprintln!` panics when standard error can't be written, so a server's own messages go through `writeln!(std::io::stderr(), …)` with the error ignored (#74, "Stopping on a signal, within a deadline (#56)" in `decisions/server.md`).
+A full disk is not input, but `eprintln!` panics when standard error can't be written, so a server's own messages go through `writeln!(std::io::stderr(), …)` with the error ignored (#74, "Stopping on a signal, within a deadline (#56)" in `decisions/stopping.md`).
 
 ## Standalone `kera-*` crates
 

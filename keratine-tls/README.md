@@ -1,7 +1,7 @@
 # keratine-tls
 
 HTTPS for Keratine's server: `kera-tls`'s TLS 1.3 under a listener, as `Listen::tls(address, Tls::from_pem_files(chain, key)?)`, with `h2` and `http/1.1` offered by ALPN.
-`notes/decisions/server.md` ("HTTPS: TLS from a crate beside the server (#39)") says why it is a crate of its own and what bounds handshakes.
+`notes/decisions/https.md` ("HTTPS: TLS from a crate beside the server (#39)") says why it is a crate of its own and what bounds handshakes.
 
 ## `example-todo` against curl
 

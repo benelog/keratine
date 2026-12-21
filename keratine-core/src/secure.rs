@@ -1,6 +1,6 @@
 //! What a listener may put under its connections, such as TLS, without keratine-core knowing it: a crate beside it,
 //! `keratine-tls`, implements `Secure` over `kera-tls`, so that a program that serves no HTTPS builds and proves no
-//! TLS. `notes/decisions/server.md` ("HTTPS: TLS from a crate beside the server (#39)") says why.
+//! TLS. `notes/decisions/https.md` ("HTTPS: TLS from a crate beside the server (#39)") says why.
 //!
 //! The layer does no IO. The server reads the socket and hands the layer what came, takes the application's bytes out
 //! of it, and sends what the layer gives to send, so a connection that waits in the middle of a handshake is parked

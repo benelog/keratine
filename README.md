@@ -235,7 +235,7 @@ fn main() {
 The server closes its ports and the connections that wait for a request at once, so an idle server exits within milliseconds, and a request whose head has come is served whole with `Connection: close`; over HTTP/2 a connection says GOAWAY and answers the streams it has.
 What is still open after `ServerConfig::stop_timeout` is cut, and `stopped.cut` counts it.
 `ServerConfig::drain_after_signal`, zero by default, puts the stop off for that long after the signal, while the server goes on accepting and tells each client to go elsewhere, for Kubernetes, which sends new connections for some seconds after its SIGTERM.
-`notes/decisions/server.md` ("Stopping on a signal, within a deadline (#56)") says why it is built so.
+`notes/decisions/stopping.md` ("Stopping on a signal, within a deadline (#56)") says why it is built so.
 
 ## A database
 
@@ -413,7 +413,7 @@ The TLS port offers `h2` and then `http/1.1` by ALPN, so a browser gets HTTP/2 w
 `example-todo` serves HTTPS on 8443 beside HTTP with `--cert chain.pem --key key.pem`, and `keratine-tls/README.md` has the commands that make a certificate for `localhost` and fetch its API with `curl --cacert`.
 
 A proxy in front is still better for reloading a certificate without a restart, several certificates chosen by `server_name`, ACME, client certificates, TLS 1.2 for old clients, an RSA certificate, and large uploads from many clients, which it buffers to disk.
-Redirecting cleartext to HTTPS is a `before` filter that the application writes, as `notes/decisions/server.md` ("HTTPS: TLS from a crate beside the server (#39)") says with the rest.
+Redirecting cleartext to HTTPS is a `before` filter that the application writes, as `notes/decisions/https.md` ("HTTPS: TLS from a crate beside the server (#39)") says with the rest.
 
 ## Tracing
 
@@ -649,8 +649,8 @@ The crypto crates' constant time, and that their secrets are wiped, are not prov
   - `keratine-tls/README.md` lists the run.
 - **Stopping on SIGTERM:**
   - `docker stop` of a container running `example-todo` ends it with exit code 0 in about a quarter of a second, under runc, where it is PID 1, and under gVisor's runsc, where before it was killed with 137 and 143.
-  - A request in flight at the signal gets its whole response, and an idle HTTPS connection gets close_notify; "Stopping on a signal, within a deadline (#56)" in `notes/decisions/server.md` lists the runs.
-  - With `--drain 3`, `example-todo` answers `curl` with `Connection: close`, and over HTTP/2, for the 3 seconds after SIGTERM, then refuses a connection and exits 0; "Draining before stopping, for Kubernetes (#62)" in `notes/decisions/server.md` lists the runs.
+  - A request in flight at the signal gets its whole response, and an idle HTTPS connection gets close_notify; "Stopping on a signal, within a deadline (#56)" in `notes/decisions/stopping.md` lists the runs.
+  - With `--drain 3`, `example-todo` answers `curl` with `Connection: close`, and over HTTP/2, for the 3 seconds after SIGTERM, then refuses a connection and exits 0; "Draining before stopping, for Kubernetes (#62)" in `notes/decisions/stopping.md` lists the runs.
 - **A container's CPU quota:**
   - `example-todo` under `docker run --cpus 1` starts 8 workers in 1 shard, under runc on cgroup v2, in the host's group namespace, and under gVisor's runsc, which shows cgroup v1; with `--cpus 0.5`, `1.5` and a quota above the processors it rounds up and stays under them; "Processors and memory from the control group (#67)" in `notes/decisions/server.md` lists the runs.
 - **The HTTP client, `keratine-client`** (`bazel run //keratine-client:live_check`):

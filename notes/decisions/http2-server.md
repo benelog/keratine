@@ -7,7 +7,7 @@ The frames of `kera-h2` and the client's side are in `http2.md`, and HPACK in `h
 
 `keratine-core` serves HTTP/2 over cleartext TCP to a client that opens with the 24-byte preface (RFC 9113, 3.3), beside HTTP/1.1 on the same port, when `ServerConfig::http2` is on.
 In cleartext it serves what a proxy speaks to the server behind it, such as Envoy, HAProxy with `proto h2` or nginx's `grpc_pass`, and what a gRPC client speaks without TLS.
-A browser takes HTTP/2 only over TLS, which `keratine-tls` brought in #39: a connection whose handshake chose `h2` by ALPN comes to this code the same way, its bytes through the TLS layer ("HTTPS: TLS from a crate beside the server (#39)" in `decisions/server.md`).
+A browser takes HTTP/2 only over TLS, which `keratine-tls` brought in #39: a connection whose handshake chose `h2` by ALPN comes to this code the same way, its bytes through the TLS layer ("HTTPS: TLS from a crate beside the server (#39)" in `decisions/https.md`).
 
 Who gains: a proxy that multiplexes many clients' requests onto a few connections to the server gets them answered at once instead of one at a time on each connection, and a gRPC client without TLS can call the server.
 Who doesn't: a browser, and a client that sends one request at a time, which gets the same answer over HTTP/1.1 in fewer bytes; `notes/load.md` measured the two.
@@ -65,13 +65,13 @@ A response's DATA goes out as the client's windows allow, in frames that fit its
 A request's body is bounded by `max_body_bytes` for each stream.
 The connection's window is given back as bytes come, once half of it has been taken; a stream's own window is given back only while the bodies that the connection holds come to no more than `max_body_bytes`, or to the oldest stream that is still sending one.
 So the streams of one connection hold at most `max_body_bytes` of bodies together, plus the oldest's own, plus a window of 65,535 for each of the others: about 26 MiB with the defaults, against the 10 MiB of one HTTP/1.1 connection, and the oldest body always finishes, so the streams can't wait on each other for ever.
-Since #63 each body also takes its room in the server's `max_buffered_bytes`, shared with every connection, and one that finds none is answered 503 ("Limits on connections, bodies and waiting requests (#63)" in `decisions/server.md`).
+Since #63 each body also takes its room in the server's `max_buffered_bytes`, shared with every connection, and one that finds none is answered 503 ("Limits on connections, bodies and waiting requests (#63)" in `decisions/limits.md`).
 A WINDOW_UPDATE that takes a window past 2^31 - 1, or a SETTINGS_INITIAL_WINDOW_SIZE that takes an open stream's past it, is `FLOW_CONTROL_ERROR`, as is DATA beyond a window.
 
 **Timeouts and stopping.**
 `head_timeout` holds for each field block, from its HEADERS to its last CONTINUATION, and ends the connection, since nothing else may come in between; `body_timeout` holds for each stream's body, from its head, and answers 408; `idle_timeout`, with `head_timeout` added as a kept-alive HTTP/1.1 connection gets it, holds for a connection with no stream open, which gets GOAWAY with `NO_ERROR`.
 The poller looks at every HTTP/2 connection at most every 100 ms for these.
-`stop` sends GOAWAY with `NO_ERROR` and the last stream the client opened, answers the streams it has, a response that waits for the client's windows included, until they are done or `stop_timeout` runs out, refuses the queued requests that no worker began by then with `REFUSED_STREAM`, so that a client may send them again (8.7), and then closes the connections; "Stopping on a signal, within a deadline (#56)" in `decisions/server.md` says why.
+`stop` sends GOAWAY with `NO_ERROR` and the last stream the client opened, answers the streams it has, a response that waits for the client's windows included, until they are done or `stop_timeout` runs out, refuses the queued requests that no worker began by then with `REFUSED_STREAM`, so that a client may send them again (8.7), and then closes the connections; "Stopping on a signal, within a deadline (#56)" in `decisions/stopping.md` says why.
 A connection that has sent its last GOAWAY shuts its side and reads and drops what still comes for a second, so that closing it doesn't reset the connection before the client has read the GOAWAY.
 
 Limits against the attacks that HTTP/2 servers have met, each with a test in `kera-h2/src/server_tests.rs` that plants it and ends in a bounded refusal, and the first two and a flood also against the server on the loopback in `keratine-core/src/h2_tests.rs`:
@@ -142,7 +142,7 @@ What it costs that proxy is a quarter of the workers while it is the only connec
 Rejected:
 
 - A limit on the requests being handled across the server, as Jetty's `QoSHandler` has (https://jetty.org/docs/jetty/12/programming-guide/server/http.html): `workers` already is one, and it doesn't say whose requests wait.
-  #63 bounded the requests that wait instead, with `max_queued_requests` ("Limits on connections, bodies and waiting requests (#63)" in `decisions/server.md`).
+  #63 bounded the requests that wait instead, with `max_queued_requests` ("Limits on connections, bodies and waiting requests (#63)" in `decisions/limits.md`).
 - Keeping the shared queue and only the limit: it bounds what one connection holds, and the queue would still serve a burst ahead of the next connection's request, and a fresh request ahead of the queued ones.
 - Workers that always empty the ring before they read a socket: a ring that never empties would leave new connections unread, which the turn that a reader takes avoids, since each read still runs one request.
 - One ring entry per request rather than per connection, which is the shared queue again.
