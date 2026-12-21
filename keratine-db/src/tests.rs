@@ -823,6 +823,8 @@ struct Session {
     /// Whether it can say so.
     is_silent: bool,
     refuses_rollback: bool,
+    /// COMMIT fails and leaves the transaction open, as SQLite's does over a deferred foreign key.
+    refuses_commit: bool,
     /// ROLLBACK succeeds and the transaction stays, as with MySQL's `completion_type=CHAIN`.
     keeps_open: bool,
 }
@@ -851,8 +853,13 @@ impl Connection for Scripted {
             session.open = true;
         } else if sql == "ROLLBACK" && session.refuses_rollback {
             return Err(DbError::statement("no rollback"));
+        } else if sql == "COMMIT" && session.refuses_commit {
+            return Err(DbError::from_database(ErrorKind::ForeignKeyViolation, 787, None, "a deferred key is missing"));
         } else if sql == "COMMIT" || sql == "ROLLBACK" {
             session.open = session.keeps_open;
+        }
+        if sql.ends_with("times out") {
+            return Err(DbError::connection("the answer didn't come in time"));
         }
         if sql.ends_with("fails") {
             return Err(DbError::statement("the script failed"));
@@ -923,5 +930,48 @@ fn a_transaction_that_cannot_be_rolled_back_closes_the_connection() {
     let (db, session) = scripted(Session { is_silent: true, ..Session::default() });
     db.execute("BEGIN", params![]).unwrap();
     assert_eq!(log_of(&session), vec!["OPEN", "BEGIN"]);
+    assert_eq!(db.state().idle, 1);
+}
+
+#[test]
+fn a_connection_that_broke_runs_nothing_more() {
+    let (db, session) = scripted(Session::default());
+    let mut next = None;
+    let outcome: Result<(), DbError> = db.transaction(|tx| {
+        assert_eq!(tx.execute("UPDATE a times out", params![]).unwrap_err().kind(), ErrorKind::Connection);
+        next = tx.execute("UPDATE b", params![]).err().map(|error| error.kind());
+        // Neither does a savepoint, nor any other way to run a statement.
+        assert!(tx.transaction(|inner| inner.query("SELECT", params![])).is_err());
+        assert!(tx.execute_batch("UPDATE c").is_err());
+        assert!(tx.insert("INSERT", params![], "id").is_err());
+        Ok(())
+    });
+    assert_eq!(next, Some(ErrorKind::Connection));
+    assert_eq!(outcome.unwrap_err().kind(), ErrorKind::Connection);
+    // Neither UPDATE b nor COMMIT nor ROLLBACK reached the driver, and the next caller has a connection of its own.
+    db.execute("INSERT d", params![]).unwrap();
+    assert_eq!(log_of(&session), vec!["OPEN", "BEGIN", "UPDATE a times out", "OPEN", "INSERT d"]);
+
+    // The same outside a transaction, for a caller that holds the connection.
+    let mut connection = db.connection().unwrap();
+    assert!(connection.execute("UPDATE e times out", params![]).is_err());
+    assert_eq!(connection.execute("UPDATE f", params![]).unwrap_err().kind(), ErrorKind::Connection);
+    assert!(connection.transaction(|tx| tx.execute("UPDATE g", params![])).is_err());
+    drop(connection);
+    assert_eq!(log_of(&session)[5..].to_vec(), vec!["UPDATE e times out"]);
+    assert_eq!(db.state(), PoolState { used: 0, idle: 0, max: 1, waiting: 0 });
+}
+
+#[test]
+fn a_commit_that_the_database_refused_leaves_the_connection_sound() {
+    let (db, session) = scripted(Session { refuses_commit: true, ..Session::default() });
+    let mut connection = db.connection().unwrap();
+    let refused = connection.transaction(|tx| tx.execute("INSERT a", params![])).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::ForeignKeyViolation);
+    // The transaction was rolled back, so whoever holds the connection goes on outside it.
+    assert!(!session.lock().unwrap().open);
+    connection.execute("INSERT b", params![]).unwrap();
+    drop(connection);
+    assert_eq!(log_of(&session), vec!["OPEN", "BEGIN", "INSERT a", "COMMIT", "ROLLBACK", "INSERT b"]);
     assert_eq!(db.state().idle, 1);
 }

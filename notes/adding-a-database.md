@@ -123,6 +123,7 @@ Every failure is a `DbError` whose `ErrorKind` the application can act on:
 
 Use `DbError::from_database(kind, code, sql_state, message)` for a database with numeric codes, as Oracle's `ORA-` numbers are, and `DbError::with_sql_state` for one with SQLSTATE alone, as PostgreSQL.
 A `Connection` error marks the pooled connection broken, and the pool closes it instead of handing it out again, so a failure that leaves the connection out of step with the server has to be a `Connection` error.
+Every later call of the caller that holds it is refused before it reaches the driver, so a driver needs no guard of its own against a late reply.
 `Concurrency` is for a transaction that lost to another one, a deadlock's victim, a serialization failure or a lock that wasn't free in time, which an application runs again; it must leave the connection in step with the server, or it is a `Connection` error.
 `Usage` is for what the program asked wrongly before any server saw it, such as a URL's option with a bad value, so that an application that retries `Connection` errors doesn't retry a typo.
 A method that reads input from the server returns `Err` on anything malformed: a panic aborts the whole process (`AGENTS.md`).

@@ -8,7 +8,7 @@ use crate::{BatchParams, Connection, DbError, ErrorKind, Fetch, Params, Row, Sta
 ///
 /// This is where every statement runs: `Database` takes one of these for each call, and a `Transaction` holds one
 /// until it ends. Each statement is timed and shown to the observer here, and a connection error marks the connection
-/// broken, so that it is closed instead of returned.
+/// broken: every later call on it is a connection error too, and it is closed instead of returned.
 ///
 /// A statement's parameters are any `Params`: `params![…]` for `?` placeholders, or `named_params! { … }` for `:name`
 /// ones, which become `?`s before the driver sees the SQL.
@@ -47,11 +47,17 @@ impl PooledConnection {
 
     /// Runs one call of the driver, shows it to the observer as the statement `written`, and marks the connection
     /// broken if it failed with a connection error. Everything that reaches the driver goes through here.
+    ///
+    /// On a broken connection nothing runs, COMMIT and ROLLBACK included: the reply to the call that failed may still
+    /// come, and the next call would read it as its own.
     fn observed<T, R, F>(&mut self, written: &str, kind: StatementKind, rows: R, run: F) -> Result<T, DbError>
     where
         R: FnOnce(&T) -> Option<u64>,
         F: FnOnce(&mut Box<dyn Connection>) -> Result<T, DbError>,
     {
+        if self.is_broken {
+            return Err(DbError::connection("an earlier call broke this database connection, so nothing more runs on it"));
+        }
         let started = Instant::now();
         let result = run(self.inner());
         if let Some(observer) = &self.observer {
@@ -211,9 +217,11 @@ impl PooledConnection {
         } else {
             self.observed("ROLLBACK", StatementKind::Transaction, no_rows, |connection| connection.rollback())
         };
-        if result.is_err() {
-            // A transaction that didn't end as asked may still be open; don't hand that connection to anyone else.
-            self.is_broken = true;
+        if result.is_err() && !self.is_broken {
+            // A transaction that didn't end as asked may still be open, as SQLite's is when a deferred foreign key
+            // refuses its COMMIT: end it, or let the connection run nothing more if that can't be known.
+            let is_told = matches!(self.inner().in_transaction(), Ok(Some(_)));
+            self.is_broken = !(is_told && self.end_what_is_open().is_ok());
         }
         if refused {
             return Err(DbError::statement("the transaction was rolled back, since a savepoint inside it could not be ended"));

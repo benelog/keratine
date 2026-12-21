@@ -683,3 +683,21 @@ fn an_in_memory_database_outlives_a_script_that_failed() {
     // Rolled back and not closed, which would have taken the database with it.
     assert_eq!(names(&db), vec!["kept".to_string()]);
 }
+
+#[test]
+fn a_commit_that_a_deferred_key_refuses_is_rolled_back() {
+    let db = SqliteOptions::memory().pool(1);
+    db.execute_batch(
+        "CREATE TABLE deck (id INTEGER PRIMARY KEY);
+         CREATE TABLE card (id INTEGER PRIMARY KEY, deck_id INTEGER REFERENCES deck(id) DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .unwrap();
+    let mut connection = db.connection().unwrap();
+    let refused = connection.transaction(|tx| tx.execute("INSERT INTO card (deck_id) VALUES (?)", params![99])).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::ForeignKeyViolation);
+    // SQLite leaves such a transaction open; the connection, and with it the database, is kept and out of it.
+    connection.execute("INSERT INTO deck (id) VALUES (?)", params![1]).unwrap();
+    drop(connection);
+    assert_eq!(db.query("SELECT id FROM deck", params![]).unwrap().len(), 1);
+    assert_eq!(db.query("SELECT id FROM card", params![]).unwrap().len(), 0);
+}

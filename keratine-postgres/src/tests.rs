@@ -1,7 +1,8 @@
 use std::net::TcpListener;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
-use keratine_db::{params, Database, DbTarget, ErrorKind, PoolConfig, Value};
+use keratine_db::{params, Database, DbError, DbTarget, ErrorKind, PoolConfig, Value};
 
 use crate::connection::{data_row, row_description, server_error};
 use crate::fake::{self, Answer};
@@ -299,11 +300,15 @@ fn batched_inserts_are_rewritten_in_powers_of_two() {
 
 /// A pool of one over a server that gives `answers`, round by round.
 fn pool_over(answers: Vec<Answer>) -> (Database, JoinHandle<Vec<String>>) {
+    pool_with(answers, |options| options)
+}
+
+fn pool_with(answers: Vec<Answer>, options: impl FnOnce(PostgresOptions) -> PostgresOptions) -> (Database, JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = fake::converse(listener, answers);
-    let options = PostgresOptions::new("127.0.0.1", port, "app", "");
-    (Database::new(options, PoolConfig { max_connections: 1, ..PoolConfig::default() }), server)
+    let base = PostgresOptions::new("127.0.0.1", port, "app", "");
+    (Database::new(options(base), PoolConfig { max_connections: 1, ..PoolConfig::default() }), server)
 }
 
 #[test]
@@ -323,4 +328,23 @@ fn a_transaction_that_a_script_left_open_is_rolled_back_on_return() {
     drop(db);
     // One ROLLBACK for each transaction left open, and nothing after the statement that left none.
     assert_eq!(server.join().unwrap(), vec![script, "ROLLBACK", "DELETE FROM t", "BEGIN", "ROLLBACK"]);
+}
+
+#[test]
+fn a_late_reply_is_not_read_as_the_next_statements() {
+    let late = [fake::message(b'1', &[]), fake::message(b'2', &[]), fake::complete("UPDATE 5"), fake::ready(b'T')].concat();
+    let answers = vec![Answer::at_once(&[fake::complete("BEGIN"), fake::ready(b'T')]), Answer { after: Duration::from_millis(300), bytes: late }];
+    let (db, server) = pool_with(answers, |options| options.read_timeout(Duration::from_millis(100)));
+    let mut second = None;
+    let outcome: Result<(), DbError> = db.transaction(|tx| {
+        assert_eq!(tx.execute("UPDATE a", params![]).unwrap_err().kind(), ErrorKind::Connection);
+        // By now the reply to the first UPDATE has come, and is all that there is to read.
+        std::thread::sleep(Duration::from_millis(500));
+        second = Some(tx.execute("UPDATE b", params![]));
+        Ok(())
+    });
+    assert_eq!(second.unwrap().unwrap_err().kind(), ErrorKind::Connection);
+    assert_eq!(outcome.unwrap_err().kind(), ErrorKind::Connection);
+    drop(db);
+    assert_eq!(server.join().unwrap(), vec!["BEGIN", "UPDATE a"]);
 }

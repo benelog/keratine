@@ -477,11 +477,15 @@ const OPEN: u16 = 0x3;
 
 /// A pool of one over a server that gives `answers`, command by command.
 fn pool_over(answers: Vec<Answer>) -> (Database, std::thread::JoinHandle<Vec<String>>) {
+    pool_with(answers, |options| options)
+}
+
+fn pool_with(answers: Vec<Answer>, options: impl FnOnce(MySqlOptions) -> MySqlOptions) -> (Database, std::thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = fake::converse(listener, answers);
-    let options = MySqlOptions::new("127.0.0.1", port, "app", "").statement_cache(0);
-    (Database::new(options, PoolConfig { max_connections: 1, ..PoolConfig::default() }), server)
+    let base = MySqlOptions::new("127.0.0.1", port, "app", "").statement_cache(0);
+    (Database::new(options(base), PoolConfig { max_connections: 1, ..PoolConfig::default() }), server)
 }
 
 #[test]
@@ -524,4 +528,24 @@ fn only_an_error_that_may_have_changed_the_transaction_asks_the_server() {
     drop(db);
     let expected = vec!["INSERT INTO t VALUES (1)", " select * from missing", "CALL opens()", "PING", "ROLLBACK", "CALL fails()", "PING", "DELETE FROM t"];
     assert_eq!(server.join().unwrap(), expected);
+}
+
+#[test]
+fn a_late_reply_is_not_read_as_the_next_statements() {
+    let mut late = fake::ok(OPEN);
+    late[1] = 5; // rows changed
+    let answers = vec![Answer::at_once(fake::ok(OPEN)), Answer { after: Duration::from_millis(300), packets: vec![late] }];
+    let (db, server) = pool_with(answers, |options| options.read_timeout(Duration::from_millis(100)));
+    let mut second = None;
+    let outcome: Result<(), DbError> = db.transaction(|tx| {
+        assert_eq!(tx.execute("UPDATE a", params![]).unwrap_err().kind(), ErrorKind::Connection);
+        // By now the reply to the first UPDATE has come, and is all that there is to read.
+        std::thread::sleep(Duration::from_millis(500));
+        second = Some(tx.execute("UPDATE b", params![]));
+        Ok(())
+    });
+    assert_eq!(second.unwrap().unwrap_err().kind(), ErrorKind::Connection);
+    assert_eq!(outcome.unwrap_err().kind(), ErrorKind::Connection);
+    drop(db);
+    assert_eq!(server.join().unwrap(), vec!["START TRANSACTION", "UPDATE a"]);
 }

@@ -349,7 +349,7 @@ let db = drivers.open(&url, config)?;
 - Each worker that runs a handler uses at most one connection at a time unless the handler nests calls on `db` inside a transaction. The default pool has 4 connections for each processor, as the server has workers by default, so with both defaults no handler waits for one on up to 16 processors, where the pool's 64 stop; an application that sets `ServerConfig::workers` sets `max_connections` to the same count, as `PoolConfig { max_connections: workers, ..PoolConfig::default() }`.
 - `db.connection()?` borrows one connection for several statements outside a transaction, and gives it back when dropped.
 - `db.state()` tells `used`, `idle`, `max` and `waiting`, and `db.target()` what the pool is connected to (`system`, `namespace`, `host`, `port`), never the password.
-- A connection that fails with a connection error is closed and not returned to the pool.
+- A connection that fails with a connection error runs nothing more, `COMMIT` included, and is closed instead of returned to the pool.
 - A transaction that a script or a `BEGIN` of your own left open is rolled back when its connection returns, so `execute_batch("BEGIN; ...; COMMIT")` that fails in the middle leaves nothing behind; prefer `transaction`.
 - `db.observed(observer)` shows every statement to a `StatementObserver`, as `keratine_otel::Otel` is; see [observability-and-pages.md](observability-and-pages.md).
 

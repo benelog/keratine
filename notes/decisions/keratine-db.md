@@ -286,7 +286,7 @@ It lost on both databases, 20% of the requests on MySQL and 5 to 7% on PostgreSQ
 
 The unfairness costs a woken caller another wait, which is processor time for a wake that came to nothing, not time that a connection lies unused; giving the connection to whoever runs first keeps the connections busy, which is what a pool that is the bound needs.
 
-## A connection's state between statements (#96)
+## A connection's state between statements (#96, #107)
 
 ### A transaction left open is rolled back on return
 
@@ -306,3 +306,18 @@ The observer is shown that `ROLLBACK`, since it is a sign of a script that ends 
 - **Closing the connection in place of the rollback** was rejected: it costs a login, and on `sqlite::memory:` it would take the database with it.
 - **Committing** was rejected: whoever left the transaction open got an error or forgot it, and neither asks for the first half to be kept.
 - **In a session with `autocommit=0`,** as MySQL's global setting may make it, a statement outside `transaction` opens a transaction that nobody commits, which used to linger until some later `START TRANSACTION` committed it; it is rolled back on return now, as HikariCP does, so an application on such a server has to use `transaction` for its writes.
+
+### A broken connection runs nothing more (#107)
+
+A connection error kept a connection from the pool, but not from the caller that held it.
+After a read that timed out, a closure that went on sent its next statement, whose reply was the late one of the statement before: MySQL's sequence numbers start again with each command, and PostgreSQL's messages have none, so `UPDATE b` returned the count of `UPDATE a`, and a `COMMIT` could be told that it had succeeded by the answer to something else.
+
+`PooledConnection::observed`, which every call goes through, now refuses each call on a broken connection with a connection error before the driver sees it, `COMMIT`, `ROLLBACK` and savepoints included, so `transaction` returns an error whatever its closure made of the first one.
+The database rolls the transaction back when the connection closes.
+The observer isn't shown a refused call, since nothing ran.
+
+- **In the pool's layer, not in each driver,** since every driver needs it and a new one would have to remember it; `keratine-libsql` keeps its own guard, for a stream that ends while the server can still be reached.
+- **A `COMMIT` that the database refused doesn't break the connection any more.**
+  Any failure to end a transaction used to mark it broken, since the transaction might be open still, which now would refuse a holder's next statements too.
+  The driver says whether it is: PostgreSQL has ended it when a deferred constraint fails, and SQLite has not, so it is rolled back, and the connection goes on.
+  It is broken only if the rollback fails, or if the driver can't tell.
