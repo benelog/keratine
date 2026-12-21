@@ -5,6 +5,8 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 # program can take it alone.
 rattle_library(
     name = "kera_log",
+    # Each thread's queue in an `Async` is a thread-local.
+    const_eval = True,
     deps = [
         "//kera-time:kera_time",
         "@rattle//library/std",

@@ -57,15 +57,15 @@ With `log_requests`, each request wrote its line to the console and the file on 
   Logback's `AsyncAppender` chose the same by default, though from 80% full (`discardingThreshold`), and its `neverBlock` drops all; Jetty's writer drops and warns; Log4j 2's async loggers wait by default.
   `WhenFull::Wait` and `WhenFull::Drop` give the other two, and `capacity` the size; 8,192 is about a tenth of a second of the measured rate, and a few megabytes of copies.
 - **The writer takes the whole queue at once.**
-  It swaps the queue for an empty one under the lock and hands the records to `Appender::append_all`, which `Console` makes one `write` and `RollingFile` one `write` between rolls, under one taking of its lock.
-  The thread that logs holds the lock for a push, and wakes the writer only when the writer sleeps with no timeout or the queue reaches half its capacity ("When the writer wakes, and how long a record waits (#70)").
+  It moves what each thread's queue holds into its batch, puts the records in the order they were numbered ("A queue for each thread that logs (#82)"), and hands them to `Appender::append_all`, which `Console` makes one `write` and `RollingFile` one `write` between rolls, under one taking of its lock.
+  The thread that logs holds its own queue's lock for a push, and wakes the writer only when the writer sleeps with no timeout or the queues reach half their capacity ("When the writer wakes, and how long a record waits (#70)").
 - **Flushing is the program's to call.**
   `Logger::flush(timeout)` waits until each appender has written what it was given, and says whether all was; a program calls it after its server has stopped and before it exits, since `std::process::exit` runs no destructor, and `example-todo` calls it last in its stop ("Stopping on a signal, within a deadline (#56)" in `decisions/stopping.md`) and before each exit that follows an error.
   An appender that queues on its own does the same in its `flush`: `keratine-otel`'s `Otel` sends the records that wait for the collector (#81, "Observers, and OpenTelemetry in a crate of its own" in `decisions/observers.md`).
   Dropping an `Async`, with the last clone of its logger, writes what is queued and joins the thread.
   A record still queued when the process dies, as a panic aborts it, is lost, which a synchronous appender would have written.
 - **Rejected.**
-  One `Async` over both appenders, to copy and queue each record once, was tried as a scratch build and gained nothing that the machine's noise didn't hide, so an `Async` wraps one appender.
+  One `Async` over both appenders, to copy and queue each record once, was tried as a scratch build and gained nothing that the machine's noise didn't hide, so an `Async` wraps one appender; #82 measured it again, beside its queues ("A queue for each thread that logs (#82)").
   `std::sync::mpsc::sync_channel` gives a bounded queue but neither a batch taken in one step nor a count of what was dropped, which a `Mutex` around a `Vec` and three `Condvar`s give.
 
 ## When the writer wakes, and how long a record waits (#70)
@@ -94,7 +94,7 @@ A writer that keeps up finds the queue empty at once, so #57's trace of the O3 `
   Writing without waking, on a timer alone, would wake an idle program a hundred times a second for nothing, where a writer that sleeps with no timeout costs nothing until a record comes.
   Waking for a record at the level that waits for room, as the issue suggested, was left out: a warning is rare, and 10 ms is no later than a reader sees it; a record still queued when the process aborts is lost either way.
   What is left of `log_with` is the copy, its allocations and the queue's lock, which every worker shares: 10 to 12% of its samples spun for that lock.
-  A queue for each worker, merged by the writer, would end the spinning at the cost of keeping the order across threads by a counter, and was left for when it shows.
+  A queue for each worker, merged by the writer, would end the spinning at the cost of keeping the order across threads by a counter, and was left for when it shows; #82 built it ("A queue for each thread that logs (#82)").
 
 ## A log file at the file size limit (#77)
 
@@ -118,3 +118,32 @@ A write that starts below the limit is cut at it with no signal, but `write_all`
   `kera-log`'s tests give the appender a limit by hand, since `prlimit64` may read a limit but not set one, and see a record that would pass it dropped, a batch keep what fits, a line that another process appended counted, and a roll come before the limit.
   `//example-todo:file_size_limit_test` runs `example-todo` under `ulimit -f 64`, 65,536 bytes, with a log left 300 bytes short of it, and sees it answer 21 requests, keep the file within the limit, say on standard error that records were dropped, and exit 0 on SIGTERM.
   With the guard turned off, the same test found no answer to its fourth request, as the program had exited with status 153, `SIGXFSZ`'s, after three request lines.
+
+## A queue for each thread that logs (#82)
+
+After #70, what was left of a request line's cost on its worker was the copy of the record and one lock on each `Async`'s queue, which every worker took to push; `perf` put 10 to 12% of `log_with`'s samples spinning for it.
+
+- **Each thread that logs has a queue of its own in each `Async`.**
+  A thread takes the next of 64 queues when it first logs, through a thread-local index that every `Async` shares, so up to 64 threads never share one, as many as `example-todo` has workers on 16 processors, and past that they share in turn.
+  Each queue is a `Mutex<Vec>` on a cache line of its own (`#[repr(align(64))]`), so the one lock that a worker takes to log is its own, which the writer takes once each 10 ms.
+- **One counter keeps the order across threads.**
+  A record takes its number from an `AtomicU64` under its queue's lock, and the writer writes in the order of those numbers, so records that different threads log one after another come out in that order, as they did from one queue.
+  The writer reads the counter before it takes the queues, and every record numbered below what it read is in its queue by then, since the number and the push happen under one taking of the queue's lock; a record numbered after the read may be taken too, and waits for the next batch, so none is written before one numbered earlier.
+  With that hold-back taken out, `async_keeps_the_order_of_records_from_threads_that_take_turns` failed once in 30 runs, and with the sort taken out, every time; as written it passed 100 runs of 100.
+  The counter is one cache line that every record writes, with one atomic add; the lock that it replaces was held across a push that could grow the vector, and kept every other worker waiting whenever its holder was descheduled.
+- **The writer's flags are atomics, read with no lock.**
+  How many records wait is the counter less what the writer took, so the policy for a full queue and the wake at half capacity read two atomics.
+  The writer's sleep is a flag that it sets before it reads the counter a last time, and that a record reads after it adds to the counter, so with sequentially consistent atomics one of the two sees the other and no record is left with the writer asleep.
+  A record takes the writer's lock only to wake it, as before, or to wait for room.
+- **The capacity is the queues' total, a little loosely.**
+  Threads that find room at the same moment all queue, so the queues may hold one record past `capacity` for each thread that logs at that moment; one thread alone, as in the tests, meets the bound exactly.
+- **What it measured.**
+  At O3 on `/health`, with the machine's load average at 26 to 66 throughout (`notes/load.md`, "The request log's queues (#82)"), the tracer put `log_with` at 1.6 to 1.9 µs a request in each of eight runs with the queues, and at 2.7 to 12.0 µs in each of eight before, and the lock waits inside `Async::append` at 0.002 and 0.009 µs a request, against 1.5 and 4.4 µs before.
+  So on a loaded machine, a worker descheduled while it held the shared lock made every worker that logged wait for it, 0.3 to 1.3 ms on average a wait.
+  The untraced server's rate and its processor time a request, 20.2 µs both, didn't move beyond the noise, so what the queues save is waiting, not processor time; they are kept because a worker no longer waits on another to log, at no cost that showed.
+- **One `Async` over both appenders, measured again, and left for a change of its own.**
+  An appender that hands each record to the console and the file, under one `Async`, copies and queues a record once: with the queues it took `log_with` from 1.7 to 1.1 µs a request in the tracer, while over one shared queue it changed nothing beyond the noise, as #58 found, and in neither did the rate change.
+  It is not in this change: it would tie the console's lines to the file's writes and rolls, and one's failures to the other's report, and it needs a new appender in `kera-log`'s public API, which is a decision of its own.
+- **Rejected.**
+  Choosing the queue by the thread's id was rejected for a thread-local index: Rattle's `ThreadId` shows no number but through `Debug`, and a hash of it would cost each record a call.
+  Lock-free queues were not tried: what is left is a lock that only the writer contends, a hundred times a second.

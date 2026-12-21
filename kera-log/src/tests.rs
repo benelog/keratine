@@ -701,6 +701,61 @@ fn async_keeps_each_threads_order() {
     }
 }
 
+/// Each thread has a queue of its own, so records that threads log in turn are in different queues, and the writer
+/// puts them back in the order they were logged, over many short batches (#82).
+#[test]
+fn async_keeps_the_order_of_records_from_threads_that_take_turns() {
+    let memory = Memory::new().pattern(Pattern::parse("%msg").unwrap());
+    let appender = Async::gathering(memory.clone(), Duration::from_millis(1)).capacity(1 << 20);
+    let log = Logger::builder().appender(appender).build();
+    let turn = Arc::new(Mutex::new(0u32));
+    let mut threads = Vec::new();
+    for _ in 0..6 {
+        let log = log.clone();
+        let turn = turn.clone();
+        threads.push(std::thread::spawn(move || loop {
+            let mut next = turn.lock().unwrap();
+            if *next == 6000 {
+                return;
+            }
+            info!(log, "{}", *next);
+            *next += 1;
+        }));
+    }
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert!(log.flush(long()));
+    assert_eq!(memory.lines(), (0..6000).map(|i| i.to_string()).collect::<Vec<String>>());
+}
+
+/// Past 64 threads, threads share queues, and every record is still written once.
+#[test]
+fn async_takes_records_from_more_threads_than_queues() {
+    let memory = Memory::new().pattern(Pattern::parse("%thread %msg").unwrap());
+    let log = Logger::builder().appender(Async::new(memory.clone()).capacity(1 << 20)).build();
+    let mut threads = Vec::new();
+    for t in 0..80 {
+        let log = log.clone();
+        threads.push(std::thread::Builder::new().name(format!("w{}", t)).spawn(move || {
+            for i in 0..50 {
+                info!(log, "{}", i);
+            }
+        }).unwrap());
+    }
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert!(log.flush(long()));
+    let lines = memory.lines();
+    assert_eq!(lines.len(), 80 * 50);
+    for t in 0..80 {
+        let prefix = format!("w{} ", t);
+        let numbers: Vec<u32> = lines.iter().filter_map(|line| line.strip_prefix(prefix.as_str())).map(|n| n.parse().unwrap()).collect();
+        assert_eq!(numbers, (0..50).collect::<Vec<u32>>());
+    }
+}
+
 #[test]
 fn async_keeps_what_the_thread_that_logged_saw() {
     let memory = Memory::new().pattern(Pattern::parse("%d{HH:mm:ss} %level %logger [%thread] %X{trace_id} %msg").unwrap());

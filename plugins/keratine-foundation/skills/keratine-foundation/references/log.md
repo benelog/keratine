@@ -129,14 +129,15 @@ root.flush(std::time::Duration::from_secs(5));  // true once every appender wrot
 
 | Method | What it does |
 |---|---|
-| `capacity(records)` | How many records the queue holds; 8,192 by default |
+| `capacity(records)` | How many records the queue holds, all threads' together; 8,192 by default, and threads that find room at the same moment may each add one past it |
 | `when_full(WhenFull::DropBelow(Level::Warn))` | The default: a record below `WARN` that finds the queue full is dropped and counted, and one at `WARN` or above waits for room |
 | `when_full(WhenFull::Wait)` | Every record waits for room, so nothing is lost and logging goes as fast as the appender writes |
 | `when_full(WhenFull::Drop)` | Every record that finds the queue full is dropped, so the thread that logs never waits |
 | `dropped()` | How many records were dropped since the `Async` was made |
 
 - The record's time, thread, message and context fields are copied where it is logged, so `%d`, `%thread` and `%X{trace_id}` print what they would have; the pattern runs on the writer.
-- Records keep their order, and the writer hands what is queued to the appender in one `append_all`, which `Console` and `RollingFile` make one write.
+- Each thread that logs has a queue of its own, up to 64 threads, so threads that log at once share no lock; one counter numbers the records, and they keep the order of their numbers, which is the order they were logged in.
+  The writer hands what is queued to the appender in one `append_all`, which `Console` and `RollingFile` make one write.
 - The writer gathers records for 10 ms before it takes the queue, so a line reaches the console or the file up to 10 ms after it is logged, or once the write before it ends; a queue half full, `flush` and dropping the `Async` end the wait at once, so a test reads what was logged after `flush`, not after a sleep.
 - What was dropped is said on standard error, at most once a second: `kera-log: dropped 120 records for the logs/todo.log appender, as its queue was full`.
 - `Logger::flush(timeout)` waits until every appender has written what it was given, and returns whether all did in time; call it before the program exits, since `std::process::exit` runs no destructor and a record still queued is lost.

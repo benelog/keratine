@@ -311,6 +311,11 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **A thread's share in `perf` comes by its id, in the order the threads started.**
   Every thread of `example-todo` has the program's name, so `perf script --hide-call-graph -F tid` counted each thread's samples, and the poller was the fourth entry of `ls /proc/PID/task | sort -n`, after the main thread and two that the program starts before the server, the one whose voluntary context switches in `/proc/PID/task/TID/status` rose by four a second while the server was idle, as its sleep of 250 ms does (#68).
   `perf`'s own list of threads leaves out those with no sample, so count from `/proc`, not from it.
+- **On a busy machine, a tracer zone's total counts the time its thread was descheduled in it.**
+  At a load average of 40 to 60, `log_with`'s zone took 2.7 to 12 µs a request on one build and 1.6 to 1.9 µs on the next, while the server's processor time a request, from `utime` and `stime` in `/proc/PID/stat`, was 20.2 µs on both (#82); `tracer json` showed the difference as a few hundred lock waits of 0.3 to 1.3 ms each, a holder that Linux had descheduled.
+  So compare zones across builds that take turns, and read the processor time beside them.
+- **`#[repr(align(64))]` and a `thread_local!` of a `Cell<usize>` proved in the dialect as written.**
+  `kera-log`'s queue for each thread (#82), a struct aligned to a cache line around a `Mutex<Vec<…>>`, held in a `Vec`, and picked by a `thread_local!` index that a `static AtomicUsize` hands out, built and proved with no answer, with `const_eval = True` on the crate's rule for the thread-local.
 - **`eprintln!` panics when standard error can't be written, as in Rust.**
   With `2>/dev/full`, `example-todo` stopped cleanly and then died with `SIGILL`, exit status 132, from an `eprintln!` after the server had stopped (#74); a message that may meet a full disk goes through `writeln!(std::io::stderr(), …)` with its error ignored.
   `example-todo:full_disk_test` runs it with standard error and `--log` on `/dev/full`, where every write fails with `ENOSPC`, and reads the port that it can't print from the inodes in `/proc/PID/fd` and the listening entries of `/proc/net/tcp`.

@@ -637,6 +637,58 @@ So the server's futex wakes, its own included, came to one for each 35 to 48 app
 Before, a third of `log_with`'s samples were in the kernel, where the wakes are spent, and `to_string` on each of the record's texts went through the formatter; after, its samples are the copy, its allocations and the queue's lock, 10 to 12% of them spinning for it.
 `notes/decisions/logging.md` ("When the writer wakes, and how long a record waits (#70)") has the design.
 
+## The request log's queues (#82)
+
+Measured on 21 December 2026 from 10:01 to 10:14 on the same 8-core machine, with three other sessions' builds and load runs throughout: the load average was 26 when the first run began and between 26 and 66 in every run, so every figure below is from a busy machine.
+Four programs, each `example-todo` built by `bazel build --config=release //example-todo:todo`: at `19e573d` (before), with this change (queues), and each of the two with a scratch appender in `main.rs` that hands a record to the console and the file in turn, under one `Async` (one `Async`).
+The client was `keratine-core/bench:load` built the same way, with `/health 5 50 10`: 5 seconds over HTTP/1.1 on 50 kept-alive connections, then 5 over HTTP/2 on 50 connections of 10 streams each.
+The server ran on processors 0 to 3 (16 workers) and the client on 4 and 5; each run started a new server with its defaults, its request log written through `Async` to standard error, sent to a file, and to its rolling file, both on a `tmpfs`, and the programs took turns, the order turned round each round.
+Every request got a 200, and no untraced run dropped a record.
+The server's processor time a request is its `utime` and `stime` over the load, from `/proc/PID/stat`, over the requests.
+
+Six rounds of the four, from 10:01 to 10:05:
+
+| `GET /health` | Before | Queues | One `Async` | Queues and one `Async` |
+|---|---|---|---|---|
+| HTTP/1.1, mean of 6 | 68,086/s | 65,717/s | 69,444/s | 67,556/s |
+| HTTP/1.1, range | 41,688 to 81,820/s | 60,051 to 75,456/s | 55,710 to 79,107/s | 57,196 to 77,619/s |
+| HTTP/2 x10, mean of 6 | 86,641/s | 86,976/s | 101,724/s | 97,567/s |
+| HTTP/2 x10, range | 63,779 to 111,795/s | 67,247 to 126,383/s | 61,010 to 126,797/s | 64,846 to 120,152/s |
+| The server's processor time a request | 18.4 to 23.6 µs; mean 20.6 µs | 19.5 to 26.7 µs; mean 22.7 µs | 18.6 to 26.6 µs; mean 23.1 µs | 17.8 to 25.3 µs; mean 21.6 µs |
+
+Eight rounds of before and queues, from 10:10 to 10:13, with the load average at 33 to 64:
+
+| `GET /health` | Before | Queues |
+|---|---|---|
+| HTTP/1.1, mean of 8 | 70,318/s | 67,183/s |
+| HTTP/1.1, range | 46,564 to 82,880/s | 51,013 to 83,447/s |
+| HTTP/2 x10, mean of 8 | 90,294/s | 83,326/s |
+| HTTP/2 x10, range | 68,271 to 111,847/s | 61,516 to 103,891/s |
+| The server's processor time a request | 19.0 to 22.4 µs; mean 20.19 µs | 19.5 to 21.0 µs; mean 20.17 µs |
+
+The rates' spread between runs of one program, a third or more, is far larger than any difference between the programs, and the processor time a request is the same, so on `/health` the queues, one `Async` and both changed nothing that this machine could show.
+
+Rattle's tracer, with a zone on each function of `kera_log`, on the same layout, 3 seconds a protocol, the programs taking turns, from 10:05 to 10:14 with the load average at 42 to 64; `log_with` and `Async::append` are their zones' total time, which counts the time a thread waited or was descheduled inside them, over the requests:
+
+| Traced, `GET /health` | Before | Queues | One `Async` | Queues and one `Async` |
+|---|---|---|---|---|
+| `Logger::log_with` a request, runs taking turns | 6.34, 5.86, 2.73, 7.68, 11.98 and 6.54 µs | 1.79, 1.67, 1.68, 1.66, 1.80 and 1.94 µs | 3.98, 5.88 and 3.15 µs | 1.11, 1.14 and 1.16 µs |
+| `Async::append`, both, a request | 5.45, 5.16, 2.00, 6.88, 11.09 and 5.62 µs | 0.88, 0.91, 0.98, 0.89, 0.98 and 1.12 µs | 3.26, 5.20 and 2.53 µs | 0.44, 0.53 and 0.41 µs |
+
+One traced run with the queues dropped 1,302 records, where the traced writers, slowed by their probes, shared four processors with 16 workers at a load average of 54; no other run dropped any.
+
+Then four shorter runs, 1 second a protocol, before and queues in turn from 10:08 to 10:09 with the load average at 32 to 36, each with `tracer json` and a script that charged each `os::lock::contend` zone to the `Async::append` zone around it on its thread, as #69 charged them:
+
+| Traced, `GET /health` | Before | Queues |
+|---|---|---|
+| `Logger::log_with` a request | 3.16 and 5.90 µs | 1.60 and 1.64 µs |
+| Lock waits inside `Async::append` | 678 waits, 194 ms; 397 waits, 505 ms | 30 waits, 1.3 ms; 16 waits, 0.2 ms |
+| The same, a request | 1.53 and 4.36 µs | 0.009 and 0.002 µs |
+
+Before, the waits were few and long, 0.3 to 1.3 ms each: a worker descheduled while it held an `Async`'s one lock, on a machine this busy, held up every worker that logged.
+With a queue for each thread, `log_with` took 1.6 to 1.9 µs a request in every traced run, against 2.7 to 12.0 µs before, and one `Async` over both appenders took it to about 1.1 µs; over the shared queue, one `Async` changed nothing beyond the noise, as #58 found.
+`notes/decisions/logging.md` ("A queue for each thread that logs (#82)") has the design, and why one `Async` over both is left for a change of its own.
+
 ## Workers past the core count, and shards (#59)
 
 Measured on 20 December 2026 on the same 8-core machine, shared with other sessions' builds, with `example-todo` built by `bazel build //example-todo:todo` (a dev build, not O3): before, at `8c36a96`, with one `epoll` set and one table for every worker, and after, with the shards of "Shards of workers, and how many (#59)" in `decisions/server.md`; nothing else differed.
