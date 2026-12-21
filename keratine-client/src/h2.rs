@@ -134,6 +134,15 @@ impl Shared {
         };
     }
 
+    /// Whether stream `id` has something for its caller although the connection just failed to send: a server may
+    /// answer before it has the whole body, as with 413, and close, and its answer is worth more than the failed write.
+    fn came_despite(&mut self, id: u32) -> bool {
+        if !self.h2.has_progress(id) {
+            self.read_once();
+        }
+        self.h2.has_progress(id)
+    }
+
     /// Fails the connection if part of a TLS record has waited for the rest longer than `read_timeout`.
     fn check_stall(&mut self) {
         if let Some(since) = self.mid_record_since {
@@ -376,7 +385,12 @@ impl H2Connection {
                 // A failed stream gives its error when it is polled below.
                 Err(_) => break,
             }
-            shared.flush().map_err(|error| connection_failure(error, false))?;
+            if let Err(error) = shared.flush() {
+                if shared.came_despite(id) {
+                    break;
+                }
+                return Err(connection_failure(error, false));
+            }
             if sent == body.len() {
                 break;
             }
@@ -413,13 +427,14 @@ impl H2Connection {
                     if streaming && progress.ended {
                         shared.h2.consume(id, data.len());
                     }
-                    // The data that was taken gives the windows back.
-                    shared.flush().map_err(|error| connection_failure(error, head.is_some()))?;
+                    // The response is whole, so nothing that has become of the connection takes it back.
                     if progress.ended {
                         trailers = progress.trailers;
                         ended = true;
                         break;
                     }
+                    // The data that was taken gives the windows back.
+                    shared.flush().map_err(|error| connection_failure(error, head.is_some()))?;
                     // A streamed body is read as it comes, so its head is enough; data before a head is malformed, so
                     // `data` is all held when the stream is kept.
                     if streaming && head.is_some() {

@@ -796,12 +796,18 @@ impl H2Peer {
     }
 
     fn head(&mut self, id: u32, fields: &[(&str, &str)], end_stream: bool) {
+        let out = self.head_frame(id, fields, end_stream);
+        self.write(&out);
+    }
+
+    /// The HEADERS that `head` writes, for a test that writes it together with other frames.
+    fn head_frame(&mut self, id: u32, fields: &[(&str, &str)], end_stream: bool) -> Vec<u8> {
         let fields: Vec<kera_h2::Field> = fields.iter().map(|(name, value)| kera_h2::Field::new(name, value)).collect();
         let mut block = Vec::new();
         self.encoder.encode(&fields, &mut block);
         let mut out = Vec::new();
         kera_h2::write::headers(&mut out, id, &block, end_stream, 16384);
-        self.write(&out);
+        out
     }
 
     fn data(&mut self, id: u32, bytes: &[u8], end_stream: bool) {
@@ -1540,4 +1546,132 @@ fn a_held_stream_that_ended_keeps_its_connection_past_the_idle_timeout() {
 #[test]
 fn a_held_stream_that_the_server_reset_keeps_its_connection_past_the_idle_timeout() {
     a_held_stream_keeps_its_connection(HeldEnd::Reset);
+}
+
+/// How many times a test runs whose failure needs the connection's end to come with the response's last frame.
+const CLOSINGS: usize = 20;
+
+/// A server that answers one request on each of `CLOSINGS` connections and ends the connection in the same breath: the
+/// head, the body, a GOAWAY and then TCP's end, as a server that stops does.
+fn serve_and_close() -> (u16, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        for _ in 0..CLOSINGS {
+            let mut peer = H2Peer::accept(&listener);
+            let request = peer.requests(1).remove(0);
+            let mut out = peer.head_frame(request.id, &[(":status", "200")], false);
+            kera_h2::write::data(&mut out, request.id, echo(&request).as_bytes(), true);
+            kera_h2::write::goaway(&mut out, request.id, 0, b"");
+            peer.write(&out);
+            peer.stream.shutdown(std::net::Shutdown::Write).unwrap();
+            peer.drain();
+        }
+    });
+    (port, handle)
+}
+
+#[test]
+fn a_response_whose_connection_ends_right_after_it_is_returned() {
+    let (port, server) = serve_and_close();
+    let client = h2_client();
+    for _ in 0..CLOSINGS {
+        let response = client.send(&Request::post(&url(port, "/last")).unwrap().text("once")).unwrap();
+        assert_eq!((response.status(), response.text().unwrap()), (200, "POST /last 4"));
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn a_streamed_response_whose_connection_ends_right_after_it_is_returned() {
+    let (port, server) = serve_and_close();
+    let client = h2_client();
+    for _ in 0..CLOSINGS {
+        let mut response = client.send_streaming(&Request::post(&url(port, "/last")).unwrap().text("once")).unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(read_all(&mut response, 5).unwrap(), b"POST /last 4");
+    }
+    server.join().unwrap();
+}
+
+/// Reads frames until `count` bytes of a request's DATA have come, without giving their window back. Gives the stream.
+fn read_unanswered(peer: &mut H2Peer, count: usize) -> u32 {
+    let mut read = 0;
+    loop {
+        let (header, payload) = peer.frame().unwrap();
+        if header.kind == kera_h2::frame::DATA {
+            read += payload.len();
+            if read >= count {
+                return header.stream;
+            }
+        }
+    }
+}
+
+/// What a server does with a body that it refuses halfway.
+#[derive(Clone, Copy, PartialEq)]
+enum Refusal {
+    /// Ends the connection after a 413, with the client's windows spent.
+    Closes,
+    /// Opens the windows, so that the client would send on, and ends the connection after a 413, in one write.
+    OpensAndCloses,
+    /// Lets the client send the whole body, reads none of it, and closes after a 413 while the client is writing.
+    ClosesUnread,
+}
+
+/// A PUT on a kept connection, whose body the server refuses with a 413 and the connection's end, gets the 413, and
+/// doesn't go again on a new connection, though it is idempotent.
+fn an_early_refusal_is_returned(refusal: Refusal) {
+    for _ in 0..5 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let mut peer = H2Peer::accept(&listener);
+            let first = peer.requests(1).remove(0);
+            peer.head(first.id, &[(":status", "200")], true);
+            let id = read_unanswered(&mut peer, 65535);
+            let mut windows = Vec::new();
+            kera_h2::write::window_update(&mut windows, 0, 64 << 20);
+            kera_h2::write::window_update(&mut windows, id, 64 << 20);
+            if refusal == Refusal::ClosesUnread {
+                peer.write(&windows);
+                windows.clear();
+                thread::sleep(Duration::from_millis(20));
+            }
+            let mut out = if refusal == Refusal::Closes { Vec::new() } else { windows };
+            out.extend_from_slice(&peer.head_frame(id, &[(":status", "413")], false));
+            kera_h2::write::data(&mut out, id, b"too large", true);
+            peer.write(&out);
+            if refusal == Refusal::ClosesUnread {
+                drop(peer);
+            } else {
+                peer.stream.shutdown(std::net::Shutdown::Write).unwrap();
+                peer.drain();
+            }
+            listener.set_nonblocking(true).unwrap();
+            listener.accept().is_ok()
+        });
+        let client = h2_client();
+        client.get(&url(port, "/")).unwrap();
+        let response = client.send(&Request::put(&url(port, "/large")).unwrap().body(vec![b'z'; 32 << 20]));
+        drop(client);
+        assert!(!server.join().unwrap(), "the request went again");
+        let response = response.unwrap();
+        assert_eq!((response.status(), response.text().unwrap()), (413, "too large"));
+    }
+}
+
+#[test]
+fn an_early_refusal_before_the_connections_end_is_returned() {
+    an_early_refusal_is_returned(Refusal::Closes);
+}
+
+#[test]
+fn an_early_refusal_that_opens_the_windows_is_returned() {
+    an_early_refusal_is_returned(Refusal::OpensAndCloses);
+}
+
+#[test]
+fn an_early_refusal_that_fails_the_write_is_returned() {
+    an_early_refusal_is_returned(Refusal::ClosesUnread);
 }
