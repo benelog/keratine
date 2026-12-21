@@ -16,9 +16,9 @@ from Rattle.keratine.specs.Wire use ChunkLine, EndAt, Lines, SizeText, clean, he
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop, at_take, take_next
 from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
 from Rattle.keratine.crate.proofs.Head use
-    all-snoc, any-at, any-snoc, blank-end, blank-next, decimal-end, decimal-step, lengths-snoc, lengths-unnamed,
+    all-snoc, any-at, any-snoc, blank-end, blank-next, decimal-end, decimal-step, lengths-snoc, lengths-unnamed, repeated-append, repeated-snoc,
     same_name-end, same_name-lengths, same_name-step, unfolded-end, unfolded-step
-from Rattle.keratine.specs.Head use LengthsAre, OneLength, any_named, is_some, transfer_encoding, content_length, decimal, decimal_from, same_name, starts_blank, unfolded
+from Rattle.keratine.specs.Head use LengthsAre, OneLength, any_named, is_some, repeated, transfer_encoding, content_length, decimal, decimal_from, same_name, starts_blank, unfolded
 from Rattle.core.specs.Text.Char use to_ascii_lowercase
 from RattleGenerated.Prelude use [], ◌∷◌, ◌&&◌, ◌||◌, None, Some, eqb, false, leb, length, not, true, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌
@@ -537,6 +537,55 @@ head-any_named-returns known =
     let whole : take known.loop-i.i fields ≡ fields =
         take_of_length-le fields (omega only (known.loop-i-test.is, known.len.ensures.value)) in
     sym (ap (λ xs. any_named xs known.args.name.now) (sym whole) ∙ known.loop-i.invariant.1)
+
+pub head-is_repeated-returns-then-is_named {𝓁} : needs.head-is_repeated-returns-then-is_named-goal {𝓁}
+head-is_repeated-returns-then-is_named known =
+    let fields = known.args.fields.now in
+    let name = known.args.name.now in
+    let i = known.loop-i.i in
+    let field = known.element-fields.value in
+    let named : same_name field.name name ≡ true =
+        rw (← known.deref.ensures.value) (sym known.same_name.ensures.value ∙ known.if-same_name.is) in
+    let earlier : any_named (take i fields) name ≡ true = known.loop-i.invariant.1 ∙ known.if-is_named.is in
+    let front : repeated (take (i + 1) fields) name ≡ true =
+        ap (λ xs. repeated xs name) (take_next fields i known.element-fields.is)
+          ∙ repeated-snoc (take i fields) field name ∙ grind_qf (earlier, named) in
+    sym (ap (λ xs. repeated xs name) (sym (take-append-drop (i + 1) fields))
+      ∙ repeated-append (take (i + 1) fields) (drop (i + 1) fields) name front)
+
+pub head-is_repeated-loop-i-preserved {𝓁} : needs.head-is_repeated-loop-i-preserved-goal {𝓁}
+head-is_repeated-loop-i-preserved known =
+    let fields = known.args.fields.now in
+    let name = known.args.name.now in
+    let i = known.loop-i.i in
+    let field = known.element-fields.value in
+    let front = take i fields in
+    let kept = known.loop-i.invariant in
+    let grow : take (i + 1) fields ≡ front ++ [ field ] = take_next fields i known.element-fields.is in
+    let next : (any_named (front ++ [ field ]) name ≡ known.if-same_name.is_named) × (repeated (front ++ [ field ]) name ≡ false) =
+        elim known.if-same_name.branch [
+          | inl way ↦
+              let named : same_name field.name name ≡ true =
+                  rw (← known.deref.ensures.value) (sym known.same_name.ensures.value ∙ way.if-same_name.is) in
+              let earlier : any_named front name ≡ false = kept.1 ∙ way.if-is_named.is in
+              ( any-snoc front field name ∙ rw (earlier, named, way.is_named-is) refl
+              , repeated-snoc front field name ∙ rw (kept.2, earlier) refl
+              )
+          | inr way ↦
+              let unnamed : same_name field.name name ≡ false =
+                  rw (← known.deref.ensures.value) (sym known.same_name.ensures.value ∙ way.if-same_name.is) in
+              ( any-snoc front field name ∙ rw (kept.1, unnamed, way.is_named-is) grind_qf
+              , repeated-snoc front field name ∙ rw (kept.2, kept.1, unnamed) grind_qf
+              )
+        ] in
+    rw known.i.is (omega only (known.loop-i-test.is, known.len.ensures.value), rw grow next.0, rw grow next.1)
+
+pub head-is_repeated-returns {𝓁} : needs.head-is_repeated-returns-goal {𝓁}
+head-is_repeated-returns known =
+    let fields = known.args.fields.now in
+    let whole : take known.loop-i.i fields ≡ fields =
+        take_of_length-le fields (omega only (known.loop-i-test.is, known.len.ensures.value)) in
+    sym (ap (λ xs. repeated xs known.args.name.now) (sym whole) ∙ known.loop-i.invariant.2)
 
 pub head-parse_fields-field-preserved {𝓁} : needs.head-parse_fields-field-preserved-goal {𝓁}
 head-parse_fields-field-preserved known =

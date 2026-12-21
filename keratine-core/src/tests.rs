@@ -338,6 +338,10 @@ fn serves_over_the_network() {
         "POST /todos HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd",
         // a bare LF inside a chunk's size line, which another reader could take for its end
         "POST /todos HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3;a\nb\r\nabc\r\n0\r\n\r\n",
+        // two Host fields, of which a proxy may have read the other one, even when they are the same (#115)
+        "GET /hello/a HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n",
+        "GET /hello/a HTTP/1.1\r\nHost: x\r\nAccept: */*\r\nhOST: x\r\n\r\n",
+        "GET /hello/a HTTP/1.0\r\nHost: x\r\nHost: x\r\n\r\n",
         // a target that is no path
         "GET hello HTTP/1.1\r\nHost: x\r\n\r\n",
     ] {

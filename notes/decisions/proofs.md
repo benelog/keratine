@@ -26,6 +26,7 @@ What each contract says, in the words of `specs/`:
   If `parse_head` accepts a head, no LF in it is followed by a space or a tab (`unfolded`), the method is a token, the target starts with `/`, every field's name is a token and its value has no CR, LF or NUL (`AllFields`).
   Every `Content-Length` field gives the same decimal length, and that is the length that `parse_head` returns (`OneLength`); there is no length unless there is such a field.
   No accepted head has both `Content-Length` and `Transfer-Encoding` (`lengths_and_codings`), a chunked one has no length, and an HTTP/1.1 one has a `Host`.
+  No accepted head, of either version, has two fields called `Host` (`repeated`), whatever they say, as RFC 9112, 3.2, asks (#115): a handler reads the first, where a proxy in front may have read the last.
 - **No value can add a header to a response.**
   `head_bytes` writes a status line and fields as lines that are not empty and have no CR, LF or NUL, each ended by CR LF, and then an empty line (`Section`).
   A line that has one is left out, so a header value taken from a request can't end its line early, add a header, or end the head and start a body.

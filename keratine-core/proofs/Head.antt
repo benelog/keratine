@@ -7,7 +7,7 @@ from RattleGenerated.Prelude use
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
 from Rattle.core.specs.Text.Char use to_ascii_lowercase
 from Rattle.keratine.specs.Head use
-    AllFields, IsField, LengthsAre, any_named, content_length, decimal, decimal_from, same_name, starts_blank, unfolded
+    AllFields, IsField, LengthsAre, any_named, content_length, decimal, decimal_from, repeated, same_name, starts_blank, unfolded
 from Rattle.keratine.specs.Percent use within
 from Rattle.keratine.types use head-Field
 from native.List use drop, drop_of_length-le, get_elem?
@@ -87,3 +87,32 @@ pub any-at : (fields : List head-Field) (i : ℕ) (field : head-Field) (name : L
 any-at [] i field name found _ = absurd (grind_qf (found))
 any-at (first ∷ rest) zero field name found named = grind_qf (found, named)
 any-at (first ∷ rest) (suc i) field name found named = grind_qf (any-at rest i field name found named)
+
+pub repeated-snoc : (fields : List head-Field) (field : head-Field) (name : List ℕ)
+    → repeated (fields ++ [ field ]) name ≡ (repeated fields name || (any_named fields name && same_name field.name name))
+repeated-snoc [] field name = grind_qf
+repeated-snoc (first ∷ rest) field name = grind_qf (repeated-snoc rest field name, any-snoc rest field name)
+
+-- Two fields of one name, the later at `i`, are a repeated name whatever follows.
+pub any-append : (front back : List head-Field) (name : List ℕ)
+    → any_named front name ≡ true → any_named (front ++ back) name ≡ true
+any-append [] back name found = absurd (grind_qf (found))
+any-append (first ∷ rest) back name found =
+    let cases : (same_name first.name name ≡ true) ⊎ (any_named rest name ≡ true) = grind_qf (found) in
+    elim cases [
+      | inl here ↦ grind_qf (here)
+      | inr there ↦ grind_qf (any-append rest back name there)
+    ]
+
+pub repeated-append : (front back : List head-Field) (name : List ℕ)
+    → repeated front name ≡ true → repeated (front ++ back) name ≡ true
+repeated-append [] back name found = absurd (grind_qf (found))
+repeated-append (first ∷ rest) back name found =
+    let cases : ((same_name first.name name && any_named rest name) ≡ true) ⊎ (repeated rest name ≡ true) = grind_qf (found) in
+    elim cases [
+      | inl here ↦
+          let named : same_name first.name name ≡ true = grind_qf (here) in
+          let again : any_named rest name ≡ true = grind_qf (here) in
+          grind_qf (named, any-append rest back name again)
+      | inr there ↦ grind_qf (repeated-append rest back name there)
+    ]

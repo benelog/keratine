@@ -7,13 +7,13 @@ from Rattle.keratine.crate.given use
     percent-percent_decode-given, percent-percent_encode-given, wire-chunk_size-given, wire-find_break-given,
     wire-head_bytes-given, wire-impl-Inbox-skip_blank_lines-given, wire-impl-Inbox-take_head-given, wire-is_clean-given,
     wire-trailer_end-given, head-any_named-given, head-decimal-given, head-expects_continue-given, head-find_byte-given,
-    head-find_coding-given, head-find_length-given, head-has_token-given, head-is_token-given, head-is_unfolded-given,
+    head-find_coding-given, head-find_length-given, head-has_token-given, head-is_repeated-given, head-is_token-given, head-is_unfolded-given,
     head-lists_token-given, head-parse_fields-given, head-same_name-given, head-trim-given
 from Rattle.keratine.crate.proofs.Percent use after
 from Rattle.keratine.specs.Percent use decode, encode
 from Rattle.keratine.specs.Wire use Clear, Lines, clean, crlfs, hex_from, slice
 from RattleGenerated.Prelude use Some, length, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
-from Rattle.keratine.specs.Head use AllFields, OneLength, all_tchar, any_named, decimal_from, is_some, same_name, transfer_encoding, unfolded
+from Rattle.keratine.specs.Head use AllFields, OneLength, all_tchar, any_named, decimal_from, is_some, repeated, same_name, transfer_encoding, unfolded
 from RattleGenerated.Prelude use false
 from native.List use drop, get_elem?, take
 
@@ -149,6 +149,15 @@ head-find_coding = record {
 abbrev pub head-any_named {𝓁} : head-any_named-given {𝓁, _}
 head-any_named = record {
   loop-i = λ now. (now.i ≤ length now.fields.now) × (any_named (take now.i now.fields.now) now.name.now ≡ false);
+  loop-i-measure = λ now. length now.fields - now.i;
+}
+
+abbrev pub head-is_repeated {𝓁} : head-is_repeated-given {𝓁, _}
+head-is_repeated = record {
+  loop-i = λ now.
+      (now.i ≤ length now.fields.now)
+      × (any_named (take now.i now.fields.now) now.name.now ≡ now.is_named)
+      × (repeated (take now.i now.fields.now) now.name.now ≡ false);
   loop-i-measure = λ now. length now.fields - now.i;
 }
 

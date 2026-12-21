@@ -68,6 +68,11 @@ abbrev pub any_named : List head-Field → List ℕ → Bool
 any_named [] name = false
 any_named (field ∷ rest) name = same_name field.name name || any_named rest name
 
+-- Whether two fields or more are called `name`.
+abbrev pub repeated : List head-Field → List ℕ → Bool
+repeated [] name = false
+repeated (field ∷ rest) name = (same_name field.name name && any_named rest name) || repeated rest name
+
 -- Both framings, `Content-Length` and `Transfer-Encoding`.
 abbrev pub lengths_and_codings : List head-Field → Bool
 lengths_and_codings fields = any_named fields content_length && any_named fields transfer_encoding

@@ -3,7 +3,7 @@
 //! The parser refuses what two HTTP implementations could read two ways, since that is how requests are smuggled past
 //! a proxy, and `parse_head`'s contract states what an accepted head can't have: a folded line, a header name that
 //! isn't a token, a value with a CR, an LF or a NUL, `Content-Length` with `Transfer-Encoding`, two different lengths,
-//! a target that isn't a path, or, in HTTP/1.1, no `Host`.
+//! a target that isn't a path, two `Host` fields, or, in HTTP/1.1, none.
 //!
 //! The functions that read header fields are public, since `keratine-client` parses a response's fields with them and
 //! takes their contracts with it.
@@ -67,6 +67,7 @@ pub fn parse_head(raw: &[u8]) -> Result<Head, Refusal>
     ensures one_framing { (head : _) → result ≡ Ok head → spec.lengths_and_codings head.fields ≡ false }
     ensures chunked { (head : _) → result ≡ Ok head → head.is_chunked ≡ true → head.content_length ≡ None }
     ensures host { (head : _) → result ≡ Ok head → head.is_http10 ≡ false → spec.any_named head.fields spec.host ≡ true }
+    ensures one_host { (head : _) → result ≡ Ok head → spec.repeated head.fields spec.host ≡ false }
 {
     if !is_unfolded(raw) {
         return Err(Refusal::BadRequest);
@@ -77,6 +78,10 @@ pub fn parse_head(raw: &[u8]) -> Result<Head, Refusal>
     let content_length = find_length(&fields)?;
     let coding = find_coding(&fields)?;
     if !is_http10 && !any_named(&fields, HOST) {
+        return Err(Refusal::BadRequest);
+    }
+    // RFC 9112, 3.2: more than one is a 400 in any version, whatever they say.
+    if is_repeated(&fields, HOST) {
         return Err(Refusal::BadRequest);
     }
     let is_chunked = match coding {
@@ -158,6 +163,25 @@ pub fn any_named(fields: &[Field], name: &[u8]) -> bool
     while i < fields.len() {
         if same_name(&fields[i].name, name) {
             return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether two fields or more are called `name`, in any case.
+#[total]
+fn is_repeated(fields: &[Field], name: &[u8]) -> bool
+    ensures { result ≡ spec.repeated fields.now name.now }
+{
+    let mut is_named = false;
+    let mut i = 0;
+    while i < fields.len() {
+        if same_name(&fields[i].name, name) {
+            if is_named {
+                return true;
+            }
+            is_named = true;
         }
         i += 1;
     }
