@@ -1,12 +1,19 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary")
 
-# Loads a server in cleartext and over TLS with kept-alive connections, then over TLS with a handshake for each
-# request, and prints each rate: `bazel run //keratine-tls/bench:load -- CA_PEM HOST:PORT HOST:TLS_PORT PATH [SECONDS] [CONNECTIONS]`.
+# Loads a server over HTTP/1.1 in cleartext and over TLS with kept-alive connections, then over HTTP/2 in cleartext and
+# over TLS with `STREAMS` streams on each connection, then over TLS with a handshake for each request, and prints each
+# rate: `bazel run //keratine-tls/bench:load -- CA_PEM HOST:PORT HOST:TLS_PORT PATH [SECONDS] [CONNECTIONS] [STREAMS]`.
+# With `--config=release` it is built at O3, so that it takes less of the cores it shares with the server.
 rattle_binary(
     name = "load",
+    o3 = select({
+        "//:release_build": True,
+        "//conditions:default": False,
+    }),
     root = "main.rs",
     srcs = ["main.rs"],
     deps = [
+        "//kera-h2:kera_h2",
         "//kera-tls:kera_tls",
         "@rattle//library/std",
     ],

@@ -418,6 +418,37 @@ A handshake each is about 1,500 a second, with the client's key exchange, ECDSA 
 The server's own cost of a handshake: `openssl s_time -connect 127.0.0.1:18443 -new -time 10` made 2,238 handshakes, one at a time, while the server's process took 4.61 seconds of CPU time by `/proc/PID/stat`, so about 2.1 ms of one core each in this dev build, for the X25519 exchange, the P-256 signature of CertificateVerify, the key schedule and the records.
 That is about 480 handshakes a second on one core, and what a flood of handshakes can take of the machine: `notes/decisions/https.md` ("HTTPS: TLS from a crate beside the server (#39)") says what bounds it.
 
+## HTTPS over HTTP/2 (#95)
+
+Measured on 21 December 2026 from 09:34 to 09:39, on the 8-core machine of "Release and dev builds of the server (#57)" below, which was shared with other sessions' builds and load tests the whole time: the load average was between 33 and 50 through the runs, so a rate moved by up to two and a half times from one run to the next, and the server's processor time for each request is the steadier measure.
+The server was `example-todo` at `d2f9aa5` built by `bazel build --config=release //example-todo:todo`, with `--cert` and `--key` for the P-256 certificate that `keratine-tls/README.md` makes; each run started a new one with its defaults on processors 0 to 3 (`taskset -c 0-3`, so 16 workers in 4 shards), `http2` on in cleartext and `h2` offered by ALPN over TLS, its request log on, and SQLite in a fresh directory on `/dev/shm`.
+The clients were `keratine-tls/bench:load` and `keratine-core/bench:load`, both built with `--config=release`, on processors 4 to 7, with `/health 5 50 10`: 5 seconds a protocol, on 50 kept-alive connections, and over HTTP/2 with 10 streams open on each.
+The TLS bench ran HTTP/1.1 in cleartext and over TLS 1.3, then HTTP/2 in cleartext with prior knowledge and over TLS 1.3 with `h2` chosen by ALPN, then a handshake for each request; the cleartext bench ran HTTP/1.1 and HTTP/2; the two took turns, six runs each.
+Each cell gives the rate, the p99, and the server's processor time for each request, user and system together, from `/proc/PID/stat` read as each protocol's line was printed; the load average is the one-minute figure through the run.
+
+| Run at | Bench | HTTP/1.1, cleartext | HTTP/1.1, TLS 1.3 | HTTP/2 x10, cleartext | HTTP/2 x10, TLS 1.3 | A handshake each | Load average |
+|---|---|---|---|---|---|---|---|
+| 09:34:11 | core | 93,578/s, p99 5.98 ms, 17.8 µs | | 70,851/s, p99 19.25 ms, 18.8 µs | | | 33 to 38 |
+| 09:34:25 | tls | 92,382/s, p99 6.02 ms, 17.4 µs | 62,580/s, p99 7.45 ms, 26.4 µs | 75,792/s, p99 17.35 ms, 18.8 µs | 47,589/s, p99 27.58 ms, 28.3 µs | 1,708/s | 38 to 46 |
+| 09:34:55 | tls | 105,799/s, p99 5.26 ms, 17.5 µs | 66,357/s, p99 7.01 ms, 26.9 µs | 68,867/s, p99 20.30 ms, 18.7 µs | 50,344/s, p99 27.44 ms, 28.0 µs | 2,013/s | 44 to 50 |
+| 09:35:24 | core | 90,181/s, p99 5.71 ms, 18.7 µs | | 85,600/s, p99 15.03 ms, 19.1 µs | | | 48 to 50 |
+| 09:35:38 | core | 112,551/s, p99 3.87 ms, 19.1 µs | | 105,552/s, p99 12.56 ms, 18.9 µs | | | 48 to 50 |
+| 09:35:52 | tls | 104,945/s, p99 5.27 ms, 18.0 µs | 72,879/s, p99 5.86 ms, 26.8 µs | 126,021/s, p99 9.57 ms, 18.9 µs | 80,954/s, p99 18.95 ms, 28.1 µs | 3,112/s | 45 to 48 |
+| 09:36:48 | tls | 93,336/s, p99 5.74 ms, 17.8 µs | 59,188/s, p99 7.35 ms, 27.6 µs | 64,185/s, p99 21.44 ms, 19.4 µs | 33,278/s, p99 37.84 ms, 29.4 µs | 1,354/s | 34 to 49 |
+| 09:37:18 | core | 99,729/s, p99 5.57 ms, 17.7 µs | | 112,662/s, p99 13.91 ms, 19.2 µs | | | 48 to 49 |
+| 09:37:31 | core | 146,458/s, p99 3.46 ms, 18.0 µs | | 102,778/s, p99 12.82 ms, 18.2 µs | | | 42 to 45 |
+| 09:37:45 | tls | 106,362/s, p99 4.94 ms, 17.0 µs | 78,528/s, p99 5.53 ms, 25.8 µs | 92,499/s, p99 15.67 ms, 17.9 µs | 58,103/s, p99 25.92 ms, 27.9 µs | 2,283/s | 40 to 46 |
+| 09:38:14 | tls | 114,177/s, p99 3.83 ms, 20.2 µs | 96,192/s, p99 3.89 ms, 28.4 µs | 137,556/s, p99 9.85 ms, 19.4 µs | 81,393/s, p99 15.30 ms, 26.9 µs | 2,912/s | 44 to 47 |
+| 09:38:43 | core | 118,083/s, p99 4.14 ms, 18.5 µs | | 136,195/s, p99 8.89 ms, 19.1 µs | | | 46 to 50 |
+
+Over HTTP/2 with 10 streams on 50 connections, HTTPS answered a mean of 58,610/s over the six runs, from 33,278 to 81,393/s, with the p50 at 5.2 to 13.6 ms and the p99 at 15.3 to 37.8 ms; HTTP/2 in cleartext answered a mean of 94,153/s in the same runs and 102,273/s in the cleartext bench's, so HTTPS kept 52 to 73% of cleartext's rate in each run, 62% on the mean.
+Over HTTP/1.1 the same runs kept 71% of cleartext's rate over TLS, a mean of 72,621/s against 102,834/s, and a handshake for each request gave a mean of 2,230/s.
+Every one of the 16,284,532 requests got a 200, every TLS connection of the HTTP/2 runs chose `h2`, since the bench counts one that doesn't as failed, and no server wrote an error; in the run at 09:34:55 the request log's `Async` queue filled and dropped 788 records, as its policy is.
+
+The server's own cost is steadier than the rates: 26.9 to 29.4 µs a request over HTTP/2 and TLS, against 17.9 to 19.4 µs over HTTP/2 in cleartext and 25.8 to 28.4 µs over HTTP/1.1 and TLS, so TLS adds about 9 µs a request whichever protocol it carries, for the records that it opens and seals, and HTTP/2 over TLS costs the server about what HTTP/1.1 over TLS does.
+A handshake and its request took 946 to 1,011 µs of the server's processor at O3, about half of the 2.1 ms that #39's dev build took for a handshake.
+The client took 31 to 42 µs of its own processor time a request over HTTP/2 and TLS in the second three TLS runs, against 20 to 23 µs in cleartext, so at 81,000/s it used about two and a half of its four processors and the server about two and a quarter of its four; with the machine's other work on all eight, neither side's processors were its own, and the rates are a floor.
+
 ## Batches on a libSQL server
 
 Measured on 20 December 2026 for #50, on the same machine, shared with other builds, against `sqld` 0.24.33 in a container on the loopback, over plain HTTP, by `bazel run //keratine-libsql:live_check`.

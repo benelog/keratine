@@ -1,9 +1,12 @@
-//! A load test for the server over TLS: GETs of one path with `CONNECTIONS` threads, first in cleartext and then
-//! over TLS 1.3 on kept-alive connections, each sending its requests one after another, then over TLS with a new
-//! connection, and so a full handshake, for each request. Every response has to be a 200.
+//! A load test for the server over TLS: GETs of one path with `CONNECTIONS` threads, first over HTTP/1.1 in
+//! cleartext and then over TLS 1.3 on kept-alive connections, each sending its requests one after another, then over
+//! HTTP/2 in cleartext with prior knowledge and over TLS 1.3 with `h2` chosen by ALPN, each connection with `STREAMS`
+//! requests open at once as `//keratine-core/bench:load` runs them, and last over HTTP/1.1 and TLS with a new
+//! connection, and so a full handshake, for each request. Every response has to be a 200; a `STREAMS` of 0 leaves
+//! HTTP/2 out.
 //!
 //! ```sh
-//! bazel run //keratine-tls/bench:load -- $PWD/ca.pem 127.0.0.1:8080 localhost:8443 /health 10 50
+//! bazel run //keratine-tls/bench:load -- $PWD/ca.pem 127.0.0.1:8080 localhost:8443 /health 10 50 10
 //! ```
 //!
 //! The client is `kera-tls`'s, on the same machine, so a handshake's rate counts the client's key exchange and
@@ -15,6 +18,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use kera_h2::{Config, Connection, Field};
 use kera_tls::{TlsConfig, TrustAnchors};
 
 struct Tally {
@@ -28,12 +32,16 @@ enum Mode {
     Cleartext,
     Kept,
     Handshakes,
+    /// HTTP/2 with prior knowledge in cleartext, with this many streams open on each connection.
+    H2Cleartext(usize),
+    /// HTTP/2 over TLS 1.3, offered by ALPN, with this many streams open on each connection.
+    H2Tls(usize),
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 {
-        eprintln!("usage: load CA_PEM HOST:PORT HOST:TLS_PORT PATH [SECONDS] [CONNECTIONS]");
+        eprintln!("usage: load CA_PEM HOST:PORT HOST:TLS_PORT PATH [SECONDS] [CONNECTIONS] [STREAMS]");
         std::process::exit(2);
     }
     let anchors = match TrustAnchors::from_pem_file(&args[1]) {
@@ -48,11 +56,19 @@ fn main() {
     let path = args[4].clone();
     let seconds: u64 = args.get(5).and_then(|value| value.parse().ok()).unwrap_or(10);
     let connections: usize = args.get(6).and_then(|value| value.parse().ok()).unwrap_or(50);
+    let streams: usize = args.get(7).and_then(|value| value.parse().ok()).unwrap_or(10);
     let host = secure.rsplit_once(':').map(|(host, _)| host.to_string()).unwrap_or_else(|| secure.clone());
-    let config = Arc::new(TlsConfig::new(&host, anchors));
+    let config = Arc::new(TlsConfig::new(&host, anchors.clone()));
+    let h2_config = Arc::new(TlsConfig::new(&host, anchors).alpn_protocols(&[b"h2"]));
     let length = Duration::from_secs(seconds);
     report("HTTP/1.1, cleartext, kept alive", &run(Mode::Cleartext, connections, length, &plain, &path, &config), length);
     report("HTTP/1.1, TLS 1.3, kept alive", &run(Mode::Kept, connections, length, &secure, &path, &config), length);
+    if streams > 0 {
+        let name = format!("HTTP/2 x{}, cleartext", streams);
+        report(&name, &run(Mode::H2Cleartext(streams), connections, length, &plain, &path, &config), length);
+        let name = format!("HTTP/2 x{}, TLS 1.3", streams);
+        report(&name, &run(Mode::H2Tls(streams), connections, length, &secure, &path, &h2_config), length);
+    }
     report("HTTP/1.1, TLS 1.3, a handshake each", &run(Mode::Handshakes, connections, length, &secure, &path, &config), length);
 }
 
@@ -66,6 +82,8 @@ fn run(mode: Mode, connections: usize, length: Duration, address: &str, path: &s
             Mode::Cleartext => kept(&address, &path, length, None),
             Mode::Kept => kept(&address, &path, length, Some(&config)),
             Mode::Handshakes => handshakes(&address, &path, length, &config),
+            Mode::H2Cleartext(streams) => http2(&address, &path, length, None, streams),
+            Mode::H2Tls(streams) => http2(&address, &path, length, Some(&config), streams),
         }));
     }
     let mut all = Tally { done: 0, failed: 0, latencies: Vec::new() };
@@ -128,6 +146,15 @@ impl Stream {
         match self {
             Stream::Plain(stream) => stream.read(buffer),
             Stream::Tls(stream) => stream.read(buffer),
+        }
+    }
+
+    /// Whether the connection may speak HTTP/2: in cleartext by prior knowledge, and over TLS once the server has
+    /// chosen `h2` by ALPN, as RFC 9113's 3.2 requires.
+    fn speaks_h2(&self) -> bool {
+        match self {
+            Stream::Plain(_) => true,
+            Stream::Tls(stream) => stream.alpn_protocol() == Some(&b"h2"[..]),
         }
     }
 }
@@ -211,5 +238,83 @@ fn read_response(stream: &mut Stream, buffer: &mut Vec<u8>) -> Option<u16> {
             return None;
         }
         buffer.extend_from_slice(&chunk[..count]);
+    }
+}
+
+/// Keeps `streams` GETs open at once on one HTTP/2 connection, in cleartext or over TLS, until `length` is over, as
+/// `//keratine-core/bench:load` does, and counts each that ends with a 200.
+fn http2(address: &str, path: &str, length: Duration, config: Option<&TlsConfig>, streams: usize) -> Tally {
+    let mut tally = Tally { done: 0, failed: 0, latencies: Vec::new() };
+    let Some(mut stream) = Stream::open(address, config) else {
+        tally.failed += 1;
+        return tally;
+    };
+    if !stream.speaks_h2() {
+        tally.failed += 1;
+        return tally;
+    }
+    let scheme = if config.is_some() { "https" } else { "http" };
+    let fields = [Field::new(":method", "GET"), Field::new(":scheme", scheme), Field::new(":authority", address), Field::new(":path", path)];
+    let mut h2 = Connection::new(Config::default());
+    let mut open: Vec<(u32, Instant, bool)> = Vec::new();
+    let started = Instant::now();
+    let mut chunk = [0u8; 65536];
+    loop {
+        while started.elapsed() < length && open.len() < streams && h2.can_open_stream() {
+            let id = match h2.open_stream(&fields, true) {
+                Ok(id) => id,
+                Err(_) => break,
+            };
+            open.push((id, Instant::now(), true));
+        }
+        if stream.write_all(&h2.take_output()).is_err() {
+            tally.failed += open.len() as u64;
+            return tally;
+        }
+        if open.is_empty() {
+            return tally;
+        }
+        let count = match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => {
+                tally.failed += open.len() as u64;
+                return tally;
+            }
+            Ok(count) => count,
+        };
+        if h2.receive(&chunk[..count]).is_err() {
+            tally.failed += open.len() as u64;
+            return tally;
+        }
+        let mut at = 0;
+        while at < open.len() {
+            let (id, sent, _) = open[at];
+            if !h2.has_progress(id) {
+                at += 1;
+                continue;
+            }
+            match h2.poll(id) {
+                Ok(progress) if !progress.ended => {
+                    if progress.head.is_some_and(|head| head.status != 200) {
+                        open[at].2 = false;
+                    }
+                    at += 1;
+                }
+                Ok(progress) => {
+                    if open[at].2 && progress.head.map_or(true, |head| head.status == 200) {
+                        tally.done += 1;
+                        tally.latencies.push(sent.elapsed());
+                    } else {
+                        tally.failed += 1;
+                    }
+                    h2.release(id);
+                    open.remove(at);
+                }
+                Err(_) => {
+                    tally.failed += 1;
+                    h2.release(id);
+                    open.remove(at);
+                }
+            }
+        }
     }
 }
