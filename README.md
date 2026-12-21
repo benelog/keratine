@@ -507,7 +507,7 @@ let repository_log = log.named("todo.repository");
 info!(repository_log, "added {}", id);                           // formats nothing when INFO is off
 ```
 
-Keratine's own messages go to `keratine.app` (a 5xx's message), `keratine.requests` (each request, with `log_requests`) and `keratine.server` (an `accept` or `epoll` failure).
+Keratine's own messages go to `keratine.app` (a 5xx's message), `keratine.requests` (each request, with `log_requests`) and `keratine.server` (the startup line `keratine: 32 workers in 8 shards` at `INFO`, a signal and the stop that follows it, and an `accept` or `epoll` failure).
 `Async` writes an appender's records from a thread of its own, through a queue of 8,192 that drops request lines rather than slow the server when it is full and holds warnings until there is room, and `log.flush(timeout)` writes what is queued before the program exits; it took the cost of `log_requests` on `example-todo` from about a quarter of its rate to about an eighth (`notes/load.md`).
 Its writer gathers records for 10 ms before it writes them, so a burst of requests wakes it once at most and costs one write a batch, which cut the server's processor time for a `/health` request by about a sixth (`notes/load.md`, "The request log's wakes (#70)").
 Without `App::logger`, they go to standard error at `INFO`, as `%msg%n`, which prints what Keratine printed before it had a logger.

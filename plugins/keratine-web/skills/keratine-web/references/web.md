@@ -278,7 +278,8 @@ use keratine::ServerConfig;
 
 app.config(ServerConfig { workers: 8, max_body_bytes: 1 << 20, ..ServerConfig::default() });
 let server = app.start(8080)?;            // every interface; start_at("127.0.0.1:8080") for one
-println!("http://localhost:{}", server.port());
+// Not println!, which panics when standard output can't be written, as on a full disk, and a panic ends the server.
+let _ = writeln!(std::io::stdout(), "http://localhost:{}", server.port());
 server.join();                            // waits for it; server.stop() ends it instead, and stop_on on a signal
 ```
 
@@ -306,6 +307,7 @@ server.join();                            // waits for it; server.stop() ends it
 - A handler blocks its worker, so `workers` is also the most handlers running at once. A handler that waits on a slow service holds one for that long.
 - A 503 for `max_buffered_bytes` or `max_queued_requests` is refused before any filter or handler runs, and observers hear of it as `Refused`, as of a 413; over HTTP/1.1 the connection closes after it.
 - The parser refuses what two HTTP implementations could read two ways: `Content-Length` with `Transfer-Encoding`, conflicting lengths, whitespace before a header's colon, folded lines, and HTTP/1.1 without `Host`. Those get a 400 before any filter runs.
+- `start` and `serve` log what the server chose at `INFO` to `keratine.server`, as `keratine: 32 workers in 8 shards` (`keratine: 8 workers in 1 shard` under `docker run --cpus 1`), so the workers that the defaults gave show in every program's log.
 - `app.log_requests()` logs each request's method, path, status and time at `INFO` to `keratine.requests`, and `app.logger(logger)` says where Keratine's own messages go; see [observability-and-pages.md](observability-and-pages.md).
 
 ## Stopping
@@ -336,7 +338,7 @@ use keratine_tls::Tls;
 
 let tls = Tls::from_pem_files("fullchain.pem", "privkey.pem")?;   // TlsSetupError for a wrong file, chain or key
 let server = app.serve(vec![Listen::plain("0.0.0.0:8080"), Listen::tls("0.0.0.0:8443", tls)])?;
-println!("https://localhost:{}", server.addresses()[1].port());
+let _ = writeln!(std::io::stdout(), "https://localhost:{}", server.addresses()[1].port());   // not println!, as above
 server.join();
 ```
 
