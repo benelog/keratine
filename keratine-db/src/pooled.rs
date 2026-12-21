@@ -220,10 +220,27 @@ impl PooledConnection {
         }
         result
     }
+
+    /// Rolls back a transaction that the driver says is open; an error if one may be open still.
+    fn end_what_is_open(&mut self) -> Result<(), DbError> {
+        if self.inner().in_transaction()? != Some(true) {
+            return Ok(());
+        }
+        self.observed("ROLLBACK", StatementKind::Transaction, no_rows, |connection| connection.rollback())?;
+        if self.inner().in_transaction()? == Some(true) {
+            return Err(DbError::statement("the transaction is open after its ROLLBACK"));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for PooledConnection {
+    /// Gives the connection back to the pool, with no transaction open on it: one that a script or a statement of the
+    /// application's own left open is rolled back, and the connection is closed if that fails.
     fn drop(&mut self) {
+        if !self.is_broken && self.end_what_is_open().is_err() {
+            self.is_broken = true;
+        }
         let connection = self.connection.take();
         if self.is_broken {
             drop(connection);

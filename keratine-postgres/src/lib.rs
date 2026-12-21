@@ -36,4 +36,6 @@ pub use connection::PostgresConnection;
 pub use options::{PostgresDriver, PostgresOptions, SslMode};
 
 #[cfg(test)]
+mod fake;
+#[cfg(test)]
 mod tests;

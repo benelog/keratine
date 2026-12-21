@@ -7,7 +7,7 @@ It came from til, which wrote it as `til_libsql` to move from Go to Keratine and
 ## Checking it against a live server
 
 `live_check` creates two tables, writes every kind of value, reads it back, and checks a unique and a foreign key violation, bad SQL, parameters that don't match, a second statement refused, and `insert` refused for what is not an INSERT.
-Then it checks transactions: a commit, a rollback, a nested one that fails, undone to its savepoint with the outer one committed, a script inside one, and a read-only one refused before it starts.
+Then it checks transactions: a commit, a rollback, a nested one that fails, undone to its savepoint with the outer one committed, a script inside one, one that fails before its own `COMMIT` and leaves nothing, and a read-only one refused before it starts.
 One rests for 12 seconds, past the server's limit for a stream (`STREAM_EXPIRED`), and its next statements and its commit fail with `Connection`, with none of its rows kept.
 It sets two connections against each other: one holds the write lock in a transaction while the other's statement waits, the server ends the first after about five seconds and runs the second, and the first gets `ErrorKind::Concurrency`, loses its changes, and passes when it runs again.
 Then it times `execute_many` of 2,500 rows on its own and in a transaction, and 200 statements one at a time, and checks that a batch that fails part way keeps the rows before the error, and none in a transaction, `query_each`, and a callback that stops early.

@@ -317,6 +317,8 @@ let moved = loop {
 }?;
 ```
 
+A transaction that a script left open, as `execute_batch("BEGIN; …; COMMIT")` does when a statement in it fails, is rolled back when its connection goes back to the pool, so the next caller never runs inside it.
+
 A function that takes `&mut Transaction` has to be called in one, and a function that takes `&mut PooledConnection` runs inside a transaction, with `tx`, or outside, with `&mut db.connection()?`.
 
 For batch jobs, a result larger than memory is read a row at a time, and many rows go in a few round trips:

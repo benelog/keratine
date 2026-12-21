@@ -99,6 +99,7 @@ fn check(url: &str) -> Result<(), DbError> {
     println!("pool {:?}", db.state());
     transactions(&db)?;
     aborted(&db)?;
+    left_open(url)?;
     concurrency(&db)?;
     pool_checks(url)?;
     large(&db, url)
@@ -249,6 +250,36 @@ fn aborted(db: &Database) -> Result<(), DbError> {
     assert_eq!(swallowed.sql_state(), Some("25P02"));
     assert_eq!(db.query_one("SELECT 1 AS n", params![])?.unwrap().get::<i64>("n")?, 1);
     Ok(())
+}
+
+/// Transactions that statements outside `transaction` left open: the pool rolls each back, so the next caller of a pool
+/// of one runs its statement, and commits it, which another connection sees.
+fn left_open(url: &str) -> Result<(), DbError> {
+    let one = PoolConfig { max_connections: 1, ..PoolConfig::default() };
+    let db = Drivers::new().with(PostgresDriver).open(url, one.clone())?;
+    let other = Drivers::new().with(PostgresDriver).open(url, one)?;
+    db.execute_batch("DROP TABLE IF EXISTS keratine_left; CREATE TABLE keratine_left (id BIGINT PRIMARY KEY)")?;
+    let session = |db: &Database| db.query_one("SELECT pg_backend_pid() AS id", params![])?.ok_or_else(|| DbError::statement("no id"))?.get::<i64>("id");
+    let first = session(&db)?;
+    let script = "BEGIN; INSERT INTO keratine_left VALUES (1); INSERT INTO keratine_left VALUES (1); COMMIT";
+    let mut next = 100;
+    let mut found_none = |label: &str| -> Result<(), DbError> {
+        next += 1;
+        db.execute("INSERT INTO keratine_left VALUES (?)", params![next])?;
+        let ids = other.query_map("SELECT id FROM keratine_left ORDER BY id", params![], |row| row.get::<i64>("id"))?;
+        println!("after {}: another connection sees {:?}", label, ids);
+        assert_eq!(ids, (101..=next).collect::<Vec<i64>>());
+        Ok(())
+    };
+    assert!(db.execute_batch(script).unwrap_err().is_unique_violation());
+    found_none("a script that failed before its COMMIT")?;
+    db.execute("BEGIN", params![])?;
+    found_none("a BEGIN alone")?;
+    db.execute_batch("BEGIN; INSERT INTO keratine_left VALUES (1)")?;
+    found_none("a script without its COMMIT")?;
+    // Rolled back each time, and not closed.
+    assert_eq!(session(&db)?, first);
+    db.execute_batch("DROP TABLE keratine_left")
 }
 
 /// Batches, and results read a row at a time, by streaming and with a fetch size.

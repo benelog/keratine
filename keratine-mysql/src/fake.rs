@@ -201,3 +201,68 @@ pub(crate) fn serve(listener: TcpListener, script: Script) -> JoinHandle<Seen> {
         seen
     })
 }
+
+/// What the server says to one command: these packets, after a wait.
+pub(crate) struct Answer {
+    pub(crate) after: Duration,
+    pub(crate) packets: Vec<Vec<u8>>,
+}
+
+impl Answer {
+    pub(crate) fn at_once(packet: Vec<u8>) -> Answer {
+        Answer { after: Duration::ZERO, packets: vec![packet] }
+    }
+}
+
+/// An OK packet with the status flags `status`.
+pub(crate) fn ok(status: u16) -> Vec<u8> {
+    let mut packet = vec![0x00, 0, 0];
+    packet.extend_from_slice(&status.to_le_bytes());
+    packet.extend_from_slice(&[0, 0]);
+    packet
+}
+
+/// An ERR packet, which carries no status.
+pub(crate) fn err(code: u16, message: &str) -> Vec<u8> {
+    let mut packet = vec![0xff];
+    packet.extend_from_slice(&code.to_le_bytes());
+    packet.extend_from_slice(b"#HY000");
+    packet.extend_from_slice(message.as_bytes());
+    packet
+}
+
+/// Logs one client in, answers its commands with `answers` in turn, and says nothing after the last of them. Returns the
+/// commands that it got, as the byte that names each and its text; COM_STMT_CLOSE and COM_QUIT have no answer.
+pub(crate) fn converse(listener: TcpListener, answers: Vec<Answer>) -> JoinHandle<Vec<String>> {
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut peer = Peer { stream, inbox: Inbox::new(), sequence: 0 };
+        peer.send(&greeting("mysql_native_password"));
+        peer.read().unwrap();
+        peer.send(&OK);
+        let mut answers = answers.into_iter();
+        let mut commands = Vec::new();
+        while let Some(command) = { peer.sequence = 0; peer.read() } {
+            match command[0] {
+                0x01 => break,
+                0x19 => continue,
+                _ => {}
+            }
+            commands.push(match command[0] {
+                0x03 => String::from_utf8(command[1..].to_vec()).unwrap(),
+                0x0e => "PING".to_string(),
+                0x1b => format!("OPTION {}", command[1]),
+                other => format!("command {}", other),
+            });
+            if let Some(answer) = answers.next() {
+                std::thread::sleep(answer.after);
+                for packet in &answer.packets {
+                    // A client that has gone away hears nothing.
+                    let bytes = frame::frame(packet, &mut peer.sequence);
+                    let _ = peer.stream.write_all(&bytes);
+                }
+            }
+        }
+        commands
+    })
+}

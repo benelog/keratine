@@ -702,6 +702,12 @@ impl Connection for SqliteConnection {
         self.end("ROLLBACK")
     }
 
+    /// `sqlite3_get_autocommit`, which knows of a transaction from its BEGIN on, where `sqlite3_txn_state` knows of it
+    /// only once it has read or written.
+    fn in_transaction(&mut self) -> Result<Option<bool>, DbError> {
+        Ok(Some(ffi::ksq_autocommit(self.handle) == 0))
+    }
+
     /// The savepoints' statements are kept as any statement, by their SQL text, which holds the name that the pool
     /// gives each depth (`keratine_1`, `keratine_2`, …), so a connection keeps three of them for each depth it uses.
     fn savepoint(&mut self, name: &str) -> Result<(), DbError> {

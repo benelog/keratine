@@ -812,3 +812,116 @@ fn parameters_come_as_a_slice_a_vec_an_array_or_by_name() {
     assert_eq!(log.len(), 8);
     assert!(log.iter().all(|entry| entry == "INSERT ? ? [1] [a]"), "{:?}", log);
 }
+
+/// How a `Scripted` connection behaves, and what it did; every connection of its pool shares it.
+#[derive(Default)]
+struct Session {
+    log: Vec<String>,
+    /// Whether a transaction is open, which a statement that starts with BEGIN, COMMIT or ROLLBACK changes, as a script
+    /// that ends in "fails" does before its error.
+    open: bool,
+    /// Whether it can say so.
+    is_silent: bool,
+    refuses_rollback: bool,
+    /// ROLLBACK succeeds and the transaction stays, as with MySQL's `completion_type=CHAIN`.
+    keeps_open: bool,
+}
+
+struct Scripted {
+    session: Arc<Mutex<Session>>,
+}
+
+impl Connection for Scripted {
+    fn execute(&mut self, sql: &str, _params: &[Value]) -> Result<u64, DbError> {
+        self.execute_batch(sql).map(|_| 1)
+    }
+
+    fn insert(&mut self, sql: &str, params: &[Value], _key: &str) -> Result<i64, DbError> {
+        self.execute(sql, params).map(|_| 1)
+    }
+
+    fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
+        self.execute(sql, params).map(|_| Vec::new())
+    }
+
+    fn execute_batch(&mut self, sql: &str) -> Result<(), DbError> {
+        let mut session = self.session.lock().unwrap();
+        session.log.push(sql.to_string());
+        if sql.starts_with("BEGIN") {
+            session.open = true;
+        } else if sql == "ROLLBACK" && session.refuses_rollback {
+            return Err(DbError::statement("no rollback"));
+        } else if sql == "COMMIT" || sql == "ROLLBACK" {
+            session.open = session.keeps_open;
+        }
+        if sql.ends_with("fails") {
+            return Err(DbError::statement("the script failed"));
+        }
+        Ok(())
+    }
+
+    fn in_transaction(&mut self) -> Result<Option<bool>, DbError> {
+        let session = self.session.lock().unwrap();
+        Ok(if session.is_silent { None } else { Some(session.open) })
+    }
+}
+
+struct ScriptedOpener {
+    session: Arc<Mutex<Session>>,
+}
+
+impl Connect for ScriptedOpener {
+    fn connect(&self) -> Result<Box<dyn Connection>, DbError> {
+        let mut session = self.session.lock().unwrap();
+        session.log.push("OPEN".to_string());
+        session.open = false;
+        Ok(Box::new(Scripted { session: self.session.clone() }))
+    }
+}
+
+/// A pool of one over a `Scripted` connection.
+fn scripted(session: Session) -> (Database, Arc<Mutex<Session>>) {
+    let session = Arc::new(Mutex::new(session));
+    let config = PoolConfig { max_connections: 1, acquire_timeout: Duration::from_millis(100), validation_interval: Duration::from_secs(3600) };
+    (Database::new(ScriptedOpener { session: session.clone() }, config), session)
+}
+
+fn log_of(session: &Arc<Mutex<Session>>) -> Vec<String> {
+    session.lock().unwrap().log.clone()
+}
+
+#[test]
+fn a_transaction_left_open_is_rolled_back_when_the_connection_returns() {
+    let (db, session) = scripted(Session::default());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let db = db.observed(Watcher { seen: seen.clone() });
+    assert!(db.execute_batch("BEGIN; INSERT a; fails").is_err());
+    assert!(!session.lock().unwrap().open);
+    // A connection with none open runs nothing more, and one that the caller ended is clean too.
+    db.execute("INSERT b", params![]).unwrap();
+    let mut connection = db.connection().unwrap();
+    connection.execute("BEGIN", params![]).unwrap();
+    connection.execute("COMMIT", params![]).unwrap();
+    drop(connection);
+    db.transaction(|tx| tx.execute("INSERT c", params![])).unwrap();
+    let expected = vec!["OPEN", "BEGIN; INSERT a; fails", "ROLLBACK", "INSERT b", "BEGIN", "COMMIT", "BEGIN", "INSERT c", "COMMIT"];
+    assert_eq!(log_of(&session), expected);
+    // The observer is shown the rollback that the application didn't write.
+    assert_eq!(seen.lock().unwrap()[1], "other_sql Transaction ROLLBACK - -");
+}
+
+#[test]
+fn a_transaction_that_cannot_be_rolled_back_closes_the_connection() {
+    for session in [Session { refuses_rollback: true, ..Session::default() }, Session { keeps_open: true, ..Session::default() }] {
+        let (db, session) = scripted(session);
+        db.execute("BEGIN", params![]).unwrap();
+        assert_eq!(db.state(), PoolState { used: 0, idle: 0, max: 1, waiting: 0 });
+        db.execute("INSERT a", params![]).unwrap();
+        assert_eq!(log_of(&session), vec!["OPEN", "BEGIN", "ROLLBACK", "OPEN", "INSERT a"]);
+    }
+    // A driver that can't tell gets its connection back as it was.
+    let (db, session) = scripted(Session { is_silent: true, ..Session::default() });
+    db.execute("BEGIN", params![]).unwrap();
+    assert_eq!(log_of(&session), vec!["OPEN", "BEGIN"]);
+    assert_eq!(db.state().idle, 1);
+}

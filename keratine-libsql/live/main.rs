@@ -121,6 +121,11 @@ fn transactions(db: &Database) -> Result<(), DbError> {
     })?;
     check("a savepoint undoes only its own statements", count(db)? == 5)?;
 
+    // A script's stream closes with its one exchange, and the server rolls back what the script left open.
+    let script = "BEGIN; INSERT INTO keratine_check (name) VALUES ('left'); INSERT INTO keratine_check (name) VALUES ('left'); COMMIT";
+    let left = db.execute_batch(script);
+    check("a script that fails before its COMMIT leaves nothing", kind_of(&left) == Some(ErrorKind::UniqueViolation) && count(db)? == 5)?;
+
     let refused = db.transaction_with(TransactionOptions::new().read_only(), |tx| tx.execute("DELETE FROM keratine_check", params![]));
     check("a read-only transaction is refused before it starts", kind_of(&refused) == Some(ErrorKind::Usage) && count(db)? == 5)?;
 

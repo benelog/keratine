@@ -4,7 +4,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 
 use kera_tls::{TlsConfig, TrustAnchors};
-use keratine_db::{Connection, DbError, Fetch, Row, TransactionOptions, Value};
+use keratine_db::{Connection, DbError, ErrorKind, Fetch, Row, TransactionOptions, Value};
 
 use crate::auth::{self, CACHING_SHA2};
 use crate::batch;
@@ -20,6 +20,8 @@ pub struct MySqlConnection {
     channel: Channel,
     capabilities: u32,
     server_version: String,
+    /// The status flags of the server's last reply, or `None` after an error, which carries none.
+    status: Option<u16>,
     statements: Statements,
     /// How `query_each` reads rows when its caller leaves it to the options: a cursor if `fetch_size` is set.
     fetch: Fetch,
@@ -243,13 +245,14 @@ impl MySqlConnection {
             response.push(0);
         }
         channel.write_packet(&response)?;
-        authenticate(&mut channel, options, handshake.plugin, handshake.scramble, use_tls)?;
+        let status = authenticate(&mut channel, options, handshake.plugin, handshake.scramble, use_tls)?;
 
         channel.set_read_timeout(options.read_timeout);
         let mut connection = MySqlConnection {
             channel,
             capabilities,
             server_version: handshake.server_version,
+            status,
             statements: Statements::new(0),
             fetch: match options.fetch_size {
                 Some(rows) if rows > 0 => Fetch::Cursor(rows),
@@ -314,6 +317,25 @@ impl MySqlConnection {
         self.channel.write_packet(&packet)
     }
 
+    /// The error that an ERR packet stands for. It doesn't say the server's status, which it may have changed: after a
+    /// deadlock the server has rolled the transaction back, and a procedure that failed may have opened one.
+    fn refused(&mut self, packet: &[u8]) -> DbError {
+        self.status = None;
+        parse_err(packet)
+    }
+
+    /// COM_PING, whose OK says the server's status.
+    fn ping(&mut self) -> Result<u16, DbError> {
+        self.send_command(COM_PING, &[])?;
+        let packet = self.channel.read_packet()?;
+        if packet.first() != Some(&0x00) {
+            return Err(self.refused(&packet));
+        }
+        let status = replies::parse_ok(&packet)?.status;
+        self.status = Some(status);
+        Ok(status)
+    }
+
     /// Reads the column definitions that follow a column count, and the EOF after them on an old server.
     fn read_columns(&mut self, count: usize) -> Result<Vec<Column>, DbError> {
         // The count comes from the server, so it doesn't size the vector before the columns arrive.
@@ -331,15 +353,20 @@ impl MySqlConnection {
     fn read_reply(&mut self, is_binary: bool, sink: &mut Sink) -> Result<Reply, DbError> {
         let first = self.channel.read_packet()?;
         match first.first() {
-            Some(&0x00) => return Ok(Reply::Done(replies::parse_ok(&first)?)),
-            Some(&0xff) => return Err(parse_err(&first)),
+            Some(&0x00) => {
+                let done = replies::parse_ok(&first)?;
+                self.status = Some(done.status);
+                return Ok(Reply::Done(done));
+            }
+            Some(&0xff) => return Err(self.refused(&first)),
             Some(&0xfb) => {
                 // LOCAL INFILE asks for a client file; refuse by sending none, then read the server's verdict.
                 self.channel.write_packet(&[])?;
                 let verdict = self.channel.read_packet()?;
                 if verdict.first() == Some(&0xff) {
-                    return Err(parse_err(&verdict));
+                    return Err(self.refused(&verdict));
                 }
+                self.status = Some(replies::parse_ok(&verdict)?.status);
                 return Err(DbError::statement("LOAD DATA LOCAL INFILE is not supported"));
             }
             None => return Err(broken("the server sent an empty packet")),
@@ -360,9 +387,11 @@ impl MySqlConnection {
             let packet = self.channel.read_packet()?;
             match packet.first() {
                 Some(&0xfe) if packet.len() < 0xff_ffff => {
-                    return if self.deprecates_eof() { Ok(replies::parse_ok(&packet)?.status) } else { Ok(replies::parse_eof_status(&packet)?) };
+                    let status = if self.deprecates_eof() { replies::parse_ok(&packet)?.status } else { replies::parse_eof_status(&packet)? };
+                    self.status = Some(status);
+                    return Ok(status);
                 }
-                Some(&0xff) => return Err(parse_err(&packet)),
+                Some(&0xff) => return Err(self.refused(&packet)),
                 _ => {}
             }
             let values = if is_binary { binary_values(&packet, &kinds, &set.columns)? } else { text_values(&packet, &set.columns)? };
@@ -384,7 +413,7 @@ impl MySqlConnection {
         self.send_command(COM_STMT_PREPARE, sql.as_bytes())?;
         let packet = self.channel.read_packet()?;
         if packet.first() == Some(&0xff) {
-            return Err(parse_err(&packet));
+            return Err(self.refused(&packet));
         }
         let ok = replies::parse_prepare_ok(&packet)?;
         let (id, columns, parameters) = (ok.id, ok.columns as usize, ok.parameters as usize);
@@ -404,6 +433,22 @@ impl MySqlConnection {
     /// Runs `sql`: over the text protocol with no parameters, and as a prepared statement with some, which it keeps
     /// prepared for the next use if the cache has room.
     fn run(&mut self, sql: &str, params: &[Value], sink: &mut Sink) -> Result<Reply, DbError> {
+        let before = self.status;
+        let outcome = self.run_whole(sql, params, sink);
+        self.settle(sql, before, &outcome);
+        outcome
+    }
+
+    /// After a statement that failed, takes the status before it as the status still, where that is sure.
+    fn settle<T>(&mut self, sql: &str, before: Option<u16>, outcome: &Result<T, DbError>) {
+        if let (Err(error), Some(status), None) = (outcome, before, self.status) {
+            if keeps_transaction(sql, status, error) {
+                self.status = Some(status);
+            }
+        }
+    }
+
+    fn run_whole(&mut self, sql: &str, params: &[Value], sink: &mut Sink) -> Result<Reply, DbError> {
         if params.is_empty() {
             self.send_command(COM_QUERY, sql.as_bytes())?;
             return self.read_replies(false, sink);
@@ -433,6 +478,13 @@ impl MySqlConnection {
     /// Runs `sql` as a prepared statement with a read-only cursor, and fetches its rows `rows_per_fetch` at a time
     /// with COM_STMT_FETCH, giving each to `sink`. The statement is kept for its next use if the cache has room.
     fn run_with_cursor(&mut self, sql: &str, params: &[Value], rows_per_fetch: u32, sink: &mut Sink) -> Result<(), DbError> {
+        let before = self.status;
+        let outcome = self.run_whole_with_cursor(sql, params, rows_per_fetch, sink);
+        self.settle(sql, before, &outcome);
+        outcome
+    }
+
+    fn run_whole_with_cursor(&mut self, sql: &str, params: &[Value], rows_per_fetch: u32, sink: &mut Sink) -> Result<(), DbError> {
         if self.statements.capacity == 0 {
             let prepared = self.prepare(sql)?;
             let outcome = self.fetch_with_cursor(&prepared, params, rows_per_fetch, sink);
@@ -467,7 +519,7 @@ impl MySqlConnection {
                 self.send_command(COM_STMT_RESET, &prepared.id.to_le_bytes())?;
                 let reply = self.channel.read_packet()?;
                 if reply.first() == Some(&0xff) {
-                    return Err(parse_err(&reply));
+                    return Err(self.refused(&reply));
                 }
                 return Ok(());
             }
@@ -552,16 +604,32 @@ impl MySqlConnection {
         }
     }
 
-    /// Turns the server's multi-statement option on or off; its reply is an EOF or an OK.
+    /// Turns the server's multi-statement option on or off; its reply is an EOF or an OK, and either says the status,
+    /// after a script that failed too.
     fn set_multi_statements(&mut self, is_on: bool) -> Result<(), DbError> {
         let option: u16 = if is_on { 0 } else { 1 };
         self.send_command(COM_SET_OPTION, &option.to_le_bytes())?;
         let reply = self.channel.read_packet()?;
         if reply.first() == Some(&0xff) {
-            return Err(parse_err(&reply));
+            return Err(self.refused(&reply));
         }
+        // An old-style EOF is a header, two bytes of warnings and two of status, and nothing more.
+        let is_eof = reply.first() == Some(&0xfe) && reply.len() == 5;
+        self.status = Some(if is_eof { replies::parse_eof_status(&reply)? } else { replies::parse_ok(&reply)?.status });
         Ok(())
     }
+}
+
+/// Whether a statement that failed with `error` surely left the server's transaction as `status` said before it, so that
+/// nobody has to ask: a SELECT or a change of rows opens none in autocommit mode, and one that a constraint refused is
+/// undone alone. A deadlock, a procedure, DDL and the rest may have ended or opened one.
+fn keeps_transaction(sql: &str, status: u16, error: &DbError) -> bool {
+    let sql = sql.trim_start();
+    let is_plain = ["SELECT", "INSERT", "UPDATE", "DELETE", "REPLACE"]
+        .iter()
+        .any(|word: &&str| sql.get(..word.len()).map_or(false, |start| start.eq_ignore_ascii_case(word)));
+    let is_idle = status & SERVER_STATUS_IN_TRANS == 0 && status & SERVER_STATUS_AUTOCOMMIT != 0;
+    is_plain && (is_idle || matches!(error.kind(), ErrorKind::UniqueViolation | ErrorKind::ForeignKeyViolation))
 }
 
 fn status_of(reply: &Reply) -> u16 {
@@ -597,14 +665,16 @@ fn start_tls(channel: &mut Channel, options: &MySqlOptions, capabilities: u32) -
 /// The server's RSA key is taken only as the one answer to a request for it, which only `allow_public_key_retrieval`
 /// sends. One that comes unasked is refused before anything made from the password is written, since whoever sent it
 /// could read what is encrypted to it.
-pub(crate) fn authenticate(channel: &mut Channel, options: &MySqlOptions, first_plugin: String, first_scramble: Vec<u8>, is_tls: bool) -> Result<(), DbError> {
+///
+/// Returns the status flags of the OK that ends it, if they can be read.
+pub(crate) fn authenticate(channel: &mut Channel, options: &MySqlOptions, first_plugin: String, first_scramble: Vec<u8>, is_tls: bool) -> Result<Option<u16>, DbError> {
     let mut plugin = first_plugin;
     let mut scramble = first_scramble;
     let mut asked_for_key = false;
     loop {
         let packet = channel.read_packet()?;
         match packet.first() {
-            Some(&0x00) => return Ok(()),
+            Some(&0x00) => return Ok(replies::parse_ok(&packet).ok().map(|done| done.status)),
             Some(&0xff) => return Err(parse_err(&packet)),
             Some(&0xfe) => {
                 let (name, data) = replies::parse_auth_switch(&packet)?;
@@ -845,6 +915,15 @@ impl Connection for MySqlConnection {
         self.command("ROLLBACK")
     }
 
+    /// Every reply but an error says it, so only after an error that may have changed it does this take a round trip.
+    fn in_transaction(&mut self) -> Result<Option<bool>, DbError> {
+        let status = match self.status {
+            Some(status) => status,
+            None => self.ping()?,
+        };
+        Ok(Some(status & SERVER_STATUS_IN_TRANS != 0))
+    }
+
     fn savepoint(&mut self, name: &str) -> Result<(), DbError> {
         self.command(&format!("SAVEPOINT {}", name))
     }
@@ -933,13 +1012,7 @@ impl Connection for MySqlConnection {
     }
 
     fn is_alive(&mut self) -> bool {
-        if self.send_command(COM_PING, &[]).is_err() {
-            return false;
-        }
-        match self.channel.read_packet() {
-            Ok(reply) => reply.first() == Some(&0x00),
-            Err(_) => false,
-        }
+        self.ping().is_ok()
     }
 }
 

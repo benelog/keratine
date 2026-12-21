@@ -313,6 +313,23 @@ fn a_transaction_whose_stream_closed_runs_nothing_more_and_cannot_commit() {
     assert!(bodies[2].starts_with("{\"baton\":null,") && bodies[2].contains("VALUES (3)"), "{}", bodies[2]);
 }
 
+// A script whose second statement failed, on a stream that the same request closed.
+const SCRIPT_FAILED: &str = "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\":\"error\",\"error\":\
+    {\"message\":\"UNIQUE constraint failed: t.a\",\"code\":\"SQLITE_CONSTRAINT\"}},{\"type\":\"ok\",\"response\":{\"type\":\"close\"}}]}";
+
+#[test]
+fn a_script_takes_what_it_left_open_with_its_stream() {
+    let (port, server) = serve(vec![SCRIPT_FAILED, INSERTED]);
+    let mut connection = connect(port);
+    let script = "BEGIN; INSERT INTO t VALUES (1); INSERT INTO t VALUES (1); COMMIT";
+    assert!(connection.execute_batch(script).unwrap_err().is_unique_violation());
+    connection.execute("INSERT INTO t VALUES (2)", &[]).unwrap();
+    let bodies = server.join().unwrap();
+    // The stream closes after the script whatever became of it, and the next statement has one of its own.
+    assert!(bodies[0].contains(script) && bodies[0].ends_with("{\"type\":\"close\"}]}"), "{}", bodies[0]);
+    assert!(bodies[1].starts_with("{\"baton\":null,"), "{}", bodies[1]);
+}
+
 #[test]
 fn a_transaction_whose_server_went_away_cannot_commit() {
     let (port, server) = serve(vec![BEGUN]);

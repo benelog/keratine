@@ -111,6 +111,16 @@ pub trait Connection: Send {
         self.execute_batch(&format!("RELEASE SAVEPOINT {}", name))
     }
 
+    /// Whether a transaction is open on the connection, whoever opened it: `begin`, or an SQL statement or a script of
+    /// the application's own. `None` says that the driver can't tell.
+    ///
+    /// The pool asks when a connection comes back, and rolls an open transaction back. So a driver answers from what the
+    /// database last said, with no round trip, and asks the database only where its last reply didn't say, as an error
+    /// on MySQL doesn't.
+    fn in_transaction(&mut self) -> Result<Option<bool>, DbError> {
+        Ok(None)
+    }
+
     /// Whether the connection still works; the pool asks before it hands out one that has rested for longer than
     /// `PoolConfig::validation_interval`.
     fn is_alive(&mut self) -> bool {

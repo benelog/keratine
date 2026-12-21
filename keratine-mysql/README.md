@@ -22,6 +22,9 @@ It sets two connections against each other and checks that the one that loses ge
 A row changed since it was read at `REPEATABLE READ` is let through by MySQL 8.4 and refused by MariaDB 11.8 with 1020, and the check takes either.
 These passed against MySQL 8.4 and MariaDB 11.8 on 20 December 2026 (#30).
 
+It leaves transactions open on a pool of one, by a script that fails before its `COMMIT`, a procedure that fails after its `START TRANSACTION`, a `BEGIN` alone and a script without a `COMMIT`, and checks after each that the next caller's row is seen by another connection, on the same session.
+These passed against MySQL 8.4.11 and MariaDB 11.8.10 on 22 December 2026 (#96); without the rollback on return, the first of them failed on MySQL, where the other connection saw nothing.
+
 Then it checks the options for large volumes on a table of 100,001 rows: `execute_many` a row at a time and with `rewrite_batched_statements`, which has to take 5 executions for 98,000 rows of three parameters, an upsert, and `query_each` streamed and from a cursor, counting the session's `Com_stmt_execute` and `Com_stmt_fetch`, and a callback that stops early.
 These passed against MySQL 8.4 and MariaDB 11 on 20 December 2026.
 

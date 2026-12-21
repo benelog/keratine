@@ -1,6 +1,10 @@
-use keratine_db::{DbTarget, ErrorKind, Value};
+use std::net::TcpListener;
+use std::thread::JoinHandle;
+
+use keratine_db::{params, Database, DbTarget, ErrorKind, PoolConfig, Value};
 
 use crate::connection::{data_row, row_description, server_error};
+use crate::fake::{self, Answer};
 use crate::message::{float_text, Fields, Writer};
 use crate::scram::Scram;
 use crate::sql::{number_placeholders, returning_column, rows_of_tag, value_of, with_returning, BOOL, BYTEA, FLOAT8, INT4, INT8};
@@ -291,4 +295,32 @@ fn batched_inserts_are_rewritten_in_powers_of_two() {
     assert_eq!(rewritten_sizes(40, 1000, 128), vec![32, 8]);
     assert_eq!(rewritten_sizes(3, 40_000, 128), vec![1, 1, 1]);
     assert!(rewritten_sizes(0, 3, 128).is_empty());
+}
+
+/// A pool of one over a server that gives `answers`, round by round.
+fn pool_over(answers: Vec<Answer>) -> (Database, JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = fake::converse(listener, answers);
+    let options = PostgresOptions::new("127.0.0.1", port, "app", "");
+    (Database::new(options, PoolConfig { max_connections: 1, ..PoolConfig::default() }), server)
+}
+
+#[test]
+fn a_transaction_that_a_script_left_open_is_rolled_back_on_return() {
+    let script = "BEGIN; INSERT INTO t VALUES (1); INSERT INTO t VALUES (1); COMMIT";
+    let (db, server) = pool_over(vec![
+        Answer::at_once(&[fake::complete("BEGIN"), fake::complete("INSERT 0 1"), fake::error("23505"), fake::ready(b'E')]),
+        Answer::at_once(&[fake::complete("ROLLBACK"), fake::ready(b'I')]),
+        Answer::at_once(&[fake::message(b'1', &[]), fake::message(b'2', &[]), fake::complete("DELETE 0"), fake::ready(b'I')]),
+        // A BEGIN of the application's own, whose transaction is sound but nobody's.
+        Answer::at_once(&[fake::message(b'1', &[]), fake::message(b'2', &[]), fake::complete("BEGIN"), fake::ready(b'T')]),
+        Answer::at_once(&[fake::complete("ROLLBACK"), fake::ready(b'I')]),
+    ]);
+    assert!(db.execute_batch(script).unwrap_err().is_unique_violation());
+    db.execute("DELETE FROM t", params![]).unwrap();
+    db.execute("BEGIN", params![]).unwrap();
+    drop(db);
+    // One ROLLBACK for each transaction left open, and nothing after the statement that left none.
+    assert_eq!(server.join().unwrap(), vec![script, "ROLLBACK", "DELETE FROM t", "BEGIN", "ROLLBACK"]);
 }

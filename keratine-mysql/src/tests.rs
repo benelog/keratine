@@ -1,7 +1,7 @@
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
-use keratine_db::{Connection, DbError, ErrorKind, Value};
+use keratine_db::{params, Connection, Database, DbError, ErrorKind, PoolConfig, Value};
 
 use crate::auth::{caching_sha2_password, native_password};
 use crate::connection::{authenticate, binary_values, text_values};
@@ -10,7 +10,7 @@ use crate::frame::{self, Inbox, OutOfOrder};
 use crate::protocol::{parse_err, BINARY_CHARSET, TYPE_DATETIME, TYPE_LONGLONG, TYPE_NEWDECIMAL, TYPE_TIME, TYPE_TINY, TYPE_VAR_STRING, UNSIGNED_FLAG};
 use crate::replies::{parse_column, Column};
 use crate::rows::{binary_row, text_row};
-use crate::fake::{self, Script, Step};
+use crate::fake::{self, Answer, Script, Step};
 use crate::packet::Channel;
 use crate::{MySqlOptions, TlsMode};
 
@@ -469,4 +469,59 @@ fn over_tls_the_password_goes_as_it_is_and_no_key_is_taken() {
     let (outcome, sent) = run(vec![Step::Send(vec![1, 4]), Step::Read, key_packet()]);
     assert!(outcome.is_err());
     assert_eq!(sent.len(), 1);
+}
+
+/// The status flags of a session in autocommit mode, outside a transaction and inside one.
+const IDLE: u16 = 0x2;
+const OPEN: u16 = 0x3;
+
+/// A pool of one over a server that gives `answers`, command by command.
+fn pool_over(answers: Vec<Answer>) -> (Database, std::thread::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = fake::converse(listener, answers);
+    let options = MySqlOptions::new("127.0.0.1", port, "app", "").statement_cache(0);
+    (Database::new(options, PoolConfig { max_connections: 1, ..PoolConfig::default() }), server)
+}
+
+#[test]
+fn a_transaction_that_a_script_left_open_is_rolled_back_on_return() {
+    let script = "BEGIN; INSERT INTO t VALUES (1); INSERT INTO t VALUES (1); COMMIT";
+    let more = 0x8;
+    let (db, server) = pool_over(vec![
+        Answer::at_once(fake::ok(IDLE)),
+        Answer { after: Duration::ZERO, packets: vec![fake::ok(OPEN | more), fake::ok(OPEN | more), fake::err(1062, "Duplicate entry")] },
+        // An EOF as servers before CLIENT_DEPRECATE_EOF send it: the header, warnings and the status.
+        Answer::at_once(vec![0xfe, 0, 0, OPEN as u8, 0]),
+        Answer::at_once(fake::ok(IDLE)),
+        Answer::at_once(fake::ok(IDLE)),
+    ]);
+    assert!(db.execute_batch(script).unwrap_err().is_unique_violation());
+    db.execute("DELETE FROM t", params![]).unwrap();
+    drop(db);
+    assert_eq!(server.join().unwrap(), vec!["OPTION 0", script, "OPTION 1", "ROLLBACK", "DELETE FROM t"]);
+}
+
+#[test]
+fn only_an_error_that_may_have_changed_the_transaction_asks_the_server() {
+    let (db, server) = pool_over(vec![
+        // A refused change of rows opens no transaction, so nothing is asked.
+        Answer::at_once(fake::err(1062, "Duplicate entry")),
+        Answer::at_once(fake::err(1146, "no such table")),
+        // A procedure may have started one before it failed, and the error doesn't say.
+        Answer::at_once(fake::err(1644, "signalled")),
+        Answer::at_once(fake::ok(OPEN)),
+        Answer::at_once(fake::ok(IDLE)),
+        Answer::at_once(fake::err(1644, "signalled")),
+        Answer::at_once(fake::ok(IDLE)),
+        Answer::at_once(fake::ok(IDLE)),
+    ]);
+    assert!(db.execute("INSERT INTO t VALUES (1)", params![]).is_err());
+    assert!(db.query(" select * from missing", params![]).is_err());
+    assert!(db.execute("CALL opens()", params![]).is_err());
+    assert!(db.execute("CALL fails()", params![]).is_err());
+    db.execute("DELETE FROM t", params![]).unwrap();
+    drop(db);
+    let expected = vec!["INSERT INTO t VALUES (1)", " select * from missing", "CALL opens()", "PING", "ROLLBACK", "CALL fails()", "PING", "DELETE FROM t"];
+    assert_eq!(server.join().unwrap(), expected);
 }

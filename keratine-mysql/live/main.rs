@@ -102,6 +102,7 @@ fn check(url: &str, key: Option<&str>) -> Result<(), DbError> {
     db.execute_batch("DROP TABLE keratine_check")?;
     transactions(&db)?;
     concurrency(&db)?;
+    left_open(&options)?;
     round_trips(&options)?;
     pool_checks(&options)?;
     large(&options)?;
@@ -234,6 +235,44 @@ fn concurrency(db: &Database) -> Result<(), DbError> {
         }
     }
     db.execute_batch("DROP TABLE keratine_lock")
+}
+
+/// Transactions that statements outside `transaction` left open: the pool rolls each back, so the next caller of a pool
+/// of one commits by itself, which another connection sees.
+fn left_open(options: &MySqlOptions) -> Result<(), DbError> {
+    let db = options.clone().pool(1);
+    let other = options.clone().pool(1);
+    db.execute_batch(
+        "DROP TABLE IF EXISTS keratine_left; DROP PROCEDURE IF EXISTS keratine_opens;
+         CREATE TABLE keratine_left (id BIGINT PRIMARY KEY)",
+    )?;
+    db.execute(
+        "CREATE PROCEDURE keratine_opens() BEGIN START TRANSACTION; INSERT INTO keratine_left VALUES (1); INSERT INTO keratine_left VALUES (1); END",
+        params![],
+    )?;
+    let session = |db: &Database| db.query_one("SELECT CONNECTION_ID() AS id", params![])?.ok_or_else(|| DbError::statement("no id"))?.get::<i64>("id");
+    let first = session(&db)?;
+    let script = "BEGIN; INSERT INTO keratine_left VALUES (1); INSERT INTO keratine_left VALUES (1); COMMIT";
+    let mut next = 100;
+    let mut found_none = |label: &str| -> Result<(), DbError> {
+        next += 1;
+        db.execute("INSERT INTO keratine_left VALUES (?)", params![next])?;
+        let ids = other.query_map("SELECT id FROM keratine_left ORDER BY id", params![], |row| row.get::<i64>("id"))?;
+        println!("after {}: another connection sees {:?}", label, ids);
+        assert_eq!(ids, (101..=next).collect::<Vec<i64>>());
+        Ok(())
+    };
+    assert!(db.execute_batch(script).unwrap_err().is_unique_violation());
+    found_none("a script that failed before its COMMIT")?;
+    assert!(db.execute("CALL keratine_opens()", params![]).unwrap_err().is_unique_violation());
+    found_none("a procedure that failed in its transaction")?;
+    db.execute("BEGIN", params![])?;
+    found_none("a BEGIN alone")?;
+    db.execute_batch("BEGIN; INSERT INTO keratine_left VALUES (1)")?;
+    found_none("a script without its COMMIT")?;
+    // Rolled back each time, and not closed.
+    assert_eq!(session(&db)?, first);
+    db.execute_batch("DROP TABLE keratine_left; DROP PROCEDURE keratine_opens")
 }
 
 /// What a transaction and a statement cost in round trips, by the session's own counters, on a pool of one.

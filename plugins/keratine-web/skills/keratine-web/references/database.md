@@ -350,6 +350,7 @@ let db = drivers.open(&url, config)?;
 - `db.connection()?` borrows one connection for several statements outside a transaction, and gives it back when dropped.
 - `db.state()` tells `used`, `idle`, `max` and `waiting`, and `db.target()` what the pool is connected to (`system`, `namespace`, `host`, `port`), never the password.
 - A connection that fails with a connection error is closed and not returned to the pool.
+- A transaction that a script or a `BEGIN` of your own left open is rolled back when its connection returns, so `execute_batch("BEGIN; ...; COMMIT")` that fails in the middle leaves nothing behind; prefer `transaction`.
 - `db.observed(observer)` shows every statement to a `StatementObserver`, as `keratine_otel::Otel` is; see [observability-and-pages.md](observability-and-pages.md).
 
 ## Errors

@@ -785,6 +785,11 @@ impl Connection for PostgresConnection {
         Ok(())
     }
 
+    /// The status in the last ReadyForQuery, which ends every round, one that failed too.
+    fn in_transaction(&mut self) -> Result<Option<bool>, DbError> {
+        Ok(Some(self.status != b'I'))
+    }
+
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
         let mut sink = Sink::Keep(Vec::new());
         let outcome = self.run(sql, params, 0, &mut sink)?;

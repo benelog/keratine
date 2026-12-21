@@ -643,3 +643,43 @@ fn a_writer_waits_for_the_turn_no_longer_than_its_busy_timeout() {
     drop(second);
     drop(apart);
 }
+
+#[test]
+fn a_transaction_that_a_script_left_open_is_rolled_back_on_return() {
+    use std::time::Duration;
+
+    let path = std::env::temp_dir().join(format!("keratine-sqlite-left-{}.db", std::process::id()));
+    let path_text = path.to_string_lossy().to_string();
+    let _ = std::fs::remove_file(&path);
+    // Two pools of one, whose connections share the turn to write.
+    let options = SqliteOptions::file(&path_text).busy_timeout(Duration::ZERO);
+    let db = options.clone().pool(1);
+    let other = options.pool(1);
+    db.execute_batch(schema()).unwrap();
+    let script = "BEGIN; INSERT INTO deck (name) VALUES ('a'); INSERT INTO deck (name) VALUES ('a'); COMMIT";
+    assert!(db.execute_batch(script).unwrap_err().is_unique_violation());
+    // The next borrower finds nothing of it, its own write commits, and the turn is free for another pool.
+    db.execute("INSERT INTO deck (name) VALUES (?)", params!["b"]).unwrap();
+    assert_eq!(names(&other), vec!["b".to_string()]);
+    other.execute("INSERT INTO deck (name) VALUES (?)", params!["c"]).unwrap();
+
+    // A deferred BEGIN, which has read and written nothing when the connection comes back.
+    db.execute("BEGIN", params![]).unwrap();
+    db.execute("INSERT INTO deck (name) VALUES (?)", params!["d"]).unwrap();
+    assert_eq!(names(&other), vec!["b".to_string(), "c".to_string(), "d".to_string()]);
+    drop(db);
+    drop(other);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", path_text, suffix));
+    }
+}
+
+#[test]
+fn an_in_memory_database_outlives_a_script_that_failed() {
+    let db = SqliteOptions::memory().pool(1);
+    db.execute_batch(schema()).unwrap();
+    db.execute("INSERT INTO deck (name) VALUES (?)", params!["kept"]).unwrap();
+    assert!(db.execute_batch("BEGIN; DELETE FROM deck; INSERT INTO missing VALUES (1); COMMIT").is_err());
+    // Rolled back and not closed, which would have taken the database with it.
+    assert_eq!(names(&db), vec!["kept".to_string()]);
+}

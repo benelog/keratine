@@ -18,6 +18,10 @@ pub(crate) const CLIENT_PLUGIN_AUTH: u32 = 0x8_0000;
 pub(crate) const CLIENT_PLUGIN_AUTH_LENENC_DATA: u32 = 0x20_0000;
 pub(crate) const CLIENT_DEPRECATE_EOF: u32 = 0x100_0000;
 
+/// A transaction is open.
+pub(crate) const SERVER_STATUS_IN_TRANS: u16 = 0x1;
+/// The session is in autocommit mode, in which a statement outside a transaction opens none that outlives it.
+pub(crate) const SERVER_STATUS_AUTOCOMMIT: u16 = 0x2;
 pub(crate) const SERVER_MORE_RESULTS_EXIST: u16 = 0x8;
 /// A COM_STMT_EXECUTE opened a cursor, whose rows COM_STMT_FETCH reads.
 pub(crate) const SERVER_STATUS_CURSOR_EXISTS: u16 = 0x40;

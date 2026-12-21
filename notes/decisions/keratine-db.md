@@ -285,3 +285,24 @@ It lost on both databases, 20% of the requests on MySQL and 5 to 7% on PostgreSQ
   Almost no wake came to nothing, where 59 to 65% of wakes had, and a wait was 3 to 5 ms in place of 4.5 to 7.6, but the p99 was at most a tenth shorter, and no shorter over HTTP/2 on PostgreSQL.
 
 The unfairness costs a woken caller another wait, which is processor time for a wake that came to nothing, not time that a connection lies unused; giving the connection to whoever runs first keeps the connections busy, which is what a pool that is the bound needs.
+
+## A connection's state between statements (#96)
+
+### A transaction left open is rolled back on return
+
+`transaction` ends what it begins, but a script or a statement can open a transaction of its own: `execute_batch("BEGIN; …; COMMIT")` with a statement that fails in the middle, `execute("BEGIN")`, a MySQL procedure with `START TRANSACTION` in it.
+The connection went back to the pool with that transaction open.
+On PostgreSQL the next caller got 25P02 for whatever it ran; on MySQL and SQLite its writes joined a transaction that nobody commits, unseen by every other connection, and on SQLite the connection kept the turn to write as well.
+
+`Connection::in_transaction` now says whether a transaction is open, whoever opened it, and `PooledConnection` asks when it is dropped: an open one is rolled back, and the connection is closed if the rollback fails or leaves one open still.
+The observer is shown that `ROLLBACK`, since it is a sign of a script that ends its transactions badly.
+
+- **A clean connection pays no round trip.**
+  A driver answers from what the database last said: PostgreSQL's ReadyForQuery carries the status after every round, MySQL's OK and EOF carry `SERVER_STATUS_IN_TRANS`, and SQLite is asked in the process, by `sqlite3_get_autocommit`.
+  "MySQL details" in `drivers.md` has the one case where MySQL has to be asked, after an error that may have changed it.
+- **`sqlite3_txn_state` wasn't enough,** though the turn to write goes by it: it says that nothing is open after a deferred `BEGIN` that has read and written nothing yet.
+- **libSQL needs nothing.**
+  Outside `transaction` each exchange closes its stream, and the server rolls back what a script left open with it, so its driver keeps the trait's default, `None`, which says that a driver can't tell and changes nothing.
+- **Closing the connection in place of the rollback** was rejected: it costs a login, and on `sqlite::memory:` it would take the database with it.
+- **Committing** was rejected: whoever left the transaction open got an error or forgot it, and neither asks for the first half to be kept.
+- **In a session with `autocommit=0`,** as MySQL's global setting may make it, a statement outside `transaction` opens a transaction that nobody commits, which used to linger until some later `START TRANSACTION` committed it; it is rolled back on return now, as HikariCP does, so an application on such a server has to use `transaction` for its writes.

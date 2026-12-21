@@ -73,6 +73,11 @@ int32_t ksq_txn_state(uintptr_t db) {
     return sqlite3_txn_state((sqlite3 *)db, NULL);
 }
 
+/* 0 while a transaction is open, whatever it has read or written, and otherwise not 0. */
+int32_t ksq_autocommit(uintptr_t db) {
+    return sqlite3_get_autocommit((sqlite3 *)db);
+}
+
 /* Prepares the first statement of sql. `consumed` is how many bytes it took, so that the caller can go on to the
  * next. The statement is 0 for text with no statement in it, such as a comment. `persistent` says that the caller
  * keeps the statement for many uses, so that SQLite takes its memory from the heap rather than the connection's

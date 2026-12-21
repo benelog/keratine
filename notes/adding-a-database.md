@@ -150,6 +150,10 @@ The pool tells observers of each as a statement, in those words, whatever the dr
 - **`commit` has to fail if nothing was committed.**
   PostgreSQL answers the `COMMIT` of a transaction that an error aborted with `ROLLBACK` and no error, and its driver turns that into one.
 
+- **`in_transaction` says whether a transaction is open,** whoever opened it, from what the server last said, so that it costs no round trip where the last reply said it.
+  The pool rolls back what a script or a statement of the application's left open before it hands the connection to anyone else; the default, `None`, says that the driver can't tell, and the connection goes back as it is.
+  OCI has it as the attribute `OCI_ATTR_TRANSACTION_IN_PROGRESS`, and TTC in the end-of-call status.
+
 Outside `transaction`, every statement commits by itself on every database, which for Oracle means the driver commits after each statement (OCI's `OCI_COMMIT_ON_SUCCESS`, or TTC's auto-commit flag).
 
 ### Large results: `query_each` and `Fetch`
