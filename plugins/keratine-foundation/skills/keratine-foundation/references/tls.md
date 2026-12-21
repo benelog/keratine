@@ -98,7 +98,7 @@ A configuration belongs to one server name and has no setter for it.
 | `get_ref()`, `get_mut()` | The stream underneath, to change a timeout. |
 | `close()` | Sends close_notify, once. |
 
-- **`read` returns `Ok(0)` only after the server's close_notify.**
+- **`read` returns `Ok(0)` only after the server's close_notify, under its keys.** One in the clear is an `InvalidData` error.
   A connection that ends without it is an `io::Error` of kind `UnexpectedEof`, since the data could have been cut short.
   Many servers, `www.google.com` among them, close that way after `Connection: close`, so frame messages by the protocol's own lengths and don't treat that error as proof of failure once the message is whole.
 - **`write` sends at most four records' worth a call,** so use `write_all`.
@@ -192,7 +192,7 @@ A deadline for a handshake that stalls, and a bound on how many handshakes run a
 | `TlsError` | Meaning | `io::ErrorKind` from `read` and `write` |
 |---|---|---|
 | `Io(String)` | The stream underneath failed or ended early. | `UnexpectedEof` |
-| `AlertReceived(u8)` | The server sent this fatal alert. | `InvalidData` |
+| `AlertReceived(u8)` | The server sent this fatal alert; one in the clear may be anyone's. | `InvalidData` |
 | `Protocol { alert, reason }` | The server broke the protocol or offered nothing in common; `alert` was sent. | `InvalidData` |
 | `Certificate(webpki::Error)` | webpki refused the certificate: expired, unknown issuer, wrong name and so on. | `InvalidData` |
 | `Closed` | The connection was already closed. | `NotConnected` |

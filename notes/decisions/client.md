@@ -39,6 +39,7 @@ Planting four bugs at once made the build refuse the clauses they guard, and no 
 A body is framed by its length, by chunks, or by the end of the connection.
 A TLS stream that ends without close_notify is an `UnexpectedEof` error in `kera-tls`, and `www.google.com` closes that way after `Connection: close`, so the client never reads past a body that its length or its last chunk frames; it is done with the connection once the body is whole.
 A body that ends before its length or its last chunk is `ClientError::BodyCut`, with the bytes that came and the length that was expected, and so is a body that only the end frames when the end over TLS had no close_notify, since anyone on the path can end a TCP stream.
+A close_notify in the clear is no such end either: `kera-tls` refuses it, and the body fails with `ClientError::Io` (#103), which a test shows for `send` and `send_streaming` against `kera-tls`'s own server on the loopback, beside a close_notify under the keys, after which the same body is whole.
 Over plain TCP the end of the stream is the end of such a body, as RFC 9112 says.
 
 `kera-tls` reports a timeout and an end without close_notify alike, as `UnexpectedEof`, so the client wraps the TCP stream in a `Socket` that remembers which happened, and asks it when a read fails.

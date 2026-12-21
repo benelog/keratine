@@ -7,7 +7,7 @@
 use std::io::{Read, Write};
 
 use crate::cipher::{Protection, MAX_CIPHERTEXT, MAX_PLAINTEXT};
-use crate::error::{TlsError, BAD_RECORD_MAC, DECODE_ERROR, RECORD_OVERFLOW, UNEXPECTED_MESSAGE};
+use crate::error::{TlsError, BAD_RECORD_MAC, CLOSE_NOTIFY, DECODE_ERROR, RECORD_OVERFLOW, UNEXPECTED_MESSAGE, USER_CANCELED};
 
 pub(crate) const CHANGE_CIPHER_SPEC: u8 = 20;
 pub(crate) const ALERT: u8 = 21;
@@ -39,6 +39,16 @@ pub(crate) struct RecordLayer {
     /// How many more bytes of protected records may fail to open and be dropped, as a server does with early data
     /// that it hasn't accepted (RFC 8446, 4.2.10); zero unless a server allows it, and zero again once one opens.
     skip_budget: usize,
+}
+
+/// The error for an alert that came unprotected once the read keys were there. A peer that failed before it had its
+/// keys may send one, but so may anyone on the path, so it ends the connection as an error whatever it says: a
+/// close_notify that was believed would pass data that was cut for whole. What a fatal one says goes into the error.
+fn unprotected_alert(body: &[u8]) -> TlsError {
+    match body {
+        [_, alert] if *alert != CLOSE_NOTIFY && *alert != USER_CANCELED => TlsError::AlertReceived(*alert),
+        _ => TlsError::protocol(UNEXPECTED_MESSAGE, "an unprotected alert after the keys changed"),
+    }
 }
 
 impl RecordLayer {
@@ -86,7 +96,8 @@ impl RecordLayer {
         !self.incoming.is_empty()
     }
 
-    /// The next whole record in the bytes received, opened if the read direction is protected. `Ok(None)` until
+    /// The next whole record in the bytes received, opened if the read direction is protected; an alert that isn't
+    /// protected then is an error. `Ok(None)` until
     /// one is whole. A header is checked as soon as it has come, so a record that is too long is refused before its
     /// body is waited for.
     pub(crate) fn next_record(&mut self) -> Result<Option<Record>, TlsError> {
@@ -124,8 +135,7 @@ impl RecordLayer {
                 }
                 Some(protection) => {
                     if content_type == ALERT {
-                        // Some peers send an unprotected alert when they can't open a record; it ends the connection.
-                        return Ok(Some(Record { content_type, content: body.to_vec() }));
+                        return Err(unprotected_alert(body));
                     }
                     if content_type != APPLICATION_DATA {
                         return Err(TlsError::protocol(UNEXPECTED_MESSAGE, "an unprotected record after the keys changed"));

@@ -1839,3 +1839,106 @@ fn a_body_whose_windows_stay_shut_times_out_though_the_response_drips() {
     drop(client);
     server.join().unwrap();
 }
+
+// ---- HTTPS, against `kera_tls`'s server on the loopback
+
+/// The CA, the certificate for localhost and its key of `kera-tls/src/tests_server.rs`, which says how OpenSSL made
+/// them; they are valid from 20 December 2026 for ten years.
+const CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBmzCCAUGgAwIBAgIUUZDoZEith25Q+mLuHlzT/yv2+qQwCgYIKoZIzj0EAwIw
+GzEZMBcGA1UEAwwQS2VyYXRpbmUgVGVzdCBDQTAeFw0yNjEyMjAwNTIwNDZaFw0z
+NjEyMTcwNTIwNDZaMBsxGTAXBgNVBAMMEEtlcmF0aW5lIFRlc3QgQ0EwWTATBgcq
+hkjOPQIBBggqhkjOPQMBBwNCAARv4n3Ovbj3PXmuvTkkKDlprgOsyAqp1xQhXdW+
+uTgowzUZQTsKRgFhVoDXNZi4EKS4GEqV0IYDwpWP8X28Wdp3o2MwYTAdBgNVHQ4E
+FgQUmPysjABA78DXGxprHckrcegcIQswHwYDVR0jBBgwFoAUmPysjABA78DXGxpr
+HckrcegcIQswDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI
+zj0EAwIDSAAwRQIgTQEAtUE6bJAqa7NFVNnwH2fHk7q2VOTuKVosgwjFReYCIQDL
+7+3JAdYN9scQQ/pLKP3F9Md/h0lj2PjfX4/GBAEMGQ==
+-----END CERTIFICATE-----
+";
+
+const LEAF_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBxDCCAWqgAwIBAgIUMXM9C0JnvuUxV9hXHciu7ecljUgwCgYIKoZIzj0EAwIw
+GzEZMBcGA1UEAwwQS2VyYXRpbmUgVGVzdCBDQTAeFw0yNjEyMjAwNTIwNDZaFw0z
+NjEyMTcwNTIwNDZaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEG
+CCqGSM49AwEHA0IABH8tnFPIp/D1hBh/AOlCy0ojl+j/Xq6suER7PwPsl7LtG3wE
+dPa6PODz3/0GvOPW+x0mcv1USInCxVcIJj2ZKtOjgZIwgY8wDAYDVR0TAQH/BAIw
+ADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwGgYDVR0RBBMw
+EYIJbG9jYWxob3N0hwR/AAABMB0GA1UdDgQWBBQsCHx/SZD9mkE8vI0RDzc6BFnX
+qjAfBgNVHSMEGDAWgBSY/KyMAEDvwNcbGmsdyStx6BwhCzAKBggqhkjOPQQDAgNI
+ADBFAiEApu+mKDrh/soRRYkoRE5EmKIYeXkCfdK8AS+36lin7ZQCIGd9xNZMjZZm
+TyoDRLJOA9HvXsMxtxdmUkMfkrsLTgBw
+-----END CERTIFICATE-----
+";
+
+const LEAF_KEY_PEM: &str = "\
+-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEINYnv9F/H/YkZIsQ4FMwdctx3NnTB0Rt3djDy1BpvaFJoAoGCCqGSM49
+AwEHoUQDQgAEfy2cU8in8PWEGH8A6ULLSiOX6P9erqy4RHs/A+yXsu0bfAR09ro8
+4PPf/Qa849b7HSZy/VRIicLFVwgmPZkq0w==
+-----END EC PRIVATE KEY-----
+";
+
+/// How a TLS server ends the connection after its response.
+#[derive(Clone, Copy, PartialEq)]
+enum TlsEnd {
+    /// By close_notify under its keys.
+    Closed,
+    /// By a close_notify in the clear, which anyone on the path can write, before the rest of the body has come.
+    Forged,
+}
+
+/// Fetches, with `fetch`, a body that only the connection's end frames, from a TLS server that ends as `end` says.
+fn until_the_end_over_tls<T>(end: TlsEnd, fetch: fn(&Client, &Request) -> Result<T, ClientError>) -> Result<T, ClientError> {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let config = kera_tls::ServerConfig::from_pem(LEAF_PEM.as_bytes(), LEAF_KEY_PEM.as_bytes()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut tls = kera_tls::accept(stream, &std::sync::Arc::new(config)).unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while find(&request, b"\r\n\r\n").is_none() {
+            let count = tls.read(&mut buffer).unwrap();
+            assert!(count > 0);
+            request.extend_from_slice(&buffer[..count]);
+        }
+        tls.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nthe first half").unwrap();
+        match end {
+            TlsEnd::Closed => tls.close().unwrap(),
+            TlsEnd::Forged => tls.get_mut().write_all(&[21, 0x03, 0x03, 0x00, 0x02, 1, 0]).unwrap(),
+        }
+        // Until the client closes, so that the end it sees is the one above.
+        while matches!(tls.read(&mut buffer), Ok(count) if count > 0) {}
+    });
+    let anchors = kera_tls::TrustAnchors::from_pem(CA_PEM).unwrap();
+    let client = Client::with_anchors(std::sync::Arc::new(anchors)).with_config(ClientConfig {
+        head_timeout: Duration::from_secs(5),
+        body_timeout: Duration::from_secs(5),
+        ..ClientConfig::default()
+    });
+    let result = fetch(&client, &Request::get(&format!("https://localhost:{}/", port)).unwrap());
+    drop(client);
+    server.join().unwrap();
+    result
+}
+
+fn whole_body(client: &Client, request: &Request) -> Result<Vec<u8>, ClientError> {
+    client.send(request).map(Response::into_body)
+}
+
+fn streamed_body(client: &Client, request: &Request) -> Result<Vec<u8>, ClientError> {
+    read_all(&mut client.send_streaming(request)?, 100)
+}
+
+#[test]
+fn a_close_notify_in_the_clear_doesnt_end_a_body_that_only_the_end_frames() {
+    for fetch in [whole_body, streamed_body] {
+        assert_eq!(until_the_end_over_tls(TlsEnd::Closed, fetch), Ok(b"the first half".to_vec()));
+        let cut = until_the_end_over_tls(TlsEnd::Forged, fetch);
+        assert!(matches!(&cut, Err(ClientError::Io(reason)) if reason.contains("an unprotected alert")), "{:?}", cut);
+    }
+}

@@ -127,6 +127,7 @@ Others send a second request over the first one's connection with a body of 100,
 
 On 20 December 2026, `bazel run //keratine-client:live_check -- http://example.com/ https://www.google.com/ https://github.com/ https://example.com/ https://www.google.com/robots.txt` fetched every `https` URL over HTTP/2, each twice and then four times at once, and the four shared the origin's one connection: `www.google.com` (91,144 bytes in 441 ms on a new connection, then 155 ms on the kept one), `github.com` (532,987 bytes, past a stream's 256 KiB window, in 158 ms and then 83 ms), `example.com`, and Google's `robots.txt`; `http://example.com/` came over HTTP/1.1, as before.
 On 20 December 2026, after #45, the same run fetched each `https` URL four times at once on a new client as well, which had no connection yet: each origin got one HTTP/2 connection, which one fetch opened and the other three took, at 430 to 489 ms for `www.google.com` and 180 ms for `github.com`.
+On 22 December 2026, after #99, #106 and #103, both runs passed again, each `https` fetch over HTTP/2; they send no request bodies, so #106 is checked by the tests on the loopback alone.
 
 Left out, for now:
 

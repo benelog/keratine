@@ -6,6 +6,7 @@ A TLS 1.3 client and server; `notes/decisions/tls.md` ("`kera-tls`" and "The ser
 
 `bazel run //kera-tls:live_check -- www.google.com 443` fetches a page with the system's CA bundle and prints the suite, the ALPN protocol and the status line; a third argument, such as `TLS_CHACHA20_POLY1305_SHA256`, offers that suite alone.
 It prints how long the handshake's parts took too, and `--connections N` makes N connections one after another; `notes/load.md` ("A TLS client's handshake, by part") has the figures of 20 December 2026 against `api.turso.tech`, `www.google.com` and `github.com`.
+On 22 December 2026, after unprotected alerts became errors (#103), it passed against `www.google.com`, `github.com`, `example.com` and `www.rfc-editor.org`: the last three ended by close_notify under their keys, and Google without one, as before.
 
 ## The server against curl and OpenSSL
 

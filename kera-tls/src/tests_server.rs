@@ -867,3 +867,64 @@ fn a_server_read_that_the_stream_stops_goes_on_where_it_stopped() {
     assert!(!server.is_mid_record());
     server.write_all(b"still writes").unwrap();
 }
+
+/// An unprotected alert record that says `alert` as a warning, as anyone on the path could write it.
+fn forged_alert(alert: u8) -> Vec<u8> {
+    vec![21, 0x03, 0x03, 0x00, 0x02, 1, alert]
+}
+
+/// The errors that unprotected alerts give once the read keys are there, by what the alert says: close_notify and
+/// user_canceled would end a connection or pass as nothing, so they are errors of their own.
+fn forgeries() -> Vec<(Vec<u8>, TlsError)> {
+    let refused = TlsError::protocol(UNEXPECTED_MESSAGE, "an unprotected alert after the keys changed");
+    vec![
+        (forged_alert(CLOSE_NOTIFY), refused.clone()),
+        (forged_alert(USER_CANCELED), refused.clone()),
+        (record(21, &[1]), refused.clone()),
+        (record(21, &[]), refused),
+        (alert_record(ILLEGAL_PARAMETER), TlsError::AlertReceived(ILLEGAL_PARAMETER)),
+    ]
+}
+
+#[test]
+fn a_client_refuses_an_unprotected_alert_after_the_handshake() {
+    for (forged, expected) in forgeries() {
+        let mut tls = handshake(server_config(), &client_config());
+        exchange(&mut tls);
+        tls.get_mut().to_client.extend_from_slice(&forged);
+        // What the server says next is not read.
+        tls.get_mut().server.write(b"more").unwrap();
+        tls.get_mut().pump();
+        let mut buffer = [0u8; 16];
+        for _ in 0..2 {
+            let error = match tls.read(&mut buffer) {
+                Ok(count) => panic!("{:?} gave {} bytes", forged, count),
+                Err(error) => error,
+            };
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), expected.to_string());
+        }
+        assert!(tls.write(b"late").is_err());
+    }
+}
+
+#[test]
+fn a_server_refuses_an_unprotected_alert_after_the_handshake() {
+    for (forged, expected) in forgeries() {
+        let mut tls = handshake(server_config(), &client_config());
+        exchange(&mut tls);
+        let server = &mut tls.get_mut().server;
+        assert_eq!(server.received(&forged), Err(expected.clone()), "{:?}", forged);
+        assert!(!server.received_close());
+        assert_eq!(server.failure(), Some(&expected));
+        assert_eq!(server.write(b"late"), Err(expected));
+    }
+}
+
+#[test]
+fn a_server_refuses_an_unprotected_alert_once_it_has_the_handshake_keys() {
+    for (forged, expected) in forgeries() {
+        let mut client = flight_by_hand(server_config(), &Hello::standard());
+        assert_eq!(client.server.received(&forged), Err(expected), "{:?}", forged);
+    }
+}

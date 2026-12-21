@@ -29,7 +29,7 @@ pub const NO_APPLICATION_PROTOCOL: u8 = 120;
 pub enum TlsError {
     /// Reading from or writing to the underlying stream failed, or it ended early.
     Io(String),
-    /// The peer sent this fatal alert.
+    /// The peer sent this fatal alert. One that came before the keys, or in the clear after them, may be anyone's.
     AlertReceived(u8),
     /// The peer broke the protocol, or offered nothing that this side supports; this side sent `alert`.
     Protocol { alert: u8, reason: &'static str },
