@@ -165,6 +165,16 @@ slice-split bytes from middle to low high fits =
     let size : from ≤ length (take middle bytes) = rw (length-take_of_le middle bytes (omega only (high, fits))) low in
     ap (drop from) (take-split bytes middle to high) ∙ drop-append_of_le from (take middle bytes) (slice bytes middle to) size
 
+pub slice-next : (bytes : List ℕ) (from i x : ℕ) → from ≤ i → get_elem? bytes i ≡ Some x
+    → slice bytes from (i + 1) ≡ slice bytes from i ++ [ x ]
+slice-next bytes from i x low found =
+    let fits : i < length bytes = below-of-some bytes i x found in
+    let size : from ≤ length (take i bytes) = rw (length-take_of_le i bytes (omega only (fits))) low in
+    ap (drop from) (take_next bytes i found) ∙ drop-append_of_le from (take i bytes) [ x ] size
+
+pub slice-none : (bytes : List ℕ) (at : ℕ) → at ≤ length bytes → slice bytes at at ≡ []
+slice-none bytes at fits = drop_of_length-le (take at bytes) (rw (length-take_of_le at bytes fits) omega)
+
 pub slice-crlf : (bytes : List ℕ) (at : ℕ) → get_elem? bytes at ≡ Some 13 → get_elem? bytes (at + 1) ≡ Some 10
     → slice bytes at (at + 2) ≡ [ 13, 10 ]
 slice-crlf bytes at cr lf =

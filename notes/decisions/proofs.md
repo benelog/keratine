@@ -27,6 +27,11 @@ What each contract says, in the words of `specs/`:
   Every `Content-Length` field gives the same decimal length, and that is the length that `parse_head` returns (`OneLength`); there is no length unless there is such a field.
   No accepted head has both `Content-Length` and `Transfer-Encoding` (`lengths_and_codings`), a chunked one has no length, and an HTTP/1.1 one has a `Host`.
   No accepted head, of either version, has two fields called `Host` (`repeated`), whatever they say, as RFC 9112, 3.2, asks (#115): a handler reads the first, where a proxy in front may have read the last.
+- **An absolute form gives the path that follows its authority.**
+  What `origin_form` gives of a target is the target itself, or the target is `http://` or `https://` in any case, an authority with no `/`, `?` or `#`, and then what `rooted` turns into the path given: a path as it is, a query with `/` put before it, or nothing, which is `/` (`AbsoluteForm`).
+  So `http://a?x=/ping` is `/?x=/ping` and not `/ping`, as RFC 3986, 3.2, ends an authority (#116).
+  A fragment there is refused, which no request target has (RFC 9112, 3.2.2).
+  The claim stays on `origin_form`, a private function, and `parse_head` repeats only that its target starts with `/`: naming the request line's target in `parse_head`'s contract would restate how a request line is split, for what one call passes on.
 - **No value can add a header to a response.**
   `head_bytes` writes a status line and fields as lines that are not empty and have no CR, LF or NUL, each ended by CR LF, and then an empty line (`Section`).
   A line that has one is left out, so a header value taken from a request can't end its line early, add a header, or end the head and start a body.

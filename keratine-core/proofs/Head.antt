@@ -7,7 +7,7 @@ from RattleGenerated.Prelude use
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
 from Rattle.core.specs.Text.Char use to_ascii_lowercase
 from Rattle.keratine.specs.Head use
-    AllFields, IsField, LengthsAre, any_named, content_length, decimal, decimal_from, repeated, same_name, starts_blank, unfolded
+    AllFields, IsField, LengthsAre, any_named, content_length, decimal, decimal_from, is_authority, repeated, rooted, same_name, starts_blank, unfolded
 from Rattle.keratine.specs.Percent use within
 from Rattle.keratine.types use head-Field
 from native.List use drop, drop_of_length-le, get_elem?
@@ -116,3 +116,29 @@ repeated-append (first ∷ rest) back name found =
           grind_qf (named, any-append rest back name again)
       | inr there ↦ grind_qf (repeated-append rest back name there)
     ]
+
+-- ---- Targets
+
+pub authority-snoc : (bytes : List ℕ) (x : ℕ) → is_authority bytes ≡ true
+    → (eqb x 0x2f || eqb x 0x3f || eqb x 0x23) ≡ false → is_authority (bytes ++ [ x ]) ≡ true
+authority-snoc [] x _ plain = rw plain refl
+authority-snoc (byte ∷ rest) x kept plain =
+    let this : not (eqb byte 0x2f || eqb byte 0x3f || eqb byte 0x23) ≡ true = grind_qf (kept) in
+    let others : is_authority rest ≡ true = grind_qf (kept) in
+    rw (this, authority-snoc rest x others plain) refl
+
+pub rooted-end : (target : List ℕ) (end : ℕ) → length target ≤ end
+    → rooted (drop end target) ≡ Some ([ 0x2f ] ++ drop end target)
+rooted-end target end done = rw (drop_of_length-le target done) refl
+
+pub rooted-query : (target : List ℕ) (end x : ℕ) → get_elem? target end ≡ Some x → x ≡ 0x3f
+    → rooted (drop end target) ≡ Some ([ 0x2f ] ++ drop end target)
+rooted-query target end x found query = rw (drop_next target end found, query) refl
+
+pub rooted-slash : (target : List ℕ) (end x : ℕ) → get_elem? target end ≡ Some x → x ≡ 0x2f
+    → rooted (drop end target) ≡ Some (drop end target)
+rooted-slash target end x found slash = rw (drop_next target end found, slash) refl
+
+pub rooted-starts : (rest path : List ℕ) → rooted rest ≡ Some path → get_elem? path 0 ≡ Some 0x2f
+rooted-starts [] path found = grind_qf (found)
+rooted-starts (byte ∷ rest) path found = grind_qf (found)

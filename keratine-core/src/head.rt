@@ -12,7 +12,7 @@ use crate::wire::{find_break, is_clean};
 
 ghost { use Rattle.keratine.specs.Head as spec };
 ghost { use Rattle.keratine.specs.Wire as wire };
-ghost { from native.List use get_elem? };
+ghost { from native.List use get_elem?, take };
 
 /// A header field as it came: its name, and its value without the spaces around it.
 #[derive(Drop)]
@@ -55,6 +55,8 @@ const TRANSFER_ENCODING: &[u8] = b"transfer-encoding";
 const HOST: &[u8] = b"host";
 const CONNECTION: &[u8] = b"connection";
 const EXPECT: &[u8] = b"expect";
+const HTTP: &[u8] = b"http://";
+const HTTPS: &[u8] = b"https://";
 
 /// Parses a head: the request line, the header fields, and the empty line that ends them.
 #[total]
@@ -272,32 +274,50 @@ fn parse_request_line(line: &[u8]) -> Result<RequestLine, Refusal>
     Ok(RequestLine { method: method.to_vec(), target, is_http10 })
 }
 
-/// The path and query of a request target: an origin form as it is, and an absolute form without its scheme and host.
+/// The path and query of a request target: an origin form as it is, and an absolute form without its scheme and
+/// authority, with `/` for the path that it may leave out. A fragment there, which no request target has, is refused.
 #[total]
 fn origin_form(target: &[u8]) -> Option<Vec<u8>>
-    ensures { (path : List ℕ) → result ≡ Some path → get_elem? path 0 ≡ Some 0x2f }
+    ensures {
+        (path : List ℕ) → result ≡ Some path
+          → (get_elem? path 0 ≡ Some 0x2f) × ((target.now ≡ path) ⊎ spec.AbsoluteForm target.now path)
+    }
 {
     if target.len() > 0 && target[0] == b'/' {
         return Some(target.to_vec());
     }
-    let skip = if starts_with_name(target, b"http://") {
-        7
-    } else if starts_with_name(target, b"https://") {
-        8
+    let skip = if starts_with_name(target, HTTP) {
+        HTTP.len()
+    } else if starts_with_name(target, HTTPS) {
+        HTTPS.len()
     } else {
         return None;
     };
     if target.len() <= skip {
         return None;
     }
-    match find_byte(target, b'/', skip) {
-        Some(at) => Some(target[at..].to_vec()),
-        None => {
-            let mut root = Vec::new();
-            root.push(b'/');
-            Some(root)
-        }
+    let end = authority_end(target, skip);
+    let mut path: Vec<u8> = Vec::new();
+    if end == target.len() || target[end] == b'?' {
+        path.push(b'/');
+    } else if target[end] != b'/' {
+        return None;
     }
+    path.extend_from_slice(&target[end..]);
+    Some(path)
+}
+
+/// Where the authority that starts at `from` ends: at the first `/`, `?` or `#`, or at the end (RFC 3986, 3.2).
+#[total]
+fn authority_end(target: &[u8], from: usize) -> usize
+    requires { from ≤ length target.now }
+    ensures { (from ≤ result) × (result ≤ length target.now) × (spec.is_authority (wire.slice target.now from result) ≡ true) }
+{
+    let mut i = from;
+    while i < target.len() && target[i] != b'/' && target[i] != b'?' && target[i] != b'#' {
+        i += 1;
+    }
+    i
 }
 
 /// A header field line: a token, a colon, and a value without CR, LF or NUL, with the spaces around it dropped.
@@ -392,7 +412,9 @@ pub fn same_name(name: &[u8], lower: &[u8]) -> bool
 
 /// Whether `text` starts with `lower` in any case.
 #[total]
-fn starts_with_name(text: &[u8], lower: &[u8]) -> bool {
+fn starts_with_name(text: &[u8], lower: &[u8]) -> bool
+    ensures { result ≡ true → (length lower.now ≤ length text.now) × (spec.same_name (take (length lower.now) text.now) lower.now ≡ true) }
+{
     text.len() >= lower.len() && same_name(&text[..lower.len()], lower)
 }
 

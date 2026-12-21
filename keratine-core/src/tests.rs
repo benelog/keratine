@@ -277,6 +277,9 @@ fn exchange(port: u16, raw: &str) -> String {
 #[test]
 fn serves_over_the_network() {
     let mut app = hello_app();
+    // Any other path says what was read of the target.
+    app.get("/", |req: &Request| Ok(Response::text(format!("{} {}", req.path(), req.query_string()))));
+    app.get("/{any}", |req: &Request| Ok(Response::text(format!("{} {}", req.path(), req.query_string()))));
     app.config(ServerConfig { workers: 2, ..ServerConfig::default() });
     let server = app.start_at("127.0.0.1:0").unwrap();
     let port = server.port();
@@ -306,6 +309,17 @@ fn serves_over_the_network() {
     // Empty lines before a request are skipped, and an absolute-form target is read as its path.
     let blank = exchange(port, "\r\n\r\nGET http://x/hello/c HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     assert!(blank.starts_with("HTTP/1.1 200 OK\r\n") && blank.ends_with("Hello, c"), "{}", blank);
+
+    // An absolute form's authority ends at its query too, whose slash starts no path (#116).
+    for (target, seen) in [
+        ("http://a?x=/ping", "/ x=/ping"),
+        ("HTTPS://a:1?x", "/ x"),
+        ("http://a/b?x=/ping", "/b x=/ping"),
+        ("http://a", "/ "),
+    ] {
+        let answer = exchange(port, &format!("GET {} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", target));
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n") && answer.ends_with(&format!("\r\n\r\n{}", seen)), "{}: {}", target, answer);
+    }
 
     // Chunk extensions and trailer fields are read and dropped.
     let extended = exchange(port, "POST /todos HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6;a=b\r\n{\"titl\r\n9\r\ne\":\"cut\"}\r\n0\r\nX-Sum: 1\r\n\r\n");
@@ -342,6 +356,8 @@ fn serves_over_the_network() {
         "GET /hello/a HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n",
         "GET /hello/a HTTP/1.1\r\nHost: x\r\nAccept: */*\r\nhOST: x\r\n\r\n",
         "GET /hello/a HTTP/1.0\r\nHost: x\r\nHost: x\r\n\r\n",
+        // an absolute form with a fragment where its path would start, which no request target has
+        "GET http://a#/ping HTTP/1.1\r\nHost: a\r\n\r\n",
         // a target that is no path
         "GET hello HTTP/1.1\r\nHost: x\r\n\r\n",
     ] {

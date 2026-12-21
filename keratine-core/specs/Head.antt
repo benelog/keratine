@@ -3,7 +3,7 @@
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, None, Option, Some, List, [], cond, eqb, false, leb, length, not, true, ℕ, ⊤,
-    ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌++◌, ◌||◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌
+    ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌++◌, ◌||◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from Rattle.core.specs.Text.Char use to_ascii_lowercase
 from Rattle.keratine.specs.Percent use within
 from Rattle.keratine.specs.Wire use clean
@@ -100,3 +100,27 @@ LengthsAre (field ∷ rest) length = (same_name field.name content_length ≡ tr
 -- Every `Content-Length` field says the same length, which is `length`, and there is a length if there is such a field.
 abbrev pub OneLength : List head-Field → Option ℕ → Type 0
 OneLength fields length = LengthsAre fields length × (any_named fields content_length ≡ is_some length)
+
+-- ---- Targets
+
+abbrev pub http : List ℕ
+http = [ 0x68, 0x74, 0x74, 0x70, 0x3a, 0x2f, 0x2f ]
+
+abbrev pub https : List ℕ
+https = [ 0x68, 0x74, 0x74, 0x70, 0x73, 0x3a, 0x2f, 0x2f ]
+
+-- No `/`, `?` or `#`, the first of which ends an authority (RFC 3986, 3.2).
+abbrev pub is_authority : List ℕ → Bool
+is_authority [] = true
+is_authority (byte ∷ rest) = not (eqb byte 0x2f || eqb byte 0x3f || eqb byte 0x23) && is_authority rest
+
+-- The path and query that follow an authority, with the `/` that an empty path stands for; anything else is neither.
+abbrev pub rooted : List ℕ → Option (List ℕ)
+rooted [] = Some [ 0x2f ]
+rooted (byte ∷ rest) = cond (eqb byte 0x2f) (Some (byte ∷ rest)) (cond (eqb byte 0x3f) (Some (0x2f ∷ byte ∷ rest)) None)
+
+-- `http://` or `https://`, an authority, and then `path`, or what it was before `rooted`.
+abbrev pub AbsoluteForm : List ℕ → List ℕ → Type 0
+AbsoluteForm target path =
+    (scheme authority rest : List ℕ) × (target ≡ scheme ++ (authority ++ rest))
+      × ((same_name scheme http || same_name scheme https) ≡ true) × (is_authority authority ≡ true) × (rooted rest ≡ Some path)

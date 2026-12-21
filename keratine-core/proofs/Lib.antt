@@ -16,16 +16,17 @@ from Rattle.keratine.specs.Wire use ChunkLine, EndAt, Lines, SizeText, clean, he
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop, at_take, take_next
 from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
 from Rattle.keratine.crate.proofs.Head use
+    authority-snoc, rooted-end, rooted-query, rooted-slash, rooted-starts,
     all-snoc, any-at, any-snoc, blank-end, blank-next, decimal-end, decimal-step, lengths-snoc, lengths-unnamed, repeated-append, repeated-snoc,
     same_name-end, same_name-lengths, same_name-step, unfolded-end, unfolded-step
-from Rattle.keratine.specs.Head use LengthsAre, OneLength, any_named, is_some, repeated, transfer_encoding, content_length, decimal, decimal_from, same_name, starts_blank, unfolded
+from Rattle.keratine.specs.Head use LengthsAre, OneLength, any_named, http, https, is_authority, is_some, repeated, rooted, transfer_encoding, content_length, decimal, decimal_from, same_name, starts_blank, unfolded
 from Rattle.core.specs.Text.Char use to_ascii_lowercase
 from RattleGenerated.Prelude use [], ◌∷◌, ◌&&◌, ◌||◌, None, Some, eqb, false, leb, length, not, true, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌
 from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
 from Rattle.keratine.crate.proofs.Wire use
     blank-step, clear-append, clear-none, crlfs-next, head-of, hex-step, lines-add, lines-none, section-of, size-text,
-    chunk-line, length-slice, slice-crlf, slice-split, take-front, take-split, trailer-end, trailer-line
+    chunk-line, length-slice, slice-crlf, slice-next, slice-none, slice-split, take-front, take-split, trailer-end, trailer-line
 from native.List use
     drop, drop_of_length-le, get_elem?, length-take_of_le, take, take-append, take-append-drop, take_of_length-le
 from std.List use append-nil, append_assoc
@@ -492,21 +493,73 @@ head-decimal-returns known n found =
 
 -- ---- head: targets
 
+pub head-authority_end-loop-i-init {𝓁} : needs.head-authority_end-loop-i-init-goal {𝓁}
+head-authority_end-loop-i-init known =
+    (omega, known.requires, rw (slice-none known.args.target.now known.args.from known.requires) refl)
+
+pub head-authority_end-loop-i-preserved {𝓁} : needs.head-authority_end-loop-i-preserved-goal {𝓁}
+head-authority_end-loop-i-preserved known =
+    let target = known.args.target.now in
+    let from = known.args.from in
+    let i = known.loop-i.i in
+    let x = known.element-target.value in
+    let kept = known.loop-i.invariant in
+    let plain : (eqb x 0x2f || eqb x 0x3f || eqb x 0x23) ≡ false =
+        grind (known.if-target-ne47.is, known.if-target-ne63.is, known.if-target-ne35.is) in
+    rw known.i.is
+      ( omega only (kept.0)
+      , omega only (known.if-i-len.is, known.len.ensures.value)
+      , rw (slice-next target from i x kept.0 known.element-target.is) (authority-snoc (slice target from i) x kept.2 plain)
+      )
+
+-- What `origin_form` gives of an absolute form is what `rooted` makes of what follows the authority.
 pub head-origin_form-returns {𝓁} : needs.head-origin_form-returns-goal {𝓁}
-head-origin_form-returns known path found =
-    elim known.match-find_byte.branch [
-      | inl way ↦
-          let target = known.args.target.now in
-          let at = way.in-Some.field-0 in
-          let spot = known.find_byte.ensures.value at way.in-Some.is in
-          let copy : way.to_vec-in-Some.result ≡ way.index.result.now =
-              equal_clones way.index.result.now way.to_vec-in-Some.result way.to_vec-in-Some.ensures.value in
-          let same : way.to_vec-in-Some.result ≡ path = grind_qf (found, way.value-is) in
-          rw (← same, copy, way.index.ensures.value) (at_drop target at ∙ spot.2)
-      | inr way ↦
-          let same : way.borrow-push.new ≡ path = grind_qf (found, way.value-is) in
-          rw (← same, way.push.ensures.value, way.new-root.ensures.value) refl
-    ]
+head-origin_form-returns known path found_path =
+    let target = known.args.target.now in
+    let skip = known.if-starts_with_name.skip in
+    let end = known.authority_end-end.result in
+    let ended = known.authority_end-end.ensures.value in
+    let out = known.borrow-extend_from_slice.new in
+    let rest : known.index.result.now ≡ drop end target = known.index.ensures.value in
+    let grown : out ≡ known.after-if-end-len.path ++ drop end target =
+        equal_appends known.extend_from_slice.ensures.value ∙ ap (λ more. known.after-if-end-len.path ++ more) rest in
+    let made : rooted (drop end target) ≡ Some out =
+        elim known.after-if-end-len.branch [
+          | inl way ↦
+              let slash : known.after-if-end-len.path ≡ [ 0x2f ] =
+                  way.path-is ∙ way.push.ensures.value ∙ ap (λ front. front ++ [ 0x2f ]) known.new-path.ensures.value in
+              let whole : out ≡ [ 0x2f ] ++ drop end target = grown ∙ ap (λ front. front ++ drop end target) slash in
+              elim way.after-if-end-len-2.branch [
+                | inl done ↦
+                    rooted-end target end (omega only (done.if-end-len.is, known.len-3.ensures.value)) ∙ ap Some (sym whole)
+                | inr query ↦
+                    rooted-query target end query.element-target.value query.element-target.is query.if-target-eq63.is
+                      ∙ ap Some (sym whole)
+              ]
+          | inr way ↦
+              let empty : known.after-if-end-len.path ≡ [] = way.path-is ∙ known.new-path.ensures.value in
+              let whole : out ≡ drop end target = grown ∙ ap (λ front. front ++ drop end target) empty in
+              rooted-slash target end way.element-target.value way.element-target.is way.if-target-ne47.is ∙ ap Some (sym whole)
+        ] in
+    let scheme : (same_name (take skip target) http || same_name (take skip target) https) ≡ true =
+        elim known.if-starts_with_name.branch [
+          | inl way ↦
+              let named : same_name (take 7 target) http ≡ true = (known.starts_with_name.ensures.value way.if-starts_with_name.is).1 in
+              let size : skip ≡ 7 = way.skip-is ∙ way.len-skip.ensures.value in
+              rw (size, named) refl
+          | inr way ↦
+              let named : same_name (take 8 target) https ≡ true =
+                  (way.starts_with_name-else-starts_with_name.ensures.value way.if-starts_with_name-else-starts_with_name.is).1 in
+              let size : skip ≡ 8 = way.skip-is ∙ way.len-skip-then-starts_with_name.ensures.value in
+              rw (size, named) grind_qf
+        ] in
+    let parts : target ≡ take skip target ++ (slice target skip end ++ drop end target) =
+        sym (take-append-drop end target)
+          ∙ ap (λ front. front ++ drop end target) (take-split target skip end ended.0)
+          ∙ append_assoc (take skip target) (slice target skip end) (drop end target) in
+    ( rooted-starts (drop end target) path (made ∙ found_path)
+    , inr (take skip target, slice target skip end, drop end target, parts, scheme, ended.2, made ∙ found_path)
+    )
 
 -- ---- head: lists of fields
 
