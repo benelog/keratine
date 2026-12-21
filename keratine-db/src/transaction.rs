@@ -72,7 +72,7 @@ impl TransactionOptions {
     /// `BEGIN` with the options in standard SQL's words, as observers are shown it: the driver may spell it another
     /// way, or in two statements.
     pub fn begin_sql(&self) -> String {
-        let mut sql = "BEGIN".to_string();
+        let mut sql = String::from("BEGIN");
         if let Some(isolation) = self.isolation {
             sql.push_str(" ISOLATION LEVEL ");
             sql.push_str(isolation.sql());

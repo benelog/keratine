@@ -9,11 +9,11 @@ pub struct JsonError {
 
 impl JsonError {
     pub fn new(message: &str) -> JsonError {
-        JsonError { message: message.to_string(), offset: None }
+        JsonError { message: String::from(message), offset: None }
     }
 
     pub(crate) fn at(message: &str, offset: usize) -> JsonError {
-        JsonError { message: message.to_string(), offset: Some(offset) }
+        JsonError { message: String::from(message), offset: Some(offset) }
     }
 
     pub fn message(&self) -> &str {

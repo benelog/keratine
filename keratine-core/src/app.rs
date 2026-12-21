@@ -160,7 +160,7 @@ impl App {
 
     fn full_path(&self, path: &str) -> String {
         if self.prefix.is_empty() {
-            return path.to_string();
+            return String::from(path);
         }
         if path == "/" {
             return self.prefix.clone();
@@ -346,7 +346,7 @@ impl App {
             return page(request, error);
         }
         // A 5xx's message is for the log, and may hold details that the client shouldn't see.
-        let shown = if status.is_server_error() { status.reason().to_string() } else { error.message().to_string() };
+        let shown = if status.is_server_error() { String::from(status.reason()) } else { String::from(error.message()) };
         let response = if request.accepts_json() {
             Response::json_value(&Json::object().with("status", status.code() as i64).with("error", shown))
         } else {

@@ -25,13 +25,13 @@ impl Request {
         };
         let path = match percent::percent_decode(raw_path, false) {
             Some(path) => path,
-            None => raw_path.to_string(),
+            None => String::from(raw_path),
         };
         Request {
             method,
-            raw_path: raw_path.to_string(),
+            raw_path: String::from(raw_path),
             path,
-            query: query.to_string(),
+            query: String::from(query),
             headers: Headers::new(),
             body: Vec::new(),
             path_params: Vec::new(),
@@ -247,7 +247,7 @@ impl Request {
                 let part = part.trim();
                 if let Some(at) = part.find('=') {
                     if &part[..at] == name {
-                        return Some(part[at + 1..].to_string());
+                        return Some(String::from(&part[at + 1..]));
                     }
                 }
             }

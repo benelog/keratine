@@ -178,11 +178,11 @@ impl DbUrl {
                 continue;
             }
             match pair.split_once('=') {
-                Some((key, value)) => options.push((key.to_string(), percent_decode(value)?)),
-                None => options.push((pair.to_string(), String::new())),
+                Some((key, value)) => options.push((String::from(key), percent_decode(value)?)),
+                None => options.push((String::from(pair), String::new())),
             }
         }
-        Ok(DbUrl { scheme: scheme.to_string(), user, password, host: host.to_string(), port, database, options })
+        Ok(DbUrl { scheme: String::from(scheme), user, password, host: String::from(host), port, database, options })
     }
 
     /// The value of the option `key`, the last if it is given more than once.

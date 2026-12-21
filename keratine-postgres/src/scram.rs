@@ -45,8 +45,8 @@ impl Scram {
     /// An exchange for `user`; PostgreSQL takes the user from the startup message and leaves this one empty.
     pub(crate) fn new(user: &str, password: &str, client_nonce: &str) -> Scram {
         Scram {
-            password: password.to_string(),
-            client_nonce: client_nonce.to_string(),
+            password: String::from(password),
+            client_nonce: String::from(client_nonce),
             client_first_bare: format!("n={},r={}", sasl_name(user), client_nonce),
             server_signature: None,
         }

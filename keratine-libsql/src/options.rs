@@ -35,7 +35,7 @@ fn client_config() -> ClientConfig {
         connect_timeout: Duration::from_secs(5),
         head_timeout: Duration::from_secs(20),
         body_timeout: Duration::from_secs(20),
-        user_agent: "keratine-libsql".to_string(),
+        user_agent: String::from("keratine-libsql"),
         // Turso closes a connection that has rested for between four and five seconds (measured in December 2026).
         // A kept connection is used again only well inside that, so that one taken from the pool is not one that the
         // server is closing: a write that meets a closed connection fails, since it can't be sent twice.
@@ -112,7 +112,7 @@ impl LibsqlOptions {
         if self.base.starts_with("http://") && !is_loopback(&self.host) {
             return Err(DbError::usage("a libSQL token goes only over https://, or over http:// to this machine"));
         }
-        self.token = Some(token.to_string());
+        self.token = Some(String::from(token));
         Ok(self)
     }
 

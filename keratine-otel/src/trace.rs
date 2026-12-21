@@ -58,7 +58,7 @@ impl OtelConfig {
         let metrics = endpoint.sibling("metrics");
         let logs = endpoint.sibling("logs");
         OtelConfig {
-            service_name: service_name.to_string(),
+            service_name: String::from(service_name),
             endpoint,
             metrics,
             metrics_interval: Duration::from_secs(5),
@@ -158,7 +158,7 @@ impl Otel {
     pub fn config_from_env(default_service: &str) -> Result<Option<OtelConfig>, String> {
         let read = |name: &str| -> Option<String> {
             match std::env::var(name) {
-                Ok(value) if !value.trim().is_empty() => Some(value.trim().to_string()),
+                Ok(value) if !value.trim().is_empty() => Some(String::from(value.trim())),
                 _ => None,
             }
         };
@@ -171,7 +171,7 @@ impl Otel {
             (None, Some(url)) => Endpoint::base(url)?,
             (None, None) => return Ok(None),
         };
-        let service = read("OTEL_SERVICE_NAME").unwrap_or_else(|| default_service.to_string());
+        let service = read("OTEL_SERVICE_NAME").unwrap_or_else(|| String::from(default_service));
         let mut config = OtelConfig::new(&service, endpoint);
         config.metrics = match (read("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"), &base) {
             (Some(url), _) => Some(Endpoint::exact(&url)?),
@@ -240,13 +240,13 @@ impl Otel {
 
     /// The attributes of `http.server.request.duration`.
     fn request_attributes(method: &str, route: Option<&str>, status: Status) -> Vec<(String, Value)> {
-        let mut attributes = vec![("http.request.method".to_string(), Value::from(method)), ("url.scheme".to_string(), Value::from("http"))];
+        let mut attributes = vec![(String::from("http.request.method"), Value::from(method)), (String::from("url.scheme"), Value::from("http"))];
         if let Some(route) = route {
-            attributes.push(("http.route".to_string(), Value::from(route)));
+            attributes.push((String::from("http.route"), Value::from(route)));
         }
-        attributes.push(("http.response.status_code".to_string(), Value::from(status.code())));
+        attributes.push((String::from("http.response.status_code"), Value::from(status.code())));
         if status.is_server_error() {
-            attributes.push(("error.type".to_string(), Value::from(status.code().to_string())));
+            attributes.push((String::from("error.type"), Value::from(status.code().to_string())));
         }
         attributes
     }
@@ -273,15 +273,15 @@ fn host_and_port(host: &str) -> (String, Option<i64>) {
     if let Some(inner) = host.strip_prefix('[') {
         if let Some((address, after)) = inner.split_once(']') {
             let port = after.strip_prefix(':').and_then(|port: &str| port.parse::<u16>().ok());
-            return (address.to_string(), port.map(|port: u16| port as i64));
+            return (String::from(address), port.map(|port: u16| port as i64));
         }
     }
     match host.rsplit_once(':') {
         Some((address, port)) => match port.parse::<u16>() {
-            Ok(port) => (address.to_string(), Some(port as i64)),
-            Err(_) => (host.to_string(), None),
+            Ok(port) => (String::from(address), Some(port as i64)),
+            Err(_) => (String::from(host), None),
         },
-        None => (host.to_string(), None),
+        None => (String::from(host), None),
     }
 }
 
@@ -318,7 +318,7 @@ impl RequestObserver for Otel {
         let method = request.method().as_str();
         let name = match outcome.route {
             Some(route) => format!("{} {}", method, route),
-            None => method.to_string(),
+            None => String::from(method),
         };
         let end = current.start.saturating_add(nanos(outcome.elapsed));
         let mut span = Span::new(current.context, current.parent, &name, SpanKind::Server, current.start, end);
@@ -350,8 +350,8 @@ impl RequestObserver for Otel {
             let code = status.code().to_string();
             span.set("error.type", code.as_str());
             let message = match outcome.error {
-                Some(error) => error.message().to_string(),
-                None => status.reason().to_string(),
+                Some(error) => String::from(error.message()),
+                None => String::from(status.reason()),
             };
             span.fail("HttpError", &message);
         }
@@ -418,22 +418,22 @@ impl StatementObserver for Otel {
             (Some(operation), None) => operation.clone(),
             _ => target.system.clone(),
         };
-        let mut measured = vec![("db.system.name".to_string(), Value::from(target.system.as_str()))];
+        let mut measured = vec![(String::from("db.system.name"), Value::from(target.system.as_str()))];
         if let Some(namespace) = &target.namespace {
-            measured.push(("db.namespace".to_string(), Value::from(namespace.as_str())));
+            measured.push((String::from("db.namespace"), Value::from(namespace.as_str())));
         }
         if let Some(operation) = &operation {
-            measured.push(("db.operation.name".to_string(), Value::from(operation.as_str())));
+            measured.push((String::from("db.operation.name"), Value::from(operation.as_str())));
         }
         if let Some(table) = &table {
-            measured.push(("db.collection.name".to_string(), Value::from(table.as_str())));
+            measured.push((String::from("db.collection.name"), Value::from(table.as_str())));
         }
         if let Some(error) = event.error {
             let kind = match error.code() {
                 Some(code) => code.to_string(),
                 None => format!("{:?}", error.kind()),
             };
-            measured.push(("error.type".to_string(), Value::from(kind)));
+            measured.push((String::from("error.type"), Value::from(kind)));
         }
         self.measure(false, measured, event.elapsed);
         let mut span = Span::new(context, parent, &name, SpanKind::Client, start, end);
@@ -488,7 +488,7 @@ const SPAN_FIELD: &str = "span_id";
 /// get every record.
 impl Appender for Otel {
     fn name(&self) -> String {
-        "OpenTelemetry".to_string()
+        String::from("OpenTelemetry")
     }
 
     /// Only queues the record, so it never blocks on the network and never fails; the exporter says on standard
@@ -533,8 +533,8 @@ impl Appender for Otel {
 impl Context for Otel {
     fn add_fields(&self, fields: &mut Vec<(String, String)>) {
         if let Some(current) = CURRENT.with(|slot: &Cell<Option<Current>>| slot.get()) {
-            fields.push((TRACE_FIELD.to_string(), current.context.trace_id.to_hex()));
-            fields.push((SPAN_FIELD.to_string(), current.context.span_id.to_hex()));
+            fields.push((String::from(TRACE_FIELD), current.context.trace_id.to_hex()));
+            fields.push((String::from(SPAN_FIELD), current.context.span_id.to_hex()));
         }
     }
 }

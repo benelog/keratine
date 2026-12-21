@@ -260,7 +260,7 @@ impl Async {
             slot: Slot::new(Box::new(appender)),
         });
         let worker = shared.clone();
-        let writer = match thread::Builder::new().name("kera-log".to_string()).spawn(move || run(worker)) {
+        let writer = match thread::Builder::new().name(String::from("kera-log")).spawn(move || run(worker)) {
             Ok(writer) => Some(writer),
             Err(error) => {
                 report(&format!(

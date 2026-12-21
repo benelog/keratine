@@ -59,12 +59,12 @@ fn bad_option(key: &str, what: &str) -> DbError {
 impl PostgresOptions {
     pub fn new(host: &str, port: u16, user: &str, password: &str) -> PostgresOptions {
         PostgresOptions {
-            host: host.to_string(),
+            host: String::from(host),
             port,
-            user: user.to_string(),
-            password: password.to_string(),
+            user: String::from(user),
+            password: String::from(password),
             database: None,
-            application_name: "keratine".to_string(),
+            application_name: String::from("keratine"),
             connect_timeout: Duration::from_secs(10),
             read_timeout: None,
             ssl_mode: SslMode::Disable,
@@ -135,12 +135,12 @@ impl PostgresOptions {
 
     /// The database to connect to; the user's name by default.
     pub fn database(mut self, name: &str) -> PostgresOptions {
-        self.database = Some(name.to_string());
+        self.database = Some(String::from(name));
         self
     }
 
     pub fn application_name(mut self, name: &str) -> PostgresOptions {
-        self.application_name = name.to_string();
+        self.application_name = String::from(name);
         self
     }
 
@@ -163,7 +163,7 @@ impl PostgresOptions {
 
     /// A PEM file of the certificates that the server's chain has to lead to. Without one, the system's bundle is used.
     pub fn ssl_root_cert(mut self, path: &str) -> PostgresOptions {
-        self.ssl_root_cert = Some(path.to_string());
+        self.ssl_root_cert = Some(String::from(path));
         self
     }
 
@@ -205,7 +205,7 @@ impl Connect for PostgresOptions {
 
     fn target(&self) -> DbTarget {
         DbTarget {
-            system: "postgresql".to_string(),
+            system: String::from("postgresql"),
             namespace: Some(self.database.clone().unwrap_or_else(|| self.user.clone())),
             host: Some(self.host.clone()),
             port: Some(self.port),

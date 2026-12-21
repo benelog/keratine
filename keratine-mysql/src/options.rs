@@ -50,10 +50,10 @@ impl std::fmt::Debug for MySqlOptions {
 impl MySqlOptions {
     pub fn new(host: &str, port: u16, user: &str, password: &str) -> MySqlOptions {
         MySqlOptions {
-            host: host.to_string(),
+            host: String::from(host),
             port,
-            user: user.to_string(),
-            password: password.to_string(),
+            user: String::from(user),
+            password: String::from(password),
             database: None,
             connect_timeout: Duration::from_secs(10),
             read_timeout: None,
@@ -142,7 +142,7 @@ impl MySqlOptions {
     }
 
     pub fn database(mut self, name: &str) -> MySqlOptions {
-        self.database = Some(name.to_string());
+        self.database = Some(String::from(name));
         self
     }
 
@@ -159,7 +159,7 @@ impl MySqlOptions {
 
     /// The server's RSA public key, in PEM, for `caching_sha2_password`'s full authentication without TLS.
     pub fn server_public_key(mut self, pem: &str) -> MySqlOptions {
-        self.server_public_key = Some(pem.to_string());
+        self.server_public_key = Some(String::from(pem));
         self
     }
 
@@ -179,7 +179,7 @@ impl MySqlOptions {
     /// A PEM file of the certificates that the server's chain has to lead to, such as the `ca.pem` that MySQL makes
     /// for itself. Without one, the system's bundle (`kera_tls::SYSTEM_BUNDLE`) is used.
     pub fn tls_ca_file(mut self, path: &str) -> MySqlOptions {
-        self.tls_ca = Some(path.to_string());
+        self.tls_ca = Some(String::from(path));
         self
     }
 
@@ -227,7 +227,7 @@ impl Connect for MySqlOptions {
     }
 
     fn target(&self) -> DbTarget {
-        DbTarget { system: "mysql".to_string(), namespace: self.database.clone(), host: Some(self.host.clone()), port: Some(self.port) }
+        DbTarget { system: String::from("mysql"), namespace: self.database.clone(), host: Some(self.host.clone()), port: Some(self.port) }
     }
 }
 
@@ -274,7 +274,7 @@ impl Driver for MySqlDriver {
     fn connector(&self, url: &str) -> Result<Box<dyn Connect>, DbError> {
         let url = match url.strip_prefix("mariadb://") {
             Some(rest) => format!("mysql://{}", rest),
-            None => url.to_string(),
+            None => String::from(url),
         };
         Ok(Box::new(MySqlOptions::from_url(&url)?))
     }

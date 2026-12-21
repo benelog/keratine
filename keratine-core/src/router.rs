@@ -27,10 +27,10 @@ impl PathPattern {
                 assert!(i + 1 == segments.len(), "'*' ends a path pattern: {}", pattern);
                 parts.push(Part::Rest);
             } else if segment.starts_with('{') && segment.ends_with('}') && segment.len() > 2 {
-                parts.push(Part::Param(segment[1..segment.len() - 1].to_string()));
+                parts.push(Part::Param(String::from(&segment[1..segment.len() - 1])));
             } else {
                 assert!(!segment.contains('{') && !segment.contains('}'), "a parameter fills a whole segment: {}", pattern);
-                parts.push(Part::Literal(segment.to_string()));
+                parts.push(Part::Literal(String::from(*segment)));
             }
         }
         PathPattern { parts }
@@ -46,7 +46,7 @@ impl PathPattern {
                         return None;
                     }
                     let rest = segments[i..].join("/");
-                    params.push(("*".to_string(), percent::percent_decode(&rest, false)?));
+                    params.push((String::from("*"), percent::percent_decode(&rest, false)?));
                     return Some(params);
                 }
                 Part::Literal(text) => {
@@ -112,7 +112,7 @@ pub(crate) struct Router {
 
 impl Router {
     pub(crate) fn add(&mut self, method: Method, pattern: &str, handler: Handler) {
-        let text = pattern.to_string();
+        let text = String::from(pattern);
         let pattern = PathPattern::parse(pattern);
         let rank = pattern.rank();
         self.routes.push(Route { method, text, pattern, rank, handler });

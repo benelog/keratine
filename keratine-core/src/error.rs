@@ -14,7 +14,7 @@ pub struct HttpError {
 
 impl HttpError {
     pub fn new(status: Status, message: &str) -> HttpError {
-        HttpError { status, message: message.to_string() }
+        HttpError { status, message: String::from(message) }
     }
 
     pub fn bad_request(message: &str) -> HttpError {

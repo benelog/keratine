@@ -17,7 +17,7 @@ pub struct DbTarget {
 impl DbTarget {
     /// A target that says only what kind of database it is.
     pub fn new(system: &str) -> DbTarget {
-        DbTarget { system: system.to_string(), namespace: None, host: None, port: None }
+        DbTarget { system: String::from(system), namespace: None, host: None, port: None }
     }
 }
 

@@ -45,7 +45,7 @@ impl Json {
                         return true;
                     }
                 }
-                fields.push((key.to_string(), value));
+                fields.push((String::from(key), value));
                 true
             }
             _ => false,
@@ -146,7 +146,7 @@ impl Json {
 
     pub fn str_field(&self, key: &str) -> Result<String, JsonError> {
         match self.field(key)?.as_str() {
-            Some(value) => Ok(value.to_string()),
+            Some(value) => Ok(String::from(value)),
             None => Err(JsonError::new(&format!("field '{}' is not a string", key))),
         }
     }
@@ -305,7 +305,7 @@ impl From<f64> for Json {
 
 impl From<&str> for Json {
     fn from(value: &str) -> Json {
-        Json::Str(value.to_string())
+        Json::Str(String::from(value))
     }
 }
 

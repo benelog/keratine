@@ -9,7 +9,7 @@ fn words(sql: &str) -> Vec<String> {
         .replace('(', " ( ")
         .replace(')', " ) ")
         .split(|c: char| c.is_whitespace() || c == ',')
-        .map(|word: &str| word.trim_matches(|c: char| c == '`' || c == '"' || c == '[' || c == ']').to_string())
+        .map(|word: &str| String::from(word.trim_matches(|c: char| c == '`' || c == '"' || c == '[' || c == ']')))
         .filter(|word: &String| !word.is_empty())
         .collect()
 }

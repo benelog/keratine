@@ -157,9 +157,9 @@ pub struct Cookie {
 impl Cookie {
     pub fn new(name: &str, value: &str) -> Cookie {
         Cookie {
-            name: name.to_string(),
-            value: value.to_string(),
-            path: Some("/".to_string()),
+            name: String::from(name),
+            value: String::from(value),
+            path: Some(String::from("/")),
             domain: None,
             max_age: None,
             http_only: true,
@@ -169,12 +169,12 @@ impl Cookie {
     }
 
     pub fn path(mut self, path: &str) -> Cookie {
-        self.path = Some(path.to_string());
+        self.path = Some(String::from(path));
         self
     }
 
     pub fn domain(mut self, domain: &str) -> Cookie {
-        self.domain = Some(domain.to_string());
+        self.domain = Some(String::from(domain));
         self
     }
 

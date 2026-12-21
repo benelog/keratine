@@ -129,7 +129,7 @@ impl Pattern {
 
     /// `%msg%n`, what Keratine printed before it had a logger.
     pub fn message_only() -> Pattern {
-        Pattern { parts: vec![Part::Field { word: Word::Message, width: Width::default() }, Part::Literal("\n".to_string())] }
+        Pattern { parts: vec![Part::Field { word: Word::Message, width: Width::default() }, Part::Literal(String::from("\n"))] }
     }
 
     /// `%d %-5level [%thread] %logger - %msg%n`, a file's default.
@@ -271,12 +271,12 @@ fn abbreviate(name: &str, length: usize) -> String {
     let segments: Vec<&str> = name.split('.').collect();
     let last = segments.len() - 1;
     if length == 0 {
-        return segments[last].to_string();
+        return String::from(segments[last]);
     }
     if name.chars().count() <= length {
-        return name.to_string();
+        return String::from(name);
     }
-    let mut shown: Vec<String> = segments.iter().map(|segment| segment.to_string()).collect();
+    let mut shown: Vec<String> = segments.iter().map(|segment| String::from(*segment)).collect();
     let mut total = name.chars().count();
     for i in 0..last {
         if total <= length {

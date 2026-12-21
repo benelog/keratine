@@ -367,12 +367,12 @@ pub struct Listen {
 impl Listen {
     /// Cleartext at `address`, such as `0.0.0.0:8080`; port 0 picks a free one, which `Server::addresses` tells.
     pub fn plain(address: &str) -> Listen {
-        Listen { address: address.to_string(), secure: None }
+        Listen { address: String::from(address), secure: None }
     }
 
     /// Under `secure` at `address`, such as `keratine_tls::Tls` at `0.0.0.0:8443`.
     pub fn tls<S: Secure + 'static>(address: &str, secure: S) -> Listen {
-        Listen { address: address.to_string(), secure: Some(Box::new(secure)) }
+        Listen { address: String::from(address), secure: Some(Box::new(secure)) }
     }
 }
 
@@ -831,7 +831,7 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
     }
     // Named, so that a log's `%thread` tells the poller from the workers.
     let poller = server.shared.clone();
-    let mut spawned = thread::Builder::new().name("keratine-poller".to_string()).spawn(move || poll_loop(&poller, listeners));
+    let mut spawned = thread::Builder::new().name(String::from("keratine-poller")).spawn(move || poll_loop(&poller, listeners));
     for i in 0..count {
         match spawned {
             Ok(thread) => server.threads.push(thread),

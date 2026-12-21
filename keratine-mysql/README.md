@@ -16,6 +16,7 @@ Then it checks transactions: a nested one that fails, and one marked to roll bac
 By the session's counters, 50 statements and a transaction through a pool of one take no COM_PING and no COM_SET_OPTION, and one `Com_begin` and one `Com_commit`; it also times 2,000 statements with the pool's check at every use and after a rest only.
 These passed against MySQL 8.4 and MariaDB 11 on 20 December 2026 (#27), and again that day with one statement of the nested transactions written with `:name`s (#31).
 Every check of the live check passed again against MySQL 8.4.11 and MariaDB 11.8.10 on 20 December 2026, after the pool's default size came to follow the processors (#66).
+Every check passed again against MySQL 8.4.11 and MariaDB 11.8.10 on 21 December 2026, after the driver came to copy its text with `String::from` in place of `to_string()` (#83).
 
 It sets two connections against each other and checks that the one that loses gets `ErrorKind::Concurrency`: a deadlock (1213), whose victim passes when it runs again, and a lock wait of one second that runs out (1205).
 A row changed since it was read at `REPEATABLE READ` is let through by MySQL 8.4 and refused by MariaDB 11.8 with 1020, and the check takes either.

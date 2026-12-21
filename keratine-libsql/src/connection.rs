@@ -109,7 +109,7 @@ impl LibsqlConnection {
         let https = base.get(..8).map(|start| start.eq_ignore_ascii_case("https://")).unwrap_or(false);
         let http = base.get(..7).map(|start| start.eq_ignore_ascii_case("http://")).unwrap_or(false);
         if https || (http && self.options.base.starts_with("http://")) {
-            Ok(base.to_string())
+            Ok(String::from(base))
         } else {
             Err(DbError::connection(&format!("the libSQL server named a base URL that this driver won't follow: {}", shorten(named))))
         }
@@ -180,7 +180,7 @@ impl LibsqlConnection {
         if response.status() != 200 {
             return Err(DbError::connection(&format!("the libSQL server answered {} {}: {}", response.status(), response.reason(), shorten(text))));
         }
-        Ok(text.to_string())
+        Ok(String::from(text))
     }
 
     /// Sends one request and returns the server's result for it.

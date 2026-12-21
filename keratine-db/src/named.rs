@@ -66,7 +66,7 @@ impl NamedParams {
                 return;
             }
         }
-        self.entries.push((name.to_string(), param));
+        self.entries.push((String::from(name), param));
     }
 
     pub fn get(&self, name: &str) -> Option<&Param> {

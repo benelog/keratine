@@ -46,6 +46,15 @@ So every method that reads request input returns a `Result`: `path_param`, `para
 The only `assert!`s are in route registration, which runs at startup, where failing fast is right.
 A full disk is not input, but `eprintln!` panics when standard error can't be written, so a server's own messages go through `writeln!(std::io::stderr(), …)` with the error ignored (#74, "Stopping on a signal, within a deadline (#56)" in `decisions/stopping.md`).
 
+## Text is copied with `String::from` (#83)
+
+Rattle's `ToString` is the blanket impl over `Display`, with no special case for `str` as Rust's std has, so `to_string()` on a `&str` runs the formatter: `Formatter::pad`, `write_str` and a buffer that grows as it is written.
+`String::from(text)` allocates the length once and copies, so every crate copies a `&str` with it, and `to_string()` is kept for numbers and other `Display` types, whose text the formatter has to make.
+On `GET /health` with six fields that a browser sends, the change took 25 calls of `Formatter::pad` and about 25 growths of a buffer from each request, most of them in `Headers::add` and `Headers::set`, which copy each field's name and value ("Text copied with `String::from` in place of `to_string` (#83)" in `load.md`).
+Where the receiver is a `&&str`, as in a closure over `slice.iter()`, the call is `String::from(*text)`, since `String` has no `From<&&str>` and `to_string()` had dereferenced it on its own.
+`to_owned()`, which a `&str` has through the library's `StrExt`, copies the same way; `String::from` was taken because it names the type it makes, as `kera-log`'s `Queued::of` already did (#70), and a wrong receiver is then a compile error, not another type.
+A `Cow<str>` from `String::from_utf8_lossy` and a `&String` still go through the formatter when `to_string()` is called on them; they are other `Display` types, left for a change of their own.
+
 ## Standalone `kera-*` crates
 
 SHA, RSA, JSON and, later, TLS are general, and a program that isn't a web app should be able to take them alone.

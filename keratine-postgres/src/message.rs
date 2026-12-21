@@ -236,11 +236,11 @@ impl Writer {
 /// A float as PostgreSQL's float8 input reads it, with its infinities and NaN spelled as PostgreSQL spells them.
 pub(crate) fn float_text(value: f64) -> String {
     if value.is_nan() {
-        "NaN".to_string()
+        String::from("NaN")
     } else if value == f64::INFINITY {
-        "Infinity".to_string()
+        String::from("Infinity")
     } else if value == f64::NEG_INFINITY {
-        "-Infinity".to_string()
+        String::from("-Infinity")
     } else {
         format!("{:?}", value)
     }

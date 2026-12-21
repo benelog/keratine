@@ -57,15 +57,15 @@ impl RollingFile {
     /// `%d %-5level [%thread] %logger - %msg%n`.
     pub fn new(path: &str) -> RollingFile {
         let (directory, file_name) = match path.rfind('/') {
-            Some(slash) => (path[..slash].to_string(), &path[slash + 1..]),
+            Some(slash) => (String::from(&path[..slash]), &path[slash + 1..]),
             None => (String::new(), path),
         };
         let (stem, extension) = match file_name.rfind('.') {
-            Some(dot) if dot > 0 => (file_name[..dot].to_string(), file_name[dot..].to_string()),
-            _ => (file_name.to_string(), String::new()),
+            Some(dot) if dot > 0 => (String::from(&file_name[..dot]), String::from(&file_name[dot..])),
+            _ => (String::from(file_name), String::new()),
         };
         RollingFile {
-            path: path.to_string(),
+            path: String::from(path),
             directory,
             stem,
             extension,
@@ -157,12 +157,12 @@ impl RollingFile {
         if !is_day || index.is_empty() || !index.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
-        Some(Archive { name: name.to_string(), day: day.to_string(), index: index.parse().ok()? })
+        Some(Archive { name: String::from(name), day: String::from(day), index: index.parse().ok()? })
     }
 
     fn archive_path(&self, name: &str) -> String {
         if self.directory.is_empty() {
-            name.to_string()
+            String::from(name)
         } else {
             format!("{}/{}", self.directory, name)
         }
@@ -304,7 +304,7 @@ impl RollingFile {
     fn write_locked(&self, lines: &[(String, u64)]) -> Result<(), String> {
         let mut state = match self.state.lock() {
             Ok(state) => state,
-            Err(_) => return Err("its lock is poisoned".to_string()),
+            Err(_) => return Err(String::from("its lock is poisoned")),
         };
         let written = self.write(&mut state, lines);
         if written.is_err() {

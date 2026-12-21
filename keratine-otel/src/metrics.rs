@@ -76,7 +76,7 @@ impl MetricState {
         let mut pending = Vec::new();
         for pool in &self.pools {
             let state = pool.state();
-            let name = ("db.client.connection.pool.name".to_string(), Value::from(pool_name(pool.target())));
+            let name = (String::from("db.client.connection.pool.name"), Value::from(pool_name(pool.target())));
             let point = |attributes: Vec<(String, Value)>, value: usize| NumberPoint {
                 attributes,
                 start_unix_nano: self.start,
@@ -84,7 +84,7 @@ impl MetricState {
                 value: Number::Int(value.min(i64::MAX as usize) as i64),
             };
             for (label, value) in [("used", state.used), ("idle", state.idle)] {
-                counts.push(point(vec![name.clone(), ("db.client.connection.state".to_string(), Value::from(label))], value));
+                counts.push(point(vec![name.clone(), (String::from("db.client.connection.state"), Value::from(label))], value));
             }
             maxima.push(point(vec![name.clone()], state.max));
             pending.push(point(vec![name], state.waiting));

@@ -128,7 +128,7 @@ pub(crate) fn number_placeholders(sql: &str) -> (String, usize) {
     // Only ASCII went in or out at a boundary of the input's characters, so the bytes are still UTF-8.
     match String::from_utf8(out) {
         Ok(text) => (text, count),
-        Err(_) => (sql.to_string(), 0),
+        Err(_) => (String::from(sql), 0),
     }
 }
 
@@ -151,7 +151,7 @@ pub(crate) fn returning_column(name: &str) -> String {
     let plain = !bytes.is_empty()
         && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
         && bytes.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_');
-    if plain { name.to_string() } else { format!("\"{}\"", name.replace('"', "\"\"")) }
+    if plain { String::from(name) } else { format!("\"{}\"", name.replace('"', "\"\"")) }
 }
 
 /// An INSERT with `RETURNING key` after it, without the `;` and spaces that may end it.

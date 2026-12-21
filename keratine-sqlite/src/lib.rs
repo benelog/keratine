@@ -51,9 +51,9 @@ impl SqliteOptions {
     /// A database file, created if it is missing, in WAL mode with foreign keys enforced.
     pub fn file(path: &str) -> SqliteOptions {
         SqliteOptions {
-            path: path.to_string(),
+            path: String::from(path),
             busy_timeout: Duration::from_secs(5),
-            setup: vec!["PRAGMA journal_mode = WAL".to_string(), "PRAGMA foreign_keys = ON".to_string()],
+            setup: vec![String::from("PRAGMA journal_mode = WAL"), String::from("PRAGMA foreign_keys = ON")],
             statement_cache: 64,
             turn: Some(Arc::new(WriteTurn::default())),
         }
@@ -62,9 +62,9 @@ impl SqliteOptions {
     /// A private in-memory database. Each connection has its own, so a pool over it has one connection.
     pub fn memory() -> SqliteOptions {
         SqliteOptions {
-            path: ":memory:".to_string(),
+            path: String::from(":memory:"),
             busy_timeout: Duration::from_secs(5),
-            setup: vec!["PRAGMA foreign_keys = ON".to_string()],
+            setup: vec![String::from("PRAGMA foreign_keys = ON")],
             statement_cache: 64,
             turn: None,
         }
@@ -87,7 +87,7 @@ impl SqliteOptions {
 
     /// A statement, such as a PRAGMA, that runs on each new connection.
     pub fn setup(mut self, sql: &str) -> SqliteOptions {
-        self.setup.push(sql.to_string());
+        self.setup.push(String::from(sql));
         self
     }
 
@@ -95,7 +95,7 @@ impl SqliteOptions {
         let mut code: i32 = 0;
         let handle = ffi::ksq_open(self.path.as_bytes(), &mut code);
         if code != SQLITE_OK || handle == 0 {
-            let message = if handle == 0 { "out of memory".to_string() } else { error_message(handle) };
+            let message = if handle == 0 { String::from("out of memory") } else { error_message(handle) };
             if handle != 0 {
                 ffi::ksq_close(handle);
             }
@@ -143,7 +143,7 @@ impl SqliteOptions {
         }
         // SQLite decodes the escapes of a URI name, its path and its query, itself, so one goes as it was written.
         let uri = path.get(..5).map_or(false, |start| start.eq_ignore_ascii_case("file:"));
-        let mut name = if uri { path.to_string() } else { percent_decode(path)? };
+        let mut name = if uri { String::from(path) } else { percent_decode(path)? };
         let mut statement_cache = None;
         let mut separator = '?';
         for pair in query.split('&') {
@@ -483,7 +483,7 @@ impl SqliteConnection {
             return;
         }
         ffi::ksq_reset(statement.handle);
-        self.statements.keep(key.unwrap_or_else(|| sql.to_string()), statement);
+        self.statements.keep(key.unwrap_or_else(|| String::from(sql)), statement);
     }
 
     fn bind(&self, statement: &Statement, params: &[Value]) -> Result<(), DbError> {

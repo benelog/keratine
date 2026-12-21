@@ -727,6 +727,39 @@ Before, the waits were few and long, 0.3 to 1.3 ms each: a worker descheduled wh
 With a queue for each thread, `log_with` took 1.6 to 1.9 µs a request in every traced run, against 2.7 to 12.0 µs before, and one `Async` over both appenders took it to about 1.1 µs; over the shared queue, one `Async` changed nothing beyond the noise, as #58 found.
 `notes/decisions/logging.md` ("A queue for each thread that logs (#82)") has the design, and why one `Async` over both is left for a change of its own.
 
+## Text copied with `String::from` in place of `to_string` (#83)
+
+Measured on 21 December 2026 from 10:53 to 10:58 on the same 8-core machine, with other sessions' builds and load runs throughout: the load average was between 58 and 160 in every run, so every time below is from a very busy machine.
+Two programs, each `example-todo` built by `bazel build --config=release //example-todo:todo`: at `fce8196` (before), and with every `to_string()` on a `&str` in `keratine-core`, `kera-log`, `kera-json`, `keratine-db`, the drivers and `keratine-otel` made a `String::from` (after).
+The client was `keratine-core/bench:load` built the same way, with `/health 5 50 10` and six fields that a browser sends (`User-Agent`, `Accept`, `Accept-Language`, `Cookie`, `Referer` and `Cache-Control`) added with `-H`, since each field of a request is copied into its `Headers` with two such calls.
+The server ran on processors 0 to 3 (16 workers) and the client on 4 and 5, each run with a new server with its defaults and its request log on a `tmpfs`, the two programs taking turns, the order turned round each round; every request got a 200.
+
+Rattle's tracer, with a zone on each function of `keratine::headers` and a `count` probe on every copy of `Formatter::pad` and of `alloc::vec::buffer::resize_or_abort`, which a growing buffer calls, 3 seconds a protocol, four runs of each in turn from 10:53 to 10:55 with the load average at 69 to 150:
+
+| Traced, `GET /health` with six fields | Before | After |
+|---|---|---|
+| `Formatter::pad` calls a request | 47.02 to 47.09 | 21.50 to 21.90 |
+| `resize_or_abort` calls a request | 93.07 to 93.66 | 67.20 to 69.32 |
+| `Headers::set`, three a request, a call | 2.00, 0.39, 0.24 and 0.35 µs | 0.20, 0.10, 0.11 and 0.16 µs |
+| `Headers::add` a call | 1.74, 0.32, 0.24 and 0.24 µs | 0.27, 0.06, 0.07 and 0.07 µs |
+| The server's processor time a request | 32.5, 25.6, 27.6 and 26.8 µs | 27.8, 24.6, 25.5 and 24.5 µs |
+
+The counts don't depend on the machine's load: the same program gave the same count a request in every run, to within the mix of HTTP/1.1 and HTTP/2, so 25 calls of the formatter and about 25 growths of a buffer are gone from each request.
+At O3 the machine code of `Headers::add` had three calls of `Formatter::pad` before and has two of the allocator after, with the copy inlined, which made it 1,074 bytes from 479.
+The times of a call fell to between a fifth and a half, but its runs spread as far, and the remaining 21.5 calls of `pad` a request come from `format!` and other `Display` types, which this change didn't touch.
+
+Untraced, 5 seconds a protocol, six rounds of the two from 10:55 to 10:58 with the load average at 58 to 160:
+
+| `GET /health` with six fields | Before | After |
+|---|---|---|
+| HTTP/1.1, mean of 6 | 37,641/s | 32,210/s |
+| HTTP/1.1, range | 15,062 to 77,995/s | 22,558 to 45,311/s |
+| HTTP/2 x10, mean of 6 | 28,344/s | 29,660/s |
+| HTTP/2 x10, range | 14,940 to 44,782/s | 13,795 to 42,578/s |
+| The server's processor time a request | 22.2 to 27.0 µs; mean 24.6 µs | 22.8 to 25.1 µs; mean 23.9 µs |
+
+On a machine this busy the rates spread by a factor of five between runs of one program, and the processor time a request by a fifth, so the 0.7 µs between the means is inside the noise; what this run shows is the formatter's calls gone, not a rate.
+
 ## Workers past the core count, and shards (#59)
 
 Measured on 20 December 2026 on the same 8-core machine, shared with other sessions' builds, with `example-todo` built by `bazel build //example-todo:todo` (a dev build, not O3): before, at `8c36a96`, with one `epoll` set and one table for every worker, and after, with the shards of "Shards of workers, and how many (#59)" in `decisions/server.md`; nothing else differed.

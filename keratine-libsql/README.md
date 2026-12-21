@@ -20,6 +20,7 @@ bazel run //example-todo:todo -- --db http://127.0.0.1:8099 --port 8090
 ```
 
 It passed against `sqld` 0.24.33 (ebdb7b6d, 2026-12-16), from `ghcr.io/tursodatabase/libsql-server:latest`, on 20 December 2026, over plain HTTP, with no token and again with one, which a server without authentication ignores; the same URL with a token and a host other than this machine was refused before connecting.
+It passed again against the same `sqld` 0.24.33 on 21 December 2026, over plain HTTP with no token, after the driver came to copy its text with `String::from` in place of `to_string()` (#83).
 `execute_many` took 2,500 rows in 3.4 to 4.6 s on its own, since each step commits by itself, and in 76 to 88 ms in a transaction; 200 statements one at a time took 0.85 to 1.0 s.
 The example served its API on the same server that day: a todo added, changed, listed by `done`, deleted, and the page rendered.
 

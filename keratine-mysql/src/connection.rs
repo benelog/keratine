@@ -124,7 +124,7 @@ impl Statements {
             }
         }
         self.clock += 1;
-        self.by_sql.insert(sql.to_string(), Kept { prepared, used: self.clock });
+        self.by_sql.insert(String::from(sql), Kept { prepared, used: self.clock });
         evicted
     }
 
@@ -160,7 +160,7 @@ fn parse_handshake(payload: &[u8]) -> Result<Handshake, DbError> {
     }
     let plugin = match plugin {
         Some(name) => String::from_utf8_lossy(&name).to_string(),
-        None => auth::NATIVE.to_string(),
+        None => String::from(auth::NATIVE),
     };
     Ok(Handshake { capabilities, scramble, plugin, server_version: String::from_utf8_lossy(&server_version).to_string() })
 }
@@ -728,7 +728,7 @@ fn binary_time(cell: &[u8]) -> Result<String, DbError> {
         return Err(broken("a MySQL time has a bad length"));
     }
     if cell.is_empty() {
-        return Ok("00:00:00".to_string());
+        return Ok(String::from("00:00:00"));
     }
     let is_negative = cell[0] == 1;
     let hours = little_endian(&cell[1..5]) * 24 + cell[5] as u64;

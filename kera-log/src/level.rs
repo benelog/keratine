@@ -115,7 +115,7 @@ impl Levels {
                 return;
             }
         }
-        self.named.push((name.to_string(), level));
+        self.named.push((String::from(name), level));
     }
 
     pub fn root(&self) -> Level {

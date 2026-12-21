@@ -80,7 +80,7 @@ impl From<f64> for Value {
 
 impl From<&str> for Value {
     fn from(value: &str) -> Value {
-        Value::Text(value.to_string())
+        Value::Text(String::from(value))
     }
 }
 

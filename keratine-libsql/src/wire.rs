@@ -48,7 +48,7 @@ pub fn close() -> Json {
 /// The body of a pipeline request. Without a baton it opens a stream; with one it goes on in that stream.
 pub fn pipeline(baton: Option<&str>, requests: Vec<Json>) -> Json {
     let baton = match baton {
-        Some(baton) => Json::Str(baton.to_string()),
+        Some(baton) => Json::Str(String::from(baton)),
         None => Json::Null,
     };
     Json::object().with("baton", baton).with("requests", Json::Array(requests))
@@ -107,8 +107,8 @@ pub fn reply(text: &str) -> Result<Reply, DbError> {
         Some(results) => results.clone(),
         None => return Err(malformed("it has no results")),
     };
-    let baton = json.get("baton").and_then(|baton| baton.as_str()).map(|baton| baton.to_string());
-    let base_url = json.get("base_url").and_then(|url| url.as_str()).map(|url| url.to_string());
+    let baton = json.get("baton").and_then(|baton| baton.as_str()).map(|baton| String::from(baton));
+    let base_url = json.get("base_url").and_then(|url| url.as_str()).map(|url| String::from(url));
     Ok(Reply { baton, base_url, results })
 }
 
@@ -181,7 +181,7 @@ fn statement_result(result: &Json) -> Result<Outcome, DbError> {
     let mut columns = Vec::new();
     if let Some(cols) = result.get("cols").and_then(|cols| cols.as_array()) {
         for col in cols {
-            columns.push(col.get("name").and_then(|name| name.as_str()).unwrap_or("").to_string());
+            columns.push(String::from(col.get("name").and_then(|name| name.as_str()).unwrap_or("")));
         }
     }
     let mut rows = Vec::new();
@@ -260,7 +260,7 @@ fn value(cell: &Json) -> Result<Value, DbError> {
             _ => Err(malformed("a float value is not a number")),
         },
         "text" => match held.and_then(|text| text.as_str()) {
-            Some(text) => Ok(Value::Text(text.to_string())),
+            Some(text) => Ok(Value::Text(String::from(text))),
             None => Err(malformed("a text value is not a string")),
         },
         "blob" => match cell.get("base64").and_then(|text| text.as_str()).map(kera_rsa::decode_base64) {

@@ -39,12 +39,12 @@ impl Headers {
     /// Replaces every field of `name` with this one.
     pub fn set(&mut self, name: &str, value: &str) {
         self.remove(name);
-        self.fields.push((name.to_string(), value.to_string()));
+        self.fields.push((String::from(name), String::from(value)));
     }
 
     /// Adds a field, keeping any others of the same name, as `Set-Cookie` needs.
     pub fn add(&mut self, name: &str, value: &str) {
-        self.fields.push((name.to_string(), value.to_string()));
+        self.fields.push((String::from(name), String::from(value)));
     }
 
     pub fn remove(&mut self, name: &str) {

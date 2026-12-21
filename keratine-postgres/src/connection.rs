@@ -72,7 +72,7 @@ impl Statements {
         self.named += 1;
         self.clock += 1;
         let name = format!("keratine_{}", self.named);
-        self.by_sql.insert(sql.to_string(), Kept { name: name.clone(), used: self.clock });
+        self.by_sql.insert(String::from(sql), Kept { name: name.clone(), used: self.clock });
         (name, evicted)
     }
 
@@ -182,7 +182,7 @@ pub(crate) fn server_error(body: &[u8]) -> DbError {
         _ => ErrorKind::Statement,
     };
     if message.is_empty() {
-        message = "the PostgreSQL server reported an error".to_string();
+        message = String::from("the PostgreSQL server reported an error");
     }
     if !detail.is_empty() {
         message = format!("{}; {}", message, detail);
@@ -565,7 +565,7 @@ impl PostgresConnection {
         }
         self.statements.forget(text);
         if state == FEATURE_NOT_SUPPORTED {
-            self.to_close.push(name.to_string());
+            self.to_close.push(String::from(name));
         }
         self.status == b'I'
     }
@@ -743,7 +743,7 @@ impl PostgresConnection {
     fn settle_failed(&mut self, text: &str, name: &str, is_new: bool) {
         if is_new && !name.is_empty() {
             self.statements.forget(text);
-            self.to_close.push(name.to_string());
+            self.to_close.push(String::from(name));
         }
     }
 

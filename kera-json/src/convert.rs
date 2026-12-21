@@ -91,7 +91,7 @@ impl FromJson for f64 {
 impl FromJson for String {
     fn from_json(json: &Json) -> Result<String, JsonError> {
         match json.as_str() {
-            Some(text) => Ok(text.to_string()),
+            Some(text) => Ok(String::from(text)),
             None => Err(JsonError::new("expected a string")),
         }
     }

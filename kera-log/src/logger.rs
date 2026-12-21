@@ -125,7 +125,7 @@ impl Logger {
     /// The logger called `name`, such as `todo.repository`, with the same appenders. Names are absolute, so a name
     /// given to a named logger does not add to its own.
     pub fn named(&self, name: &str) -> Logger {
-        Logger { name: name.to_string(), threshold: self.core.levels.of(name), core: self.core.clone() }
+        Logger { name: String::from(name), threshold: self.core.levels.of(name), core: self.core.clone() }
     }
 
     /// The logger's name; the root's is `""`.

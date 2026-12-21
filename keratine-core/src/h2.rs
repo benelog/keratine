@@ -727,7 +727,7 @@ fn request_of(head: RequestHead, body: Vec<u8>, peer: &str, is_secure: bool) -> 
     if !cookies.is_empty() {
         request.headers_mut().add("cookie", &cookies.join("; "));
     }
-    request.set_remote_addr(peer.to_string());
+    request.set_remote_addr(String::from(peer));
     request.set_secure(is_secure);
     Ok(request)
 }

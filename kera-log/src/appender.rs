@@ -62,7 +62,7 @@ impl Default for Console {
 
 impl Appender for Console {
     fn name(&self) -> String {
-        "console".to_string()
+        String::from("console")
     }
 
     fn append(&self, record: &Record<'_>) -> Result<(), String> {
