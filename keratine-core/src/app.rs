@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -86,6 +87,29 @@ impl Logs {
             server: logger.named("keratine.server"),
         }
     }
+}
+
+/// `text` for one line of a log: what would end the line or drive a terminal, percent-encoded (#102). A path is logged
+/// decoded, so `%0A` in it would otherwise start a line of the client's own choosing, and `%1B` send an escape
+/// sequence. With `keeps_lines`, as for an error's message, whose cause may take several lines, LF and TAB stay.
+fn for_log(text: &str, keeps_lines: bool) -> Cow<'_, str> {
+    // C0's and C1's controls and DEL, and Unicode's own line and paragraph separators.
+    let is_escaped = |c: char| (c.is_control() && !(keeps_lines && (c == '\n' || c == '\t'))) || c == '\u{2028}' || c == '\u{2029}';
+    if !text.chars().any(is_escaped) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        if !is_escaped(c) {
+            out.push(c);
+            continue;
+        }
+        let mut bytes = [0u8; 4];
+        for byte in c.encode_utf8(&mut bytes).bytes() {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    Cow::Owned(out)
 }
 
 impl App {
@@ -214,7 +238,8 @@ impl App {
         self
     }
 
-    /// Logs each request's method, path, status and time, at `INFO` to `keratine.requests`.
+    /// Logs each request's method, path, status and time, at `INFO` to `keratine.requests`. The path is decoded, but
+    /// for its control characters, which stay percent-encoded, so that a request is one line.
     pub fn log_requests(&mut self) -> &mut App {
         self.log_requests = true;
         self
@@ -263,7 +288,7 @@ impl App {
         // Before the observers end the request, so a logger's context still sees it, as OpenTelemetry's trace id.
         if self.log_requests {
             let micros = elapsed.as_micros();
-            info!(self.logs.requests, "{} {} {} {}.{:03}ms", request.method(), request.path(), response.status().code(), micros / 1000, micros % 1000);
+            info!(self.logs.requests, "{} {} {} {}.{:03}ms", request.method(), for_log(request.path(), false), response.status().code(), micros / 1000, micros % 1000);
         }
         if !self.observers.is_empty() {
             let outcome = Outcome { response: &response, route, error: error.as_ref(), elapsed };
@@ -338,8 +363,10 @@ impl App {
     fn error_response(&self, request: &Request, error: &HttpError) -> Response {
         let status = error.status();
         if status.is_server_error() && self.logs.app.enabled(Level::Error) {
-            // The error's type and message go with the record, as an appender such as OpenTelemetry's sends them.
-            let message = format!("keratine: {} {} failed with {}: {}", request.method(), request.path(), status.code(), error.message());
+            // The error's type and message go with the record, as an appender such as OpenTelemetry's sends them; there
+            // the message is a value of its own, which starts no line, so it goes as it is.
+            let path = for_log(request.path(), false);
+            let message = format!("keratine: {} {} failed with {}: {}", request.method(), path, status.code(), for_log(error.message(), true));
             self.logs.app.log_with(Level::Error, &message, &[("exception.type", "HttpError"), ("exception.message", error.message())]);
         }
         if let Some(page) = &self.error_page {

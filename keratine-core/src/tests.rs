@@ -1061,6 +1061,32 @@ fn keratine_logs_through_the_application_logger() {
 }
 
 #[test]
+fn a_request_cannot_add_a_line_or_an_escape_to_the_log() {
+    use kera_log::Logger;
+    let memory = Captured::new("%-5level %logger %msg");
+    let mut app = App::new();
+    app.get("/x/{name}", |_: &Request| Err(HttpError::internal("no disk\n  caused by: \u{1b}[2Jfull")));
+    app.logger(Logger::builder().appender(memory.clone()).build());
+    app.log_requests();
+    // A 404, whose path starts a line of its own and colours a terminal once it is decoded (#102).
+    assert_eq!(get(&app, "/x%0Aforged%1B[31m").status(), Status::NOT_FOUND);
+    // The same through a route that fails, with DEL, C1's NEL and U+2028 as well, and with the bytes as they are.
+    assert_eq!(get(&app, "/x/a%0D%0Aforged%1B[31m%7F%C2%85%E2%80%A8\u{1b}").status(), Status::INTERNAL_SERVER_ERROR);
+    let lines = memory.lines();
+    assert_eq!(lines.len(), 3, "{:?}", lines);
+    assert!(lines[0].starts_with("INFO  keratine.requests GET /x%0Aforged%1B[31m 404 "), "{:?}", lines[0]);
+    // The message is the handler's own text, whose lines stay, as a cause's do, but not its escape.
+    assert_eq!(
+        lines[1],
+        "ERROR keratine.app keratine: GET /x/a%0D%0Aforged%1B[31m%7F%C2%85%E2%80%A8%1B failed with 500: no disk\n  caused by: %1B[2Jfull"
+    );
+    assert!(lines[2].starts_with("INFO  keratine.requests GET /x/a%0D%0Aforged%1B[31m%7F%C2%85%E2%80%A8%1B 500 "), "{:?}", lines[2]);
+    // Any other text is as it was, decoded.
+    get(&app, "/caf%C3%A9%20%25");
+    assert!(memory.lines()[3].starts_with("INFO  keratine.requests GET /caf\u{e9} % 404 "), "{:?}", memory.lines()[3]);
+}
+
+#[test]
 fn levels_quiet_keratine_by_name() {
     use kera_log::Logger;
     let memory = Captured::new("%level %logger - %msg");

@@ -44,6 +44,13 @@ Keratine and its applications wrote with `eprintln!`: no level, no logger name, 
   If Linux refuses one of them, the threads already started are stopped and `start` returns the error, where `thread::spawn` would have panicked.
 - **No appender keeps records in memory.**
   One would grow without bound in a server, so the crates' tests each define their own, and only `Console`, `RollingFile` and `Async`, whose queue is bounded, are public.
+- **What a request sends can't add a line to the log (#102).**
+  `keratine-core` logs a request's path decoded, so `/x%0Aforged%1B[31m` used to start a line of the client's own choosing and to colour a terminal, for any path, since a 404 is logged too.
+  `app.rs`'s `for_log` percent-encodes the path's control characters (C0's, DEL and C1's) and U+2028 and U+2029, in the request line and in a 5xx's, and leaves the rest decoded, so a path in any script stays readable.
+  Logging the path as it came on the wire was rejected: the parser lets a raw ESC through in a target, so it would need the same escaping, and it would turn every path that isn't ASCII into `%` codes.
+  A path that has `%250A` prints as one that has `%0A` does, which is the cost of a decoded path, and starts no line either way.
+  Escaping in `kera-log`'s patterns was rejected too, since a message with newlines is legitimate there, as a cause over several lines is.
+  For the same reason the message of a 5xx keeps its LF and TAB, and loses its other control characters; it is the application's text, so an application that puts a request's text into an `HttpError` decides what of it goes there.
 - **Context fields are a trait.**
   A `Context` adds key-values to every record, which `%X{key}` prints; `keratine-otel`'s `Otel` is one, adding the trace and span ids that it keeps in a thread-local (#20).
 - **A call can add attributes to its own record.**

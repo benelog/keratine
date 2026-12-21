@@ -309,7 +309,7 @@ server.join();                            // waits for it; server.stop() ends it
 - A 503 for `max_buffered_bytes` or `max_queued_requests` is refused before any filter or handler runs, and observers hear of it as `Refused`, as of a 413; over HTTP/1.1 the connection closes after it.
 - The parser refuses what two HTTP implementations could read two ways: `Content-Length` with `Transfer-Encoding`, conflicting lengths, whitespace before a header's colon, folded lines, and HTTP/1.1 without `Host`. Those get a 400 before any filter runs.
 - `start` and `serve` log what the server chose at `INFO` to `keratine.server`, as `keratine: 32 workers in 8 shards` (`keratine: 8 workers in 1 shard` under `docker run --cpus 1`), so the workers that the defaults gave show in every program's log, and then the bytes of request bodies that it holds at most, as `keratine: request bodies held to 67108864 bytes (64 MiB) at once` under `docker run --memory 256m`.
-- `app.log_requests()` logs each request's method, path, status and time at `INFO` to `keratine.requests`, and `app.logger(logger)` says where Keratine's own messages go; see [observability-and-pages.md](observability-and-pages.md).
+- `app.log_requests()` logs each request's method, decoded path, status and time at `INFO` to `keratine.requests`, with the path's control characters percent-encoded so that a request is one line, and `app.logger(logger)` says where Keratine's own messages go; see [observability-and-pages.md](observability-and-pages.md).
 
 ## Stopping
 
