@@ -16,6 +16,9 @@ What each contract says, in the words of `specs/`:
   The search starts where the last one stopped, which the ghost invariant `Clear` makes sound, so a head that arrives a byte at a time is still searched in linear time.
 - **A body takes exactly its bytes.**
   `Inbox::take` returns exactly `count` bytes from the front, or nothing.
+- **What the contracts call the inbox is the bytes not taken yet.**
+  Its model is `drop start bytes`: since #117 the bytes that have been taken stay in the buffer, before `start`, until moving the rest over them pays, and the ghost invariant `fits` keeps `start` within it.
+  No contract that a caller sees changed with that, which is why `server.rs` and `keratine-client` didn't.
 - **A chunked body is the chunks' data.**
   Each `Data` step took a size line, the data and a CR LF, and nothing else, and the body grew by exactly that data (`ChunkLine`).
   The size line has one to fifteen hexadecimal digits whose value is the data's length, then nothing or an extension after `;`, and no CR, LF or NUL but its CR LF.
@@ -46,6 +49,13 @@ What these claims assume:
   Nor does it claim anything of `Connection` or `Expect`, which only decide whether to keep the connection open or to send `100 Continue`.
 - The strings turn into Rust `String`s in `server.rs`, which refuses a name, a value or a target that isn't UTF-8.
 - Rattle's own trust base applies: its prover, AnTT, the backend and the library's contracts, as `rattle/docs/THREAT_MODEL.md` describes.
+
+**Taking a small piece moves nothing (#117).**
+`take_chunk`, `take_head` and `take` dropped what they took with `split_off`, which copies all that follows, up to the 64 KiB of a turn's reads, once for each chunk or request that a client sent in one go.
+Now a piece of less than half of the inbox is copied out itself and `start` moves past it; the rest moves to the front once it is no more than what has been taken, and before new bytes are added, when it is only what the last bytes left unfinished.
+So the copies are bounded by the bytes that came, which is an argument here and not a contract, since the contracts say what the functions give and not what they cost; `small_chunks_and_requests_are_taken_without_moving_the_rest` takes 175,000 chunks and 30,000 heads out of one inbox within 2 seconds, where the old code took 8.
+A piece of half the inbox or more still goes with the buffer that it came in, so a large body reaches its handler with no copy, as before, and a buffer whose bytes have mostly been taken is let go, so a connection doesn't keep a large chunk's memory.
+A `VecDeque`, whose front is dropped for nothing, was rejected: its bytes aren't one slice, which every parser here reads.
 
 Rejected: proving the request parser equal to a twin of the whole grammar, as `zlib` does for DEFLATE.
 The claims above are the ones that stop smuggling and injection, and each is short enough to read in one place; a twin of RFC 9112 would be longer than the parser, and a reader would have to trust it instead.

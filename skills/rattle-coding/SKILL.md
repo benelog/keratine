@@ -430,6 +430,12 @@ These came from proving rustls-webpki, rustls-pki-types and untrusted as the dia
   Planted in `no_space`, `decimal`, `fields_allowed` and `content_length` of `kera-h2`'s `request.rt`, each was refused at `loop-…-preserved`, not at `returns`, since the invariant carries the clause.
 - **`tt` is built in, and importing it is an error:** ``module `RattleGenerated.Prelude` has no `tt` that can be named from here``.
 - **`omega only ()` doesn't parse** (``expected an expression, found `)` ``); state the fact first, as `let positive : 0 < 128 = omega in`.
+- **A struct's model can hide where its data starts, and its callers' contracts stay.**
+  `Inbox`'s model went from `bytes` to `drop start bytes` (#117) with no public clause changed: a private `fn unread(&self) -> &[u8]` that ensures `result.now ≡ self.now` gives the loops a slice to index, so their invariants speak of `now.bytes.now`, and `drop-append_of_le`, `drop-drop` and `take-append-drop` of `native.List` closed what was left.
+  A second written invariant makes the answers of `invariant_of-self` name every field: ``the field `fits` of `wire-Inbox-invariant-Inbox-as-written …` is missing``.
+- **An answer is for one goal, and two `ensures` clauses are two goals.**
+  `head-origin_form-returns-goal` wasn't there once `origin_form` had the clauses `starts` and `read` (#116): ``module `Rattle.keratine.crate.needs` has no `head-origin_form-returns-goal` that can be named from here``.
+  Two clauses whose proofs share most of their steps are shorter as one clause that is a `×`.
 - **`way.zzz` lists an arm's facts,** as `known.zzz` lists a goal's, in `elim known.after-if-x.branch [ inl way ↦ way.zzz | … ]`.
 - **A planted bug under a handwritten answer breaks the answer first.**
   Removing `decode`'s padding check made the build stop at ``record `needs.huffman-decode-known-25` has no field `if-pending-power` ``, a name in the answer, not at the clause; with the answer deleted, the build refused the `returns` goal, the Huffman clause itself.

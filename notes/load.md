@@ -1238,3 +1238,20 @@ So a compressed stylesheet went from about 40% of the plain rate to the plain ra
 
 `perf record -F 999 --call-graph lbr` of each server for 4 seconds of compressed load found 49.9% of the samples before in functions of `kera_gzip::`, and none after.
 Those shares come from the samples' addresses looked up in `nm -n -S` of each executable, not from `perf report`'s names: both executables, and one that another session had profiled, carry the same GNU build ID (`faf2c063…`), and `perf report` named a sample at `keratine_gzip::filter`'s address in the after build as `kera_gzip::deflate_into`, and gave `kera_gzip` 0.45% of the after profile and 37.7% of the before one.
+
+## Chunks of one byte (#117)
+
+Measured on 22 December 2026 on the same 8-core machine, with `keratine-core/stop:serve` as `bazel build` makes it, without optimization, at `c62c346` (before) and with this change (after); a server of 2 workers was started for each run.
+The machine was busy, with three other sessions building and a load average of 30 to 38, so the processor time is what to compare, the sum of `/proc/PID/task/*/schedstat` over the request, and it still spreads by a third.
+A Python client sent one `POST` with a chunked body, which the server reads whole before it answers 405, or `GET`s one after another without waiting, each answered 404; the builds took turns, three rounds.
+
+| On the wire | Before | After |
+|---|---|---|
+| 2 MiB in chunks of 1 byte, 349,525 of them | 0.48, 0.52, 0.60 s | 0.019, 0.014, 0.015 s |
+| 4 MiB in chunks of 1 byte | 0.80, 1.10, 1.12 s | 0.038, 0.038, 0.029 s |
+| 2 MiB in chunks of 4 KiB | 5, 5, 5 ms | 6, 5, 3 ms |
+| 2 MiB of requests of 31 bytes sent ahead | 0.73, 0.84, 0.78 s | 0.64, 0.70, 0.57 s |
+
+Both grow with the bytes, since the inbox holds at most the 64 KiB of a turn's reads when small chunks fill it; what is gone is the copy of what follows, up to 64 KiB for each chunk, about 35 times the rest of the work.
+A MiB of such chunks from one connection now costs about 8 ms of a processor, where it cost 250.
+In one inbox that holds a MiB of them at once, as a caller of `keratine::wire` could have, 175,000 chunks took 8 seconds before.

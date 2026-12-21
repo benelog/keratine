@@ -376,6 +376,38 @@ fn a_header_value_cannot_add_a_header() {
 }
 
 #[test]
+fn small_chunks_and_requests_are_taken_without_moving_the_rest() {
+    use crate::wire::{Chunk, Inbox};
+    // One MiB on the wire in chunks of one byte, all in the inbox at once: moving what follows for each of the 175,000
+    // copied some 90 GB, and took 8 seconds (#117).
+    let count = 1024 * 1024 / 6;
+    let mut inbox = Inbox::new();
+    inbox.extend(&b"1\r\nx\r\n".repeat(count));
+    inbox.extend(b"0\r\n\r\nGET");
+    let started = Instant::now();
+    let mut body = Vec::new();
+    while inbox.take_chunk(&mut body, count) == Chunk::Data {}
+    assert_eq!((body.len(), inbox.len()), (count, 3));
+    // The same of requests that a client sent ahead, with the bytes that come between two of them.
+    inbox.take(3).unwrap();
+    let head = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    inbox.extend(&head.repeat(30_000));
+    inbox.extend(b"POST");
+    let mut heads = 0;
+    while let Some(taken) = inbox.take_head() {
+        assert_eq!(taken.as_slice(), &head[..]);
+        heads += 1;
+        if heads == 7 {
+            inbox.extend(b" /");
+        }
+    }
+    assert_eq!(heads, 30_000);
+    assert_eq!(inbox.take(6).unwrap().as_slice(), b"POST /");
+    assert_eq!(inbox.len(), 0);
+    assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+}
+
+#[test]
 fn a_slow_client_cannot_keep_a_worker() {
     let mut app = hello_app();
     let quick = Duration::from_millis(300);

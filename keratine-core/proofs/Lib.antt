@@ -28,7 +28,7 @@ from Rattle.keratine.crate.proofs.Wire use
     blank-step, clear-append, clear-none, crlfs-next, head-of, hex-step, lines-add, lines-none, section-of, size-text,
     chunk-line, length-slice, slice-crlf, slice-next, slice-none, slice-split, take-front, take-split, trailer-end, trailer-line
 from native.List use
-    drop, drop_of_length-le, get_elem?, length-take_of_le, take, take-append, take-append-drop, take_of_length-le
+    drop, drop-append_of_le, drop-drop, drop_of_length-le, get_elem?, length-append, length-take_of_le, take, take-append, take-append-drop, take_of_length-le
 from std.List use append-nil, append_assoc
 
 pub ruleset default_tactic = (auto, append-nil, append_assoc, after-prepend, decode-escape, hex_value-small)
@@ -160,74 +160,98 @@ percent-round_trip-returns known =
 
 -- ---- wire: Inbox
 
-pub wire-impl-Inbox-split_front-returns {𝓁} : needs.wire-impl-Inbox-split_front-returns-goal {𝓁}
-wire-impl-Inbox-split_front-returns known =
+pub wire-impl-Inbox-split_front-returns-then-count-len {𝓁} : needs.wire-impl-Inbox-split_front-returns-then-count-len-goal {𝓁}
+wire-impl-Inbox-split_front-returns-then-count-len known =
     let bytes = known.fields_of-self.bytes in
     let count = known.args.count in
-    let front : known.replace.result ≡ take count bytes =
-        known.replace.ensures.value ∙ known.split_off-rest.ensures.front in
+    let whole : known.args.self.old ≡ bytes = known.fields_of-self.is ∙ ap (λ n. drop n bytes) known.if-start-eq0.is in
+    let front : known.replace.result ≡ take count bytes = known.replace.ensures.value ∙ known.split_off-rest.ensures.front in
     let rest : known.args.self.new ≡ drop count bytes =
-        known.end-self ∙ known.replace.ensures.unnamed-2 ∙ known.split_off-rest.ensures.rest in
-    ( known.fields_of-self.is ∙ sym (take-append-drop count bytes) ∙ rw (front, rest) refl
-    , rw front (length-take_of_le count bytes (rw (← known.fields_of-self.is) known.requires))
+        known.end-self ∙ ap (λ n. drop n known.borrow-replace.new) known.if-start-eq0.is
+          ∙ known.replace.ensures.unnamed-2 ∙ known.split_off-rest.ensures.rest in
+    ( whole ∙ sym (take-append-drop count bytes) ∙ rw (front, rest) refl
+    , rw front (length-take_of_le count bytes (rw (← whole) known.requires))
     )
 
 pub wire-impl-Inbox-drop_front-returns {𝓁} : needs.wire-impl-Inbox-drop_front-returns-goal {𝓁}
 wire-impl-Inbox-drop_front-returns known =
-    let taken = known.split_front.ensures.value in
-    let front : take known.args.count known.args.self.old ≡ known.split_front.result =
-        ap (take known.args.count) taken.0 ∙ take-front known.split_front.result known.args.self.new known.args.count taken.1 in
-    taken.0 ∙ ap (λ f. f ++ known.args.self.new) (sym front)
+    let bytes = known.fields_of-self.bytes in
+    let start = known.fields_of-self.start in
+    let count = known.args.count in
+    let moved : known.args.self.new ≡ drop (start + count) bytes =
+        elim known.if-start-len.branch [
+          | inl way ↦
+              known.end-self ∙ rw (way.self-bytes-is, way.self-start-is) (sym way.fields_of-self-2.is) ∙ way.compact.ensures.value
+          | inr way ↦ known.end-self ∙ rw (way.self-bytes-is, way.self-start-is) refl
+        ] in
+    let rest : drop count known.args.self.old ≡ known.args.self.new =
+        ap (drop count) known.fields_of-self.is ∙ drop-drop count start bytes ∙ sym moved in
+    sym (take-append-drop count known.args.self.old) ∙ ap (λ tail. take count known.args.self.old ++ tail) rest
+
+pub wire-impl-Inbox-extend-returns {𝓁} : needs.wire-impl-Inbox-extend-returns-goal {𝓁}
+wire-impl-Inbox-extend-returns known =
+    let bytes = known.fields_of-self.bytes in
+    let start = known.fields_of-self.start in
+    let more = known.args.more.now in
+    known.end-self
+      ∙ ap (drop start) (equal_appends known.extend_from_slice.ensures.value)
+      ∙ drop-append_of_le start bytes more known.invariant_of-self.fits
+      ∙ ap (λ front. front ++ more) (sym known.fields_of-self.is ∙ known.compact.ensures.value)
 
 pub wire-impl-Inbox-extend-invariant_of-self {𝓁} : needs.wire-impl-Inbox-extend-invariant_of-self-goal {𝓁}
 wire-impl-Inbox-extend-invariant_of-self known =
+    let bytes = known.fields_of-self.bytes in
+    let start = known.fields_of-self.start in
+    let more = known.args.more.now in
+    let fits : start ≤ length bytes = known.invariant_of-self.fits in
     record {
+      fits =
+        rw (equal_appends known.extend_from_slice.ensures.value, length-append bytes more) (omega only (fits));
       clear =
-        rw (equal_appends known.extend_from_slice.ensures.value)
-          (clear-append known.fields_of-self.bytes known.args.more.now known.fields_of-self.scanned
-            known.invariant_of-self.clear)
+        rw (equal_appends known.extend_from_slice.ensures.value, drop-append_of_le start bytes more fits)
+          (clear-append (drop start bytes) more known.fields_of-self.scanned known.invariant_of-self.clear)
     }
 
 pub wire-impl-Inbox-skip_blank_lines-loop-count-preserved {𝓁}
     : needs.wire-impl-Inbox-skip_blank_lines-loop-count-preserved-goal {𝓁}
 wire-impl-Inbox-skip_blank_lines-loop-count-preserved known =
-    let bytes = known.fields_of-self.bytes in
+    let bytes = known.unread-bytes.result.now in
     let count = known.loop-count.count in
-    let cr : get_elem? bytes (2 * count) ≡ Some 13 =
-        rw (← known.deref.ensures.value) (known.element-value.is ∙ ap Some known.if-deref-eq13.is) in
-    let lf : get_elem? bytes (2 * count + 1) ≡ Some 10 =
-        rw (← known.deref-then-deref-eq13.ensures.value) (known.element-value-2.is ∙ ap Some known.if-deref-eq10.is) in
+    let cr : get_elem? bytes (2 * count) ≡ Some 13 = known.element-bytes.is ∙ ap Some known.if-bytes-eq13.is in
+    let lf : get_elem? bytes (2 * count + 1) ≡ Some 10 = known.element-bytes-2.is ∙ ap Some known.if-bytes-eq10.is in
     ( rw known.count.is (omega only (known.if-count-len.is, known.len.ensures.value))
     , rw known.count.is (blank-step bytes count known.loop-count.invariant.1 cr lf)
     )
 
-pub wire-impl-Inbox-take_head-returns-then-deref-eq10-clause-taken {𝓁}
-    : needs.wire-impl-Inbox-take_head-returns-then-deref-eq10-clause-taken-goal {𝓁}
-wire-impl-Inbox-take_head-returns-then-deref-eq10-clause-taken known head found =
-    let bytes = known.fields_of-self.bytes in
+pub wire-impl-Inbox-take_head-returns-then-bytes-eq10-clause-taken {𝓁}
+    : needs.wire-impl-Inbox-take_head-returns-then-bytes-eq10-clause-taken-goal {𝓁}
+wire-impl-Inbox-take_head-returns-then-bytes-eq10-clause-taken known head found =
+    let bytes = known.unread-bytes.result.now in
     let i = known.loop-i.i in
     let taken = known.split_front.ensures.value in
     let same : known.split_front.result ≡ head = grind_qf (found) in
     let ends : EndAt bytes i =
-        ( rw (← known.deref.ensures.value) (known.element-value.is ∙ ap Some known.if-deref-eq13.is)
-        , rw (← known.deref-then-deref-eq13.ensures.value) (known.element-value-2.is ∙ ap Some known.if-deref-eq10.is)
-        , rw (← known.deref-then-deref-eq10.ensures.value)
-            (known.element-value-3.is ∙ ap Some known.if-deref-eq13-then-deref-eq10.is)
-        , rw (← known.deref-then-deref-eq13-2.ensures.value)
-            (known.element-value-4.is ∙ ap Some known.if-deref-eq10-then-deref-eq13.is)
+        ( known.element-bytes.is ∙ ap Some known.if-bytes-eq13.is
+        , known.element-bytes-2.is ∙ ap Some known.if-bytes-eq10.is
+        , known.element-bytes-3.is ∙ ap Some known.if-bytes-eq13-then-bytes-eq10.is
+        , known.element-bytes-4.is ∙ ap Some known.if-bytes-eq10-then-bytes-eq13.is
         ) in
     let front : take (i + 4) bytes ≡ known.split_front.result =
-        ap (take (i + 4)) (sym known.fields_of-self.is ∙ taken.0)
+        ap (take (i + 4)) (known.unread-bytes.ensures.value ∙ taken.0)
           ∙ take-front known.split_front.result known.args.self.new (i + 4) taken.1 in
     ( rw (← same) taken.0
     , rw (← same, ← front) (head-of bytes i known.loop-i.invariant ends)
     )
 
+pub wire-impl-Inbox-take_head-loop-i-init {𝓁} : needs.wire-impl-Inbox-take_head-loop-i-init-goal {𝓁}
+wire-impl-Inbox-take_head-loop-i-init known =
+    rw (known.unread-bytes.ensures.value ∙ known.fields_of-self.is) known.invariant_of-self.clear
+
 pub wire-impl-Inbox-take_head-returns-clause-waits {𝓁} : needs.wire-impl-Inbox-take_head-returns-clause-waits-goal {𝓁}
 wire-impl-Inbox-take_head-returns-clause-waits known _ =
-    let bytes = known.fields_of-self.bytes in
+    let bytes = known.unread-bytes.result.now in
     ( known.end-self ∙ sym known.fields_of-self.is
-    , rw known.fields_of-self.is
+    , rw (← known.unread-bytes.ensures.value)
         (clear-none bytes known.loop-i.i known.loop-i.invariant (omega only (known.loop-i-test.is, known.len.ensures.value)))
     )
 
@@ -331,11 +355,11 @@ pub wire-impl-Inbox-take_chunk_keeping-returns-then-size-eq0-clause-last {𝓁}
 wire-impl-Inbox-take_chunk_keeping-returns-then-size-eq0-clause-last known found =
     elim known.match-trailer_end.branch [
       | inl way ↦
-          let bytes = known.as_slice-bytes.result.now in
+          let bytes = known.unread-bytes.result.now in
           let end = known.in-Some.field-0 in
           let start = known.start.result in
           let stop = way.in-At.field-0 in
-          let old : known.args.self.old ≡ bytes = known.fields_of-self.is ∙ sym known.as_slice-bytes.ensures.value in
+          let old : known.args.self.old ≡ bytes = sym known.unread-bytes.ensures.value in
           let section = known.trailer_end.ensures.value stop way.in-At.is in
           let cr : get_elem? bytes end ≡ Some 13 = known.element-bytes.is ∙ ap Some known.if-bytes-ne13.is in
           let lf : get_elem? bytes (end + 1) ≡ Some 10 = known.element-bytes-2.is ∙ ap Some known.if-bytes-ne10.is in
@@ -367,12 +391,12 @@ wire-impl-Inbox-take_chunk_keeping-returns-then-size-eq0-clause-last known found
 pub wire-impl-Inbox-take_chunk_keeping-returns-clause-took {𝓁}
     : needs.wire-impl-Inbox-take_chunk_keeping-returns-clause-took-goal {𝓁}
 wire-impl-Inbox-take_chunk_keeping-returns-clause-took known _ =
-    let bytes = known.as_slice-bytes.result.now in
+    let bytes = known.unread-bytes.result.now in
     let end = known.in-Some.field-0 in
     let start = known.start.result in
     let stop = known.stop.result in
     let size = known.in-Some-chunk_size.field-0 in
-    let old : known.args.self.old ≡ bytes = known.fields_of-self.is ∙ sym known.as_slice-bytes.ensures.value in
+    let old : known.args.self.old ≡ bytes = sym known.unread-bytes.ensures.value in
     let fits : stop + 2 ≤ length bytes =
         omega only (known.stop.is, known.if-size-room.is, known.if-room-lt2.is, known.room.is, known.len-3.ensures.value,
           known.start.is, known.if-end-len.is, known.len-2.ensures.value) in

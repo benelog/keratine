@@ -49,15 +49,15 @@ wire-head_bytes = record {
 abbrev pub wire-impl-Inbox-skip_blank_lines {𝓁} : wire-impl-Inbox-skip_blank_lines-given {𝓁, _}
 wire-impl-Inbox-skip_blank_lines = record {
   loop-count = λ now.
-      (2 * now.count ≤ length now.fields_of-self.bytes)
-      × (take (2 * now.count) now.fields_of-self.bytes ≡ crlfs now.count);
-  loop-count-measure = λ now. length now.fields_of-self.bytes - 2 * now.count;
+      (2 * now.count ≤ length now.bytes.now)
+      × (take (2 * now.count) now.bytes.now ≡ crlfs now.count);
+  loop-count-measure = λ now. length now.bytes - 2 * now.count;
 }
 
 abbrev pub wire-impl-Inbox-take_head {𝓁} : wire-impl-Inbox-take_head-given {𝓁, _}
 wire-impl-Inbox-take_head = record {
-  loop-i = λ now. Clear now.fields_of-self.bytes now.i;
-  loop-i-measure = λ now. length now.fields_of-self.bytes - now.i;
+  loop-i = λ now. Clear now.bytes.now now.i;
+  loop-i-measure = λ now. length now.bytes - now.i;
 }
 
 abbrev pub wire-chunk_size {𝓁} : wire-chunk_size-given {𝓁, _}

@@ -21,15 +21,19 @@ const MAX_TRAILERS: usize = 16384;
 #[derive(Drop)]
 pub struct Inbox {
     bytes: Vec<u8>,
-    /// How far the search for the end of a head has gone: none ends before, so bytes that arrive one at a time are each
-    /// looked at once.
+    /// How many of `bytes`, from the front, have been taken already. They stay until moving the rest over them pays,
+    /// so that many small chunks or requests that came in one read don't each move all that follows (#117).
+    start: usize,
+    /// How far from `start` the search for the end of a head has gone: none ends before, so bytes that arrive one at a
+    /// time are each looked at once.
     scanned: usize,
-    ghost clear: { spec.Clear bytes scanned },
+    ghost fits: { start ≤ length bytes },
+    ghost clear: { spec.Clear (drop start bytes) scanned },
 }
 
 impl Model for Inbox {
     ghost Value = { List ℕ };
-    ghost Inbox = { λ bytes scanned. bytes };
+    ghost Inbox = { λ bytes start scanned. drop start bytes };
 }
 
 impl Inbox {
@@ -37,20 +41,29 @@ impl Inbox {
     pub fn new() -> Inbox
         ensures { result ≡ [] }
     {
-        Inbox { bytes: Vec::new(), scanned: 0 }
+        Inbox { bytes: Vec::new(), start: 0, scanned: 0 }
     }
 
     #[total]
     pub fn len(&self) -> usize
         ensures { result ≡ length self.now }
     {
-        self.bytes.len()
+        self.bytes.len() - self.start
+    }
+
+    /// The bytes that no request has taken.
+    #[total]
+    fn unread(&self) -> &[u8]
+        ensures { result.now ≡ self.now }
+    {
+        &self.bytes[self.start..]
     }
 
     #[total]
     pub fn extend(&mut self, more: &[u8])
         ensures { self.new ≡ self.old ++ more.now }
     {
+        self.compact();
         self.bytes.extend_from_slice(more);
     }
 
@@ -59,8 +72,9 @@ impl Inbox {
     pub fn skip_blank_lines(&mut self) -> usize
         ensures { self.old ≡ spec.crlfs result ++ self.new }
     {
+        let bytes = self.unread();
         let mut count = 0;
-        while 2 * count + 1 < self.bytes.len() && self.bytes[2 * count] == b'\r' && self.bytes[2 * count + 1] == b'\n' {
+        while 2 * count + 1 < bytes.len() && bytes[2 * count] == b'\r' && bytes[2 * count + 1] == b'\n' {
             count += 1;
         }
         if count > 0 {
@@ -75,9 +89,10 @@ impl Inbox {
         ensures taken { (head : List ℕ) → result ≡ Some head → (self.old ≡ head ++ self.new) × spec.IsHead head }
         ensures waits { result ≡ None → (self.new ≡ self.old) × spec.NoEnd self.old }
     {
+        let bytes = self.unread();
         let mut i = self.scanned;
-        while i + 4 <= self.bytes.len() {
-            if self.bytes[i] == b'\r' && self.bytes[i + 1] == b'\n' && self.bytes[i + 2] == b'\r' && self.bytes[i + 3] == b'\n' {
+        while i + 4 <= bytes.len() {
+            if bytes[i] == b'\r' && bytes[i + 1] == b'\n' && bytes[i + 2] == b'\r' && bytes[i + 3] == b'\n' {
                 return Some(self.split_front(i + 4));
             }
             i += 1;
@@ -92,7 +107,7 @@ impl Inbox {
         ensures taken { (front : List ℕ) → result ≡ Some front → (self.old ≡ front ++ self.new) × (length front ≡ count) }
         ensures waits { result ≡ None → (self.new ≡ self.old) × (length self.old < count) }
     {
-        if count > self.bytes.len() {
+        if count > self.len() {
             return None;
         }
         Some(self.split_front(count))
@@ -139,7 +154,7 @@ impl Inbox {
         ensures kept { result ≢ types.Last → trailers.new ≡ trailers.old }
         ensures bounded { length body.old ≤ limit → length body.new ≤ limit }
     {
-        let bytes = self.bytes.as_slice();
+        let bytes = self.unread();
         let Some(end) = find_break(bytes, 0) else {
             return if bytes.len() > MAX_CHUNK_LINE { Chunk::Bad } else { Chunk::More };
         };
@@ -180,23 +195,46 @@ impl Inbox {
         Chunk::Data
     }
 
-    /// Takes the first `count` bytes, which there are.
+    /// Takes the first `count` bytes, which there are. What is at least half of the inbox, as a request's head or a large
+    /// body mostly is, goes with the buffer that it came in, and the rest is copied; what is less is copied itself.
     #[total]
     fn split_front(&mut self, count: usize) -> Vec<u8>
         requires { count ≤ length self.old }
         ensures { (self.old ≡ result ++ self.new) × (length result ≡ count) }
     {
-        let rest = self.bytes.split_off(count);
-        self.scanned = 0;
-        mem::replace(&mut self.bytes, rest)
+        if self.start == 0 && count >= self.bytes.len() - count {
+            let rest = self.bytes.split_off(count);
+            self.scanned = 0;
+            return mem::replace(&mut self.bytes, rest);
+        }
+        let front = self.unread()[..count].to_vec();
+        self.drop_front(count);
+        front
     }
 
+    /// Drops the first `count` bytes, which there are, and moves the rest to the front once it is no more than what has
+    /// been dropped, so that moving costs no more than the bytes that came.
     #[total]
     fn drop_front(&mut self, count: usize)
         requires { count ≤ length self.old }
         ensures { self.old ≡ take count self.old ++ self.new }
     {
-        let _ = self.split_front(count);
+        self.start += count;
+        self.scanned = 0;
+        if self.start >= self.bytes.len() - self.start {
+            self.compact();
+        }
+    }
+
+    /// Lets go of the bytes that have been taken.
+    #[total]
+    fn compact(&mut self)
+        ensures { self.new ≡ self.old }
+    {
+        if self.start > 0 {
+            self.bytes = self.bytes.split_off(self.start);
+            self.start = 0;
+        }
     }
 }
 
