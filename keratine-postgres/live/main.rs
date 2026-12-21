@@ -99,6 +99,7 @@ fn check(url: &str) -> Result<(), DbError> {
     println!("pool {:?}", db.state());
     transactions(&db)?;
     aborted(&db)?;
+    commented_inserts(&db)?;
     copies(&options)?;
     left_open(url)?;
     concurrency(&db)?;
@@ -251,6 +252,20 @@ fn aborted(db: &Database) -> Result<(), DbError> {
     assert_eq!(swallowed.sql_state(), Some("25P02"));
     assert_eq!(db.query_one("SELECT 1 AS n", params![])?.unwrap().get::<i64>("n")?, 1);
     Ok(())
+}
+
+/// `insert` of SQL that ends in a comment, or in a `;` and one: each adds its row and returns that row's id.
+fn commented_inserts(db: &Database) -> Result<(), DbError> {
+    db.execute_batch("DROP TABLE IF EXISTS keratine_noted; CREATE TABLE keratine_noted (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name TEXT NOT NULL)")?;
+    let mut expected = 0;
+    for end in [" -- note", " /* note; */", "; -- note", " /* one */ ; /* two; */ -- three;\n", " -- note\r;"] {
+        let id = db.insert(&format!("INSERT INTO keratine_noted (name) VALUES (?){}", end), params![end], "id");
+        let rows = db.query_one("SELECT count(*) AS n FROM keratine_noted", params![])?.unwrap().get::<i64>("n")?;
+        println!("insert ending in {:?}: {:?}, with {} row(s) in the table", end, id, rows);
+        expected += 1;
+        assert_eq!((id?, rows), (expected, expected));
+    }
+    db.execute_batch("DROP TABLE keratine_noted")
 }
 
 /// COPY to and from the client, which the driver refuses or drops, on each path that runs a statement: the error comes

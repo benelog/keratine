@@ -154,6 +154,8 @@ Three things kept that from being true, and each now has one answer for every dr
 - **The new row's key.**
   SQLite and MySQL report the last insert id with every INSERT; PostgreSQL has nothing like it, and `lastval()` was rejected because it fails, and aborts the transaction, in a session that used no sequence.
   `insert(sql, params, key)` returns the key on every database: the SQLite and MySQL drivers take the id that the INSERT's reply reports, and the PostgreSQL driver appends `RETURNING key`, as JDBC's generated keys do on PostgreSQL.
+  PostgreSQL's `RETURNING` goes after the statement's last word, before the `;` and the comments that may end the SQL, which stay for the server's log.
+  At the very end, as it was until #118, a line comment swallowed it, so the row was written and the caller was told that none was; a line break before it was rejected, since after `; -- note` it would start a second statement.
   The column is named by the caller, since PostgreSQL can't say which column is the key, and a plain name goes unquoted, so that PostgreSQL folds its case as it folded the table's.
 
 What still differs is SQL that the databases spell differently, such as a table's definition (`AUTOINCREMENT`, `AUTO_INCREMENT`, `GENERATED ALWAYS AS IDENTITY`).

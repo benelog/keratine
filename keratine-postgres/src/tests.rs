@@ -62,7 +62,16 @@ fn inserts_ask_for_their_key() {
     assert_eq!(returning_column("id"), "id");
     assert_eq!(returning_column("Todo Id"), "\"Todo Id\"");
     assert_eq!(returning_column("a\"b"), "\"a\"\"b\"");
-    assert_eq!(with_returning("INSERT INTO t (a) VALUES (?) ; \n", "id"), "INSERT INTO t (a) VALUES (?) RETURNING id");
+    let insert = "INSERT INTO t (a) VALUES (?)";
+    // What ends the statement stays after the clause: spaces, a `;`, and comments, with a `;` of their own or not.
+    for rest in ["", " ; \n", " -- note", " -- note;", " /* note */", "; -- note", ";/* note */", " /* a /* b */ ; */ ; -- c\n;", " -- c\r;", " -- 'c", "\x0b;"] {
+        assert_eq!(with_returning(&format!("{}{}", insert, rest), "id"), format!("{} RETURNING id{}", insert, rest));
+    }
+    // What looks like a comment or a `;` in a string or a name is the statement's.
+    for sql in ["INSERT INTO t SELECT '-- a;'", "INSERT INTO t SELECT $$ /* ; $$", "INSERT INTO t SELECT a -- b\n FROM \"u;--\"", "INSERT INTO t SELECT 한글", "INSERT INTO t SELECT 1 - 2 / 3"] {
+        assert_eq!(with_returning(&format!("{}; -- c", sql), "id"), format!("{} RETURNING id; -- c", sql));
+    }
+    assert_eq!(with_returning("", "id"), " RETURNING id");
 }
 
 #[test]

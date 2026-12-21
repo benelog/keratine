@@ -173,10 +173,26 @@ pub(crate) fn returning_column(name: &str) -> String {
     if plain { String::from(name) } else { format!("\"{}\"", name.replace('"', "\"\"")) }
 }
 
-/// An INSERT with `RETURNING key` after it, without the `;` and spaces that may end it.
+/// An INSERT with `RETURNING key` after its last word, string or sign, and before the `;`, spaces and comments that may
+/// end it, which stay as they are.
 pub(crate) fn with_returning(sql: &str, key: &str) -> String {
-    let trimmed = sql.trim_end_matches(|c: char| c.is_whitespace() || c == ';');
-    format!("{} RETURNING {}", trimmed, returning_column(key))
+    let bytes = sql.as_bytes();
+    let mut end = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        let (next, is_statement) = match skip_quoted(bytes, i) {
+            Some(next) => (next, c != b'-' && c != b'/'),
+            None => (i + 1, !c.is_ascii_whitespace() && c != 0x0b && c != b';'),
+        };
+        if is_statement {
+            end = next;
+        }
+        i = next;
+    }
+    // `end` is after an ASCII byte or the last byte of a character, so it is a boundary.
+    let (statement, rest) = sql.split_at_checked(end).unwrap_or((sql, ""));
+    format!("{} RETURNING {}{}", statement, returning_column(key), rest)
 }
 
 pub(crate) const BOOL: u32 = 16;
