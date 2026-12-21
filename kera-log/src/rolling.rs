@@ -1,12 +1,12 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::linux;
 use std::sync::Mutex;
 
 use crate::appender::Appender;
 use crate::clock::millis_of;
 use crate::date::{day_of, iso_day};
-use crate::logger::Record;
+use crate::logger::{report, Record};
 use crate::pattern::Pattern;
 
 /// Writes records to a file and rolls it, as Logback's `SizeAndTimeBasedRollingPolicy` does: at a size, at the change
@@ -14,7 +14,8 @@ use crate::pattern::Pattern;
 ///
 /// The active file keeps its path, such as `logs/todo.log`, and a rolled one is renamed to `logs/todo.2026-12-20.0.log`:
 /// the day its records began and an index that counts up within that day. With `keep` or `keep_days`, the oldest
-/// archives are deleted after each roll and when the file is first opened, those of an earlier run included.
+/// archives are deleted after each roll and when the file is first opened, those of an earlier run included. One that
+/// can't be deleted is left, and said once on standard error, while the records and the other deletions go on.
 ///
 /// Days come from the records' own times, so a test clock rolls the file. A file left by an earlier run counts as
 /// begun on the day it was last changed. A record of a day before the file's, as threads that log around midnight can
@@ -43,6 +44,10 @@ struct State {
     day: u64,
     /// The file size limit (`RLIMIT_FSIZE`) read when the file was opened, or `None` for no limit.
     limit: Option<u64>,
+    /// Whether the last pass over the old archives failed, so that a failure is said once and not at every roll.
+    deletion_failing: bool,
+    /// How many times such a failure was said, since the appender was made.
+    deletion_reports: u64,
 }
 
 /// An archive's name, read back: its day as `2026-12-20` and its index.
@@ -76,7 +81,7 @@ impl RollingFile {
             keep_days: None,
             pattern: Pattern::default_file(),
             fixed_limit: None,
-            state: Mutex::new(State { file: None, size: 0, day: 0, limit: None }),
+            state: Mutex::new(State { file: None, size: 0, day: 0, limit: None, deletion_failing: false, deletion_reports: 0 }),
         }
     }
 
@@ -114,6 +119,12 @@ impl RollingFile {
     pub(crate) fn size_limit(mut self, bytes: u64) -> RollingFile {
         self.fixed_limit = Some(bytes);
         self
+    }
+
+    /// How many times a failure to delete old archives was said on standard error.
+    #[cfg(test)]
+    pub(crate) fn deletion_reports(&self) -> u64 {
+        self.state.lock().unwrap().deletion_reports
     }
 
     /// The names of the rolled files in the directory, oldest first.
@@ -213,11 +224,30 @@ impl RollingFile {
         fs::rename(&self.path, &self.archive_path(&name)).map_err(|error| format!("cannot roll {} to {}: {}", self.path, name, error))?;
         self.open(state, today)?;
         state.day = today;
-        self.delete_old(today)
+        self.delete_old(state, today);
+        Ok(())
     }
 
-    /// Deletes the archives that `keep` and `keep_days` leave out.
-    fn delete_old(&self, today: u64) -> Result<(), String> {
+    /// Deletes the archives that `keep` and `keep_days` leave out. A failure is no failure of the append, which would
+    /// drop the record though the file can be written, so it is said here, once until a pass has none (#105).
+    fn delete_old(&self, state: &mut State, today: u64) {
+        match self.try_delete_old(today) {
+            Ok(()) => state.deletion_failing = false,
+            Err(message) => {
+                if !state.deletion_failing {
+                    state.deletion_failing = true;
+                    state.deletion_reports = state.deletion_reports.saturating_add(1);
+                    report(&format!(
+                        "the {} appender failed to delete old archives, and goes on writing records: {}",
+                        self.path, message
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Tries each archive that is to go, and returns the first failure after the rest were tried.
+    fn try_delete_old(&self, today: u64) -> Result<(), String> {
         if self.keep.is_none() && self.keep_days.is_none() {
             return Ok(());
         }
@@ -237,13 +267,20 @@ impl RollingFile {
                 }
             }
         }
+        let mut first_failure = None;
         for (archive, doomed) in archives.iter().zip(doomed) {
             if doomed {
-                let path = self.archive_path(&archive.name);
-                fs::remove_file(&path).map_err(|error| format!("cannot delete {}: {}", path, error))?;
+                if let Err(message) = delete_archive(&self.archive_path(&archive.name)) {
+                    if first_failure.is_none() {
+                        first_failure = Some(message);
+                    }
+                }
             }
         }
-        Ok(())
+        match first_failure {
+            Some(message) => Err(message),
+            None => Ok(()),
+        }
     }
 
     /// Writes lines, each with the day of its record, rolling between them where `max_size` or `daily` says. What
@@ -254,7 +291,7 @@ impl RollingFile {
             let today = *today;
             if state.file.is_none() {
                 self.open(state, today)?;
-                self.delete_old(today)?;
+                self.delete_old(state, today);
             }
             // Threads that log around midnight can bring a record of the day before after one of the new day, and rolling
             // back for it would roll twice and delete two archives more than `keep` means to (#104).
@@ -316,6 +353,15 @@ impl RollingFile {
             state.file = None;
         }
         written
+    }
+}
+
+/// Deletes an archive; one that is gone already, as another process may have deleted it, is no failure.
+pub(crate) fn delete_archive(path: &str) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("cannot delete {}: {}", path, error)),
     }
 }
 

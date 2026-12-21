@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use crate::rolling::delete_archive;
 use crate::{
     debug, error, info, log, trace, warn, Appender, Async, Context, Level, Levels, Logger, ManualClock, Pattern, Record,
     RollingFile, WhenFull,
@@ -530,6 +531,64 @@ fn keep_days_deletes_archives_by_their_day() {
     info!(log, "tomorrow");
     // On the 21st, two days are the 20th and the 21st.
     assert_eq!(names(&RollingFile::new(&path)), vec!["app.2026-12-20.0.log"]);
+}
+
+/// A `RollingFile` of `%msg%n` over a directory with a directory named like its oldest archive, which can't be deleted
+/// as a file, and two archives.
+fn with_a_stuck_archive(directory: &str) -> RollingFile {
+    fs::create_dir(format!("{}/app.2026-12-01.0.log", directory)).unwrap();
+    for name in ["app.2026-12-02.0.log", "app.2026-12-03.0.log"] {
+        fs::write(format!("{}/{}", directory, name), "old\n").unwrap();
+    }
+    RollingFile::new(&format!("{}/app.log", directory)).pattern(Pattern::parse("%msg%n").unwrap())
+}
+
+#[test]
+fn an_archive_that_cannot_be_deleted_stops_neither_the_records_nor_the_other_deletions() {
+    let directory = scratch("stuck");
+    let file = with_a_stuck_archive(&directory).max_size(10).keep(1);
+    // The first record opens the file, and the third rolls it inside a batch.
+    assert_eq!(file.append(&at(Level::Info, "one", &[])), Ok(()));
+    assert_eq!(names(&file), vec!["app.2026-12-01.0.log", "app.2026-12-03.0.log"]);
+    let records = [at(Level::Info, "two", &[]), at(Level::Info, "six", &[]), at(Level::Info, "ten", &[])];
+    assert_eq!(file.append_all(&records), Ok(()));
+    assert_eq!(names(&file), vec!["app.2026-12-01.0.log", "app.2026-12-20.0.log"]);
+    assert_eq!(read(&format!("{}/app.2026-12-20.0.log", directory)), "one\ntwo\n");
+    assert_eq!(read(&format!("{}/app.log", directory)), "six\nten\n");
+    // Two passes failed, and the failure was said once.
+    assert_eq!(file.deletion_reports(), 1);
+    // Once a pass deletes all it means to, a later failure is said again.
+    fs::remove_dir(format!("{}/app.2026-12-01.0.log", directory)).unwrap();
+    assert_eq!(file.append_all(&records), Ok(()));
+    assert_eq!(names(&file), vec!["app.2026-12-20.2.log"]);
+    assert_eq!(file.deletion_reports(), 1);
+    fs::create_dir(format!("{}/app.2026-12-01.0.log", directory)).unwrap();
+    assert_eq!(file.append_all(&records), Ok(()));
+    assert_eq!(file.deletion_reports(), 2);
+}
+
+#[test]
+fn an_archive_that_cannot_be_deleted_by_its_day_stops_nothing_either() {
+    let directory = scratch("stuck_days");
+    let file = with_a_stuck_archive(&directory).daily().keep_days(2);
+    assert_eq!(file.append(&at(Level::Info, "one", &[])), Ok(()));
+    let mut tomorrow = at(Level::Info, "two", &[]);
+    tomorrow.time_millis = DEC_20 + DAY;
+    assert_eq!(file.append(&tomorrow), Ok(()));
+    assert_eq!(names(&file), vec!["app.2026-12-01.0.log", "app.2026-12-20.0.log"]);
+    assert_eq!(read(&format!("{}/app.log", directory)), "two\n");
+    assert_eq!(file.deletion_reports(), 1);
+}
+
+#[test]
+fn an_archive_that_is_gone_already_is_no_failure() {
+    let directory = scratch("gone");
+    let path = format!("{}/app.2026-12-01.0.log", directory);
+    fs::write(&path, "old\n").unwrap();
+    assert_eq!(delete_archive(&path), Ok(()));
+    assert_eq!(delete_archive(&path), Ok(()));
+    fs::create_dir(&path).unwrap();
+    assert!(delete_archive(&path).unwrap_err().starts_with("cannot delete "));
 }
 
 #[test]

@@ -215,6 +215,7 @@ A panic aborts a Rattle process, so nothing here panics on a failure of its own.
 An appender returns `Err(String)`, and the logger then writes one line to standard error, `kera-log: the logs/todo.log appender failed, and records are dropped until it works again: ...`, drops that appender's records while it lasts, and says when it works again.
 The other appenders keep getting every record.
 `RollingFile` closes its file after a failure and opens it again at the next record, so a disk with room again, or a directory made again, works again.
+An old archive that `keep` or `keep_days` can't delete is no such failure: the records are written, the other archives are deleted, and one line says so, `kera-log: the logs/todo.log appender failed to delete old archives, and goes on writing records: ...`, once until the deletions work again.
 A record that would take the file past the process's file size limit (`ulimit -f`) is such a failure, `cannot write logs/todo.log: it would pass the file size limit of 65536 bytes`, and is dropped, since writing it would end the process with `SIGXFSZ`, which Rattle's std can't ignore; standard error on a file, and so `Console`, has no such guard.
 Return the failure from `append` in an appender of your own; never `unwrap()` in one.
 

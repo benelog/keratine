@@ -20,6 +20,12 @@ Keratine and its applications wrote with `eprintln!`: no level, no logger name, 
 - **A failing appender never panics.**
   A panic aborts the process, so an appender returns its failure, and the logger says it once on standard error, drops records while it lasts, and says when the appender works again.
   `RollingFile` closes its file after a failure and opens it again at the next record, so a directory made again or a disk with room works again; a file deleted while open is still written, unseen, as Logback's is, until the next roll.
+- **An archive that can't be deleted stops no record (#105).**
+  A directory with an archive's name, or an archive of another owner, is left, the other archives are still deleted, and one that is gone already is no failure.
+  Until #105 the deletion's error was the append's, returned before the record was written, so every record was dropped while the file itself could be written.
+  The appender says the failure itself on standard error, `kera-log: the logs/todo.log appender failed to delete old archives, and goes on writing records: cannot delete …`, since an `Err` from `append` makes the logger say that records are dropped and `Async` count its flush as incomplete, and neither is so.
+  It says it once until a pass over the archives has no failure, and only the first failure of a pass, not once an archive.
+  `keep` still keeps the newest archives, and one that can't be deleted stays beside them, in the place of none.
 - **Rolling is by size, by day, or both, in UTC.**
   Days are UTC, computed from the records' own times by `kera-time`, which `keratine-core`'s `Date` header uses too, and which has no zone database (`decisions/time.md`, "Zones: fixed offsets now, the zone database later (#54)").
   An archive is named by the day its records began and an index within that day, as `todo.2026-12-20.0.log`, and the next index is read from the directory, so archives of an earlier run are counted and, with `keep` or `keep_days`, deleted with the rest.

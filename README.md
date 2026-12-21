@@ -532,6 +532,7 @@ Without `App::logger`, they go to standard error at `INFO`, as `%msg%n`, which p
 The patterns know `%d{...}`, `%level`, `%logger{n}`, `%thread`, `%msg`, `%X{key}`, `%n` and `%%`, with widths such as `%-5level`; a `Context` adds the fields that `%X` prints.
 A failing appender, such as a file on a full disk, never panics: it says so once on standard error and drops records until it works again.
 A file at the file size limit (`ulimit -f`) is one: `RollingFile` drops the record that would pass it, where writing it would have ended the process with `SIGXFSZ` (#77).
+An old archive that can't be deleted is not: `RollingFile` says so once and goes on writing records (#105).
 `log.log_with(Level::Error, &message, &[("exception.type", "HttpError")])` adds key-values to one record, for appenders such as OpenTelemetry's ("Tracing").
 `example-todo` reads its levels from `TODO_LOG` and writes to the console and to `logs/todo.log`, and with `--otel` to the collector too.
 
