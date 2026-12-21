@@ -507,6 +507,44 @@ Rattle's tracer, as #57 took it, on the server on processors 0 to 3 and the clie
 Traced, the two answered about the same, 111,854 to 124,186/s over HTTP/2, the probes on the new functions costing what the change saved.
 So the lock waits that the traces see are the ring's, before and after, and the connection's are a fifth or less of them; the gain is the system calls that no longer run under the lock, and the `epoll_ctl` that an answer no longer makes.
 
+## The ring's lock taken once a job (#93)
+
+Measured on 21 December 2026 from 09:48 to 10:47, on the 8-core machine of "Release and dev builds of the server (#57)" below, while other sessions built and measured beside it: the load average was 16 to 60 through the runs, and in 19 of the 32 runs the rest of the machine didn't fall under two busy processors within 120 s of waiting.
+The two programs were `example-todo` built by `bazel build --config=release //example-todo:todo` at `5b93e42` (before) and with #93's change on it (after); the client was `keratine-core/bench:load` built with `--config=release` at `5b93e42`, the same binary for both, with `/health 5 50 10`, and the runs were made as in "HTTP/2 answers written outside the connection's lock (#69)" above: a new server for each run, both pinned to processors 0 to 5, the builds taking turns before, after, after, before, six rounds.
+
+Rattle's tracer first, as #69 took it, on the server on processors 0 to 3 and the client on 4 and 5, 3 seconds a protocol, each lock wait charged to the function it sat in; the ring's are those in `take_or_refuse`, `serve` and the workers' own loop, where O3 inlined `take_turn`, `job_done`, `take_job` and `take_waiting_job`, and, after the change, those in `enqueue` and `next_job`, which O3 no longer inlined, though `enqueue`'s are for a connection's queue's lock.
+Four traces of each build in turn, from 09:48:
+
+| | Before | After |
+|---|---|---|
+| Load average at the start | 18.1, 21.5, 18.6 and 35.4 | 31.0, 21.9, 59.0 and 45.1 |
+| HTTP/2 rate, traced | 123,816, 64,748, 96,228 and 52,224/s | 78,132, 72,273, 53,210 and 118,803/s |
+| Waits for the ring's lock | 16.9, 8.0, 11.4 and 15.3 s | 3.4, 2.3, 2.0 and 3.3 s |
+| The same for each HTTP/2 request | 46, 41, 39 and 98 µs | 15, 10, 13 and 9 µs |
+| Waits in `answer`, the connection's lock | 0.5, 6.5, 0.3 and 0.9 s | 5.7, 9.5, 2.1 and 7.0 s |
+| All waits | 18.4, 20.6, 12.3 and 17.9 s | 12.1, 14.9, 7.0 and 12.8 s |
+| The ring's share of them | 92%, 39%, 93% and 86% | 29%, 15%, 29% and 26% |
+
+So the ring's waits fell to about a fifth of what they were, 2.8 s a trace against 12.9 s on the mean, and each trace after had fewer than half of the least of the befores; some moved to the connection's lock in `answer`, which workers that no longer queue at the ring reach sooner, and the waits together fell by about a third on the mean, 11.7 s against 17.3 s.
+In the after build O3 inlined the workers' loop into its thread's closure, so its phase is `thread` where it was `worker`, and its waits are counted under that name.
+
+Untraced, the rate over HTTP/2, with its p99 and the server's processor time for each request from `/proc/PID/stat`:
+
+| Round | Before | After |
+|---|---|---|
+| 1 | 56,775/s, p99 26.46 ms, 22.8 µs; 56,385/s, p99 24.92 ms, 30.4 µs | 67,649/s, p99 18.93 ms, 28.7 µs; 104,437/s, p99 12.54 ms, 26.5 µs |
+| 2 | 49,398/s, p99 31.40 ms, 32.3 µs; 95,127/s, p99 18.69 ms, 27.3 µs | 71,696/s, p99 19.44 ms, 26.7 µs; 105,288/s, p99 12.19 ms, 27.5 µs |
+| 3 | 141,146/s, p99 7.79 ms, 28.3 µs; 112,376/s, p99 11.77 ms, 25.5 µs | 115,679/s, p99 11.35 ms, 27.5 µs; 77,696/s, p99 17.64 ms, 25.1 µs |
+| 4 | 73,051/s, p99 19.34 ms, 26.3 µs; 137,667/s, p99 8.04 ms, 28.7 µs | 137,664/s, p99 8.20 ms, 26.3 µs; 140,373/s, p99 7.85 ms, 28.1 µs |
+| 5 | 139,074/s, p99 8.00 ms, 28.9 µs; 97,404/s, p99 14.56 ms, 24.7 µs | 143,500/s, p99 7.49 ms, 27.5 µs; 142,863/s, p99 7.23 ms, 28.2 µs |
+| 6 | 43,371/s, p99 32.92 ms, 34.2 µs; 77,820/s, p99 18.82 ms, 28.6 µs | 39,533/s, p99 37.21 ms, 32.8 µs; 47,715/s, p99 31.13 ms, 30.8 µs |
+| Mean | 89,966/s; 28.2 µs a request | 99,508/s; 28.0 µs a request |
+
+The after runs answered 11% more on the mean, but HTTP/1.1 in the same runs, which the change doesn't touch, answered 12% more too, 136,293/s against 121,564/s, so the difference is the machine's other work.
+In the quiet minutes from 10:36:52 to 10:38:10, the end of round 4 and the start of round 5, the befores answered 137,667 and 139,074/s with a p99 of 8.04 and 8.00 ms and the afters 137,664 to 143,500/s with a p99 of 7.23 to 8.20 ms, and the server's processor time for each request was the same in both, about 28 µs.
+So taking the ring once a job, with no system call under it, took away most of its waits without changing the rate: the waits were sleeps that other runnable workers filled, not processor time.
+Every one of the 30.2 million requests, traced and untraced, HTTP/1.1's included, got a 200, and no server logged an error.
+
 ## HTTPS: handshakes and kept-alive requests (#39)
 
 Measured on 20 December 2026 on the same 8-core machine, with `example-todo` built by `bazel build //example-todo:todo` (a dev build, not O3) with its default 32 workers, SQLite in a fresh file, and `--cert` and `--key` for the P-256 certificate that `keratine-tls/README.md` makes.

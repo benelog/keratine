@@ -301,7 +301,9 @@ impl Window {
 /// hand, in the order that they take turns, and whether `jobs_signal` is armed to wake a worker. A worker takes one
 /// request from the connection at the front, which goes to the back if it may have another (#60).
 ///
-/// Its lock is taken before a connection's queue's, and neither while a connection's state is held.
+/// Its lock is taken before a connection's queue's, and neither while a connection's state is held; a queue's lock is
+/// also taken alone, and let go before the ring's is taken. It is held only to change the ring, once for each job
+/// taken, and the signal is armed after it is let go (#93).
 struct Ring {
     turns: VecDeque<Arc<H2Conn>>,
     is_armed: bool,
@@ -1427,65 +1429,82 @@ pub(crate) fn queue_jobs(shared: &Shared, conn: &Arc<H2Conn>, events: Vec<Event>
     if events.is_empty() {
         return;
     }
-    let mut ring = shared.jobs.lock().unwrap();
-    enqueue(shared, &mut ring, conn, events);
-    arm_jobs(shared, &mut ring);
+    let joins = enqueue(shared, conn, events);
+    if !joins {
+        return;
+    }
+    let arming = {
+        let mut ring = shared.jobs.lock().unwrap();
+        ring.turns.push_back(conn.clone());
+        arm_jobs(shared, &mut ring)
+    };
+    arm(shared, arming);
 }
 
 /// For the worker that read `events` from `conn`: queues them as `queue_jobs` does, and takes the request whose turn
 /// it is, which is the first of `events` when no other connection's request waits, as before #60.
 pub(crate) fn take_turn(shared: &Shared, conn: &Arc<H2Conn>, events: Vec<Event>) -> Option<Job> {
-    let mut ring = shared.jobs.lock().unwrap();
-    enqueue(shared, &mut ring, conn, events);
-    let job = next_job(shared, &mut ring);
-    arm_jobs(shared, &mut ring);
+    let joins = enqueue(shared, conn, events);
+    let (job, arming) = {
+        let mut ring = shared.jobs.lock().unwrap();
+        if joins {
+            ring.turns.push_back(conn.clone());
+        }
+        let job = next_job(shared, &mut ring);
+        (job, arm_jobs(shared, &mut ring))
+    };
+    arm(shared, arming);
     job
 }
 
 /// Takes the request whose turn it is, after the signal woke this worker, and arms the signal again for the next if
 /// there is one.
 fn take_job(shared: &Shared) -> Option<Job> {
-    let mut ring = shared.jobs.lock().unwrap();
-    ring.is_armed = false;
-    let job = next_job(shared, &mut ring);
-    arm_jobs(shared, &mut ring);
+    let (job, arming) = {
+        let mut ring = shared.jobs.lock().unwrap();
+        ring.is_armed = false;
+        let job = next_job(shared, &mut ring);
+        (job, arm_jobs(shared, &mut ring))
+    };
+    arm(shared, arming);
     job
 }
 
 /// A request of `conn` has been answered: one fewer is in hand, so a connection that was at its limit takes its turn
-/// again if a request of it waits.
+/// again if a request of it waits. Only then is the ring's lock taken (#93).
 pub(crate) fn job_done(shared: &Shared, conn: &Arc<H2Conn>) {
-    let mut ring = shared.jobs.lock().unwrap();
     let joins = {
         let mut queue = conn.queue.lock().unwrap();
         queue.in_hand = queue.in_hand.saturating_sub(1);
-        let joins = !queue.in_ring && !queue.waiting.is_empty() && queue.in_hand < shared.per_connection;
-        if joins {
-            queue.in_ring = true;
-        }
-        joins
+        may_join(shared, &mut queue)
     };
-    if joins {
-        ring.turns.push_back(conn.clone());
-        arm_jobs(shared, &mut ring);
+    if !joins {
+        return;
     }
+    let arming = {
+        let mut ring = shared.jobs.lock().unwrap();
+        ring.turns.push_back(conn.clone());
+        arm_jobs(shared, &mut ring)
+    };
+    arm(shared, arming);
 }
 
-/// Puts `events` behind `conn`'s waiting requests, and `conn` at the back of the ring if it isn't in it and may take a
-/// turn.
-fn enqueue(shared: &Shared, ring: &mut Ring, conn: &Arc<H2Conn>, events: Vec<Event>) {
-    let joins = {
-        let mut queue = conn.queue.lock().unwrap();
-        queue.waiting.extend(events);
-        let joins = !queue.in_ring && !queue.waiting.is_empty() && queue.in_hand < shared.per_connection;
-        if joins {
-            queue.in_ring = true;
-        }
-        joins
-    };
+/// Puts `events` behind `conn`'s waiting requests, and gives whether `conn` is to go at the back of the ring, which
+/// its caller then puts it at; until then, its queue says that it is in the ring, so no one else puts it there (#93).
+fn enqueue(shared: &Shared, conn: &Arc<H2Conn>, events: Vec<Event>) -> bool {
+    let mut queue = conn.queue.lock().unwrap();
+    queue.waiting.extend(events);
+    may_join(shared, &mut queue)
+}
+
+/// Whether a connection not in the ring may take a turn, as it may while a request of it waits and fewer than its limit
+/// are in hand; if so, it is marked as in the ring, for its caller to put it there.
+fn may_join(shared: &Shared, queue: &mut h2::Queue) -> bool {
+    let joins = !queue.in_ring && !queue.waiting.is_empty() && queue.in_hand < shared.per_connection;
     if joins {
-        ring.turns.push_back(conn.clone());
+        queue.in_ring = true;
     }
+    joins
 }
 
 /// Takes the first waiting request of the connection at the front of the ring, which goes to the back if it may take
@@ -1515,17 +1534,32 @@ fn next_job(shared: &Shared, ring: &mut Ring) -> Option<Job> {
     None
 }
 
-/// Arms the signal that wakes one worker, if a connection has a turn waiting and it isn't armed, in each shard's set in
-/// turn; and says to the workers about to wait whether a turn waits, so that a turn whose shard's workers are all busy
-/// goes to the first worker anywhere that is free.
-fn arm_jobs(shared: &Shared, ring: &mut Ring) {
+/// Chooses whether to arm the signal that wakes one worker, as it is if a connection has a turn waiting and it isn't
+/// armed, in each shard's set in turn, and gives that shard to `arm`, which arms it once the ring's lock is let go;
+/// and says to the workers about to wait whether a turn waits, so that a turn whose shard's workers are all busy goes
+/// to the first worker anywhere that is free.
+fn arm_jobs(shared: &Shared, ring: &mut Ring) -> Option<usize> {
     shared.has_jobs.store(!ring.turns.is_empty(), Ordering::SeqCst);
-    if !ring.is_armed && !ring.turns.is_empty() {
-        let at = ring.next_shard % shared.shards.len().max(1);
-        ring.next_shard = at + 1;
-        if let Some(shard) = shared.shards.get(at) {
-            ring.is_armed = shard.waiting.change(shared.jobs_signal.fd(), Interest::Once, JOBS).is_ok();
-        }
+    if ring.is_armed || ring.turns.is_empty() {
+        return None;
+    }
+    let at = ring.next_shard % shared.shards.len().max(1);
+    ring.next_shard = at + 1;
+    ring.is_armed = true;
+    Some(at)
+}
+
+/// Arms the signal in the set of the shard that `arm_jobs` chose, without the ring's lock (#93). Until it is armed no
+/// worker can be woken for it, and none arms it elsewhere, since the ring says it is armed; if it can't be, the ring
+/// says it isn't, so that the next change to the ring tries again.
+fn arm(shared: &Shared, at: Option<usize>) {
+    let Some(at) = at else { return };
+    let is_armed = match shared.shards.get(at) {
+        Some(shard) => shard.waiting.change(shared.jobs_signal.fd(), Interest::Once, JOBS).is_ok(),
+        None => false,
+    };
+    if !is_armed {
+        shared.jobs.lock().unwrap().is_armed = false;
     }
 }
 
@@ -1535,9 +1569,12 @@ fn take_waiting_job(shared: &Shared) -> Option<Job> {
     if !shared.has_jobs.load(Ordering::SeqCst) {
         return None;
     }
-    let mut ring = shared.jobs.lock().unwrap();
-    let job = next_job(shared, &mut ring);
-    arm_jobs(shared, &mut ring);
+    let (job, arming) = {
+        let mut ring = shared.jobs.lock().unwrap();
+        let job = next_job(shared, &mut ring);
+        (job, arm_jobs(shared, &mut ring))
+    };
+    arm(shared, arming);
     job
 }
 

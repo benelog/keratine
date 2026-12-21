@@ -62,7 +62,8 @@ pub(crate) struct H2Conn {
     /// Set once the socket is shut, so that the server's list can let it go without its lock.
     is_closed: AtomicBool,
     state: Mutex<State>,
-    /// Its requests that wait for a worker; only the server's ring of jobs looks at it, with the ring's lock held.
+    /// Its requests that wait for a worker; only the server's ring of jobs looks at it, with the ring's lock held or
+    /// alone (#93).
     pub(crate) queue: Mutex<Queue>,
 }
 

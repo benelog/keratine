@@ -203,3 +203,32 @@ Rejected:
 
 - Arming the event once more after `armed`, outside the connection's lock, from what `armed` gives back: a worker that arms it meanwhile for something else could be overwritten, and the connection be armed for reading past `HIGH_WATER`, where under the lock the two take turns.
 - A shorter sweep: it would only shorten the wait, and it looks at every connection.
+
+### The ring's lock taken once a job, with no system call under it (#93)
+
+#69's traces charged most of the lock waits over HTTP/2 to the ring of #60, about 16 of 18 to 20 s a trace, on a quiet machine and a loaded one alike.
+A worker took the ring's lock to take a job, in `take_turn`, `take_job` or `take_waiting_job`, and again in `job_done` once it had answered, so twice a job; and `arm_jobs`, which arms the signal that wakes the next worker, made its `epoll_ctl` with the lock held, whenever a turn waited and the signal wasn't armed.
+
+How the ring is taken now, in `keratine-core/src/server.rs`:
+
+- **Once for each job taken.**
+  `job_done` takes only the connection's queue's lock, to count one fewer request in hand, and takes the ring's only when that lets a connection at its limit take a turn again, which under `/health 5 50 10` never happens: a connection's 10 streams are below its limit, 12 of the 16 workers that the traced server had.
+- **A connection joins the ring in two steps.**
+  Under its queue's lock alone, a connection that may take a turn is marked as in the ring (`may_join`); the ring's lock is then taken to put it at the back.
+  Between the two, no one else puts it there, since its queue says it is in, and no one takes from it, since it isn't in the ring yet, so a connection is in the ring at most once, as before.
+  `enqueue` does the same, so the requests that a read gave go into their connection's queue before the ring's lock is taken, and under that lock only the ring changes.
+- **The signal is armed once the lock is let go.**
+  `arm_jobs` chooses, under the lock, whether to arm it and in which shard's set, and marks the ring armed; `arm` makes the `epoll_ctl` after.
+  Until then no worker can be woken for the jobs, and no other worker arms the signal, since the ring says it is armed; an `epoll_ctl` that fails takes the lock once more to mark it unarmed, and the next change to the ring tries again, as a failure did before.
+- The ring's lock is still taken before a queue's; a queue's lock is also taken alone, and let go before the ring's is taken, so the two never wait for each other.
+
+#60's turns, its limit per connection, its tests and `finish`'s refusal of the requests that no worker began are as they were.
+
+In eight traces of the O3 server under `/health 5 50 10`, taking turns, the ring's waits fell from 8.0 to 16.9 s a trace to 2.0 to 3.4 s, and from 39 to 98 µs of waiting for each HTTP/2 request to 9 to 15 µs.
+Some of the waits moved to the connection's lock in `answer`, 2.1 to 9.5 s against 0.3 to 6.5 s, since workers that no longer queue at the ring meet sooner at the connection whose streams they answer; all the waits together fell, 7.0 to 14.9 s against 12.3 to 20.6 s.
+The rate untraced didn't change beyond what the machine's other work moved it by; `notes/load.md` ("The ring's lock taken once a job (#93)") has the traces and the runs.
+
+Rejected:
+
+- Folding `job_done` into the same worker's next take, as the issue proposed first: a worker that waits on its sockets before it takes again would hold its count of one in hand through the wait, up to 10 s, and leave a connection at its limit out of the ring meanwhile, so it would have to settle the count before each wait, taking the lock anyway; the queue's own lock counts it with no lock shared by every worker.
+- A ring for each shard (#59), with a worker taking from another shard's when its own is empty: the waits fell below a quarter without it, and it would split the one order in which connections take turns into one for each shard; it stays the next step if the ring's waits come back.

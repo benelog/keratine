@@ -299,6 +299,9 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   `tracer report` gives `os::lock::contend` one row, all locks together, and a function's own time less its callees' is no measure of its waits, since O3 inlines callees that take other locks (#69).
   `tracer json TRACE 0` gives every zone with its thread, start and length, 2.2 GB for a 4-second run, and a short script that sorts each thread's zones by start and charges each `os::lock::contend` to the innermost zone around it split the waits of #57's server by the lock: the connection's in `h2::answer` and `H2Conn::armed`, the ring's in the functions that `take_turn`, `job_done` and `take_job` were inlined into.
   Zones come out in the order they end, not start, so a stack over them unsorted charges nothing right.
+- **A phase named after a function that O3 inlines falls back to `thread`.**
+  `phase keratine::server::work as worker` in the tracer's list named the workers' phase until #93 shortened the ring's functions, after which O3 inlined `work` into its thread's closure, `tracer instrument` printed `note: no function is left for keratine::server::work`, and the workers' waits came out under the phase `thread`.
+  So read `tracer instrument`'s notes for each build that is compared, and count a phase that went missing under `thread`.
 - **`perf` resolves Rattle's functions, but only LBR gives their callers.**
   With `perf_event_paranoid` at 1, `perf record -g` gave garbage callers, since Rattle's code keeps no frame pointer, and `--call-graph dwarf` gave none past the sampled function, but `--call-graph lbr` on an Intel processor gave whole user-space chains, a system call's samples charged to its caller (#57).
 - **Rattle's executables share one build id, so `perf` names a second one's functions from the first.**
