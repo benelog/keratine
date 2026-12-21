@@ -174,22 +174,24 @@ impl App {
     }
 
     /// Registers the routes that `routes` adds under `prefix`, as in `app.path("/api", |api| { api.get(..); })`.
+    /// A slash that ends the prefix is dropped, so `/api/` is `/api`, and `/` adds nothing.
     pub fn path<F: FnOnce(&mut App)>(&mut self, prefix: &str, routes: F) -> &mut App {
         let outer = self.prefix.clone();
-        self.prefix = self.full_path(prefix);
+        self.prefix = String::from(self.full_path(prefix).trim_end_matches('/'));
         routes(self);
         self.prefix = outer;
         self
     }
 
+    /// `path` under the prefix, which ends with no slash, with one slash between the two (#114); `/` is the prefix itself.
     fn full_path(&self, path: &str) -> String {
         if self.prefix.is_empty() {
             return String::from(path);
         }
-        if path == "/" {
-            return self.prefix.clone();
+        match path.strip_prefix('/').unwrap_or(path) {
+            "" => self.prefix.clone(),
+            rest => format!("{}/{}", self.prefix, rest),
         }
-        format!("{}{}", self.prefix, path)
     }
 
     /// A filter that runs before routing, for every request. A response that it returns is sent in place of the

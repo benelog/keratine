@@ -231,7 +231,7 @@ The keratine-foundation skill has the rest of `kera_json`.
 - `query_param`, `form_param`, `param` and `cookie` return `Option<String>`, owned. `param` reads the query string first and then a form body.
 - A pattern's segment is a literal, `{name}`, or a final `*`, and the pattern starts with `/`. Anything else panics at registration, which is startup. The rest of a `*` route is `req.path_param("*")`.
 - The most specific route wins, segment by segment: a literal beats `{name}`, which beats `*`. Among equals the first registered wins, so order rarely matters.
-- A trailing slash is another path: `/todos/` does not match a route registered as `/todos`. Inside `app.path("/todos", ...)`, the pattern `"/"` is the prefix itself, `/todos`.
+- A trailing slash is another path: `/todos/` does not match a route registered as `/todos`. Inside `app.path("/todos", ...)`, the pattern `"/"` is the prefix itself, `/todos`. A slash that ends a prefix is dropped, so `app.path("/todos/", ...)` is the same, and `app.path("/", ...)` adds nothing.
 - `/admin/*` needs at least one segment after `/admin`, in a route and in `before_path` alike. A filter that must cover `/admin` too is registered for both.
 - HEAD is answered by the GET route. A path that matches under other methods answers 405 with `Allow`, and OPTIONS on it answers 204 with `Allow`.
 - `before` and `before_path` run before routing, so they guard paths with no route too. `before_path` inside `app.path` takes the prefix; `before` is for every request wherever it is registered.

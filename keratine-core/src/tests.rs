@@ -201,6 +201,46 @@ fn groups_prefix_their_routes() {
 }
 
 #[test]
+fn a_prefix_and_a_path_join_with_one_slash() {
+    let mut app = App::new();
+    app.path("/", |root| {
+        root.get("/", |_: &Request| Ok(Response::text("root")));
+        root.get("/nested", |_: &Request| Ok(Response::text("nested")));
+        root.path("/deep/", |deep| {
+            deep.get("/", |_: &Request| Ok(Response::text("deep")));
+            deep.get("/x", |_: &Request| Ok(Response::text("deep x")));
+        });
+    });
+    app.path("/api/", |api| {
+        api.get("/", |_: &Request| Ok(Response::text("api")));
+        api.get("/x", |_: &Request| Ok(Response::text("api x")));
+        api.get("y", |_: &Request| Ok(Response::text("api y")));
+        // A slash that ends a route's own path is another path, as it is with no prefix.
+        api.get("/z/", |_: &Request| Ok(Response::text("api z")));
+        api.path("/", |same| {
+            same.get("/w", |_: &Request| Ok(Response::text("api w")));
+        });
+        api.before_path("/secret/*", |_: &Request| Some(Response::text("no").with_status(Status::FORBIDDEN)));
+        api.get("/secret/a", |_: &Request| Ok(Response::text("secret")));
+    });
+    for (target, body) in [
+        ("/", "root"),
+        ("/nested", "nested"),
+        ("/deep", "deep"),
+        ("/deep/x", "deep x"),
+        ("/api", "api"),
+        ("/api/x", "api x"),
+        ("/api/y", "api y"),
+        ("/api/z/", "api z"),
+        ("/api/w", "api w"),
+        ("/api/secret/a", "no"),
+    ] {
+        assert_eq!(get(&app, target).body_text(), body, "{}", target);
+    }
+    assert_eq!(get(&app, "/api/z").status(), Status::NOT_FOUND);
+}
+
+#[test]
 fn cookies() {
     let request = Request::new(Method::Get, "/").with_header("Cookie", "a=1; session=xyz");
     assert_eq!(request.cookie("session"), Some("xyz".to_string()));
