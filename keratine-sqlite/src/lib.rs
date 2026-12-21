@@ -4,7 +4,8 @@
 //! its `axioms`. The C side (`c/keratine_sqlite.c`) hands out handles as integers and copies text into slices, so
 //! this side holds no raw pointer.
 //!
-//! Each connection keeps the statements it prepared, by their SQL text, so a statement used again isn't parsed again.
+//! Each connection keeps the statements it prepared, by their SQL text, with the names of their columns, so a
+//! statement used again isn't parsed again; `statement_cache=0` in the URL turns that off.
 //!
 //! The connections that one `SqliteOptions` opens on a file take turns to write, in Rattle, before SQLite's own lock:
 //! a writer waits on a condition variable and is woken when the writer before it commits, rather than sleeping in
@@ -78,7 +79,7 @@ impl SqliteOptions {
     }
 
     /// How many prepared statements each connection keeps, by their SQL text, for their next use: 64 by default, and 0
-    /// to finalize each statement after its one use.
+    /// to finalize each statement after its one use; `statement_cache=N` in a URL says the same.
     pub fn statement_cache(mut self, count: usize) -> SqliteOptions {
         self.statement_cache = count;
         self
@@ -118,18 +119,57 @@ impl SqliteOptions {
     }
 
     /// Reads `sqlite:PATH`, `sqlite://PATH` or `sqlite::memory:`. The path is relative to the working directory
-    /// unless it starts with `/`, as in `sqlite:///var/db/todo.db`, and may be percent-encoded.
+    /// unless it starts with `/`, as in `sqlite:///var/db/todo.db`, and may be percent-encoded, as `%3F` for a `?` in
+    /// it. These options may follow a `?`, joined by `&`:
+    ///
+    /// - `statement_cache=N`, how many prepared statements each connection keeps (64 by default, 0 for none).
+    ///
+    /// A path that is one of SQLite's URI names, `file:` and the rest, as `sqlite:file:todo.db?mode=ro`, goes to SQLite
+    /// as it was written, escapes and all, with every other option in its order, since SQLite reads that query itself:
+    /// `mode`, `cache`, `immutable` and the like. With a plain name or `:memory:`, another option is an error, rather
+    /// than ignored, so that a `mode=ro` meant for SQLite never opens a database to write.
     pub fn from_url(url: &str) -> Result<SqliteOptions, DbError> {
         let rest = match url.split_once(':') {
             Some((scheme, rest)) if scheme.eq_ignore_ascii_case("sqlite") => rest,
             _ => return Err(DbError::usage("an SQLite URL looks like sqlite:todo.db, sqlite:///var/db/todo.db or sqlite::memory:")),
         };
-        let path = rest.strip_prefix("//").unwrap_or(rest);
+        let rest = rest.strip_prefix("//").unwrap_or(rest);
+        let (path, query) = match rest.split_once('?') {
+            Some((path, query)) => (path, query),
+            None => (rest, ""),
+        };
         if path.is_empty() {
             return Err(DbError::usage("an SQLite URL names a file, as sqlite:todo.db, or sqlite::memory:"));
         }
-        let path = percent_decode(path)?;
-        Ok(if path == ":memory:" { SqliteOptions::memory() } else { SqliteOptions::file(&path) })
+        // SQLite decodes the escapes of a URI name, its path and its query, itself, so one goes as it was written.
+        let uri = path.get(..5).map_or(false, |start| start.eq_ignore_ascii_case("file:"));
+        let mut name = if uri { path.to_string() } else { percent_decode(path)? };
+        let mut statement_cache = None;
+        let mut separator = '?';
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (key, value) = match pair.split_once('=') {
+                Some((key, value)) => (key, value),
+                None => (pair, ""),
+            };
+            if key == "statement_cache" {
+                let count = percent_decode(value)?.parse().map_err(|_| DbError::usage("statement_cache in an SQLite URL is a count"))?;
+                statement_cache = Some(count);
+            } else if uri {
+                name.push(separator);
+                name.push_str(pair);
+                separator = '&';
+            } else {
+                return Err(DbError::usage(&format!("{} in an SQLite URL needs a file: name, as sqlite:file:todo.db?mode=ro", key)));
+            }
+        }
+        let mut options = if name == ":memory:" { SqliteOptions::memory() } else { SqliteOptions::file(&name) };
+        if let Some(count) = statement_cache {
+            options.statement_cache = count;
+        }
+        Ok(options)
     }
 
     /// A pool over this database: one connection for `memory()`, and `max_connections` for a file.
@@ -274,8 +314,58 @@ fn kind_of(code: i32) -> ErrorKind {
 }
 
 /// A prepared statement, finalized when dropped, on every path out.
+///
+/// It keeps the names of its columns, which every row of its results shares, from its first row on, and reads them
+/// again only once SQLite has prepared it again for a new schema.
 struct Statement {
     handle: usize,
+    /// The names of the columns, once a run has stood on a row.
+    columns: Option<Arc<Vec<String>>>,
+    /// How many times SQLite had prepared the statement again when `columns` were read.
+    reprepares: i32,
+}
+
+impl Statement {
+    fn new(handle: usize) -> Statement {
+        Statement { handle, columns: None, reprepares: 0 }
+    }
+
+    /// The names of the columns, read from SQLite at a statement's first row and after SQLite has prepared it again,
+    /// which `sqlite3_step` does by itself when the schema changed (SQLITE_SCHEMA): a column may have been added or
+    /// renamed. A step has to have run, so that such a change has been taken in.
+    fn columns(&mut self) -> Arc<Vec<String>> {
+        let reprepares = ffi::ksq_stmt_reprepares(self.handle);
+        if let Some(names) = &self.columns {
+            if self.reprepares == reprepares {
+                return names.clone();
+            }
+        }
+        let names = Arc::new(column_names(self.handle));
+        self.columns = Some(names.clone());
+        self.reprepares = reprepares;
+        names
+    }
+}
+
+fn column_names(statement: usize) -> Vec<String> {
+    let count = ffi::ksq_column_count(statement);
+    let mut names = Vec::with_capacity(count.max(0) as usize);
+    for column in 0..count {
+        let length = ffi::ksq_column_name(statement, column, &mut []);
+        let mut buffer = vec![0u8; length];
+        ffi::ksq_column_name(statement, column, &mut buffer);
+        names.push(String::from_utf8_lossy(&buffer).to_string());
+    }
+    names
+}
+
+/// SQLITE_CONSTRAINT, the primary code of a unique, primary key, foreign key, NOT NULL or CHECK violation.
+const SQLITE_CONSTRAINT: i64 = 19;
+
+/// Whether a failed run leaves its statement fit to keep: a constraint violation does, since it is the data's
+/// failure, which SQLite reports at a step and undoes, and the statement is sound once reset.
+fn keeps_statement(error: &DbError) -> bool {
+    error.code().map_or(false, |code| code & 0xff == SQLITE_CONSTRAINT)
 }
 
 impl Drop for Statement {
@@ -287,8 +377,9 @@ impl Drop for Statement {
 /// The statements that a connection keeps prepared, by their SQL text, so that a statement used again isn't parsed
 /// again. At most `capacity` are kept, and the one used longest ago is finalized to make room.
 ///
-/// A statement is taken out while it runs and put back, reset, only once its run has succeeded, so one whose step
-/// failed is finalized rather than kept. The SQL text may come from input, so the map's hasher has a random key.
+/// A statement is taken out while it runs and put back, reset, once its run has succeeded or broken a constraint, so
+/// one whose step failed otherwise is finalized rather than kept. The SQL text may come from input, so the map's
+/// hasher has a random key.
 struct Statements {
     by_sql: HashMap<String, Kept, RandomState>,
     capacity: usize,
@@ -356,7 +447,7 @@ impl SqliteConnection {
             }
             return Err(self.failure());
         }
-        let statement = if handle == 0 { None } else { Some(Statement { handle }) };
+        let statement = if handle == 0 { None } else { Some(Statement::new(handle)) };
         Ok((statement, consumed.min(sql.len())))
     }
 
@@ -385,8 +476,8 @@ impl SqliteConnection {
         Ok(statement)
     }
 
-    /// Resets a statement whose run succeeded, which ends its read of the database and lets go of its parameters, and
-    /// keeps it for the next run of `sql`.
+    /// Resets a statement whose run succeeded or broke a constraint, which ends its read of the database and lets go
+    /// of its parameters, and keeps it for the next run of `sql`.
     fn keep(&mut self, sql: &str, key: Option<String>, statement: Statement) {
         if self.statements.capacity == 0 {
             return;
@@ -458,19 +549,24 @@ impl SqliteConnection {
     }
 
     /// Runs `sql` once with `params`: takes its statement, and the turn if it may write, and hands it to `body`, which
-    /// steps it. A statement that `body` ran to a sound end, `Ok` whatever the caller's result inside, is kept, and
-    /// one whose step failed is finalized; then the turn goes back, unless a write transaction is still open.
+    /// steps it. A statement that `body` ran to a sound end, `Ok` whatever the caller's result inside, is kept, and so
+    /// is one whose step broke a constraint; one whose step failed otherwise is finalized. Then the turn goes back,
+    /// unless a write transaction is still open.
     fn run_statement<T, F>(&mut self, sql: &str, params: &[Value], body: F) -> Result<T, DbError>
     where
-        F: FnOnce(&mut SqliteConnection, &Statement) -> Result<Result<T, DbError>, DbError>,
+        F: FnOnce(&mut SqliteConnection, &mut Statement) -> Result<Result<T, DbError>, DbError>,
     {
-        let (statement, key) = self.prepare_one(sql, params)?;
+        let (mut statement, key) = self.prepare_one(sql, params)?;
         if let Err(error) = self.take_turn_for(&statement) {
             self.keep(sql, key, statement);
             return Err(error);
         }
-        let ran = body(self, &statement);
-        if ran.is_ok() {
+        let ran = body(self, &mut statement);
+        let keeps = match &ran {
+            Ok(_) => true,
+            Err(error) => keeps_statement(error),
+        };
+        if keeps {
             self.keep(sql, key, statement);
         } else {
             drop(statement);
@@ -482,13 +578,14 @@ impl SqliteConnection {
         }
     }
 
-    /// The row that `statement` stands on. The columns' names are read at the first row, once `sqlite3_step` has
-    /// prepared a kept statement again if the schema changed, and shared by the rows after it.
-    fn row(&self, statement: &Statement, columns: &mut Option<Arc<Vec<String>>>) -> Row {
+    /// The row that `statement` stands on. The columns' names are taken at the first row, once `sqlite3_step` has
+    /// prepared a kept statement again if the schema changed, from those the statement keeps, and shared by the rows
+    /// after it.
+    fn row(&self, statement: &mut Statement, columns: &mut Option<Arc<Vec<String>>>) -> Row {
         let names = match columns {
             Some(names) => names.clone(),
             None => {
-                let names = Arc::new(self.column_names(statement));
+                let names = statement.columns();
                 *columns = Some(names.clone());
                 names
             }
@@ -498,18 +595,6 @@ impl SqliteConnection {
             values.push(self.column_value(statement, column));
         }
         Row::new(names, values)
-    }
-
-    fn column_names(&self, statement: &Statement) -> Vec<String> {
-        let count = ffi::ksq_column_count(statement.handle);
-        let mut names = Vec::with_capacity(count.max(0) as usize);
-        for column in 0..count {
-            let length = ffi::ksq_column_name(statement.handle, column, &mut []);
-            let mut buffer = vec![0u8; length];
-            ffi::ksq_column_name(statement.handle, column, &mut buffer);
-            names.push(String::from_utf8_lossy(&buffer).to_string());
-        }
-        names
     }
 
     fn column_value(&self, statement: &Statement, column: i32) -> Value {
@@ -552,7 +637,8 @@ impl SqliteConnection {
         self.statements.by_sql.len()
     }
 
-    /// Runs one statement with no parameters and no rows, such as `BEGIN`, keeping it prepared for the next time.
+    /// Runs one statement with no parameters and no rows, such as `BEGIN` or `SAVEPOINT keratine_1`, keeping it
+    /// prepared for the next time.
     fn run(&mut self, sql: &str) -> Result<(), DbError> {
         self.run_statement(sql, &[], |connection, statement| connection.step_to_end(statement).map(Ok))
     }
@@ -614,6 +700,21 @@ impl Connection for SqliteConnection {
 
     fn rollback(&mut self) -> Result<(), DbError> {
         self.end("ROLLBACK")
+    }
+
+    /// The savepoints' statements are kept as any statement, by their SQL text, which holds the name that the pool
+    /// gives each depth (`keratine_1`, `keratine_2`, …), so a connection keeps three of them for each depth it uses.
+    fn savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.run(&format!("SAVEPOINT {}", name))
+    }
+
+    fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.run(&format!("ROLLBACK TO SAVEPOINT {}", name))?;
+        self.release_savepoint(name)
+    }
+
+    fn release_savepoint(&mut self, name: &str) -> Result<(), DbError> {
+        self.run(&format!("RELEASE SAVEPOINT {}", name))
     }
 
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {

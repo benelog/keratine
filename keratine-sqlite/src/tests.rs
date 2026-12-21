@@ -90,6 +90,33 @@ fn urls_name_a_file_or_memory() {
     assert_eq!(SqliteOptions::from_url("sqlite:").unwrap_err().kind(), ErrorKind::Usage);
     assert_eq!(SqliteOptions::from_url("todo.db").unwrap_err().kind(), ErrorKind::Usage);
 
+    // Options follow a `?`, and a `?` in the path is written %3F.
+    let cache = |url: &str| SqliteOptions::from_url(url).unwrap().statement_cache;
+    assert_eq!(cache("sqlite:todo.db"), 64);
+    assert_eq!(cache("sqlite:todo.db?statement_cache=0"), 0);
+    assert_eq!(cache("sqlite:///var/db/todo.db?statement_cache=8&"), 8);
+    assert_eq!(cache("sqlite::memory:?statement_cache=2"), 2);
+    assert_eq!(target("sqlite:todo.db?statement_cache=0"), "todo.db");
+    assert_eq!(target("sqlite::memory:?statement_cache=0"), ":memory:");
+    assert_eq!(target("sqlite:what%3F.db"), "what?.db");
+    assert_eq!(SqliteOptions::from_url("sqlite:todo.db?statement_cache=many").unwrap_err().kind(), ErrorKind::Usage);
+    assert_eq!(SqliteOptions::from_url("sqlite:todo.db?statement_cache=-1").unwrap_err().kind(), ErrorKind::Usage);
+    assert_eq!(SqliteOptions::from_url("sqlite:?statement_cache=0").unwrap_err().kind(), ErrorKind::Usage);
+
+    // With a plain name or :memory:, an option that isn't the driver's is refused, by its name, not ignored.
+    for (url, key) in [("sqlite:todo.db?mode=ro", "mode"), ("sqlite:todo.db?statement_cache=0&unknown", "unknown"), ("sqlite::memory:?cache=shared", "cache")] {
+        let refused = SqliteOptions::from_url(url).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Usage);
+        assert_eq!(refused.message(), format!("{} in an SQLite URL needs a file: name, as sqlite:file:todo.db?mode=ro", key));
+    }
+    // A URI name goes to SQLite as written, with every other option in its order, less statement_cache.
+    let uri = SqliteOptions::from_url("sqlite:file:todo.db?mode=ro&statement_cache=0&cache=shared&vfs=unix%2Dnone").unwrap();
+    assert_eq!(uri.target().namespace.unwrap(), "file:todo.db?mode=ro&cache=shared&vfs=unix%2Dnone");
+    assert_eq!(uri.statement_cache, 0);
+    assert_eq!(target("sqlite:FILE:todo.db?immutable=1"), "FILE:todo.db?immutable=1");
+    assert_eq!(target("sqlite:file:todo.db?statement_cache=4"), "file:todo.db");
+    assert_eq!(target("sqlite:file:to%3Fdo.db?mode=ro"), "file:to%3Fdo.db?mode=ro");
+
     // Through the driver, an in-memory database gets one connection, whatever the pool asks for.
     let db = Drivers::new().with(crate::SqliteDriver).open("sqlite::memory:", PoolConfig::default()).unwrap();
     assert_eq!(db.target(), &DbTarget { namespace: Some(":memory:".to_string()), ..DbTarget::new("sqlite") });
@@ -262,6 +289,40 @@ fn without_a_cache_each_run_prepares() {
 }
 
 #[test]
+fn statement_cache_0_in_the_url_turns_the_cache_off() {
+    let file = TempDb::new("url-cache");
+    let run_twice = |url: &str| -> (u64, usize) {
+        let mut db = SqliteOptions::from_url(url).unwrap().open().unwrap();
+        db.execute_batch("CREATE TABLE IF NOT EXISTS t (a INTEGER)").unwrap();
+        let start = db.statements_prepared();
+        db.execute("INSERT INTO t (a) VALUES (?)", params![1]).unwrap();
+        db.execute("INSERT INTO t (a) VALUES (?)", params![2]).unwrap();
+        (db.statements_prepared() - start, db.cached_statements())
+    };
+    assert_eq!(run_twice(&format!("sqlite:{}?statement_cache=0", file.path)), (2, 0));
+    assert_eq!(run_twice(&format!("sqlite:{}", file.path)), (1, 1));
+}
+
+#[test]
+fn a_file_uri_with_mode_ro_opens_read_only() {
+    let file = TempDb::new("uri-ro");
+    let mut writer = SqliteOptions::file(&file.path).open().unwrap();
+    writer.execute_batch(schema()).unwrap();
+    writer.execute("INSERT INTO deck (name) VALUES (?)", params!["a"]).unwrap();
+    // SQLite reads `mode=ro` from the name, and the driver `statement_cache` from among the options.
+    let mut reader = SqliteOptions::from_url(&format!("sqlite:file:{}?statement_cache=0&mode=ro", file.path)).unwrap().open().unwrap();
+    assert_eq!(reader.query("SELECT name FROM deck", params![]).unwrap()[0].get::<String>("name").unwrap(), "a");
+    assert_eq!(reader.cached_statements(), 0);
+    let refused = reader.execute("INSERT INTO deck (name) VALUES (?)", params!["b"]).unwrap_err();
+    // SQLITE_READONLY
+    assert_eq!(refused.code().map(|code| code & 0xff), Some(8), "{}", refused);
+    assert_eq!(writer.query("SELECT count(*) AS c FROM deck", params![]).unwrap()[0].get::<i64>("c").unwrap(), 1);
+    // The same name without the option writes.
+    let mut other = SqliteOptions::from_url(&format!("sqlite:file:{}", file.path)).unwrap().open().unwrap();
+    assert_eq!(other.execute("INSERT INTO deck (name) VALUES (?)", params!["b"]).unwrap(), 1);
+}
+
+#[test]
 fn evicts_the_statement_used_longest_ago() {
     let mut db = SqliteOptions::memory().statement_cache(2).open().unwrap();
     let start = db.statements_prepared();
@@ -274,21 +335,100 @@ fn evicts_the_statement_used_longest_ago() {
 }
 
 #[test]
-fn a_statement_that_fails_is_not_kept() {
+fn a_statement_that_breaks_a_constraint_is_kept() {
     let mut db = SqliteOptions::memory().open().unwrap();
     db.execute_batch(schema()).unwrap();
     let insert = "INSERT INTO deck (name) VALUES (?)";
+    let card = "INSERT INTO card (deck_id, front) VALUES (?, ?)";
     db.execute(insert, params!["a"]).unwrap();
-    assert_eq!(db.cached_statements(), 1);
+    db.execute(card, params![1, "x"]).unwrap();
+    assert_eq!(db.cached_statements(), 2);
     let start = db.statements_prepared();
-    assert!(db.execute(insert, params!["a"]).unwrap_err().is_unique_violation());
-    assert_eq!(db.cached_statements(), 0);
+    // A unique violation, a foreign key's and a NOT NULL's leave each statement kept, and its next run prepares
+    // nothing.
+    let duplicate = db.execute(insert, params!["a"]).unwrap_err();
+    assert!(duplicate.is_unique_violation());
+    assert_eq!(duplicate.code(), Some(2067));
+    assert_eq!(db.execute(card, params![99, "x"]).unwrap_err().kind(), ErrorKind::ForeignKeyViolation);
+    // SQLITE_CONSTRAINT_NOTNULL
+    assert_eq!(db.execute(card, params![1, Value::Null]).unwrap_err().code(), Some(1299));
+    assert_eq!(db.cached_statements(), 2);
     assert_eq!(db.execute(insert, params!["b"]).unwrap(), 1);
-    assert_eq!(db.statements_prepared() - start, 1);
-    // Parameters that don't fit, and SQL that doesn't parse, keep nothing either.
+    assert_eq!(db.execute(card, params![1, "y"]).unwrap(), 1);
+    assert_eq!(db.statements_prepared() - start, 0);
+    // In a transaction, the violation undoes its own statement only, and the kept statement runs on.
+    db.begin(&keratine_db::TransactionOptions::new()).unwrap();
+    assert!(db.execute(insert, params!["a"]).unwrap_err().is_unique_violation());
+    assert_eq!(db.execute(insert, params!["c"]).unwrap(), 1);
+    db.commit().unwrap();
+    assert_eq!(db.query("SELECT name FROM deck ORDER BY id", params![]).unwrap().len(), 3);
+    // Parameters that don't fit, and SQL that doesn't parse, keep nothing.
     assert!(db.execute(insert, params![]).is_err());
     assert!(db.query("SELEC 1", params![]).is_err());
-    assert_eq!(db.cached_statements(), 0);
+    assert_eq!(db.cached_statements(), 4);
+    // BEGIN IMMEDIATE, COMMIT, the SELECT, the SQL that didn't parse, and the INSERT that the mismatch dropped.
+    assert_eq!(db.execute(insert, params!["d"]).unwrap(), 1);
+    assert_eq!(db.statements_prepared() - start, 5);
+}
+
+#[test]
+fn a_kept_statement_keeps_its_column_names() {
+    let mut db = SqliteOptions::memory().open().unwrap();
+    db.execute_batch("CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+    db.execute("INSERT INTO t (a, b) VALUES (?, ?)", params![1, "x"]).unwrap();
+    let all = "SELECT * FROM t";
+    // Two runs of a kept statement share one list of names, which the first read.
+    let first = db.query(all, params![]).unwrap();
+    let second = db.query(all, params![]).unwrap();
+    assert_eq!(second[0].columns().to_vec(), vec!["a".to_string(), "b".to_string()]);
+    assert!(first[0].columns().as_ptr() == second[0].columns().as_ptr());
+    // A renamed column, with as many columns as before: SQLite prepares the statement again, and its names are read
+    // again.
+    db.execute_batch("ALTER TABLE t RENAME COLUMN a TO c").unwrap();
+    let renamed = db.query(all, params![]).unwrap();
+    assert_eq!(renamed[0].columns().to_vec(), vec!["c".to_string(), "b".to_string()]);
+    assert_eq!(renamed[0].get::<i64>("c").unwrap(), 1);
+    assert!(renamed[0].columns().as_ptr() != second[0].columns().as_ptr());
+    let again = db.query(all, params![]).unwrap();
+    assert!(again[0].columns().as_ptr() == renamed[0].columns().as_ptr());
+
+    // Without a cache, each run reads its own.
+    let mut db = SqliteOptions::memory().statement_cache(0).open().unwrap();
+    db.execute_batch("CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1)").unwrap();
+    let first = db.query(all, params![]).unwrap();
+    let second = db.query(all, params![]).unwrap();
+    assert!(first[0].columns().as_ptr() != second[0].columns().as_ptr());
+}
+
+#[test]
+fn savepoints_are_kept_as_statements() {
+    use keratine_db::TransactionOptions;
+
+    fn round(db: &mut crate::SqliteConnection, name: &str) -> Result<(), DbError> {
+        db.begin(&TransactionOptions::new())?;
+        db.savepoint("keratine_1")?;
+        db.execute("INSERT INTO deck (name) VALUES (?)", params![format!("{} undone", name)])?;
+        db.rollback_to_savepoint("keratine_1")?;
+        db.savepoint("keratine_1")?;
+        db.execute("INSERT INTO deck (name) VALUES (?)", params![name])?;
+        db.release_savepoint("keratine_1")?;
+        db.commit()
+    }
+
+    let mut db = SqliteOptions::memory().open().unwrap();
+    db.execute_batch(schema()).unwrap();
+    round(&mut db, "a").unwrap();
+    // BEGIN IMMEDIATE, SAVEPOINT, the INSERT, ROLLBACK TO, RELEASE and COMMIT.
+    assert_eq!(db.cached_statements(), 6);
+    let start = db.statements_prepared();
+    round(&mut db, "b").unwrap();
+    assert_eq!(db.statements_prepared() - start, 0);
+    let names: Vec<String> = db.query("SELECT name FROM deck ORDER BY id", params![]).unwrap().iter().map(|row| row.get::<String>("name").unwrap()).collect();
+    assert_eq!(names, vec!["a".to_string(), "b".to_string()]);
+    // A savepoint that isn't there fails, and the transaction goes on.
+    db.begin(&TransactionOptions::new()).unwrap();
+    assert!(db.release_savepoint("keratine_9").is_err());
+    db.rollback().unwrap();
 }
 
 #[test]

@@ -20,6 +20,7 @@ unsafe extern "C" {
     pub safe fn ksq_step(statement: usize) -> i32;
     pub safe fn ksq_reset(statement: usize) -> i32;
     pub safe fn ksq_stmt_readonly(statement: usize) -> i32;
+    pub safe fn ksq_stmt_reprepares(statement: usize) -> i32;
 
     pub safe fn ksq_bind_parameter_count(statement: usize) -> i32;
     pub safe fn ksq_bind_null(statement: usize, index: i32) -> i32;

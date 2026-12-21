@@ -25,22 +25,33 @@ So each connection keeps the statements it prepared, by their SQL text, as the M
 - **Bounded by count:** `SqliteOptions::statement_cache(n)` keeps at most `n` on each connection, 64 by default, as MySQL's `statement_cache`; the one used longest ago is finalized to make room, and `0` finalizes each after its one use, as before.
   `example-todo`'s statements held 1.3 to 4.9 KB each by `sqlite3_stmt_status(SQLITE_STMTSTATUS_MEMUSED)` in a scratch C program on SQLite 3.55, so 64 statements of that size hold about 300 KB on a connection, beside its page cache of up to 2 MB; there is no server whose limit to read, as MySQL's driver reads `max_prepared_stmt_count`.
   The map's hasher has a random key, since SQL may be built from input.
-- **Taken out while it runs, and kept only after it succeeds.**
+- **In the URL too (#84):** `sqlite:todo.db?statement_cache=0` turns the cache off, so `--db` can, as `statement_cache` in a MySQL or PostgreSQL URL does.
+  An SQLite URL took no query string of the driver's before: the driver opens with `SQLITE_OPEN_URI`, so a URI name such as `sqlite:file:todo.db?mode=ro` handed its whole query to SQLite, which reads `mode`, `cache`, `immutable` and the rest itself.
+  So the driver now takes `statement_cache` out of the options after the first `?`, and with a `file:` name hands every other one to SQLite in its order, the name and the options as they were written, since SQLite decodes a URI's escapes itself; before, the driver decoded them once and SQLite again, so a `%25` or a `%3F` in a URI name meant something else.
+  With a plain name or `:memory:`, an option other than `statement_cache` is a `Usage` error that names it, as `mode in an SQLite URL needs a file: name, as sqlite:file:todo.db?mode=ro`, and a `?` in a file's name is written `%3F`.
+  Ignoring the options that the driver doesn't know, as the other drivers do, was rejected: the first version of #84 did, and then a `mode=ro` written for SQLite was dropped, so a database asked to be read-only opened to write; refusing them on a plain name, where SQLite would read none, keeps a mistyped option from passing in silence too.
+- **Taken out while it runs, and kept after it succeeds or breaks a constraint.**
   A run takes the statement out of the map, and puts it back once its last step has returned `SQLITE_DONE`, or once `query_each`'s callback stopped it, which is the caller's error and not the statement's.
-  A step or a bind that fails drops it, which finalizes it, so no statement that failed is kept, whatever the error; a unique violation then costs a parse the next time, which was judged cheaper than telling the errors that leave a statement sound from those that may not.
-  A schema change needs nothing: statements from `sqlite3_prepare_v3` prepare themselves again inside `sqlite3_step` when the schema they were made under has changed (`SQLITE_SCHEMA`), so the driver reads a row's column names at its first row, after that step, and not before; a table that is gone fails the step, and the statement is dropped.
+  A step that fails with a constraint violation, `SQLITE_CONSTRAINT` and its extended codes such as a unique key's 2067, a foreign key's 787 or NOT NULL's 1299, puts it back too (#84): the violation is the data's, SQLite has undone the one statement, and `sqlite3_reset` leaves it fit for its next run, so a form posted twice doesn't cost a parse the next time.
+  Any other failure of a step or a bind drops it, which finalizes it; #71 dropped it after every failure, and #84 kept the narrower rule for the rest, since an error such as `SQLITE_IOERR` or `SQLITE_NOMEM` says more about the connection than about the statement, and is rare enough that a parse after it costs nothing that shows.
+- **Its column names kept with it (#84).**
+  A kept statement holds the names of its columns, read at the first row of its first run and shared, as one `Arc`, by every row of every run after it, where #71 copied them into new strings at each run.
+  A schema change needs no more than that: statements from `sqlite3_prepare_v3` prepare themselves again inside `sqlite3_step` when the schema they were made under has changed (`SQLITE_SCHEMA`), and `ksq_stmt_reprepares` reads how many times, by `sqlite3_stmt_status(SQLITE_STMTSTATUS_REPREPARE)`, so the names are read again at the first row after that count has moved, once a column may have been added or renamed; a table that is gone fails the step, and the statement is dropped.
+  Comparing the column count alone was rejected, since a renamed column keeps the count; reading the names at every run and comparing them was the cost to save.
 - **Reset when it goes back, not when it is taken.**
   `ksq_reset` calls `sqlite3_reset` and `sqlite3_clear_bindings` as the statement goes back, since a statement left in the middle of its rows holds its read of the database: with a rollback journal, a writer on another connection can't commit, and with WAL, a checkpoint can't pass its snapshot.
   A test stops `query_each` after its first row and then writes from another connection with no busy timeout; resetting at the next use instead made that write fail with `database is locked`.
   Clearing the bindings lets go of the copies of text and blobs that the last run bound, which would otherwise live as long as the statement is kept.
 - **Persistent:** a statement that may be kept is prepared with `SQLITE_PREPARE_PERSISTENT`, which tells SQLite to take its memory from the heap rather than the connection's lookaside, a small store meant for statements finalized soon; a script's statements, which `execute_batch` prepares for one use each, aren't.
-- **`BEGIN`, `COMMIT`, `ROLLBACK`** and the `PRAGMA query_only` of a read-only transaction are kept as any statement, since every transaction runs them; savepoints and scripts go through `execute_batch` and are prepared for each use.
+- **`BEGIN`, `COMMIT`, `ROLLBACK`** and the `PRAGMA query_only` of a read-only transaction are kept as any statement, since every transaction runs them; scripts go through `execute_batch` and are prepared for each use.
+- **Savepoints too (#84).**
+  `SqliteConnection` overrides the trait's `savepoint`, `rollback_to_savepoint` and `release_savepoint`, which went through `execute_batch`, so `SAVEPOINT keratine_1`, `ROLLBACK TO SAVEPOINT keratine_1` and `RELEASE SAVEPOINT keratine_1` are kept by their text as any statement; the pool names each depth the same way every time, so a connection keeps three statements for each depth it reaches.
 - **The handles stay safe by construction.**
   A statement is owned by the connection that prepared it, in its map or, while it runs, in the `&mut self` method that runs it, so it is never used from another connection or after its connection is closed; `SqliteConnection`'s `Drop` finalizes the statements it keeps before it closes its own handle.
-  `ksq_reset` is the shim's 24th function, and like the others it is safe at the handles that the driver passes and no others, as "SQLite through C, MySQL in Rattle" above says.
+  `ksq_reset` is the shim's 24th function and `ksq_stmt_reprepares` its 27th, and like the others they are safe at the handles that the driver passes and no others, as "SQLite through C, MySQL in Rattle" above says.
 
-`SqliteConnection::statements_prepared` counts the connection's calls to `sqlite3_prepare`, which the driver's tests read to show that a second run of the same SQL prepares nothing, and `cached_statements` how many it keeps.
-`notes/load.md` ("SQLite's statements kept (#71)") has what it saved.
+`SqliteConnection::statements_prepared` counts the connection's calls to `sqlite3_prepare`, which the driver's tests read to show that a second run of the same SQL prepares nothing, and `cached_statements` how many it keeps; a test of #84 compares the address of two results' column names to show that they are one list, and two after a column is renamed.
+`notes/load.md` ("SQLite's statements kept (#71)" and "SQLite's column names kept, and statements after a constraint error (#84)") has what each saved.
 
 ## SQLite's writers take turns (#72)
 

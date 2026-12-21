@@ -85,6 +85,47 @@ What the cache saves is clearer in the server's own work: 64,400 to 65,900 user-
 
 So the parse that #57 found the largest part of a `GET /api/todos` is gone, and stepping the kept statement is now the driver's largest part.
 
+## SQLite's column names kept, and statements after a constraint error (#84)
+
+Measured on 21 December 2026 from 09:39 to 09:43, on the 8-core machine of "Release and dev builds of the server (#57)" below, while three other sessions built, proved and loaded their own branches: the load average was between 33 and 61 through the runs, and is given for each.
+Before is `example-todo` at `d2f9aa5`, whose SQLite driver read a kept statement's column names into new strings at each run, and after keeps them with the statement, keeps a statement after a constraint error, and keeps savepoints ("SQLite's statements, kept per connection (#71)" in `decisions/drivers.md`); both were built by `bazel build --config=release //example-todo:todo`, and nothing else differed.
+Neither request breaks a constraint or takes a savepoint, so what can differ here is the names: a `GET /api/todos` reads two rows of four columns, and a `POST` is a transaction of an insert and a select of the new row.
+The client was `keratine-core/bench:load` at O3 from the before build, with `/api/todos 5 50 10`, and for a `POST` the body `'{"title":"load"}'`: 5 seconds over HTTP/1.1 on 50 kept-alive connections, then 5 over HTTP/2 on 50 connections of 10 streams each.
+Each run started a new server with its defaults on processors 0 to 3 (`taskset -c 0-3`, so 16 workers and a pool of 16), the client on 4 and 5, and two todos in a fresh SQLite file on `/dev/shm`; the two builds took turns, before, after, after and before, for each request in each of three sets, and each run waited until no other session's `load` was running.
+`perf` wasn't allowed (`perf_event_paranoid` was 4), so the server's processor time a request is its user and system time from `/proc/PID/stat` over the run, in clock ticks of 10 ms, divided by the requests.
+
+| Request | Set, at | Build | HTTP/1.1 | HTTP/2 x10 | Server's processor time a request, user and in all | Load average |
+|---|---|---|---|---|---|---|
+| `GET` | 1, 09:39:21 | before | 67,736/s, p99 6.24 ms | 78,447/s, p99 15.68 ms | 15.5 and 26.7 µs | 33 to 36 |
+| `GET` | 1, 09:39:31 | after | 68,255/s, p99 6.76 ms | 57,038/s, p99 21.00 ms | 14.7 and 26.0 µs | 36 to 40 |
+| `GET` | 1, 09:39:42 | after | 58,521/s, p99 7.91 ms | 61,468/s, p99 19.54 ms | 15.4 and 27.2 µs | 40 to 43 |
+| `GET` | 1, 09:39:53 | before | 53,144/s, p99 7.94 ms | 57,457/s, p99 24.08 ms | 16.2 and 28.7 µs | 43 to 47 |
+| `POST` | 1, 09:40:03 | before | 22,617/s, p99 17.51 ms | 19,888/s, p99 44.46 ms | 28.8 and 53.7 µs | 47 to 53 |
+| `POST` | 1, 09:40:14 | after | 23,741/s, p99 16.75 ms | 23,337/s, p99 35.80 ms | 28.1 and 53.0 µs | 48 to 50 |
+| `POST` | 1, 09:40:25 | after | 24,152/s, p99 14.90 ms | 22,637/s, p99 35.17 ms | 27.1 and 51.5 µs | 48 to 50 |
+| `POST` | 1, 09:40:35 | before | 23,256/s, p99 17.19 ms | 20,921/s, p99 39.90 ms | 28.4 and 52.0 µs | 49 to 50 |
+| `GET` | 2, 09:40:46 | before | 46,450/s, p99 10.01 ms | 37,068/s, p99 37.08 ms | 16.6 and 29.4 µs | 49 to 56 |
+| `GET` | 2, 09:40:57 | after | 47,178/s, p99 8.35 ms | 41,002/s, p99 31.22 ms | 15.7 and 29.2 µs | 56 to 59 |
+| `GET` | 2, 09:41:08 | after | 42,151/s, p99 10.59 ms | 46,015/s, p99 30.34 ms | 15.4 and 27.8 µs | 59 to 61 |
+| `GET` | 2, 09:41:19 | before | 46,920/s, p99 9.01 ms | 54,119/s, p99 21.55 ms | 16.2 and 28.6 µs | 58 to 61 |
+| `POST` | 2, 09:41:30 | before | 18,970/s, p99 39.51 ms | 21,570/s, p99 44.70 ms | 26.0 and 46.3 µs | 60 to 61 |
+| `POST` | 2, 09:41:42 | after | 22,659/s, p99 28.74 ms | 22,577/s, p99 48.01 ms | 25.9 and 47.9 µs | 60 |
+| `POST` | 2, 09:41:52 | after | 24,421/s, p99 19.66 ms | 23,341/s, p99 34.54 ms | 26.9 and 50.8 µs | 56 to 60 |
+| `POST` | 2, 09:42:03 | before | 25,297/s, p99 13.90 ms | 23,837/s, p99 32.58 ms | 27.8 and 52.1 µs | 54 to 56 |
+| `GET` | 3, 09:42:13 | before | 56,400/s, p99 7.13 ms | 63,306/s, p99 18.92 ms | 16.1 and 28.8 µs | 54 to 57 |
+| `GET` | 3, 09:42:23 | after | 70,696/s, p99 6.14 ms | 64,476/s, p99 17.31 ms | 14.7 and 26.5 µs | 57 |
+| `GET` | 3, 09:42:34 | after | 65,163/s, p99 6.13 ms | 82,221/s, p99 14.38 ms | 15.3 and 26.9 µs | 54 to 55 |
+| `GET` | 3, 09:42:44 | before | 56,169/s, p99 7.62 ms | 48,248/s, p99 27.61 ms | 15.7 and 27.4 µs | 55 to 58 |
+| `POST` | 3, 09:42:55 | before | 24,285/s, p99 15.69 ms | 20,058/s, p99 43.70 ms | 27.8 and 51.7 µs | 55 to 58 |
+| `POST` | 3, 09:43:06 | after | 20,822/s, p99 28.35 ms | 21,525/s, p99 40.70 ms | 27.0 and 50.6 µs | 53 to 55 |
+| `POST` | 3, 09:43:17 | after | 22,476/s, p99 27.17 ms | 22,119/s, p99 44.32 ms | 26.0 and 47.5 µs | 52 to 53 |
+| `POST` | 3, 09:43:27 | before | 21,958/s, p99 23.53 ms | 19,947/s, p99 46.01 ms | 28.1 and 52.0 µs | 52 |
+
+The server's user time for a `GET /api/todos` fell from a mean of 16.05 µs (15.5 to 16.6) to 15.2 µs (14.7 to 15.7), about 5%, and every run of after used less than both runs of before in its set; its time in all fell from 28.3 to 27.3 µs.
+A `POST`'s user time fell from 27.8 µs (26.0 to 28.8) to 26.8 µs (25.9 to 28.1), with one run of after above one of before in set 2; most of a `POST` is the kernel's and SQLite's commit, which nothing here changed.
+The rates moved with the machine's load more than with the build: the mean over six runs of each was 58,661/s against 54,470/s over HTTP/1.1 and 58,703/s against 56,441/s over HTTP/2 for a `GET`, and 23,045/s against 22,730/s and 22,589/s against 21,037/s for a `POST`, after first, which is within what one binary moved from set to set.
+Every one of the 9.5 million requests got a 200 or, for a `POST`, a 201, no server logged an error, and every one exited with status 0 on SIGTERM.
+
 ## SQLite's writers take turns (#72)
 
 Measured on 21 December 2026 from 04:31 to 04:38, on the 8-core machine of "Release and dev builds of the server (#57)" below, while other sessions proved their crates: the load average was between 9 and 61 through the runs, and is given for each.

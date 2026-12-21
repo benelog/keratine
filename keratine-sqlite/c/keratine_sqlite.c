@@ -103,15 +103,21 @@ int32_t ksq_step(uintptr_t statement) {
     return sqlite3_step((sqlite3_stmt *)statement);
 }
 
-/* Readies a statement for its next run: ends the run it was in, which lets go of any read of the database that it
- * held, and unbinds its parameters, which frees the copies of text and blobs that it held. It returns what
- * sqlite3_reset does, which repeats the error of the run's last step, if it failed. */
 /* Non-zero if the statement makes no change to the database file itself: true of SELECT and of BEGIN, COMMIT and
  * ROLLBACK, false of INSERT, UPDATE, DELETE, DDL and BEGIN IMMEDIATE. */
 int32_t ksq_stmt_readonly(uintptr_t statement) {
     return sqlite3_stmt_readonly((sqlite3_stmt *)statement);
 }
 
+/* How many times sqlite3_step has prepared the statement again by itself, after the schema that it was made under
+ * changed (SQLITE_SCHEMA), which may have changed its columns. */
+int32_t ksq_stmt_reprepares(uintptr_t statement) {
+    return sqlite3_stmt_status((sqlite3_stmt *)statement, SQLITE_STMTSTATUS_REPREPARE, 0);
+}
+
+/* Readies a statement for its next run: ends the run it was in, which lets go of any read of the database that it
+ * held, and unbinds its parameters, which frees the copies of text and blobs that it held. It returns what
+ * sqlite3_reset does, which repeats the error of the run's last step, if it failed. */
 int32_t ksq_reset(uintptr_t statement) {
     int32_t code = sqlite3_reset((sqlite3_stmt *)statement);
     sqlite3_clear_bindings((sqlite3_stmt *)statement);

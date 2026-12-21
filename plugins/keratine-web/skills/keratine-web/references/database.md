@@ -55,7 +55,9 @@ Options follow `?`, joined by `&`, and an option that the driver does not know i
 **SQLite.**
 A file is created if it is missing, in WAL mode with foreign keys enforced.
 `sqlite::memory:` is a private database for each connection, so its pool has one connection whatever is asked for.
-`SqliteOptions` has `busy_timeout(Duration)`, `setup(sql)` for a statement, such as a PRAGMA, that runs on each new connection, and `statement_cache(n)` for how many prepared statements each connection keeps by their SQL text, 64 by default and 0 for none.
+`SqliteOptions` has `busy_timeout(Duration)`, `setup(sql)` for a statement, such as a PRAGMA, that runs on each new connection, and `statement_cache(n)` for how many prepared statements each connection keeps by their SQL text, 64 by default and 0 for none, which `statement_cache=N` in the URL sets too, as `sqlite:todo.db?statement_cache=0`.
+A `?` in a file's name is written `%3F`, since the URL's options follow the first `?`.
+With SQLite's URI names, as `sqlite:file:todo.db?mode=ro`, every option other than `statement_cache` goes to SQLite, as `mode`, `cache` and `immutable`; with a plain name or `:memory:`, any other option is refused, unlike the other drivers' unknown options.
 SQLite has one writer at a time, so a pool's connections take turns to write: a statement that writes waits for the turn, which a transaction that may write holds from its `BEGIN IMMEDIATE` to its end, and fails with `Concurrency` after `busy_timeout`, 5 seconds by default.
 Reads don't wait, outside a transaction or in a read-only one, so a transaction that only reads is started `read_only()`, or it keeps writers out until it ends.
 
