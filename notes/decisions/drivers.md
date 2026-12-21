@@ -120,6 +120,14 @@ Both remedies that #90 named were measured at O3 against #72's build, and neithe
 - **Comments may stand before `INSERT` and `REPLACE`** in `insert`, line and block ones, since SQLite takes them there and a comment that names a statement is a habit worth keeping; before, `insert` refused them with a `Usage` error, where it didn't panic.
   A `WITH` before the INSERT is still refused.
   libSQL's driver sends a SELECT again after a lost connection, and now knows one behind a comment too.
+- **An INSERT that may update a row asks for its key with `RETURNING`** (#110).
+  For `INSERT … ON CONFLICT DO UPDATE` that updates, `sqlite3_changes` is 1 and `sqlite3_last_insert_rowid` stays at an earlier insert's, perhaps into another table: SQLite's driver gave 5 where the updated row's id was 1, and `sqld`, whose statement outside a transaction has a stream of its own, gave 0.
+  So both drivers add `RETURNING "key"`, as PostgreSQL's does, to a statement with the words `DO UPDATE` outside its strings, quoted names and comments; UPDATE is a word that SQLite reserves, so nothing but an upsert has the two together.
+  It goes after the statement's last token, before the `;` or the comment that ends it, and a statement with a `RETURNING` of its own, always its last clause, gets `, "key"` there; the driver reads the last column of the last row, since `last_insert_rowid` is the last row's too.
+  The key is always in quotes, since SQLite ignores the case of a quoted name too, and `keratine-sqlite` builds SQLite with `SQLITE_DQS=0`, so a name that no column has is an error and not a string.
+  So in an upsert alone `key` has to name a column with an integer, where a plain INSERT's id is the row id whatever `key` says.
+- **A plain INSERT still takes the last insert id.**
+  Adding `RETURNING` to every INSERT was rejected: it took 0.5 to 1.2 µs more an insert, where looking for `DO UPDATE` took about 0.2 µs (`notes/load.md`, "Finding an upsert in an INSERT (#110)"), and it would fail for a `key` that isn't the column's name, which SQLite's driver has never read.
 
 ## MySQL details
 
@@ -172,6 +180,7 @@ Three things kept that from being true, and each now has one answer for every dr
   `insert(sql, params, key)` returns the key on every database: the SQLite and MySQL drivers take the id that the INSERT's reply reports, and the PostgreSQL driver appends `RETURNING key`, as JDBC's generated keys do on PostgreSQL.
   PostgreSQL's `RETURNING` goes after the statement's last word, before the `;` and the comments that may end the SQL, which stay for the server's log.
   At the very end, as it was until #118, a line comment swallowed it, so the row was written and the caller was told that none was; a line break before it was rejected, since after `; -- note` it would start a second statement.
+  An upsert on SQLite and libSQL is asked with `RETURNING` too ("SQLite's SQL, read by both of its drivers (#109, #110)" above).
   The column is named by the caller, since PostgreSQL can't say which column is the key, and a plain name goes unquoted, so that PostgreSQL folds its case as it folded the table's.
 
 What still differs is SQL that the databases spell differently, such as a table's definition (`AUTOINCREMENT`, `AUTO_INCREMENT`, `GENERATED ALWAYS AS IDENTITY`).

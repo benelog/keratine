@@ -21,7 +21,8 @@
 //! - **Batches:** `execute_many` is Hrana's `batch`, up to a thousand rows for each exchange, whose every step runs
 //!   only if the one before it succeeded, so it stops at the first error and keeps the rows before it, as SQLite's
 //!   batch does outside a transaction.
-//! - **`insert`** returns the `last_insert_rowid` that the server reports with the INSERT, as the SQLite driver does.
+//! - **`insert`** returns the `last_insert_rowid` that the server reports with the INSERT, as the SQLite driver does, and the
+//!   key that `RETURNING` gives for an INSERT that may update a row, `ON CONFLICT … DO UPDATE`.
 //! - **Values** are SQLite's five. An integer travels as text in both directions, so all 64 bits arrive; a blob as
 //!   base64; a NaN as NULL, as SQLite binds it, and an infinite float, which JSON can't carry, is refused.
 //! - **Only a SELECT is sent twice.** If a kept HTTP connection fails before anything of the response came, a

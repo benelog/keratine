@@ -138,6 +138,7 @@ db.execute_batch("CREATE TABLE IF NOT EXISTS a (id INTEGER); CREATE TABLE IF NOT
 | `execute_batch(sql)` | Nothing; several statements separated by `;`, with no parameters, as a schema script is |
 
 `insert` gets the new row's id the same way on every database: from SQLite's, MySQL's and libSQL's last insert id, and from PostgreSQL by appending `RETURNING key`.
+An `INSERT ... ON CONFLICT (...) DO UPDATE` on SQLite and libSQL gets the updated row's id, by `RETURNING key` too, so there `key` has to be the column's name.
 So write a plain INSERT, without `RETURNING`, and name the key column.
 On SQLite and libSQL, comments may stand before the `INSERT`; a `WITH` may not.
 A parameter never becomes part of the SQL text on any driver, so values from a request are safe as parameters and never as `format!` into the SQL.

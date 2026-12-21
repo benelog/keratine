@@ -103,6 +103,23 @@ fn inserts(db: &Database) -> Result<(), DbError> {
     let line = db.insert("-- 사용자 추가\nINSERT INTO keratine_word (name) VALUES (?)", params!["하나"], "id")?;
     let block = db.insert("/* 사용자 추가 */ INSERT INTO keratine_word (name) VALUES (?)", params!["둘"], "id")?;
     check("insert takes comments before the INSERT", (line, block) == (1, 2))?;
+
+    let upserts = [
+        "INSERT INTO keratine_word (name) VALUES (?) ON CONFLICT (name) DO UPDATE SET seen = seen + 1",
+        "INSERT INTO keratine_word (name) VALUES (?) ON CONFLICT (name) DO UPDATE SET seen = seen + 1 -- 끝",
+        "INSERT INTO keratine_word (name) VALUES (?) ON CONFLICT (name) DO UPDATE SET seen = seen + 1 RETURNING seen, name;",
+    ];
+    for sql in upserts {
+        // An insert into another table, whose id the server would report again.
+        let other = db.insert("INSERT INTO keratine_other DEFAULT VALUES", params![], "id")?;
+        let updated = db.insert(sql, params!["하나"], "id")?;
+        check(&format!("an upsert that updates returns the updated row's id, {} after {}", updated, other), other >= 5 && updated == 1)?;
+    }
+    check("an upsert that inserts returns the new row's id", db.insert(upserts[0], params!["셋"], "id")? == 3)?;
+    let nothing = db.insert("INSERT INTO keratine_word (name) VALUES (?) ON CONFLICT (name) DO NOTHING", params!["하나"], "id");
+    check("an insert that adds no row is an error", kind_of(&nothing) == Some(ErrorKind::Statement))?;
+    let returning = db.insert("INSERT INTO keratine_word (name) VALUES (?) RETURNING name -- 끝", params!["넷"], "id")?;
+    check("an INSERT with a RETURNING of its own returns the new row's id", returning == 4)?;
     db.execute_batch("DROP TABLE keratine_word; DROP TABLE keratine_other")
 }
 

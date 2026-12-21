@@ -12,6 +12,37 @@ pub fn starts_with_keyword(sql: &str, keyword: &str) -> bool {
     }
 }
 
+/// An INSERT that may update a row in place of adding one, `ON CONFLICT … DO UPDATE`, with the column `key` as the last
+/// of what it returns; `None` for any other statement.
+///
+/// SQLite's `last_insert_rowid` says nothing of a row that was updated: it stays at an earlier insert's, perhaps into
+/// another table. So such a statement gets a `RETURNING "key"` after its last token, before a `;` or a comment that
+/// ends it, or `, "key"` if it has a `RETURNING` of its own, which is its last clause.
+pub fn upsert_returning(sql: &str, key: &str) -> Option<String> {
+    let mut tokens = Tokens::new(sql);
+    let mut end = 0;
+    let mut after_do = false;
+    let mut updates = false;
+    let mut returns = false;
+    while let Some(token) = tokens.next() {
+        // UPDATE and RETURNING are words that SQLite reserves, so neither is a name here.
+        updates = updates || (after_do && token.is("UPDATE"));
+        returns = returns || token.is("RETURNING");
+        after_do = token.is("DO");
+        if !token.is(";") {
+            end = tokens.at;
+        }
+    }
+    if !updates {
+        return None;
+    }
+    // A token ends at a character's end, so `sql` splits there.
+    let (statement, rest) = sql.split_at_checked(end)?;
+    let clause = if returns { "," } else { " RETURNING" };
+    // Always quoted: SQLite ignores the case of a quoted name too.
+    Some(format!("{}{} \"{}\"{}", statement, clause, key.replace('"', "\"\""), rest))
+}
+
 /// One token: a word, a quoted name or string, or a single byte of anything else.
 #[derive(Clone, Copy)]
 struct Token<'a> {

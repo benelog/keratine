@@ -1280,3 +1280,14 @@ The machine was very busy, with three other sessions building and a load average
 | Processor time a request, mean of five | 43.4 µs (40.3 to 45.9) | 44.3 µs (37.7 to 50.2) |
 
 The difference is within the noise, which would hide one of a few percent.
+
+## Finding an upsert in an INSERT (#110)
+
+Measured on 22 December 2026 on the same 8-core machine, with other sessions' builds at a load average of 26, by a scratch program built at O3 that ran `INSERT INTO todo (title, done) VALUES (?, ?)` on one connection, 2,000 at a time and each way in turn, 200 times; the table has the best of the 200 in each of three runs, in nanoseconds a statement.
+
+| Database | `execute` | `insert`, which looks for `DO UPDATE` | `query` with `RETURNING id` | The look alone |
+|---|---|---|---|---|
+| In memory | 1,020 to 1,191 | 1,282 to 1,436 | 2,136 to 2,729 | 173 to 212 |
+| A file in `/dev/shm`, in WAL mode | 6,099 to 6,242 | 6,575 to 7,657 | 7,106 to 7,783 | 170 to 178 |
+
+So the look costs a plain INSERT about 0.2 µs, 3% of one to a file in memory, and less of one to a disk.

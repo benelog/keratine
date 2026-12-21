@@ -281,7 +281,7 @@ let titles = db.query_map("SELECT title FROM todo ORDER BY id", params![], |row|
 The rest of the code is the same for every database:
 
 - Parameters are `?` everywhere; the PostgreSQL driver numbers them as `$1`, `$2`, … itself.
-- `insert` returns the key that the database generated, from SQLite's, MySQL's and libSQL's last insert id, and from PostgreSQL by `RETURNING`.
+- `insert` returns the key that the database generated, from SQLite's, MySQL's and libSQL's last insert id, and from PostgreSQL by `RETURNING`, as from SQLite and libSQL for an `ON CONFLICT … DO UPDATE`, which gives the updated row's.
 - Each connection to SQLite, MySQL or PostgreSQL keeps up to 64 of the statements it prepared, by their SQL text, so a statement run again isn't parsed again; `statement_cache=N` in the URL changes how many, and `statement_cache=0` keeps none.
 - SQLite's writers take turns in Rattle: a pool's connections wait for one writer to commit and are woken when it does, rather than sleeping in SQLite's busy handler, and a transaction that isn't read-only takes the turn at `BEGIN IMMEDIATE`, so it never fails for another writer; reads don't wait.
 - Values come back alike: integers as `Int`, a boolean as 1 or 0, which `row.get::<bool>` reads, and NUMERIC and dates as text.

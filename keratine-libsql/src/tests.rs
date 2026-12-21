@@ -380,3 +380,19 @@ fn insert_takes_comments_before_its_keyword() {
     }
     assert_eq!(server.join().unwrap().len(), 2);
 }
+
+const UPDATED: &str = "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":\
+    {\"cols\":[{\"name\":\"id\"}],\"rows\":[[{\"type\":\"integer\",\"value\":\"3\"}]],\"affected_row_count\":1,\"last_insert_rowid\":\"7\"}}}]}";
+const NO_ROWS: &str = "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":\
+    {\"cols\":[{\"name\":\"id\"}],\"rows\":[],\"affected_row_count\":0,\"last_insert_rowid\":\"7\"}}}]}";
+
+#[test]
+fn an_upsert_asks_for_the_key_of_its_row() {
+    let (port, server) = serve(vec![UPDATED, NO_ROWS]);
+    let mut connection = connect(port);
+    let upsert = "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET b = 1 -- 끝";
+    assert_eq!(connection.insert(upsert, &[], "id").unwrap(), 3);
+    assert_eq!(connection.insert(upsert, &[], "id").unwrap_err().kind(), ErrorKind::Statement);
+    let bodies = server.join().unwrap();
+    assert!(bodies[0].contains("SET b = 1 RETURNING \\\"id\\\" -- 끝") && bodies[0].contains("\"want_rows\":true"), "{}", bodies[0]);
+}

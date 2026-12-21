@@ -2,8 +2,8 @@
 
 use kera_json::Json;
 use keratine_client::{ClientError, Request};
-use keratine_db::{Connection, DbError, ErrorKind, Row, TransactionOptions, Value};
-use keratine_sqlite_sql::starts_with_keyword;
+use keratine_db::{Connection, DbError, ErrorKind, Fetch, Row, TransactionOptions, Value};
+use keratine_sqlite_sql::{starts_with_keyword, upsert_returning};
 
 use crate::options::LibsqlOptions;
 use crate::wire;
@@ -229,9 +229,25 @@ impl Connection for LibsqlConnection {
 
     /// The key is the row id that the server reports with the INSERT's result, whatever `key` names, as SQLite's is.
     /// Comments may stand before the INSERT.
-    fn insert(&mut self, sql: &str, params: &[Value], _key: &str) -> Result<i64, DbError> {
+    ///
+    /// One that may update a row in place of adding one, `ON CONFLICT … DO UPDATE`, asks for the column `key` with
+    /// `RETURNING` instead, since the last insert id then stays at an earlier insert's (#110). Of several rows, both
+    /// give the last one's.
+    fn insert(&mut self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
         if !starts_with_keyword(sql, "INSERT") && !starts_with_keyword(sql, "REPLACE") {
             return Err(DbError::usage("insert takes an INSERT or a REPLACE, whose new row has the key"));
+        }
+        if let Some(returning) = upsert_returning(sql, key) {
+            let mut last = None;
+            self.query_each(&returning, params, Fetch::Configured, &mut |row| {
+                last = Some(row.get_at::<i64>(row.len().saturating_sub(1)));
+                Ok(())
+            })?;
+            return match last {
+                Some(Ok(id)) => Ok(id),
+                Some(Err(_)) => Err(DbError::statement(&format!("the row's {} is not an integer", key))),
+                None => Err(DbError::statement("the INSERT added no row")),
+            };
         }
         let outcome = self.run(sql, params, false)?;
         if outcome.affected == 0 {

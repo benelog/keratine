@@ -7,6 +7,7 @@ It came from til, which wrote it as `til_libsql` to move from Go to Keratine and
 ## Checking it against a live server
 
 `live_check` creates two tables, writes every kind of value, reads it back, and checks a unique and a foreign key violation, bad SQL, parameters that don't match, a second statement refused, and `insert` refused for what is not an INSERT.
+It inserts behind comments, and has upserts that update return the updated row's id after an insert into another table.
 Then it checks transactions: a commit, a rollback, a nested one that fails, undone to its savepoint with the outer one committed, a script inside one, one that fails before its own `COMMIT` and leaves nothing, and a read-only one refused before it starts.
 One rests for 12 seconds, past the server's limit for a stream (`STREAM_EXPIRED`), and its next statements and its commit fail with `Connection`, with none of its rows kept.
 It sets two connections against each other: one holds the write lock in a transaction while the other's statement waits, the server ends the first after about five seconds and runs the second, and the first gets `ErrorKind::Concurrency`, loses its changes, and passes when it runs again.
@@ -21,6 +22,7 @@ bazel run //example-todo:todo -- --db http://127.0.0.1:8099 --port 8090
 
 It passed against `sqld` 0.24.33 (ebdb7b6d, 2026-12-16), from `ghcr.io/tursodatabase/libsql-server:latest`, on 20 December 2026, over plain HTTP, with no token and again with one, which a server without authentication ignores; the same URL with a token and a host other than this machine was refused before connecting.
 It passed again against the same `sqld` 0.24.33 on 21 December 2026, over plain HTTP with no token, after the driver came to copy its text with `String::from` in place of `to_string()` (#83).
+It passed on 22 December 2026 against the same `sqld` 0.24.33, over plain HTTP with no token, with the comments of #109 and the upserts of #110, which returned 0 before.
 `execute_many` took 2,500 rows in 3.4 to 4.6 s on its own, since each step commits by itself, and in 76 to 88 ms in a transaction; 200 statements one at a time took 0.85 to 1.0 s.
 The example served its API on the same server that day: a todo added, changed, listed by `done`, deleted, and the page rendered.
 

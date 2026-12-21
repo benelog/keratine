@@ -19,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use keratine_db::{percent_decode, Connect, Connection, Database, DbError, DbTarget, Driver, ErrorKind, Fetch, PoolConfig, Row, TransactionOptions, Value};
-use keratine_sqlite_sql::starts_with_keyword;
+use keratine_sqlite_sql::{starts_with_keyword, upsert_returning};
 
 const SQLITE_OK: i32 = 0;
 const SQLITE_ROW: i32 = 100;
@@ -661,10 +661,26 @@ impl Connection for SqliteConnection {
 
     /// The key is the row id that SQLite reports for the connection's last INSERT, whatever `key` names: an
     /// `INTEGER PRIMARY KEY` column is the row id under another name. Comments may stand before the INSERT.
-    fn insert(&mut self, sql: &str, params: &[Value], _key: &str) -> Result<i64, DbError> {
+    ///
+    /// One that may update a row in place of adding one, `ON CONFLICT … DO UPDATE`, asks for the column `key` with
+    /// `RETURNING` instead, since the last insert id then stays at an earlier insert's (#110). Of several rows, both
+    /// give the last one's.
+    fn insert(&mut self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
         let inserts = starts_with_keyword(sql, "INSERT") || starts_with_keyword(sql, "REPLACE");
         if !inserts {
             return Err(DbError::usage("insert takes an INSERT or a REPLACE, whose new row has the key"));
+        }
+        if let Some(returning) = upsert_returning(sql, key) {
+            let mut last = None;
+            self.query_each(&returning, params, Fetch::Configured, &mut |row| {
+                last = Some(row.get_at::<i64>(row.len().saturating_sub(1)));
+                Ok(())
+            })?;
+            return match last {
+                Some(Ok(id)) => Ok(id),
+                Some(Err(_)) => Err(DbError::statement(&format!("the row's {} is not an integer", key))),
+                None => Err(DbError::statement("the INSERT added no row")),
+            };
         }
         if self.execute(sql, params)? == 0 {
             return Err(DbError::statement("the INSERT added no row"));

@@ -756,3 +756,46 @@ fn insert_takes_comments_before_its_keyword() {
         assert_eq!(db.insert(refused, params![], "id").unwrap_err().kind(), ErrorKind::Usage, "{}", refused);
     }
 }
+
+#[test]
+fn an_upsert_that_updates_gives_the_updated_rows_id() {
+    let mut db = SqliteOptions::memory().open().unwrap();
+    db.execute_batch("CREATE TABLE word (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, seen INTEGER NOT NULL DEFAULT 1)").unwrap();
+    db.execute_batch("CREATE TABLE other (id INTEGER PRIMARY KEY); INSERT INTO other VALUES (4)").unwrap();
+    let plain = "INSERT INTO word (name) VALUES (?)";
+    assert_eq!(db.insert(plain, params!["하나"], "id").unwrap(), 1);
+    assert_eq!(db.insert(plain, params!["둘"], "id").unwrap(), 2);
+    let upserts = [
+        "INSERT INTO word (name) VALUES (?) ON CONFLICT (name) DO UPDATE SET seen = seen + 1",
+        "INSERT INTO word (name) VALUES (?) ON CONFLICT (name) do /* or */ update SET seen = seen + 1 ;\n",
+        "-- 단어\nINSERT INTO word (name) VALUES (?) ON CONFLICT (name) DO UPDATE SET seen = seen + 1 -- the end",
+        "INSERT INTO word (name) VALUES (?) ON CONFLICT (name) DO UPDATE SET seen = seen + 1 /* never closed",
+        "INSERT INTO word (name) VALUES (?) ON CONFLICT (name) DO UPDATE SET seen = seen + 1 RETURNING seen, name -- 끝",
+        "INSERT INTO word (name) VALUES (?) ON CONFLICT (name) DO UPDATE SET seen = seen + 1 RETURNING *;",
+    ];
+    for sql in upserts {
+        // An insert into another table, whose id SQLite would report again.
+        assert!(db.insert("INSERT INTO other DEFAULT VALUES", params![], "id").unwrap() >= 5);
+        assert_eq!(db.insert(sql, params!["하나"], "id").unwrap(), 1, "{}", sql);
+        assert_eq!(db.insert(sql, params!["둘"], "ID").unwrap(), 2, "{}", sql);
+    }
+    assert_eq!(db.query("SELECT seen FROM word WHERE id = 1", params![]).unwrap()[0].get::<i64>("seen").unwrap(), 7);
+
+    // One that inserts gives the new row's id, and of several rows the last one's, as a plain INSERT does.
+    assert_eq!(db.insert(upserts[0], params!["셋"], "id").unwrap(), 3);
+    let several = "INSERT INTO word (name) VALUES (?), (?) ON CONFLICT (name) DO UPDATE SET seen = 0";
+    assert_eq!(db.insert(several, params!["넷", "둘"], "id").unwrap(), 2);
+    // One that neither inserts nor updates has no row, as a plain INSERT that adds none.
+    let never = "INSERT INTO word (name) VALUES (?) ON CONFLICT (name) DO UPDATE SET seen = 0 WHERE FALSE";
+    let nothing = "INSERT INTO word (name) VALUES (?) ON CONFLICT (name) DO NOTHING";
+    for sql in [never, nothing] {
+        assert_eq!(db.insert(sql, params!["하나"], "id").unwrap_err().message(), "the INSERT added no row", "{}", sql);
+    }
+    assert!(db.insert(upserts[0], params!["하나"], "nokey").is_err());
+    assert!(db.insert(upserts[0], params!["하나"], "name").is_err());
+
+    // A plain INSERT with a RETURNING or a comment of its own is as it was.
+    assert_eq!(db.insert("INSERT INTO word (name) VALUES (?) RETURNING name", params!["다섯"], "id").unwrap(), 5);
+    assert_eq!(db.insert("INSERT INTO word (name) VALUES (?) -- ON CONFLICT DO UPDATE", params!["여섯"], "id").unwrap(), 6);
+    assert_eq!(db.insert("INSERT INTO word (name) VALUES ('do update ' || ?)", params!["일곱"], "id").unwrap(), 7);
+}

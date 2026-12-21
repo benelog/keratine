@@ -1,4 +1,4 @@
-use crate::starts_with_keyword;
+use crate::{starts_with_keyword, upsert_returning};
 
 #[test]
 fn a_keyword_is_found_after_spaces_and_comments() {
@@ -22,5 +22,41 @@ fn another_word_is_not_the_keyword() {
         "/*/ INSERT", "- INSERT", "'INSERT'", "\"INSERT\" INTO t", "[INSERT]", ":INSERT", ";INSERT", "UPDATE t",
     ] {
         assert!(!starts_with_keyword(sql, "INSERT"), "{}", sql);
+    }
+}
+
+#[test]
+fn an_upsert_returns_its_key_last() {
+    let upsert = "INSERT INTO t (a) VALUES (?) ON CONFLICT (a) DO UPDATE SET b = 1";
+    let cases = [
+        ("", " RETURNING \"id\""),
+        (" ; ;\n", " RETURNING \"id\" ; ;\n"),
+        (" -- 끝", " RETURNING \"id\" -- 끝"),
+        (" -- RETURNING a", " RETURNING \"id\" -- RETURNING a"),
+        ("/* never closed", " RETURNING \"id\"/* never closed"),
+        (" returning a, '이름' ; -- 끝", " returning a, '이름', \"id\" ; -- 끝"),
+        (", c = 'returning'", ", c = 'returning' RETURNING \"id\""),
+        (", c = :returning", ", c = :returning RETURNING \"id\""),
+        (", c = \"닫지 않음", ", c = \"닫지 않음 RETURNING \"id\""),
+    ];
+    for (tail, expected) in cases {
+        assert_eq!(upsert_returning(&format!("{}{}", upsert, tail), "id"), Some(format!("{}{}", upsert, expected)));
+    }
+    assert_eq!(upsert_returning("x do/* or */Update", "a\"b").unwrap(), "x do/* or */Update RETURNING \"a\"\"b\"");
+}
+
+#[test]
+fn a_statement_that_updates_no_row_in_place_of_adding_one_is_left_alone() {
+    for sql in [
+        "",
+        "INSERT INTO t (a) VALUES (?)",
+        "INSERT INTO t (a) VALUES (?) RETURNING a",
+        "INSERT INTO t (a) VALUES (?) ON CONFLICT (a) DO NOTHING",
+        "INSERT INTO t (a) VALUES ('ON CONFLICT DO UPDATE') -- DO UPDATE",
+        "/* DO UPDATE */ INSERT INTO \"DO UPDATE\" ([DO UPDATE], `DO UPDATE`) VALUES (:do, 'it''s DO UPDATE')",
+        "INSERT INTO t (do) SELECT updated FROM u",
+        "REPLACE INTO t (a) VALUES (?)",
+    ] {
+        assert_eq!(upsert_returning(sql, "id"), None, "{}", sql);
     }
 }
