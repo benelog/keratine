@@ -19,6 +19,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use keratine_db::{percent_decode, Connect, Connection, Database, DbError, DbTarget, Driver, ErrorKind, Fetch, PoolConfig, Row, TransactionOptions, Value};
+use keratine_sqlite_sql::starts_with_keyword;
 
 const SQLITE_OK: i32 = 0;
 const SQLITE_ROW: i32 = 100;
@@ -621,11 +622,6 @@ impl SqliteConnection {
     }
 }
 
-fn starts_with_keyword(sql: &str, keyword: &str) -> bool {
-    let trimmed = sql.trim_start();
-    trimmed.len() >= keyword.len() && trimmed[..keyword.len()].eq_ignore_ascii_case(keyword)
-}
-
 impl SqliteConnection {
     /// How many times this connection has prepared a statement; a statement that it kept is run again without one.
     pub fn statements_prepared(&self) -> u64 {
@@ -664,7 +660,7 @@ impl Connection for SqliteConnection {
     }
 
     /// The key is the row id that SQLite reports for the connection's last INSERT, whatever `key` names: an
-    /// `INTEGER PRIMARY KEY` column is the row id under another name.
+    /// `INTEGER PRIMARY KEY` column is the row id under another name. Comments may stand before the INSERT.
     fn insert(&mut self, sql: &str, params: &[Value], _key: &str) -> Result<i64, DbError> {
         let inserts = starts_with_keyword(sql, "INSERT") || starts_with_keyword(sql, "REPLACE");
         if !inserts {

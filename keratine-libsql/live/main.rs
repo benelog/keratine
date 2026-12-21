@@ -94,6 +94,18 @@ fn values(db: &Database) -> Result<(), DbError> {
     Ok(())
 }
 
+fn inserts(db: &Database) -> Result<(), DbError> {
+    db.execute_batch(
+        "DROP TABLE IF EXISTS keratine_word; DROP TABLE IF EXISTS keratine_other;
+         CREATE TABLE keratine_word (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, seen INTEGER NOT NULL DEFAULT 1);
+         CREATE TABLE keratine_other (id INTEGER PRIMARY KEY); INSERT INTO keratine_other VALUES (4)",
+    )?;
+    let line = db.insert("-- 사용자 추가\nINSERT INTO keratine_word (name) VALUES (?)", params!["하나"], "id")?;
+    let block = db.insert("/* 사용자 추가 */ INSERT INTO keratine_word (name) VALUES (?)", params!["둘"], "id")?;
+    check("insert takes comments before the INSERT", (line, block) == (1, 2))?;
+    db.execute_batch("DROP TABLE keratine_word; DROP TABLE keratine_other")
+}
+
 fn transactions(db: &Database) -> Result<(), DbError> {
     db.transaction(|tx| {
         tx.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["in a transaction"])?;
@@ -235,6 +247,7 @@ fn run(url: &str, token: &str) -> Result<(), DbError> {
     };
     println!("target {:?}", db.target());
     values(&db)?;
+    inserts(&db)?;
     transactions(&db)?;
     concurrency(&db)?;
     large(&db)?;

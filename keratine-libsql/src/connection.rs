@@ -3,6 +3,7 @@
 use kera_json::Json;
 use keratine_client::{ClientError, Request};
 use keratine_db::{Connection, DbError, ErrorKind, Row, TransactionOptions, Value};
+use keratine_sqlite_sql::starts_with_keyword;
 
 use crate::options::LibsqlOptions;
 use crate::wire;
@@ -21,13 +22,6 @@ pub struct LibsqlConnection {
     baton: Option<String>,
     /// Where the open stream's next request goes, if the server named another base URL for it.
     stream_base: Option<String>,
-}
-
-fn starts_with_keyword(sql: &str, keyword: &str) -> bool {
-    match sql.trim_start().get(..keyword.len()) {
-        Some(start) => start.eq_ignore_ascii_case(keyword),
-        None => false,
-    }
 }
 
 /// A failure before anything of a response came: the kept connection was closed, or none could be made.
@@ -234,6 +228,7 @@ impl Connection for LibsqlConnection {
     }
 
     /// The key is the row id that the server reports with the INSERT's result, whatever `key` names, as SQLite's is.
+    /// Comments may stand before the INSERT.
     fn insert(&mut self, sql: &str, params: &[Value], _key: &str) -> Result<i64, DbError> {
         if !starts_with_keyword(sql, "INSERT") && !starts_with_keyword(sql, "REPLACE") {
             return Err(DbError::usage("insert takes an INSERT or a REPLACE, whose new row has the key"));

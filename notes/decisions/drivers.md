@@ -108,6 +108,19 @@ Both remedies that #90 named were measured at O3 against #72's build, and neithe
   A writer that comes while the turn is free takes it ahead of one that has been woken, as #72's turn allows too ("Fast rather than fair" above); with no lock to pass, such writers win more often, and a woken writer that loses sleeps again, which may be why the rate fell, though nothing here measured it.
   Alone, the lighter turn costs 54 to 103 ns a `take` and `give_back` against 483 to 1,044 ns, in the test harness's dev build, so it saves under a microsecond on a write that no other writer waits for, a hundredth of a `POST`, and nothing once writers queue; a turn that sleeps pays for the sleep and the wake-up, and both versions sleep.
 
+## SQLite's SQL, read by both of its drivers (#109, #110)
+
+`insert` has to know a little of the SQL it is given, on SQLite and on libSQL alike, so `keratine_sqlite_sql`, a crate in `keratine-sqlite/sql`, splits a statement into SQLite's tokens and answers for both.
+
+- **It knows spaces, comments, quotes, words and parameters, and parses nothing.**
+  SQLite refuses SQL that is wrong; the crate only has to agree with it on where a comment or a string ends, so an unclosed one runs to the end of the text, and `[name]` and `` `name` `` are quoted names.
+- **A crate, not a copy in each driver.**
+  Each driver had a `starts_with_keyword` of its own, and they had grown apart: SQLite's sliced the text at the keyword's length, which can be inside a character, as in `-- 사용자 추가`, and that panic ended the process, while libSQL's used `get(..)` (#109).
+  `keratine-libsql` can't take it from `keratine-sqlite`, which links C, and the core of `keratine-db` knows no database, so it is a crate that depends on std alone.
+- **Comments may stand before `INSERT` and `REPLACE`** in `insert`, line and block ones, since SQLite takes them there and a comment that names a statement is a habit worth keeping; before, `insert` refused them with a `Usage` error, where it didn't panic.
+  A `WITH` before the INSERT is still refused.
+  libSQL's driver sends a SELECT again after a lost connection, and now knows one behind a comment too.
+
 ## MySQL details
 
 - Parameters always go through server-side prepared statements, so a parameter never becomes SQL text.

@@ -365,3 +365,18 @@ fn a_base_url_that_leaves_tls_is_refused() {
     let plain = connect(1);
     assert_eq!(plain.checked_base("http://other.local:8080").unwrap(), "http://other.local:8080");
 }
+
+#[test]
+fn insert_takes_comments_before_its_keyword() {
+    let (port, server) = serve(vec![INSERTED, INSERTED]);
+    let mut connection = connect(port);
+    let commented = ["-- 사용자 추가\nINSERT INTO t (a) VALUES (1)", "/* 사용자 추가 */ replace INTO t (a) VALUES (1)"];
+    for sql in commented {
+        assert_eq!(connection.insert(sql, &[], "id").unwrap(), 7);
+    }
+    // These are refused before anything is sent.
+    for refused in ["사용자", "-- 사용자 INSERT", "/* INSERT", "/* INSERT */ UPDATE t SET a = 1", ""] {
+        assert_eq!(connection.insert(refused, &[], "id").unwrap_err().kind(), ErrorKind::Usage, "{}", refused);
+    }
+    assert_eq!(server.join().unwrap().len(), 2);
+}

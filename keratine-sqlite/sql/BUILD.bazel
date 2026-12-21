@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# What a driver reads of SQL in SQLite's dialect, for keratine-sqlite and keratine-libsql, with no C.
+rattle_library(
+    name = "keratine_sqlite_sql",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "keratine_sqlite_sql_test",
+    size = "small",
+    crate = ":keratine_sqlite_sql",
+)

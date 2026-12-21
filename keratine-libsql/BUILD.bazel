@@ -9,6 +9,7 @@ rattle_library(
         "//kera-tls:kera_tls",
         "//keratine-client:keratine_client",
         "//keratine-db:keratine_db",
+        "//keratine-sqlite/sql:keratine_sqlite_sql",
         "@rattle//library/std",
     ],
 )

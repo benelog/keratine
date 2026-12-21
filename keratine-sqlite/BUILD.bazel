@@ -15,6 +15,7 @@ rattle_library(
     cc_deps = [":sqlite_shim"],
     deps = [
         "//keratine-db:keratine_db",
+        "//keratine-sqlite/sql:keratine_sqlite_sql",
         "@rattle//library/std",
     ],
 )

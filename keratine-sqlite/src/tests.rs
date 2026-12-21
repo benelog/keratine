@@ -738,3 +738,21 @@ fn a_transaction_that_or_rollback_ended_runs_nothing_more() {
     db.execute(insert, params!["written"]).unwrap();
     assert_eq!(names(&db), vec!["kept".to_string(), "written".to_string()]);
 }
+
+#[test]
+fn insert_takes_comments_before_its_keyword() {
+    let mut db = SqliteOptions::memory().open().unwrap();
+    db.execute_batch(schema()).unwrap();
+    // The first bytes of each comment put the end of a keyword, byte 6 or 7, inside a character.
+    let commented = [
+        "-- 사용자 추가\nINSERT INTO deck (name) VALUES (?)",
+        "/* 사용자 추가 */ INSERT INTO deck (name) VALUES (?)",
+        "\n  -- one\n  /* two\n -- */ -- 셋\n\treplace INTO deck (name) VALUES (?)",
+    ];
+    for (i, sql) in commented.iter().enumerate() {
+        assert_eq!(db.insert(sql, params![format!("deck {}", i)], "id").unwrap(), i as i64 + 1, "{}", sql);
+    }
+    for refused in ["사용자", "-- 사용자 INSERT", "/* 사용자 INSERT", "-- INSERT\nUPDATE deck SET name = 'x'", "추가 INSERT", "-", "/", ""] {
+        assert_eq!(db.insert(refused, params![], "id").unwrap_err().kind(), ErrorKind::Usage, "{}", refused);
+    }
+}
