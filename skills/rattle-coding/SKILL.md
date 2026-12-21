@@ -229,6 +229,9 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **`o3` can select on a Starlark flag, and then only the verdict is built again.**
   `o3 = select({"//:release_build": True, "//conditions:default": False})` on `example-todo`'s binary, with `bool_flag` `//:release` and `build:release --//:release` (#57), built at O3 after a dev build in 17.5 s, 4 actions run and 514 from the action cache, in the same `bazel-out/k8-fastbuild`; `-c opt` would rename that directory and prove every crate again.
   The `rattle_binary` macro takes a `select` for `o3`, and `rattle_test`'s harness doesn't take `o3`, so tests stay on the dev build.
+- **`--test_filter` runs every test; one test runs by its id, from the harness.**
+  `bazel test //keratine-core:keratine_core_test --test_filter=NAME` ran all 51 tests of the crate (#94), since `run_tests.sh` reads no filter.
+  After `bazel build` of the test, `bazel-bin/PKG/CRATE.tests.test-list` gives each test's id before its name, and `bazel-bin/PKG/TEST_harness ID` runs that one, ending with status 50 when it passed, 132 when it panicked, and 52 when the test is in the other harness, `TEST_io_harness`; that is how a test was run 30 times in a row, and with a planted bug, in seconds.
 
 ### A `.rt` module in a `.rs` crate
 

@@ -258,12 +258,22 @@ impl H2Conn {
     }
 
     /// Notes that the connection was armed under `token`, or, with `None`, that it was taken out of the table.
-    pub(crate) fn armed(&self, token: Option<u64>) {
+    pub(crate) fn armed(&self, shared: &Shared, token: Option<u64>) {
         let mut state = self.state.lock().unwrap();
         if token.is_some() {
             state.is_watched = true;
         }
         state.token = token;
+        // A worker that left bytes for the socket after `interest` looked, and before this, found no token to arm the
+        // connection for writing under, so what it waits for is looked at again now that it has one (#94).
+        rearm(shared, self, &mut state);
+    }
+
+    /// Whether bytes wait in the connection for the socket, with no worker out to write them.
+    #[cfg(test)]
+    pub(crate) fn has_unsent(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.unsent.is_empty() && !state.writer.is_out()
     }
 
     pub(crate) fn close(&self) {
@@ -754,6 +764,10 @@ fn response_parts(mut response: Response, head_only: bool) -> (u16, Vec<Field>, 
 /// The poller's look at every HTTP/2 connection: the protocol's timeouts, a lingering connection whose time is up,
 /// and one whose client hasn't taken its bytes in `write_timeout`. Requests that time out are queued for a 408.
 pub(crate) fn sweep(shared: &Shared, conns: &[Arc<H2Conn>], now: Instant) {
+    #[cfg(test)]
+    if shared.window.is_sweep_off.load(Ordering::SeqCst) {
+        return;
+    }
     let write_timeout = shared.app.server_config().write_timeout;
     let mut timed_out = Vec::new();
     for conn in conns {

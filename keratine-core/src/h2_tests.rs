@@ -767,3 +767,73 @@ fn a_stream_s_body_past_the_byte_limit_gets_503() {
     assert_eq!(shared.budget.held(), 0);
     server.stop();
 }
+
+#[test]
+fn an_answer_left_unsent_while_its_connection_is_parked_goes_without_the_sweep() {
+    // #94: a worker that leaves bytes for the socket while another worker parks the connection, after its look at what
+    // the connection waits for and before `armed`, has no token to arm it for writing under, so `armed` looks again.
+    // The poller's sweep, which would send them within 100 ms, is left out, so without that look they never go.
+    const SIZE: usize = 16 << 20;
+    let is_open = Arc::new(AtomicUsize::new(0));
+    let running = Arc::new(AtomicUsize::new(0));
+    let (gate, held) = (is_open.clone(), running.clone());
+    let mut app = App::new();
+    app.get("/large", move |_: &Request| {
+        held.store(1, Ordering::SeqCst);
+        let started = Instant::now();
+        while gate.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(Response::bytes("application/octet-stream", vec![b'x'; SIZE]))
+    });
+    app.config(ServerConfig { http2: true, ..quick() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let shared = server.shared();
+    shared.window.is_sweep_off.store(true, Ordering::SeqCst);
+    // Windows wide enough for the whole body, so that only the socket holds it back.
+    let mut client = H2Client::connect(server.port(), &[(kera_h2::SETTINGS_INITIAL_WINDOW_SIZE, 0x7fff_ffff)]);
+    let mut out = Vec::new();
+    write::window_update(&mut out, 0, 0x7fff_ffff - 65_535);
+    client.send(&out);
+    client.get(1, "/large");
+    let started = Instant::now();
+    while running.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(running.load(Ordering::SeqCst), 1);
+    // The connection's next read, a PING's, parks it again, and that parking is held in the window.
+    shared.window.hold_next();
+    let mut out = Vec::new();
+    write::ping(&mut out, false, &[0; 8]);
+    client.send(&out);
+    assert!(shared.window.wait_held(), "no parking came to the window");
+    // Meanwhile the handler answers, and its worker writes until the socket, which the client doesn't read yet, takes
+    // no more, and leaves the rest in the connection.
+    is_open.store(1, Ordering::SeqCst);
+    let conns = shared.h2_conns();
+    assert_eq!(conns.len(), 1);
+    let started = Instant::now();
+    while !conns[0].has_unsent() && started.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(conns[0].has_unsent(), "the socket took the whole answer, so the window lost nothing");
+    shared.window.release();
+    // The client reads, and sends nothing that would wake the connection: the rest comes only if it was armed for
+    // writing.
+    client.stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let released = Instant::now();
+    let (mut body, mut ended) = (0, false);
+    while !ended {
+        let Some((header, payload)) = client.frame() else { break };
+        if header.kind == frame::DATA && header.stream == 1 {
+            body += payload.len();
+            ended = header.flags & frame::END_STREAM != 0;
+        }
+    }
+    let took = released.elapsed();
+    assert_eq!((body, ended), (SIZE, true), "after {:?}", took);
+    assert!(took < Duration::from_secs(2), "took {:?}", took);
+    shared.window.is_sweep_off.store(false, Ordering::SeqCst);
+    drop(client);
+    server.stop();
+}

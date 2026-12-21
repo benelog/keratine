@@ -187,3 +187,19 @@ Rejected:
 - A thread for each connection that writes: two threads for every connection, as #36 rejected.
 - A copy of the socket's descriptor (`TcpStream::try_clone`) for the writer: a descriptor more for every HTTP/2 connection, where an `Arc` shares the one there is.
 - Reading outside the lock as well: the read is one system call, the frames it brings have to be decoded under the lock in any case, since HPACK's table is the connection's, and a connection is read by one worker at a time, so little would be gained.
+
+### An answer left while its connection is parked (#94)
+
+A worker that parks an HTTP/2 connection reads what it waits for with `H2Conn::interest`, arms its event in the shard's set for that, and then tells it the token with `armed`, all with the table's lock held.
+A worker that answers one of its streams between the first and the last, and leaves bytes that the socket didn't take, can't arm the connection for writing, since it has no token yet; the connection then stays armed for reading alone, and the bytes waited for the poller's sweep, up to 100 ms, or for the client to send something.
+#69 found the window, and it predates #69: any answer that the socket didn't take whole could fall in it.
+So `armed` looks again, under the connection's lock, at what the connection waits for, and arms it for writing, as an answer would have, if that changed since `interest` looked.
+Since a worker that leaves bytes takes the same lock, one of the two sees the other: either `armed` comes first and the worker finds the token, or the worker comes first and `armed` finds its bytes.
+
+`h2_tests::an_answer_left_unsent_while_its_connection_is_parked_goes_without_the_sweep` makes the window happen every time: a hook under `#[cfg(test)]` holds the parking that a PING's read starts between `interest` and `armed`, while a handler answers 16 MiB that the client, with its windows open wide, doesn't read yet, and the sweep is left out.
+With the look again, the rest of the body came 6 to 14 ms after the parking was let go, in 30 runs; without it, 2,605,056 of the 16,777,216 bytes came, and then nothing until the client's read gave up after 3 s, in each of 3 runs.
+
+Rejected:
+
+- Arming the event once more after `armed`, outside the connection's lock, from what `armed` gives back: a worker that arms it meanwhile for something else could be overwritten, and the connection be armed for reading past `HIGH_WATER`, where under the lock the two take turns.
+- A shorter sweep: it would only shorten the wait, and it looks at every connection.

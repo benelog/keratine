@@ -227,6 +227,9 @@ pub(crate) struct Shared {
     queued: AtomicUsize,
     /// Every HTTP/2 connection that hasn't closed, for the poller's timeouts and for `stop`.
     h2s: Mutex<Vec<Arc<H2Conn>>>,
+    /// For a test of #94, the window in which an HTTP/2 connection is being parked.
+    #[cfg(test)]
+    pub(crate) window: Window,
 }
 
 #[cfg(test)]
@@ -239,6 +242,58 @@ impl Shared {
     /// The connections open now.
     pub(crate) fn connections(&self) -> usize {
         self.open.count()
+    }
+
+    /// The HTTP/2 connections that haven't closed.
+    pub(crate) fn h2_conns(&self) -> Vec<Arc<H2Conn>> {
+        self.h2s.lock().unwrap().clone()
+    }
+}
+
+/// For a test of #94: holds the next HTTP/2 connection to be parked between its look at what it waits for and
+/// `armed`, while the test does what a worker might in that window, and can leave out the poller's sweep, which
+/// would otherwise send, within `SWEEP_MILLIS`, bytes that the window left behind.
+#[cfg(test)]
+pub(crate) struct Window {
+    /// 0 while nothing is to be held, 1 for the next parking, 2 while one is held, and 3 once the test lets it go.
+    step: AtomicUsize,
+    pub(crate) is_sweep_off: AtomicBool,
+}
+
+#[cfg(test)]
+impl Window {
+    fn new() -> Window {
+        Window { step: AtomicUsize::new(0), is_sweep_off: AtomicBool::new(false) }
+    }
+
+    /// Holds the next HTTP/2 connection that is parked in the window.
+    pub(crate) fn hold_next(&self) {
+        self.step.store(1, Ordering::SeqCst);
+    }
+
+    /// Waits up to 5 seconds for a parking to be held, and gives whether one is.
+    pub(crate) fn wait_held(&self) -> bool {
+        let started = Instant::now();
+        while self.step.load(Ordering::SeqCst) != 2 && started.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        self.step.load(Ordering::SeqCst) == 2
+    }
+
+    /// Lets the held parking go on.
+    pub(crate) fn release(&self) {
+        self.step.store(3, Ordering::SeqCst);
+    }
+
+    /// In the window: waits, if this is the parking to hold, until the test lets it go, or 10 seconds.
+    fn pass(&self) {
+        if self.step.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return;
+        }
+        let started = Instant::now();
+        while self.step.load(Ordering::SeqCst) == 2 && started.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -710,6 +765,8 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
         budget,
         queued: AtomicUsize::new(0),
         h2s: Mutex::new(Vec::new()),
+        #[cfg(test)]
+        window: Window::new(),
     });
     let mut server = Server { addresses, shared, threads: Vec::with_capacity(count + 1) };
     info!(server.shared.app.logs().server, "keratine: {} workers in {} {}", count, shard_total, if shard_total == 1 { "shard" } else { "shards" });
@@ -1236,7 +1293,9 @@ fn park_or_refuse(shared: &Shared, mut waiting: Waiting) -> Option<Waiting> {
             Some(conn.deadline)
         }
         Waiting::Http2(conn) => {
-            conn.armed(Some(token));
+            #[cfg(test)]
+            shared.window.pass();
+            conn.armed(shared, Some(token));
             None
         }
     };
@@ -1269,7 +1328,7 @@ fn unpark(shared: &Shared, token: u64) -> Option<Waiting> {
     };
     // Outside the table's lock, which is never taken while a connection's own is held.
     if let Waiting::Http2(conn) = &waiting {
-        conn.armed(None);
+        conn.armed(shared, None);
     }
     Some(waiting)
 }
