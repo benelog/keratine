@@ -302,6 +302,9 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **A phase named after a function that O3 inlines falls back to `thread`.**
   `phase keratine::server::work as worker` in the tracer's list named the workers' phase until #93 shortened the ring's functions, after which O3 inlined `work` into its thread's closure, `tracer instrument` printed `note: no function is left for keratine::server::work`, and the workers' waits came out under the phase `thread`.
   So read `tracer instrument`'s notes for each build that is compared, and count a phase that went missing under `thread`.
+- **Where `perf` isn't allowed, a thread's processor time is in `/proc/PID/task/TID/schedstat`, and a lock it must not take is held by a test.**
+  The first field of `schedstat` is the nanoseconds that the thread has run, where `utime` and `stime` in its `stat` count ticks of 10 ms; over 10 seconds of load the poller of `example-todo` ran 6 to 31 ms, a few ticks, which `schedstat` told apart run by run (#91).
+  To show that the poller takes no table lock on a wake where no deadline has come, a test held every shard's table lock for a second and counted the poller's wakes meanwhile, behind `#[cfg(test)]`: 4 a time, and 0 or 1 with a lock put back in either place it had been, which the test refused.
 - **`perf` resolves Rattle's functions, but only LBR gives their callers.**
   With `perf_event_paranoid` at 1, `perf record -g` gave garbage callers, since Rattle's code keeps no frame pointer, and `--call-graph dwarf` gave none past the sampled function, but `--call-graph lbr` on an Intel processor gave whole user-space chains, a system call's samples charged to its caller (#57).
 - **Rattle's executables share one build id, so `perf` names a second one's functions from the first.**

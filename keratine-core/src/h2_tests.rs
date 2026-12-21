@@ -648,7 +648,7 @@ fn a_connection_s_streams_run_on_the_workers_of_every_shard() {
         assert_eq!((answer.status.as_str(), answer.body.as_slice()), ("200", &b"slow"[..]));
     }
     // Six handlers of 300 ms each at once; on four workers, they would take 600 ms.
-    assert!(elapsed < Duration::from_millis(550), "took {:?}", elapsed);
+    assert!(elapsed < Duration::from_millis(450), "took {:?}", elapsed);
     server.stop();
 }
 

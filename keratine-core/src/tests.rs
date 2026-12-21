@@ -905,6 +905,32 @@ fn every_shard_times_out_and_stops_its_connections() {
 }
 
 #[test]
+fn the_poller_takes_no_table_lock_on_a_wake_where_no_deadline_has_come() {
+    // A connection waits in each shard with its deadline 10 seconds off, so the poller sleeps 250 ms at a time (#91).
+    let mut app = hello_app();
+    app.config(ServerConfig { workers: 8, head_timeout: Duration::from_secs(10), ..ServerConfig::default() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let shared = server.shared();
+    let (shards, _) = shared.shards_with_deadlines();
+    let conns: Vec<TcpStream> = (0..shards).map(|_| TcpStream::connect(("127.0.0.1", server.port())).unwrap()).collect();
+    let started = Instant::now();
+    while shared.shards_with_deadlines().1 < shards && started.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(shared.shards_with_deadlines(), (shards, shards));
+    // While every shard's table is locked, the poller goes on waking, about four times a second: a wake that took a
+    // table's lock would wait for it, and stop the count.
+    let woke = shared.with_tables_held(|| {
+        let before = shared.wakes();
+        std::thread::sleep(Duration::from_secs(1));
+        shared.wakes() - before
+    });
+    assert!(woke >= 2, "woke {} times", woke);
+    drop(conns);
+    server.stop();
+}
+
+#[test]
 fn observers_see_what_the_server_refuses() {
     let watcher = Watcher { seen: Arc::new(Mutex::new(Vec::new())) };
     let mut app = hello_app();

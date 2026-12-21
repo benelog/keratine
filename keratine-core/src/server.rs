@@ -240,6 +240,9 @@ pub(crate) struct Shared {
     /// For a test of #94, the window in which an HTTP/2 connection is being parked.
     #[cfg(test)]
     pub(crate) window: Window,
+    /// For a test of #91, how many wakes of the poller have passed its look for deadlines.
+    #[cfg(test)]
+    wakes: AtomicUsize,
 }
 
 #[cfg(test)]
@@ -257,6 +260,24 @@ impl Shared {
     /// The HTTP/2 connections that haven't closed.
     pub(crate) fn h2_conns(&self) -> Vec<Arc<H2Conn>> {
         self.h2s.lock().unwrap().clone()
+    }
+
+    /// How many wakes of the poller have passed its look for deadlines.
+    pub(crate) fn wakes(&self) -> usize {
+        self.wakes.load(Ordering::SeqCst)
+    }
+
+    /// The shards, and how many of them have a parked connection's deadline.
+    pub(crate) fn shards_with_deadlines(&self) -> (usize, usize) {
+        (self.shards.len(), self.shards.iter().filter(|shard| shard.earliest().is_some()).count())
+    }
+
+    /// Runs `during` while every shard's table lock is held, as a worker that parks or takes a connection holds one.
+    pub(crate) fn with_tables_held<T>(&self, during: impl FnOnce() -> T) -> T {
+        let guards: Vec<_> = self.shards.iter().map(|shard| shard.parked.lock().unwrap()).collect();
+        let result = during();
+        drop(guards);
+        result
     }
 }
 
@@ -337,6 +358,52 @@ pub(crate) struct Shard {
     is_stuck: AtomicBool,
     /// Stays readable once raised; the poller arms it to wake one of the shard's workers to help a stuck shard.
     nudge: Signal,
+    /// No parked connection's deadline is earlier than this many nanoseconds after `epoch`; `NO_DEADLINE` if none is
+    /// parked. Written only while `parked`'s lock is held, so that a raise at `expire` can't undo a park's lower value,
+    /// and read without it, so that a wake of the poller where no deadline has come takes no lock (#91).
+    earliest: AtomicU64,
+    /// What `earliest` counts from.
+    epoch: Instant,
+}
+
+/// `Shard::earliest` when no connection is parked.
+const NO_DEADLINE: u64 = u64::MAX;
+
+impl Shard {
+    fn new(waiting: Poll, nudge: Signal) -> Shard {
+        let parked = Mutex::new(Parked { slots: Vec::new(), free: Vec::new() });
+        let earliest = AtomicU64::new(NO_DEADLINE);
+        Shard { waiting, parked, idle: AtomicUsize::new(0), woken: AtomicU64::new(0), is_stuck: AtomicBool::new(false), nudge, earliest, epoch: Instant::now() }
+    }
+
+    /// No parked connection's deadline is earlier than this; `None` if none is parked. Takes no lock.
+    fn earliest(&self) -> Option<Instant> {
+        let at = self.earliest.load(Ordering::SeqCst);
+        if at == NO_DEADLINE {
+            return None;
+        }
+        self.epoch.checked_add(Duration::from_nanos(at))
+    }
+
+    /// Whether a parked connection's deadline may have come by `now`. Takes no lock.
+    fn is_due(&self, now: Instant) -> bool {
+        self.earliest().is_some_and(|earliest| earliest <= now)
+    }
+
+    /// Lowers `earliest` to `deadline`, if it is earlier; the table's lock is held.
+    fn keep_earliest(&self, deadline: Instant) {
+        self.earliest.fetch_min(self.nanos(deadline), Ordering::SeqCst);
+    }
+
+    /// Sets `earliest` to what `expire` found; the table's lock is held.
+    fn set_earliest(&self, earliest: Option<Instant>) {
+        self.earliest.store(earliest.map_or(NO_DEADLINE, |earliest| self.nanos(earliest)), Ordering::SeqCst);
+    }
+
+    /// `at` as nanoseconds after `epoch`, kept below `NO_DEADLINE`, which is 584 years.
+    fn nanos(&self, at: Instant) -> u64 {
+        u64::try_from(at.saturating_duration_since(self.epoch).as_nanos()).unwrap_or(NO_DEADLINE - 1).min(NO_DEADLINE - 1)
+    }
 }
 
 /// The connections of one shard that wait for bytes, each in a slot whose index, with its shard and its generation,
@@ -344,8 +411,6 @@ pub(crate) struct Shard {
 struct Parked {
     slots: Vec<Slot>,
     free: Vec<usize>,
-    /// No parked connection's deadline is earlier than this; `None` if none is parked.
-    earliest: Option<Instant>,
 }
 
 struct Slot {
@@ -801,8 +866,7 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
         let nudge = Signal::new()?;
         nudge.raise();
         waiting.add(nudge.fd(), Interest::Paused, NUDGE)?;
-        let parked = Mutex::new(Parked { slots: Vec::new(), free: Vec::new(), earliest: None });
-        shards.push(Shard { waiting, parked, idle: AtomicUsize::new(0), woken: AtomicU64::new(0), is_stuck: AtomicBool::new(false), nudge });
+        shards.push(Shard::new(waiting, nudge));
     }
     let shard_total = shards.len();
     let shared = Arc::new(Shared {
@@ -827,6 +891,8 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
         h2s: Mutex::new(Vec::new()),
         #[cfg(test)]
         window: Window::new(),
+        #[cfg(test)]
+        wakes: AtomicUsize::new(0),
     });
     let mut server = Server { addresses, shared, threads: Vec::with_capacity(count + 1) };
     info!(server.shared.app.logs().server, "keratine: {} workers in {} {}", count, shard_total, if shard_total == 1 { "shard" } else { "shards" });
@@ -1122,12 +1188,14 @@ fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
             is_listening = should_listen;
             listen_all(shared, &listeners, if should_listen { Interest::Always } else { Interest::Paused });
         }
+        // Each shard's earliest deadline is read without its table's lock, which is taken only once one has come (#91).
         for shard in &shared.shards {
-            let due = shard.parked.lock().unwrap().earliest.is_some_and(|earliest| earliest <= now);
-            if due {
+            if shard.is_due(now) {
                 expire(shared, shard, now);
             }
         }
+        #[cfg(test)]
+        shared.wakes.fetch_add(1, Ordering::SeqCst);
         if now.saturating_duration_since(last_look) >= Duration::from_millis(STUCK_LOOK_MILLIS) {
             last_look = now;
             // Cleared before the shards are read, so that a worker that takes a shard's last place after this read
@@ -1160,7 +1228,7 @@ fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
         let waiting = {
             let mut parked = shard.parked.lock().unwrap();
             parked.free.clear();
-            parked.earliest = None;
+            shard.set_earliest(None);
             mem::take(&mut parked.slots)
         };
         drop(waiting);
@@ -1196,15 +1264,9 @@ fn look_for_stuck(shared: &Shared, last_woken: &mut [u64]) -> bool {
     is_any_held
 }
 
-/// The earliest deadline of a parked connection, in any shard.
+/// The earliest deadline of a parked connection, in any shard, read without the tables' locks.
 fn earliest(shared: &Shared) -> Option<Instant> {
-    let mut earliest: Option<Instant> = None;
-    for shard in &shared.shards {
-        if let Some(deadline) = shard.parked.lock().unwrap().earliest {
-            earliest = Some(earliest.map_or(deadline, |earliest| earliest.min(deadline)));
-        }
-    }
-    earliest
+    shared.shards.iter().filter_map(|shard| shard.earliest()).min()
 }
 
 /// When the server begins to stop: the HTTP/1.1 connections that wait for a request are closed, those whose request
@@ -1382,10 +1444,7 @@ fn park_or_refuse(shared: &Shared, mut waiting: Waiting) -> Option<Waiting> {
         slot.conn = Some(waiting);
     }
     if let Some(deadline) = deadline {
-        parked.earliest = Some(match parked.earliest {
-            Some(earliest) => earliest.min(deadline),
-            None => deadline,
-        });
+        shard.keep_earliest(deadline);
     }
     None
 }
@@ -1638,7 +1697,7 @@ fn expire(shared: &Shared, shard: &Shard, now: Instant) {
             }
         }
         parked.free.extend(freed);
-        parked.earliest = earliest;
+        shard.set_earliest(earliest);
     }
     for mut conn in late {
         let has_begun = matches!(conn.phase, Phase::Body(..)) || conn.inbox.len() > 0;
