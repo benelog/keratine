@@ -100,7 +100,7 @@ Patterns don't print them; an appender reads them from `Record::attributes`, as 
 
 | Method | What it does |
 |---|---|
-| `daily()` | Rolls at the first record of a new day, in UTC |
+| `daily()` | Rolls at the first record of a later day than the file's, in UTC; a late record of the day before goes into the current file |
 | `max_size(bytes)` | Rolls before a record that would take the file past `bytes`; a longer record still goes in, alone |
 | `keep(archives)` | Keeps at most that many rolled files, deleting the oldest |
 | `keep_days(days)` | Deletes rolled files whose day is `days` or more before the current record's |

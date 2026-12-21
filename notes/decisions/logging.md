@@ -24,6 +24,9 @@ Keratine and its applications wrote with `eprintln!`: no level, no logger name, 
   Days are UTC, computed from the records' own times by `kera-time`, which `keratine-core`'s `Date` header uses too, and which has no zone database (`decisions/time.md`, "Zones: fixed offsets now, the zone database later (#54)").
   An archive is named by the day its records began and an index within that day, as `todo.2026-12-20.0.log`, and the next index is read from the directory, so archives of an earlier run are counted and, with `keep` or `keep_days`, deleted with the rest.
   A file left by an earlier run counts as begun on the day it was last changed, so a daily file rolls at the first record of a later day even across a restart.
+  Only a later day rolls it: a record of the day before that comes late, as threads that log around midnight can bring, goes into the current file, and a late record that rolls the file at its size leaves the new file the old one's day (#104).
+  Until #104 any other day rolled it, so records of the 21st, the 20th and the 21st rolled three times and `keep` deleted two archives too many.
+  A clock set back by days therefore rolls no daily file until it passes the file's day again; the records keep their own times, and `max_size` still rolls the file.
   Rolling happens on the thread that writes, under the appender's lock, and compressed archives are out of scope; `Async` moves the writing to a thread of its own ("Writing logs from a thread of their own (#58)").
 - **Patterns are Logback's, parsed once.**
   `Pattern::parse` refuses an unknown conversion word, so a typo shows at startup and not as a blank column.

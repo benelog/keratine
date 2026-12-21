@@ -444,6 +444,43 @@ fn a_file_rolls_at_the_change_of_day() {
 }
 
 #[test]
+fn a_late_record_of_the_day_before_rolls_nothing() {
+    let directory = scratch("late");
+    let path = format!("{}/app.log", directory);
+    for name in ["app.2026-12-18.0.log", "app.2026-12-19.0.log"] {
+        fs::write(format!("{}/{}", directory, name), "old\n").unwrap();
+    }
+    let clock = ManualClock::new(DEC_20 + 23 * HOUR);
+    let log = file_logger(&clock, RollingFile::new(&path).daily().keep(3));
+    info!(log, "the 20th");
+    clock.set(DEC_20 + DAY);
+    info!(log, "the 21st");
+    clock.set(DEC_20 + DAY - 1);
+    info!(log, "late");
+    clock.set(DEC_20 + DAY + 1);
+    info!(log, "the 21st again");
+    assert_eq!(names(&RollingFile::new(&path)), vec!["app.2026-12-18.0.log", "app.2026-12-19.0.log", "app.2026-12-20.0.log"]);
+    assert_eq!(read(&format!("{}/app.2026-12-20.0.log", directory)), "the 20th\n");
+    assert_eq!(read(&path), "the 21st\nlate\nthe 21st again\n");
+}
+
+#[test]
+fn a_late_record_that_rolls_at_the_size_leaves_the_file_its_day() {
+    let directory = scratch("late_size");
+    let path = format!("{}/app.log", directory);
+    let clock = ManualClock::new(DEC_20 + DAY);
+    let log = file_logger(&clock, RollingFile::new(&path).daily().max_size(10));
+    info!(log, "aaaa");
+    info!(log, "bbbb");
+    clock.set(DEC_20 + DAY - 1);
+    info!(log, "late");
+    clock.set(DEC_20 + DAY + 1);
+    info!(log, "cccc");
+    assert_eq!(names(&RollingFile::new(&path)), vec!["app.2026-12-21.0.log"]);
+    assert_eq!(read(&path), "late\ncccc\n");
+}
+
+#[test]
 fn size_and_day_together_count_within_a_day() {
     let directory = scratch("both");
     let path = format!("{}/app.log", directory);

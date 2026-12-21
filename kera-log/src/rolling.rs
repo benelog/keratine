@@ -17,7 +17,8 @@ use crate::pattern::Pattern;
 /// archives are deleted after each roll and when the file is first opened, those of an earlier run included.
 ///
 /// Days come from the records' own times, so a test clock rolls the file. A file left by an earlier run counts as
-/// begun on the day it was last changed. The file's directory is made if it is missing.
+/// begun on the day it was last changed. A record of a day before the file's, as threads that log around midnight can
+/// bring, goes into the file as it is. The file's directory is made if it is missing.
 ///
 /// A record that would take the file past the process's file size limit (`ulimit -f`) is dropped, and the append fails,
 /// since Linux ends a process that writes at that limit with `SIGXFSZ`, which Rattle's std can't ignore.
@@ -85,7 +86,7 @@ impl RollingFile {
         self
     }
 
-    /// Rolls at the first record of a new day, in UTC.
+    /// Rolls at the first record of a later day than the file's, in UTC.
     pub fn daily(mut self) -> RollingFile {
         self.daily = true;
         self
@@ -196,9 +197,11 @@ impl RollingFile {
         Ok(())
     }
 
-    /// Renames the active file to the next archive of its day and opens a new one.
+    /// Renames the active file to the next archive of its day and opens a new one, whose day is never before the old
+    /// one's, so that a late record that rolls the file at its size doesn't make the next one roll it again.
     fn roll(&self, state: &mut State, today: u64) -> Result<(), String> {
         state.file = None;
+        let today = today.max(state.day);
         let day = iso_day(state.day);
         let mut next = 0;
         for archive in self.list_archives()? {
@@ -253,7 +256,9 @@ impl RollingFile {
                 self.open(state, today)?;
                 self.delete_old(today)?;
             }
-            let new_day = self.daily && state.day != today;
+            // Threads that log around midnight can bring a record of the day before after one of the new day, and rolling
+            // back for it would roll twice and delete two archives more than `keep` means to (#104).
+            let new_day = self.daily && today > state.day;
             let too_big = match self.max_size {
                 Some(max) => state.size > 0 && state.size.saturating_add(line.len() as u64) > max,
                 None => false,
