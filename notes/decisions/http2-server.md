@@ -127,13 +127,20 @@ How jobs are taken now, in `server.rs`:
   It puts what it read in its connection's queue and runs the request at the front of the ring, so a request that has just come no longer passes those already waiting.
   When no other connection has one waiting, the request at the front is the first of its own, so it runs on the worker that read it as #36 had it, with no other thread woken.
 - **A connection takes at most all but a quarter of the workers,** rounded so that a quarter of them, at least one, stays for the rest: 24 of the default 32, 3 of 4, 1 of 2 and 1 of 1.
+  Since #87 `ServerConfig::workers_per_connection` sets it, as below.
   A connection at its limit leaves the ring, its other requests wait in its queue, and it comes back at the back once one of its requests has been answered.
   So one connection, whatever streams it opens and however long its handlers take, leaves workers to read the other connections and run their requests; `one_connection_of_many_streams_leaves_workers_for_another` in `keratine-core/src/h2_tests.rs` holds four workers' worth of handlers on a connection of 100 streams, and another connection's one request is answered within 1 second, where before the change it was never read.
 - The ring's lock is taken before a connection's queue's, and neither while the connection's state is held; no lock is held across a handler, as before.
 - **Stopping is as before.**
   The workers go on taking turns while the server stops, and once the threads have stopped, or `stop_timeout` has run out, the requests still in the connections' queues are refused with `REFUSED_STREAM`, as the shared queue's were.
 
-The limit is derived from `workers` rather than set on its own: a setting of its own would have to be kept below `workers` by whoever sets the two, and the quarter is a rule that holds for any count.
+The limit is derived from `workers` by default, since the quarter is a rule that holds for any count.
+#87 made it a setting too, `ServerConfig::workers_per_connection`, for the two servers that the quarter doesn't fit: one behind a single proxy connection with long handlers, which wants every worker for that connection, and one that wants a tighter share.
+It is an `Option<usize>`: `None`, the default, is the quarter of whatever `workers` is, and `Some(n)` is held to between 1 and `workers` when the server starts (`connection_limit` in `server.rs`), so no one has to keep the two in step, and `Some(usize::MAX)` means every worker.
+It bounds the turns and nothing else: `may_join` and `next_job` compare a connection's requests in hand with it, as they did with the quarter, so a connection at the limit leaves the ring and comes back once one of its requests has been answered, and the connections with requests waiting still take turns, one request a turn.
+At `workers`, one connection whose handlers wait can hold every worker, and then another connection's request waits unread until one of them ends, as before #60; that is what a program that sets it asks for.
+`a_connection_takes_every_worker_when_the_setting_says_so` in `keratine-core/src/h2_tests.rs` holds all four workers on one connection of 100 streams with the setting at `usize::MAX`, and `a_connection_takes_no_more_workers_than_the_setting_says` two of four with it at 2.
+A plain `usize` whose default is the quarter of `ServerConfig::default()`'s workers was rejected: a program that sets `workers: 8` alone would keep a limit of 24, which the server would hold to 8, and so lose the quarter without asking for it.
 Tomcat has the same limit as `maxConcurrentStreamExecution`, 20 of its 200 threads by default (https://tomcat.apache.org/tomcat-10.1-doc/config/http2.html); Keratine's is higher because its HTTP/2 in cleartext is for a proxy that puts many clients on a few connections, which a tenth of the workers would starve when only one connection is open.
 What it costs that proxy is a quarter of the workers while it is the only connection with work, and only for handlers that take long enough for 24 of them to be busy at once.
 

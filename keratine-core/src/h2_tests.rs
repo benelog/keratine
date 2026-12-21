@@ -659,6 +659,61 @@ fn a_connection_takes_all_but_a_quarter_of_the_workers() {
     assert_eq!(limits, vec![1, 1, 2, 3, 6, 24]);
 }
 
+#[test]
+fn workers_per_connection_is_held_to_the_workers() {
+    use crate::server::connection_limit;
+    // Unset, it is #60's quarter; set, it is what the program says, from 1 to every worker (#87).
+    assert_eq!(connection_limit(None, 32), 24);
+    assert_eq!(connection_limit(Some(32), 32), 32);
+    assert_eq!(connection_limit(Some(usize::MAX), 32), 32);
+    assert_eq!(connection_limit(Some(8), 32), 8);
+    assert_eq!(connection_limit(Some(0), 32), 1);
+    assert_eq!(connection_limit(Some(5), 0), 1);
+}
+
+#[test]
+fn a_connection_takes_every_worker_when_the_setting_says_so() {
+    // As `one_connection_of_many_streams_leaves_workers_for_another`, with the limit raised to every worker: the
+    // connection of 100 streams whose handlers wait holds all four (#87).
+    let gate = Gate::new();
+    let server = gate.app(ServerConfig { workers_per_connection: Some(usize::MAX), ..quick() });
+    let mut busy = H2Client::connect(server.port(), &[]);
+    let ids: Vec<u32> = (0..100).map(|i| 2 * i + 1).collect();
+    for &id in &ids {
+        busy.get(id, &format!("/held/{}", id));
+    }
+    gate.wait_for(4);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(gate.running.load(Ordering::SeqCst), 4);
+    gate.open();
+    let (answers, goaway) = busy.answers(&ids);
+    assert_eq!(goaway, None);
+    assert!(answers.iter().all(|answer| answer.status == "200" && answer.body == b"held"));
+    assert_eq!(gate.most.load(Ordering::SeqCst), 4);
+    server.stop();
+}
+
+#[test]
+fn a_connection_takes_no_more_workers_than_the_setting_says() {
+    // A tighter share than #60's: one connection of 100 streams holds two of four workers at most (#87).
+    let gate = Gate::new();
+    let server = gate.app(ServerConfig { workers_per_connection: Some(2), ..quick() });
+    let mut busy = H2Client::connect(server.port(), &[]);
+    let ids: Vec<u32> = (0..100).map(|i| 2 * i + 1).collect();
+    for &id in &ids {
+        busy.get(id, &format!("/held/{}", id));
+    }
+    gate.wait_for(2);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(gate.running.load(Ordering::SeqCst), 2);
+    gate.open();
+    let (answers, goaway) = busy.answers(&ids);
+    assert_eq!(goaway, None);
+    assert!(answers.iter().all(|answer| answer.status == "200" && answer.body == b"held"));
+    assert_eq!(gate.most.load(Ordering::SeqCst), 2);
+    server.stop();
+}
+
 /// Opens a stream for each of `ids` on `client`, with GETs of `path`, in one write, so that the server reads them in
 /// one turn.
 fn get_all(client: &mut H2Client, ids: &[u32], path: &str) {

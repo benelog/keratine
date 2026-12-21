@@ -85,6 +85,12 @@ pub struct ServerConfig {
     pub http2: bool,
     /// The most streams that one HTTP/2 connection may have open, counting those whose requests are being handled.
     pub max_concurrent_streams: u32,
+    /// The most requests of one HTTP/2 connection that workers handle at once, while the connections with requests
+    /// waiting take turns for the workers (#60). `None` by default, which is all but a quarter of `workers`, the
+    /// quarter rounded up, so that one connection's streams leave workers to read the others: 24 of 32, 3 of 4, 1 of 2.
+    /// `Some(n)` is held to between 1 and `workers`, so `Some(usize::MAX)` gives one connection every worker, as a
+    /// server behind a single proxy connection may want for long handlers, and a lower one a tighter share (#87).
+    pub workers_per_connection: Option<usize>,
     /// How long `stop` lets the requests in hand finish before it cuts their connections. Below the 10 seconds that
     /// Cloud Run waits after SIGTERM, with room for a program to flush its traces and logs after.
     pub stop_timeout: Duration,
@@ -124,6 +130,7 @@ impl Default for ServerConfig {
             idle_timeout: Duration::from_secs(10),
             http2: false,
             max_concurrent_streams: 100,
+            workers_per_connection: None,
             stop_timeout: Duration::from_secs(STOP_TIMEOUT_SECONDS),
             drain_after_signal: Duration::ZERO,
             max_connections: default_max_connections(),
@@ -221,7 +228,8 @@ pub(crate) struct Shared {
     is_watching: AtomicBool,
     /// Stays readable once raised, in the poller's set; the poller clears it.
     held: Signal,
-    /// The most requests of one HTTP/2 connection that workers answer at once (`per_connection`).
+    /// The most requests of one HTTP/2 connection that workers answer at once: `workers_per_connection`, held to the
+    /// workers, or `per_connection` of them (`connection_limit`).
     per_connection: usize,
     /// The bytes of request bodies held, against `max_buffered_bytes`.
     pub(crate) budget: Arc<Budget>,
@@ -784,7 +792,7 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
     let jobs_signal = Signal::new()?;
     jobs_signal.raise();
     let count = app.server_config().workers.max(1);
-    let per_connection = per_connection(count);
+    let per_connection = connection_limit(app.server_config().workers_per_connection, count);
     let mut shards = Vec::new();
     for _ in 0..shard_count(count) {
         let waiting = Poll::new()?;
@@ -1408,6 +1416,15 @@ fn unpark(shared: &Shared, token: u64) -> Option<Waiting> {
 /// quarter rounded up, so that one connection's streams leave workers to read the others; with one worker, that one.
 pub(crate) fn per_connection(workers: usize) -> usize {
     workers.saturating_sub(workers.saturating_add(3) / 4).max(1)
+}
+
+/// The limit that `per_connection` stands for when a program sets `workers_per_connection`: what it set, held to between
+/// 1 and `workers`, since a connection can hold no more workers than there are (#87).
+pub(crate) fn connection_limit(set: Option<usize>, workers: usize) -> usize {
+    match set {
+        Some(limit) => limit.clamp(1, workers.max(1)),
+        None => per_connection(workers),
+    }
 }
 
 /// Splits requests that have come whole into those that may wait for a worker and those that find
