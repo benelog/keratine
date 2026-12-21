@@ -286,7 +286,7 @@ It lost on both databases, 20% of the requests on MySQL and 5 to 7% on PostgreSQ
 
 The unfairness costs a woken caller another wait, which is processor time for a wake that came to nothing, not time that a connection lies unused; giving the connection to whoever runs first keeps the connections busy, which is what a pool that is the bound needs.
 
-## A connection's state between statements (#96, #107, #108)
+## A connection's state between statements (#96, #100, #107, #108)
 
 ### A transaction left open is rolled back on return
 
@@ -336,3 +336,21 @@ Before each statement inside `transaction`, and before its `COMMIT`, `PooledConn
 - **Checking after each statement instead,** and adding to its error, was rejected: on MySQL it would ask after errors that the closure is about to return anyway, when the answer changes nothing.
 - **A `ROLLBACK` still goes to the driver** for a transaction that has ended, since SQLite's turns `PRAGMA query_only` off; there it runs no SQL, which would be an error, and on MySQL and PostgreSQL it does nothing.
 - **libSQL isn't covered for `OR ROLLBACK`:** its driver can't tell without Hrana 3's `get_autocommit`, and says `None`; it refuses by itself what follows a transaction that the server ended.
+
+### The check of a resting connection has a limit (#100)
+
+`acquire` checks a connection that has rested past `validation_interval`, and the drivers waited for the answer as long as for a statement's, which `read_timeout` bounds and which is unbounded by default.
+After a failover, or behind a NAT that forgot the connection, no answer ever comes, and a worker waited until TCP gave up, many minutes past `acquire_timeout`.
+
+`Connection::is_alive` now takes the longest that it may wait: a second, and no more than what is left of `acquire_timeout`.
+The drivers set it on the socket for the check and restore `read_timeout` after it.
+A connection that doesn't answer is closed, and its caller goes on to the next resting one or to a new one, or gets `PoolTimeout` if its time is up.
+
+- **A new connection after a dead one has what is left of `acquire_timeout`,** through `Connect::connect_within`, since a server that went silent is likely to be silent to a new connection too, and `connect_timeout`, 10 seconds by default, would be added to the wait.
+  A connection opened because none rests still has `connect_timeout` alone, as before: the pool opens it on the caller's own time, so an `acquire_timeout` shorter than a TLS handshake would otherwise never get one open.
+- **A second,** where HikariCP's `validationTimeout` is five: the check is one round trip that runs nothing, and a caller may meet several dead connections in a row, each of which costs it the limit.
+  A server that takes longer than that to answer a ping loses its resting connections, which costs a login each.
+- **No option for it,** since `validation_interval` and `acquire_timeout` bound it from both sides; one can come when somebody needs it.
+- **The limit is for each read,** as `read_timeout` is, and the answer is one small packet; a server that sent it a byte at a time could take longer.
+- **The time of MySQL's connecting** was unbounded at its end for the same reason: `open` set `read_timeout` before it asked for `max_prepared_stmt_count`, and sets it last now.
+- **SQLite and libSQL keep the trait's `is_alive`,** which waits for nothing: SQLite runs in the process, and a libSQL connection holds no socket.

@@ -1,5 +1,5 @@
 use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use keratine_db::{params, Connection, Database, DbError, ErrorKind, PoolConfig, Value};
 
@@ -578,4 +578,58 @@ fn after_a_deadlock_the_transaction_runs_nothing_more() {
     drop(db);
     let expected = vec!["START TRANSACTION", "INSERT a", "INSERT b", "UPDATE c", "PING", "INSERT d", "UPDATE e", "PING", "ROLLBACK"];
     assert_eq!(server.join().unwrap(), expected);
+}
+
+/// A pool of one that checks its connection at every use, over a server that answers one statement and then says
+/// nothing, to a new connection either; the listener has to live as long as the test.
+fn pool_that_goes_silent(acquire_timeout: Duration) -> (Database, TcpListener) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    fake::converse(listener.try_clone().unwrap(), vec![Answer::at_once(fake::ok(IDLE))]);
+    let options = MySqlOptions::new("127.0.0.1", port, "app", "").statement_cache(0);
+    let db = Database::new(options, PoolConfig { max_connections: 1, acquire_timeout, validation_interval: Duration::ZERO });
+    db.execute("DELETE FROM t", params![]).unwrap();
+    (db, listener)
+}
+
+#[test]
+fn a_silent_server_holds_a_caller_no_longer_than_acquire_timeout() {
+    // The check alone takes all of the first, and of the second a second, which leaves the rest to a new connection.
+    for (timeout, kind) in [(300, ErrorKind::PoolTimeout), (1500, ErrorKind::Connection)] {
+        let (db, _listener) = pool_that_goes_silent(Duration::from_millis(timeout));
+        let started = Instant::now();
+        assert_eq!(db.connection().err().map(|error| error.kind()), Some(kind));
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(timeout - 50) && took < Duration::from_millis(timeout + 1000), "{:?}", took);
+    }
+}
+
+#[test]
+fn a_check_leaves_the_statements_their_own_timeout() {
+    let late = |millis: u64| Answer { after: Duration::from_millis(millis), packets: vec![fake::ok(IDLE)] };
+    for (read_timeout, passes) in [(None, true), (Some(Duration::from_millis(150)), false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _server = fake::converse(listener, vec![Answer::at_once(fake::ok(IDLE)), late(500)]);
+        let mut options = MySqlOptions::new("127.0.0.1", port, "app", "").statement_cache(0);
+        if let Some(timeout) = read_timeout {
+            options = options.read_timeout(timeout);
+        }
+        let mut connection = options.open().unwrap();
+        // The check's limit is shorter than the statement takes in one case, and longer than it may in the other.
+        assert!(connection.is_alive(Duration::from_millis(if passes { 200 } else { 5000 })));
+        assert_eq!(connection.execute("DELETE FROM t", &[]).is_ok(), passes);
+    }
+}
+
+#[test]
+fn connecting_ends_within_its_timeout_to_the_last_answer() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // The login passes, and SELECT @@max_prepared_stmt_count, which the statement cache asks, gets no answer for 3 s.
+    let _server = fake::converse(listener, vec![Answer { after: Duration::from_secs(3), packets: Vec::new() }]);
+    let started = Instant::now();
+    let failed = MySqlOptions::new("127.0.0.1", port, "app", "").connect_timeout(Duration::from_millis(200)).open().err().unwrap();
+    assert_eq!(failed.kind(), ErrorKind::Connection);
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
 }

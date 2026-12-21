@@ -1,8 +1,8 @@
 use std::net::TcpListener;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use keratine_db::{params, Database, DbError, DbTarget, ErrorKind, PoolConfig, Value};
+use keratine_db::{params, Connection, Database, DbError, DbTarget, ErrorKind, PoolConfig, Value};
 
 use crate::connection::{data_row, row_description, server_error};
 use crate::fake::{self, Answer};
@@ -347,4 +347,41 @@ fn a_late_reply_is_not_read_as_the_next_statements() {
     assert_eq!(outcome.unwrap_err().kind(), ErrorKind::Connection);
     drop(db);
     assert_eq!(server.join().unwrap(), vec!["BEGIN", "UPDATE a"]);
+}
+
+#[test]
+fn a_silent_server_holds_a_caller_no_longer_than_acquire_timeout() {
+    // The check alone takes all of the first, and of the second a second, which leaves the rest to a new connection,
+    // to which the server is silent too.
+    for (timeout, kind) in [(300, ErrorKind::PoolTimeout), (1500, ErrorKind::Connection)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        fake::converse(listener.try_clone().unwrap(), vec![Answer::at_once(&[fake::complete("DELETE 0"), fake::ready(b'I')])]);
+        let options = PostgresOptions::new("127.0.0.1", port, "app", "");
+        let config = PoolConfig { max_connections: 1, acquire_timeout: Duration::from_millis(timeout), validation_interval: Duration::ZERO };
+        let db = Database::new(options, config);
+        db.execute_batch("DELETE FROM t").unwrap();
+        let started = Instant::now();
+        assert_eq!(db.connection().err().map(|error| error.kind()), Some(kind));
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(timeout - 50) && took < Duration::from_millis(timeout + 1000), "{:?}", took);
+    }
+}
+
+#[test]
+fn a_check_leaves_the_statements_their_own_timeout() {
+    for (read_timeout, passes) in [(None, true), (Some(Duration::from_millis(150)), false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let late = Answer { after: Duration::from_millis(500), bytes: [fake::complete("DELETE 0"), fake::ready(b'I')].concat() };
+        let _server = fake::converse(listener, vec![Answer::at_once(&[fake::ready(b'I')]), late]);
+        let mut options = PostgresOptions::new("127.0.0.1", port, "app", "");
+        if let Some(timeout) = read_timeout {
+            options = options.read_timeout(timeout);
+        }
+        let mut connection = options.open().unwrap();
+        // The check's limit is shorter than the statement takes in one case, and longer than it may in the other.
+        assert!(connection.is_alive(Duration::from_millis(if passes { 200 } else { 5000 })));
+        assert_eq!(connection.execute_batch("DELETE FROM t").is_ok(), passes);
+    }
 }

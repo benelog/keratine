@@ -2,6 +2,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
+use std::time::Duration;
 
 use kera_tls::{TlsConfig, TrustAnchors};
 use keratine_db::{Connection, DbError, ErrorKind, Fetch, Row, TransactionOptions, Value};
@@ -29,6 +30,8 @@ pub struct MySqlConnection {
     rewrites_batches: bool,
     /// The server's max_allowed_packet, read the first time a batch is rewritten.
     max_packet: Option<usize>,
+    /// How long a statement waits for each read of its reply, which a check of the connection sets aside.
+    read_timeout: Option<Duration>,
 }
 
 /// ER_UNKNOWN_STMT_HANDLER: the server no longer has a statement that the cache holds.
@@ -247,7 +250,6 @@ impl MySqlConnection {
         channel.write_packet(&response)?;
         let status = authenticate(&mut channel, options, handshake.plugin, handshake.scramble, use_tls)?;
 
-        channel.set_read_timeout(options.read_timeout);
         let mut connection = MySqlConnection {
             channel,
             capabilities,
@@ -260,12 +262,15 @@ impl MySqlConnection {
             },
             rewrites_batches: options.rewrite_batched_statements,
             max_packet: None,
+            read_timeout: options.read_timeout,
         };
         if options.statement_cache > 0 {
             // The server holds at most max_prepared_stmt_count statements for all its connections.
             let most = connection.max_prepared_statements()?;
             connection.statements = Statements::new(options.statement_cache.min(most));
         }
+        // Until here every answer had `connect_timeout` to come.
+        connection.channel.set_read_timeout(options.read_timeout);
         Ok(connection)
     }
 
@@ -1011,8 +1016,12 @@ impl Connection for MySqlConnection {
         outcome.map(|_| ())
     }
 
-    fn is_alive(&mut self) -> bool {
-        self.ping().is_ok()
+    /// COM_PING, whose answer is waited for as long as `limit` for each read.
+    fn is_alive(&mut self, limit: Duration) -> bool {
+        self.channel.set_read_timeout(Some(limit));
+        let is_alive = self.ping().is_ok();
+        self.channel.set_read_timeout(self.read_timeout);
+        is_alive
     }
 }
 

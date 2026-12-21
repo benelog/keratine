@@ -2,6 +2,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
+use std::time::Duration;
 
 use kera_tls::{TlsConfig, TrustAnchors};
 use keratine_db::{Connection, DbError, ErrorKind, Fetch, Row, TransactionOptions, Value};
@@ -30,6 +31,8 @@ pub struct PostgresConnection {
     fetch: Fetch,
     /// Whether `execute_many` sends an INSERT's rows as statements of many rows.
     rewrites_inserts: bool,
+    /// How long a statement waits for each read of its reply, which a check of the connection sets aside.
+    read_timeout: Option<Duration>,
 }
 
 /// The statements that a connection keeps parsed, by their SQL text, under names of their own, so that a statement
@@ -390,6 +393,7 @@ impl PostgresConnection {
                 _ => Fetch::Stream,
             },
             rewrites_inserts: options.rewrite_batched_inserts,
+            read_timeout: options.read_timeout,
         };
         // ParameterStatus and BackendKeyData, then ReadyForQuery.
         let outcome = connection.read_round(&mut Sink::Discard)?;
@@ -898,11 +902,15 @@ impl Connection for PostgresConnection {
     }
 
     /// Sync alone is answered by ReadyForQuery, a round trip that runs nothing.
-    fn is_alive(&mut self) -> bool {
+    /// The answer is waited for as long as `limit` for each read.
+    fn is_alive(&mut self, limit: Duration) -> bool {
         if send(&mut self.channel, |out| out.sync()).is_err() {
             return false;
         }
-        matches!(self.read_round(&mut Sink::Discard), Ok(outcome) if outcome.error.is_none())
+        self.channel.set_read_timeout(Some(limit));
+        let answered = self.read_round(&mut Sink::Discard);
+        self.channel.set_read_timeout(self.read_timeout);
+        matches!(answered, Ok(outcome) if outcome.error.is_none())
     }
 }
 

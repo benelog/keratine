@@ -226,6 +226,11 @@ impl Connect for MySqlOptions {
         Ok(Box::new(self.open()?))
     }
 
+    fn connect_within(&self, limit: Duration) -> Result<Box<dyn Connection>, DbError> {
+        let timeout = self.connect_timeout.min(limit);
+        Ok(Box::new(self.clone().connect_timeout(timeout).open()?))
+    }
+
     fn target(&self) -> DbTarget {
         DbTarget { system: String::from("mysql"), namespace: self.database.clone(), host: Some(self.host.clone()), port: Some(self.port) }
     }

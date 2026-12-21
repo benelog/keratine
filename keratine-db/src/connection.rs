@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crate::{DbError, DbTarget, Row, TransactionOptions, Value};
 
 /// How `query_each` takes a large result from the server, as JDBC's fetch size says.
@@ -123,7 +125,12 @@ pub trait Connection: Send {
 
     /// Whether the connection still works; the pool asks before it hands out one that has rested for longer than
     /// `PoolConfig::validation_interval`.
-    fn is_alive(&mut self) -> bool {
+    ///
+    /// The answer has to come within `limit`, or the connection counts as dead: one whose server failed over, or that a
+    /// NAT forgot, gives none at all, and the caller waits meanwhile. The limit is the check's own; a statement after it
+    /// waits as long as the connection's options say.
+    fn is_alive(&mut self, limit: Duration) -> bool {
+        let _ = limit;
         true
     }
 }
@@ -131,6 +138,14 @@ pub trait Connection: Send {
 /// Opens connections for a pool. A driver's options type implements it.
 pub trait Connect: Send + Sync {
     fn connect(&self) -> Result<Box<dyn Connection>, DbError>;
+
+    /// `connect`, for a caller who has `limit` left of its time: the pool calls it once a resting connection has turned
+    /// out dead, when the server may be silent to a new one too. A driver that waits for a server gives up after
+    /// `limit` where its own timeout is longer; the default doesn't.
+    fn connect_within(&self, limit: Duration) -> Result<Box<dyn Connection>, DbError> {
+        let _ = limit;
+        self.connect()
+    }
 
     /// What the connections are to, for observers. A driver names its database; the default says only that it is SQL.
     fn target(&self) -> DbTarget {
@@ -147,6 +162,10 @@ pub trait Connect: Send + Sync {
 impl Connect for Box<dyn Connect> {
     fn connect(&self) -> Result<Box<dyn Connection>, DbError> {
         (**self).connect()
+    }
+
+    fn connect_within(&self, limit: Duration) -> Result<Box<dyn Connection>, DbError> {
+        (**self).connect_within(limit)
     }
 
     fn target(&self) -> DbTarget {

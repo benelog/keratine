@@ -7,11 +7,17 @@ use crate::{Connect, Connection, DbError, DbTarget, ErrorKind};
 #[derive(Clone, Debug)]
 pub struct PoolConfig {
     pub max_connections: usize,
+    /// How long a caller waits for a connection to come back, and for the pool to find out that a resting one is dead
+    /// and to open another in its place. A connection that is opened because none rests takes the connector's own
+    /// timeout instead.
     pub acquire_timeout: Duration,
     /// A connection that came back to the pool less than this ago is handed out without asking the driver whether
     /// it is alive, which costs a round trip to the server; zero checks every time.
     pub validation_interval: Duration,
 }
+
+/// The longest that the check of a resting connection waits for its answer, in milliseconds.
+const CHECK_MILLIS: u64 = 1000;
 
 /// The default connections for each processor, and the bounds of that default (#66).
 const CONNECTIONS_PER_CORE: usize = 4;
@@ -117,23 +123,43 @@ impl Pool {
 
     /// A connection for one caller: the one that came back last, a new one if the pool may open it, or the next
     /// to come back before `acquire_timeout` is over.
+    ///
+    /// A connection that has rested is checked first, for a second at most and no longer than what is left of
+    /// `acquire_timeout`, and once one was found dead, so is a new one's opening bound by it: a server that has gone
+    /// silent would otherwise hold the caller until TCP gives up.
     pub(crate) fn acquire(&self) -> Result<Box<dyn Connection>, DbError> {
         let deadline = Instant::now() + self.config.acquire_timeout;
+        let mut found_dead = false;
         let mut idle = self.idle.lock().unwrap();
         loop {
             if let Some(mut resting) = idle.connections.pop() {
                 drop(idle);
-                if resting.since.elapsed() < self.config.validation_interval || resting.connection.is_alive() {
+                if resting.since.elapsed() < self.config.validation_interval {
                     return Ok(resting.connection);
                 }
+                // A socket's timeout can't be zero.
+                let limit = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(CHECK_MILLIS)).max(Duration::from_millis(1));
+                if resting.connection.is_alive(limit) {
+                    return Ok(resting.connection);
+                }
+                drop(resting);
                 self.give_back(None);
+                found_dead = true;
+                if Instant::now() >= deadline {
+                    return Err(DbError::new(ErrorKind::PoolTimeout, "a resting database connection didn't answer in time"));
+                }
                 idle = self.idle.lock().unwrap();
                 continue;
             }
             if idle.open < self.config.max_connections {
                 idle.open += 1;
                 drop(idle);
-                return match self.connector.connect() {
+                let opened = if found_dead {
+                    self.connector.connect_within(deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))
+                } else {
+                    self.connector.connect()
+                };
+                return match opened {
                     Ok(connection) => Ok(connection),
                     Err(error) => {
                         self.give_back(None);

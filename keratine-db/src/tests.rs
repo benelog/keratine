@@ -49,7 +49,7 @@ impl Connection for Recording {
         self.execute_batch(&options.begin_sql())
     }
 
-    fn is_alive(&mut self) -> bool {
+    fn is_alive(&mut self, _limit: Duration) -> bool {
         self.log.lock().unwrap().push("PING".to_string());
         true
     }
@@ -1035,4 +1035,84 @@ fn a_savepoint_in_a_transaction_that_ended_runs_nothing_either() {
     });
     assert_eq!(outcome.unwrap_err().kind(), ErrorKind::Concurrency);
     assert_eq!(log_of(&session), vec!["OPEN", "BEGIN", "SAVEPOINT keratine_1", "UPDATE deadlocks", "ROLLBACK"]);
+}
+
+/// A connection that is dead once it has rested, and notes how long each check of it and each reconnection may take.
+struct Dying {
+    limits: Arc<Mutex<Vec<Duration>>>,
+    /// How long a check waits for the answer that never comes, when its limit is longer.
+    patience: Duration,
+}
+
+impl Connection for Dying {
+    fn execute(&mut self, _sql: &str, _params: &[Value]) -> Result<u64, DbError> {
+        Ok(1)
+    }
+
+    fn insert(&mut self, _sql: &str, _params: &[Value], _key: &str) -> Result<i64, DbError> {
+        Ok(1)
+    }
+
+    fn query(&mut self, _sql: &str, _params: &[Value]) -> Result<Vec<Row>, DbError> {
+        Ok(Vec::new())
+    }
+
+    fn execute_batch(&mut self, _sql: &str) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn is_alive(&mut self, limit: Duration) -> bool {
+        self.limits.lock().unwrap().push(limit);
+        std::thread::sleep(limit.min(self.patience));
+        false
+    }
+}
+
+struct DyingOpener {
+    limits: Arc<Mutex<Vec<Duration>>>,
+    patience: Duration,
+}
+
+impl Connect for DyingOpener {
+    fn connect(&self) -> Result<Box<dyn Connection>, DbError> {
+        Ok(Box::new(Dying { limits: self.limits.clone(), patience: self.patience }))
+    }
+
+    fn connect_within(&self, limit: Duration) -> Result<Box<dyn Connection>, DbError> {
+        self.limits.lock().unwrap().push(limit);
+        self.connect()
+    }
+}
+
+fn dying(acquire_timeout: Duration, patience: Duration) -> (Database, Arc<Mutex<Vec<Duration>>>) {
+    let limits = Arc::new(Mutex::new(Vec::new()));
+    // In a box, as `Drivers::open` hands a connector over.
+    let opener: Box<dyn Connect> = Box::new(DyingOpener { limits: limits.clone(), patience });
+    (Database::new(opener, PoolConfig { max_connections: 1, acquire_timeout, validation_interval: Duration::ZERO }), limits)
+}
+
+#[test]
+fn a_check_takes_a_second_at_most_and_a_new_connection_what_is_left() {
+    let (db, limits) = dying(Duration::from_secs(30), Duration::ZERO);
+    // The first connection is opened with the connector's own timeout, and the second after the first was found dead.
+    db.execute("INSERT", params![]).unwrap();
+    assert!(limits.lock().unwrap().is_empty());
+    db.execute("INSERT", params![]).unwrap();
+    let limits = limits.lock().unwrap().clone();
+    assert_eq!(limits.len(), 2);
+    assert_eq!(limits[0], Duration::from_secs(1));
+    assert!(limits[1] > Duration::from_secs(20) && limits[1] <= Duration::from_secs(30), "{:?}", limits);
+}
+
+#[test]
+fn a_check_never_takes_longer_than_the_caller_waits() {
+    let (db, limits) = dying(Duration::from_millis(100), Duration::from_secs(60));
+    db.execute("INSERT", params![]).unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(db.execute("INSERT", params![]).unwrap_err().kind(), ErrorKind::PoolTimeout);
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(limits.lock().unwrap().iter().all(|limit: &Duration| *limit <= Duration::from_millis(100)));
+    // The dead connection's place is free, so the next caller opens one.
+    assert_eq!(db.state(), PoolState { used: 0, idle: 0, max: 1, waiting: 0 });
+    db.execute("INSERT", params![]).unwrap();
 }
