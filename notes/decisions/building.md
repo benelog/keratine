@@ -44,7 +44,9 @@ Rejected:
   Bazel's own name for a release renames the output directory to `k8-opt`, so every crate, std included, would be compiled and proved a second time in it, which took about a quarter of an hour on 8 cores for std alone; it would also change the C flags, and SQLite is already built with `-O2` (`third_party/sqlite/sqlite.BUILD.bazel`).
 - **O3 always.**
   The dev build is what a change is tried with, and the release build's gain is in user time alone ("Release and dev builds of the server (#57)" in `notes/load.md`), so a developer's loop keeps the dev build.
-- **`whole_program`.**
-  It needs `o3`, and optimizes every crate as one; it wasn't measured here, and a program can add it beside `o3` in its own rule.
+- **`whole_program`, measured in #88 and not worth taking.**
+  It needs `o3`, and optimizes every crate as one, so a program selects it on `@keratine//:release_build` as it does `o3`.
+  On `example-todo` it made the code 12% smaller, and its verdict took 25 s after the O3 build's, but the server spent the same user time on each request as at O3 alone, to within a tenth of a microsecond, on `/health` and `/api/todos` over both protocols, and its rates were within the runs' noise ("`whole_program`" in "The O3 server again, by address (#88)" in `notes/load.md`).
+  So `example-todo` and `keratine-core/bench:load` keep `o3` alone; a program whose own code is a larger part of its time than Keratine's server, which spends half of it in the kernel, may measure it again.
 
 What the release build gains is a quarter to a third of the server's user time for each request, and from nothing to about a quarter of the rate, by request; the kernel's share, the request log's wakeups, SQLite and the HTTP/2 connection's lock are the same in both, and `notes/load.md` has the profile that shows them.

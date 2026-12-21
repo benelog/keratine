@@ -1052,7 +1052,7 @@ What stood out:
 - **Over HTTP/2, the workers wait for the connection's lock.**
   `keratine::h2::answer` took 31,958 ms over 641,420 answers, 50 µs each, of which about 20 s, what is left after its callees, is waiting for `conn.state`'s lock: `answer` takes it to hand the response to `kera-h2` and then writes the frames to the socket with a `sendto` before letting it go, so with 10 streams a connection, the workers that answer its streams take turns at it.
   The ring of #60 is taken in `take_turn` and `job_done`, which O3 inlined into `take_or_refuse` and `serve`, so the tracer can't separate its waits; `perf` below shows it spinning about as much as the connection's lock.
-  So for the question #60 left, both locks are in the way over HTTP/2 at O3, and the longer waits are on the connection's; no O3 build of the code before #60 was measured, so what turns cost by themselves is still open.
+  So for the question #60 left, both locks are in the way over HTTP/2 at O3, and the longer waits are on the connection's; no O3 build of the code before #60 was measured here; #88 measured one ("The O3 server again, by address (#88)" below).
 - **The `Date` header is 0.49 µs a response**, about 3% of `/health`'s cost, and not worth caching for itself.
 
 `GET /api/todos`, at 03:24 with the client on processors 4 and 5 (another session's build had 6 and 7 from then), 838,474 requests: SQLite's `sqlite3_step` took 14,512 ms over 2,515,481 calls, 17 µs a request, and `sqlite3_prepare` 2,706 ms, 3.2 µs a request, since the SQLite driver prepares each statement anew; together they are over half of `App::handle`'s 28,319 ms, and they are C, built with `-O2` in either build, which is why `/api/todos` gains no more than it does.
@@ -1084,10 +1084,126 @@ Rattle's functions resolved by name from the executable's symbols, and SQLite's 
 
 By caller, the spinning in `os::lock::contend` on `/health` was 1.35% under `take_or_refuse` and 1.21% directly under `h2::serve`, where the ring's `take_turn` and `job_done` are inlined, 1.24% under `answer`, the connection's lock, 0.72% under `H2Conn::armed` and 0.58% under `unpark`.
 So `perf` agrees with the tracer where both see: the request log takes about a quarter of the server's processor on `/health`, preparing SQLite's statement costs more than running it, and the `Date` header and the router are a percent or two.
+These shares came from `perf report`'s names, which #73 later found can come from another executable with the same build ID; #88 sampled the server of `main` again and named each sample by its address, and its table, with these beside it, is in "The O3 server again, by address (#88)" below.
 
 What the profile showed to matter became issues: #69, the HTTP/2 connection's lock held across each answer's write; #70, the request log's wakeups; #71, a statement cache for SQLite; #72, SQLite's writers sleeping in its busy handler; #73, static files compressed on every request.
 The `Date` header, the router and `keratine-static`'s copy of a small file were measured and dismissed.
 While the runs filled the user's quota on `/tmp`, servers died with `SIGILL` when stopped, from an `eprintln!` that failed, which is #74.
+
+## The O3 server again, by address (#88)
+
+Measured on 21 December 2026 from 12:21 to 14:06, on the 8-core machine of "Release and dev builds of the server (#57)" above, with `example-todo` built by `bazel build --config=release //example-todo:todo` at `b04971c`, which has #69, #70, #71, #72, #73, #82, #84, #85 and #93 since #57's runs.
+The client was `keratine-core/bench:load` built the same way, with `PATH 5 50 10` unless a part says otherwise: 5 seconds over HTTP/1.1 on 50 kept-alive connections, then 5 over HTTP/2 on 50 connections of 10 streams each.
+Each run started a new server with its defaults on processors 0 to 3 (16 workers in 4 shards), its request log on and written through `Async`, and two todos in a fresh SQLite file, with the client on processors 4 and 5, or 4 to 6 for the profile.
+Before each run a script waited, up to a minute, for a second in which the rest of the machine used under one and a half processors; before 82 of the 86 runs it used under half of one, and the other four waited out their minute while other sessions' builds ran.
+The builds compared took turns, A, B, B, A, each round; the load average, which counts the runs' own 20 threads, was 2.6 to 50.
+The server's processor time for each request is its `utime` and `stime` from `/proc/PID/stat` over each protocol's load, over its requests.
+Every one of the 61.3 million requests, traced, sampled and untraced, got a 200 or, for a `POST`, a 201, and no server logged an error or exited with other than 0.
+
+### The profile, named by address
+
+`perf` wasn't allowed (`perf_event_paranoid` was 4), so the profile is from a short Python sampler that `ptrace` allows, since `ptrace_scope` 1 lets a process trace its own children: it starts the server, seizes each of its threads, and 100 times a second stops each thread that `/proc` says is runnable with `PTRACE_INTERRUPT`, reads its registers and up to 64 KiB of its stack, and lets it go.
+A sample counts only if the thread was on a processor when it was stopped: its `run_delay` in `/proc/PID/task/TID/schedstat`, read just before the stop and just after, didn't grow, so it hadn't waited in a run queue, and it wasn't in a system call that the stop itself broke (`EINTR` or a restart code in `rax`), so it hadn't been asleep.
+Of 49,418 stops over six runs, 7,779 were of a thread on a processor; most of the others were of workers waiting for one, 16 workers for 4 processors.
+The sampler cost nothing that the runs could see: the sampled runs answered 103,769 to 109,369/s over HTTP/1.1 and 191,727 to 193,988/s over HTTP/2 on `/health`, and two untraced runs between them 93,072 and 97,934/s and 177,251 and 178,279/s.
+Each sample's address, less the executable's base from `/proc/PID/maps`, is named by `nm -n -S` of the same file, and its callers are the words of its stack that point just after a call to the function below them, read from the file's bytes: Rattle's code keeps no frame pointer, and the executable's `.eh_frame` describes only the C code in `.text`, not `.rattle.text`.
+Where no word above calls the function below, as for a closure, a trait object or a tail call, the nearest indirect call among the next eight words is taken, and in SQLite's C any call; a chain that finds none stops there, so an "Under" row below is a floor, short by up to 4% of `/health`'s samples and 24% of `/api/todos`'s, most of those in SQLite.
+The sampler over-counts the kernel, since a thread that a wake has just put on a processor is still in `epoll_wait` or `futex`: its samples were 65% in the kernel on `/health` where `/proc/PID/stat` says 52%, and 59% on `/api/todos` where it says 44%.
+So each share below weighs the samples in the kernel and those in user space by the processor time that `/proc/PID/stat` gives each, and is a share of the server's processor time over both protocols, three runs of each path pooled; #57's are its `perf` shares.
+
+| Share of the server's processor time | `GET /health`, #57 | `GET /health`, #88 | `GET /api/todos`, #57 | `GET /api/todos`, #88 |
+|---|---|---|---|---|
+| The kernel | 60% | 52% | 46% | 44% |
+| `os::lock::contend`, spinning | 6.3% | 8.5% | 2.9% | 6.8% |
+| The allocator, every function of `heap::` | 6.3% | 7.7% | 6.0% | 7.4% |
+| Under the workers' `Logger::log_with` | 9.5% | 2.9% | 6.6% | 2.9% |
+| The log writer's thread, `kera_log::asynchronous::run` | 14.5% | 4.0% | 8.9% | 3.7% |
+| Under `write_response`, mostly its `sendto` | 16.4% | 7.2% | 13.8% | 11.4% |
+| Under `ksq_prepare` | | | 12.1% | none |
+| Under `ksq_step` | | | 8.3% | 12.0% |
+| Under `http_date_now` | 1.8% | 2.6% | 1.4% | 1.5% |
+| Under `PathPattern::matches` | 1.2% | 2.0% | 1.4% | 2.2% |
+| `kera_hpack`'s `Encoder::find` | 1.7% | 5.1% | 1.1% | 2.2% |
+
+The mix of the two protocols moved too: HTTP/2 answered about 1.8 requests for each of HTTP/1.1's on `/health` here, against 1.14 in #57's pinned runs, since this client had three slow processors where #57's had four, so a row that belongs to one protocol moves with it.
+By protocol, `/health` spent 64% of its processor time in the kernel over HTTP/1.1 and 44% over HTTP/2; `write_response` took 24% of HTTP/1.1's time, and `Encoder::find` 6.8% and the spinning 10.6% of HTTP/2's.
+
+What moved, and why:
+
+- **The request log fell from about a quarter of `/health` to about 7%**, 2.9% in the workers and 4.0% in the writer's thread, as #70 and #82 meant it to; the tracer below gives `log_with` 1.25 to 1.29 µs a request, against #57's 5.1, and 15,280 futex wakes in a trace where #57's had 555,761.
+- **`ksq_prepare` is gone from `/api/todos`**, from 12.1%, since #71 and #84 keep each connection's statements; `prepare_one`, which finds the kept one, is 0.9% of the samples, and `ksq_step` rose to 12% as the rest shrank.
+- **SQLite's own locks show**: 6.1% of `/api/todos`'s samples were in `futex` and 4.8% in `fcntl`, called from SQLite's lock on its WAL's shared memory (`unixShmLock`, `walTryBeginRead`), which #57's table had no row for; the pool's `give_back` made 3.4% more `futex` calls, a wake for each connection handed back.
+- **The spinning grew**, most of it in `keratine::h2::answer` for the connection's lock (2.6% of `/health`'s samples) and in `take_or_refuse` for the ring (1.4%), and on `/api/todos` 0.9% in `Database::connection` for the pool's lock.
+- **HTTP/2's own work is a larger part**, since it ran more of the time: `Encoder::find` from 1.7% to 5.1%, and HPACK in all 5.7%.
+- **The `Date` header and the router stay at about 2% each**, as #57 found.
+
+So #57's shares stand where nothing since has changed the code, the kernel's half, the allocator's 6 to 8%, and the `Date` header's and the router's percent or two, and so do those of the parts that #70, #71 and #73 took away, whose gains each matched what its share predicted; no row of #57's reads as another executable's name.
+Every build of `main` here, dev, O3 and `whole_program`, carries the GNU build ID `a5fc0131…`, and both builds of #60's code below carry `faf2c063…`, so `perf`'s names still need `nm` beside them.
+
+Rattle's tracer, as #57 took it, with a zone on each function of `keratine::server` and `keratine::h2` and on the request path's larger functions, two traces of each path, 3 seconds a protocol, the client on processors 4 to 6; traced, the server answered 92,117 and 92,699/s over HTTP/1.1 and 164,860 and 165,281/s over HTTP/2 on `/health`, within a tenth of untraced.
+
+| `GET /health`, a trace of 772,193 requests | Calls | Total | A request |
+|---|---|---|---|
+| `sendto` | 768,656 | 8,719 ms | 11.3 µs |
+| `Logger::log_with` | 772,201 | 998 ms | 1.29 µs |
+| `http_date_now` | 772,196 | 529 ms | 0.69 µs |
+| `epoll_ctl` to arm a connection again | 524,266 | 787 ms | 1.02 µs |
+| futex wakes (`_wake`) | 15,280 | 921 ms | |
+| Lock waits in `keratine::h2::answer`, the connection's lock | 10,255 | 12,606 ms | |
+| Lock waits in `take_or_refuse`, the ring's | 15,735 | 2,465 ms | |
+
+The waits are charged to the zone they sat in, as #69's were; since #93, most are for the connection's lock in `answer`, where before they were for the ring.
+On `/api/todos`, `SqliteConnection::query` took 32 µs of a worker's time a call, its waits and SQLite's own included, and `prepare_one` 0.34 µs, and the futex wakes were 654,434 for 641,822 requests, about one a request, where on `/health` they were one in fifty.
+A first list, with a zone on every function of `keratine::`, `kera_h2::`, `kera_hpack::` and `kera_log::`, 191 events a request, traced HTTP/2 at 51,832/s and charged 17 s of lock waits to a 6-second run, so a trace's waits depend on the probes inside the locks.
+
+### #60's turns at O3
+
+`example-todo` at `19335f1` and at `8c36a96`, which is #60's change and nothing else in the code, each with `o3 = True` on its binary, since `--config=release` came later; the same client, `/health 5 50 10`, four rounds from 13:48 to 13:51, the rest of the machine under a third of a processor before each run:
+
+| `GET /health` | Before #60 | #60 |
+|---|---|---|
+| HTTP/2 x10 | 130,221, 130,246, 130,531, 130,287, 129,659, 131,016, 129,984 and 129,402/s; mean 130,168/s | 102,296, 102,023, 102,122, 103,449, 103,934, 101,693, 100,989 and 102,288/s; mean 102,349/s |
+| HTTP/2 x10, p50 and p99 | 4.15 to 4.26 ms; 11.98 to 12.82 ms | 4.63 to 4.81 ms; 9.68 to 9.87 ms |
+| HTTP/2, processor time a request | 16.5 µs user, 13.4 µs system | 19.6 µs user, 17.1 µs system |
+| HTTP/1.1 | mean 61,830/s; 14.7 µs user, 27.2 µs system | mean 61,662/s; 14.7 µs user, 27.4 µs system |
+
+So at O3, #60's turns by themselves cost 21% of the rate on `/health` over HTTP/2 and 6.8 µs, 23%, of the server's processor time for each HTTP/2 request, every run of the one apart from every run of the other; they took the p99 from 12.5 to 9.8 ms, and HTTP/1.1, which they don't touch and which ran at the client's rate, was the same in both.
+That is the code of 20 December: #69 and #93 have since taken the writes out of the connection's lock and the ring's lock once a job, so what the turns cost on `main` is not measured here.
+
+### MySQL and PostgreSQL at O3
+
+The dev and the O3 build of `b04971c`, each with `--db` on a container of `skills/live-check/scripts/servers.sh`, MySQL 8.4 and PostgreSQL 17, both pinned to processors 6 and 7 for the runs, the table dropped before each run and the pool at its default of a connection for each of the 16 workers; `GET /api/todos` and then `POST`, two rounds each, from 13:51 to 13:57:
+
+| Request | Dev build | O3 build | Processor time a request, user and system, dev; O3 |
+|---|---|---|---|
+| `GET /api/todos`, MySQL, HTTP/1.1 | 28,992 to 29,809/s, mean 29,440/s | 29,401 to 29,866/s, mean 29,616/s | 23.6 and 21.0 µs; 15.2 and 20.6 µs |
+| `GET /api/todos`, MySQL, HTTP/2 x10 | 29,419 to 30,059/s, mean 29,731/s | 27,474 to 28,062/s, mean 27,744/s | 30.0 and 19.7 µs; 18.1 and 19.9 µs |
+| `GET /api/todos`, PostgreSQL, HTTP/1.1 | 39,761 to 40,290/s, mean 39,946/s | 40,423 to 41,190/s, mean 40,830/s | 24.1 and 20.6 µs; 15.1 and 20.5 µs |
+| `GET /api/todos`, PostgreSQL, HTTP/2 x10 | 39,945 to 40,680/s, mean 40,340/s | 41,968 to 42,862/s, mean 42,339/s | 29.2 and 19.5 µs; 17.3 and 18.9 µs |
+| `POST /api/todos`, MySQL, HTTP/1.1 | 2,923 to 3,412/s, mean 3,209/s | 3,281 to 3,421/s, mean 3,378/s | 42.2 and 59.6 µs; 27.1 and 60.6 µs |
+| `POST /api/todos`, MySQL, HTTP/2 x10 | 2,411 to 2,935/s, mean 2,778/s | 2,804 to 3,165/s, mean 3,006/s | 57.8 and 58.9 µs; 34.0 and 60.3 µs |
+| `POST /api/todos`, PostgreSQL, HTTP/1.1 | 7,147 to 7,695/s, mean 7,443/s | 6,378 to 7,410/s, mean 7,095/s | 45.0 and 54.5 µs; 29.6 and 54.5 µs |
+| `POST /api/todos`, PostgreSQL, HTTP/2 x10 | 6,670 to 8,027/s, mean 7,448/s | 6,577 to 7,914/s, mean 7,334/s | 54.8 and 52.7 µs; 33.0 and 53.7 µs |
+
+O3 took a third to two fifths off the server's user time for each request on both databases, as on SQLite, and nothing off its system time, which the drivers' socket calls fill.
+The rates are the databases', on their two processors, and moved by under a tenth between the builds; the `POST`s' ranges overlap, and so do the `GET`s' over HTTP/1.1.
+Over HTTP/2 the O3 build answered 7% fewer `GET`s on MySQL in all four of its runs, and 5% more on PostgreSQL, each outside both builds' spread; these runs don't say why, and the O3 server did less for each request on both.
+So a server on MySQL or PostgreSQL gains from O3 in the processor it leaves free, not in its rate, which the database sets.
+
+### `whole_program`
+
+The O3 build beside the same with `whole_program = True` on `todo`, selected on `//:release_build` as `o3` is, since it needs `o3`, kept out of the repository; `/health` and then `/api/todos`, three rounds each, from 12:32 to 12:43:
+
+| Request | O3 | O3 and `whole_program` |
+|---|---|---|
+| `GET /health`, HTTP/1.1 | mean 70,420/s; 8.5 µs user, 15.5 µs system | mean 71,799/s; 8.4 µs user, 14.5 µs system |
+| `GET /health`, HTTP/2 x10 | 88,289 to 169,958/s, mean 145,012/s; 10.2 and 9.9 µs | 88,775 to 168,476/s, mean 133,265/s; 10.2 and 9.5 µs |
+| `GET /api/todos`, HTTP/1.1 | mean 62,535/s; 16.1 and 19.9 µs | mean 62,635/s; 16.1 and 19.8 µs |
+| `GET /api/todos`, HTTP/2 x10 | mean 130,712/s; 16.8 and 12.5 µs | mean 130,617/s; 16.9 and 12.5 µs |
+
+The server's user time for each request was the same in both builds to within a tenth of a microsecond, and the rates within the runs' noise: `/api/todos` ran within 2% of the same rate in all twelve runs, the client's, and `/health`'s HTTP/2 fell to 88,000 to 117,000/s in five runs, two of O3 and three of `whole_program`, while other sessions' builds ran.
+`whole_program` made `.rattle.text` 12% smaller, 2.29 MiB against 2.61 MiB, and its verdict, after the O3 build, took 25 s.
+`notes/decisions/building.md` ("A release build: `--config=release` (#57)") has what follows from it.
 
 ## Static files sent as the build's gzip copies (#73)
 
