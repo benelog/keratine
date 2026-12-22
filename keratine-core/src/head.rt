@@ -3,8 +3,8 @@
 //! The parser refuses what two HTTP implementations could read two ways, since that is how requests are smuggled past
 //! a proxy, and `parse_head`'s contract states what an accepted head can't have: a folded line, a header name that
 //! isn't a token, a value with a CR, an LF or a NUL, `Content-Length` with `Transfer-Encoding`, two different lengths,
-//! a target that isn't a path, two `Host` fields, or, in HTTP/1.1, none. Nor does it ask for a `100 Continue` that an
-//! HTTP/1.0 client wouldn't know.
+//! a target that isn't a path, an authority that can't be a `Host`, two `Host` fields, or, in HTTP/1.1, none. Nor does
+//! it ask for a `100 Continue` that an HTTP/1.0 client wouldn't know.
 //!
 //! The functions that read header fields are public, since `keratine-client` parses a response's fields with them and
 //! takes their contracts with it.
@@ -28,7 +28,10 @@ pub struct Head {
     pub method: Vec<u8>,
     /// The path and query, which start with `/`.
     pub target: Vec<u8>,
+    /// The authority of an absolute form, which `with_host` puts in the place of the `Host` that came.
+    pub authority: Option<Vec<u8>>,
     pub is_http10: bool,
+    /// The fields as they came, with the `Host` that came.
     pub fields: Vec<Field>,
     pub content_length: Option<usize>,
     pub is_chunked: bool,
@@ -48,13 +51,21 @@ pub enum Refusal {
 #[derive(Drop)]
 struct RequestLine {
     method: Vec<u8>,
-    target: Vec<u8>,
+    target: Target,
     is_http10: bool,
+}
+
+/// A request target: its path and query, and the authority before them in an absolute form.
+#[derive(Drop)]
+struct Target {
+    path: Vec<u8>,
+    authority: Option<Vec<u8>>,
 }
 
 const CONTENT_LENGTH: &[u8] = b"content-length";
 const TRANSFER_ENCODING: &[u8] = b"transfer-encoding";
 const HOST: &[u8] = b"host";
+const HOST_FIELD: &[u8] = b"Host";
 const CONNECTION: &[u8] = b"connection";
 const EXPECT: &[u8] = b"expect";
 const HTTP: &[u8] = b"http://";
@@ -66,6 +77,7 @@ pub fn parse_head(raw: &[u8]) -> Result<Head, Refusal>
     ensures unfolded { (head : _) → result ≡ Ok head → spec.unfolded raw.now ≡ true }
     ensures method { (head : _) → result ≡ Ok head → spec.is_token head.method ≡ true }
     ensures target { (head : _) → result ≡ Ok head → get_elem? head.target 0 ≡ Some 0x2f }
+    ensures authority { (head : _) (authority : List ℕ) → result ≡ Ok head → head.authority ≡ Some authority → spec.IsHost authority }
     ensures fields { (head : _) → result ≡ Ok head → spec.AllFields head.fields }
     ensures one_length { (head : _) → result ≡ Ok head → spec.OneLength head.fields head.content_length }
     ensures one_framing { (head : _) → result ≡ Ok head → spec.lengths_and_codings head.fields ≡ false }
@@ -82,10 +94,10 @@ pub fn parse_head(raw: &[u8]) -> Result<Head, Refusal>
     let fields = parse_fields(raw, end + 2)?;
     let content_length = find_length(&fields)?;
     let coding = find_coding(&fields)?;
+    // RFC 9112, 3.2: none in HTTP/1.1, or more than one in any version, is a 400, whatever they or the target say.
     if !is_http10 && !any_named(&fields, HOST) {
         return Err(Refusal::BadRequest);
     }
-    // RFC 9112, 3.2: more than one is a 400 in any version, whatever they say.
     if is_repeated(&fields, HOST) {
         return Err(Refusal::BadRequest);
     }
@@ -98,7 +110,25 @@ pub fn parse_head(raw: &[u8]) -> Result<Head, Refusal>
     let keep_alive = if is_http10 { lists_token(&fields, CONNECTION, b"keep-alive") } else { !lists_token(&fields, CONNECTION, b"close") };
     // RFC 9110, 10.1.1: the field is ignored in an HTTP/1.0 request, whose client may take a 100 for the answer.
     let expects_continue = !is_http10 && expects_continue(&fields);
-    Ok(Head { method, target, is_http10, fields, content_length, is_chunked, keep_alive, expects_continue })
+    Ok(Head { method, target: target.path, authority: target.authority, is_http10, fields, content_length, is_chunked, keep_alive, expects_continue })
+}
+
+/// The fields with `authority` as their one `Host`, before the others, as RFC 9112, 3.2.2, has a server take an absolute
+/// form's authority and ignore the `Host` that came.
+#[total]
+pub fn with_host(fields: Vec<Field>, authority: Vec<u8>) -> Vec<Field>
+    ensures replaced { result ≡ spec.with_host fields authority }
+    ensures one_host { (spec.any_named result spec.host ≡ true) × (spec.repeated result spec.host ≡ false) }
+    ensures fields { spec.AllFields fields → wire.clean authority ≡ true → spec.AllFields result }
+{
+    let mut replaced: Vec<Field> = Vec::new();
+    replaced.push(Field { name: HOST_FIELD.to_vec(), value: authority });
+    for field in fields {
+        if !same_name(&field.name, HOST) {
+            replaced.push(field);
+        }
+    }
+    replaced
 }
 
 /// The header fields from `start`, through the empty line that ends them.
@@ -252,7 +282,7 @@ pub fn line_end(raw: &[u8], from: usize) -> Option<usize>
 /// The method, the target and the version, with one space between each.
 #[total]
 fn parse_request_line(line: &[u8]) -> Result<RequestLine, Refusal>
-    ensures { (parsed : _) → result ≡ Ok parsed → (spec.is_token parsed.method ≡ true) × (get_elem? parsed.target 0 ≡ Some 0x2f) }
+    ensures { (parsed : _) → result ≡ Ok parsed → (spec.is_token parsed.method ≡ true) × spec.IsTarget parsed.target }
 {
     let Some(first) = find_byte(line, b' ', 0) else { return Err(Refusal::BadRequest) };
     let Some(second) = find_byte(line, b' ', first + 1) else { return Err(Refusal::BadRequest) };
@@ -278,17 +308,15 @@ fn parse_request_line(line: &[u8]) -> Result<RequestLine, Refusal>
     Ok(RequestLine { method: method.to_vec(), target, is_http10 })
 }
 
-/// The path and query of a request target: an origin form as it is, and an absolute form without its scheme and
-/// authority, with `/` for the path that it may leave out. A fragment there, which no request target has, is refused.
+/// The path and query of a request target: an origin form as it is, and an absolute form without its scheme, with `/`
+/// for the path that it may leave out, and its authority beside it. A fragment there, which no request target has, is
+/// refused, and so is an authority that is no `Host`.
 #[total]
-fn origin_form(target: &[u8]) -> Option<Vec<u8>>
-    ensures {
-        (path : List ℕ) → result ≡ Some path
-          → (get_elem? path 0 ≡ Some 0x2f) × ((target.now ≡ path) ⊎ spec.AbsoluteForm target.now path)
-    }
+fn origin_form(target: &[u8]) -> Option<Target>
+    ensures { (found : _) → result ≡ Some found → spec.IsTarget found × spec.TargetOf target.now found.path found.authority }
 {
     if target.len() > 0 && target[0] == b'/' {
-        return Some(target.to_vec());
+        return Some(Target { path: target.to_vec(), authority: None });
     }
     let skip = if starts_with_name(target, HTTP) {
         HTTP.len()
@@ -301,6 +329,10 @@ fn origin_form(target: &[u8]) -> Option<Vec<u8>>
         return None;
     }
     let end = authority_end(target, skip);
+    let authority = &target[skip..end];
+    if !is_host(authority) {
+        return None;
+    }
     let mut path: Vec<u8> = Vec::new();
     if end == target.len() || target[end] == b'?' {
         path.push(b'/');
@@ -308,7 +340,32 @@ fn origin_form(target: &[u8]) -> Option<Vec<u8>>
         return None;
     }
     path.extend_from_slice(&target[end..]);
-    Some(path)
+    Some(Target { path, authority: Some(authority.to_vec()) })
+}
+
+/// Whether an authority can be a `Host`: a host, which is not empty, and the port that may follow it. One with user
+/// information is refused (RFC 9110, 4.2.4), and so is one that no host starts (4.2.1), as in `http://:80/`.
+#[total]
+fn is_host(authority: &[u8]) -> bool
+    ensures { result ≡ spec.is_host authority.now }
+{
+    if authority.is_empty() || authority[0] == b':' {
+        return false;
+    }
+    for &byte in authority {
+        if !is_host_byte(byte) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A visible ASCII character, as a URI is made of (RFC 3986, 2), that isn't the `@` after user information.
+#[total]
+fn is_host_byte(byte: u8) -> bool
+    ensures { result ≡ spec.host_byte byte }
+{
+    byte >= 0x21 && byte <= 0x7e && byte != b'@'
 }
 
 /// Where the authority that starts at `from` ends: at the first `/`, `?` or `#`, or at the end (RFC 3986, 3.2).

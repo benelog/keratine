@@ -7,7 +7,7 @@ from RattleGenerated.Prelude use
 from Rattle.core.specs.Text.Char use to_ascii_lowercase
 from Rattle.keratine.specs.Percent use within
 from Rattle.keratine.specs.Wire use clean
-from Rattle.keratine.types use head-Field
+from Rattle.keratine.types use head-Field, head-Target
 from native.List use get_elem?
 
 -- ---- Folding
@@ -73,6 +73,18 @@ abbrev pub repeated : List head-Field → List ℕ → Bool
 repeated [] name = false
 repeated (field ∷ rest) name = (same_name field.name name && any_named rest name) || repeated rest name
 
+-- `Host`, as a field's name is usually written.
+abbrev pub host_field : List ℕ
+host_field = [ 0x48, 0x6f, 0x73, 0x74 ]
+
+abbrev pub without_host : List head-Field → List head-Field
+without_host [] = []
+without_host (field ∷ rest) = cond (same_name field.name host) (without_host rest) (field ∷ without_host rest)
+
+-- One `Host` that says `authority`, and then every other field in the order they came.
+abbrev pub with_host : List head-Field → List ℕ → List head-Field
+with_host fields authority = record { name = host_field; value = authority } ∷ without_host fields
+
 -- Both framings, `Content-Length` and `Transfer-Encoding`.
 abbrev pub lengths_and_codings : List head-Field → Bool
 lengths_and_codings fields = any_named fields content_length && any_named fields transfer_encoding
@@ -119,8 +131,35 @@ abbrev pub rooted : List ℕ → Option (List ℕ)
 rooted [] = Some [ 0x2f ]
 rooted (byte ∷ rest) = cond (eqb byte 0x2f) (Some (byte ∷ rest)) (cond (eqb byte 0x3f) (Some (0x2f ∷ byte ∷ rest)) None)
 
--- `http://` or `https://`, an authority, and then `path`, or what it was before `rooted`.
-abbrev pub AbsoluteForm : List ℕ → List ℕ → Type 0
-AbsoluteForm target path =
-    (scheme authority rest : List ℕ) × (target ≡ scheme ++ (authority ++ rest))
+-- `http://` or `https://`, then `authority`, and then `path`, or what it was before `rooted`.
+abbrev pub AbsoluteForm : List ℕ → List ℕ → List ℕ → Type 0
+AbsoluteForm target authority path =
+    (scheme rest : List ℕ) × (target ≡ scheme ++ (authority ++ rest))
       × ((same_name scheme http || same_name scheme https) ≡ true) × (is_authority authority ≡ true) × (rooted rest ≡ Some path)
+
+-- A visible ASCII character that isn't `@`, which ends user information.
+abbrev pub host_byte : ℕ → Bool
+host_byte byte = within 0x21 0x7e byte && not (eqb byte 0x40)
+
+abbrev pub all_host_bytes : List ℕ → Bool
+all_host_bytes [] = true
+all_host_bytes (byte ∷ rest) = host_byte byte && all_host_bytes rest
+
+-- An authority that can be a `Host`: not empty, no user information, and a host before its port's `:`.
+abbrev pub is_host : List ℕ → Bool
+is_host [] = false
+is_host (byte ∷ rest) = not (eqb byte 0x3a) && all_host_bytes (byte ∷ rest)
+
+-- What a request target gave: itself if it had no authority, or the parts of an absolute form.
+abbrev pub TargetOf : List ℕ → List ℕ → Option (List ℕ) → Type 0
+TargetOf target path None = target ≡ path
+TargetOf target path (Some authority) = AbsoluteForm target authority path
+
+-- An authority that can be a `Host`, with no CR, LF or NUL, as a field's value has none.
+abbrev pub IsHost : List ℕ → Type 0
+IsHost authority = (is_authority authority ≡ true) × (is_host authority ≡ true) × (clean authority ≡ true)
+
+-- A path that starts with `/`, and an authority, if there is one, that can be a `Host`.
+abbrev pub IsTarget : head-Target → Type 0
+IsTarget target =
+    (get_elem? target.path 0 ≡ Some 0x2f) × ((authority : List ℕ) → target.authority ≡ Some authority → IsHost authority)

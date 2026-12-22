@@ -437,6 +437,12 @@ These came from proving rustls-webpki, rustls-pki-types and untrusted as the dia
   `head-origin_form-returns-goal` wasn't there once `origin_form` had the clauses `starts` and `read` (#116): ``module `Rattle.keratine.crate.needs` has no `head-origin_form-returns-goal` that can be named from here``.
   Two clauses whose proofs share most of their steps are shorter as one clause that is a `×`.
 - **`way.zzz` lists an arm's facts,** as `known.zzz` lists a goal's, in `elim known.after-if-x.branch [ inl way ↦ way.zzz | … ]`.
+- **A lemma goes into the answer that has to be written anyway, so that its caller's clause proves with none.**
+  `parse_head`'s clause on an authority (#136) first took `host-clean` in an answer of its own, and a bug planted in `parse_head` then stopped inside it, at ``list a hypothesis at its arguments, write the step by hand, or call `grind` — `grind_qf` finds no proof, but the goal may hold``.
+  With the lemma moved into `origin_form`'s answer and its result into that function's `ensures`, `parse_head` proved with no answer, and the same bug was refused at `returns-clause-authority`.
+- **A `for` over a `Vec` by value, which keeps some elements, proves from one invariant.**
+  `with_host` in `head.rt` pushes the fields that pass a test; `now.replaced ++ without_host now.field-iterator ≡ with_host now.args.fields now.args.authority`, with `without_host` a recursive spec that uses `cond`, proved the exact clause and the loop with no answer, and `now.args` still names the `Vec` that the loop took.
+  An answer about another property first states `result ≡ spec …` as a `let`, with `grind (append-nil, known.loop-field.invariant, known.next.ensures.value, known.in-None.is)`; writing `= auto` there is ``error: `auto` is a `ruleset` or `instances`, a name for a list, and no term``.
 - **A planted bug under a handwritten answer breaks the answer first.**
   Removing `decode`'s padding check made the build stop at ``record `needs.huffman-decode-known-25` has no field `if-pending-power` ``, a name in the answer, not at the clause; with the answer deleted, the build refused the `returns` goal, the Huffman clause itself.
 

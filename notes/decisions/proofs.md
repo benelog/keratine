@@ -32,11 +32,21 @@ What each contract says, in the words of `specs/`:
   No accepted head, of either version, has two fields called `Host` (`repeated`), whatever they say, as RFC 9112, 3.2, asks (#115): a handler reads the first, where a proxy in front may have read the last.
 - **An HTTP/1.0 request asks for no `100 Continue`.**
   `parse_head` never says of an HTTP/1.0 head that its client waits for one, whatever its `Expect` says (`no_interim`), since RFC 9110, 10.1.1, has the field ignored there, and its client, which knows no 1xx, may take a 100 for the answer (#135).
-- **An absolute form gives the path that follows its authority.**
-  What `origin_form` gives of a target is the target itself, or the target is `http://` or `https://` in any case, an authority with no `/`, `?` or `#`, and then what `rooted` turns into the path given: a path as it is, a query with `/` put before it, or nothing, which is `/` (`AbsoluteForm`).
+- **An absolute form gives the path that follows its authority, and the authority.**
+  What `origin_form` gives of a target is the target itself and no authority, or the target is `http://` or `https://` in any case, the authority given, which has no `/`, `?` or `#`, and then what `rooted` turns into the path given: a path as it is, a query with `/` put before it, or nothing, which is `/` (`TargetOf`, `AbsoluteForm`).
   So `http://a?x=/ping` is `/?x=/ping` and not `/ping`, as RFC 3986, 3.2, ends an authority (#116).
   A fragment there is refused, which no request target has (RFC 9112, 3.2.2).
-  The claim stays on `origin_form`, a private function, and `parse_head` repeats only that its target starts with `/`: naming the request line's target in `parse_head`'s contract would restate how a request line is split, for what one call passes on.
+- **An accepted authority can be a `Host`.**
+  If `parse_head` gives an authority, it has no `/`, `?` or `#`, it isn't empty and doesn't start with the `:` of a port, every byte is a visible ASCII character that isn't `@`, and so it has no CR, LF or NUL (`IsHost`, #136).
+  RFC 9110 has a recipient reject an `http` URI with no host (4.2.1), which `http:///x` and `http://:80/x` are, and has it take user information for an error (4.2.4); a URI is made of visible ASCII alone (RFC 3986, 2).
+  The clause doesn't claim the rest of the grammar, such as the brackets of an IPv6 address or a port of digits, just as nothing checks them in a `Host` field.
+- **That authority is the one `Host` that a handler sees.**
+  `with_host` gives a `Host` field that says the authority, and then every field that came but those called `Host`, in their order (`with_host` in `specs/Head.antt`), so there is exactly one, and if the fields and the authority are clean, so is what it gives.
+  RFC 9112, 3.2.2, has a server ignore the `Host` that came with an absolute form; a proxy that does so takes `GET http://a/x` with `Host: b` for `a`, where a handler had read `b` (#136).
+  `parse_head` gives the fields as they came, with the authority beside them, and `server.rs` calls `with_host`.
+  Replacing the field inside `parse_head` was rejected: its clauses about `Host` would then speak of the field it had put there, and no longer say that an HTTP/1.1 request that came with no `Host`, or any request with two, is refused whatever its target.
+  Over HTTP/2 a `host` that differs from `:authority` stays refused, as RFC 9113, 8.3.1, asks.
+  `parse_head` says what an authority is like, and not that it is the request line's: that claim stays on `origin_form`, a private function, as does the path's, since naming the request line's target in `parse_head`'s contract would restate how a request line is split, for what two calls pass on.
 - **No value can add a header to a response.**
   `head_bytes` writes a status line and fields as lines that are not empty and have no CR, LF or NUL, each ended by CR LF, and then an empty line (`Section`).
   A line that has one is left out, so a header value taken from a request can't end its line early, add a header, or end the head and start a body.
@@ -46,7 +56,7 @@ What each contract says, in the words of `specs/`:
 What these claims assume:
 
 - They are about the bytes that the functions are given.
-  That `server.rs` passes them what the socket delivered, in order, and serves the request that `parse_head` returned, is plain dialect code that a reader checks; Rattle proves it memory safe, not that it does this.
+  That `server.rs` passes them what the socket delivered, in order, and serves the request that `parse_head` returned, with `with_host`'s fields when it has an authority, is plain dialect code that a reader checks; Rattle proves it memory safe, not that it does this.
 - `parse_head` doesn't claim that it accepts every valid head, only what an accepted one is like; tests check that it accepts the usual ones.
   Nor does it claim anything of `Connection`, or of `Expect` in HTTP/1.1, which only decide whether to keep the connection open or to send `100 Continue`.
 - The strings turn into Rust `String`s in `server.rs`, which refuses a name, a value or a target that isn't UTF-8.

@@ -2371,8 +2371,13 @@ fn parse_head(raw: &[u8]) -> Result<Head, Failure> {
     };
     // The parser has checked the bytes; a request's text has to be UTF-8 as well.
     let Ok(target) = String::from_utf8(parsed.target) else { return Err(bad) };
-    let mut headers = Vec::with_capacity(parsed.fields.len());
-    for field in parsed.fields {
+    // RFC 9112, 3.2.2: an absolute form's authority is the host asked for, and the `Host` that came is ignored.
+    let fields = match parsed.authority {
+        Some(authority) => head::with_host(parsed.fields, authority),
+        None => parsed.fields,
+    };
+    let mut headers = Vec::with_capacity(fields.len());
+    for field in fields {
         let (Ok(name), Ok(value)) = (String::from_utf8(field.name), String::from_utf8(field.value)) else { return Err(bad) };
         headers.push((name, value));
     }

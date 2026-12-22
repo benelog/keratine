@@ -7,8 +7,10 @@ from RattleGenerated.Prelude use
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
 from Rattle.core.specs.Text.Char use to_ascii_lowercase
 from Rattle.keratine.specs.Head use
-    AllFields, IsField, LengthsAre, any_named, content_length, decimal, decimal_from, is_authority, repeated, rooted, same_name, starts_blank, unfolded
+    AllFields, IsField, LengthsAre, all_host_bytes, any_named, content_length, decimal, decimal_from, host, host_byte, host_field, is_authority,
+    is_host, repeated, rooted, same_name, starts_blank, unfolded, with_host, without_host
 from Rattle.keratine.specs.Percent use within
+from Rattle.keratine.specs.Wire use clean, ordinary
 from Rattle.keratine.types use head-Field
 from native.List use drop, drop_of_length-le, get_elem?
 from std.Path use ap, sym, ◌∙◌
@@ -117,7 +119,59 @@ repeated-append (first ∷ rest) back name found =
       | inr there ↦ grind_qf (repeated-append rest back name there)
     ]
 
+-- ---- One `Host`
+
+pub without-none : (fields : List head-Field) → any_named (without_host fields) host ≡ false
+without-none [] = refl
+without-none (first ∷ rest) =
+    let cases : (same_name first.name host ≡ true) ⊎ (same_name first.name host ≡ false) = grind_qf in
+    elim cases [
+      | inl named ↦ rw named (without-none rest)
+      | inr other ↦ rw (other, other) (without-none rest)
+    ]
+
+-- No field with a name isn't two of them.
+pub repeated-none : (fields : List head-Field) (name : List ℕ) → any_named fields name ≡ false → repeated fields name ≡ false
+repeated-none [] name _ = refl
+repeated-none (first ∷ rest) name none =
+    let this : same_name first.name name ≡ false = grind_qf (none) in
+    let others : any_named rest name ≡ false = grind_qf (none) in
+    grind_qf (this, repeated-none rest name others)
+
+pub with_host-one : (fields : List head-Field) (authority : List ℕ)
+    → (any_named (with_host fields authority) host ≡ true) × (repeated (with_host fields authority) host ≡ false)
+with_host-one fields authority =
+    let none : any_named (without_host fields) host ≡ false = without-none fields in
+    (refl, rw (none, repeated-none (without_host fields) host none) refl)
+
+pub without-fields : (fields : List head-Field) → AllFields fields → AllFields (without_host fields)
+without-fields [] _ = tt
+without-fields (first ∷ rest) all =
+    let cases : (same_name first.name host ≡ true) ⊎ (same_name first.name host ≡ false) = grind_qf in
+    elim cases [
+      | inl named ↦ rw named (without-fields rest all.1)
+      | inr other ↦ rw other (all.0, without-fields rest all.1)
+    ]
+
+pub with_host-fields : (fields : List head-Field) (authority : List ℕ)
+    → AllFields fields → clean authority ≡ true → AllFields (with_host fields authority)
+with_host-fields fields authority all is_clean = ((refl, is_clean), without-fields fields all)
+
 -- ---- Targets
+
+pub host-ordinary : (byte : ℕ) → host_byte byte ≡ true → ordinary byte ≡ true
+host-ordinary byte is_host_byte = grind (is_host_byte)
+
+pub host_bytes-clean : (bytes : List ℕ) → all_host_bytes bytes ≡ true → clean bytes ≡ true
+host_bytes-clean [] _ = refl
+host_bytes-clean (byte ∷ rest) all =
+    let this : host_byte byte ≡ true = grind_qf (all) in
+    let others : all_host_bytes rest ≡ true = grind_qf (all) in
+    rw (host-ordinary byte this, host_bytes-clean rest others) refl
+
+pub host-clean : (authority : List ℕ) → is_host authority ≡ true → clean authority ≡ true
+host-clean [] _ = refl
+host-clean (byte ∷ rest) is_host = host_bytes-clean (byte ∷ rest) (grind_qf (is_host))
 
 pub authority-snoc : (bytes : List ℕ) (x : ℕ) → is_authority bytes ≡ true
     → (eqb x 0x2f || eqb x 0x3f || eqb x 0x23) ≡ false → is_authority (bytes ++ [ x ]) ≡ true

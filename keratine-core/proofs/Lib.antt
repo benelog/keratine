@@ -16,10 +16,12 @@ from Rattle.keratine.specs.Wire use ChunkLine, EndAt, Lines, SizeText, clean, he
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop, at_take, take_next
 from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
 from Rattle.keratine.crate.proofs.Head use
-    authority-snoc, rooted-end, rooted-query, rooted-slash, rooted-starts,
+    authority-snoc, host-clean, rooted-end, rooted-query, rooted-slash, rooted-starts, with_host-fields, with_host-one,
     all-snoc, any-at, any-snoc, blank-end, blank-next, decimal-end, decimal-step, lengths-snoc, lengths-unnamed, repeated-append, repeated-snoc,
     same_name-end, same_name-lengths, same_name-step, unfolded-end, unfolded-step
-from Rattle.keratine.specs.Head use LengthsAre, OneLength, any_named, http, https, is_authority, is_some, repeated, rooted, transfer_encoding, content_length, decimal, decimal_from, same_name, starts_blank, unfolded
+from Rattle.keratine.specs.Head use
+    AbsoluteForm, AllFields, IsHost, IsTarget, LengthsAre, OneLength, TargetOf, any_named, content_length, decimal, decimal_from, host, http, https,
+    is_authority, is_host, is_some, repeated, rooted, same_name, starts_blank, transfer_encoding, unfolded, with_host
 from Rattle.core.specs.Text.Char use to_ascii_lowercase
 from RattleGenerated.Prelude use [], ◌∷◌, ◌&&◌, ◌||◌, None, Some, eqb, false, leb, length, not, true, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌
@@ -550,7 +552,7 @@ head-authority_end-loop-i-preserved known =
 
 -- What `origin_form` gives of an absolute form is what `rooted` makes of what follows the authority.
 pub head-origin_form-returns {𝓁} : needs.head-origin_form-returns-goal {𝓁}
-head-origin_form-returns known path found_path =
+head-origin_form-returns known found found_is =
     let target = known.args.target.now in
     let skip = known.if-starts_with_name.skip in
     let end = known.authority_end-end.result in
@@ -593,9 +595,22 @@ head-origin_form-returns known path found_path =
         sym (take-append-drop end target)
           ∙ ap (λ front. front ++ drop end target) (take-split target skip end ended.0)
           ∙ append_assoc (take skip target) (slice target skip end) (drop end target) in
-    ( rooted-starts (drop end target) path (made ∙ found_path)
-    , inr (take skip target, slice target skip end, drop end target, parts, scheme, ended.2, made ∙ found_path)
-    )
+    let authority : known.to_vec-2.result ≡ slice target skip end =
+        equal_clones known.index-authority.result.now known.to_vec-2.result known.to_vec-2.ensures.value ∙ known.index-authority.ensures.value in
+    let allowed : is_host (slice target skip end) ≡ true =
+        ap is_host (sym known.index-authority.ensures.value) ∙ sym known.is_host.ensures.value ∙ known.if-not-is_host.is in
+    let form : AbsoluteForm target known.to_vec-2.result out =
+        subst (λ given. AbsoluteForm target given out) (sym authority)
+          (take skip target, drop end target, parts, scheme, ended.2, made) in
+    let is_found : record { path = out; authority = Some known.to_vec-2.result } ≡ found = grind_qf (found_is) in
+    subst (λ given. IsTarget given × TargetOf target given.path given.authority) is_found
+      ( ( rooted-starts (drop end target) out made
+        , λ given is_given.
+            let same : known.to_vec-2.result ≡ given = grind_qf (is_given) in
+            subst IsHost (sym authority ∙ same) (ended.2, allowed, host-clean (slice target skip end) allowed)
+        )
+      , form
+      )
 
 -- ---- head: lists of fields
 
@@ -754,3 +769,18 @@ head-find_coding-returns known coding found =
     let whole : take known.loop-i.i fields ≡ fields =
         take_of_length-le fields (omega only (known.loop-i-test.is, known.len.ensures.value)) in
     rw (← same, ← whole) known.loop-i.invariant.1
+
+-- ---- head: one `Host`
+
+pub head-with_host-returns-clause-one_host {𝓁} : needs.head-with_host-returns-clause-one_host-goal {𝓁}
+head-with_host-returns-clause-one_host known =
+    let whole : known.loop-field.replaced ≡ with_host known.args.fields known.args.authority =
+        grind (append-nil, known.loop-field.invariant, known.next.ensures.value, known.in-None.is) in
+    subst (λ fields. (any_named fields host ≡ true) × (repeated fields host ≡ false)) (sym whole)
+      (with_host-one known.args.fields known.args.authority)
+
+pub head-with_host-returns-clause-fields {𝓁} : needs.head-with_host-returns-clause-fields-goal {𝓁}
+head-with_host-returns-clause-fields known all is_clean =
+    let whole : known.loop-field.replaced ≡ with_host known.args.fields known.args.authority =
+        grind (append-nil, known.loop-field.invariant, known.next.ensures.value, known.in-None.is) in
+    subst AllFields (sym whole) (with_host-fields known.args.fields known.args.authority all is_clean)

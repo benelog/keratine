@@ -419,6 +419,65 @@ fn an_http10_request_gets_no_interim_answer() {
 }
 
 #[test]
+fn an_absolute_form_s_authority_is_the_one_host() {
+    let mut app = App::new();
+    // Every `Host` that the handler sees, and the other fields' names.
+    app.get("/*", |req: &Request| {
+        let mut seen = String::from(req.path());
+        for (name, value) in req.headers().iter() {
+            if name.eq_ignore_ascii_case("host") {
+                seen.push_str(&format!(" [{}]", value));
+            } else {
+                seen.push_str(&format!(" {}", name));
+            }
+        }
+        Ok(Response::text(seen))
+    });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let port = server.port();
+
+    // RFC 9112, 3.2.2: the `Host` that came with an absolute form is ignored, and its authority taken (#136).
+    for (head, seen) in [
+        ("GET http://a/x HTTP/1.1\r\nX-A: 1\r\nHost: b\r\nConnection: close", "/x [a] X-A Connection"),
+        ("GET HTTPS://a.example:8443?q HTTP/1.1\r\nHost:\r\nConnection: close", "/ [a.example:8443] Connection"),
+        ("GET http://[::1]:80/x HTTP/1.1\r\nhost: b\r\nConnection: close", "/x [[::1]:80] Connection"),
+        ("GET http://a/x HTTP/1.0\r\nHost: b", "/x [a]"),
+        ("GET http://a/x HTTP/1.0\r\nX-A: 1", "/x [a] X-A"),
+        // an origin form keeps the `Host` that came, or none
+        ("GET /x HTTP/1.1\r\nHost: b\r\nConnection: close", "/x [b] Connection"),
+        ("GET /http://a/x HTTP/1.0\r\nHost: b", "/http://a/x [b]"),
+        ("GET /x HTTP/1.0\r\nX-A: 1", "/x X-A"),
+    ] {
+        let answer = exchange(port, &format!("{}\r\n\r\n", head));
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n") && answer.ends_with(&format!("\r\n\r\n{}", seen)), "{:?}: {}", head, answer);
+    }
+
+    for refused in [
+        // no host (RFC 9110, 4.2.1)
+        "GET http:///x HTTP/1.1\r\nHost: b",
+        "GET http://?x HTTP/1.0\r\nHost: b",
+        "GET http://:80/x HTTP/1.1\r\nHost: b",
+        // user information (4.2.4)
+        "GET http://b@a/x HTTP/1.1\r\nHost: a",
+        "GET http://b:c@a/x HTTP/1.0\r\nHost: a",
+        "GET http://@a/x HTTP/1.1\r\nHost: a",
+        // what no URI has
+        "GET http://a\tb/x HTTP/1.1\r\nHost: a",
+        "GET http://a\0b/x HTTP/1.1\r\nHost: a",
+        "GET http://\u{e9}/x HTTP/1.1\r\nHost: a",
+        // none, and two, are refused whatever the target says
+        "GET http://a/x HTTP/1.1\r\nX-A: 1",
+        "GET http://a/x HTTP/1.1\r\nHost: a\r\nHost: a",
+        "GET http://a/x HTTP/1.0\r\nHost: a\r\nHost: b",
+    ] {
+        let reply = exchange(port, &format!("{}\r\n\r\n", refused));
+        assert!(reply.starts_with("HTTP/1.1 400 "), "{:?}: {}", refused, reply);
+    }
+
+    server.stop();
+}
+
+#[test]
 fn a_header_value_cannot_add_a_header() {
     let lines = vec![b"HTTP/1.1 200 OK".to_vec(), b"X-A: a\r\nX-Injected: 1".to_vec(), b"X-B: b\x00".to_vec(), Vec::new(), b"X-C: c".to_vec()];
     let head = crate::wire::head_bytes(&lines);

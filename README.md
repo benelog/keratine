@@ -13,6 +13,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   Every crate is checked by Rattle's prover, so a request can't make the server read or write memory it shouldn't, even through the HTTP parser or the MySQL protocol reader.
 * **A proved HTTP parser.**
   The code that frames requests, parses their heads and writes response heads has contracts that the build proves: no request can panic it, a head ends at its first empty line, an accepted head can't be read two ways, and no header value can add a header to a response.
+  A handler reads one `Host` at most: the target's authority when the target is an absolute form, whatever `Host` came with it.
 * **An HTTP client with the same proofs.**
   `keratine-client` calls other services over HTTP and HTTPS, and reads their responses with the server's proved framing and a response-head parser whose contracts the build proves too.
   It keeps connections alive in a pool for the next request to the same origin, and speaks HTTP/2 to a server that chooses `h2` by ALPN, with the requests of every thread sharing one connection as streams.
