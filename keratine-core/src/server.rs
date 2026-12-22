@@ -25,6 +25,9 @@
 //! lets through goes into the same `Inbox`, so the proved parser reads the same bytes, and a connection whose
 //! handshake chose `h2` by ALPN goes to `h2.rs`.
 //!
+//! A request that is refused may still be coming, so its connection isn't closed with the answer: the server's side is
+//! shut, and the connection is parked to read and drop what comes, for a while (`linger`, #131).
+//!
 //! Three limits bound what many clients together can hold (#63): `max_connections` over every listener, past which
 //! the poller stops accepting and the excess waits in the kernel's backlog; `max_buffered_bytes` over the bodies of
 //! every request from its head until its answer, past which a body is refused with 503; and `max_queued_requests`
@@ -79,7 +82,8 @@ pub struct ServerConfig {
     /// How long the request line and header fields may take to arrive, in all.
     /// A client that stalls or sends a byte at a time gets a 408 when it runs out.
     pub head_timeout: Duration,
-    /// How long the body may take to arrive, in all.
+    /// How long the body may take to arrive, in all. A request that is refused before its body has come is answered at
+    /// once, and what still comes of it is dropped for no longer than this.
     pub body_timeout: Duration,
     /// How long a response may wait with its client taking none of it, before its connection is closed. It bounds each
     /// wait and not the whole response, so a slow download of a large file goes on, and holds no worker.
@@ -112,7 +116,8 @@ pub struct ServerConfig {
     /// Cloud Run; the drain and `stop_timeout` together stay under the platform's grace period.
     pub drain_after_signal: Duration,
     /// The most connections open at once, over every listener: at the limit the server stops accepting, and a new
-    /// connection waits in the kernel's backlog until one closes. By default three quarters of the descriptors that
+    /// connection waits in the kernel's backlog until one closes. One whose request was refused counts until its client
+    /// has closed it or has sent nothing for a second. By default three quarters of the descriptors that
     /// `ulimit -n` allows, keeping a quarter, at most 1,024, for the program's files and database connections, so that
     /// the connections run out before the descriptors do; `usize::MAX` for no limit but the descriptors.
     pub max_connections: usize,
@@ -218,6 +223,9 @@ const STUCK_LOOK_MILLIS: u64 = 20;
 const FAR_OFF_SECONDS: u64 = 100 * 365 * 24 * 60 * 60;
 /// How a HEAD request begins; a method is written in capitals (RFC 9110, 9.1).
 const HEAD_REQUEST: &[u8] = b"HEAD ";
+/// How long a connection whose request was refused may stay silent before it is closed, while the server drops what its
+/// client still sends, so that closing it doesn't reset the connection before the client has read the refusal (#131).
+const LINGER_MILLIS: u64 = 1000;
 /// The most events of a stuck shard that a worker takes before it looks at its own shard again.
 const HELPS_PER_TURN: usize = 64;
 
@@ -569,7 +577,7 @@ impl Drop for Held {
 
 /// The sockets of the open connections, by descriptor: `stop` waits until there are none, and shuts those that are
 /// left at its deadline. A connection is counted from its accept until it closes, or, over HTTP/2, until it has sent
-/// its last bytes and only lingers.
+/// its last bytes and only lingers; an HTTP/1.1 one that lingers is still counted, but `stop` doesn't wait for it.
 ///
 /// A descriptor is here only while the `Tracked` that put it here lives, and each `Tracked` lives in the struct that
 /// owns its socket and is dropped no later than the socket is closed, so a number here never names a descriptor that
@@ -588,6 +596,8 @@ struct Sockets {
     /// Whether each descriptor is a counted connection's.
     is_open: Vec<bool>,
     count: usize,
+    /// How many of `count` have sent their last bytes and only drop what their clients still send.
+    lingering: usize,
     /// Whether the poller found no room and waits for a connection to close.
     is_full: bool,
 }
@@ -596,11 +606,22 @@ struct Sockets {
 pub(crate) struct Tracked {
     open: Arc<Open>,
     index: Option<usize>,
+    is_lingering: bool,
+}
+
+impl Tracked {
+    /// Its connection has sent its last bytes and only lingers: `stop` no longer waits for it.
+    fn linger(&mut self) {
+        if self.index.is_some() && !self.is_lingering {
+            self.is_lingering = true;
+            self.open.sockets.lock().unwrap().lingering += 1;
+        }
+    }
 }
 
 impl Open {
     fn new(limit: usize) -> io::Result<Open> {
-        let sockets = Mutex::new(Sockets { is_open: Vec::new(), count: 0, is_full: false });
+        let sockets = Mutex::new(Sockets { is_open: Vec::new(), count: 0, lingering: 0, is_full: false });
         Ok(Open { sockets, limit, room: Signal::new()? })
     }
 
@@ -629,15 +650,21 @@ impl Open {
                 }
             }
         }
-        Tracked { open: open.clone(), index }
+        Tracked { open: open.clone(), index, is_lingering: false }
     }
 
+    #[cfg(test)]
     fn count(&self) -> usize {
         self.sockets.lock().unwrap().count
     }
 
+    /// The connections that `stop` waits for: those open but for the ones that only linger.
+    fn awaited(&self) -> usize {
+        self.sockets.lock().unwrap().awaited()
+    }
+
     /// Shuts both sides of every counted connection's socket, with no close_notify, so that its client sees the cut;
-    /// the threads that hold them close them when they next look. Gives how many there were.
+    /// the threads that hold them close them when they next look. Gives how many there were that didn't only linger.
     fn cut_all(&self) -> usize {
         const SHUT_RDWR: u32 = 2;
         let sockets = self.sockets.lock().unwrap();
@@ -648,7 +675,13 @@ impl Open {
                 }
             }
         }
-        sockets.count
+        sockets.awaited()
+    }
+}
+
+impl Sockets {
+    fn awaited(&self) -> usize {
+        self.count.saturating_sub(self.lingering)
     }
 }
 
@@ -661,6 +694,9 @@ impl Drop for Tracked {
                 if *slot {
                     *slot = false;
                     sockets.count = sockets.count.saturating_sub(1);
+                    if self.is_lingering {
+                        sockets.lingering = sockets.lingering.saturating_sub(1);
+                    }
                 }
             }
             if sockets.is_full && sockets.count < self.open.limit {
@@ -705,6 +741,9 @@ enum Phase {
     /// A response that the socket hasn't taken whole, and whether the connection is kept after it. Nothing is read until
     /// it has gone, so the requests that the client sent ahead wait for it.
     Answer(Outgoing, bool, Slow),
+    /// The request was refused, and the server's side is shut: what still comes is read and dropped, until the client
+    /// closes, says nothing for `LINGER_MILLIS`, or this comes.
+    Lingering(Instant),
 }
 
 /// A parked response's place among those that wait, and how fast its client takes it.
@@ -1118,7 +1157,7 @@ impl Server {
         let deadline = time_after(started, shared.app.server_config().stop_timeout);
         shared.stopping.store(true, Ordering::SeqCst);
         shared.stop.raise();
-        while shared.open.count() > 0 && Instant::now() < deadline {
+        while shared.open.awaited() > 0 && Instant::now() < deadline {
             rest(watch, deadline);
         }
         let cut = shared.open.cut_all();
@@ -1756,8 +1795,8 @@ pub(crate) fn rearm(shared: &Shared, fd: RawFd, interest: Interest, token: u64) 
     }
 }
 
-/// Closes the parked connections whose deadline has passed: a request that had begun gets a 408, an idle connection is
-/// just closed, and a response whose client takes none of it is cut.
+/// Closes the parked connections whose deadline has passed: a request that had begun gets a 408, an idle connection and
+/// one that lingers are just closed, and a response whose client takes none of it is cut.
 fn expire(shared: &Shared, shard: &Shard, now: Instant) {
     let mut late = Vec::new();
     {
@@ -1788,11 +1827,12 @@ fn expire(shared: &Shared, shard: &Shard, now: Instant) {
         if has_begun {
             let asked = match &conn.phase {
                 Phase::Body(head, _) => Some(Asked::of(head)),
-                Phase::Head | Phase::Answer(..) => None,
+                Phase::Head | Phase::Answer(..) | Phase::Lingering(_) => None,
             };
-            refuse(shared, &mut conn, Failure::TimedOut, asked);
+            refuse(shared, conn, Failure::TimedOut, asked);
         } else {
-            // An idle connection, or one whose handshake stalled, is closed without a word but close_notify.
+            // An idle connection, or one whose handshake stalled, is closed without a word but close_notify, which one
+            // that lingers has sent.
             conn.link.close();
         }
     }
@@ -1827,6 +1867,9 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
             }
         }
         return;
+    }
+    if let Phase::Lingering(until) = conn.phase {
+        return drop_what_comes(shared, conn, until);
     }
     // What the layer said and the socket didn't take goes first, and nothing is read until it has gone, so that a client
     // that asks for answers and reads none has a turn's worth of them waiting at most (#123).
@@ -1904,7 +1947,7 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
         // A peer that has gone can't finish its request; it is closed without a word, but close_notify over TLS.
         Step::Wait if has_ended => conn.link.close(),
         Step::Wait => park(shared, conn),
-        Step::Refuse(failure, asked) => refuse(shared, &mut conn, failure, asked),
+        Step::Refuse(failure, asked) => refuse(shared, conn, failure, asked),
     }
 }
 
@@ -2098,7 +2141,7 @@ fn after_answer(shared: &Shared, mut conn: Conn, keep_alive: bool) -> Option<(Co
     match advance(&mut conn, config) {
         Step::Ready(head, body) => return Some((conn, head, body)),
         Step::Wait => park(shared, conn),
-        Step::Refuse(failure, asked) => refuse(shared, &mut conn, failure, asked),
+        Step::Refuse(failure, asked) => refuse(shared, conn, failure, asked),
         Step::Http2 => {}
     }
     None
@@ -2177,6 +2220,8 @@ fn advance(conn: &mut Conn, config: &ServerConfig) -> Step {
             }
             return Step::Wait;
         };
+        // From the head's end, whatever comes of it: a refusal lingers no longer than the body might have taken (#131).
+        conn.deadline = time_after(Instant::now(), config.body_timeout);
         // A head that came whole in one read is held to the limit too, not only one that is still arriving.
         if raw_head.len() > config.max_head_bytes {
             return Step::Refuse(Failure::Answer(Status::REQUEST_HEADER_FIELDS_TOO_LARGE), None);
@@ -2197,7 +2242,6 @@ fn advance(conn: &mut Conn, config: &ServerConfig) -> Step {
         if has_body && head.expects_continue && conn.inbox.len() == 0 && !send_continue(&mut conn.link) {
             return Step::Refuse(Failure::Closed, None);
         }
-        conn.deadline = time_after(Instant::now(), config.body_timeout);
         conn.phase = Phase::Body(head, Vec::new());
     }
     let Phase::Body(head, mut body) = mem::replace(&mut conn.phase, Phase::Head) else { return Step::Wait };
@@ -2233,9 +2277,10 @@ fn send_continue(link: &mut Link) -> bool {
     link.send(CONTINUE).is_ok()
 }
 
-/// Answers a request that can't be served, without waiting for the client, and closes the connection. The app's
-/// observers hear of it first, so that what the client sees next is already observed.
-fn refuse(shared: &Shared, conn: &mut Conn, failure: Failure, asked: Option<Asked>) {
+/// Answers a request that can't be served, without waiting for the client, and ends the connection, which lingers while
+/// the rest of the request comes. The app's observers hear of it first, so that what the client sees next is already
+/// observed.
+fn refuse(shared: &Shared, mut conn: Conn, failure: Failure, asked: Option<Asked>) {
     let status = match failure {
         Failure::Answer(status) => Some(status),
         Failure::TimedOut => Some(Status::REQUEST_TIMEOUT),
@@ -2251,9 +2296,51 @@ fn refuse(shared: &Shared, conn: &mut Conn, failure: Failure, asked: Option<Aske
             is_secure: conn.link.is_secure(),
             elapsed: conn.started.elapsed(),
         });
-        let _ = conn.link.send(&response_bytes(refusal(status), conn.is_head, false, false));
+        if conn.link.send(&response_bytes(refusal(status), conn.is_head, false, false)).is_ok() {
+            return linger(shared, conn);
+        }
     }
     conn.link.close();
+}
+
+/// Shuts the server's side of a connection that has had its last answer, and parks it to read and drop what its client
+/// still sends (RFC 9112, 9.6). Closed at once, Linux would answer the rest of a body with a reset, which fails a client
+/// that writes it all before it reads, and may take back the answer that has come. It holds a descriptor and its place
+/// under `max_connections`, and nothing of the request, its body's room or the secure layer; the poller may call it, as
+/// it doesn't wait.
+fn linger(shared: &Shared, mut conn: Conn) {
+    if conn.link.finish().is_err() {
+        return conn.link.close();
+    }
+    conn.inbox = Inbox::new();
+    conn.opening = None;
+    conn.held.release();
+    conn.tracked.linger();
+    // The request's own deadline, which for one that has run out of time has passed.
+    let quiet = Instant::now() + Duration::from_millis(LINGER_MILLIS);
+    conn.phase = Phase::Lingering(conn.deadline.max(quiet));
+    conn.deadline = quiet;
+    park(shared, conn);
+}
+
+/// Reads and drops a turn's worth of what the client of a refused request still sends, over TLS without opening it, and
+/// closes the connection once the client has, or at `until`.
+fn drop_what_comes(shared: &Shared, mut conn: Conn, until: Instant) {
+    let mut chunk = [0u8; 8192];
+    for _ in 0..READS_PER_TURN {
+        match conn.link.read_raw(&mut chunk) {
+            Arrived::Bytes(count) if count == chunk.len() => {}
+            Arrived::Bytes(_) | Arrived::Nothing => break,
+            Arrived::Ended | Arrived::Failed => return,
+        }
+    }
+    // Looked at here too, since the poller sees only parked connections, and one that sends all the time seldom is.
+    let now = Instant::now();
+    if now >= until {
+        return conn.link.close();
+    }
+    conn.deadline = until.min(now + Duration::from_millis(LINGER_MILLIS));
+    park(shared, conn);
 }
 
 /// The response to a request that the server refuses with `status`: a 503, for a limit, asks the client to come back

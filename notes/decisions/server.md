@@ -40,6 +40,22 @@ How the pieces fit:
 - **Sockets don't block, and what can't wait doesn't.**
   The poller writes only a 408, and that and the other refusals (a 400, a 413, `100 Continue`) go in one write or not at all.
   A client that hasn't read its earlier responses can fill its socket's buffer, and then a `100 Continue` that doesn't fit closes the connection instead of waiting.
+- **A refused connection lingers, so that its client sees why (#131).**
+  A 400, 408, 413, 431 or 503 goes before the rest of the request has come, and the socket was closed with it; Linux answers bytes that come to a closed socket with a reset, which fails a client that writes its whole body before it reads, and may take back the answer.
+  Against `example-todo`, Python's `http.client` got `BrokenPipeError` for each of 30 POSTs of 20 MB, where `curl`, which reads while it sends, got the 413.
+  Now the server does what RFC 9112 (9.6) describes: it sends the refusal and close_notify, shuts its own side, so that a client that reads to the end sees it at once, and parks the connection (`Phase::Lingering`) to read and drop what comes, over TLS without opening it.
+  It ends when the client closes, when it has sent nothing for a second, or when the time that the request had is up, whichever comes first.
+  A second is what an HTTP/2 connection lingers after its GOAWAY (`h2.rs`): past a round trip and a retransmission or two, and short enough that a client that keeps its socket and says nothing costs little.
+  The time that the request had is `body_timeout` from its head's end, or what is left of `head_timeout` for one whose head didn't end, and the second for a 408, so a client can't hold a refused connection longer than one whose body was taken.
+  The bytes aren't counted: a client may send bodies one after another on a kept-alive connection as fast, so a limit in bytes would bound nothing new, and it would reset the client with a large file, which is the one that this is for.
+  A lingering connection holds its descriptor, its place in the table and its place under `max_connections`; the request's bytes, its body's room in `max_buffered_bytes` and the TLS layer are let go as it begins, and it takes a worker only to drop a turn's worth, 64 KiB, at a time.
+  At `max_connections`, connections that linger keep new ones in the kernel's backlog, up to a second for each silent client, and up to `body_timeout` for one that goes on sending.
+  A flood gains nothing by it, since a connection that sends nothing holds its place for `head_timeout`, ten times as long; closing at once when the server is full was rejected, since a server past `max_buffered_bytes` is when its 503s have to be read.
+  `stop` doesn't wait for one that lingers, as over HTTP/2, nor count it as cut; one still there when the server has stopped is closed, which may reset it.
+  Checked by hand on 22 December 2026 against `example-todo`: `http.client` got the 413 for each of 30 POSTs of 20 MB, and so did a client that wrote all of its body before it read.
+  nginx's `lingering_close` does the same, with 5 seconds of silence and 30 in all.
+  A response with `Connection: close` to a request that has come whole is closed at once as before, even when the client has sent more behind it: a client that asked for the close sends nothing more, and one that had sent its next request ahead to a server that drains or stops may still be reset, which is left as it was.
+  A refusal that the socket doesn't take at once, and bytes that the TLS layer refuses, close the connection as before too.
 - **A refusal of a HEAD has no body, as a route's answer has none (#134).**
   RFC 9110 (9.3.2) forbids it, and the refusals wrote theirs, over HTTP/2 as DATA that a client may take for a protocol error.
   Over HTTP/1.1 the connection reads whether the request is a HEAD from the first five bytes of its head, before the head is whole or parsed, since a head that is too long, never ends or can't be parsed is refused too, and the answer of a route asks the same field.

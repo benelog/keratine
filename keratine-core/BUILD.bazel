@@ -16,6 +16,7 @@ rattle_library(
 
 rattle_test(
     name = "keratine_core_test",
-    size = "small",
+    # Its tests of timeouts wait on real clocks, one after another: 45 to 53 seconds, where "small" allows 60.
+    size = "medium",
     crate = ":keratine",
 )

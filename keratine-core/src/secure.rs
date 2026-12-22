@@ -288,12 +288,22 @@ impl Link {
     /// Closes the connection: the layer's end goes first, behind what it still owes, if the socket takes it at once,
     /// then both sides are shut.
     pub(crate) fn close(&mut self) {
+        let _ = self.send_end();
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+
+    /// Ends the server's side alone, after the layer's end: what the client still sends can be read, as it comes on the
+    /// wire, since the layer is let go. An error if the socket doesn't take the end at once.
+    pub(crate) fn finish(&mut self) -> io::Result<()> {
+        self.send_end()?;
+        self.secure = None;
+        self.stream.shutdown(Shutdown::Write)
+    }
+
+    fn send_end(&mut self) -> io::Result<()> {
         let mut last = mem::take(&mut self.owed);
         last.extend_from_slice(&self.closing_bytes());
-        if !last.is_empty() {
-            let _ = send_raw(&self.stream, &last);
-        }
-        let _ = self.stream.shutdown(Shutdown::Both);
+        send_raw(&self.stream, &last)
     }
 }
 

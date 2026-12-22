@@ -278,6 +278,21 @@ fn connection_close_ends_with_close_notify() {
 }
 
 #[test]
+fn a_client_that_sends_its_whole_body_before_it_reads_sees_the_refusal() {
+    let server = server(ServerConfig { workers: 2, max_body_bytes: 1024 * 1024, ..ServerConfig::default() });
+    // Past the socket's buffers on both sides, so that the server has to have read it all (#131).
+    let body = vec![b'x'; 20 * 1024 * 1024];
+    let mut tls = connect(tls_port(&server));
+    tls.write_all(format!("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).unwrap();
+    tls.write_all(&body).unwrap();
+    // The answer ends with close_notify, without which this would be `UnexpectedEof`.
+    let mut answer = Vec::new();
+    tls.read_to_end(&mut answer).unwrap();
+    assert!(answer.starts_with(b"HTTP/1.1 413 "), "{}", String::from_utf8_lossy(&answer));
+    server.stop();
+}
+
+#[test]
 fn a_client_that_stalls_in_the_handshake_is_closed_at_its_deadline_and_holds_no_worker() {
     let head_timeout = Duration::from_millis(600);
     let server = server(ServerConfig { workers: 2, head_timeout, ..ServerConfig::default() });

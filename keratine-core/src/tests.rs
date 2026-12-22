@@ -1048,6 +1048,106 @@ fn the_workers_and_shards_follow_the_processors_that_the_process_may_use() {
     assert_eq!(crate::server::shards_for(1024, 128), 64);
 }
 
+#[test]
+fn a_client_that_sends_its_whole_body_before_it_reads_sees_the_refusal() {
+    let mut app = hello_app();
+    app.config(ServerConfig { workers: 2, max_body_bytes: 1024 * 1024, ..ServerConfig::default() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let port = server.port();
+    // Past the socket's buffers on both sides, so that the client can't have written it all unless the server read it.
+    let body = vec![b'x'; 20 * 1024 * 1024];
+    let length = format!("Content-Length: {}", body.len());
+    for (fields, status) in [
+        (format!("{}\r\n\r\n", length), Status::PAYLOAD_TOO_LARGE),
+        (format!("Transfer-Encoding: chunked\r\n\r\n{:x}\r\n", body.len()), Status::PAYLOAD_TOO_LARGE),
+        (format!("Host: x\r\n{}\r\n\r\n", length), Status::BAD_REQUEST),
+    ] {
+        for _ in 0..3 {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream.write_all(format!("POST /todos HTTP/1.1\r\nHost: x\r\n{}", fields).as_bytes()).unwrap();
+            for piece in body.chunks(64 * 1024) {
+                stream.write_all(piece).unwrap();
+            }
+            let mut out = Vec::new();
+            stream.read_to_end(&mut out).unwrap();
+            let reply = String::from_utf8_lossy(&out).to_string();
+            assert!(reply.starts_with(&format!("HTTP/1.1 {} ", status.code())) && reply.ends_with(status.reason()), "{}", reply);
+        }
+    }
+    // Each was closed as its client closed it.
+    let shared = server.shared();
+    wait_until(|| shared.connections() == 0);
+    server.stop();
+}
+
+/// Sends a chunked body whose second chunk is past the limit of `lingering_app`, and reads the 413 and the server's end.
+fn refused_halfway(port: u16) -> TcpStream {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let body = "x".repeat(50);
+    stream.write_all(format!("POST /todos HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n32\r\n{}\r\nff\r\n{}", body, body).as_bytes()).unwrap();
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).unwrap();
+    assert!(out.starts_with(b"HTTP/1.1 413 "), "{}", String::from_utf8_lossy(&out));
+    stream
+}
+
+fn lingering_app(body_timeout: Duration) -> Server {
+    let mut app = hello_app();
+    app.config(ServerConfig { workers: 2, max_body_bytes: 100, body_timeout, ..ServerConfig::default() });
+    app.start_at("127.0.0.1:0").unwrap()
+}
+
+#[test]
+fn a_refused_connection_is_let_go_when_its_client_is_silent_and_when_it_goes_on_sending() {
+    // Silent: closed after a second, long before the body's time is up. Until then it counts, and holds no room.
+    let server = lingering_app(Duration::from_secs(60));
+    let shared = server.shared();
+    let started = Instant::now();
+    let silent = refused_halfway(server.port());
+    assert_eq!((shared.connections(), shared.budget.held()), (1, 0));
+    wait_until(|| shared.connections() == 0);
+    assert!(started.elapsed() >= Duration::from_millis(900), "took {:?}", started.elapsed());
+    drop(silent);
+    server.stop();
+
+    // Sending all the time: closed once the body's time is up, which is past the second.
+    let server = lingering_app(Duration::from_millis(1500));
+    let shared = server.shared();
+    let started = Instant::now();
+    let mut busy = refused_halfway(server.port());
+    let mut piece = 0;
+    while busy.write_all(&[b'x'; 1000]).is_ok() {
+        assert!(started.elapsed() < Duration::from_secs(5), "still taken after {:?}", started.elapsed());
+        piece += 1;
+        // At times faster than the server's turns, at times not.
+        if piece % 100 == 0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    assert!(started.elapsed() >= Duration::from_millis(1400), "took {:?}", started.elapsed());
+    wait_until(|| shared.connections() == 0);
+    server.stop();
+}
+
+#[test]
+fn stop_does_not_wait_for_a_connection_that_lingers() {
+    let server = lingering_app(Duration::from_secs(60));
+    let mut busy = refused_halfway(server.port());
+    let sending = std::thread::spawn(move || {
+        while busy.write_all(b"x").is_ok() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(server.shared().connections(), 1);
+    let stopped = server.stop();
+    assert_eq!(stopped.cut, 0);
+    assert!(stopped.took < Duration::from_secs(1), "took {:?}", stopped.took);
+    sending.join().unwrap();
+}
+
 /// Reads one response from a kept-alive connection, by its `Content-Length`.
 fn read_response(stream: &mut TcpStream) -> String {
     let mut out = Vec::new();
