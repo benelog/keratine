@@ -531,6 +531,71 @@ fn a_timeout_of_duration_max_is_no_timeout() {
     assert!(fresh.contains("Connection: close\r\n") && fresh.ends_with("Hello, b"), "{}", fresh);
 }
 
+/// A connection that has had one answer and waits for its next request.
+fn kept_alive(port: u16) -> TcpStream {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.write_all(b"GET /hello/a HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    assert!(read_response(&mut stream).ends_with("Hello, a"));
+    stream
+}
+
+#[test]
+fn a_request_that_begins_late_in_the_idle_time_has_head_timeout_for_its_head() {
+    let mut app = hello_app();
+    let (idle_timeout, head_timeout) = (Duration::from_millis(300), Duration::from_millis(1500));
+    app.config(ServerConfig { workers: 2, idle_timeout, head_timeout, ..ServerConfig::default() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let mut late = kept_alive(server.port());
+    // The connection would be closed 1.8 seconds after its answer. The head begins at 1.4, and ends at 2.3 (#132).
+    std::thread::sleep(Duration::from_millis(1400));
+    late.write_all(b"GET /hello/late HTTP/1.1\r\nHo").unwrap();
+    std::thread::sleep(Duration::from_millis(900));
+    late.write_all(b"st: x\r\n\r\n").unwrap();
+    let reply = read_response(&mut late);
+    assert!(reply.starts_with("HTTP/1.1 200 OK\r\n") && reply.ends_with("Hello, late"), "{}", reply);
+    server.stop();
+}
+
+/// Sends `pieces` in turn, one each 50 ms, until the server closes, and gives what it said and how long that took.
+fn drip(stream: &mut TcpStream, pieces: &[&[u8]]) -> (String, Duration) {
+    let started = Instant::now();
+    stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    let mut out = Vec::new();
+    for piece in pieces.iter().cycle() {
+        let mut chunk = [0u8; 1024];
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => out.extend_from_slice(&chunk[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+        if started.elapsed() > Duration::from_secs(5) || (out.is_empty() && stream.write_all(piece).is_err()) {
+            break;
+        }
+    }
+    (String::from_utf8_lossy(&out).to_string(), started.elapsed())
+}
+
+#[test]
+fn neither_empty_lines_nor_a_slow_head_keep_an_idle_connection_open() {
+    let mut app = hello_app();
+    let (idle_timeout, head_timeout) = (Duration::from_millis(300), Duration::from_millis(500));
+    app.config(ServerConfig { workers: 2, idle_timeout, head_timeout, ..ServerConfig::default() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    // Empty lines, whole and in halves, are no request: the connection is closed as a silent one is, without a word.
+    for lines in [&[&b"\r\n"[..]][..], &[&b"\r"[..], &b"\n"[..]][..]] {
+        let (said, took) = drip(&mut kept_alive(server.port()), lines);
+        assert!(said.is_empty(), "{}", said);
+        assert!(took >= Duration::from_millis(600) && took < Duration::from_secs(2), "took {:?}", took);
+    }
+    // A head that comes a byte at a time has `head_timeout` once, not once for each byte.
+    let (said, took) = drip(&mut kept_alive(server.port()), &[&b"G"[..]]);
+    assert!(said.starts_with("HTTP/1.1 408 "), "{}", said);
+    assert!(took < Duration::from_secs(2), "took {:?}", took);
+    server.stop();
+}
+
 /// `hello_app` with `/slow`, which takes `millis` to answer.
 fn slow_app(millis: u64, config: ServerConfig) -> Server {
     let mut app = hello_app();

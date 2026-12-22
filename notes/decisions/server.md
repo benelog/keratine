@@ -17,6 +17,13 @@ A client that stalled held a worker, so as many stalled clients as there were wo
 
 The timeouts bound the whole of each part, not each read, and the poller keeps them now.
 The head has `head_timeout` (10 seconds) to arrive in all, the body `body_timeout` (60 seconds), and a request that runs out gets a 408; an idle kept-alive connection gets `idle_timeout` more and is closed without a word.
+On a kept-alive connection the head's time starts at its first byte (#132).
+One deadline, `idle_timeout` and `head_timeout` after the last answer, served for both at first, so a request that began late in it had only what was left for its head: against `example-todo`, a head sent in two parts 1.5 seconds apart got 200 after 5 seconds of idling and 408 after 19.
+Now a connection is idle from its answer (`Conn::is_idle`) until a byte comes that isn't part of an empty line, which ends that state and gives the head `head_timeout` from then.
+It ends once for each request, so later bytes move nothing, and empty lines, which RFC 9112 (2.2) has a server skip, begin no request: a client that sends one now and then is closed when a silent one is, without a word, and so is one that sent only the CR of one.
+So a client can hold a connection between two requests for `idle_timeout` and twice `head_timeout` at most.
+Moving the deadline at each empty line was rejected for that bound, and closing a silent connection at `idle_timeout` alone, which the new deadline would allow, since it would shorten what programs have now.
+A request that the client sent ahead begins as its predecessor's answer has gone, and an empty line sent ahead, as some clients put after a POST's body, no longer counts for one.
 The first version had only a timeout per read, of 30 seconds: a byte every 29 seconds would have held a worker for days.
 The poller sleeps until the earliest deadline it knows of, at most a quarter of a second, and looks through the table only when one has passed.
 A worker that parks a connection doesn't wake it, so a deadline can be kept up to a quarter of a second late.

@@ -84,7 +84,9 @@ pub struct ServerConfig {
     /// How long a response may wait with its client taking none of it, before its connection is closed. It bounds each
     /// wait and not the whole response, so a slow download of a large file goes on, and holds no worker.
     pub write_timeout: Duration,
-    /// How long a kept-alive connection may wait for its next request, before its head_timeout starts.
+    /// How long a kept-alive connection may wait for its next request: it is closed if none has begun `head_timeout`
+    /// after that. One that has begun, however late, has `head_timeout` for its head from its first byte; the empty
+    /// lines that a client may send before a request don't begin it.
     pub idle_timeout: Duration,
     /// Serve HTTP/2 on a cleartext listener to a client that opens with its preface, without asking (RFC 9113, 3.3),
     /// as a proxy or a gRPC client does. Off by default: there the first bytes choose for any client, and HTTP/2 adds
@@ -686,6 +688,8 @@ struct Conn {
     is_watched: bool,
     /// Until its first request: the first bytes, which may be HTTP/2's preface.
     opening: Option<Vec<u8>>,
+    /// From an answer until the first byte of the next request, which gives its head `head_timeout` (#132).
+    is_idle: bool,
     /// Until the server has seen its secure layer's handshake end.
     awaits_handshake: bool,
     /// What it holds of the server's `Budget` for the body of the request now arriving or in hand.
@@ -1414,7 +1418,7 @@ fn accept_some(shared: &Shared, config: &ServerConfig, listening: &Listening, ne
                 let shard = *next_shard % shared.shards.len().max(1);
                 *next_shard = shard + 1;
                 let held = Held::new(&shared.budget);
-                let conn = Conn { tracked, link, peer, shard, inbox: Inbox::new(), phase: Phase::Head, deadline, started, is_watched: false, opening, awaits_handshake, held, is_head: false };
+                let conn = Conn { tracked, link, peer, shard, inbox: Inbox::new(), phase: Phase::Head, deadline, started, is_watched: false, opening, is_idle: false, awaits_handshake, held, is_head: false };
                 park(shared, conn);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Accepted::Waiting,
@@ -1780,7 +1784,7 @@ fn expire(shared: &Shared, shard: &Shard, now: Instant) {
             look_again(shared, conn);
             continue;
         }
-        let has_begun = matches!(conn.phase, Phase::Body(..)) || conn.inbox.len() > 0;
+        let has_begun = matches!(conn.phase, Phase::Body(..)) || (conn.inbox.len() > 0 && !conn.is_idle);
         if has_begun {
             let asked = match &conn.phase {
                 Phase::Body(head, _) => Some(Asked::of(head)),
@@ -2087,9 +2091,10 @@ fn after_answer(shared: &Shared, mut conn: Conn, keep_alive: bool) -> Option<(Co
         return None;
     }
     let config = shared.app.server_config();
-    let wait = if conn.inbox.len() == 0 { config.idle_timeout.saturating_add(config.head_timeout) } else { config.head_timeout };
+    // Until the next request begins, which `advance` sees, and at once if the client sent some of it ahead.
+    conn.is_idle = true;
     conn.started = Instant::now();
-    conn.deadline = time_after(conn.started, wait);
+    conn.deadline = time_after(conn.started, config.idle_timeout.saturating_add(config.head_timeout));
     match advance(&mut conn, config) {
         Step::Ready(head, body) => return Some((conn, head, body)),
         Step::Wait => park(shared, conn),
@@ -2159,6 +2164,13 @@ fn advance(conn: &mut Conn, config: &ServerConfig) -> Step {
         conn.inbox.skip_blank_lines();
         // Read from the first bytes, since a head that never comes whole or can't be parsed is answered too.
         conn.is_head = conn.inbox.first(HEAD_REQUEST.len()) == HEAD_REQUEST;
+        // The head's time starts at its first byte, once for each request: neither its later bytes nor the empty lines
+        // before it, one of which may be half here, move the deadline.
+        let first = conn.inbox.first(2);
+        if conn.is_idle && !first.is_empty() && first != b"\r" {
+            conn.is_idle = false;
+            conn.deadline = time_after(Instant::now(), config.head_timeout);
+        }
         let Some(raw_head) = conn.inbox.take_head() else {
             if conn.inbox.len() > config.max_head_bytes {
                 return Step::Refuse(Failure::Answer(Status::REQUEST_HEADER_FIELDS_TOO_LARGE), None);
