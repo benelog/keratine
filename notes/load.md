@@ -1291,3 +1291,18 @@ Measured on 22 December 2026 on the same 8-core machine, with other sessions' bu
 | A file in `/dev/shm`, in WAL mode | 6,099 to 6,242 | 6,575 to 7,657 | 7,106 to 7,783 | 170 to 178 |
 
 So the look costs a plain INSERT about 0.2 µs, 3% of one to a file in memory, and less of one to a disk.
+
+## Asking whether a table has a rowid (#120)
+
+Measured on 22 December 2026 on the same 8-core machine, with other sessions' builds at a load average of 9 to 18, by a scratch program built at O3 that ran `INSERT INTO todo (title, done) VALUES (?, ?)` on one connection as #110's did, and the same into a `WITHOUT ROWID` table with an `id` of its own, 2,000 at a time and each way in turn, 150 times in memory and 60 times to a file.
+Before is the driver that took the last insert id for both, and after asks SQLite, at a kept statement's first `insert`, whether its table has a rowid; the two took turns, and the table has the best of the times in each of three runs, in nanoseconds a statement.
+
+| Database | | `execute` | `insert` | `WITHOUT ROWID`: `execute` | `insert` |
+|---|---|---|---|---|---|
+| In memory | before | 840 to 908 | 1,066 to 1,145 | 1,038 to 1,111 | 1,300 to 1,415, a wrong id |
+| | after | 802 to 859 | 1,026 to 1,091 | 990 to 1,060 | 6,562 to 6,967 |
+| A file in `/dev/shm`, in WAL mode | before | 5,051 to 5,336 | 5,304 to 5,616 | 5,388 to 5,659 | 5,765 to 6,003, a wrong id |
+| | after | 5,045 to 5,233 | 5,309 to 5,488 | 5,362 to 5,602 | 12,812 to 13,417 |
+
+So a plain INSERT costs what it did, and is 0.2 to 0.3 µs over `execute`, as #110 left it.
+One into a `WITHOUT ROWID` table costs 5 to 8 µs more, since SQLite is asked, and refuses, each time, before the INSERT that returns the key runs.

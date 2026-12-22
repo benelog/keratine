@@ -1,4 +1,4 @@
-use crate::{holds_no_statement, starts_with_keyword, upsert_returning};
+use crate::{holds_no_statement, returning_integer, returning_rowid, starts_with_keyword, upsert_returning};
 
 #[test]
 fn a_keyword_is_found_after_spaces_and_comments() {
@@ -69,4 +69,14 @@ fn a_statement_that_updates_no_row_in_place_of_adding_one_is_left_alone() {
     ] {
         assert_eq!(upsert_returning(sql, "id"), None, "{}", sql);
     }
+}
+
+#[test]
+fn an_insert_returns_its_rowid_or_an_integer_key() {
+    assert_eq!(returning_rowid("INSERT INTO t VALUES (1); -- 끝"), "INSERT INTO t VALUES (1) RETURNING rowid, oid, _rowid_; -- 끝");
+    assert_eq!(returning_rowid("INSERT INTO t VALUES (1) RETURNING a"), "INSERT INTO t VALUES (1) RETURNING a, rowid, oid, _rowid_");
+    assert_eq!(
+        returning_integer("INSERT INTO t VALUES (1) /* 끝", "a\"b"),
+        "INSERT INTO t VALUES (1) RETURNING CASE typeof(\"a\"\"b\") WHEN 'integer' THEN \"a\"\"b\" ELSE abs(-9223372036854775808) END /* 끝"
+    );
 }

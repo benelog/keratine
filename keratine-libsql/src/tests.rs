@@ -396,3 +396,26 @@ fn an_upsert_asks_for_the_key_of_its_row() {
     let bodies = server.join().unwrap();
     assert!(bodies[0].contains("SET b = 1 RETURNING \\\"id\\\" -- 끝") && bodies[0].contains("\"want_rows\":true"), "{}", bodies[0]);
 }
+
+const NO_ROWID: &str = "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\":\"error\",\"error\":\
+    {\"message\":\"SQL input error: no such column: rowid (at offset 31)\",\"code\":\"SQL_INPUT_ERROR\"}}]}";
+const OVERFLOW: &str = "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\":\"error\",\"error\":\
+    {\"message\":\"SQLite error: integer overflow\",\"code\":\"SQLITE_UNKNOWN\"}}]}";
+
+#[test]
+fn an_insert_into_a_table_without_a_rowid_asks_for_the_key() {
+    let (port, server) = serve(vec![INSERTED, NO_ROWID, UPDATED, NO_ROWID, OVERFLOW]);
+    let mut connection = connect(port);
+    let insert = "INSERT INTO t (id) VALUES (3); -- 끝";
+    // A table with a rowid takes one exchange, whose rows the server is not asked for.
+    assert_eq!(connection.insert(insert, &[], "id").unwrap(), 7);
+    assert_eq!(connection.insert(insert, &[], "id").unwrap(), 3);
+    let refused = connection.insert(insert, &[], "name").unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Statement);
+    assert!(refused.message().contains("no row was added") && refused.message().contains("name"), "{}", refused);
+    let bodies = server.join().unwrap();
+    for asked in [&bodies[0], &bodies[1], &bodies[3]] {
+        assert!(asked.contains("VALUES (3) RETURNING rowid, oid, _rowid_; -- 끝") && asked.contains("\"want_rows\":false"), "{}", asked);
+    }
+    assert!(bodies[2].contains("RETURNING CASE typeof(\\\"id\\\")") && bodies[2].contains("\"want_rows\":true"), "{}", bodies[2]);
+}

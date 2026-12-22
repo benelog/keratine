@@ -3,7 +3,7 @@
 use kera_json::Json;
 use keratine_client::{ClientError, Request};
 use keratine_db::{Connection, DbError, ErrorKind, Fetch, Row, TransactionOptions, Value};
-use keratine_sqlite_sql::{starts_with_keyword, upsert_returning};
+use keratine_sqlite_sql::{returning_integer, returning_rowid, starts_with_keyword, upsert_returning};
 
 use crate::options::LibsqlOptions;
 use crate::wire;
@@ -191,6 +191,21 @@ impl LibsqlConnection {
         wire::outcome(wire::response_of(&result)?)
     }
 
+    /// Runs `returning`, an INSERT whose last returned column is the key, and gives the last row's; of its rows, none
+    /// is an error.
+    fn insert_returning(&mut self, returning: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
+        let mut last = None;
+        self.query_each(returning, params, Fetch::Configured, &mut |row| {
+            last = Some(row.get_at::<i64>(row.len().saturating_sub(1)));
+            Ok(())
+        })?;
+        match last {
+            Some(Ok(id)) => Ok(id),
+            Some(Err(_)) => Err(DbError::statement(&format!("the row's {} is not an integer", key))),
+            None => Err(DbError::statement("the INSERT added no row")),
+        }
+    }
+
     /// Ends the transaction with `sql`, and the stream with it.
     fn end(&mut self, sql: &str) -> Result<(), DbError> {
         if !self.in_transaction {
@@ -230,26 +245,33 @@ impl Connection for LibsqlConnection {
     /// The key is the row id that the server reports with the INSERT's result, whatever `key` names, as SQLite's is.
     /// Comments may stand before the INSERT.
     ///
-    /// One that may update a row in place of adding one, `ON CONFLICT … DO UPDATE`, asks for the column `key` with
-    /// `RETURNING` instead, since the last insert id then stays at an earlier insert's (#110). Of several rows, both
-    /// give the last one's.
+    /// Two kinds of INSERT ask for the column `key` with `RETURNING` instead, since the last insert id then stays at an
+    /// earlier insert's: one that may update a row in place of adding one, `ON CONFLICT … DO UPDATE` (#110), and one
+    /// into a `WITHOUT ROWID` table (#120), which writes no row if the key is no integer or no column.
+    /// Of several rows, each way gives the last one's.
+    ///
+    /// Every other INSERT returns its rowid, whose rows the server is asked to leave out, so that it refuses to prepare
+    /// one into a table that has none; only that one takes a second exchange.
     fn insert(&mut self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
         if !starts_with_keyword(sql, "INSERT") && !starts_with_keyword(sql, "REPLACE") {
             return Err(DbError::usage("insert takes an INSERT or a REPLACE, whose new row has the key"));
         }
         if let Some(returning) = upsert_returning(sql, key) {
-            let mut last = None;
-            self.query_each(&returning, params, Fetch::Configured, &mut |row| {
-                last = Some(row.get_at::<i64>(row.len().saturating_sub(1)));
-                Ok(())
-            })?;
-            return match last {
-                Some(Ok(id)) => Ok(id),
-                Some(Err(_)) => Err(DbError::statement(&format!("the row's {} is not an integer", key))),
-                None => Err(DbError::statement("the INSERT added no row")),
-            };
+            return self.insert_returning(&returning, params, key);
         }
-        let outcome = self.run(sql, params, false)?;
+        let outcome = match self.run(&returning_rowid(sql), params, false) {
+            Err(error) if error.message().contains("no such column: rowid") => {
+                return self.insert_returning(&returning_integer(sql, key), params, key).map_err(|error| {
+                    if error.message().contains("integer overflow") {
+                        let message = format!("no row was added: its table has no rowid, and insert can't give {} as an integer: {}", key, error.message());
+                        DbError::new(error.kind(), &message)
+                    } else {
+                        error
+                    }
+                });
+            }
+            ran => ran?,
+        };
         if outcome.affected == 0 {
             return Err(DbError::statement("the INSERT added no row"));
         }

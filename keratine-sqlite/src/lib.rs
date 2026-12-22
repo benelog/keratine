@@ -19,9 +19,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use keratine_db::{percent_decode, Connect, Connection, Database, DbError, DbTarget, Driver, ErrorKind, Fetch, PoolConfig, Row, TransactionOptions, Value};
-use keratine_sqlite_sql::{holds_no_statement, starts_with_keyword, upsert_returning};
+use keratine_sqlite_sql::{holds_no_statement, returning_integer, returning_rowid, starts_with_keyword, upsert_returning};
 
 const SQLITE_OK: i32 = 0;
+/// SQL that SQLite can't prepare, and an error that an expression raises as it runs.
+const SQLITE_ERROR: i64 = 1;
 const SQLITE_ROW: i32 = 100;
 const SQLITE_DONE: i32 = 101;
 
@@ -334,11 +336,14 @@ struct Statement {
     columns: Option<Arc<Vec<String>>>,
     /// How many times SQLite had prepared the statement again when `columns` were read.
     reprepares: i32,
+    /// How many times SQLite had prepared the statement again when `insert` found that its table has a rowid; `None`
+    /// before it has.
+    rowid_seen: Option<i32>,
 }
 
 impl Statement {
     fn new(handle: usize) -> Statement {
-        Statement { handle, columns: None, reprepares: 0 }
+        Statement { handle, columns: None, reprepares: 0, rowid_seen: None }
     }
 
     /// The names of the columns, read from SQLite at a statement's first row and after SQLite has prepared it again,
@@ -677,6 +682,63 @@ impl SqliteConnection {
         self.run_statement(sql, &[], |connection, statement| connection.step_to_end(statement).map(Ok))
     }
 
+    /// Whether the table of the INSERT `sql` has a rowid, as SQLite says by preparing it with its rowid returned.
+    /// Nothing runs.
+    fn sets_rowid(&mut self, sql: &str) -> Result<bool, DbError> {
+        match self.prepare(&returning_rowid(sql), false) {
+            Ok(_) => Ok(true),
+            Err(error) if error.code() == Some(SQLITE_ERROR) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Runs the INSERT `sql` and returns the row id that SQLite reports, or `None`, with nothing run, if its table has
+    /// no rowid, since SQLite would go on reporting an earlier insert's.
+    ///
+    /// A kept statement is asked about once. If the schema has changed since, SQLite prepares the statement again only
+    /// inside its first step, so the table is asked about again after the run, when a row may be written already.
+    fn insert_with_rowid(&mut self, sql: &str, params: &[Value]) -> Result<Option<i64>, DbError> {
+        self.run_statement(sql, params, |connection, statement| {
+            if statement.rowid_seen.is_none() {
+                match connection.sets_rowid(sql) {
+                    Ok(true) => statement.rowid_seen = Some(ffi::ksq_stmt_reprepares(statement.handle)),
+                    Ok(false) => return Ok(Ok(None)),
+                    Err(error) => return Ok(Err(error)),
+                }
+            }
+            connection.step_to_end(statement)?;
+            if ffi::ksq_changes(connection.handle) <= 0 {
+                return Ok(Err(DbError::statement("the INSERT added no row")));
+            }
+            let id = ffi::ksq_last_insert_rowid(connection.handle);
+            let reprepares = ffi::ksq_stmt_reprepares(statement.handle);
+            if statement.rowid_seen != Some(reprepares) {
+                statement.rowid_seen = None;
+                match connection.sets_rowid(sql) {
+                    Ok(true) => statement.rowid_seen = Some(reprepares),
+                    Ok(false) => return Ok(Err(DbError::statement("the row was added, but its table has just been made again with no rowid, so its key isn't known"))),
+                    Err(error) => return Ok(Err(error)),
+                }
+            }
+            Ok(Ok(Some(id)))
+        })
+    }
+
+    /// Runs `returning`, an INSERT whose last returned column is the key, and gives the last row's; of its rows, none
+    /// is an error.
+    fn insert_returning(&mut self, returning: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
+        let mut last = None;
+        self.query_each(returning, params, Fetch::Configured, &mut |row| {
+            last = Some(row.get_at::<i64>(row.len().saturating_sub(1)));
+            Ok(())
+        })?;
+        match last {
+            Some(Ok(id)) => Ok(id),
+            Some(Err(_)) => Err(DbError::statement(&format!("the row's {} is not an integer", key))),
+            None => Err(DbError::statement("the INSERT added no row")),
+        }
+    }
+
     /// Ends a transaction with `sql`, and lets the connection write again if the transaction was read-only.
     /// A ROLLBACK with no transaction open, after `INSERT OR ROLLBACK` ended it, has nothing to run and is no error, as
     /// on the other databases.
@@ -700,30 +762,30 @@ impl Connection for SqliteConnection {
     /// The key is the row id that SQLite reports for the connection's last INSERT, whatever `key` names: an
     /// `INTEGER PRIMARY KEY` column is the row id under another name. Comments may stand before the INSERT.
     ///
-    /// One that may update a row in place of adding one, `ON CONFLICT … DO UPDATE`, asks for the column `key` with
-    /// `RETURNING` instead, since the last insert id then stays at an earlier insert's (#110). Of several rows, both
-    /// give the last one's.
+    /// Two kinds of INSERT ask for the column `key` with `RETURNING` instead, since the last insert id then stays at an
+    /// earlier insert's: one that may update a row in place of adding one, `ON CONFLICT … DO UPDATE` (#110), and one
+    /// into a `WITHOUT ROWID` table (#120), which writes no row if the key is no integer or no column.
+    /// Of several rows, each way gives the last one's.
     fn insert(&mut self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
         let inserts = starts_with_keyword(sql, "INSERT") || starts_with_keyword(sql, "REPLACE");
         if !inserts {
             return Err(DbError::usage("insert takes an INSERT or a REPLACE, whose new row has the key"));
         }
         if let Some(returning) = upsert_returning(sql, key) {
-            let mut last = None;
-            self.query_each(&returning, params, Fetch::Configured, &mut |row| {
-                last = Some(row.get_at::<i64>(row.len().saturating_sub(1)));
-                Ok(())
-            })?;
-            return match last {
-                Some(Ok(id)) => Ok(id),
-                Some(Err(_)) => Err(DbError::statement(&format!("the row's {} is not an integer", key))),
-                None => Err(DbError::statement("the INSERT added no row")),
-            };
+            return self.insert_returning(&returning, params, key);
         }
-        if self.execute(sql, params)? == 0 {
-            return Err(DbError::statement("the INSERT added no row"));
+        if let Some(id) = self.insert_with_rowid(sql, params)? {
+            return Ok(id);
         }
-        Ok(ffi::ksq_last_insert_rowid(self.handle))
+        self.insert_returning(&returning_integer(sql, key), params, key).map_err(|error| match error.code() {
+            Some(code) if code == SQLITE_ERROR => DbError::from_database(
+                error.kind(),
+                code,
+                None,
+                &format!("no row was added: its table has no rowid, and insert can't give {} as an integer: {}", key, error.message()),
+            ),
+            _ => error,
+        })
     }
 
     /// SQLite runs every transaction as serializable, so each isolation level is already met.

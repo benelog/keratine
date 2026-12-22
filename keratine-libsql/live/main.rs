@@ -123,6 +123,45 @@ fn inserts(db: &Database) -> Result<(), DbError> {
     db.execute_batch("DROP TABLE keratine_word; DROP TABLE keratine_other")
 }
 
+/// What an insert gave, and how many rows the table holds after it.
+type Added = (Result<i64, DbError>, i64);
+
+/// Inserts into a table with no rowid, for which the server reports an earlier insert's id, or 0.
+fn inserts_without_rowid(db: &Database) -> Result<(), DbError> {
+    db.execute_batch(
+        "DROP TABLE IF EXISTS keratine_code; DROP TABLE IF EXISTS keratine_other; DROP TABLE IF EXISTS keratine_text;
+         CREATE TABLE keratine_code (id INTEGER PRIMARY KEY, name TEXT) WITHOUT ROWID;
+         CREATE TABLE keratine_other (id INTEGER PRIMARY KEY); INSERT INTO keratine_other VALUES (3)",
+    )?;
+    let insert = "INSERT INTO keratine_code (id, name) VALUES (?, ?)";
+    check("insert into a table with no rowid returns the new row's key", db.insert(insert, params![9, "a"], "id")? == 9)?;
+    let (other, code, refused): (i64, i64, Vec<Added>) = db.transaction(|tx| {
+        let other = tx.insert("INSERT INTO keratine_other DEFAULT VALUES", params![], "id")?;
+        let code = tx.insert(insert, params![10, "b"], "id")?;
+        let mut refused = Vec::new();
+        for key in ["name", "nokey"] {
+            let added = tx.insert(insert, params![11, "c"], key);
+            let rows = tx.query("SELECT id FROM keratine_code", params![])?;
+            refused.push((added, rows.len() as i64));
+        }
+        Ok::<_, DbError>((other, code, refused))
+    })?;
+    check(&format!("and so it does in a transaction, {} after {} into another table", code, other), (other, code) == (4, 10))?;
+    check("a key that is no integer, or no column, is an error in a transaction", refused.iter().all(|(added, _)| kind_of(added) == Some(ErrorKind::Statement)))?;
+    check("and no row is written", refused.iter().all(|(_, rows)| *rows == 2))?;
+    let text = db.insert(insert, params![11, "c"], "name");
+    let rows = db.query("SELECT id FROM keratine_code", params![])?;
+    check("nor outside one", kind_of(&text) == Some(ErrorKind::Statement) && rows.len() == 2)?;
+    let twice = db.insert(insert, params![9, "again"], "id");
+    check("a duplicate key there is a unique violation", kind_of(&twice) == Some(ErrorKind::UniqueViolation))?;
+
+    // A virtual table takes RETURNING in an INSERT, and has a rowid.
+    db.execute("CREATE VIRTUAL TABLE keratine_text USING fts5(body)", params![])?;
+    db.insert("INSERT INTO keratine_text (body) VALUES ('one')", params![], "rowid")?;
+    check("insert into a virtual table returns its rowid", db.insert("INSERT INTO keratine_text (body) VALUES ('two')", params![], "rowid")? == 2)?;
+    db.execute_batch("DROP TABLE keratine_code; DROP TABLE keratine_other; DROP TABLE keratine_text")
+}
+
 fn transactions(db: &Database) -> Result<(), DbError> {
     db.transaction(|tx| {
         tx.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["in a transaction"])?;
@@ -265,6 +304,7 @@ fn run(url: &str, token: &str) -> Result<(), DbError> {
     println!("target {:?}", db.target());
     values(&db)?;
     inserts(&db)?;
+    inserts_without_rowid(&db)?;
     transactions(&db)?;
     concurrency(&db)?;
     large(&db)?;

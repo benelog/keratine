@@ -132,7 +132,7 @@ A method that reads input from the server returns `Err` on anything malformed: a
 
 `insert(sql, params, key)` returns the key that the database generated, so the same code gets the new row's id everywhere.
 The trait has no default for it, since each database has its own source: SQLite and MySQL report the id with the INSERT's reply, and their drivers return it.
-SQLite's says nothing of a row that an upsert updated, so for `ON CONFLICT … DO UPDATE` its drivers append `RETURNING key` as well (#110); find out what a new database reports there.
+SQLite's says nothing of a row that an upsert updated, nor of one in a `WITHOUT ROWID` table, so for `ON CONFLICT … DO UPDATE` and for such a table its drivers append `RETURNING key` as well (#110, #120); find out what a new database reports there.
 PostgreSQL has nothing of the kind, so its driver appends `RETURNING key`.
 Oracle neither; its driver appends `RETURNING key INTO :n` with an output bind, which is how Oracle's JDBC driver returns generated keys.
 `key` is the column's name as the application wrote it; write a plain name unquoted, so that the database folds its case as it folded the table's (Oracle folds to upper case).

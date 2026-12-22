@@ -254,14 +254,15 @@ fn a_statement_run_again_is_not_prepared_again() {
     let mut db = SqliteOptions::memory().open().unwrap();
     db.execute_batch(schema()).unwrap();
     let start = db.statements_prepared();
-    // Four statements, each run twice with other parameters: each is prepared once.
+    // Four statements, each run twice with other parameters: each is prepared once, and the insert once more to ask
+    // whether its table has a rowid.
     for name in ["a", "b"] {
         db.insert("INSERT INTO deck (name) VALUES (?)", params![name], "id").unwrap();
         db.execute("UPDATE deck SET name = ? WHERE name = ?", params![name, name]).unwrap();
         assert_eq!(db.query("SELECT name FROM deck WHERE name = ?", params![name]).unwrap()[0].get::<String>("name").unwrap(), name);
         db.query_each("SELECT name FROM deck ORDER BY id", params![], Fetch::Configured, &mut |_| Ok(())).unwrap();
     }
-    assert_eq!(db.statements_prepared() - start, 4);
+    assert_eq!(db.statements_prepared() - start, 5);
     assert_eq!(db.cached_statements(), 4);
     // A transaction's BEGIN and COMMIT are kept too.
     for _ in 0..2 {
@@ -269,11 +270,11 @@ fn a_statement_run_again_is_not_prepared_again() {
         db.execute("DELETE FROM deck WHERE name = ?", params!["none"]).unwrap();
         db.commit().unwrap();
     }
-    assert_eq!(db.statements_prepared() - start, 7);
+    assert_eq!(db.statements_prepared() - start, 8);
     // A script is prepared for each run.
     db.execute_batch("SELECT 1; SELECT 2").unwrap();
     db.execute_batch("SELECT 1; SELECT 2").unwrap();
-    assert_eq!(db.statements_prepared() - start, 11);
+    assert_eq!(db.statements_prepared() - start, 12);
     assert_eq!(db.cached_statements(), 7);
 }
 
@@ -834,6 +835,94 @@ fn an_upsert_that_updates_gives_the_updated_rows_id() {
     assert_eq!(db.insert("INSERT INTO word (name) VALUES (?) RETURNING name", params!["다섯"], "id").unwrap(), 5);
     assert_eq!(db.insert("INSERT INTO word (name) VALUES (?) -- ON CONFLICT DO UPDATE", params!["여섯"], "id").unwrap(), 6);
     assert_eq!(db.insert("INSERT INTO word (name) VALUES ('do update ' || ?)", params!["일곱"], "id").unwrap(), 7);
+}
+
+#[test]
+fn an_insert_without_a_rowid_gives_its_key_or_writes_nothing() {
+    let mut db = SqliteOptions::memory().open().unwrap();
+    db.execute_batch(
+        "CREATE TABLE other (id INTEGER PRIMARY KEY); INSERT INTO other VALUES (3);
+         CREATE TABLE code (id INTEGER PRIMARY KEY, name TEXT) WITHOUT ROWID;
+         CREATE TABLE word (name TEXT PRIMARY KEY, rowid INTEGER) WITHOUT ROWID;
+         CREATE TABLE odd (id INTEGER PRIMARY KEY, rowid INTEGER, oid INTEGER);
+         CREATE TABLE logged (id INTEGER PRIMARY KEY, name TEXT);
+         CREATE TRIGGER log AFTER INSERT ON logged BEGIN INSERT INTO other (id) VALUES (NULL); END;",
+    )
+    .unwrap();
+    let mut other = 3;
+    let code = "INSERT INTO code (id, name) VALUES (?, ?)";
+    for in_transaction in [false, true] {
+        if in_transaction {
+            db.begin(&keratine_db::TransactionOptions::new()).unwrap();
+        }
+        for (i, end) in ["", " -- 끝", "; /* 끝 */", " RETURNING name", " ON CONFLICT DO NOTHING"].iter().enumerate() {
+            // An insert into another table, whose id SQLite would report again.
+            other += 1;
+            assert_eq!(db.insert("INSERT INTO other DEFAULT VALUES", params![], "id").unwrap(), other);
+            let id = 100 * (in_transaction as i64 + 1) + 2 * i as i64;
+            let sql = format!("{}{}", code, end);
+            assert_eq!(db.insert(&sql, params![id, "a"], "id").unwrap(), id, "{}", sql);
+            assert_eq!(db.insert(&sql, params![id + 1, "b"], "ID").unwrap(), id + 1, "{}", sql);
+        }
+        // A key that is no integer, or no column, is an error with no row written, and the transaction goes on.
+        let count = |db: &mut crate::SqliteConnection, table: &str| {
+            db.query(&format!("SELECT count(*) AS n FROM {}", table), params![]).unwrap()[0].get::<i64>("n").unwrap()
+        };
+        let before = (count(&mut db, "code"), count(&mut db, "word"));
+        for (sql, key) in [
+            ("INSERT INTO code (id, name) VALUES (1, 'x')", "name"),
+            ("INSERT INTO code (id, name) VALUES (1, 'x')", "nokey"),
+            ("INSERT INTO code (id, name) VALUES (1, NULL)", "name"),
+            ("INSERT INTO code (id, name) VALUES (1, 2), (2, 'x')", "name"),
+            ("INSERT OR IGNORE INTO word VALUES ('x', 5)", "name"),
+        ] {
+            let refused = db.insert(sql, params![], key).unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::Statement, "{}: {}", sql, refused);
+            assert!(refused.message().contains(key), "{}: {}", sql, refused);
+        }
+        assert_eq!((count(&mut db, "code"), count(&mut db, "word")), before);
+        assert_eq!(db.in_transaction().unwrap(), Some(in_transaction));
+        // The errors of the INSERT itself stay as they are.
+        assert!(db.insert(code, params![100, "again"], "id").unwrap_err().is_unique_violation());
+        assert_eq!(db.insert("INSERT OR IGNORE INTO code VALUES (100, 'x')", params![], "id").unwrap_err().message(), "the INSERT added no row");
+        if in_transaction {
+            db.commit().unwrap();
+        }
+    }
+    // One with a column that is called rowid has none all the same, and one with a rowid gives it whatever its columns.
+    assert_eq!(db.insert("INSERT INTO word VALUES ('y', 5)", params![], "rowid").unwrap(), 5);
+    assert_eq!(db.insert("INSERT INTO odd (rowid, oid) VALUES (70, 80)", params![], "id").unwrap(), 1);
+    // A trigger's insert into another table is not the row's either.
+    assert_eq!(db.insert("INSERT INTO logged (name) VALUES ('a')", params![], "id").unwrap(), 1);
+    // A view has no rowid either: its row's key is what the INSERT gave for it, and without one nothing is written.
+    db.execute_batch(
+        "CREATE VIEW seen AS SELECT id, name FROM logged;
+         CREATE TRIGGER see INSTEAD OF INSERT ON seen BEGIN INSERT INTO logged VALUES (new.id, new.name); END;",
+    )
+    .unwrap();
+    assert_eq!(db.insert("INSERT INTO seen (id, name) VALUES (9, 'b')", params![], "id").unwrap(), 9);
+    assert!(db.insert("INSERT INTO seen (name) VALUES ('c')", params![], "id").is_err());
+    assert_eq!(db.query("SELECT id FROM logged", params![]).unwrap().len(), 2);
+}
+
+#[test]
+fn a_table_made_again_without_a_rowid_gives_no_other_rows_id() {
+    let mut db = SqliteOptions::memory().open().unwrap();
+    db.execute_batch("CREATE TABLE code (id INTEGER PRIMARY KEY); CREATE TABLE other (id INTEGER PRIMARY KEY)").unwrap();
+    let insert = "INSERT INTO code (id) VALUES (?)";
+    assert_eq!(db.insert(insert, params![7], "id").unwrap(), 7);
+    let start = db.statements_prepared();
+    assert_eq!(db.insert(insert, params![8], "id").unwrap(), 8);
+    assert_eq!(db.statements_prepared() - start, 0);
+    db.execute_batch("DROP TABLE code; CREATE TABLE code (id INTEGER PRIMARY KEY) WITHOUT ROWID").unwrap();
+    // The kept statement learns of the new table only as it runs, once the row is written, and says so.
+    let late = db.insert(insert, params![9], "id").unwrap_err();
+    assert!(late.message().contains("was added"), "{}", late);
+    assert_eq!(db.query("SELECT id FROM code", params![]).unwrap().len(), 1);
+    assert_eq!(db.insert(insert, params![10], "id").unwrap(), 10);
+    db.execute_batch("DROP TABLE code; CREATE TABLE code (id INTEGER PRIMARY KEY, name TEXT)").unwrap();
+    assert_eq!(db.insert(insert, params![11], "id").unwrap(), 11);
+    assert_eq!(db.insert(insert, params![12], "whatever").unwrap(), 12);
 }
 
 #[test]

@@ -31,28 +31,70 @@ pub fn holds_no_statement(sql: &str) -> bool {
 /// another table. So such a statement gets a `RETURNING "key"` after its last token, before a `;` or a comment that
 /// ends it, or `, "key"` if it has a `RETURNING` of its own, which is its last clause.
 pub fn upsert_returning(sql: &str, key: &str) -> Option<String> {
-    let mut tokens = Tokens::new(sql);
-    let mut end = 0;
-    let mut after_do = false;
-    let mut updates = false;
-    let mut returns = false;
-    while let Some(token) = tokens.next() {
-        // UPDATE and RETURNING are words that SQLite reserves, so neither is a name here.
-        updates = updates || (after_do && token.is("UPDATE"));
-        returns = returns || token.is("RETURNING");
-        after_do = token.is("DO");
-        if !token.is(";") {
-            end = tokens.at;
-        }
-    }
-    if !updates {
+    let ends = Ends::of(sql);
+    if !ends.updates {
         return None;
     }
-    // A token ends at a character's end, so `sql` splits there.
-    let (statement, rest) = sql.split_at_checked(end)?;
-    let clause = if returns { "," } else { " RETURNING" };
-    // Always quoted: SQLite ignores the case of a quoted name too.
-    Some(format!("{}{} \"{}\"{}", statement, clause, key.replace('"', "\"\""), rest))
+    Some(ends.with_returning(sql, &quoted(key)))
+}
+
+/// The INSERT `sql`, returning its rows' ids by the three names that SQLite has for one.
+///
+/// SQLite refuses to prepare it for a table that has no rowid, `WITHOUT ROWID`, whose INSERT leaves
+/// `last_insert_rowid` at an earlier insert's: `no such column: rowid`. A column may have one of the names, but a table
+/// where all three are columns shows its rowid to nobody (<https://sqlite.org/lang_createtable.html#rowid>).
+pub fn returning_rowid(sql: &str) -> String {
+    Ends::of(sql).with_returning(sql, "rowid, oid, _rowid_")
+}
+
+/// The INSERT `sql`, with its column `key` as the last of what it returns, if that is an integer.
+///
+/// For any other value it fails with SQLite's `integer overflow`, from `abs` of the least integer, the one error that
+/// an expression can raise in every build of SQLite, and SQLite undoes the statement: so no row is written whose key
+/// can't be given, without a savepoint around it. `CASE` evaluates no branch that it doesn't take.
+pub fn returning_integer(sql: &str, key: &str) -> String {
+    let key = quoted(key);
+    Ends::of(sql).with_returning(sql, &format!("CASE typeof({}) WHEN 'integer' THEN {} ELSE abs(-9223372036854775808) END", key, key))
+}
+
+/// A column's name in quotes, whose case SQLite ignores as it does a plain name's.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Where a statement ends, and which clauses near its end it has.
+struct Ends {
+    /// The end of its last token, before a `;` or a comment that ends it. A token ends at a character's end.
+    at: usize,
+    /// It has a `DO UPDATE`.
+    updates: bool,
+    /// It has a `RETURNING`, which is its last clause.
+    returns: bool,
+}
+
+impl Ends {
+    fn of(sql: &str) -> Ends {
+        let mut tokens = Tokens::new(sql);
+        let mut ends = Ends { at: 0, updates: false, returns: false };
+        let mut after_do = false;
+        while let Some(token) = tokens.next() {
+            // UPDATE and RETURNING are words that SQLite reserves, so neither is a name here.
+            ends.updates = ends.updates || (after_do && token.is("UPDATE"));
+            ends.returns = ends.returns || token.is("RETURNING");
+            after_do = token.is("DO");
+            if !token.is(";") {
+                ends.at = tokens.at;
+            }
+        }
+        ends
+    }
+
+    /// `sql` returning `what` too, last.
+    fn with_returning(&self, sql: &str, what: &str) -> String {
+        let (statement, rest) = sql.split_at_checked(self.at).unwrap_or((sql, ""));
+        let clause = if self.returns { "," } else { " RETURNING" };
+        format!("{}{} {}{}", statement, clause, what, rest)
+    }
 }
 
 /// One token: a word, a quoted name or string, or a single byte of anything else.
