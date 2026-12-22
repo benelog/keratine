@@ -1,4 +1,4 @@
-use crate::{starts_with_keyword, upsert_returning};
+use crate::{holds_no_statement, starts_with_keyword, upsert_returning};
 
 #[test]
 fn a_keyword_is_found_after_spaces_and_comments() {
@@ -22,6 +22,16 @@ fn another_word_is_not_the_keyword() {
         "/*/ INSERT", "- INSERT", "'INSERT'", "\"INSERT\" INTO t", "[INSERT]", ":INSERT", ";INSERT", "UPDATE t",
     ] {
         assert!(!starts_with_keyword(sql, "INSERT"), "{}", sql);
+    }
+}
+
+#[test]
+fn comments_and_semicolons_hold_no_statement() {
+    for sql in ["", " ", ";", " ; ;\n", "-- 끝", "; -- 끝\n;", "/* a; */;/**/", "; /* 닫지 않음; SELECT 1", "--", "/*", "; -- a /*\n ; /* -- */"] {
+        assert!(holds_no_statement(sql), "{}", sql);
+    }
+    for sql in ["SELECT 1", "; SELECT 1", "/* a */ SELECT 2", "-- a\n;사", "- -", "-", "/", "*/", "'-- a'", "\"\"", "/**/ /"] {
+        assert!(!holds_no_statement(sql), "{}", sql);
     }
 }
 

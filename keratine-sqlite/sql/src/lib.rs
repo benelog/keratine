@@ -12,6 +12,18 @@ pub fn starts_with_keyword(sql: &str, keyword: &str) -> bool {
     }
 }
 
+/// Whether `sql` holds no statement: nothing but spaces, comments and `;`. A comment that isn't closed runs to the end,
+/// as for SQLite.
+pub fn holds_no_statement(sql: &str) -> bool {
+    let mut tokens = Tokens::new(sql);
+    while let Some(token) = tokens.next() {
+        if !token.is(";") {
+            return false;
+        }
+    }
+    true
+}
+
 /// An INSERT that may update a row in place of adding one, `ON CONFLICT … DO UPDATE`, with the column `key` as the last
 /// of what it returns; `None` for any other statement.
 ///

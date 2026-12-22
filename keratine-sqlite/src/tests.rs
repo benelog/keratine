@@ -758,6 +758,42 @@ fn insert_takes_comments_before_its_keyword() {
 }
 
 #[test]
+fn a_comment_after_the_semicolon_is_not_a_second_statement() {
+    let mut db = SqliteOptions::memory().open().unwrap();
+    db.execute_batch(schema()).unwrap();
+    let ends = ["; -- 끝", ";-- one\n ; /* two; */ ;\n", "; /* a */ /* 닫지 않음; SELECT 2", ";/**/", " -- 끝", " /* 닫지 않음"];
+    for (i, end) in ends.iter().enumerate() {
+        let id = 2 * i as i64 + 1;
+        let insert = format!("INSERT INTO deck (name) VALUES (?){}", end);
+        assert_eq!(db.insert(&insert, params![format!("insert {}", i)], "id").unwrap(), id, "{}", insert);
+        assert_eq!(db.execute(&insert, params![format!("execute {}", i)]).unwrap(), 1, "{}", insert);
+        assert_eq!(db.query(&format!("SELECT id FROM deck{}", end), params![]).unwrap().len(), id as usize + 1, "{}", end);
+        // A script may end so too, or hold nothing else.
+        db.execute_batch(&format!("UPDATE deck SET name = name; UPDATE deck SET name = name{}", end)).unwrap();
+        db.execute_batch(end).unwrap();
+    }
+    let count = 2 * ends.len();
+    for two in [
+        "DELETE FROM deck; /* a */ DELETE FROM deck",
+        "DELETE FROM deck; -- a\nDELETE FROM deck",
+        "DELETE FROM deck; /* a */ ; -- b\n ; x",
+        "DELETE FROM deck; - -",
+        "DELETE FROM deck; '-- a'",
+    ] {
+        for refused in [db.execute(two, params![]).unwrap_err(), db.query(two, params![]).unwrap_err()] {
+            assert!(refused.message().contains("more than one statement"), "{}: {}", two, refused);
+        }
+    }
+    let two = "INSERT INTO deck (name) VALUES ('x'); /* a */ DELETE FROM deck";
+    assert!(db.insert(two, params![], "id").unwrap_err().message().contains("more than one statement"));
+    assert_eq!(db.query("SELECT id FROM deck", params![]).unwrap().len(), count);
+    // A script runs what stands behind a comment.
+    db.execute_batch("/* a */ DELETE FROM deck WHERE id = 1; /* b */ DELETE FROM deck WHERE id = 2 -- c").unwrap();
+    assert_eq!(db.query("SELECT id FROM deck", params![]).unwrap().len(), count - 2);
+    assert!(db.execute("-- 문장 없음", params![]).unwrap_err().message().contains("no statement"));
+}
+
+#[test]
 fn an_upsert_that_updates_gives_the_updated_rows_id() {
     let mut db = SqliteOptions::memory().open().unwrap();
     db.execute_batch("CREATE TABLE word (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, seen INTEGER NOT NULL DEFAULT 1)").unwrap();

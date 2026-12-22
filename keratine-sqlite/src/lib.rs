@@ -19,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use keratine_db::{percent_decode, Connect, Connection, Database, DbError, DbTarget, Driver, ErrorKind, Fetch, PoolConfig, Row, TransactionOptions, Value};
-use keratine_sqlite_sql::{starts_with_keyword, upsert_returning};
+use keratine_sqlite_sql::{holds_no_statement, starts_with_keyword, upsert_returning};
 
 const SQLITE_OK: i32 = 0;
 const SQLITE_ROW: i32 = 100;
@@ -435,8 +435,10 @@ impl Statements {
     }
 }
 
+/// Whether nothing but spaces, comments and `;` is left. Spaces that SQLite doesn't know, such as U+00A0, count at the
+/// ends of the text.
 fn is_blank(sql: &str) -> bool {
-    sql.trim().trim_matches(';').trim().is_empty()
+    holds_no_statement(sql.trim())
 }
 
 impl SqliteConnection {

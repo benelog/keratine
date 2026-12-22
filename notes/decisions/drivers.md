@@ -126,6 +126,10 @@ Both remedies that #90 named were measured at O3 against #72's build, and neithe
 - **Comments may stand before `INSERT` and `REPLACE`** in `insert`, line and block ones, since SQLite takes them there and a comment that names a statement is a habit worth keeping; before, `insert` refused them with a `Usage` error, where it didn't panic.
   A `WITH` before the INSERT is still refused.
   libSQL's driver sends a SELECT again after a lost connection, and now knows one behind a comment too.
+- **Comments may stand after the `;` that ends a statement** (#121).
+  SQLite stops at the first statement's `;`, and `prepare_new` refuses what is left if it holds another; it knew spaces and `;` alone, so `INSERT …; -- note` was refused as two statements, where the other drivers' servers take it.
+  `holds_no_statement` now reads the rest as SQLite's tokens, in which only a `;` is no statement, so `SELECT 1; /* a */ SELECT 2` is refused still; `execute_batch` ends a script by it too.
+  Preparing the rest and seeing whether SQLite finds a statement was rejected: it would report a syntax error there, or a table that the first statement has yet to create, in place of the plain refusal.
 - **An INSERT that may update a row asks for its key with `RETURNING`** (#110).
   For `INSERT … ON CONFLICT DO UPDATE` that updates, `sqlite3_changes` is 1 and `sqlite3_last_insert_rowid` stays at an earlier insert's, perhaps into another table: SQLite's driver gave 5 where the updated row's id was 1, and `sqld`, whose statement outside a transaction has a stream of its own, gave 0.
   So both drivers add `RETURNING "key"`, as PostgreSQL's does, to a statement with the words `DO UPDATE` outside its strings, quoted names and comments; UPDATE is a word that SQLite reserves, so nothing but an upsert has the two together.
