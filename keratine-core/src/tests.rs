@@ -369,6 +369,35 @@ fn serves_over_the_network() {
 }
 
 #[test]
+fn a_refused_head_gets_no_body() {
+    let mut app = hello_app();
+    app.config(ServerConfig { workers: 2, max_head_bytes: 256, max_body_bytes: 16, head_timeout: Duration::from_millis(400), ..ServerConfig::default() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let port = server.port();
+    let long = "a".repeat(300);
+    for (request, status) in [
+        ("HEAD /hello/a HTTP/1.1\r\nHost: x\r\nHost: x\r\n\r\n".to_string(), Status::BAD_REQUEST),
+        ("\r\nHEAD hello HTTP/1.1\r\nHost: x\r\n\r\n".to_string(), Status::BAD_REQUEST),
+        ("HEAD /hello/a HTTP/1.1\r\nHost: x\r\nContent-Length: 17\r\n\r\n".to_string(), Status::PAYLOAD_TOO_LARGE),
+        // Too long, come whole and not, and one that never ends.
+        (format!("HEAD /hello/a HTTP/1.1\r\nHost: x\r\nX-Long: {}\r\n\r\n", long), Status::REQUEST_HEADER_FIELDS_TOO_LARGE),
+        (format!("HEAD /hello/a HTTP/1.1\r\nHost: x\r\nX-Long: {}", long), Status::REQUEST_HEADER_FIELDS_TOO_LARGE),
+        ("HEAD /hello/a HTTP/1.1\r\nHost: x\r\n".to_string(), Status::REQUEST_TIMEOUT),
+    ] {
+        let (line, length) = (format!("HTTP/1.1 {} ", status.code()), format!("Content-Length: {}\r\n", status.reason().len()));
+        let reply = exchange(port, &request);
+        assert!(reply.starts_with(&line) && reply.contains(&length) && reply.ends_with("\r\n\r\n"), "{:?}: {}", request, reply);
+        // The same refusal of a GET says why.
+        let reply = exchange(port, &request.replace("HEAD ", "GET "));
+        assert!(reply.starts_with(&line) && reply.contains(&length) && reply.ends_with(status.reason()), "{:?}: {}", request, reply);
+    }
+    // A request before it on the connection says nothing of the next.
+    let reply = exchange(port, "HEAD /hello/a HTTP/1.1\r\nHost: x\r\n\r\nGET hello HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(reply.starts_with("HTTP/1.1 200 ") && reply.ends_with("Bad Request"), "{}", reply);
+    server.stop();
+}
+
+#[test]
 fn a_header_value_cannot_add_a_header() {
     let lines = vec![b"HTTP/1.1 200 OK".to_vec(), b"X-A: a\r\nX-Injected: 1".to_vec(), b"X-B: b\x00".to_vec(), Vec::new(), b"X-C: c".to_vec()];
     let head = crate::wire::head_bytes(&lines);

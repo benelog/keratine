@@ -59,6 +59,15 @@ impl Inbox {
         &self.bytes[self.start..]
     }
 
+    /// The first `count` bytes that no request has taken, or all of them if there are fewer, which stay.
+    #[total]
+    pub fn first(&self, count: usize) -> &[u8]
+        ensures { result.now ≡ take count self.now }
+    {
+        let bytes = self.unread();
+        if count < bytes.len() { &bytes[..count] } else { bytes }
+    }
+
     #[total]
     pub fn extend(&mut self, more: &[u8])
         ensures { self.new ≡ self.old ++ more.now }

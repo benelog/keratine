@@ -35,7 +35,7 @@ A trailing slash is a segment: `/todos/` does not match `/todos`.
 Segments are percent-decoded before they are compared and before they become parameters.
 
 **Methods.**
-HEAD runs the GET route, and the server sends the head without the body.
+HEAD runs the GET route, and the server sends the head without the body, as it does when it refuses a HEAD itself.
 A path that matches only under other methods answers 405 with an `Allow` header, and OPTIONS on such a path answers 204 with `Allow`.
 
 **Prefixes.**

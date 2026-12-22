@@ -188,6 +188,18 @@ wire-impl-Inbox-drop_front-returns known =
         ap (drop count) known.fields_of-self.is ∙ drop-drop count start bytes ∙ sym moved in
     sym (take-append-drop count known.args.self.old) ∙ ap (λ tail. take count known.args.self.old ++ tail) rest
 
+pub wire-impl-Inbox-first-returns {𝓁} : needs.wire-impl-Inbox-first-returns-goal {𝓁}
+wire-impl-Inbox-first-returns known =
+    let bytes = known.unread-bytes.result.now in
+    let same : bytes ≡ known.args.self.now = known.unread-bytes.ensures.value in
+    elim known.if-count-len.branch [
+      | inl way ↦
+          ap (λ slice. slice.now) way.value-is ∙ way.index.ensures.value ∙ ap (take known.args.count) same
+      | inr way ↦
+          let all : length bytes ≤ known.args.count = omega only (known.len.ensures.value, way.if-count-len.is) in
+          ap (λ slice. slice.now) way.value-is ∙ sym (take_of_length-le bytes all) ∙ ap (take known.args.count) same
+    ]
+
 pub wire-impl-Inbox-extend-returns {𝓁} : needs.wire-impl-Inbox-extend-returns-goal {𝓁}
 wire-impl-Inbox-extend-returns known =
     let bytes = known.fields_of-self.bytes in

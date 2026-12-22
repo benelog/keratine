@@ -318,6 +318,37 @@ fn a_host_field_comes_once() {
     server.stop();
 }
 
+#[test]
+fn a_refused_head_gets_no_data() {
+    let server = h2_app(ServerConfig { max_body_bytes: 10, body_timeout: Duration::from_millis(300), ..quick() });
+    let mut client = H2Client::connect(server.port(), &[]);
+    let start = [(":method", "HEAD"), (":scheme", "http"), (":authority", "x")];
+    let with = |rest: &[(&'static str, &'static str)]| [&start[..], rest].concat();
+    client.headers(1, &with(&[(":path", "*")]), true);
+    client.headers(3, &with(&[(":path", "/hello/a"), ("host", "x"), ("host", "x")]), true);
+    client.headers(5, &with(&[(":path", "/hello/a"), ("content-length", "11")]), false);
+    // A body that never comes.
+    client.headers(7, &with(&[(":path", "/hello/a"), ("content-length", "5")]), false);
+    // The same refusal of a GET says why.
+    client.get(9, "*");
+    let (answers, goaway) = client.answers(&[1, 3, 5, 7, 9]);
+    assert_eq!(goaway, None);
+    let seen: Vec<(&str, Option<String>, &[u8], bool)> =
+        answers.iter().map(|answer| (answer.status.as_str(), answer.field("content-length"), answer.body.as_slice(), answer.ended)).collect();
+    let length = |text: &str| Some(text.len().to_string());
+    assert_eq!(
+        seen,
+        vec![
+            ("400", length("Bad Request"), &b""[..], true),
+            ("400", length("Bad Request"), &b""[..], true),
+            ("413", length(Status::PAYLOAD_TOO_LARGE.reason()), &b""[..], true),
+            ("408", length(Status::REQUEST_TIMEOUT.reason()), &b""[..], true),
+            ("400", length("Bad Request"), &b"Bad Request"[..], true),
+        ]
+    );
+    server.stop();
+}
+
 struct Seen {
     seen: Arc<Mutex<Vec<String>>>,
 }

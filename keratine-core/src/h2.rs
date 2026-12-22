@@ -702,28 +702,29 @@ pub(crate) fn serve(shared: &Shared, job: Job) {
 fn answer(shared: &Shared, job: Job) {
     let started = Instant::now();
     let Job { conn, event } = job;
-    let (id, response, head_only) = match event {
-        Event::Request { stream, head, body } => {
-            let head_only = head.method.as_slice() == b"HEAD";
-            match request_of(head, body, &conn.peer, conn.is_secure) {
-                Ok(request) => (stream, shared.app.handle(request), head_only),
-                Err((status, method, target)) => {
-                    (stream, refusal(shared, &conn, status, method, target.as_deref(), started), false)
-                }
-            }
+    // An answer to HEAD has no body, whether a route gives it or the server refuses the request (RFC 9110, 9.3.2).
+    let head_only = match &event {
+        Event::Request { head, .. } | Event::TooLarge { head, .. } | Event::TimedOut { head, .. } | Event::Busy { head, .. } => {
+            head.method.as_slice() == b"HEAD"
         }
+    };
+    let (id, response) = match event {
+        Event::Request { stream, head, body } => match request_of(head, body, &conn.peer, conn.is_secure) {
+            Ok(request) => (stream, shared.app.handle(request)),
+            Err((status, method, target)) => (stream, refusal(shared, &conn, status, method, target.as_deref(), started)),
+        },
         Event::TooLarge { stream, head } => {
             let (method, target) = asked(&head);
-            (stream, refusal(shared, &conn, Status::PAYLOAD_TOO_LARGE, method, target.as_deref(), started), false)
+            (stream, refusal(shared, &conn, Status::PAYLOAD_TOO_LARGE, method, target.as_deref(), started))
         }
         Event::TimedOut { stream, head } => {
             let (method, target) = asked(&head);
-            (stream, refusal(shared, &conn, Status::REQUEST_TIMEOUT, method, target.as_deref(), started), false)
+            (stream, refusal(shared, &conn, Status::REQUEST_TIMEOUT, method, target.as_deref(), started))
         }
         // No room for its body in `max_buffered_bytes`, or no place among `max_queued_requests`.
         Event::Busy { stream, head } => {
             let (method, target) = asked(&head);
-            (stream, refusal(shared, &conn, Status::SERVICE_UNAVAILABLE, method, target.as_deref(), started), false)
+            (stream, refusal(shared, &conn, Status::SERVICE_UNAVAILABLE, method, target.as_deref(), started))
         }
     };
     let (status, fields, body) = response_parts(response, head_only);

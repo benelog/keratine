@@ -33,6 +33,11 @@ How the pieces fit:
 - **Sockets don't block, and what can't wait doesn't.**
   The poller writes only a 408, and that and the other refusals (a 400, a 413, `100 Continue`) go in one write or not at all.
   A client that hasn't read its earlier responses can fill its socket's buffer, and then a `100 Continue` that doesn't fit closes the connection instead of waiting.
+- **A refusal of a HEAD has no body, as a route's answer has none (#134).**
+  RFC 9110 (9.3.2) forbids it, and the refusals wrote theirs, over HTTP/2 as DATA that a client may take for a protocol error.
+  Over HTTP/1.1 the connection reads whether the request is a HEAD from the first five bytes of its head, before the head is whole or parsed, since a head that is too long, never ends or can't be parsed is refused too, and the answer of a route asks the same field.
+  `Inbox::first` gives those bytes and takes none, and the build proves that they are the first `count` of what no request has taken, or all of it when that is less.
+  Over HTTP/2 `answer` reads it from the head that every event carries, whichever way the request is answered.
 - **A response that the socket doesn't take whole is parked with its connection (#101).**
   A response that fits in the socket's buffer goes in one write, as before; what is left of a larger one waits in the connection (`Phase::Answer`), whose event is armed for writing alone, and a worker sends more each time the socket has room.
   A worker sends at most a MiB of it a turn, so that clients that read as fast as it writes don't keep the workers either.

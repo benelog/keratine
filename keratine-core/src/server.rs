@@ -214,6 +214,8 @@ const SAY_CUT_MILLIS: u64 = 1000;
 const STUCK_LOOK_MILLIS: u64 = 20;
 /// A century, as far off as a deadline is that doesn't fit in an `Instant`.
 const FAR_OFF_SECONDS: u64 = 100 * 365 * 24 * 60 * 60;
+/// How a HEAD request begins; a method is written in capitals (RFC 9110, 9.1).
+const HEAD_REQUEST: &[u8] = b"HEAD ";
 /// The most events of a stuck shard that a worker takes before it looks at its own shard again.
 const HELPS_PER_TURN: usize = 64;
 
@@ -688,6 +690,8 @@ struct Conn {
     awaits_handshake: bool,
     /// What it holds of the server's `Budget` for the body of the request now arriving or in hand.
     held: Held,
+    /// Whether the request now arriving or in hand is a HEAD, whose answer has no body, a refusal among them (#134).
+    is_head: bool,
 }
 
 enum Phase {
@@ -1410,7 +1414,7 @@ fn accept_some(shared: &Shared, config: &ServerConfig, listening: &Listening, ne
                 let shard = *next_shard % shared.shards.len().max(1);
                 *next_shard = shard + 1;
                 let held = Held::new(&shared.budget);
-                let conn = Conn { tracked, link, peer, shard, inbox: Inbox::new(), phase: Phase::Head, deadline, started, is_watched: false, opening, awaits_handshake, held };
+                let conn = Conn { tracked, link, peer, shard, inbox: Inbox::new(), phase: Phase::Head, deadline, started, is_watched: false, opening, awaits_handshake, held, is_head: false };
                 park(shared, conn);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Accepted::Waiting,
@@ -2012,7 +2016,7 @@ fn answer(shared: &Shared, mut conn: Conn, head: Head, body: Vec<u8>) -> Option<
     let response = shared.app.handle(request);
     // Read after the handler, so that a server that began to drain or to stop meanwhile says so in this response.
     let keep_alive = head.keep_alive && !shared.draining.load(Ordering::SeqCst) && !shared.stopping.load(Ordering::SeqCst);
-    let out = response_bytes(response, head.method == Method::Head, keep_alive, head.is_http10);
+    let out = response_bytes(response, conn.is_head, keep_alive, head.is_http10);
     send_on(shared, conn, Outgoing::new(out), keep_alive, None)
 }
 
@@ -2153,6 +2157,8 @@ fn advance(conn: &mut Conn, config: &ServerConfig) -> Step {
     }
     if let Phase::Head = conn.phase {
         conn.inbox.skip_blank_lines();
+        // Read from the first bytes, since a head that never comes whole or can't be parsed is answered too.
+        conn.is_head = conn.inbox.first(HEAD_REQUEST.len()) == HEAD_REQUEST;
         let Some(raw_head) = conn.inbox.take_head() else {
             if conn.inbox.len() > config.max_head_bytes {
                 return Step::Refuse(Failure::Answer(Status::REQUEST_HEADER_FIELDS_TOO_LARGE), None);
@@ -2233,7 +2239,7 @@ fn refuse(shared: &Shared, conn: &mut Conn, failure: Failure, asked: Option<Aske
             is_secure: conn.link.is_secure(),
             elapsed: conn.started.elapsed(),
         });
-        let _ = conn.link.send(&response_bytes(refusal(status), false, false, false));
+        let _ = conn.link.send(&response_bytes(refusal(status), conn.is_head, false, false));
     }
     conn.link.close();
 }
