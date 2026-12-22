@@ -145,6 +145,8 @@ Where the key is asked for by `RETURNING`, on PostgreSQL always, a key that is n
 Elsewhere the row is written: a plain INSERT on SQLite and libSQL returns the row id whatever `key` names, and MySQL gives an error after the row is there if its table has no `AUTO_INCREMENT`.
 An INSERT with a `RETURNING` of its own works too: on PostgreSQL the key is added to it as its last column, and `insert` returns the key and drops the other columns, so use `query_one` to read them.
 So write a plain INSERT, and name the key column.
+Insert one row with it: of several, PostgreSQL and MySQL give the first row's id, and SQLite and libSQL the last one's.
+Never count from it to the others' ids; call `insert` for each row in a transaction, or on PostgreSQL, SQLite and libSQL read them all with `query` and a `RETURNING`.
 On SQLite and libSQL, comments may stand before the `INSERT`; a `WITH` may not.
 A parameter never becomes part of the SQL text on any driver, so values from a request are safe as parameters and never as `format!` into the SQL.
 Table and column names cannot be parameters; pick them from a fixed list in code.

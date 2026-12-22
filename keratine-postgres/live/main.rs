@@ -309,6 +309,9 @@ fn returning_inserts(db: &Database) -> Result<(), DbError> {
     // An upsert returns the row that it updated.
     let upsert = "INSERT INTO keratine_returned (name) VALUES (?) ON CONFLICT (name) DO UPDATE SET n = 8 RETURNING n";
     assert_eq!(db.insert(upsert, params!["Row 0"], "id")?, 1000);
+    // Of several rows it returns the first one's id (#127).
+    let first = db.insert("INSERT INTO keratine_log (name) VALUES (?), (?), (?)", params!["a", "b", "c"], "id")?;
+    assert_eq!(first + 2, db.query_one("SELECT max(id) AS id FROM keratine_log", params![])?.unwrap().get::<i64>("id")?);
     db.execute_batch("DROP TABLE keratine_returned, keratine_log")
 }
 

@@ -162,6 +162,9 @@ impl PooledConnection {
     }
 
     /// Runs one INSERT and returns the key that the database generated for the column `key`, on every database.
+    ///
+    /// It is for an INSERT of one row. Of several, each database gives the id that it has: PostgreSQL and MySQL the
+    /// first row's, SQLite and libSQL the last one's, and the others can't be worked out from it.
     pub fn insert<P: Params>(&mut self, sql: &str, params: P, key: &str) -> Result<i64, DbError> {
         params.bind(sql, |positional, values| self.run_insert(sql, positional, values, key))
     }

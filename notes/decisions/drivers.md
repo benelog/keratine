@@ -209,6 +209,9 @@ Three things kept that from being true, and each now has one answer for every dr
   The key goes there even if the clause returns it already or is `RETURNING *`, since PostgreSQL returns a column twice, and only the last place is known without reading the list.
   PostgreSQL reserves the word, so the driver looks for it outside strings, quoted names and comments, and outside parentheses, where it is another statement's, as in `WITH x AS (INSERT … RETURNING id) INSERT …`, or a JSON function's.
   Reserved or not, any word is a name after a `.` or an `AS`, as in `SELECT 1 AS returning`, so it is no clause there, unless the `.` ends a number, as in `1. RETURNING a`.
+  `insert` is for one row, and of several it gives the first one's id on PostgreSQL and MySQL and the last one's on SQLite and libSQL, which the trait and the skill say and a test or a live check holds each to (#127).
+  Giving the same row's everywhere was rejected: MySQL reports the first one's alone, and adding the count to it is right only where the ids follow one another, which `innodb_autoinc_lock_mode`, `auto_increment_increment` and ids given in the INSERT can break; SQLite reports the last one's alone, and asking it for the first with `RETURNING` would cost every INSERT.
+  Refusing more than one row was rejected too: the count is known only once the rows are written, and `INSERT … SELECT` doesn't say it.
   An upsert on SQLite and libSQL is asked with `RETURNING` too ("SQLite's SQL, read by both of its drivers (#109, #110)" above).
   The key is asked for as `key & -1::bigint`, so that one that is no integer, such as a `uuid`, is refused before the row is written (#128).
   PostgreSQL has an `&` with a `bigint` for its three integer types, and a domain over one, and for no other type, so the server refuses the statement with 42883 as it reads it, in the same round trip; the driver names the key in front of the server's message.

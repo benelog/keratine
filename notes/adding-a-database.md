@@ -136,6 +136,7 @@ SQLite's says nothing of a row that an upsert updated, nor of one in a `WITHOUT 
 PostgreSQL has nothing of the kind, so its driver appends `RETURNING key`.
 A key that is no integer should be refused before the row is written, since outside a transaction it is committed by the time that the driver reads it: PostgreSQL's driver returns `key & -1::bigint`, which exists for integers alone, and SQLite's a `CASE` that fails (#128).
 Oracle neither; its driver appends `RETURNING key INTO :n` with an output bind, which is how Oracle's JDBC driver returns generated keys.
+Of an INSERT of several rows, a driver gives the id that its database has at hand, the first row's or the last one's; say which in the trait's comment and the skill file, and check it live (#127).
 `key` is the column's name as the application wrote it; write a plain name unquoted, so that the database folds its case as it folded the table's (Oracle folds to upper case).
 
 ### Transactions

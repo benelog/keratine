@@ -853,6 +853,16 @@ fn an_upsert_that_updates_gives_the_updated_rows_id() {
 }
 
 #[test]
+fn an_insert_of_several_rows_gives_the_last_ones_id() {
+    let mut db = SqliteOptions::memory().open().unwrap();
+    db.execute_batch("CREATE TABLE word (id INTEGER PRIMARY KEY, name TEXT UNIQUE); CREATE TABLE code (id INTEGER PRIMARY KEY, name TEXT) WITHOUT ROWID").unwrap();
+    let names = params!["a", "b", "c"];
+    assert_eq!(db.insert("INSERT INTO word (name) VALUES (?), (?), (?)", names, "id").unwrap(), 3);
+    assert_eq!(db.insert("INSERT INTO word (name) VALUES (?), (?), (?) ON CONFLICT (name) DO UPDATE SET name = name", params!["d", "e", "f"], "id").unwrap(), 6);
+    assert_eq!(db.insert("INSERT INTO code VALUES (7, ?), (8, ?), (9, ?)", names, "id").unwrap(), 9);
+}
+
+#[test]
 fn an_insert_without_a_rowid_gives_its_key_or_writes_nothing() {
     let mut db = SqliteOptions::memory().open().unwrap();
     db.execute_batch(

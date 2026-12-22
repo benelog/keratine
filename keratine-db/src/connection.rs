@@ -44,6 +44,9 @@ pub trait Connection: Send {
     ///
     /// SQLite and MySQL report the last insert id with the INSERT's reply; a database that doesn't, such as
     /// PostgreSQL, asks for the column instead. An INSERT that generated no key is an error.
+    ///
+    /// It is for an INSERT of one row. Of several, each database gives the id that it has: PostgreSQL and MySQL the
+    /// first row's, SQLite and libSQL the last one's, and the others can't be worked out from it.
     fn insert(&mut self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError>;
 
     /// Runs one statement and hands each row to `each`, as it arrives, without keeping them, so that a result larger

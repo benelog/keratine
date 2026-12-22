@@ -127,6 +127,11 @@ fn new_ids(db: &Database) -> Result<(), DbError> {
     println!("insert into a table with no AUTO_INCREMENT: {}", none);
     assert_eq!(none.kind(), ErrorKind::Statement);
     assert_eq!(db.query_one("SELECT count(*) AS n FROM keratine_code", params![])?.unwrap().get::<i64>("n")?, 1);
+    // Of several rows the server reports the first one's id (#127).
+    let several = "INSERT INTO keratine_word (name) VALUES (?), (?), (?)";
+    assert_eq!(db.insert(several, params!["a", "b", "c"], "id")?, 1);
+    let newest = db.query_one("SELECT max(id) AS id FROM keratine_word", params![])?.unwrap().get::<i64>("id")?;
+    assert_eq!((newest, db.insert(several, params!["d", "e", "f"], "id")?), (3, 4));
     db.execute_batch("DROP TABLE keratine_code, keratine_word")
 }
 
