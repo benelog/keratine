@@ -21,6 +21,13 @@ The first version had only a timeout per read, of 30 seconds: a byte every 29 se
 The poller sleeps until the earliest deadline it knows of, at most a quarter of a second, and looks through the table only when one has passed.
 A worker that parks a connection doesn't wake it, so a deadline can be kept up to a quarter of a second late.
 
+A timeout of `Duration::MAX` is no timeout (#137).
+`Instant + Duration` panics when the sum doesn't fit, and a panic ends the process, so a program that turned a timeout off that way died as it accepted its first connection.
+Every deadline that comes from `ServerConfig`, `stop_timeout`'s and the drain's included, is made by `time_after` in `server.rs`, which gives a time a century off where the sum doesn't fit, and the sum of `idle_timeout` and `head_timeout` stays at `Duration::MAX`.
+Past that nothing changes: the poller sleeps a quarter of a second at most whatever the earliest deadline is, a shard keeps its earliest one in nanoseconds that stop short of 584 years, and `kera-h2` compares how long something has taken with its timeout, which adds nothing.
+An `Option<Duration>` for each timeout was rejected: every program that sets one would write `Some`, for a value that few turn off.
+`a_timeout_of_duration_max_is_no_timeout` serves both protocols with every timeout at `Duration::MAX`, a response that waits for its client among them, and stops; and it drains with no end.
+
 How the pieces fit:
 
 - **Sockets don't block, and what can't wait doesn't.**

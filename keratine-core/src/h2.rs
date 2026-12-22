@@ -188,7 +188,7 @@ pub(crate) fn protocol_config(config: &ServerConfig) -> kera_h2::ServerConfig {
         body_timeout: config.body_timeout,
         write_timeout: config.write_timeout,
         // A kept-alive HTTP/1.1 connection waits as long for its next request.
-        idle_timeout: config.idle_timeout + config.head_timeout,
+        idle_timeout: config.idle_timeout.saturating_add(config.head_timeout),
         ..kera_h2::ServerConfig::default()
     }
 }

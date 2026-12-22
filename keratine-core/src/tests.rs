@@ -458,6 +458,50 @@ fn a_slow_client_cannot_keep_a_worker() {
     server.stop();
 }
 
+#[test]
+fn a_timeout_of_duration_max_is_no_timeout() {
+    let config = ServerConfig {
+        workers: 2,
+        http2: true,
+        head_timeout: Duration::MAX,
+        body_timeout: Duration::MAX,
+        write_timeout: Duration::MAX,
+        idle_timeout: Duration::MAX,
+        stop_timeout: Duration::MAX,
+        drain_after_signal: Duration::MAX,
+        ..ServerConfig::default()
+    };
+    // Every deadline is made with a sum that an `Instant` doesn't hold, which ended the process at its first (#137).
+    let server = large_app(config.clone());
+    let port = server.port();
+    let mut kept = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    kept.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    for _ in 0..2 {
+        // The body comes after its head, so that it is waited for.
+        kept.write_all(b"POST /todos HTTP/1.1\r\nHost: x\r\nContent-Length: 13\r\n\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        kept.write_all(b"{\"title\":\"c\"}").unwrap();
+        assert!(read_response(&mut kept).starts_with("HTTP/1.1 201 Created\r\n"));
+    }
+    assert_eq!(crate::h2_tests::post(port, "/todos", b"{\"title\":\"h2\"}"), ("201".to_string(), b"{\"title\":\"h2\"}".to_vec()));
+    // A response that waits for its client has a deadline too.
+    let mut slow = begin_large(port, "GET /hello/next HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    std::thread::sleep(Duration::from_millis(100));
+    let (body, rest) = large_and_rest(&mut slow);
+    assert!(body == large_body() && rest.ends_with("Hello, next"), "{} bytes, then {}", body.len(), rest);
+    let stopped = server.stop();
+    assert_eq!(stopped.cut, 0);
+    assert!(stopped.took < Duration::from_secs(2), "took {:?}", stopped.took);
+
+    // A drain without an end goes on serving; its thread ends with the test's process.
+    let server = large_app(config);
+    let port = server.port();
+    let _draining = std::thread::spawn(move || server.stop_after(Duration::MAX));
+    std::thread::sleep(Duration::from_millis(200));
+    let fresh = exchange(port, "GET /hello/b HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(fresh.contains("Connection: close\r\n") && fresh.ends_with("Hello, b"), "{}", fresh);
+}
+
 /// `hello_app` with `/slow`, which takes `millis` to answer.
 fn slow_app(millis: u64, config: ServerConfig) -> Server {
     let mut app = hello_app();

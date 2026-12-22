@@ -173,6 +173,16 @@ fn quick() -> ServerConfig {
     ServerConfig { workers: 4, ..ServerConfig::default() }
 }
 
+/// Posts `body` to `path` over HTTP/2 with prior knowledge, and gives the answer's status and body.
+pub(crate) fn post(port: u16, path: &str, body: &[u8]) -> (String, Vec<u8>) {
+    let mut client = H2Client::connect(port, &[]);
+    client.headers(1, &[(":method", "POST"), (":scheme", "http"), (":authority", "x"), (":path", path)], false);
+    client.data(1, body, true);
+    let (mut answers, _) = client.answers(&[1]);
+    let answer = answers.remove(0);
+    (answer.status, answer.body)
+}
+
 #[test]
 fn answers_a_request_as_http1_does() {
     let server = h2_app(quick());

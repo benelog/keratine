@@ -64,6 +64,8 @@ use kera_h2::rules::Preface;
 use crate::{App, Method, Refused, Request, Response, Status};
 
 /// Limits and sizes for the server.
+///
+/// A timeout of `Duration::MAX` is no timeout: what it bounds may then take for ever, and hold its connection as long.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     /// Threads that run handlers and write responses.
@@ -210,6 +212,8 @@ const SWEEP_MILLIS: u64 = 100;
 const SAY_CUT_MILLIS: u64 = 1000;
 /// How often the poller looks again at a shard whose workers are all out, to tell whether it is stuck.
 const STUCK_LOOK_MILLIS: u64 = 20;
+/// A century, as far off as a deadline is that doesn't fit in an `Instant`.
+const FAR_OFF_SECONDS: u64 = 100 * 365 * 24 * 60 * 60;
 /// The most events of a stuck shard that a worker takes before it looks at its own shard again.
 const HELPS_PER_TURN: usize = 64;
 
@@ -723,6 +727,12 @@ pub struct Stopped {
     pub signal: Option<std::signal::Signal>,
 }
 
+/// The time `wait` after `from`, for every deadline that a program's configuration sets. A sum past what an `Instant`
+/// holds, as with `Duration::MAX`, gives a time too far off to come, where `+` would panic and end the process (#137).
+pub(crate) fn time_after(from: Instant, wait: Duration) -> Instant {
+    from.checked_add(wait).or_else(|| from.checked_add(Duration::from_secs(FAR_OFF_SECONDS))).unwrap_or(from)
+}
+
 fn listener_token(index: usize) -> u64 {
     FIRST_LISTENER - index as u64
 }
@@ -1041,7 +1051,7 @@ impl Server {
             return self.stop_watching(came, came, watch);
         }
         begin_draining(&self.shared);
-        let until = came + drain;
+        let until = time_after(came, drain);
         let mut stopping_from = until;
         loop {
             let now = Instant::now();
@@ -1097,7 +1107,7 @@ impl Server {
     fn stop_watching(self, began: Instant, started: Instant, watch: Option<&shutdown::Watch>) -> Stopped {
         let Server { shared, threads, .. } = self;
         shared.app.draining().begin();
-        let deadline = started + shared.app.server_config().stop_timeout;
+        let deadline = time_after(started, shared.app.server_config().stop_timeout);
         shared.stopping.store(true, Ordering::SeqCst);
         shared.stop.raise();
         while shared.open.count() > 0 && Instant::now() < deadline {
@@ -1390,7 +1400,7 @@ fn accept_some(shared: &Shared, config: &ServerConfig, listening: &Listening, ne
                     None => None,
                 };
                 // The handshake counts against `head_timeout`, and the first request gets it again once it is done.
-                let deadline = Instant::now() + config.head_timeout;
+                let deadline = time_after(Instant::now(), config.head_timeout);
                 let started = Instant::now();
                 // Over TLS, HTTP/2 is chosen by ALPN, never by the first bytes (RFC 9113, 3.2 and 3.3).
                 let opening = if config.http2 && secure.is_none() { Some(Vec::new()) } else { None };
@@ -1795,7 +1805,7 @@ fn look_again(shared: &Shared, mut conn: Conn) {
     if !is_moving {
         return conn.link.cut();
     }
-    conn.deadline = Instant::now() + shared.app.server_config().write_timeout;
+    conn.deadline = time_after(Instant::now(), shared.app.server_config().write_timeout);
     park(shared, conn);
 }
 
@@ -1875,7 +1885,7 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
         // `h2` was offered only if the layer chose to, so its choice is served whatever `http2` says.
         conn.awaits_handshake = false;
         conn.started = Instant::now();
-        conn.deadline = conn.started + config.head_timeout;
+        conn.deadline = time_after(conn.started, config.head_timeout);
         if conn.link.protocol().is_some_and(|protocol| protocol == &b"h2"[..]) {
             return begin_h2(shared, conn);
         }
@@ -2022,7 +2032,7 @@ fn send_on(shared: &Shared, mut conn: Conn, mut out: Outgoing, keep_alive: bool,
         Ok(pushed) => {
             let now = Instant::now();
             if slow.is_none() || pushed.moved > 0 {
-                conn.deadline = now + shared.app.server_config().write_timeout;
+                conn.deadline = time_after(now, shared.app.server_config().write_timeout);
             }
             let slow = match slow {
                 Some(slow) => Slow { moved: slow.moved.saturating_add(pushed.moved), ..slow },
@@ -2073,9 +2083,9 @@ fn after_answer(shared: &Shared, mut conn: Conn, keep_alive: bool) -> Option<(Co
         return None;
     }
     let config = shared.app.server_config();
-    let wait = if conn.inbox.len() == 0 { config.idle_timeout + config.head_timeout } else { config.head_timeout };
+    let wait = if conn.inbox.len() == 0 { config.idle_timeout.saturating_add(config.head_timeout) } else { config.head_timeout };
     conn.started = Instant::now();
-    conn.deadline = conn.started + wait;
+    conn.deadline = time_after(conn.started, wait);
     match advance(&mut conn, config) {
         Step::Ready(head, body) => return Some((conn, head, body)),
         Step::Wait => park(shared, conn),
@@ -2169,7 +2179,7 @@ fn advance(conn: &mut Conn, config: &ServerConfig) -> Step {
         if has_body && head.expects_continue && conn.inbox.len() == 0 && !send_continue(&mut conn.link) {
             return Step::Refuse(Failure::Closed, None);
         }
-        conn.deadline = Instant::now() + config.body_timeout;
+        conn.deadline = time_after(Instant::now(), config.body_timeout);
         conn.phase = Phase::Body(head, Vec::new());
     }
     let Phase::Body(head, mut body) = mem::replace(&mut conn.phase, Phase::Head) else { return Step::Wait };
