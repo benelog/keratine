@@ -878,6 +878,105 @@ fn bodies_take_room_from_their_head_until_they_are_answered() {
     assert_eq!(held(&room), 0);
 }
 
+/// The HEADERS of a POST that asks with `expect` whether to send its body, of `length` bytes.
+fn asking(client: &mut Client, stream: u32, length: usize, expect: &str, end_stream: bool) -> Vec<u8> {
+    let length = length.to_string();
+    let fields = [
+        (":method", "POST"),
+        (":scheme", "http"),
+        (":authority", "x"),
+        (":path", "/up"),
+        ("content-length", length.as_str()),
+        ("expect", expect),
+    ];
+    client.headers(stream, &fields, end_stream)
+}
+
+/// The stream and the `:status` of each HEADERS that the server sent, and whether it ended the stream.
+fn statuses(server: &mut ServerConnection, client: &mut Client) -> Vec<(u32, String, bool)> {
+    let out = server.take_output();
+    let ends: Vec<bool> = frames(&out)
+        .iter()
+        .filter(|(header, _)| header.kind == frame::HEADERS)
+        .map(|(header, _)| header.flags & frame::END_STREAM != 0)
+        .collect();
+    let heads = client.heads(&out);
+    let status = |fields: &Vec<Field>| {
+        assert_eq!(fields[0].name, b":status");
+        String::from_utf8(fields[0].value.clone()).unwrap()
+    };
+    heads.iter().zip(ends).map(|((id, fields), ends)| (*id, status(fields), ends)).collect()
+}
+
+fn seen(stream: u32, status: &str, ends: bool) -> (u32, String, bool) {
+    (stream, String::from(status), ends)
+}
+
+#[test]
+fn a_client_that_waits_for_100_continue_gets_it_before_it_sends_the_body() {
+    // RFC 9110, 10.1.1, and RFC 9113, 8.1: the 100 is HEADERS that don't end the stream.
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    server.receive(&asking(&mut client, 1, 5, "100-continue", false), now).unwrap();
+    assert_eq!(statuses(&mut server, &mut client), [seen(1, "100", false)]);
+    assert!(server.take_events().is_empty());
+    // Two more at once, in any case, one answered between: each block is decoded in the order it was sent.
+    let mut bytes = asking(&mut client, 3, 2, "100-Continue", false);
+    bytes.extend_from_slice(&data(1, b"hello", true));
+    bytes.extend_from_slice(&asking(&mut client, 5, 2, "100-continue", false));
+    server.receive(&bytes, now).unwrap();
+    let asked = requests(&mut server);
+    assert_eq!((asked[0].0, asked[0].2.as_slice()), (1, b"hello".as_slice()));
+    // The caller still sees the field, as over HTTP/1.1.
+    assert!(asked[0].1.fields.iter().any(|field| field.name == b"expect"));
+    server.respond(1, 201, &[Field::new("x-id", "7")], b"made".to_vec(), now).unwrap();
+    assert_eq!(statuses(&mut server, &mut client), [seen(3, "100", false), seen(5, "100", false), seen(1, "201", false)]);
+    server.receive(&data(3, b"ok", true), now).unwrap();
+    server.respond(3, 204, &[], Vec::new(), now).unwrap();
+    assert_eq!(statuses(&mut server, &mut client), [seen(3, "204", true)]);
+}
+
+#[test]
+fn no_100_continue_goes_where_no_body_is_wanted() {
+    let config = ServerConfig { max_body_bytes: 100, ..ServerConfig::default() };
+    let (mut server, mut client, now) = start(config);
+    let room = std::sync::Arc::new(FixedRoom { held: std::sync::Mutex::new(0), limit: 50 });
+    server.set_room(room.clone());
+    // The request ends with its head, or asks for nothing that the server knows.
+    server.receive(&asking(&mut client, 1, 0, "100-continue", true), now).unwrap();
+    assert_eq!(requests(&mut server).len(), 1);
+    server.receive(&asking(&mut client, 3, 5, "a-pony", false), now).unwrap();
+    server.receive(&client.post(5, 5), now).unwrap();
+    assert!(!server.has_output());
+    // A body refused at its head, for its length or for want of room, gets the refusal alone.
+    server.receive(&asking(&mut client, 7, 101, "100-continue", false), now).unwrap();
+    assert!(matches!(server.take_events().as_slice(), [Event::TooLarge { stream: 7, .. }]));
+    server.respond(7, 413, &[], Vec::new(), now).unwrap();
+    server.receive(&asking(&mut client, 9, 60, "100-continue", false), now).unwrap();
+    assert!(matches!(server.take_events().as_slice(), [Event::Busy { stream: 9, .. }]));
+    server.respond(9, 503, &[], Vec::new(), now).unwrap();
+    assert_eq!(statuses(&mut server, &mut client), [seen(7, "413", true), seen(9, "503", true)]);
+}
+
+#[test]
+fn interim_answers_are_bounded_as_the_streams_are() {
+    // A client that asks and resets at once, over and over, without ever reading.
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    let mut asked = 0;
+    for i in 0..1000u32 {
+        let id = 2 * i + 1;
+        let mut bytes = asking(&mut client, id, 5, "100-continue", false);
+        bytes.extend_from_slice(&rst(id, ErrorCode::CANCEL));
+        asked += 1;
+        if server.receive(&bytes, now).is_err() {
+            break;
+        }
+    }
+    assert_eq!(asked, 101);
+    let out = server.take_output();
+    assert_eq!(client.heads(&out).len(), 101);
+    assert_eq!(goaway_code(&out), Some(ErrorCode::ENHANCE_YOUR_CALM.0));
+}
+
 #[test]
 fn timeouts_hold_for_each_stream_and_for_an_idle_connection() {
     let config = ServerConfig {

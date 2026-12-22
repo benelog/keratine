@@ -304,7 +304,7 @@ server.join();                            // waits for it; server.stop() ends it
 
 - Port 0 picks a free port, which `server.port()` tells; a test that needs a real socket uses it.
 - `stop` stops the server within `stop_timeout`; see [Stopping](#stopping).
-- With `http2` on, a connection that opens with HTTP/2's preface (`curl --http2-prior-knowledge`) is served over HTTP/2, and others over HTTP/1.1 as before. Handlers, filters and observers see the same `Request`: `:authority` arrives as `Host`, split `cookie` fields as one. A malformed HTTP/2 head is reset with `PROTOCOL_ERROR`; what HTTP/1.1 answers with 400, 408, 413 or 501 is answered alike.
+- With `http2` on, a connection that opens with HTTP/2's preface (`curl --http2-prior-knowledge`) is served over HTTP/2, and others over HTTP/1.1 as before. Handlers, filters and observers see the same `Request`: `:authority` arrives as `Host`, split `cookie` fields as one. A malformed HTTP/2 head is reset with `PROTOCOL_ERROR`; what HTTP/1.1 answers with 400, 408, 413 or 501 is answered alike, and a client that waits with `Expect: 100-continue` gets the interim `100` over both.
 - HTTPS comes from `keratine-tls` (`@keratine//keratine-tls:keratine_tls`), a crate beside core, with a P-256 certificate and its chain in PEM; see [HTTPS](#https).
 - A handler blocks its worker, so `workers` is also the most handlers running at once. A handler that waits on a slow service holds one for that long.
 - A 503 for `max_buffered_bytes` or `max_queued_requests` is refused before any filter or handler runs, and observers hear of it as `Refused`, as of a 413; over HTTP/1.1 the connection closes after it.

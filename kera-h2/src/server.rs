@@ -12,7 +12,9 @@
 //! WINDOW_UPDATE; the responses that wait for the connection's window take turns, a DATA frame each. A request's body
 //! is given back to the connection's window as it comes, but to a stream's own window only while the bodies that the
 //! connection holds come to no more than `max_body_bytes`, or for the oldest stream that is still sending one, so that
-//! one connection holds about what one HTTP/1.1 connection may, and the oldest body always finishes.
+//! one connection holds about what one HTTP/1.1 connection may, and the oldest body always finishes. A client that
+//! holds its body back with `expect: 100-continue` is told to send it by an interim 100, once the head is accepted and
+//! the body has its room.
 //!
 //! There is no clock here: `receive`, `respond` and `expire` take the time, and `expire` enforces the timeouts.
 
@@ -488,13 +490,8 @@ impl ServerConnection {
             self.settle_room();
             return Ok(());
         }
-        let mut all = Vec::with_capacity(fields.len() + 1);
-        all.push(Field::new(":status", &status.to_string()));
-        all.extend_from_slice(fields);
-        let mut block = Vec::new();
-        self.encoder.encode(&all, &mut block);
         let ends = body.is_empty();
-        write::headers(&mut self.output, id, &block, ends, self.peer_max_frame_size as usize);
+        self.send_head(id, status, fields, ends);
         if ends {
             self.response_ended(at);
         } else {
@@ -589,6 +586,17 @@ impl ServerConnection {
         {
             self.go_away(ErrorCode::NO_ERROR);
         }
+    }
+
+    /// Writes a response's head, or an interim one: HEADERS with `:status` and `fields`. HPACK's table is the
+    /// connection's, so each block goes to the output as it is encoded.
+    fn send_head(&mut self, id: u32, status: u16, fields: &[Field], ends: bool) {
+        let mut all = Vec::with_capacity(fields.len() + 1);
+        all.push(Field::new(":status", &status.to_string()));
+        all.extend_from_slice(fields);
+        let mut block = Vec::new();
+        self.encoder.encode(&all, &mut block);
+        write::headers(&mut self.output, id, &block, ends, self.peer_max_frame_size as usize);
     }
 
     // ---- Errors and limits
@@ -961,6 +969,7 @@ impl ServerConnection {
             return Ok(());
         }
         let content_length = head.content_length;
+        let is_awaited = expects_continue(&head.fields);
         self.streams.push(Stream {
             id,
             state: rules::opened(block.end_stream),
@@ -990,6 +999,10 @@ impl ServerConnection {
         } else if !self.take_room(at, content_length.unwrap_or(0) as usize) {
             // The body's room is taken whole as the head comes, so that it is refused before the client sends it.
             self.give_out_early(at, Early::Busy);
+        } else if is_awaited {
+            // The client holds the body back until it hears that it is wanted (RFC 9110, 10.1.1). There is one such
+            // answer for a stream at most, so `max_concurrent_streams` and `max_resets` bound them as they do streams.
+            self.send_head(id, 100, &[], false);
         }
         Ok(())
     }
@@ -1280,6 +1293,12 @@ impl ServerConnection {
             self.reset_stream(at, ErrorCode::NO_ERROR);
         }
     }
+}
+
+/// Whether the last `expect` field is `100-continue`, as the HTTP/1.1 parser of `keratine-core` reads it.
+fn expects_continue(fields: &[Field]) -> bool {
+    let last = fields.iter().rev().find(|field| field.name.as_slice() == b"expect");
+    last.is_some_and(|field| field.value.as_slice().eq_ignore_ascii_case(b"100-continue"))
 }
 
 /// The stream that a PRIORITY frame's payload depends on, without the exclusive bit.
