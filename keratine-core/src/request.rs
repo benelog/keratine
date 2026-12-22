@@ -133,7 +133,6 @@ impl Request {
         }
     }
 
-    /// Whether the client asked for JSON in its `Accept` header.
     /// Whether the request came over TLS, to the server itself: a proxy in front that ends TLS says so in a header,
     /// such as `X-Forwarded-Proto`, which the application reads if it trusts the proxy.
     pub fn is_secure(&self) -> bool {
@@ -145,6 +144,7 @@ impl Request {
         scheme_of(self.is_secure)
     }
 
+    /// Whether the client asked for JSON in its `Accept` header.
     pub fn accepts_json(&self) -> bool {
         match self.headers.get("Accept") {
             Some(accept) => accept.contains("application/json"),
