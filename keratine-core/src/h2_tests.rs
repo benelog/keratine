@@ -287,6 +287,27 @@ fn refuses_what_http1_refuses() {
     assert_eq!(seen, vec!["refused 400 GET /", "refused 413 POST /echo", "refused 501 - -"]);
 }
 
+#[test]
+fn a_host_field_comes_once() {
+    let server = h2_app(quick());
+    let mut client = H2Client::connect(server.port(), &[]);
+    let start = [(":method", "GET"), (":scheme", "http"), (":path", "/hello/a")];
+    let with = |rest: &[(&'static str, &'static str)]| [&start[..], rest].concat();
+    // Two are refused even when they are the same, as over HTTP/1.1 (#124), and so are two that differ.
+    client.headers(1, &with(&[("host", "x"), ("host", "x")]), true);
+    client.headers(3, &with(&[(":authority", "x"), ("host", "x"), ("host", "x")]), true);
+    client.headers(5, &with(&[(":authority", "x"), ("host", "x"), ("host", "y")]), true);
+    // One that says what `:authority` does is served (RFC 9113, 8.3.1), and so is one alone.
+    client.headers(7, &with(&[(":authority", "x"), ("host", "x")]), true);
+    client.headers(9, &with(&[("host", "x")]), true);
+    let (answers, goaway) = client.answers(&[1, 3, 5, 7, 9]);
+    assert_eq!(goaway, None);
+    let statuses: Vec<&str> = answers.iter().map(|answer| answer.status.as_str()).collect();
+    assert_eq!(statuses, vec!["400", "400", "400", "200", "200"]);
+    assert!(answers[3..].iter().all(|answer| answer.body == b"Hello, a at x"));
+    server.stop();
+}
+
 struct Seen {
     seen: Arc<Mutex<Vec<String>>>,
 }

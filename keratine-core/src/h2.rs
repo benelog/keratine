@@ -680,7 +680,8 @@ fn asked(head: &RequestHead) -> (Option<Method>, Option<String>) {
 /// The request that a stream's head and body make, as the HTTP/1.1 path makes one: the same `Request`, with the
 /// fields in the order they came, `:authority` as `host` when there is no `host`, and the `cookie` fields that
 /// HTTP/2 may split joined into one (8.2.3). A request that the HTTP/1.1 path would refuse is refused alike: a
-/// method that no route can name (501), a target that is no path, text that isn't UTF-8, and no host (400).
+/// method that no route can name (501), a target that is no path, text that isn't UTF-8, no host, and two `host`
+/// fields (400).
 fn request_of(head: RequestHead, body: Vec<u8>, peer: &str, is_secure: bool) -> Result<Request, (Status, Option<Method>, Option<String>)> {
     let RequestHead { method, path, authority, fields, .. } = head;
     let Some(method) = std::str::from_utf8(&method).ok().and_then(Method::parse) else {
@@ -703,7 +704,8 @@ fn request_of(head: RequestHead, body: Vec<u8>, peer: &str, is_secure: bool) -> 
             continue;
         }
         if name == "host" {
-            if host.as_ref().is_some_and(|earlier| *earlier != value) {
+            // Even one that says the same, as over HTTP/1.1 (#115, #124).
+            if host.is_some() {
                 return Err(bad(Some(target)));
             }
             host = Some(value.clone());
