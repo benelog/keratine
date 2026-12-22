@@ -88,7 +88,7 @@ fn anchors() -> Arc<TrustAnchors> {
 }
 
 /// A server on the loopback, in cleartext first and over TLS second.
-fn server(config: ServerConfig) -> Server {
+pub(crate) fn server(config: ServerConfig) -> Server {
     let mut app = App::new();
     app.get("/health", |_: &Request| Ok(Response::text("ok")));
     app.get("/scheme", |req: &Request| Ok(Response::text(format!("{} {}", req.scheme(), req.is_secure()))));
@@ -97,7 +97,7 @@ fn server(config: ServerConfig) -> Server {
     app.serve(vec![Listen::plain("127.0.0.1:0"), Listen::tls("127.0.0.1:0", tls())]).unwrap()
 }
 
-fn tls_port(server: &Server) -> u16 {
+pub(crate) fn tls_port(server: &Server) -> u16 {
     server.addresses()[1].port()
 }
 

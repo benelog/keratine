@@ -21,7 +21,15 @@ How it fits the server ("The server" in `decisions/server.md`):
 
 - **The handshake runs on a parked connection.**
   A connection accepted by a TLS listener gets its layer from `Secure::open` and is parked like any other; the worker that gets its event reads what came, feeds it to the layer, and sends what the layer answers, such as the server's flight.
-  The flight is a few kilobytes into a new socket's empty buffer, so it goes at once; one that doesn't is finished in blocking mode, each write within `write_timeout`.
+  The flight is a few kilobytes into a new socket's empty buffer, so it goes at once; one that doesn't waits with the connection, as the next point says (#123).
+- **What TLS says of its own waits with the connection too, and nothing is read until it has gone (#123).**
+  A handshake's flight and the answers to KeyUpdate are sent by the worker that read what they answer; what the socket doesn't take is kept in `Link::owed`, the connection is parked with its event armed for writing alone, and the next bytes are read once it is empty.
+  Until #123 the rest was finished in blocking mode, each write within `write_timeout`, which was meant for the flight; but a client may ask for KeyUpdate as often as it likes (RFC 8446, 4.6.3), and one that asked 136,000 times and read none of the answers filled its socket's buffers and then held a worker.
+  Four such clients held all four workers of `example-todo` over HTTP/1.1, and `/health` in cleartext went 26 seconds unanswered, until their connections' time was up; now it is answered within 15 ms.
+  Over HTTP/2 no worker was held, before or after: there the layer's bytes join the frames that wait in `unsent`, which has never blocked, and reading stops past 256 KiB of them.
+  What a connection holds this way is a turn's answers, about as many bytes as the turn read, 64 KiB at most.
+  The wait has no timeout of its own: the connection keeps the deadline that it has, `head_timeout` in a handshake or a head and `body_timeout` in a body, so a client can't lengthen it by asking.
+  One answer in place of several, which RFC 8446 allows, was left out: it would save bytes that are bounded already, and would have `kera-tls` know what its caller has sent.
 - **The handshake counts against `head_timeout`.**
   A client that stalls in it is closed when that runs out, without a word, as an idle connection is, and holds no worker meanwhile; the first request gets `head_timeout` again from the handshake's end.
   A deadline of its own was weighed and left out: a handshake is one round trip, and one more setting would bound nothing that `head_timeout` doesn't.
@@ -55,4 +63,6 @@ Left out, as the issue asked: reloading a certificate without a restart, several
 
 Tests: `keratine-tls/src/tests.rs` serves the same app in cleartext and over TLS on the loopback with a certificate made by OpenSSL, and checks `keratine-client` over HTTP/1.1 and over HTTP/2 chosen by ALPN with four requests at once on one connection, bodies of 300,000 bytes both ways, `kera-tls`'s client offering no protocol, `http/1.1` alone, and both against `Tls::http2(false)`, close_notify after `Connection: close` and after the client's own, four clients that stall in the handshake against two workers while another is served, cleartext sent to the TLS port, clients that close halfway through a ClientHello and through a request, and a wrong chain, key or path.
 A missing close_notify, planted in `Link::close`, failed four of them.
+`keratine-tls/src/tests_key_update.rs` has a client of its own that sends KeyUpdate requests until the server stops reading, since `kera-tls`'s client sends none: with two such clients against two workers another is answered within a second over either protocol, and one of the two that then reads finds an answer to each of its requests, in order, and is served; over HTTP/1.1 it failed before #123.
+`keratine-core`'s `a_handshake_ends_when_its_flight_waits_for_the_client_and_holds_no_worker` puts a layer whose flight is 16 MiB on a server with one worker, which answers another client meanwhile, ends the handshake once the flight is read, and closes one that is never read at `head_timeout`; it failed before too.
 `example-todo`'s `serves_the_api_over_https_to_keratine_client` creates and lists todos over HTTPS through `keratine-client`, and every cleartext test of `keratine-core` passes unchanged.

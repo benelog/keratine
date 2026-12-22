@@ -6,7 +6,10 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 rattle_library(
     name = "keratine_tls",
     test_deps = [
+        "//kera-aead:kera_aead",
+        "//kera-ecc:kera_ecc",
         "//kera-otlp:kera_otlp",
+        "//kera-sha:kera_sha",
         "//keratine-client:keratine_client",
         "//keratine-otel:keratine_otel",
     ],

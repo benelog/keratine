@@ -1333,7 +1333,6 @@ fn accept_some(shared: &Shared, config: &ServerConfig, listening: &Listening, ne
                     continue;
                 }
                 let _ = stream.set_nodelay(true);
-                let _ = stream.set_write_timeout(Some(config.write_timeout));
                 let secure = match &listening.secure {
                     Some(secure) => match secure.open() {
                         Ok(layer) => Some(layer),
@@ -1410,7 +1409,7 @@ fn park_or_refuse(shared: &Shared, mut waiting: Waiting) -> Option<Waiting> {
     }
     let (fd, interest, is_watched) = match &waiting {
         Waiting::Http1(conn) => {
-            let interest = if matches!(conn.phase, Phase::Answer(..)) { Interest::OnceWriting } else { Interest::Once };
+            let interest = if matches!(conn.phase, Phase::Answer(..)) || conn.link.owes() { Interest::OnceWriting } else { Interest::Once };
             (conn.link.stream.as_raw_fd(), interest, conn.is_watched)
         }
         Waiting::Http2(conn) => match conn.interest() {
@@ -1758,6 +1757,15 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
         }
         return;
     }
+    // What the layer said and the socket didn't take goes first, and nothing is read until it has gone, so that a client
+    // that asks for answers and reads none has a turn's worth of them waiting at most (#123).
+    if conn.link.owes() {
+        match conn.link.send_owed() {
+            Ok(true) => {}
+            Ok(false) => return park(shared, conn),
+            Err(_) => return,
+        }
+    }
     let mut chunk = [0u8; 8192];
     let mut has_ended = false;
     let mut reads = 0;
@@ -1792,10 +1800,13 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
         }
         reads += 1;
     }
-    // What the layer answers, such as the server's flight of a handshake, which a new socket takes at once.
-    let answer = conn.link.pending();
-    if !answer.is_empty() && conn.link.send_raw(&answer, true).is_err() {
-        return;
+    // What the layer answers, such as the server's flight of a handshake, or a KeyUpdate. What the socket doesn't take
+    // waits with the connection, under the deadline that it has, and what was read waits in the inbox behind it; a peer
+    // that has gone is seen again by the read after.
+    match conn.link.send_owed() {
+        Ok(true) => {}
+        Ok(false) => return park(shared, conn),
+        Err(_) => return,
     }
     if conn.link.has_peer_closed() {
         has_ended = true;

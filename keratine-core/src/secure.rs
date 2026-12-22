@@ -7,6 +7,7 @@
 //! like one that waits for its request, and holds no thread.
 
 use std::io::{self, Read, Write};
+use std::mem;
 use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
 
@@ -51,6 +52,10 @@ pub(crate) struct Link {
     /// holding it (`h2.rs`); a socket can be read and written by two threads at once.
     pub(crate) stream: Arc<TcpStream>,
     secure: Option<Box<dyn SecureConnection>>,
+    /// What the layer had to say of its own, such as a handshake's flight or TLS's answer to a KeyUpdate, that the
+    /// socket hasn't taken yet: nothing else goes before it, and an HTTP/1.1 connection isn't read until it has gone
+    /// (#123). HTTP/2 puts it among the bytes that wait (`h2.rs`), and leaves this empty.
+    owed: Vec<u8>,
 }
 
 /// A response on its way to the client, which may take it over many turns of the workers (#101).
@@ -91,7 +96,7 @@ pub(crate) enum Arrived {
 
 impl Link {
     pub(crate) fn new(stream: TcpStream, secure: Option<Box<dyn SecureConnection>>) -> Link {
-        Link { stream: Arc::new(stream), secure }
+        Link { stream: Arc::new(stream), secure, owed: Vec::new() }
     }
 
     pub(crate) fn is_secure(&self) -> bool {
@@ -127,7 +132,7 @@ impl Link {
     }
 
     /// Hands bytes that came from the peer to `take`, through the layer if there is one, which may then have bytes to
-    /// send, such as a handshake's flight, for `pending`. `false` if the layer failed, with its alert in `pending`.
+    /// send, such as a handshake's flight, for `send_owed`. `false` if the layer failed, with its alert among them.
     pub(crate) fn open<F: FnMut(&[u8])>(&mut self, came: &[u8], mut take: F) -> bool {
         let Some(secure) = self.secure.as_mut() else {
             take(came);
@@ -146,12 +151,35 @@ impl Link {
         }
     }
 
-    /// What the layer has to send of its own, such as a handshake's flight or an alert.
-    pub(crate) fn pending(&mut self) -> Vec<u8> {
-        match self.secure.as_mut() {
-            Some(secure) => secure.take_output(),
-            None => Vec::new(),
+    /// Whether bytes of the layer's own wait for the socket.
+    pub(crate) fn owes(&self) -> bool {
+        !self.owed.is_empty()
+    }
+
+    /// Sends what the socket takes now of what the layer has to say of its own, without waiting, and gives whether all
+    /// of it has gone.
+    pub(crate) fn send_owed(&mut self) -> io::Result<bool> {
+        let Some(secure) = self.secure.as_mut() else { return Ok(true) };
+        let more = secure.take_output();
+        if self.owed.is_empty() {
+            self.owed = more;
+        } else {
+            self.owed.extend_from_slice(&more);
         }
+        let mut sent = 0;
+        while let Some(rest) = self.owed.get(sent..).filter(|rest| !rest.is_empty()) {
+            match write_once(&self.stream, rest)? {
+                Some(taken) => sent += taken,
+                None => break,
+            }
+        }
+        if sent >= self.owed.len() {
+            // With its memory, since most connections never owe anything again.
+            self.owed = Vec::new();
+            return Ok(true);
+        }
+        self.owed.drain(..sent);
+        Ok(false)
     }
 
     /// Whether the peer has said that it is done.
@@ -175,11 +203,14 @@ impl Link {
     /// Sends `bytes` of the application, which the socket has to take at once: it doesn't block, and what doesn't fit is
     /// an error.
     pub(crate) fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let Some(secure) = self.secure.as_mut() else { return send_raw(&self.stream, bytes, false) };
+        if !self.send_owed()? {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let Some(secure) = self.secure.as_mut() else { return send_raw(&self.stream, bytes) };
         for piece in bytes.chunks(PIECE) {
             secure.write(piece)?;
             let output = secure.take_output();
-            send_raw(&self.stream, &output, false)?;
+            send_raw(&self.stream, &output)?;
         }
         Ok(())
     }
@@ -226,11 +257,6 @@ impl Link {
         }
     }
 
-    /// Sends bytes that are already on the wire's terms, such as what `pending` gave.
-    pub(crate) fn send_raw(&mut self, bytes: &[u8], may_wait: bool) -> io::Result<()> {
-        send_raw(&self.stream, bytes, may_wait)
-    }
-
     /// Puts the layer's end into what waits to be sent, once the handshake is done, and gives what waits.
     pub(crate) fn closing_bytes(&mut self) -> Vec<u8> {
         match self.secure.as_mut() {
@@ -249,11 +275,13 @@ impl Link {
         let _ = self.stream.shutdown(Shutdown::Both);
     }
 
-    /// Closes the connection: the layer's end goes first if the socket takes it at once, then both sides are shut.
+    /// Closes the connection: the layer's end goes first, behind what it still owes, if the socket takes it at once,
+    /// then both sides are shut.
     pub(crate) fn close(&mut self) {
-        let last = self.closing_bytes();
+        let mut last = mem::take(&mut self.owed);
+        last.extend_from_slice(&self.closing_bytes());
         if !last.is_empty() {
-            let _ = send_raw(&self.stream, &last, false);
+            let _ = send_raw(&self.stream, &last);
         }
         let _ = self.stream.shutdown(Shutdown::Both);
     }
@@ -273,33 +301,14 @@ fn write_once(stream: &TcpStream, bytes: &[u8]) -> io::Result<Option<usize>> {
     }
 }
 
-/// Writes bytes to a socket that doesn't block. What doesn't go at once is finished in blocking mode, within
-/// `write_timeout`, if `may_wait`; otherwise it is an error.
-pub(crate) fn send_raw(stream: &TcpStream, bytes: &[u8], may_wait: bool) -> io::Result<()> {
-    let mut writer = stream;
+/// Writes bytes to a socket that doesn't block, which has to take them at once: what doesn't fit is an error.
+fn send_raw(stream: &TcpStream, bytes: &[u8]) -> io::Result<()> {
     let mut sent = 0;
-    let mut is_blocking = false;
-    let result = loop {
-        let Some(rest) = bytes.get(sent..) else { break Ok(()) };
-        if rest.is_empty() {
-            break Ok(());
+    while let Some(rest) = bytes.get(sent..).filter(|rest| !rest.is_empty()) {
+        match write_once(stream, rest)? {
+            Some(taken) => sent += taken,
+            None => return Err(io::ErrorKind::WouldBlock.into()),
         }
-        match writer.write(rest) {
-            Ok(0) => break Err(io::Error::new(io::ErrorKind::WriteZero, "the client took no bytes")),
-            Ok(count) => sent += count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock && may_wait && !is_blocking => {
-                if let Err(error) = stream.set_nonblocking(false) {
-                    break Err(error);
-                }
-                is_blocking = true;
-            }
-            // In blocking mode, this is `write_timeout` running out.
-            Err(error) => break Err(error),
-        }
-    };
-    if is_blocking {
-        stream.set_nonblocking(true)?;
     }
-    result
+    Ok(())
 }

@@ -1100,6 +1100,108 @@ fn a_response_is_cut_once_its_client_takes_nothing_and_not_while_it_reads() {
     server.stop();
 }
 
+/// What `LongFlight` says to a client's first byte: more than the socket's buffers on both sides hold.
+const FLIGHT: usize = 16 * 1024 * 1024;
+
+/// A secure layer that protects nothing: its handshake is a byte from the client, `FLIGHT` bytes from the server, and
+/// another byte from the client.
+struct LongFlight;
+
+struct LongFlightConnection {
+    steps: usize,
+    output: Vec<u8>,
+    came: Vec<u8>,
+}
+
+impl Secure for LongFlight {
+    fn start(&mut self, _: &[&[u8]]) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn open(&self) -> std::io::Result<Box<dyn SecureConnection>> {
+        Ok(Box::new(LongFlightConnection { steps: 0, output: Vec::new(), came: Vec::new() }))
+    }
+}
+
+impl SecureConnection for LongFlightConnection {
+    fn received(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        for &byte in bytes {
+            match self.steps {
+                0 => self.output.extend((0..FLIGHT).map(|i| (i % 251) as u8)),
+                1 => {}
+                _ => self.came.push(byte),
+            }
+            self.steps = (self.steps + 1).min(2);
+        }
+        Ok(())
+    }
+
+    fn is_handshaking(&self) -> bool {
+        self.steps < 2
+    }
+
+    fn read(&mut self, buffer: &mut [u8]) -> usize {
+        let count = buffer.len().min(self.came.len());
+        for (to, from) in buffer.iter_mut().zip(self.came.drain(..count)) {
+            *to = from;
+        }
+        count
+    }
+
+    fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.output.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn take_output(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.output)
+    }
+
+    fn close(&mut self) {}
+
+    fn has_peer_closed(&self) -> bool {
+        false
+    }
+
+    fn protocol(&self) -> Option<&[u8]> {
+        None
+    }
+}
+
+#[test]
+fn a_handshake_ends_when_its_flight_waits_for_the_client_and_holds_no_worker() {
+    let mut app = hello_app();
+    app.config(ServerConfig { workers: 1, head_timeout: Duration::from_secs(5), ..ServerConfig::default() });
+    let server = app.serve(vec![Listen::plain("127.0.0.1:0"), Listen::tls("127.0.0.1:0", LongFlight)]).unwrap();
+    let mut shaking = TcpStream::connect(("127.0.0.1", server.addresses()[1].port())).unwrap();
+    shaking.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    shaking.write_all(b"a").unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    // The one worker answers another client while the flight waits (#123).
+    let started = Instant::now();
+    let other = exchange(server.port(), "GET /hello/b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    assert!(other.ends_with("Hello, b") && started.elapsed() < Duration::from_secs(1), "{} after {:?}", other, started.elapsed());
+    // Once the client reads, the whole flight comes, the handshake ends, and a request is served.
+    let mut flight = vec![0u8; FLIGHT];
+    shaking.read_exact(&mut flight).unwrap();
+    assert!(flight.iter().enumerate().all(|(i, &byte)| byte == (i % 251) as u8));
+    shaking.write_all(b"bGET /hello/a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    let mut answer = Vec::new();
+    shaking.read_to_end(&mut answer).unwrap();
+    assert!(answer.starts_with(b"HTTP/1.1 200 OK\r\n") && answer.ends_with(b"Hello, a"));
+
+    // One that never reads is closed at `head_timeout`, as one that stalls elsewhere in its handshake is.
+    let mut stalled = TcpStream::connect(("127.0.0.1", server.addresses()[1].port())).unwrap();
+    stalled.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let started = Instant::now();
+    stalled.write_all(b"a").unwrap();
+    std::thread::sleep(Duration::from_millis(5600));
+    let mut rest = Vec::new();
+    let _ = stalled.read_to_end(&mut rest);
+    assert!(rest.len() < FLIGHT && started.elapsed() < Duration::from_secs(7), "{} after {:?}", rest.len(), started.elapsed());
+    server.stop();
+}
+
 #[test]
 fn stop_lets_a_parked_response_finish() {
     let server = large_app(ServerConfig { workers: 2, stop_timeout: Duration::from_secs(5), ..ServerConfig::default() });
