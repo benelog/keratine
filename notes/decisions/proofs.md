@@ -30,6 +30,8 @@ What each contract says, in the words of `specs/`:
   Every `Content-Length` field gives the same decimal length, and that is the length that `parse_head` returns (`OneLength`); there is no length unless there is such a field.
   No accepted head has both `Content-Length` and `Transfer-Encoding` (`lengths_and_codings`), a chunked one has no length, and an HTTP/1.1 one has a `Host`.
   No accepted head, of either version, has two fields called `Host` (`repeated`), whatever they say, as RFC 9112, 3.2, asks (#115): a handler reads the first, where a proxy in front may have read the last.
+- **An HTTP/1.0 request asks for no `100 Continue`.**
+  `parse_head` never says of an HTTP/1.0 head that its client waits for one, whatever its `Expect` says (`no_interim`), since RFC 9110, 10.1.1, has the field ignored there, and its client, which knows no 1xx, may take a 100 for the answer (#135).
 - **An absolute form gives the path that follows its authority.**
   What `origin_form` gives of a target is the target itself, or the target is `http://` or `https://` in any case, an authority with no `/`, `?` or `#`, and then what `rooted` turns into the path given: a path as it is, a query with `/` put before it, or nothing, which is `/` (`AbsoluteForm`).
   So `http://a?x=/ping` is `/?x=/ping` and not `/ping`, as RFC 3986, 3.2, ends an authority (#116).
@@ -46,7 +48,7 @@ What these claims assume:
 - They are about the bytes that the functions are given.
   That `server.rs` passes them what the socket delivered, in order, and serves the request that `parse_head` returned, is plain dialect code that a reader checks; Rattle proves it memory safe, not that it does this.
 - `parse_head` doesn't claim that it accepts every valid head, only what an accepted one is like; tests check that it accepts the usual ones.
-  Nor does it claim anything of `Connection` or `Expect`, which only decide whether to keep the connection open or to send `100 Continue`.
+  Nor does it claim anything of `Connection`, or of `Expect` in HTTP/1.1, which only decide whether to keep the connection open or to send `100 Continue`.
 - The strings turn into Rust `String`s in `server.rs`, which refuses a name, a value or a target that isn't UTF-8.
 - Rattle's own trust base applies: its prover, AnTT, the backend and the library's contracts, as `rattle/docs/THREAT_MODEL.md` describes.
 

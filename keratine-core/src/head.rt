@@ -3,7 +3,8 @@
 //! The parser refuses what two HTTP implementations could read two ways, since that is how requests are smuggled past
 //! a proxy, and `parse_head`'s contract states what an accepted head can't have: a folded line, a header name that
 //! isn't a token, a value with a CR, an LF or a NUL, `Content-Length` with `Transfer-Encoding`, two different lengths,
-//! a target that isn't a path, two `Host` fields, or, in HTTP/1.1, none.
+//! a target that isn't a path, two `Host` fields, or, in HTTP/1.1, none. Nor does it ask for a `100 Continue` that an
+//! HTTP/1.0 client wouldn't know.
 //!
 //! The functions that read header fields are public, since `keratine-client` parses a response's fields with them and
 //! takes their contracts with it.
@@ -32,6 +33,7 @@ pub struct Head {
     pub content_length: Option<usize>,
     pub is_chunked: bool,
     pub keep_alive: bool,
+    /// Whether the client waits for `100 Continue`, which HTTP/1.0 doesn't have.
     pub expects_continue: bool,
 }
 
@@ -70,6 +72,7 @@ pub fn parse_head(raw: &[u8]) -> Result<Head, Refusal>
     ensures chunked { (head : _) → result ≡ Ok head → head.is_chunked ≡ true → head.content_length ≡ None }
     ensures host { (head : _) → result ≡ Ok head → head.is_http10 ≡ false → spec.any_named head.fields spec.host ≡ true }
     ensures one_host { (head : _) → result ≡ Ok head → spec.repeated head.fields spec.host ≡ false }
+    ensures no_interim { (head : _) → result ≡ Ok head → head.is_http10 ≡ true → head.expects_continue ≡ false }
 {
     if !is_unfolded(raw) {
         return Err(Refusal::BadRequest);
@@ -93,7 +96,8 @@ pub fn parse_head(raw: &[u8]) -> Result<Head, Refusal>
         Some(false) => return Err(Refusal::NotImplemented),
     };
     let keep_alive = if is_http10 { lists_token(&fields, CONNECTION, b"keep-alive") } else { !lists_token(&fields, CONNECTION, b"close") };
-    let expects_continue = expects_continue(&fields);
+    // RFC 9110, 10.1.1: the field is ignored in an HTTP/1.0 request, whose client may take a 100 for the answer.
+    let expects_continue = !is_http10 && expects_continue(&fields);
     Ok(Head { method, target, is_http10, fields, content_length, is_chunked, keep_alive, expects_continue })
 }
 

@@ -398,6 +398,27 @@ fn a_refused_head_gets_no_body() {
 }
 
 #[test]
+fn an_http10_request_gets_no_interim_answer() {
+    let app = hello_app();
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    // RFC 9110, 10.1.1 and 15.2: an HTTP/1.0 client knows no 1xx, so its `Expect` is ignored (#135).
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+    stream.write_all(b"POST /todos HTTP/1.0\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 13\r\n\r\n").unwrap();
+    stream.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+    let mut early = [0u8; 64];
+    let before = stream.read(&mut early);
+    assert!(before.is_err(), "{:?} bytes came before the body: {}", before, String::from_utf8_lossy(&early));
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.write_all(b"{\"title\":\"c\"}").unwrap();
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).unwrap();
+    let answer = String::from_utf8_lossy(&out).to_string();
+    assert!(answer.starts_with("HTTP/1.1 201 Created\r\n") && answer.ends_with("{\"title\":\"c\"}"), "{}", answer);
+    assert!(!answer.contains("100 Continue"), "{}", answer);
+    server.stop();
+}
+
+#[test]
 fn a_header_value_cannot_add_a_header() {
     let lines = vec![b"HTTP/1.1 200 OK".to_vec(), b"X-A: a\r\nX-Injected: 1".to_vec(), b"X-B: b\x00".to_vec(), Vec::new(), b"X-C: c".to_vec()];
     let head = crate::wire::head_bytes(&lines);
