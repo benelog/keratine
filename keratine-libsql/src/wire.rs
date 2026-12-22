@@ -45,6 +45,12 @@ pub fn close() -> Json {
     Json::object().with("type", "close")
 }
 
+/// One `get_autocommit` request, which Hrana has from version 3 on: whether the stream has no transaction open, as
+/// SQLite's `sqlite3_get_autocommit` says.
+pub fn get_autocommit() -> Json {
+    Json::object().with("type", "get_autocommit")
+}
+
 /// The body of a pipeline request. Without a baton it opens a stream; with one it goes on in that stream.
 pub fn pipeline(baton: Option<&str>, requests: Vec<Json>) -> Json {
     let baton = match baton {
@@ -166,6 +172,14 @@ pub fn kind_of(code: &str, message: &str) -> ErrorKind {
 /// The code of the error in a result, or `""`.
 pub fn error_code(result: &Json) -> &str {
     result.get("error").and_then(|error| error.get("code")).and_then(|code| code.as_str()).unwrap_or("")
+}
+
+/// The result of a `get_autocommit` request: true if no transaction is open.
+pub fn is_autocommit(result: &Json) -> Result<bool, DbError> {
+    match response_of(result)?.get("is_autocommit") {
+        Some(Json::Bool(is_autocommit)) => Ok(*is_autocommit),
+        _ => Err(malformed("a get_autocommit response has no is_autocommit")),
+    }
 }
 
 /// The result of an `execute` request.

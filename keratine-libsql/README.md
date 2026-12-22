@@ -1,8 +1,10 @@
 # keratine-libsql
 
-A `keratine_db` driver for libSQL servers, Turso's and `sqld`, that speaks Hrana over HTTP (`POST /v2/pipeline`, in JSON) through `keratine-client`, written in Rattle with no C.
+A `keratine_db` driver for libSQL servers, Turso's and `sqld`, that speaks Hrana over HTTP (`POST /v3/pipeline`, in JSON) through `keratine-client`, written in Rattle with no C.
 `src/lib.rs` says what it supports, and "libSQL over HTTP" in `notes/decisions/drivers.md` says why.
 It came from til, which wrote it as `til_libsql` to move from Go to Keratine and has served its production database with it since 20 December 2026.
+
+It needs a server that speaks Hrana 3, as `sqld` 0.24.33 does; one that has no `/v3/pipeline` answers 404, and the first statement fails with a `Connection` error that says so.
 
 ## Checking it against a live server
 
@@ -10,6 +12,7 @@ It came from til, which wrote it as `til_libsql` to move from Go to Keratine and
 It inserts behind comments, and has upserts that update return the updated row's id after an insert into another table.
 It inserts into a `WITHOUT ROWID` table, on its own and in a transaction after an insert into another table, and gets the new row's key, or an error with no row written where the key is no integer; and into an FTS5 table, which has a rowid.
 Then it checks transactions: a commit, a rollback, a nested one that fails, undone to its savepoint with the outer one committed, a script inside one, one that fails before its own `COMMIT` and leaves nothing, and a read-only one refused before it starts.
+In three more, an `INSERT OR ROLLBACK` fails, on its own, in `execute_many` and inside a savepoint, and the closure swallows its error and goes on: the next statement is refused, `transaction` returns an error, and none of the rows is there.
 One rests for 12 seconds, past the server's limit for a stream (`STREAM_EXPIRED`), and its next statements and its commit fail with `Connection`, with none of its rows kept.
 It sets two connections against each other: one holds the write lock in a transaction while the other's statement waits, the server ends the first after about five seconds and runs the second, and the first gets `ErrorKind::Concurrency`, loses its changes, and passes when it runs again.
 Then it times `execute_many` of 2,500 rows on its own and in a transaction, and 200 statements one at a time, and checks that a batch that fails part way keeps the rows before the error, and none in a transaction, `query_each`, and a callback that stops early.
@@ -25,6 +28,7 @@ It passed against `sqld` 0.24.33 (ebdb7b6d, 2026-12-16), from `ghcr.io/tursodata
 It passed again against the same `sqld` 0.24.33 on 21 December 2026, over plain HTTP with no token, after the driver came to copy its text with `String::from` in place of `to_string()` (#83).
 It passed on 22 December 2026 against the same `sqld` 0.24.33, over plain HTTP with no token, with the comments of #109 and the upserts of #110, which returned 0 before.
 It passed again that day against the same server with the `WITHOUT ROWID` tables of #120, for which `insert` returned 0 before, and another table's id in a transaction.
+It passed once more that day against the same server over `/v3/pipeline`, with the `INSERT OR ROLLBACK`s of #125, after which the driver ran the closure's next statement before.
 `execute_many` took 2,500 rows in 3.4 to 4.6 s on its own, since each step commits by itself, and in 76 to 88 ms in a transaction; 200 statements one at a time took 0.85 to 1.0 s.
 The example served its API on the same server that day: a todo added, changed, listed by `done`, deleted, and the page rendered.
 
@@ -33,12 +37,10 @@ What has not been checked here against a live server: Turso over `libsql://` or 
 ## Left out
 
 - **`query_each` as a stream or a cursor.**
-  It reads the whole result, as `/v2/pipeline` sends it, up to the client's 16 MiB for a body; Hrana 3's `/v3/cursor` would let `Fetch::Cursor` mean something.
+  It reads the whole result, as `/v3/pipeline` sends it, up to the client's 16 MiB for a body; `/v3/cursor` would let `Fetch::Cursor` mean something.
 - **Read-only transactions.**
   `sqld` takes `BEGIN TRANSACTION READONLY` and still runs the changes inside it, and refuses `PRAGMA query_only`, so `begin` refuses them with a `Usage` error rather than run one that isn't.
 - **WebSocket.**
   `wss://` and `ws://` URLs are read as `https://` and `http://`.
-- **A transaction that SQLite rolls back by itself**, as `INSERT OR ROLLBACK` does, is not noticed, so the statements after it run outside a transaction, where `keratine-sqlite` refuses them (#108); Hrana 3's `get_autocommit` would let the driver ask.
-  The one that the server ends, `TRANSACTION_TIMEOUT`, is noticed, and what follows is refused.
 - **Contracts.**
   The crate is proved memory safe with no contracts; the reader of the server's JSON (`src/wire.rs`) is where one would go.

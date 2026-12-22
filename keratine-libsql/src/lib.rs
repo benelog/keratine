@@ -1,6 +1,6 @@
 //! A `keratine_db` driver for libSQL servers, such as Turso's and `sqld`, that speaks Hrana over HTTP.
 //!
-//! Each call is a `POST /v2/pipeline` in JSON, sent by `keratine_client` and read by `kera_json`, so the driver is
+//! Each call is a `POST /v3/pipeline` in JSON, sent by `keratine_client` and read by `kera_json`, so the driver is
 //! plain Rattle with no C, and a program that links it has no foreign code. libSQL is SQLite's dialect, so the SQL is
 //! what `keratine_sqlite` takes, and `Connect::target` names the system `sqlite`, which is what an application branches
 //! on for a table's definition. What it supports:
@@ -15,6 +15,9 @@
 //!   fails with `Concurrency`; a stream that the server dropped, as it does one that rests for about ten seconds, or
 //!   that an exchange lost, fails it with `Connection`. Either way every later statement of the transaction fails the
 //!   same way without being sent, since a new stream would run it outside the transaction, and so does `commit`.
+//!   SQLite can roll a transaction back by itself, as a failed `INSERT OR ROLLBACK` does, so each request in one asks
+//!   `get_autocommit` behind its statement, in the same exchange, and what follows such a rollback is refused too.
+//!   That question is Hrana 3's, so a server that speaks only Hrana 2 is an error at the first statement.
 //! - **Statements:** `execute` and `query` are Hrana's `execute`, which the server refuses for more than one statement
 //!   (`SQL_MANY_STATEMENTS`) and for parameters that don't match the statement's (`ARGS_INVALID`), and
 //!   `execute_batch` is its `sequence`, a script with no parameters.
@@ -31,7 +34,7 @@
 //!   run it. The client keeps an idle connection for 3 seconds only, since Turso closes one that has rested for 4 to 5.
 //!
 //! Left out: read-only transactions, which the server takes but does not enforce, so `begin` refuses them with a
-//! `Usage` error; `query_each` as a stream or a cursor (it reads the whole result, as `/v2/pipeline` sends it, up to
+//! `Usage` error; `query_each` as a stream or a cursor (it reads the whole result, as `/v3/pipeline` sends it, up to
 //! the client's 16 MiB for a body); and WebSocket, whose URLs are read as their HTTP forms.
 
 #![targets("x86_64-linux")]

@@ -214,6 +214,50 @@ fn transactions(db: &Database) -> Result<(), DbError> {
     Ok(())
 }
 
+/// `INSERT OR ROLLBACK` that fails rolls the whole transaction back, so what a closure that swallows its error runs next
+/// is refused, and nothing of the transaction is there.
+fn transactions_rolled_back(db: &Database) -> Result<(), DbError> {
+    let insert = "INSERT INTO keratine_check (name) VALUES (?)";
+    let or_rollback = "INSERT OR ROLLBACK INTO keratine_check (name) VALUES (?)";
+    let before = count(db)?;
+    let mut failed = None;
+    let mut next = None;
+    let outcome: Result<(), DbError> = db.transaction(|tx| {
+        tx.execute(insert, params!["before the rollback"])?;
+        failed = Some(tx.execute(or_rollback, params!["outer"]));
+        next = Some(tx.execute(insert, params!["after the rollback"]));
+        Ok(())
+    });
+    let unique = failed.map_or(false, |failed| kind_of(&failed) == Some(ErrorKind::UniqueViolation));
+    check("INSERT OR ROLLBACK that fails gives its own error", unique)?;
+    check("a statement after it is refused", next.map_or(false, |next| next.is_err()))?;
+    check("the transaction returns an error, and neither row is there", outcome.is_err() && count(db)? == before)?;
+
+    let many = [vec![Value::Text("batched".to_string())], vec![Value::Text("outer".to_string())]];
+    let outcome: Result<(), DbError> = db.transaction(|tx| {
+        let _ = tx.execute_many(or_rollback, &many);
+        let _ = tx.execute(insert, params!["after the batch"]);
+        Ok(())
+    });
+    check("and so for one in execute_many", outcome.is_err() && count(db)? == before)?;
+
+    let outcome: Result<(), DbError> = db.transaction(|tx| {
+        let _: Result<u64, DbError> = tx.transaction(|inner| inner.execute(or_rollback, params!["outer"]));
+        let _ = tx.execute(insert, params!["after the savepoint"]);
+        Ok(())
+    });
+    check("and for one inside a savepoint", outcome.is_err() && count(db)? == before)?;
+
+    // A plain INSERT that fails undoes itself alone, and the transaction goes on.
+    db.transaction(|tx| {
+        let _ = tx.execute(insert, params!["outer"]);
+        tx.execute(insert, params!["goes on"])
+    })?;
+    check("a plain INSERT that fails leaves the transaction open", count(db)? == before + 1)?;
+    db.execute("DELETE FROM keratine_check WHERE name = 'goes on'", params![])?;
+    Ok(())
+}
+
 /// A transaction that holds the write lock while another connection waits for it is ended by the server after about
 /// five seconds: the waiter's statement then runs, and the holder's next statement fails with `Concurrency`, rolled back,
 /// and passes when it runs again.
@@ -306,6 +350,7 @@ fn run(url: &str, token: &str) -> Result<(), DbError> {
     inserts(&db)?;
     inserts_without_rowid(&db)?;
     transactions(&db)?;
+    transactions_rolled_back(&db)?;
     concurrency(&db)?;
     large(&db)?;
     db.execute_batch("DROP TABLE keratine_child; DROP TABLE keratine_check")?;

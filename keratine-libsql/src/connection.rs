@@ -47,6 +47,8 @@ fn answered_nothing() -> DbError {
 enum Ended {
     /// The server ended it, since it held the write lock while another waited (`TRANSACTION_TIMEOUT`), and rolled it back.
     TimedOut,
+    /// SQLite rolled it back over an error, as for `INSERT OR ROLLBACK`, or a statement in it ended it, as COMMIT does.
+    RolledBack,
     /// Its stream is gone: an exchange failed, or a reply came with no baton.
     StreamLost,
 }
@@ -58,6 +60,9 @@ impl Ended {
                 ErrorKind::Concurrency,
                 "the libSQL server ended this transaction, since it held the write lock while another waited (TRANSACTION_TIMEOUT); run it again",
             ),
+            Ended::RolledBack => {
+                DbError::statement("the transaction had ended before this: the libSQL server rolled it back over an error, or a statement in it ended it")
+            }
             Ended::StreamLost => DbError::connection("the transaction's stream on the libSQL server is lost, and the server rolled it back"),
         }
     }
@@ -89,7 +94,7 @@ impl LibsqlConnection {
 
     pub(crate) fn request(&self, body: &str) -> Result<Request, ClientError> {
         let base = self.stream_base.as_deref().unwrap_or(&self.options.base);
-        let mut request = Request::post(&format!("{}/v2/pipeline", base))?.header("Content-Type", "application/json");
+        let mut request = Request::post(&format!("{}/v3/pipeline", base))?.header("Content-Type", "application/json");
         if let Some(token) = &self.options.token {
             request = request.header("Authorization", &format!("Bearer {}", token));
         }
@@ -109,16 +114,14 @@ impl LibsqlConnection {
         }
     }
 
-    /// Sends `requests` as one pipeline, closing the stream after them unless a transaction is open, and returns the
-    /// server's result for each. `again` says that the requests may be sent a second time.
+    /// Sends `requests` as one pipeline and returns the server's result for each. After them it closes the stream, or, if
+    /// a transaction is open, asks in the same exchange whether it still is. `again` says that the requests may be sent a second time.
     fn send(&mut self, mut requests: Vec<Json>, again: bool) -> Result<Vec<Json>, DbError> {
         if let (true, Some(ended)) = (self.in_transaction, self.ended) {
             return Err(ended.error());
         }
         let asked = requests.len();
-        if !self.in_transaction {
-            requests.push(wire::close());
-        }
+        requests.push(if self.in_transaction { wire::get_autocommit() } else { wire::close() });
         let body = wire::pipeline(self.baton.as_deref(), requests).to_compact();
         let answered = self.exchange(&body, again && self.baton.is_none()).and_then(|text| wire::reply(&text));
         let reply = match answered {
@@ -152,9 +155,28 @@ impl LibsqlConnection {
             self.lose_stream();
             return Err(DbError::connection("the libSQL server answered fewer requests than were sent"));
         }
+        let told = results.get(asked).map(wire::is_autocommit);
         results.truncate(asked);
-        if self.in_transaction && results.iter().any(|result| wire::ends_transaction(wire::error_code(result))) {
-            self.ended = Some(Ended::TimedOut);
+        if self.in_transaction {
+            if results.iter().any(|result| wire::ends_transaction(wire::error_code(result))) {
+                self.ended = Some(Ended::TimedOut);
+            } else {
+                match told {
+                    Some(Ok(false)) => {}
+                    Some(Ok(true)) => self.ended = Some(Ended::RolledBack),
+                    // Nothing says that the next statement would run in the transaction, so none does. A statement's own
+                    // error is the one to report.
+                    unknown => {
+                        self.lose_stream();
+                        if results.iter().all(|result| wire::response_of(result).is_ok()) {
+                            return Err(match unknown {
+                                Some(Err(error)) => error,
+                                _ => DbError::connection("the libSQL server didn't say whether the transaction is still open"),
+                            });
+                        }
+                    }
+                }
+            }
         }
         Ok(results)
     }
@@ -172,7 +194,8 @@ impl LibsqlConnection {
             Err(_) => return Err(DbError::connection("the libSQL server's reply is not UTF-8")),
         };
         if response.status() != 200 {
-            return Err(DbError::connection(&format!("the libSQL server answered {} {}: {}", response.status(), response.reason(), shorten(text))));
+            let hint = if response.status() == 404 { " (this driver needs a server that speaks Hrana 3, at /v3/pipeline)" } else { "" };
+            return Err(DbError::connection(&format!("the libSQL server answered {} {}: {}{}", response.status(), response.reason(), shorten(text), hint)));
         }
         Ok(String::from(text))
     }
@@ -332,5 +355,11 @@ impl Connection for LibsqlConnection {
 
     fn rollback(&mut self) -> Result<(), DbError> {
         self.end("ROLLBACK")
+    }
+
+    /// From what the server said behind the transaction's last statement. Outside `begin`, each exchange closes its
+    /// stream, and the server rolls back what a script left open with it, so nothing is ever open.
+    fn in_transaction(&mut self) -> Result<Option<bool>, DbError> {
+        Ok(Some(self.in_transaction && self.ended.is_none()))
     }
 }

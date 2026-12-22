@@ -242,18 +242,33 @@ fn connect(port: u16) -> LibsqlConnection {
 }
 
 const BEGUN: &str = "{\"baton\":\"b1\",\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":\
-    {\"cols\":[],\"rows\":[],\"affected_row_count\":0,\"last_insert_rowid\":null}}}]}";
+    {\"cols\":[],\"rows\":[],\"affected_row_count\":0,\"last_insert_rowid\":null}}},\
+    {\"type\":\"ok\",\"response\":{\"type\":\"get_autocommit\",\"is_autocommit\":false}}]}";
 const INSERTED: &str = "{\"baton\":\"b2\",\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":\
     {\"cols\":[],\"rows\":[],\"affected_row_count\":1,\"last_insert_rowid\":\"7\"}}}]}";
+/// The same inside a transaction, where the driver asks whether it is still open.
+const INSERTED_IN_IT: &str = "{\"baton\":\"b2\",\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":\
+    {\"cols\":[],\"rows\":[],\"affected_row_count\":1,\"last_insert_rowid\":\"7\"}}},\
+    {\"type\":\"ok\",\"response\":{\"type\":\"get_autocommit\",\"is_autocommit\":false}}]}";
 const COMMITTED: &str = "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":\
     {\"cols\":[],\"rows\":[],\"affected_row_count\":0,\"last_insert_rowid\":null}}},{\"type\":\"ok\",\"response\":{\"type\":\"close\"}}]}";
 const TIMED_OUT: &str = "{\"baton\":\"b2\",\"base_url\":null,\"results\":[{\"type\":\"error\",\"error\":\
-    {\"message\":\"Transaction timed out\",\"code\":\"TRANSACTION_TIMEOUT\"}}]}";
+    {\"message\":\"Transaction timed out\",\"code\":\"TRANSACTION_TIMEOUT\"}},\
+    {\"type\":\"ok\",\"response\":{\"type\":\"get_autocommit\",\"is_autocommit\":true}}]}";
+/// `INSERT OR ROLLBACK` that broke a constraint.
+const ROLLED_BACK: &str = "{\"baton\":\"b3\",\"base_url\":null,\"results\":[{\"type\":\"error\",\"error\":\
+    {\"message\":\"SQLite error: UNIQUE constraint failed: t.a\",\"code\":\"SQLITE_CONSTRAINT\"}},\
+    {\"type\":\"ok\",\"response\":{\"type\":\"get_autocommit\",\"is_autocommit\":true}}]}";
+/// A batch whose second step was such an INSERT.
+const BATCH_ROLLED_BACK: &str = "{\"baton\":\"b3\",\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"batch\",\"result\":\
+    {\"step_results\":[{\"cols\":[],\"rows\":[],\"affected_row_count\":1,\"last_insert_rowid\":\"7\"},null],\
+    \"step_errors\":[null,{\"message\":\"SQLite error: UNIQUE constraint failed: t.a\",\"code\":\"SQLITE_CONSTRAINT\"}]}}},\
+    {\"type\":\"ok\",\"response\":{\"type\":\"get_autocommit\",\"is_autocommit\":true}}]}";
 const CLOSED: &str = "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"close\"}}]}";
 
 #[test]
 fn a_transaction_keeps_its_stream_by_the_baton() {
-    let (port, server) = serve(vec![BEGUN, INSERTED, COMMITTED, INSERTED]);
+    let (port, server) = serve(vec![BEGUN, INSERTED_IN_IT, COMMITTED, INSERTED]);
     let mut connection = connect(port);
     connection.begin(&TransactionOptions::new()).unwrap();
     assert_eq!(connection.insert("INSERT INTO t (a) VALUES (?)", &[Value::Int(1)], "id").unwrap(), 7);
@@ -261,7 +276,9 @@ fn a_transaction_keeps_its_stream_by_the_baton() {
     // After the commit, a statement opens a stream of its own and closes it.
     assert_eq!(connection.execute("INSERT INTO t (a) VALUES (2)", &[]).unwrap(), 1);
     let bodies = server.join().unwrap();
-    assert_eq!(bodies[0], "{\"baton\":null,\"requests\":[{\"type\":\"execute\",\"stmt\":{\"sql\":\"BEGIN\",\"args\":[],\"want_rows\":false}}]}");
+    assert_eq!(bodies[0], "{\"baton\":null,\"requests\":[{\"type\":\"execute\",\"stmt\":{\"sql\":\"BEGIN\",\"args\":[],\"want_rows\":false}},{\"type\":\"get_autocommit\"}]}");
+    assert!(bodies[1].ends_with(",{\"type\":\"get_autocommit\"}]}"), "{}", bodies[1]);
+    assert!(!bodies[2].contains("get_autocommit") && !bodies[3].contains("get_autocommit"), "{} {}", bodies[2], bodies[3]);
     assert!(bodies[1].starts_with("{\"baton\":\"b1\",") && !bodies[1].contains("close"), "{}", bodies[1]);
     assert!(bodies[2].starts_with("{\"baton\":\"b2\",") && bodies[2].contains("COMMIT") && bodies[2].ends_with("{\"type\":\"close\"}]}"), "{}", bodies[2]);
     assert!(bodies[3].starts_with("{\"baton\":null,") && bodies[3].ends_with("{\"type\":\"close\"}]}"), "{}", bodies[3]);
@@ -282,6 +299,59 @@ fn a_transaction_that_the_server_ended_refuses_what_follows() {
     let bodies = server.join().unwrap();
     assert_eq!(bodies[2], "{\"baton\":\"b2\",\"requests\":[{\"type\":\"close\"}]}");
     assert!(bodies[3].contains("VALUES (3)"), "{}", bodies[3]);
+}
+
+#[test]
+fn a_transaction_that_or_rollback_ended_refuses_what_follows() {
+    let or_rollback = "INSERT OR ROLLBACK INTO t (a) VALUES (?)";
+    for in_a_batch in [false, true] {
+        let failed = if in_a_batch { BATCH_ROLLED_BACK } else { ROLLED_BACK };
+        let (port, server) = serve(vec![BEGUN, INSERTED_IN_IT, failed, CLOSED, INSERTED]);
+        let mut connection = connect(port);
+        connection.begin(&TransactionOptions::new()).unwrap();
+        connection.execute("INSERT INTO t (a) VALUES (1)", &[]).unwrap();
+        assert_eq!(connection.in_transaction().unwrap(), Some(true));
+        // The INSERT's own error comes back, and the driver knows from the same reply that the transaction is over.
+        let error = if in_a_batch {
+            connection.execute_many(or_rollback, &[vec![Value::Int(2)], vec![Value::Int(1)]]).unwrap_err()
+        } else {
+            connection.execute(or_rollback, &[Value::Int(1)]).unwrap_err()
+        };
+        assert!(error.is_unique_violation(), "{}", error);
+        assert_eq!(connection.in_transaction().unwrap(), Some(false));
+        // On the stream, which is in autocommit now, this would commit by itself, so it is not sent.
+        assert_eq!(connection.execute("INSERT INTO t (a) VALUES (3)", &[]).unwrap_err().kind(), ErrorKind::Statement);
+        assert_eq!(connection.commit().unwrap_err().kind(), ErrorKind::Statement);
+        assert_eq!(connection.execute("INSERT INTO t (a) VALUES (4)", &[]).unwrap(), 1);
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies[3], "{\"baton\":\"b3\",\"requests\":[{\"type\":\"close\"}]}");
+        assert!(bodies[4].contains("VALUES (4)"), "{}", bodies[4]);
+    }
+}
+
+#[test]
+fn a_reply_in_a_transaction_that_says_nothing_of_it_loses_the_transaction() {
+    let (port, server) = serve(vec![BEGUN, INSERTED]);
+    let mut connection = connect(port);
+    connection.begin(&TransactionOptions::new()).unwrap();
+    assert_eq!(connection.execute("INSERT INTO t (a) VALUES (1)", &[]).unwrap_err().kind(), ErrorKind::Connection);
+    assert_eq!(connection.commit().unwrap_err().kind(), ErrorKind::Connection);
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+fn a_server_without_hrana_3_is_told_apart() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_body(&mut stream);
+        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    });
+    let error = connect(port).query("SELECT 1", &[]).unwrap_err();
+    server.join().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Connection);
+    assert!(error.message().contains("404") && error.message().contains("Hrana 3"), "{}", error);
 }
 
 #[test]
@@ -351,7 +421,7 @@ fn a_request_carries_the_token_and_a_read_only_transaction_is_refused() {
     assert_eq!(refused.kind(), ErrorKind::Usage);
     let request = connection.request("{}").unwrap();
     assert!(request.headers().iter().any(|(name, value)| name == "Authorization" && value == "Bearer secret"));
-    assert_eq!(request.url().target, "/v2/pipeline");
+    assert_eq!(request.url().target, "/v3/pipeline");
 }
 
 #[test]

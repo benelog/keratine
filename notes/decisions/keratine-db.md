@@ -302,7 +302,7 @@ The observer is shown that `ROLLBACK`, since it is a sign of a script that ends 
   "MySQL details" in `drivers.md` has the one case where MySQL has to be asked, after an error that may have changed it.
 - **`sqlite3_txn_state` wasn't enough,** though the turn to write goes by it: it says that nothing is open after a deferred `BEGIN` that has read and written nothing yet.
 - **libSQL needs nothing.**
-  Outside `transaction` each exchange closes its stream, and the server rolls back what a script left open with it, so its driver keeps the trait's default, `None`, which says that a driver can't tell and changes nothing.
+  Outside `transaction` each exchange closes its stream, and the server rolls back what a script left open with it, so its driver says that none is open outside `transaction`.
 - **Closing the connection in place of the rollback** was rejected: it costs a login, and on `sqlite::memory:` it would take the database with it.
 - **Committing** was rejected: whoever left the transaction open got an error or forgot it, and neither asks for the first half to be kept.
 - **In a session with `autocommit=0`,** as MySQL's global setting may make it, a statement outside `transaction` opens a transaction that nobody commits, which used to linger until some later `START TRANSACTION` committed it; it is rolled back on return now, as HikariCP does, so an application on such a server has to use `transaction` for its writes.
@@ -335,7 +335,7 @@ Before each statement inside `transaction`, and before its `COMMIT`, `PooledConn
   That worked before, as statements that commit one by one, which is not what `transaction` promises; such a script goes to `execute_batch`, outside one.
 - **Checking after each statement instead,** and adding to its error, was rejected: on MySQL it would ask after errors that the closure is about to return anyway, when the answer changes nothing.
 - **A `ROLLBACK` still goes to the driver** for a transaction that has ended, since SQLite's turns `PRAGMA query_only` off; there it runs no SQL, which would be an error, and on MySQL and PostgreSQL it does nothing.
-- **libSQL isn't covered for `OR ROLLBACK`:** its driver can't tell without Hrana 3's `get_autocommit`, and says `None`; it refuses by itself what follows a transaction that the server ended.
+- **libSQL's driver answers from Hrana 3's `get_autocommit`** (#125), which it sends behind each statement of a transaction, in the same exchange ("libSQL over HTTP" in `drivers.md`); it refuses by itself, too, what follows a transaction that the server ended.
 
 ### The check of a resting connection has a limit (#100)
 

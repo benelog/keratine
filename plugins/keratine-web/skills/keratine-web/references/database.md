@@ -103,6 +103,7 @@ The driver speaks Hrana over HTTP through `keratine_client`, with no C, and its 
 
 What differs from SQLite's driver:
 
+- The server has to speak Hrana 3, at `/v3/pipeline`, as `sqld` 0.24.33 does; without it the first statement fails with `Connection`.
 - A connection holds no socket: outside a transaction each statement is one HTTP exchange, and a transaction is a stream on the server, which drops it after about ten seconds of rest, so keep a transaction short.
 - A read-only transaction is refused with a `Usage` error, since the server doesn't enforce one.
 - A transaction that holds the write lock while another statement waits is ended by the server after about five seconds; its next statement and its commit fail with `Concurrency`, and it runs again.
@@ -272,7 +273,7 @@ let todo = db.transaction(|tx| {
   })?;
   ```
 
-- **A transaction that the database ended runs nothing more.** After a deadlock on MySQL or `INSERT OR ROLLBACK` on SQLite, every later statement in the closure is an error, and so is `transaction`, even if the closure swallowed the first error. MySQL commits before DDL, so a `CREATE TABLE` inside `transaction` ends it too; run DDL outside.
+- **A transaction that the database ended runs nothing more.** After a deadlock on MySQL or `INSERT OR ROLLBACK` on SQLite and libSQL, every later statement in the closure is an error, and so is `transaction`, even if the closure swallowed the first error. MySQL commits before DDL, so a `CREATE TABLE` inside `transaction` ends it too; run DDL outside.
 - **`tx.set_rollback_only()`** rolls back even if the closure returns `Ok`, for a dry run or a test that leaves nothing behind.
 - **Who may be called where.** A function that takes `&mut Transaction` has to be called in one. A function that takes `&mut PooledConnection` runs inside one, with `tx`, or outside, with `&mut db.connection()?`.
 

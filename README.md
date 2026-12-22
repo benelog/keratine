@@ -658,7 +658,7 @@ The crypto crates' constant time, and that their secrets are wiped, are not prov
   - The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, in plain TCP and over TLS 1.3, also with `require_secure_transport=ON`, and against MariaDB 11.
   - The PostgreSQL driver passes its live check against PostgreSQL 17, with SCRAM-SHA-256, streamed and fetched results, and batches pipelined and rewritten; `keratine-postgres/README.md` lists the runs.
   - Both live checks also run nested transactions, isolation levels and read-only transactions against their servers, and `keratine-sqlite`'s tests do on SQLite.
-  - The libSQL driver passes its live check against `sqld` 0.24.33, with a transaction that the server ended and batches that stop at their first error; `keratine-libsql/README.md` lists the run and what was left out.
+  - The libSQL driver passes its live check against `sqld` 0.24.33, with a transaction that the server ended, one that `INSERT OR ROLLBACK` ended, and batches that stop at their first error; `keratine-libsql/README.md` lists the run and what was left out.
   - The example serves its API on SQLite, on MySQL, on PostgreSQL and on `sqld`, with only its URL changed.
 - **TLS 1.3, `kera-tls`:**
   - Its client replays RFC 8448's 1-RTT and HelloRetryRequest traces byte for byte.

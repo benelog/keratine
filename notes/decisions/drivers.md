@@ -291,7 +291,7 @@ libpq would have brought OpenSSL and Kerberos, global state that Rattle's FFI co
 
 ## libSQL over HTTP
 
-libSQL is SQLite as a server, which Turso hosts, and `keratine-libsql` reaches it by Hrana over HTTP: each call is a `POST /v2/pipeline` in JSON, sent by `keratine-client` and read by `kera_json`.
+libSQL is SQLite as a server, which Turso hosts, and `keratine-libsql` reaches it by Hrana over HTTP: each call is a `POST /v3/pipeline` in JSON, sent by `keratine-client` and read by `kera_json`.
 til wrote it first, as `til_libsql`, to move from Go to Keratine, and it moved here because a driver is "a crate of its own, `keratine-<database>`" (#50).
 
 - **HTTP, not WebSocket and not C.**
@@ -309,6 +309,14 @@ til wrote it first, as `til_libsql`, to move from Go to Keratine, and it moved h
   A transaction that holds the write lock while another statement waits is ended by the server after about five seconds, and the waiter runs; the holder's next statement gets `TRANSACTION_TIMEOUT`, and the stream is then in autocommit, so the driver answers every later statement of that transaction, and its `commit`, with `Concurrency` without sending it, rather than let it commit by itself.
   A stream that the server dropped, as `sqld` drops one that rested for 12 seconds with `STREAM_EXPIRED`, or that a failed exchange lost, ends the transaction the same way, with `Connection`: til's driver opened a new stream for the next statement, which ran outside the transaction, and let `commit` pass.
   Turso closes an HTTP connection that has rested for 4 to 5 seconds (til's measurement), and `keratine-client` doesn't send a POST again, since the server may have run it, so the driver's client keeps an idle connection for 3 seconds only, and sends a statement that starts with SELECT once more if nothing of an answer came.
+- **Hrana 3, for `get_autocommit`** (#125).
+  A failed `INSERT OR ROLLBACK` rolls the whole transaction back and says only that a constraint was broken, so over Hrana 2 the driver ran a closure's next statements on a stream in autocommit, each committed by itself.
+  Each pipeline inside a transaction now ends with `get_autocommit`, so its answer comes with the statement's and costs no exchange, and `in_transaction` says what the server last said; once it says that no transaction is open, the driver refuses what follows, as after `TRANSACTION_TIMEOUT`, and `commit` fails.
+  It covers a batch, a script and a savepoint's statements alike, since all of them go through `send`, and a COMMIT that a closure ran itself.
+  A reply without the answer ends the transaction with `Connection`, since the next statement might run outside it.
+- **A server that speaks only Hrana 2 is refused, with no way back.**
+  `sqld` 0.24.33 refuses `get_autocommit` over `/v2/pipeline`, "only supported in protocol version hrana3 and higher", so a driver that fell back would lose the check in silence; a 404 from `/v3/pipeline` gives an error that names Hrana 3 instead.
+  Turso's service was not asked: its HTTP reference documents `/v2/pipeline` alone, but its own clients, the JavaScript driver in `serverless/javascript` of `tursodatabase/turso` and the Rust crate `libsql` 0.10.0, send to `/v3/pipeline`, the first with `get_autocommit` in its pipelines (read on 22 December 2026).
 - **`execute_many` is one `batch` request for each thousand rows,** whose every step runs only if the one before it succeeded, so it stops at the first error and keeps the rows before it, as SQLite's does.
   Several `execute` requests in one pipeline were rejected, since the server runs every request of a pipeline even after one fails.
   Each step commits by itself outside a transaction, so 2,500 rows took 3.4 to 4.6 s against 76 to 88 ms inside one (`notes/load.md`); a job that writes many rows runs its batch in `transaction`.
