@@ -186,6 +186,11 @@ Three things kept that from being true, and each now has one answer for every dr
   `insert(sql, params, key)` returns the key on every database: the SQLite and MySQL drivers take the id that the INSERT's reply reports, and the PostgreSQL driver appends `RETURNING key`, as JDBC's generated keys do on PostgreSQL.
   PostgreSQL's `RETURNING` goes after the statement's last word, before the `;` and the comments that may end the SQL, which stay for the server's log.
   At the very end, as it was until #118, a line comment swallowed it, so the row was written and the caller was told that none was; a line break before it was rejected, since after `; -- note` it would start a second statement.
+  An INSERT with a `RETURNING` of its own gets `, key` there instead, since it is the last clause, and the driver reads the last column of the first row (#126); a second `RETURNING` was a syntax error, where SQLite and libSQL took the same SQL.
+  Refusing it with a `Usage` error was rejected: it is less code, but a program that changes its database URL would still meet the error on PostgreSQL alone.
+  The key goes there even if the clause returns it already or is `RETURNING *`, since PostgreSQL returns a column twice, and only the last place is known without reading the list.
+  PostgreSQL reserves the word, so the driver looks for it outside strings, quoted names and comments, and outside parentheses, where it is another statement's, as in `WITH x AS (INSERT … RETURNING id) INSERT …`, or a JSON function's.
+  Reserved or not, any word is a name after a `.` or an `AS`, as in `SELECT 1 AS returning`, so it is no clause there, unless the `.` ends a number, as in `1. RETURNING a`.
   An upsert on SQLite and libSQL is asked with `RETURNING` too ("SQLite's SQL, read by both of its drivers (#109, #110)" above).
   The column is named by the caller, since PostgreSQL can't say which column is the key, and a plain name goes unquoted, so that PostgreSQL folds its case as it folded the table's.
 

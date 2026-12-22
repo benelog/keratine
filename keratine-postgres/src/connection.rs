@@ -896,10 +896,11 @@ impl Connection for PostgresConnection {
     }
 
     /// PostgreSQL has no generated id to report after an INSERT, so the statement asks for the column with
-    /// `RETURNING`, as PostgreSQL's JDBC driver does for generated keys.
+    /// `RETURNING`, as PostgreSQL's JDBC driver does for generated keys, and one with a `RETURNING` of its own returns
+    /// it after its own columns, so the key is the last.
     fn insert(&mut self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
         let rows = self.query(&sql::with_returning(sql, key), params)?;
-        match rows.first().map(|row| row.get_at::<i64>(0)) {
+        match rows.first().map(|row| row.get_at::<i64>(row.len().saturating_sub(1))) {
             Some(Ok(id)) => Ok(id),
             Some(Err(_)) => Err(DbError::statement(&format!("the generated {} is not an integer", key))),
             None => Err(DbError::statement("the INSERT added no row")),

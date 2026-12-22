@@ -173,26 +173,56 @@ pub(crate) fn returning_column(name: &str) -> String {
     if plain { String::from(name) } else { format!("\"{}\"", name.replace('"', "\"\"")) }
 }
 
-/// An INSERT with `RETURNING key` after its last word, string or sign, and before the `;`, spaces and comments that may
-/// end it, which stay as they are.
+/// An INSERT with the column `key` as the last of what it returns: with `RETURNING key` after its last word, string or
+/// sign, or `, key` there if it has a `RETURNING` of its own, which is its last clause. The `;`, spaces and comments
+/// that may end it stay as they are.
+///
+/// A `RETURNING` in parentheses is another statement's, as in `WITH x AS (INSERT … RETURNING id) INSERT …`, or a
+/// function's, as in `JSON_VALUE(… RETURNING int)`. PostgreSQL reserves the word, so elsewhere it is a name only where
+/// any word is one, after a `.` or an `AS`.
 pub(crate) fn with_returning(sql: &str, key: &str) -> String {
     let bytes = sql.as_bytes();
     let mut end = 0;
+    let mut depth = 0isize;
+    let mut returns = false;
+    // Whether the next token is a name whatever it says, and whether the last one was a number, whose `.` is its own.
+    let mut names = false;
+    let mut number = false;
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i];
-        let (next, is_statement) = match skip_quoted(bytes, i) {
-            Some(next) => (next, c != b'-' && c != b'/'),
-            None => (i + 1, !c.is_ascii_whitespace() && c != 0x0b && c != b';'),
-        };
-        if is_statement {
-            end = next;
+        let quoted = skip_quoted(bytes, i);
+        if quoted.is_some() && (c == b'-' || c == b'/') {
+            i = quoted.unwrap_or(bytes.len());
+            continue;
         }
-        i = next;
+        if quoted.is_none() && (c.is_ascii_whitespace() || c == 0x0b || c == b';') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let is_word = quoted.is_none() && is_identifier_char(c);
+        i = match quoted {
+            Some(next) => next,
+            None if is_word => start + bytes[start..].iter().take_while(|&&c| is_identifier_char(c) || c == b'$').count(),
+            None => start + 1,
+        };
+        let word: &[u8] = if is_word { &bytes[start..i] } else { b"" };
+        let is_name = names;
+        names = (!is_name && word.eq_ignore_ascii_case(b"AS")) || (quoted.is_none() && c == b'.' && !number);
+        // The digits of `$1` are a parameter's, and a `.` after them is before a field's name.
+        number = is_word && c.is_ascii_digit() && (start == 0 || bytes[start - 1] != b'$');
+        match c {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => returns = returns || (depth == 0 && !is_name && word.eq_ignore_ascii_case(b"RETURNING")),
+        }
+        end = i;
     }
     // `end` is after an ASCII byte or the last byte of a character, so it is a boundary.
     let (statement, rest) = sql.split_at_checked(end).unwrap_or((sql, ""));
-    format!("{} RETURNING {}{}", statement, returning_column(key), rest)
+    let clause = if returns { "," } else { " RETURNING" };
+    format!("{}{} {}{}", statement, clause, returning_column(key), rest)
 }
 
 pub(crate) const BOOL: u32 = 16;

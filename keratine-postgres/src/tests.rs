@@ -75,6 +75,54 @@ fn inserts_ask_for_their_key() {
 }
 
 #[test]
+fn a_returning_of_its_own_gets_the_key_as_its_last_column() {
+    let insert = "INSERT INTO t (a) VALUES (?)";
+    // It is the statement's last clause, so the key goes where a RETURNING would, whatever the clause has already.
+    for own in [
+        " RETURNING a", " returning id", "\nReturning\t*", " RETURNING t.*", " RETURNING a AS id", " RETURNING a AS returning", " RETURNING lower(a) || ')'",
+        " RETURNING/* c */\"이름\"", " RETURNING (SELECT max(b) FROM u)", " ON CONFLICT (a) DO UPDATE SET a = 'returning' RETURNING a, 'x'",
+    ] {
+        for rest in ["", " ; \n", " -- note", "; -- RETURNING b", " /* , b */ ;", " -- c\r;"] {
+            assert_eq!(with_returning(&format!("{}{}{}", insert, own, rest), "id"), format!("{}{}, id{}", insert, own, rest));
+        }
+    }
+    assert_eq!(with_returning("INSERT INTO t DEFAULT VALUES RETURNING a", "Todo Id"), "INSERT INTO t DEFAULT VALUES RETURNING a, \"Todo Id\"");
+    // One in parentheses belongs to another statement, or to a function of JSON's, and the statement may have its own.
+    for sql in [
+        "WITH x AS (INSERT INTO u (a) VALUES (?) RETURNING id) INSERT INTO t (u) SELECT id FROM x",
+        "WITH x AS (DELETE FROM u WHERE (a = ')') RETURNING (id), a) INSERT INTO t (u) SELECT id FROM x",
+        "INSERT INTO t (a) VALUES (JSON_VALUE(?, '$.a' RETURNING int))",
+    ] {
+        assert_eq!(with_returning(&format!("{} -- c", sql), "id"), format!("{} RETURNING id -- c", sql));
+        assert_eq!(with_returning(&format!("{} RETURNING u -- c", sql), "id"), format!("{} RETURNING u, id -- c", sql));
+    }
+    // The word in a string, a quoted name or a comment, or as a part of another word, is no clause.
+    for sql in [
+        "INSERT INTO t SELECT 'x RETURNING a'", "INSERT INTO t SELECT E'\\' RETURNING a'", "INSERT INTO t SELECT $$ RETURNING a $$", "INSERT INTO t SELECT $q$ RETURNING $$ a $q$",
+        "INSERT INTO \"returning\" SELECT 1", "INSERT INTO t /* RETURNING a */ SELECT 1", "INSERT INTO t -- RETURNING a\n SELECT 1",
+        "INSERT INTO returning_t SELECT a$returning, 한returning FROM u",
+    ] {
+        assert_eq!(with_returning(&format!("{};", sql), "id"), format!("{} RETURNING id;", sql));
+    }
+    // Nor is it after a `.` or an AS, where PostgreSQL takes any word for a name.
+    for sql in [
+        "INSERT INTO t SELECT u.returning FROM u", "INSERT INTO t SELECT u . /* c */ returning FROM u", "INSERT INTO t SELECT 1 AS returning", "INSERT INTO t SELECT 1 AS -- c\n\x0bRETURNING",
+        "INSERT INTO t SELECT $1.returning",
+    ] {
+        assert_eq!(with_returning(sql, "id"), format!("{} RETURNING id", sql));
+        assert_eq!(with_returning(&format!("{} RETURNING a", sql), "id"), format!("{} RETURNING a, id", sql));
+    }
+    // A `.` may also end a number, and `as` be a name itself.
+    for sql in ["INSERT INTO t SELECT 1. RETURNING a", "INSERT INTO t SELECT u.as RETURNING a", "INSERT INTO t SELECT 1 AS as RETURNING a", "INSERT INTO t SELECT u.* RETURNING a", "INSERT INTO t SELECT a AS \"b\" RETURNING a"] {
+        assert_eq!(with_returning(sql, "id"), format!("{}, id", sql));
+    }
+    // What isn't SQL gets an answer too, for the server to refuse.
+    for sql in ["RETURNING", ")", "((", "."] {
+        assert!(with_returning(sql, "id").starts_with(sql), "{}", sql);
+    }
+}
+
+#[test]
 fn values_come_from_text_by_type() {
     assert_eq!(value_of(b"42", INT4), Value::Int(42));
     assert_eq!(value_of(b"-9223372036854775808", INT8), Value::Int(i64::MIN));
@@ -445,4 +493,23 @@ fn a_refused_copy_ends_at_one_ready_for_query() {
             assert_eq!(server.join().unwrap(), vec![sql, "SELECT 1", "SELECT 2"]);
         }
     }
+}
+
+#[test]
+fn insert_reads_the_key_from_the_last_column() {
+    // `name` and `id`, of type int4 both, so that a key read from the first column would be 7.
+    let column = |name: &str| [name.as_bytes(), b"\0", &[0, 0, 0, 0, 0, 0, 0, 0, 0, 23, 0, 4, 0xff, 0xff, 0xff, 0xff, 0, 0]].concat();
+    let described = [&[0u8, 2][..], &column("name"), &column("id")].concat();
+    let data = [0u8, 2, 0, 0, 0, 1, b'7', 0, 0, 0, 1, b'3'];
+    let (db, server) = pool_over(vec![Answer::at_once(&[
+        fake::message(b'1', &[]),
+        fake::message(b'2', &[]),
+        fake::message(b'T', &described),
+        fake::message(b'D', &data),
+        fake::complete("INSERT 0 1"),
+        fake::ready(b'I'),
+    ])]);
+    assert_eq!(db.insert("INSERT INTO t (name) VALUES (7) RETURNING name", params![], "id").unwrap(), 3);
+    drop(db);
+    assert_eq!(server.join().unwrap(), vec!["INSERT INTO t (name) VALUES (7) RETURNING name, id"]);
 }

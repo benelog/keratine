@@ -100,6 +100,7 @@ fn check(url: &str) -> Result<(), DbError> {
     transactions(&db)?;
     aborted(&db)?;
     commented_inserts(&db)?;
+    returning_inserts(&db)?;
     copies(&options)?;
     left_open(url)?;
     concurrency(&db)?;
@@ -266,6 +267,48 @@ fn commented_inserts(db: &Database) -> Result<(), DbError> {
         assert_eq!((id?, rows), (expected, expected));
     }
     db.execute_batch("DROP TABLE keratine_noted")
+}
+
+/// `insert` of SQL with a `RETURNING` of its own, and of SQL that has the word where it is no clause: each adds its row
+/// and returns that row's id, and not the first thing that its own clause returns.
+fn returning_inserts(db: &Database) -> Result<(), DbError> {
+    // The ids start at 1000 and the notes' at 1, so that no other column or table gives the right number.
+    db.execute_batch(
+        "DROP TABLE IF EXISTS keratine_returned, keratine_log;
+         CREATE TABLE keratine_returned (n INT NOT NULL DEFAULT 7, name TEXT NOT NULL UNIQUE, id BIGINT GENERATED ALWAYS AS IDENTITY (START 1000) PRIMARY KEY, more INT);
+         CREATE TABLE keratine_log (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name TEXT NOT NULL)",
+    )?;
+    let logged = "WITH logged AS (INSERT INTO keratine_log (name) VALUES (?) RETURNING id, name) INSERT INTO keratine_returned (name) SELECT name FROM logged";
+    let plain = "INSERT INTO keratine_returned (name) VALUES (?)";
+    let statements = [
+        format!("{} RETURNING n", plain),
+        format!("{} returning n, lower(name);", plain),
+        format!("{} RETURNING n -- note", plain),
+        format!("{} RETURNING n /* RETURNING */ ; -- note", plain),
+        format!("{} RETURNING id", plain),
+        format!("{} RETURNING *", plain),
+        format!("{} RETURNING n AS id", plain),
+        format!("{} RETURNING n AS returning", plain),
+        String::from(logged),
+        format!("{} RETURNING n", logged),
+        format!("{} RETURNING * -- note", logged),
+        String::from("INSERT INTO keratine_returned (name) SELECT ?::text || ' RETURNING n'"),
+        String::from("INSERT INTO keratine_returned (name) SELECT r.returning FROM (SELECT ?::text AS returning) AS r"),
+        String::from("INSERT INTO keratine_returned (name) SELECT \"returning\" /* RETURNING n */ FROM (SELECT ?::text) AS r(\"returning\") RETURNING n"),
+        String::from("INSERT INTO keratine_returned (name, n) SELECT ?::text, 1. RETURNING n"),
+    ];
+    let mut expected = 999;
+    for (at, sql) in statements.iter().enumerate() {
+        let id = db.insert(sql, params![format!("Row {}", at)], "id");
+        println!("insert by {:?}: {:?}", sql, id);
+        expected += 1;
+        let newest = db.query_one("SELECT max(id) AS id, count(*) AS n FROM keratine_returned", params![])?.unwrap();
+        assert_eq!((id?, newest.get::<i64>("id")?, newest.get::<i64>("n")?), (expected, expected, at as i64 + 1));
+    }
+    // An upsert returns the row that it updated.
+    let upsert = "INSERT INTO keratine_returned (name) VALUES (?) ON CONFLICT (name) DO UPDATE SET n = 8 RETURNING n";
+    assert_eq!(db.insert(upsert, params!["Row 0"], "id")?, 1000);
+    db.execute_batch("DROP TABLE keratine_returned, keratine_log")
 }
 
 /// COPY to and from the client, which the driver refuses or drops, on each path that runs a statement: the error comes

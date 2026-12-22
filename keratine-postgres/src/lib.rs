@@ -15,7 +15,8 @@
 //! - batches in `execute_many`, as Bind and Execute for each row after one Parse, a thousand rows for each round trip
 //!   and one Sync at the end, so outside a transaction a batch is all or nothing; with `rewrite_batched_inserts`, an
 //!   INSERT's rows also go as statements of up to 128 rows, as the JDBC driver's `reWriteBatchedInserts` sends them;
-//! - `insert` with the generated key, by appending `RETURNING key`, as PostgreSQL's JDBC driver does;
+//! - `insert` with the generated key, by appending `RETURNING key`, as PostgreSQL's JDBC driver does, or `, key` to a
+//!   `RETURNING` that the INSERT has already;
 //! - no COPY to or from the client: `COPY … FROM STDIN` is an error, and what `COPY … TO STDOUT` sends is dropped;
 //! - TLS 1.3 by `kera_tls`, as `sslmode` asks, with the server's certificate checked.
 //!
