@@ -72,6 +72,16 @@ impl Outgoing {
     pub(crate) fn new(data: Vec<u8>) -> Outgoing {
         Outgoing { data, at: 0, sealed: Vec::new(), sealed_at: 0 }
     }
+
+    /// The bytes of memory that it takes until it has gone whole.
+    pub(crate) fn held(&self) -> usize {
+        self.data.len().saturating_add(self.sealed.len())
+    }
+
+    /// The bytes that have yet to go.
+    pub(crate) fn left(&self) -> usize {
+        (self.data.len() - self.at.min(self.data.len())).saturating_add(self.sealed.len() - self.sealed_at.min(self.sealed.len()))
+    }
 }
 
 /// What `Link::push` did.

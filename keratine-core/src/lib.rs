@@ -27,6 +27,7 @@ mod headers;
 mod method;
 mod observe;
 mod percent;
+mod pieces;
 mod poll;
 mod request;
 mod response;
@@ -35,6 +36,7 @@ mod secure;
 mod server;
 mod shutdown;
 mod status;
+mod unsent;
 mod url;
 /// The bytes of HTTP/1.1 with no IO, framed with proved contracts; `keratine-client` reads responses with it.
 pub mod wire;

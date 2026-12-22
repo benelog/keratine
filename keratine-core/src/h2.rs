@@ -22,7 +22,6 @@
 //! one that finds none is answered 503 too.
 
 use std::collections::VecDeque;
-use std::io;
 use std::net::{Shutdown, SocketAddr};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, RawFd};
@@ -33,9 +32,11 @@ use std::time::{Duration, Instant};
 use kera_h2::{ErrorCode, Event, Field, RequestHead, ServerConnection};
 
 use crate::date::http_date_now;
+use crate::pieces::Pieces;
 use crate::poll::Interest;
 use crate::secure::{Arrived, Link};
-use crate::server::{admit, job_done, park_h2, queue_jobs, rearm as rearm_in, refusal as refusal_of, take_turn, Shared, Tracked, READS_PER_TURN};
+use crate::server::{admit, job_done, make_room, park_h2, queue_jobs, rearm as rearm_in, refusal as refusal_of, take_turn, Shared, Tracked, READS_PER_TURN};
+use crate::unsent::{Pace, Place, Unsent, Wait, Waiter};
 use crate::{Method, Refused, Request, Response, ServerConfig, Status};
 
 /// How long a connection that has sent its GOAWAY keeps reading, and dropping, what the client still sends, so that
@@ -65,6 +66,8 @@ pub(crate) struct H2Conn {
     /// Its requests that wait for a worker; only the server's ring of jobs looks at it, with the ring's lock held or
     /// alone (#93).
     pub(crate) queue: Mutex<Queue>,
+    /// The identifier of the state's `waiter`, to find the connection by.
+    waiter: u64,
 }
 
 /// A connection's requests that wait for a worker, behind its turn in the server's ring (#60).
@@ -83,7 +86,7 @@ struct State {
     proto: ServerConnection,
     /// Bytes that the socket hasn't taken yet, on the wire's terms, in the order they are to go; while a worker
     /// writes, those it took out are not here, and come back to the front if the socket doesn't take them all.
-    unsent: Vec<u8>,
+    unsent: Pieces,
     /// Who writes outside the lock, shared with that worker, which looks at it without the lock; while one does, no
     /// one else writes, and what is added to `unsent` is its to send.
     writer: Arc<Writer>,
@@ -97,6 +100,13 @@ struct State {
     /// The connection has sent its last bytes and shut its side; it reads and drops until the client closes, or this.
     linger_until: Option<Instant>,
     is_closed: bool,
+    /// Its place among the connections whose responses wait for a slow client (#122).
+    waiter: Waiter,
+    /// The largest response that it was given since none waited last.
+    largest: usize,
+    /// When the bytes in `unsent` began to wait, and how many the socket took since; `None` while none do.
+    unsent_since: Option<Instant>,
+    unsent_moved: usize,
 }
 
 /// A request of a connection, for a worker to answer.
@@ -194,6 +204,7 @@ impl H2Conn {
         read: &[u8],
         config: &ServerConfig,
         room: Arc<dyn kera_h2::Room>,
+        unsent: &Arc<Unsent>,
     ) -> (Arc<H2Conn>, Vec<Event>) {
         let now = Instant::now();
         let fd = link.stream.as_raw_fd();
@@ -205,11 +216,13 @@ impl H2Conn {
         proto.set_room(room);
         let _ = proto.receive(read, now);
         let events = proto.take_events();
+        let waiter = Waiter::new(unsent);
+        let id = waiter.id();
         let mut state = State {
             tracked: Some(tracked),
             link,
             proto,
-            unsent: Vec::new(),
+            unsent: Pieces::default(),
             writer: writer.clone(),
             stalled_since: None,
             token: None,
@@ -217,6 +230,10 @@ impl H2Conn {
             is_watched,
             linger_until: None,
             is_closed: false,
+            waiter,
+            largest: 0,
+            unsent_since: None,
+            unsent_moved: 0,
         };
         settle(&mut state, now);
         let queue = Queue { waiting: VecDeque::new(), in_hand: 0, in_ring: false };
@@ -230,6 +247,7 @@ impl H2Conn {
             is_closed: AtomicBool::new(state.is_closed),
             state: Mutex::new(state),
             queue: Mutex::new(queue),
+            waiter: id,
         };
         (Arc::new(conn), events)
     }
@@ -244,6 +262,11 @@ impl H2Conn {
 
     pub(crate) fn shard(&self) -> usize {
         self.shard
+    }
+
+    /// What names it among the connections whose responses wait.
+    pub(crate) fn waiter(&self) -> u64 {
+        self.waiter
     }
 
     /// What the connection waits for, as it is parked, and whether it is to be parked at all; `None` once it has
@@ -288,7 +311,7 @@ fn interest_of(state: &State) -> Interest {
     // A worker that writes outside the lock arms the connection for writing itself if the socket doesn't take it all.
     if state.writer.is_out() {
         Interest::Once
-    } else if state.unsent.len() > HIGH_WATER {
+    } else if state.unsent.left() > HIGH_WATER {
         Interest::OnceWriting
     } else if !state.unsent.is_empty() {
         Interest::OnceBoth
@@ -308,7 +331,8 @@ fn close(state: &mut State) {
             state.link.close();
         }
         state.is_closed = true;
-        state.unsent = Vec::new();
+        state.unsent = Pieces::default();
+        state.waiter.clear();
     }
 }
 
@@ -330,34 +354,13 @@ fn gather(state: &mut State, now: Instant) {
     if output.is_empty() {
         return;
     }
-    if state.unsent.is_empty() {
-        if !state.writer.is_out() {
-            state.stalled_since = Some(now);
-        }
-        // In cleartext the protocol's own buffer, with no copy.
-        state.unsent = output;
-    } else {
-        state.unsent.extend_from_slice(&output);
+    if state.unsent.is_empty() && !state.writer.is_out() {
+        state.stalled_since = Some(now);
     }
+    // In cleartext the protocol's own buffer, with no copy unless it joins a small one.
+    state.unsent.push(output);
     // A writer that is out sends them after its own.
     state.writer.tell();
-}
-
-/// Writes as much of `bytes` as the socket takes without waiting: how many it took, and whether the connection broke.
-fn write_some(socket: &TcpStream, bytes: &[u8]) -> (usize, bool) {
-    let mut writer = socket;
-    let mut sent = 0;
-    while sent < bytes.len() {
-        let Some(rest) = bytes.get(sent..) else { break };
-        match io::Write::write(&mut writer, rest) {
-            Ok(0) => return (sent, true),
-            Ok(count) => sent += count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-            Err(_) => return (sent, true),
-        }
-    }
-    (sent, false)
 }
 
 /// Notes that the socket took `sent` of the bytes at the front of `unsent`, or closes a connection that broke.
@@ -368,6 +371,7 @@ fn took(state: &mut State, sent: usize, broken: bool, now: Instant) {
     }
     if sent > 0 {
         state.stalled_since = Some(now);
+        state.unsent_moved = state.unsent_moved.saturating_add(sent);
     }
     if state.unsent.is_empty() && !state.writer.is_out() {
         state.stalled_since = None;
@@ -386,14 +390,98 @@ fn flush(state: &mut State, now: Instant) {
     if state.is_closed || state.writer.is_out() || state.unsent.is_empty() {
         return;
     }
-    let (sent, broken) = write_some(&state.link.stream, &state.unsent);
-    state.unsent.drain(..sent.min(state.unsent.len()));
+    let State { unsent, link, .. } = &mut *state;
+    let (sent, broken) = unsent.write_to(&link.stream);
     took(state, sent, broken, now);
+}
+
+/// What of the connection's waits for its client: the bytes that its responses hold, and the one that would wait longest,
+/// a stream's, or with `None` that of the bytes on their way to the socket, which nothing but the connection's end lets go.
+/// While a worker writes outside the lock, those bytes are its to see to, and it looks here when they don't all go.
+fn waiting(state: &mut State) -> Option<(usize, Pace, Option<u32>)> {
+    let responses = state.proto.waiting();
+    let has_unsent = !state.unsent.is_empty() && !state.writer.is_out();
+    if !has_unsent {
+        state.unsent_since = None;
+        // The clock is read only for a connection that a client keeps waiting.
+        if responses.is_empty() {
+            return None;
+        }
+    }
+    let now = Instant::now();
+    let mut held = 0usize;
+    let mut longest: Option<(u128, Pace, Option<u32>)> = None;
+    for response in responses {
+        held = held.saturating_add(response.held);
+        let pace = Pace { left: response.left, moved: response.moved, since: response.since };
+        let remaining = pace.remaining(now);
+        if longest.as_ref().is_none_or(|(most, _, _)| remaining > *most) {
+            longest = Some((remaining, pace, Some(response.stream)));
+        }
+    }
+    if has_unsent {
+        held = held.saturating_add(state.unsent.held());
+        if state.unsent_since.is_none() {
+            state.unsent_since = Some(now);
+            state.unsent_moved = 0;
+        }
+        let pace = Pace { left: state.unsent.left(), moved: state.unsent_moved, since: state.unsent_since.unwrap_or(now) };
+        let remaining = pace.remaining(now);
+        if longest.as_ref().is_none_or(|(most, _, _)| remaining > *most) {
+            longest = Some((remaining, pace, None));
+        }
+    }
+    longest.map(|(_, pace, stream)| (held, pace, stream))
+}
+
+/// Notes what of the connection's waits for its client, or that nothing does, for `max_unsent_bytes` (#122).
+fn note_waiting(state: &mut State) {
+    if state.is_closed {
+        return;
+    }
+    match waiting(state) {
+        Some((held, pace, _)) => {
+            let largest = state.largest.min(held);
+            state.waiter.note(Wait { held, largest, pace, place: Place::Http2 });
+        }
+        None => {
+            state.largest = 0;
+            state.waiter.clear();
+        }
+    }
+}
+
+/// The responses that wait are past `max_unsent_bytes`, and the one that would wait longest is this connection's: resets
+/// its stream, or, if it is the bytes that the client leaves in the socket that would, closes the connection.
+pub(crate) fn cut_longest(shared: &Shared, conn: &H2Conn, now: Instant) {
+    let mut state = conn.state.lock().unwrap();
+    if state.is_closed {
+        return;
+    }
+    let Some((_, _, stream)) = waiting(&mut state) else { return };
+    match stream {
+        Some(stream) => {
+            state.proto.cancel(stream, now);
+            settle(&mut state, now);
+        }
+        None => {
+            // The parked connection stays in memory until a worker sees that its socket is shut; its responses don't.
+            for response in state.proto.waiting() {
+                state.proto.cancel(response.stream, now);
+            }
+            close(&mut state);
+        }
+    }
+    if state.is_closed {
+        conn.is_closed.store(true, Ordering::SeqCst);
+        return;
+    }
+    rearm(shared, conn, &mut state);
 }
 
 /// With the lock held, after an answer was gathered: takes the bytes that wait, to write them outside the lock, if no
 /// other worker is writing; if one is, it sends them after its own.
-fn take_to_write(state: &mut State) -> Option<Vec<u8>> {
+fn take_to_write(state: &mut State) -> Option<Pieces> {
     if state.is_closed || state.unsent.is_empty() || !state.writer.claim() {
         return None;
     }
@@ -407,13 +495,13 @@ fn take_to_write(state: &mut State) -> Option<Vec<u8>> {
 /// Writes `bytes`, taken out of the connection by `take_to_write`, without its lock, and then what others leave for
 /// this worker meanwhile, up to `WRITES_IN_A_ROW` writes; the lock is taken again only when someone left more, when
 /// the socket didn't take it all, or when the connection broke.
-fn write_out(shared: &Shared, conn: &H2Conn, mut bytes: Vec<u8>, now: Instant) {
+fn write_out(shared: &Shared, conn: &H2Conn, mut bytes: Pieces, now: Instant) {
     let writer = &conn.writer;
     let mut writes = 0;
     loop {
         writes += 1;
-        let (sent, broken) = write_some(&conn.socket, &bytes);
-        let is_whole = sent >= bytes.len() && !broken;
+        let (sent, broken) = bytes.write_to(&conn.socket);
+        let is_whole = bytes.is_empty() && !broken;
         if is_whole && writer.let_go() {
             return;
         }
@@ -424,9 +512,8 @@ fn write_out(shared: &Shared, conn: &H2Conn, mut bytes: Vec<u8>, now: Instant) {
         }
         if !is_whole {
             // What the socket didn't take goes back in front of what was added meanwhile.
-            bytes.drain(..sent.min(bytes.len()));
-            bytes.extend_from_slice(&state.unsent);
-            state.unsent = bytes;
+            bytes.append(&mut state.unsent);
+            state.unsent = std::mem::take(&mut bytes);
         }
         writer.set(IDLE);
         took(&mut state, sent, broken, now);
@@ -467,7 +554,7 @@ fn finish_if_done(state: &mut State, now: Instant) {
         let last = state.link.closing_bytes();
         if !last.is_empty() {
             state.stalled_since = Some(now);
-            state.unsent.extend_from_slice(&last);
+            state.unsent.push(last);
             flush(state, now);
             if state.is_closed || !state.unsent.is_empty() {
                 return;
@@ -481,8 +568,9 @@ fn finish_if_done(state: &mut State, now: Instant) {
 }
 
 /// Arms a parked connection again for what it now waits for, as when an answer left bytes for the socket; one armed
-/// for that already is left as it is.
+/// for that already is left as it is. Every change to what waits ends here, so this notes it too.
 fn rearm(shared: &Shared, conn: &H2Conn, state: &mut State) {
+    note_waiting(state);
     if let Some(token) = state.token {
         let interest = interest_of(state);
         if !state.is_closed && level(interest) != level(state.armed_for) {
@@ -516,7 +604,7 @@ pub(crate) fn ready(shared: &Shared, conn: Arc<H2Conn>) {
         flush(&mut state, now);
         let mut chunk = [0u8; 16384];
         let mut reads = 0;
-        while reads < READS_PER_TURN && !state.is_closed && state.unsent.len() <= HIGH_WATER {
+        while reads < READS_PER_TURN && !state.is_closed && state.unsent.left() <= HIGH_WATER {
             match state.link.read_raw(&mut chunk) {
                 Arrived::Bytes(count) => {
                     if state.linger_until.is_none() {
@@ -604,6 +692,8 @@ pub(crate) fn begin(shared: &Shared, conn: Arc<H2Conn>, events: Vec<Event>) {
 pub(crate) fn serve(shared: &Shared, job: Job) {
     let conn = job.conn.clone();
     answer(shared, job);
+    // The answer may have joined those that wait for their clients.
+    make_room(shared);
     job_done(shared, &conn);
 }
 
@@ -642,6 +732,7 @@ fn answer(shared: &Shared, job: Job) {
     if state.is_closed {
         return;
     }
+    state.largest = state.largest.max(body.len());
     let _ = state.proto.respond(id, status, &fields, body, now);
     if shared.stopping.load(Ordering::SeqCst) {
         state.proto.go_away(ErrorCode::NO_ERROR);
@@ -652,6 +743,7 @@ fn answer(shared: &Shared, job: Job) {
     }
     gather(&mut state, now);
     if let Some(bytes) = take_to_write(&mut state) {
+        note_waiting(&mut state);
         drop(state);
         write_out(shared, &conn, bytes, now);
         return;

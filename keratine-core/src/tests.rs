@@ -1100,6 +1100,152 @@ fn a_response_is_cut_once_its_client_takes_nothing_and_not_while_it_reads() {
     server.stop();
 }
 
+/// Waits up to 5 seconds for `is_so`.
+pub(crate) fn wait_until(is_so: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !is_so() {
+        assert!(started.elapsed() < Duration::from_secs(5), "it didn't come to be so in 5 seconds");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn responses_that_slow_clients_leave_are_held_to_the_limit_and_a_steady_download_ends_whole() {
+    const LARGE: usize = 32 * 1024 * 1024;
+    let limit = 3 * LARGE + LARGE / 2;
+    let server = large_app(ServerConfig { workers: 2, max_unsent_bytes: limit, ..ServerConfig::default() });
+    let port = server.port();
+    let shared = server.shared();
+    // One reads 256 KiB each 20 ms, for more than two seconds.
+    let steady = std::thread::spawn(move || {
+        let mut stream = begin_large(port, "GET /hello/next HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        let mut out = vec![b'H'];
+        let mut piece = vec![0u8; 256 * 1024];
+        loop {
+            let count = stream.read(&mut piece).unwrap();
+            if count == 0 {
+                return out;
+            }
+            out.extend_from_slice(&piece[..count]);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    // Eight ask for as much and take a little of it: three stay beside the steady one, which is one more than fits, as
+    // the largest doesn't count (#122).
+    let mut slow = Vec::new();
+    for _ in 0..8 {
+        slow.push(begin_large(port, ""));
+        std::thread::sleep(Duration::from_millis(20));
+        wait_until(|| shared.unsent.held() <= limit + LARGE + 1024);
+    }
+    wait_until(|| shared.connections() == 4);
+    let out = steady.join().unwrap();
+    assert!(out.ends_with(b"Hello, next") && out.len() > LARGE, "{} bytes", out.len());
+    // Those that were cut end short, and the rest go on: each gets all of it once it reads.
+    let (mut whole, mut short) = (0, 0);
+    for stream in &mut slow {
+        let mut out = Vec::new();
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.read_to_end(&mut out);
+        if out.len() >= LARGE {
+            whole += 1;
+        } else {
+            short += 1;
+        }
+    }
+    assert_eq!((whole, short), (3, 5));
+    wait_until(|| shared.unsent.held() == 0);
+    server.stop();
+}
+
+#[test]
+fn a_response_larger_than_the_limit_goes_alone_and_beside_small_ones() {
+    let server = large_app(ServerConfig { workers: 2, max_unsent_bytes: 1024 * 1024, ..ServerConfig::default() });
+    let port = server.port();
+    let mut lone = begin_large(port, "GET /hello/next HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(server.shared().unsent.held() > 1024 * 1024);
+    assert!(exchange(port, "GET /hello/a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").ends_with("Hello, a"));
+    let (body, rest) = large_and_rest(&mut lone);
+    assert!(body.len() >= 32 * 1024 * 1024 - 1 && rest.ends_with("Hello, next"), "{} bytes, then {}", body.len(), rest);
+    server.stop();
+}
+
+#[test]
+fn the_response_that_would_wait_longest_is_the_one_cut() {
+    use crate::server::unsent_note;
+    use crate::unsent::{Pace, Place, Unsent, Wait, Waiter};
+    const MB: usize = 1_000_000;
+    let start = Instant::now();
+    let now = start + Duration::from_secs(60);
+    let pace = |left: usize, moved: usize, seconds: u64| Pace { left, moved, since: now - Duration::from_secs(seconds) };
+    // 10 MB: a download at 100 KB/s for 30 seconds, one that has just begun, and one that takes 1 KB/s.
+    let steady = pace(7 * MB, 3 * MB, 30).remaining(now);
+    let new = pace(10 * MB, 0, 0).remaining(now);
+    let trickle = pace(10 * MB, 30_000, 30).remaining(now);
+    assert!(steady < new && new < trickle, "{} {} {}", steady, new, trickle);
+
+    let unsent = Arc::new(Unsent::new(25 * MB));
+    let mut waiters: Vec<Waiter> = (0..4).map(|_| Waiter::new(&unsent)).collect();
+    let paces = [pace(7 * MB, 3 * MB, 30), pace(10 * MB, 30_000, 30), pace(10 * MB, 0, 0), pace(1, 0, 0)];
+    for (waiter, pace) in waiters.iter_mut().zip(paces) {
+        waiter.note(Wait { held: 10 * MB, largest: 10 * MB, pace, place: Place::Http2 });
+    }
+    // 40 MB, of which the largest doesn't count: one goes, the slowest, and the rest are within the limit.
+    assert_eq!(unsent.past_limit(now).map(|(id, _)| id), Some(waiters[1].id()));
+    assert!(unsent.past_limit(now).is_none());
+    assert_eq!((unsent.held(), unsent.take_cut(), unsent.take_cut()), (30 * MB, 1, 0));
+    // Noted again, it takes the place of what it said before; dropped, it gives it back.
+    waiters[0].note(Wait { held: 5 * MB, largest: 5 * MB, pace: paces[0], place: Place::Http2 });
+    assert_eq!(unsent.held(), 25 * MB);
+    waiters[2].clear();
+    waiters.truncate(1);
+    assert_eq!(unsent.held(), 5 * MB);
+    drop(waiters);
+    assert_eq!(unsent.held(), 0);
+    assert_eq!(unsent_note(128 << 20), "keratine: responses that wait for slow clients held to 134217728 bytes (128 MiB) at once");
+}
+
+#[test]
+fn pieces_go_in_order_and_are_let_go_as_they_have_gone() {
+    use crate::pieces::Pieces;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    // Two small ones that join, one of 16 MiB that no socket takes at once, and small ones after it.
+    let large = large_body()[..16 * 1024 * 1024].to_vec();
+    let mut pieces = Pieces::default();
+    for piece in [&b"one"[..], b"", b"two", &large, b"three"] {
+        pieces.push(piece.to_vec());
+    }
+    assert_eq!((pieces.held(), pieces.left()), (large.len() + 11, large.len() + 11));
+    let (sent, is_broken) = pieces.write_to(&socket);
+    assert!(sent > 6 && sent < large.len() && !is_broken && !pieces.is_empty());
+    // The first piece has gone and the large one is held whole.
+    assert_eq!((pieces.held(), pieces.left()), (large.len() + 5, large.len() + 11 - sent));
+    // What came meanwhile goes behind what a writer brings back.
+    let mut later = Pieces::default();
+    later.push(b"four".to_vec());
+    pieces.append(&mut later);
+    assert!(later.is_empty() && later.held() == 0);
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        peer.read_to_end(&mut out).unwrap();
+        out
+    });
+    while !pieces.is_empty() {
+        let (_, is_broken) = pieces.write_to(&socket);
+        assert!(!is_broken);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!((pieces.held(), pieces.left()), (0, 0));
+    drop(socket);
+    let out = reader.join().unwrap();
+    assert!(out.starts_with(b"onetwo") && out.ends_with(b"threefour") && out[6..6 + large.len()] == large[..], "{} bytes", out.len());
+}
+
 /// What `LongFlight` says to a client's first byte: more than the socket's buffers on both sides hold.
 const FLIGHT: usize = 16 * 1024 * 1024;
 

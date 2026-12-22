@@ -47,7 +47,7 @@ pub use connection::{Config, Connection, Head, Progress};
 pub use kera_hpack::Field;
 pub use message::is_connection_specific;
 pub use request::RequestHead;
-pub use server::{Event, Room, ServerConfig, ServerConnection};
+pub use server::{Event, Room, ServerConfig, ServerConnection, WaitingResponse};
 
 /// What a client sends first on a connection that speaks HTTP/2 (3.4), before its SETTINGS.
 pub const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";

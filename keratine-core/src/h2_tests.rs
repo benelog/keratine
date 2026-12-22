@@ -913,3 +913,102 @@ fn an_answer_left_unsent_while_its_connection_is_parked_goes_without_the_sweep()
     drop(client);
     server.stop();
 }
+
+/// `/big` answers 1 MiB and `/huge` 32 MiB, on two workers.
+fn big_app(max_unsent_bytes: usize) -> Server {
+    let mut app = App::new();
+    app.get("/big", |_: &Request| Ok(Response::bytes("application/octet-stream", vec![b'x'; 1 << 20])));
+    app.get("/huge", |_: &Request| Ok(Response::bytes("application/octet-stream", vec![b'x'; 32 << 20])));
+    app.config(ServerConfig { workers: 2, http2: true, max_unsent_bytes, ..ServerConfig::default() });
+    app.start_at("127.0.0.1:0").unwrap()
+}
+
+#[test]
+fn streams_that_wait_for_windows_are_held_to_the_limit_and_the_rest_go_on() {
+    let server = big_app(4 << 20);
+    let shared = server.shared();
+    // Twenty streams of one connection, each with a window of 1,000 bytes, against room for four and the largest (#122).
+    let mut client = H2Client::connect(server.port(), &[(kera_h2::SETTINGS_INITIAL_WINDOW_SIZE, 1000)]);
+    let ids: Vec<u32> = (0..20).map(|i| 2 * i + 1).collect();
+    for &id in &ids {
+        client.get(id, "/big");
+    }
+    let mut cut = Vec::new();
+    while cut.len() < 15 {
+        let Some((header, payload)) = client.frame() else { break };
+        if header.kind == frame::RST_STREAM {
+            assert_eq!(frame::rst_stream(&payload).unwrap(), ErrorCode::CANCEL.0);
+            cut.push(header.stream);
+        }
+    }
+    assert_eq!(cut.len(), 15);
+    // The last cut is noted just after its RST_STREAM has gone.
+    crate::tests::wait_until(|| shared.unsent.held() == 5 << 20);
+    // Another connection's download, which gives its windows back as it reads, ends whole and cuts one of the others.
+    let mut steady = H2Client::connect(server.port(), &[]);
+    steady.get(1, "/big");
+    let (answers, _) = steady.answers(&[1]);
+    assert_eq!((answers[0].body.len(), answers[0].ended, answers[0].reset), (1 << 20, true, None));
+    // The connection itself goes on, and so do the streams that weren't cut, once their client reads them.
+    let left: Vec<u32> = ids.iter().copied().filter(|id| !cut.contains(id)).collect();
+    let mut out = Vec::new();
+    write::window_update(&mut out, 0, 64 << 20);
+    for &id in &left {
+        write::window_update(&mut out, id, 2 << 20);
+    }
+    client.send(&out);
+    let (answers, _) = client.answers(&left);
+    let ended = answers.iter().filter(|answer| answer.ended).count();
+    let reset = answers.iter().filter(|answer| answer.reset == Some(ErrorCode::CANCEL.0)).count();
+    assert!(ended >= 4 && ended + reset == 5, "{} ended, {} reset", ended, reset);
+    crate::tests::wait_until(|| shared.unsent.held() == 0);
+    server.stop();
+}
+
+#[test]
+fn a_connection_whose_client_leaves_its_bytes_in_the_socket_is_cut_past_the_limit() {
+    let limit = 64 << 20;
+    let server = big_app(limit);
+    let shared = server.shared();
+    // Windows as wide as they go, so that nothing but the socket holds the responses back.
+    let wide = [(kera_h2::SETTINGS_INITIAL_WINDOW_SIZE, 0x7fff_ffff)];
+    let mut widen = Vec::new();
+    write::window_update(&mut widen, 0, 0x7fff_ffff - 65_535);
+    // One response, half the limit, waits alone and isn't cut by the connections that ask for more.
+    let mut lone = H2Client::connect(server.port(), &wide);
+    lone.send(&widen);
+    lone.get(1, "/huge");
+    thread::sleep(Duration::from_millis(300));
+    let mut greedy: Vec<H2Client> = (0..2)
+        .map(|_| {
+            let mut client = H2Client::connect(server.port(), &wide);
+            client.send(&widen);
+            for i in 0..4 {
+                client.get(2 * i + 1, "/huge");
+            }
+            client
+        })
+        .collect();
+    // Each has the server's SETTINGS, so the server has it among its connections in a moment.
+    for client in &mut greedy {
+        assert!(client.frame().is_some());
+    }
+    thread::sleep(Duration::from_millis(100));
+    crate::tests::wait_until(|| shared.h2_conns().iter().filter(|conn| !conn.is_closed()).count() <= 1);
+    crate::tests::wait_until(|| shared.unsent.held() <= limit + (33 << 20));
+    // The greedy ones' connections were closed in the middle of a response.
+    for client in &mut greedy {
+        let mut received = 0;
+        let mut chunk = [0u8; 65536];
+        while let Ok(count) = client.stream.read(&mut chunk) {
+            if count == 0 {
+                break;
+            }
+            received += count;
+        }
+        assert!(received < 4 * (32 << 20), "{} bytes", received);
+    }
+    let (answers, _) = lone.answers(&[1]);
+    assert_eq!((answers[0].body.len(), answers[0].ended), (32 << 20, true));
+    server.stop();
+}

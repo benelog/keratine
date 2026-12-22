@@ -1281,6 +1281,47 @@ The machine was very busy, with three other sessions building and a load average
 
 The difference is within the noise, which would hide one of a few percent.
 
+## Responses that slow clients leave waiting (#122)
+
+Measured on 22 December 2026 on the same 8-core machine, between two other sessions' builds, before #122 (`58b6bb5`) and after it.
+The server was a scratch program over `keratine-core`, built at O3 without proofs, with 8 workers, `http2` on and the other settings at their defaults, whose `/large` answers 10 MiB and `/health` `ok`.
+
+**The memory that slow clients hold.**
+A Python client opened sockets with a receive buffer of 4 KiB, asked each for `/large`, 1 GB in all, and for 20 or 30 seconds took 2 KiB from each five times a second; over HTTP/2 it gave each stream 500 bytes of window a second, or, with wide windows, opened them to 2^31 - 1 and read its sockets as over HTTP/1.1.
+Beside them, from 8 seconds before, one client read `/large` at 300 KB/s, and `/health` was asked for on a new connection five times a second.
+Resident memory is the process's `VmRSS`, and the group's peak its `memory.peak`, which counts the sockets' buffers too; the containers were `ubuntu:24.04` under `docker run --memory` with `--memory-swap` the same.
+
+| Clients | Memory | | Resident, held | Resident, peak | Group's peak | Cut | The steady client | Slowest `/health` |
+|---|---|---|---|---|---|---|---|---|
+| 100 over HTTP/1.1 | the machine's 30 GiB | before | 1,031 MB | 1,031 MB | | none | whole, in 35 s | 159 ms |
+| 100 over HTTP/1.1 | 512 MiB | before | | 497 MB | | | cut at 4.5 MB: the OOM killer ended the server, exit 137 | |
+| 100 over HTTP/1.1 | 512 MiB | after | 141 MB | 254 MB | 276 MiB | 88 | whole, in 35 s | 65 ms |
+| 100 over HTTP/1.1 | 256 MiB | after | 81 MB | 191 MB | 213 MiB | 94 | whole, in 35 s | 98 ms |
+| 2 over HTTP/2, 50 streams each | the machine's | before | 1,012 MB | 1,012 MB | | none | whole, in 35 s | 5 ms |
+| 2 over HTTP/2, 50 streams each | 512 MiB | after | 141 MB | 193 MB | 209 MiB | 88 | whole, in 35 s | 3 ms |
+| 2 over HTTP/2 with wide windows, 50 each | the machine's | before | 1,074 MB | 1,074 MB | | none | whole, in 35 s | 83 ms |
+| 20 over HTTP/2 with wide windows, 5 each | 512 MiB | after | 121 MB | 261 MB | 297 MiB | 20 connections | whole, in 35 s | 96 ms |
+
+The limit is 128 MiB in 512 MiB and 64 MiB in 256 MiB, and the largest response is held besides: 13 of 10 MiB and 7, where 141 MB and 81 MB were resident.
+The peaks are of the moment in which all the clients ask at once, with up to 8 answers being made.
+
+**What it costs a response that doesn't wait.**
+`example-todo`'s `/health` from the release build of each commit, pinned to four cores, and the release build of `keratine-core/bench:load` on the other four: a second over HTTP/1.1 on 50 connections and a second over HTTP/2 with 10 streams on each, the builds in turn, in three sets of 9, 20 and 14 runs of each.
+The third set has a build of #122 beside it in which the counting and the cutting return at once.
+
+| Median, requests per second | Before | After | After, counting nothing |
+|---|---|---|---|
+| HTTP/1.1, 9 runs | 162,999 | 162,629 | |
+| HTTP/1.1, 20 runs | 161,230 | 162,426 | |
+| HTTP/1.1, 14 runs | 161,818 | 161,043 | 158,694 |
+| HTTP/2, 9 runs | 203,893 | 200,378 | |
+| HTTP/2, 20 runs | 203,232 | 201,593 | |
+| HTTP/2, 14 runs | 203,824 | 201,185 | 201,411 |
+
+HTTP/1.1 shows no difference.
+HTTP/2 is about 1% slower in each set, where the same binary under two names differed by 0.4% in the first; the server's processor time was 21.2 to 21.3 µs a request before and 21.3 to 21.4 after.
+Counting and cutting aren't what costs it, since the build without them is as slow; what is left is the rest of the change, such as the unsent bytes in pieces and how the code is laid out, and which of them it is wasn't found: the machine doesn't let a user count instructions.
+
 ## Finding an upsert in an INSERT (#110)
 
 Measured on 22 December 2026 on the same 8-core machine, with other sessions' builds at a load average of 26, by a scratch program built at O3 that ran `INSERT INTO todo (title, done) VALUES (?, ?)` on one connection, 2,000 at a time and each way in turn, 200 times; the table has the best of the 200 in each of three runs, in nanoseconds a statement.

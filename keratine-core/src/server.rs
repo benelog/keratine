@@ -30,6 +30,9 @@
 //! every request from its head until its answer, past which a body is refused with 503; and `max_queued_requests`
 //! over HTTP/2's requests that wait for a worker, past which one is refused with 503 too.
 //!
+//! A fourth bounds what clients that read slowly hold (#122): `max_unsent_bytes` over the responses that wait for their
+//! clients over both protocols, past which the one that would wait longest is cut (`unsent.rs`).
+//!
 //! `stop` closes the listeners and the connections that wait for a request, lets the requests in hand finish within
 //! `stop_timeout`, and then cuts what is left; `stop_on` does it when SIGTERM or SIGINT comes (`shutdown.rs`), after
 //! `drain_after_signal`, during which the server goes on accepting and serving and tells each client to go elsewhere,
@@ -55,6 +58,7 @@ use crate::head::{self, Refusal};
 use crate::poll::{Interest, Poll, Signal};
 use crate::secure::{Arrived, Link, Outgoing, Secure};
 use crate::shutdown::{self, Shutdown};
+use crate::unsent::{Pace, Place, Unsent, Wait, Waiter};
 use crate::wire::{self, Chunk, Inbox};
 use kera_h2::rules::Preface;
 use crate::{App, Method, Refused, Request, Response, Status};
@@ -118,6 +122,12 @@ pub struct ServerConfig {
     /// answered 503 with `Retry-After`. Over HTTP/1.1 a request waits in its socket, which costs the server nothing,
     /// and `workers` bounds those in hand.
     pub max_queued_requests: usize,
+    /// The most bytes that the responses waiting for clients that read slowly hold at once, over every connection and
+    /// both protocols, besides the largest of them, so that a single one of any size always goes. Past it, the one that
+    /// would wait longest at the rate its client has taken it is cut: its connection over HTTP/1.1, its stream over
+    /// HTTP/2. A response that goes as it is written doesn't count. By default a quarter of the memory that the process
+    /// may use, as `max_buffered_bytes`' is; `usize::MAX` for no limit.
+    pub max_unsent_bytes: usize,
 }
 
 impl Default for ServerConfig {
@@ -138,6 +148,7 @@ impl Default for ServerConfig {
             max_connections: default_max_connections(),
             max_buffered_bytes: default_max_buffered_bytes(),
             max_queued_requests: MAX_QUEUED_REQUESTS,
+            max_unsent_bytes: default_max_buffered_bytes(),
         }
     }
 }
@@ -195,6 +206,8 @@ const STOP_LOOK_MILLIS: u64 = 10;
 const LONGEST_WAIT_MILLIS: u64 = 250;
 /// How often, at most, the poller looks at the HTTP/2 connections for their timeouts.
 const SWEEP_MILLIS: u64 = 100;
+/// How often, at most, the poller logs how many responses were cut for `max_unsent_bytes`.
+const SAY_CUT_MILLIS: u64 = 1000;
 /// How often the poller looks again at a shard whose workers are all out, to tell whether it is stuck.
 const STUCK_LOOK_MILLIS: u64 = 20;
 /// The most events of a stuck shard that a worker takes before it looks at its own shard again.
@@ -238,6 +251,8 @@ pub(crate) struct Shared {
     per_connection: usize,
     /// The bytes of request bodies held, against `max_buffered_bytes`.
     pub(crate) budget: Arc<Budget>,
+    /// The responses that wait for clients that read slowly, against `max_unsent_bytes`.
+    pub(crate) unsent: Arc<Unsent>,
     /// The HTTP/2 requests that have come whole and wait for a worker, against `max_queued_requests`.
     queued: AtomicUsize,
     /// Every HTTP/2 connection that hasn't closed, for the poller's timeouts and for `stop`.
@@ -677,7 +692,15 @@ enum Phase {
     Body(Head, Vec<u8>),
     /// A response that the socket hasn't taken whole, and whether the connection is kept after it. Nothing is read until
     /// it has gone, so the requests that the client sent ahead wait for it.
-    Answer(Outgoing, bool),
+    Answer(Outgoing, bool, Slow),
+}
+
+/// A parked response's place among those that wait, and how fast its client takes it.
+struct Slow {
+    waiter: Waiter,
+    since: Instant,
+    /// The bytes that the socket took since it was first parked.
+    moved: usize,
 }
 
 /// A running server. `join` waits for it, `stop` ends it, `stop_after` drains and then ends it, and `stop_on` ends it
@@ -806,6 +829,11 @@ pub(crate) fn buffered_note(limit: usize) -> String {
     format!("keratine: request bodies held to {} bytes ({} MiB) at once", limit, limit >> 20)
 }
 
+/// What `start` logs of the bytes that the responses waiting for their clients hold at most, `max_unsent_bytes` (#122).
+pub(crate) fn unsent_note(limit: usize) -> String {
+    format!("keratine: responses that wait for slow clients held to {} bytes ({} MiB) at once", limit, limit >> 20)
+}
+
 /// The bytes that `/proc/meminfo`'s `MemTotal` line gives, in kB there.
 pub(crate) fn mem_total(meminfo: &str) -> Option<u64> {
     let line = meminfo.lines().find(|line| line.starts_with("MemTotal:"))?;
@@ -877,6 +905,7 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
         shards.push(Shard::new(waiting, nudge));
     }
     let shard_total = shards.len();
+    let unsent = Arc::new(Unsent::new(app.server_config().max_unsent_bytes));
     let shared = Arc::new(Shared {
         app,
         accepting,
@@ -895,6 +924,7 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
         held,
         per_connection,
         budget,
+        unsent,
         queued: AtomicUsize::new(0),
         h2s: Mutex::new(Vec::new()),
         #[cfg(test)]
@@ -905,6 +935,7 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
     let mut server = Server { addresses, shared, threads: Vec::with_capacity(count + 1) };
     info!(server.shared.app.logs().server, "keratine: {} workers in {} {}", count, shard_total, if shard_total == 1 { "shard" } else { "shards" });
     info!(server.shared.app.logs().server, "{}", buffered_note(server.shared.budget.limit));
+    info!(server.shared.app.logs().server, "{}", unsent_note(server.shared.unsent.limit()));
     // Rattle's std can't raise the soft limit on descriptors to the hard one, as Go and the JVM do, so it says how (#79).
     if let Some((soft, hard)) = descriptor_limits() {
         if let Some(note) = soft_limit_note(soft, hard, server.shared.app.server_config().max_connections) {
@@ -1123,6 +1154,7 @@ fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
     let mut tokens = Vec::new();
     let mut resume_accepting: Option<Instant> = None;
     let mut last_sweep = Instant::now();
+    let mut last_said = Instant::now();
     let mut has_begun_stopping = false;
     // The shard that the next connection goes to: they take turns.
     let mut next_shard = 0usize;
@@ -1219,6 +1251,10 @@ fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
                 shared.is_watching.store(true, Ordering::SeqCst);
             }
         }
+        if now.saturating_duration_since(last_said) >= Duration::from_millis(SAY_CUT_MILLIS) {
+            last_said = now;
+            say_cut(shared);
+        }
         if now.saturating_duration_since(last_sweep) >= Duration::from_millis(SWEEP_MILLIS) {
             last_sweep = now;
             let conns = {
@@ -1270,6 +1306,16 @@ fn look_for_stuck(shared: &Shared, last_woken: &mut [u64]) -> bool {
         }
     }
     is_any_held
+}
+
+/// Logs how many responses were cut for `max_unsent_bytes` since the last look, if any were: one line for all of them, since
+/// they come in floods, and their observers and request log have taken them for answered.
+fn say_cut(shared: &Shared) {
+    let count = shared.unsent.take_cut();
+    if count > 0 {
+        let limit = shared.unsent.limit();
+        warn!(shared.app.logs().server, "keratine: cut {} {} that slow clients kept waiting, to hold them to max_unsent_bytes, {} bytes ({} MiB)", count, if count == 1 { "response" } else { "responses" }, limit, limit >> 20);
+    }
 }
 
 /// The earliest deadline of a parked connection, in any shard, read without the tables' locks.
@@ -1443,6 +1489,10 @@ fn park_or_refuse(shared: &Shared, mut waiting: Waiting) -> Option<Waiting> {
     let deadline = match &mut waiting {
         Waiting::Http1(conn) => {
             conn.is_watched = true;
+            if let Phase::Answer(out, _, slow) = &mut conn.phase {
+                let pace = Pace { left: out.left(), moved: slow.moved, since: slow.since };
+                slow.waiter.note(Wait { held: out.held(), largest: out.held(), pace, place: Place::Http1(token, conn.link.stream.clone()) });
+            }
             Some(conn.deadline)
         }
         Waiting::Http2(conn) => {
@@ -1736,7 +1786,10 @@ fn expire(shared: &Shared, shard: &Shard, now: Instant) {
 /// has read since; what follows the response is left to a worker.
 fn look_again(shared: &Shared, mut conn: Conn) {
     let is_moving = match &mut conn.phase {
-        Phase::Answer(out, _) => conn.link.push(out, SENT_PER_TURN).is_ok_and(|pushed| pushed.is_done || pushed.moved > 0),
+        Phase::Answer(out, _, slow) => conn.link.push(out, SENT_PER_TURN).is_ok_and(|pushed| {
+            slow.moved = slow.moved.saturating_add(pushed.moved);
+            pushed.is_done || pushed.moved > 0
+        }),
         _ => false,
     };
     if !is_moving {
@@ -1750,8 +1803,8 @@ fn look_again(shared: &Shared, mut conn: Conn) {
 /// serves its request, parks it again, or closes it.
 fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
     if let Phase::Answer(..) = conn.phase {
-        if let Phase::Answer(out, keep_alive) = mem::replace(&mut conn.phase, Phase::Head) {
-            if let Some((conn, head, body)) = send_on(shared, conn, out, keep_alive, false) {
+        if let Phase::Answer(out, keep_alive, slow) = mem::replace(&mut conn.phase, Phase::Head) {
+            if let Some((conn, head, body)) = send_on(shared, conn, out, keep_alive, Some(slow)) {
                 serve(shared, conn, head, body);
             }
         }
@@ -1841,7 +1894,7 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
 fn begin_h2(shared: &Shared, mut conn: Conn) {
     let read = conn.inbox.take(conn.inbox.len()).unwrap_or_default();
     let room: Arc<dyn kera_h2::Room> = shared.budget.clone();
-    let (h2_conn, events) = H2Conn::start(conn.tracked, conn.link, conn.peer, conn.shard, conn.is_watched, &read, shared.app.server_config(), room);
+    let (h2_conn, events) = H2Conn::start(conn.tracked, conn.link, conn.peer, conn.shard, conn.is_watched, &read, shared.app.server_config(), room, &shared.unsent);
     shared.h2s.lock().unwrap().push(h2_conn.clone());
     h2::begin(shared, h2_conn, events);
 }
@@ -1950,28 +2003,64 @@ fn answer(shared: &Shared, mut conn: Conn, head: Head, body: Vec<u8>) -> Option<
     // Read after the handler, so that a server that began to drain or to stop meanwhile says so in this response.
     let keep_alive = head.keep_alive && !shared.draining.load(Ordering::SeqCst) && !shared.stopping.load(Ordering::SeqCst);
     let out = response_bytes(response, head.method == Method::Head, keep_alive, head.is_http10);
-    send_on(shared, conn, Outgoing::new(out), keep_alive, true)
+    send_on(shared, conn, Outgoing::new(out), keep_alive, None)
 }
 
 /// Sends what the socket takes of a response: once it has all gone, what follows it, as `after_answer` says; until then
-/// the connection is parked with the rest, and closed if the client takes nothing for `write_timeout`.
-fn send_on(shared: &Shared, mut conn: Conn, mut out: Outgoing, keep_alive: bool, is_first: bool) -> Option<(Conn, Head, Vec<u8>)> {
+/// the connection is parked with the rest, and closed if the client takes nothing for `write_timeout`, or if the
+/// responses that wait are past `max_unsent_bytes` and it would wait longest. `slow` is `None` the first time.
+fn send_on(shared: &Shared, mut conn: Conn, mut out: Outgoing, keep_alive: bool, slow: Option<Slow>) -> Option<(Conn, Head, Vec<u8>)> {
     let pushed = conn.link.push(&mut out, SENT_PER_TURN);
     // The request has been answered and dropped with its body, so the body's room goes back, however long the client takes.
     conn.held.release();
     match pushed {
-        Ok(pushed) if pushed.is_done => after_answer(shared, conn, keep_alive),
+        Ok(pushed) if pushed.is_done => {
+            // Its place goes back first, so that no one cuts the connection for a response that has gone.
+            drop(slow);
+            after_answer(shared, conn, keep_alive)
+        }
         Ok(pushed) => {
-            if is_first || pushed.moved > 0 {
-                conn.deadline = Instant::now() + shared.app.server_config().write_timeout;
+            let now = Instant::now();
+            if slow.is_none() || pushed.moved > 0 {
+                conn.deadline = now + shared.app.server_config().write_timeout;
             }
-            conn.phase = Phase::Answer(out, keep_alive);
+            let slow = match slow {
+                Some(slow) => Slow { moved: slow.moved.saturating_add(pushed.moved), ..slow },
+                // What went before it waited filled the socket's buffer, and says nothing of the client.
+                None => Slow { waiter: Waiter::new(&shared.unsent), since: now, moved: 0 },
+            };
+            conn.phase = Phase::Answer(out, keep_alive, slow);
             park(shared, conn);
+            make_room(shared);
             None
         }
         Err(_) => {
             conn.link.cut();
             None
+        }
+    }
+}
+
+/// While the responses that wait for their clients hold more than `max_unsent_bytes`, cuts the one that would wait longest,
+/// and frees what it held before it looks again. The caller holds no lock.
+pub(crate) fn make_room(shared: &Shared) {
+    if !shared.unsent.may_be_past_limit() {
+        return;
+    }
+    let now = Instant::now();
+    while let Some((id, place)) = shared.unsent.past_limit(now) {
+        match place {
+            Place::Http1(token, stream) => {
+                // Shut first, so that a worker that has it in hand finds it so; a parked one is dropped here.
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                drop(unpark(shared, token));
+            }
+            Place::Http2 => {
+                let conn = shared.h2s.lock().unwrap().iter().find(|conn| conn.waiter() == id).cloned();
+                if let Some(conn) = conn {
+                    h2::cut_longest(shared, &conn, now);
+                }
+            }
         }
     }
 }

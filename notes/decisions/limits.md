@@ -102,13 +102,61 @@ The rest is what the limit doesn't count:
 - **Heads**, at most `max_head_bytes` a connection: 12 MiB for the 768 connections of the default under a soft limit of 1,024 descriptors, and over HTTP/2 at most `max_queued_requests` heads waiting, 64 MiB at 16 KiB.
 - **What handlers build**, bounded by the workers: each holds what its handler makes, so 8 workers that each build 10 MiB hold 80 MiB, whatever the limit.
 - **Responses.**
-  Over HTTP/1.1 a response that the socket doesn't take whole waits in its connection, one a connection, until the client has read it (#101), so the workers no longer bound the responses being sent: `max_connections` does, in number and not in bytes.
-  A client that takes nothing for `write_timeout` is cut, but one that takes a little each time keeps its response in memory for as long as it likes, so an application whose responses are large, and whose clients aren't trusted, should set `max_connections` with their size in mind.
+  One that the socket doesn't take whole waits in memory until its client has read it, so the clients and not the workers bound how many wait; since #122 `max_unsent_bytes` holds them together under a limit of their own ("Responses that wait for their clients (#122)" below).
   Such a response gives its request's body back to the budget once a worker has first tried to send it.
-  Over HTTP/2 a response waits in its stream's `out` in `kera-h2` until the client's window opens, and in the connection's `unsent` until the socket takes it; the connection stops reading past 256 KiB unsent, and `write_timeout` closes it if its client stops reading, but until then one connection can hold the responses of the streams it has open, up to `max_concurrent_streams`, and nothing bounds that sum over the connections in bytes.
 
 **Whether any of it should count.**
 Heads, buffers and handlers' values are bounded already, by `max_head_bytes` and `max_connections`, and by the workers, and the quarter that the default takes leaves the other three quarters for them: the 256 MiB container peaked at 107 MiB with the limit full.
 Counting a buffer's capacity in place of its length was rejected: the capacity changes as bytes come, it would refuse bodies whose pages the kernel never gave, and the factor it adds is under the room the default leaves.
-Responses held for clients that read slowly, over HTTP/2 and since #101 over HTTP/1.1, are the one part that grows with the connections and not the workers, and they should be bounded, but not by this limit: a response exists only after its handler has run, so a 503 for it would throw away work already done, and a client that reads slowly would get its responses refused instead of late.
-Bounding HTTP/2's belongs in the ring of jobs, which could stop giving a connection's queued requests to workers while its unsent bytes are past the mark at which it stops reading; that is left for an issue of its own, since it changes `take_job` and `kera-h2`'s `out`, not the budget.
+Responses held for clients that read slowly are the one part that grows with the connections and not the workers, and they are bounded, but not by this limit: a response exists only after its handler has run, so a 503 for it would throw away work already done, and a client that reads slowly would get its responses refused instead of late.
+
+## Responses that wait for their clients (#122)
+
+A response that its client reads slowly waits in memory whole: over HTTP/1.1 with its parked connection, since #101, and over HTTP/2 in its stream until the client's windows open, or among its connection's bytes until the socket takes them.
+`write_timeout` cuts a client that takes nothing for that long, but one that takes a little each time kept its response for as long as it liked, and nothing bounded their sum.
+Measured first ("Responses that slow clients leave waiting (#122)" in `notes/load.md`): 100 clients that each took a little of a 10 MiB response held 1,031 MB of the server's memory over HTTP/1.1, two connections of 50 streams each held 1,012 MB over HTTP/2, and in a container of 512 MiB the kernel killed the server within seconds.
+
+**`max_unsent_bytes`: a quarter of the memory by default, over every connection and both protocols.**
+What counts is each response that waits, whole, since its memory is let go only when the last of it has gone, and the bytes that an HTTP/2 connection has for a socket that takes no more.
+A response counts from the first time that it can't go as it is written, so one that goes in one write never comes near the count.
+Past the limit, the server cuts the response that would wait longest, and frees its memory, before the worker goes on; over HTTP/1.1 that ends its connection, short of its `Content-Length` and over TLS with no close_notify, and over HTTP/2 it resets its stream with `CANCEL`, as `write_timeout` does, and the connection's other streams go on.
+An HTTP/2 client that opens its windows wide and then doesn't read its socket has many responses in one queue of bytes, of which none can be taken out, so its connection is closed.
+
+**The largest one doesn't count, so the bound is the limit, the largest response, and what the workers have in hand.**
+A program may have a response larger than the limit, and a slow download of it has to end whole when nothing else waits, or only small ones do.
+What a worker makes and hasn't tried to send isn't counted, as before; the workers bound it.
+In a container of 512 MiB, whose limit is 128 MiB, the clients above left the server at 141 MB of resident memory, and its peak was 254 MB, as eight workers made 10 MiB answers at once, each of which is copied behind its head.
+A quarter was taken for the reason that `max_buffered_bytes` takes one: a fixed number protects nothing in a small container and cuts honest clients on a large machine; the two together leave half of the memory for the rest.
+`start` logs it after the bodies' limit, as `keratine: responses that wait for slow clients held to 134217728 bytes (128 MiB) at once`, and the poller logs a warning, a line a second at most, with how many were cut, since the request log and the observers heard of each of them as answered.
+
+**The one that would wait longest, at the rate its client has taken it.**
+The time that the rest of a response will take is what it left divided by what its client took each second since it began to wait, and it is that time, with the size, that the memory is held for.
+What went before it began to wait doesn't count for the rate, since that only filled the socket's buffers.
+A response that has just begun has shown no rate, so every one starts as if its client had taken 16 KiB a second for five seconds: a new one of 10 MiB comes out at about eleven minutes, before a download that has shown 100 KB/s and after a client that takes 1 KB/s, so a flood of new connections doesn't push out a steady download, nor do clients that trickle outlive an honest new one.
+Below the limit no rate is asked of anyone, so at the defaults a download of any slowness ends whole while the server isn't full of them.
+Past it, a download that has longer to go than a new response is taken to have, since its client is slower than 16 KiB a second or since it is much larger, goes before the new ones of a flood: it would hold its memory longer, and nothing tells its client from one that does so on purpose.
+
+**What was rejected.**
+
+- **A least rate, below which a response is cut,** as Kestrel's `MinResponseDataRate`: it cuts an honest slow client with the memory empty, and bounds no memory, since enough clients just above the rate hold as much as they like.
+- **Taking no new requests until there is room:** the clients that hold the memory would stop the server for everyone, which is what #101 ended.
+- **Not giving an HTTP/2 connection's requests to workers while its unsent bytes are past `HIGH_WATER`,** which these notes had proposed: behind a gateway one connection carries many users, and one that reads slowly would stop the others' requests; a client that reads its second response before its first would wait for itself until `write_timeout`.
+  It would bound each connection, too, and not their sum.
+- **Cutting the response that has moved least:** a new one has moved nothing, whoever's it is, and a large one that moves fast may hold less for less time than a small one that hardly moves.
+- **Counting the responses in `max_buffered_bytes`:** slow readers would then make the server refuse uploads.
+
+**How it fits.**
+`keratine-core/src/unsent.rs` has a table of the connections whose responses wait, each with what it holds, its largest response, and the rate of the one that would wait longest; an HTTP/1.1 connection writes its line as it is parked, and an HTTP/2 one wherever it arms its event again, under the lock that it holds.
+The table's lock is the last one taken, and the cut is made with none held.
+The sum is an atomic, read once for an HTTP/2 answer and for an HTTP/1.1 response that waits, so only past the limit does anyone look through the table.
+`ServerConnection` remembers whether any response has waited since it last found none, so an answer that goes at once doesn't have its connection's streams looked through either.
+The count costs nothing that could be measured, and the whole change about 1% of the requests per second over HTTP/2 for `/health`, and nothing over HTTP/1.1 (`notes/load.md`).
+`kera-h2`'s `ServerConnection` says which responses wait with `waiting`, and `cancel` resets one; the policy is the server's.
+An HTTP/2 connection's unsent bytes are kept in pieces now (`pieces.rs`), small ones joined up to 64 KiB so that answers share a write as in #69, and large ones as they came: one buffer for all, grown by doubling and copied down after each write, took up to twice what it held, and the 20 clients with wide windows in the container above left the server at 214 MB, with a peak of 367 MB, where the pieces left it at 121 MB, with a peak of 261 MB.
+
+**Tests.**
+`responses_that_slow_clients_leave_are_held_to_the_limit_and_a_steady_download_ends_whole` has eight clients leave 32 MiB each beside a download of 256 KiB each 20 ms, under room for three and a half: the download ends whole with the request behind it, five of the eight are cut short, and the other three get all of theirs once they read.
+`a_response_larger_than_the_limit_goes_alone_and_beside_small_ones` sends 32 MiB under a limit of 1 MiB.
+`streams_that_wait_for_windows_are_held_to_the_limit_and_the_rest_go_on` has fifteen of a connection's twenty streams reset and the rest read to their end, beside another connection's download, and `a_connection_whose_client_leaves_its_bytes_in_the_socket_is_cut_past_the_limit` closes two connections with wide windows and leaves a third its response.
+`the_response_that_would_wait_longest_is_the_one_cut` checks the choice and the count alone.
+With the limit never enforced, or with the response that would wait shortest cut in place of the longest, each of these but the second failed.

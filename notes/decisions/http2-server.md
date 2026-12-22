@@ -176,6 +176,7 @@ How an answer reaches the socket now, in `keratine-core/src/h2.rs`:
   It changes the atomic from writing to no one with a compare-and-swap, which fails if someone marked more meanwhile; only then does it take the lock again, take what was added, and write again, up to 16 writes in a row, after which the socket's readiness for writing hands the rest to a worker, as it did.
   So an answer takes the lock once, where taking it again after each write, to look for more, would take it twice.
 - **What the socket doesn't take goes back in front,** and the connection is armed for writing, as before; `HIGH_WATER`, `write_timeout` and the linger of a closing connection are unchanged, and a connection whose bytes are in a writer's hands counts as having bytes waiting.
+  Since #122 those bytes are pieces, small ones joined and large ones kept as they came, and `max_unsent_bytes` bounds what they and the streams' waiting bodies hold ("Responses that wait for their clients (#122)" in `decisions/limits.md`).
 - **No one else writes while a writer is out.**
   Reading, the poller's sweep, GOAWAY at a drain or a stop, and a refusal add their frames and mark more for the writer, so no bytes pass another's; a connection closed meanwhile is shut without the TLS layer's close_notify, which could land in the middle of the writer's record.
   A connection whose protocol has finished is closed by the writer once its last bytes have gone, so the writer is made to take the lock again when that is due.

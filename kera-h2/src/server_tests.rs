@@ -402,6 +402,40 @@ fn a_response_waits_for_the_windows() {
 }
 
 #[test]
+fn responses_that_wait_tell_what_they_hold_and_can_be_cancelled() {
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    for (id, length) in [(1, 100_000), (3, 50_000), (5, 10)] {
+        server.receive(&client.get(id, "/large"), now).unwrap();
+        requests(&mut server);
+        server.receive(&window_update(0, 200_000), now).unwrap();
+        server.respond(id, 200, &[], vec![7u8; length], now).unwrap();
+    }
+    server.take_output();
+    // The second and the third went whole, and the first waits, whole in memory, since its window ran out.
+    let of = |server: &mut ServerConnection| -> Vec<(u32, usize, usize, usize)> {
+        server.waiting().iter().map(|waiting| (waiting.stream, waiting.held, waiting.left, waiting.moved)).collect()
+    };
+    assert_eq!(of(&mut server), [(1, 100_000, 34_465, 0)]);
+    server.receive(&window_update(1, 4465), now + Duration::from_secs(1)).unwrap();
+    assert_eq!(of(&mut server), [(1, 100_000, 30_000, 4465)]);
+    assert_eq!(server.waiting()[0].since, now);
+    server.take_output();
+    // A stream that isn't waiting is left alone, and the one that is gets RST_STREAM and lets its body go.
+    server.cancel(3, now);
+    assert!(!server.has_output());
+    server.cancel(1, now);
+    assert_eq!(rst_code(&server.take_output(), 1), Some(ErrorCode::CANCEL.0));
+    assert!(server.waiting().is_empty());
+    assert_eq!(server.open_streams(), 0);
+    // Asked while none waits, it finds the next one that does.
+    server.receive(&client.get(7, "/large"), now).unwrap();
+    requests(&mut server);
+    server.respond(7, 200, &[], vec![7u8; 400_000], now).unwrap();
+    let waiting = of(&mut server);
+    assert_eq!((waiting.len(), waiting[0].0, waiting[0].1), (1, 7, 400_000));
+}
+
+#[test]
 fn a_window_pushed_past_its_limit_is_refused() {
     let (mut server, _, now) = start(ServerConfig::default());
     assert_eq!(connection_error(&mut server, &window_update(0, 0x7fff_ffff), now), ErrorCode::FLOW_CONTROL_ERROR);

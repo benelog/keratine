@@ -108,6 +108,19 @@ pub trait Room: Send + Sync {
     fn give(&self, bytes: usize);
 }
 
+/// A response whose body waits for the client's windows (`ServerConnection::waiting`).
+#[derive(Clone, Copy, Debug)]
+pub struct WaitingResponse {
+    pub stream: u32,
+    /// The bytes of the whole body, which stays in memory until the last of it has gone to the output.
+    pub held: usize,
+    /// The bytes that have yet to go.
+    pub left: usize,
+    /// The bytes that have gone since it began to wait, as `respond` ended.
+    pub moved: usize,
+    pub since: Instant,
+}
+
 /// Why a request is given out before its body has come whole.
 #[derive(Clone, Copy)]
 enum Early {
@@ -144,6 +157,9 @@ struct Stream {
     /// The response's body that has yet to go out, from `sent`.
     out: Vec<u8>,
     sent: usize,
+    /// When the response began to wait for the client's windows, and how much of it had gone by then.
+    waits_since: Instant,
+    waits_from: usize,
     /// What it took of the connection's `Room` for its body, until it is answered, refused or reset.
     room: usize,
 }
@@ -211,6 +227,8 @@ pub struct ServerConnection {
     has_preface: bool,
     has_settings: bool,
     streams: Vec<Stream>,
+    /// A response may wait for the client's windows; while this is false none does, and `waiting` needn't look.
+    may_wait: bool,
     /// The highest stream the client has opened.
     highest: u32,
     /// Streams closed lately: the identifier, and whether the server reset it.
@@ -285,6 +303,7 @@ impl ServerConnection {
             has_preface: false,
             has_settings: false,
             streams: Vec::new(),
+            may_wait: false,
             highest: 0,
             closed: Vec::new(),
             peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
@@ -476,10 +495,43 @@ impl ServerConnection {
             stream.sent = 0;
             stream.since = now;
             self.send(at, now);
+            let stream = &mut self.streams[at];
+            stream.waits_since = now;
+            stream.waits_from = stream.sent;
+            self.may_wait |= stream.is_sending();
         }
         self.tidy(now);
         self.settle_room();
         Ok(())
+    }
+
+    /// The responses whose bodies wait for the client's windows, for a caller that bounds what they hold.
+    /// It costs nothing while none has waited since it last found none.
+    pub fn waiting(&mut self) -> Vec<WaitingResponse> {
+        let mut waiting = Vec::new();
+        if !self.may_wait {
+            return waiting;
+        }
+        for stream in self.streams.iter().filter(|stream| stream.is_sending()) {
+            waiting.push(WaitingResponse {
+                stream: stream.id,
+                held: stream.out.len(),
+                left: stream.out.len() - stream.sent,
+                moved: stream.sent.saturating_sub(stream.waits_from),
+                since: stream.waits_since,
+            });
+        }
+        self.may_wait = !waiting.is_empty();
+        waiting
+    }
+
+    /// Resets a stream whose response waits for the client's windows with `CANCEL`, as `expire` does after
+    /// `write_timeout`, and lets go of what it held; any other stream is left as it is.
+    pub fn cancel(&mut self, id: u32, now: Instant) {
+        if let Some(at) = self.streams.iter().position(|stream| stream.id == id && stream.is_sending()) {
+            self.reset_stream(at, ErrorCode::CANCEL);
+            self.tidy(now);
+        }
     }
 
     /// Resets a stream in hand with `REFUSED_STREAM`, which tells the client that the server didn't act on it, as a
@@ -906,6 +958,8 @@ impl ServerConnection {
             reset: false,
             by_server: false,
             out: Vec::new(),
+            waits_since: now,
+            waits_from: 0,
             sent: 0,
             room: 0,
         });
@@ -1139,6 +1193,14 @@ impl ServerConnection {
     /// last ends the stream.
     fn send(&mut self, at: usize, now: Instant) {
         let mut progressed = false;
+        // The output's memory is taken once for a large body, rather than grown to up to twice what it needs.
+        let stream = &self.streams[at];
+        let windows = usize::try_from(self.send_window.min(stream.send_window)).unwrap_or(0);
+        let whole = windows.min(stream.out.len() - stream.sent);
+        let frame = (self.peer_max_frame_size as usize).max(1);
+        if whole > frame {
+            self.output.reserve(whole.saturating_add((whole / frame).saturating_add(1).saturating_mul(frame::HEADER_LENGTH)));
+        }
         loop {
             let stream = &self.streams[at];
             let left = stream.out.len() - stream.sent;

@@ -33,6 +33,7 @@ How the pieces fit:
   `write_timeout` bounds the wait for the client to take any of it, and starts again when it has, so a slow download goes on for as long as its client reads.
   Linux reports room only once about a third of the socket's buffer is free, so a slow client can be reading and bring no event within `write_timeout`; the poller therefore tries a write when the time is up, and cuts the connection only if the socket takes nothing.
   A response cut that way has no close_notify over TLS, so its client can't take it for a whole one.
+  What the responses that wait hold together is bounded by `max_unsent_bytes` since #122 ("Responses that wait for their clients (#122)" in `decisions/limits.md`).
   What TLS says of its own waits the same way since #123 ("HTTPS: TLS from a crate beside the server (#39)" in `decisions/https.md`), so no worker writes to a socket in blocking mode at all.
 - **A worker serves requests that a client sent ahead.**
   After a response, the bytes already read may hold the next request whole, and the worker serves it without parking, since `epoll` reports only bytes that are still in the socket.
