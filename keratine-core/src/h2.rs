@@ -80,7 +80,8 @@ pub(crate) struct Queue {
 }
 
 struct State {
-    /// Its place among the open connections that `stop` waits for, given up once it has sent its last bytes.
+    /// Its place among the open connections, which it keeps until it closes; `stop` doesn't wait for it once it has sent
+    /// its last bytes and lingers.
     tracked: Option<Tracked>,
     link: Link,
     proto: ServerConnection,
@@ -562,8 +563,11 @@ fn finish_if_done(state: &mut State, now: Instant) {
         }
         let _ = state.link.stream.shutdown(Shutdown::Write);
         state.linger_until = Some(now + Duration::from_millis(LINGER_MILLIS));
-        // Nothing is left to send, so a server that stops doesn't wait for the client to close.
-        state.tracked = None;
+        // Nothing is left to send, so a server that stops doesn't wait for the client to close; the socket is open yet,
+        // so the connection keeps its place under `max_connections` (#138).
+        if let Some(tracked) = state.tracked.as_mut() {
+            tracked.linger();
+        }
     }
 }
 
@@ -599,6 +603,12 @@ pub(crate) fn ready(shared: &Shared, conn: Arc<H2Conn>) {
     {
         let mut state = conn.state.lock().unwrap();
         if state.is_closed {
+            return;
+        }
+        // Looked at here too, since a client that sends all the time may keep the lock from every `sweep`.
+        if state.linger_until.is_some_and(|until| until <= now) {
+            close(&mut state);
+            conn.is_closed.store(true, Ordering::SeqCst);
             return;
         }
         flush(&mut state, now);

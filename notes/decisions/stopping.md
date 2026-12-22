@@ -31,7 +31,8 @@ It differs where Jetty "will start rejecting new requests with status code 503" 
 - **An HTTP/2 response that waits for the client's windows goes on until the deadline.**
   #36's `stop` cut such a response when it closed the connections; now the workers and the poller run on while the server stops, taking WINDOW_UPDATEs and sending what they allow, so the response finishes if the client reads it, and is cut at the deadline if it doesn't.
   A connection that has sent its last bytes and only lingers, reading what the client still sends for up to a second, doesn't hold the stop.
-  Nor does an HTTP/1.1 one that lingers after a refusal (#131, "The server" in `decisions/server.md`), which stays in the table that `max_connections` counts but is left out of what `stop` waits for and of `Stopped::cut`.
+  Nor does an HTTP/1.1 one that lingers after a refusal (#131, "The server" in `decisions/server.md`).
+  Over both protocols such a connection stays in the table that `max_connections` counts (#138) but is left out of what `stop` waits for and of `Stopped::cut`; `stop_does_not_wait_for_a_connection_that_lingers_after_goaway` took a second when it wasn't.
   RFC 9113's two GOAWAYs, a first that names the highest stream id and a second after a round trip, were not taken: a stream that the client opened as the one GOAWAY went is not answered, and the RFC lets the client send it again.
 
 Jetty's `NetworkConnectionLimit` and `QoSHandler`, on the same page, limit the connections and the requests in hand; they were left out here, and #63 answers them ("Limits on connections, bodies and waiting requests (#63)" in `decisions/limits.md`).

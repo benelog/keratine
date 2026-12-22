@@ -535,6 +535,70 @@ fn a_flood_of_pings_is_bounded() {
     server.stop();
 }
 
+/// A client that broke the protocol, with DATA on stream 0, and has read its GOAWAY and the server's end: until it
+/// closes, or a second has passed, the server lingers and drops what it sends.
+fn sent_away(port: u16) -> H2Client {
+    let mut client = H2Client::connect(port, &[]);
+    client.data(0, b"x", false);
+    assert_eq!(client.goaway(), Some(ErrorCode::PROTOCOL_ERROR.0));
+    client
+}
+
+#[test]
+fn connections_that_linger_after_goaway_count_against_the_limit() {
+    let server = h2_app(ServerConfig { max_connections: 2, ..quick() });
+    let port = server.port();
+    let shared = server.shared();
+    let ask = || {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.write_all(b"GET /hello/a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        stream
+    };
+    let is_answered = |stream: &mut TcpStream, within: u64| {
+        stream.set_read_timeout(Some(Duration::from_millis(within))).unwrap();
+        let mut start = [0u8; 15];
+        stream.read_exact(&mut start).is_ok_and(|()| &start == b"HTTP/1.1 200 OK")
+    };
+    // Each client keeps its socket, so the server is at its limit, and one more waits in the backlog until one closes.
+    let first = sent_away(port);
+    let _second = sent_away(port);
+    let mut third = ask();
+    assert!(!is_answered(&mut third, 300), "a connection past the limit was served");
+    assert_eq!(shared.connections(), 2);
+    let closed = Instant::now();
+    drop(first);
+    assert!(is_answered(&mut third, 2000));
+    assert!(closed.elapsed() < Duration::from_millis(300), "took {:?}", closed.elapsed());
+    drop(third);
+    crate::tests::wait_until(|| shared.connections() == 0);
+
+    // Clients that keep their sockets longer, one silent and one that goes on sending, hold their places for a second.
+    let started = Instant::now();
+    let _silent = sent_away(port);
+    let mut busy = sent_away(port);
+    let sending = thread::spawn(move || {
+        while busy.stream.write_all(&[0; 1000]).is_ok() {
+            assert!(started.elapsed() < Duration::from_secs(5), "still taken after {:?}", started.elapsed());
+        }
+        started.elapsed()
+    });
+    let mut fourth = ask();
+    assert!(is_answered(&mut fourth, 3000));
+    assert!(started.elapsed() >= Duration::from_secs(1), "took {:?}", started.elapsed());
+    assert!(sending.join().unwrap() >= Duration::from_secs(1));
+    server.stop();
+}
+
+#[test]
+fn stop_does_not_wait_for_a_connection_that_lingers_after_goaway() {
+    let server = h2_app(quick());
+    let _client = sent_away(server.port());
+    assert_eq!(server.shared().connections(), 1);
+    let stopped = server.stop();
+    assert_eq!(stopped.cut, 0);
+    assert!(stopped.took < Duration::from_millis(700), "took {:?}", stopped.took);
+}
+
 #[test]
 fn a_response_that_waits_for_windows_goes_on_while_the_server_stops() {
     // 200,000 bytes against the client's first window of 65,535: the rest waits for WINDOW_UPDATE.

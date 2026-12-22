@@ -117,7 +117,8 @@ pub struct ServerConfig {
     pub drain_after_signal: Duration,
     /// The most connections open at once, over every listener: at the limit the server stops accepting, and a new
     /// connection waits in the kernel's backlog until one closes. One whose request was refused counts until its client
-    /// has closed it or has sent nothing for a second. By default three quarters of the descriptors that
+    /// has closed it or has sent nothing for a second, and an HTTP/2 one that was sent away with GOAWAY until its client
+    /// has closed it or a second has passed. By default three quarters of the descriptors that
     /// `ulimit -n` allows, keeping a quarter, at most 1,024, for the program's files and database connections, so that
     /// the connections run out before the descriptors do; `usize::MAX` for no limit but the descriptors.
     pub max_connections: usize,
@@ -576,8 +577,8 @@ impl Drop for Held {
 }
 
 /// The sockets of the open connections, by descriptor: `stop` waits until there are none, and shuts those that are
-/// left at its deadline. A connection is counted from its accept until it closes, or, over HTTP/2, until it has sent
-/// its last bytes and only lingers; an HTTP/1.1 one that lingers is still counted, but `stop` doesn't wait for it.
+/// left at its deadline. A connection is counted from its accept until it closes, over both protocols; one that has sent
+/// its last bytes and only lingers is still counted, but `stop` doesn't wait for it.
 ///
 /// A descriptor is here only while the `Tracked` that put it here lives, and each `Tracked` lives in the struct that
 /// owns its socket and is dropped no later than the socket is closed, so a number here never names a descriptor that
@@ -611,7 +612,7 @@ pub(crate) struct Tracked {
 
 impl Tracked {
     /// Its connection has sent its last bytes and only lingers: `stop` no longer waits for it.
-    fn linger(&mut self) {
+    pub(crate) fn linger(&mut self) {
         if self.index.is_some() && !self.is_lingering {
             self.is_lingering = true;
             self.open.sockets.lock().unwrap().lingering += 1;
