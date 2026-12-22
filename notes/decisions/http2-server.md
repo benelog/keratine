@@ -61,7 +61,8 @@ A refusal that answers before the request's end is followed by RST_STREAM with `
 The last 128 streams that closed are remembered with whether the server reset them, so that frames still on their way to a stream the server reset are dropped, as 5.1 asks.
 
 **Flow control both ways** (5.2, 6.9).
-A response's DATA goes out as the client's windows allow, in frames that fit its `SETTINGS_MAX_FRAME_SIZE`, and waits for WINDOW_UPDATE within `write_timeout`, counted from the last DATA that went, after which the stream is reset with `CANCEL`.
+A response's DATA goes out as the client's windows allow, in frames that fit its `SETTINGS_MAX_FRAME_SIZE`, and waits for WINDOW_UPDATE within `write_timeout`, after which the stream is reset with `CANCEL`.
+The responses that wait for the connection's window share it in turns, and `write_timeout` counts from the last DATA of the window that a response waits for, its stream's or the connection's ("Streams share the connection's window in turns (#130)" below).
 A request's body is bounded by `max_body_bytes` for each stream.
 The connection's window is given back as bytes come, once half of it has been taken; a stream's own window is given back only while the bodies that the connection holds come to no more than `max_body_bytes`, or to the oldest stream that is still sending one.
 So the streams of one connection hold at most `max_body_bytes` of bodies together, plus the oldest's own, plus a window of 65,535 for each of the others: about 26 MiB with the defaults, against the 10 MiB of one HTTP/1.1 connection, and the oldest body always finishes, so the streams can't wait on each other for ever.
@@ -240,3 +241,34 @@ Rejected:
 
 - Folding `job_done` into the same worker's next take, as the issue proposed first: a worker that waits on its sockets before it takes again would hold its count of one in hand through the wait, up to 10 s, and leave a connection at its limit out of the ring meanwhile, so it would have to settle the count before each wait, taking the lock anyway; the queue's own lock counts it with no lock shared by every worker.
 - A ring for each shard (#59), with a worker taking from another shard's when its own is empty: the waits fell below a quarter without it, and it would split the one order in which connections take turns into one for each shard; it stays the next step if the ring's waits come back.
+
+### Streams share the connection's window in turns (#130)
+
+Until #130 a WINDOW_UPDATE for the connection went to the oldest response that waited, which took all of it, so a second response sent nothing until the first had ended, and `expire` counted `write_timeout` from each stream's own last DATA.
+A client with large stream windows and the default connection window, reading two responses of 1.6 MB from `example-todo` at 40 KB/s, got `RST_STREAM` with `CANCEL` on the second after 30 seconds, with none of its bytes.
+
+- **The responses that wait take turns, a DATA frame each.**
+  `send_all` starts with the stream after the one that sent last and goes round until the connection's window is used or every response waits for its own window, so a client that opens the window by less than a frame at a time still feeds each of them.
+  The stream that sent last is remembered by its identifier and not its place in the table, since `tidy` moves the places when a stream goes; the identifiers rise along the table, so the next turn is that of the first one above it, or of the first of all.
+- **An answer handed in by `respond` sends at once what the windows allow.**
+  It passes no one: while the connection's window is open, every other response that waits does so for its own stream's.
+- **`write_timeout` counts from the last DATA of the window that a response waits for.**
+  Turns alone wouldn't end the resets, since each of a hundred responses to a slow client may wait longer than that for its next turn.
+  A stream whose own window is open waits for the connection's alone, so its time runs from the connection's last DATA, whichever stream sent it; one whose own window is closed keeps its own time, since its client is the one that holds it back, however much the other streams send.
+  A client that never opens the connection's window is still cut after `write_timeout`, with every response that waits for it.
+  A client may close an open window by lowering `SETTINGS_INITIAL_WINDOW_SIZE` (6.9.2), and the time that the stream waited behind others until then doesn't count.
+- **What waits is bounded by `max_unsent_bytes`, as before.**
+  A client that takes a little of one response now keeps all of its connection's, where each had to be fed before, and responses that advance together are held longer than ones that end one after another, so more of that memory is the limit's to bound and less the timeout's.
+  The rate that `waiting` shows of a stream is what its turns gave it since it began to wait, so the server's choice of the response that would wait longest reads each stream's share of the connection, where all but the oldest had shown none.
+
+A turn costs a header of nine bytes, the copy of its frame and nothing of the rest of its body; the output's memory is taken once for all the turns that a WINDOW_UPDATE gives, and what comes while no response waits has no stream looked at.
+
+The turns count frames and not bytes, so the client's openings decide the shares when they cut a frame short each time: two responses whose window opens by 20,000 bytes at a time send 16,384 and 3,616 of each.
+None is left out, and the client chooses the openings, so a count of the bytes left of a turn wasn't worth its state.
+
+Tests in `kera-h2/src/server_tests.rs`, each of which failed with the code as it was: two responses that advance together as the window opens by 4,000 bytes at a time, a turn that goes on after the stream that sent last has gone, ten responses that each wait 30 seconds for a turn under a `write_timeout` of 5, one whose own window stays closed reset while the connection sends, and one whose own window a SETTINGS closes.
+
+Rejected:
+
+- Priorities (RFC 9218), which would let a client say what it wants first: a scheme to parse and keep, where equal turns already end the starvation.
+- Resetting the time of every stream that waits when the connection sends: it walks them all for each frame, where one time for the connection says the same.

@@ -435,6 +435,136 @@ fn responses_that_wait_tell_what_they_hold_and_can_be_cancelled() {
     assert_eq!((waiting.len(), waiting[0].0, waiting[0].1), (1, 7, 400_000));
 }
 
+/// Answers each of `streams` with a body of `length` bytes, once their stream windows are opened to 2^20 bytes more.
+fn answer_large(server: &mut ServerConnection, client: &mut Client, streams: &[u32], length: usize, now: Instant) {
+    for &id in streams {
+        let mut bytes = client.get(id, "/large");
+        bytes.extend_from_slice(&window_update(id, 1 << 20));
+        server.receive(&bytes, now).unwrap();
+        requests(server);
+        server.respond(id, 200, &[], vec![id as u8; length], now).unwrap();
+    }
+}
+
+/// The DATA frames that the server sent, as their streams and lengths.
+fn turns(server: &mut ServerConnection) -> Vec<(u32, u32)> {
+    let sent = frames(&server.take_output());
+    sent.iter().filter(|(header, _)| header.kind == frame::DATA).map(|(header, _)| (header.stream, header.length)).collect()
+}
+
+#[test]
+fn responses_that_wait_for_the_connection_take_turns() {
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    answer_large(&mut server, &mut client, &[1, 3], 100_000, now);
+    // The first took what the connection's window let go before the second came.
+    let mut got = [data_of(&server.take_output(), 1).0.len(), 0];
+    assert_eq!(got[0], 65535);
+    // Opened by less than a frame at a time, the window feeds one and then the other.
+    for step in 0..8 {
+        server.receive(&window_update(0, 4000), now).unwrap();
+        let id = if step % 2 == 0 { 3 } else { 1 };
+        assert_eq!(turns(&mut server), [(id, 4000)]);
+        got[(id / 2) as usize] += 4000;
+    }
+    assert_eq!(got, [81_535, 16_000]);
+    // By more, it lets each send a frame, and what is left goes to the one whose turn it is.
+    server.receive(&window_update(0, 34_768), now).unwrap();
+    assert_eq!(turns(&mut server), [(3, 16384), (1, 16384), (3, 2000)]);
+    // A response that ends leaves its turns to the other, which ends whole too.
+    server.receive(&window_update(0, 1 << 20), now).unwrap();
+    let out = server.take_output();
+    let (first, first_ended) = data_of(&out, 1);
+    let (second, second_ended) = data_of(&out, 3);
+    assert_eq!((first.len(), first_ended), (100_000 - 81_535 - 16384, true));
+    assert_eq!((second.len(), second_ended), (100_000 - 16_000 - 16384 - 2000, true));
+    assert!(first.iter().all(|byte| *byte == 1) && second.iter().all(|byte| *byte == 3));
+    assert_eq!(server.open_streams(), 0);
+}
+
+#[test]
+fn a_turn_goes_on_after_a_stream_that_has_gone() {
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    answer_large(&mut server, &mut client, &[1, 3, 5, 7], 100_000, now);
+    server.take_output();
+    server.receive(&window_update(0, 100), now).unwrap();
+    server.receive(&window_update(0, 100), now).unwrap();
+    assert_eq!(turns(&mut server), [(3, 100), (5, 100)]);
+    // The one that sent last goes, and one before it, so every index changes and the turn is still the next one's.
+    server.cancel(5, now);
+    server.receive(&rst(1, ErrorCode::CANCEL), now).unwrap();
+    server.take_output();
+    for id in [7, 3, 7] {
+        server.receive(&window_update(0, 100), now).unwrap();
+        assert_eq!(turns(&mut server), [(id, 100)]);
+    }
+}
+
+#[test]
+fn a_response_behind_others_outlasts_write_timeout_while_the_connection_sends() {
+    let config = ServerConfig { write_timeout: Duration::from_secs(5), ..ServerConfig::default() };
+    let (mut server, mut client, now) = start(config);
+    let at = |seconds: u64| now + Duration::from_secs(seconds);
+    let ids = [1, 3, 5, 7, 9, 11, 13, 15, 17, 19];
+    answer_large(&mut server, &mut client, &ids, 100_000, now);
+    server.take_output();
+    // The client opens the window every 3 seconds, so each response waits up to 30 for its turn.
+    let mut fed = Vec::new();
+    for step in 1..=10 {
+        server.expire(at(3 * step));
+        server.receive(&window_update(0, 1000), at(3 * step)).unwrap();
+        fed.extend(turns(&mut server).iter().map(|(id, _)| *id));
+    }
+    assert_eq!(fed, [3, 5, 7, 9, 11, 13, 15, 17, 19, 1]);
+    // Once the connection sends nothing either, they are reset, every one, after write_timeout.
+    server.expire(at(34));
+    assert_eq!(server.open_streams(), 10);
+    server.expire(at(35));
+    let out = server.take_output();
+    assert!(ids.iter().all(|id| rst_code(&out, *id) == Some(ErrorCode::CANCEL.0)));
+    assert_eq!(server.open_streams(), 0);
+}
+
+#[test]
+fn a_response_whose_own_window_stays_closed_is_reset_while_the_connection_sends() {
+    let config = ServerConfig { write_timeout: Duration::from_secs(5), ..ServerConfig::default() };
+    let (mut server, mut client, now) = start(config);
+    let at = |seconds: u64| now + Duration::from_secs(seconds);
+    // The first stream's own window is 100 bytes, and stays so; the others' are large.
+    server.receive(&settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 100)]), now).unwrap();
+    server.receive(&client.get(1, "/large"), now).unwrap();
+    requests(&mut server);
+    server.respond(1, 200, &[], vec![1; 100_000], now).unwrap();
+    answer_large(&mut server, &mut client, &[3, 5], 100_000, now);
+    assert_eq!(data_of(&server.take_output(), 1).0.len(), 100);
+    // The third sends at 4 seconds, and the second, which has waited for the connection since the start, stays.
+    server.receive(&window_update(0, 1000), at(4)).unwrap();
+    assert_eq!(turns(&mut server), [(5, 1000)]);
+    server.expire(at(5));
+    let out = server.take_output();
+    assert_eq!([1, 3, 5].map(|id| rst_code(&out, id)), [Some(ErrorCode::CANCEL.0), None, None]);
+}
+
+#[test]
+fn a_response_whose_own_window_settings_close_keeps_the_time_it_had() {
+    let config = ServerConfig { write_timeout: Duration::from_secs(5), ..ServerConfig::default() };
+    let (mut server, mut client, now) = start(config);
+    let at = |seconds: u64| now + Duration::from_secs(seconds);
+    server.receive(&settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 1 << 20)]), now).unwrap();
+    for id in [1, 3] {
+        server.receive(&client.get(id, "/large"), now).unwrap();
+        requests(&mut server);
+        server.respond(id, 200, &[], vec![1; 100_000], now).unwrap();
+    }
+    server.receive(&window_update(0, 1000), at(4)).unwrap();
+    server.take_output();
+    // Until now the first waited behind the second, whose DATA went 2 seconds ago, so its time runs from there.
+    server.receive(&settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 0)]), at(6)).unwrap();
+    server.expire(at(8));
+    assert_eq!(server.open_streams(), 2);
+    server.expire(at(9));
+    assert_eq!(server.open_streams(), 0);
+}
+
 #[test]
 fn a_window_pushed_past_its_limit_is_refused() {
     let (mut server, _, now) = start(ServerConfig::default());

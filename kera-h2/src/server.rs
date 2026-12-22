@@ -9,10 +9,10 @@
 //! streams at once can't make the server run more requests at a time than that.
 //!
 //! Flow control runs both ways (5.2, 6.9). A response's DATA goes out as the client's windows allow, and waits for
-//! WINDOW_UPDATE. A request's body is given back to the connection's window as it comes, but to a stream's own window
-//! only while the bodies that the connection holds come to no more than `max_body_bytes`, or for the oldest stream
-//! that is still sending one, so that one connection holds about what one HTTP/1.1 connection may, and the oldest
-//! body always finishes.
+//! WINDOW_UPDATE; the responses that wait for the connection's window take turns, a DATA frame each. A request's body
+//! is given back to the connection's window as it comes, but to a stream's own window only while the bodies that the
+//! connection holds come to no more than `max_body_bytes`, or for the oldest stream that is still sending one, so that
+//! one connection holds about what one HTTP/1.1 connection may, and the oldest body always finishes.
 //!
 //! There is no clock here: `receive`, `respond` and `expire` take the time, and `expire` enforces the timeouts.
 
@@ -57,7 +57,8 @@ pub struct ServerConfig {
     pub head_timeout: Duration,
     /// How long a request's body may take to come whole, from its head.
     pub body_timeout: Duration,
-    /// How long a response may wait for the client's windows between two DATA frames.
+    /// How long a response may wait for the client's windows: for its stream's own window, since its last DATA; for the
+    /// connection's alone, which the streams share in turns, since the last DATA of any stream.
     pub write_timeout: Duration,
     /// How long a connection may stay with no stream open before the server ends it with GOAWAY.
     pub idle_timeout: Duration,
@@ -145,7 +146,8 @@ struct Stream {
     send_window: i64,
     /// Bytes that came and that no WINDOW_UPDATE has given back to the stream yet.
     taken: u32,
-    /// When the body began to come, or when the response's DATA last went out.
+    /// When the body began to come, or since when the response waits for the stream's own window: when its DATA last
+    /// went out. While that window is open, it waits for the connection's, and `data_since` counts too.
     since: Instant,
     /// The request has been given out, and its response hasn't come.
     in_hand: bool,
@@ -229,6 +231,10 @@ pub struct ServerConnection {
     streams: Vec<Stream>,
     /// A response may wait for the client's windows; while this is false none does, and `waiting` needn't look.
     may_wait: bool,
+    /// The stream that sent the last DATA, and when: the next turn is of a stream after it. It is kept by its
+    /// identifier, which says whose turn it is even once the stream has gone.
+    data_last: u32,
+    data_since: Instant,
     /// The highest stream the client has opened.
     highest: u32,
     /// Streams closed lately: the identifier, and whether the server reset it.
@@ -304,6 +310,8 @@ impl ServerConnection {
             has_settings: false,
             streams: Vec::new(),
             may_wait: false,
+            data_last: 0,
+            data_since: now,
             highest: 0,
             closed: Vec::new(),
             peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
@@ -494,7 +502,10 @@ impl ServerConnection {
             stream.out = body;
             stream.sent = 0;
             stream.since = now;
-            self.send(at, now);
+            // While the connection's window is open no other response waits for it, so this one passes none.
+            let whole = self.sendable(at);
+            self.reserve_data(whole, 1);
+            while self.send_frame(at, now) {}
             let stream = &mut self.streams[at];
             stream.waits_since = now;
             stream.waits_from = stream.sent;
@@ -548,7 +559,8 @@ impl ServerConnection {
 
     /// Enforces the timeouts at `now`: a field block that hasn't come whole in `head_timeout` ends the connection; a
     /// body that hasn't in `body_timeout` is given out as `TimedOut`; a response that has waited `write_timeout` for
-    /// the client's windows is reset with `CANCEL`; and a connection with no stream for `idle_timeout` goes away.
+    /// the client's windows is reset with `CANCEL`, where one that waits for the connection's window alone has waited
+    /// since the connection last sent DATA; and a connection with no stream for `idle_timeout` goes away.
     pub fn expire(&mut self, now: Instant) {
         if self.failure.is_some() {
             return;
@@ -560,10 +572,12 @@ impl ServerConnection {
             }
         }
         for at in 0..self.streams.len() {
-            let elapsed = now.saturating_duration_since(self.streams[at].since);
-            if self.streams[at].is_receiving() && elapsed >= self.config.body_timeout {
+            let stream = &self.streams[at];
+            if stream.is_receiving() && now.saturating_duration_since(stream.since) >= self.config.body_timeout {
                 self.give_out_early(at, Early::TimedOut);
-            } else if self.streams[at].is_sending() && elapsed >= self.config.write_timeout {
+            } else if stream.is_sending()
+                && now.saturating_duration_since(self.waiting_since(stream)) >= self.config.write_timeout
+            {
                 self.reset_stream(at, ErrorCode::CANCEL);
             }
         }
@@ -732,6 +746,11 @@ impl ServerConnection {
                 SETTINGS_INITIAL_WINDOW_SIZE => {
                     let old = self.peer_initial_window;
                     for stream in &mut self.streams {
+                        // One that waited for the connection's window may wait for its own from here on, and what it
+                        // waited behind other streams doesn't count.
+                        if stream.is_sending() && stream.send_window > 0 {
+                            stream.since = stream.since.max(self.data_since);
+                        }
                         let changed = if value >= old {
                             rules::grow_window(stream.send_window, value - old)
                         } else {
@@ -1180,56 +1199,75 @@ impl ServerConnection {
         }
     }
 
-    /// Sends what the windows allow of every response that waits.
-    fn send_all(&mut self, now: Instant) {
-        for at in 0..self.streams.len() {
-            if self.streams[at].is_sending() && !self.streams[at].reset {
-                self.send(at, now);
-            }
+    /// Since when a response that isn't whole yet has waited for the client: a stream whose own window is open waits
+    /// only for the connection's, which other streams may be using, so its time runs from the connection's last DATA.
+    fn waiting_since(&self, stream: &Stream) -> Instant {
+        if stream.send_window > 0 {
+            stream.since.max(self.data_since)
+        } else {
+            stream.since
         }
     }
 
-    /// Sends as much of a stream's response as the windows allow, in frames that fit the client's frame size; the
-    /// last ends the stream.
-    fn send(&mut self, at: usize, now: Instant) {
-        let mut progressed = false;
-        // The output's memory is taken once for a large body, rather than grown to up to twice what it needs.
+    /// How much of a stream's response its own window lets go; the connection's may hold it back still.
+    fn sendable(&self, at: usize) -> usize {
         let stream = &self.streams[at];
-        let windows = usize::try_from(self.send_window.min(stream.send_window)).unwrap_or(0);
-        let whole = windows.min(stream.out.len() - stream.sent);
+        usize::try_from(stream.send_window).unwrap_or(0).min(stream.out.len() - stream.sent)
+    }
+
+    /// Sends what the windows allow of the responses that wait, which take turns, a DATA frame each. The first turn is
+    /// of the stream after the one that sent last, so that a client that opens the connection's window by less than a
+    /// frame at a time still feeds each of them.
+    fn send_all(&mut self, now: Instant) {
+        if !self.may_wait || self.send_window <= 0 {
+            return;
+        }
+        // The indices hold until `tidy`, and the streams stand in the order of their identifiers.
+        let mut turns: Vec<usize> = (0..self.streams.len()).filter(|at| self.sendable(*at) > 0).collect();
+        let next = turns.iter().position(|at| self.streams[*at].id > self.data_last).unwrap_or(0);
+        turns.rotate_left(next);
+        let whole = turns.iter().fold(0usize, |sum, at| sum.saturating_add(self.sendable(*at)));
+        self.reserve_data(whole, turns.len());
+        while !turns.is_empty() && self.send_window > 0 {
+            turns.retain(|at| self.send_frame(*at, now));
+        }
+    }
+
+    /// Takes the output's memory once for the DATA of `count` streams that have `whole` bytes to send, as far as the
+    /// connection's window lets them go, rather than let it grow to up to twice what it needs.
+    fn reserve_data(&mut self, whole: usize, count: usize) {
+        let whole = whole.min(usize::try_from(self.send_window).unwrap_or(0));
         let frame = (self.peer_max_frame_size as usize).max(1);
         if whole > frame {
-            self.output.reserve(whole.saturating_add((whole / frame).saturating_add(1).saturating_mul(frame::HEADER_LENGTH)));
+            let frames = (whole / frame).saturating_add(count);
+            self.output.reserve(whole.saturating_add(frames.saturating_mul(frame::HEADER_LENGTH)));
         }
-        loop {
-            let stream = &self.streams[at];
-            let left = stream.out.len() - stream.sent;
-            if left == 0 {
-                break;
-            }
-            let room = self.send_window.min(stream.send_window).min(self.peer_max_frame_size as i64);
-            if room <= 0 {
-                break;
-            }
-            let count = left.min(room as usize);
-            let start = stream.sent;
-            let ends = count == left;
-            write::data(&mut self.output, stream.id, &stream.out[start..start + count], ends);
-            self.send_window -= count as i64;
-            let stream = &mut self.streams[at];
-            stream.send_window -= count as i64;
-            stream.sent += count;
-            progressed = true;
-            if ends {
-                stream.out = Vec::new();
-                stream.sent = 0;
-                self.response_ended(at);
-                break;
-            }
+    }
+
+    /// Sends a stream's next DATA frame, as long as the windows and the client's frame size allow, if they allow any;
+    /// the last ends the stream. Gives whether they allow another.
+    fn send_frame(&mut self, at: usize, now: Instant) -> bool {
+        let count = self.sendable(at).min(usize::try_from(self.send_window).unwrap_or(0)).min(self.peer_max_frame_size as usize);
+        if count == 0 {
+            return false;
         }
-        if progressed {
-            self.streams[at].since = now;
+        let stream = &mut self.streams[at];
+        let end = stream.sent + count;
+        let ends = end == stream.out.len();
+        write::data(&mut self.output, stream.id, &stream.out[stream.sent..end], ends);
+        self.send_window -= count as i64;
+        stream.send_window -= count as i64;
+        stream.sent = end;
+        stream.since = now;
+        self.data_last = stream.id;
+        self.data_since = now;
+        if ends {
+            stream.out = Vec::new();
+            stream.sent = 0;
+            self.response_ended(at);
+            return false;
         }
+        self.send_window > 0 && self.sendable(at) > 0
     }
 
     /// The response has ended: the stream half-closes, or closes; a request that hasn't ended is asked to stop with
