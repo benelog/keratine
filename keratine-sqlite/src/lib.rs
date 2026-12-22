@@ -19,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use keratine_db::{percent_decode, Connect, Connection, Database, DbError, DbTarget, Driver, ErrorKind, Fetch, PoolConfig, Row, TransactionOptions, Value};
-use keratine_sqlite_sql::{holds_no_statement, returning_integer, returning_rowid, starts_with_keyword, upsert_returning};
+use keratine_sqlite_sql::{holds_no_statement, may_update, refused_key, returning_integer, returning_rowid, starts_with_keyword};
 
 const SQLITE_OK: i32 = 0;
 /// SQL that SQLite can't prepare, and an error that an expression raises as it runs.
@@ -724,17 +724,22 @@ impl SqliteConnection {
         })
     }
 
-    /// Runs `returning`, an INSERT whose last returned column is the key, and gives the last row's; of its rows, none
-    /// is an error.
-    fn insert_returning(&mut self, returning: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
+    /// Runs the INSERT `sql` with its key returned, and gives the last row's; of its rows, none is an error. If the key is
+    /// no integer or no column, SQLite undoes the statement.
+    fn insert_returning(&mut self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
         let mut last = None;
-        self.query_each(returning, params, Fetch::Configured, &mut |row| {
+        let ran = self.query_each(&returning_integer(sql, key), params, Fetch::Configured, &mut |row| {
             last = Some(row.get_at::<i64>(row.len().saturating_sub(1)));
             Ok(())
-        })?;
+        });
+        if let Err(error) = ran {
+            return Err(match refused_key(error.message(), key) {
+                Some(message) => DbError::from_database(error.kind(), error.code().unwrap_or(SQLITE_ERROR), None, &message),
+                None => error,
+            });
+        }
         match last {
-            Some(Ok(id)) => Ok(id),
-            Some(Err(_)) => Err(DbError::statement(&format!("the row's {} is not an integer", key))),
+            Some(id) => id,
             None => Err(DbError::statement("the INSERT added no row")),
         }
     }
@@ -764,28 +769,20 @@ impl Connection for SqliteConnection {
     ///
     /// Two kinds of INSERT ask for the column `key` with `RETURNING` instead, since the last insert id then stays at an
     /// earlier insert's: one that may update a row in place of adding one, `ON CONFLICT … DO UPDATE` (#110), and one
-    /// into a `WITHOUT ROWID` table (#120), which writes no row if the key is no integer or no column.
+    /// into a `WITHOUT ROWID` table (#120). Neither writes a row if the key is no integer or no column (#128).
     /// Of several rows, each way gives the last one's.
     fn insert(&mut self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
         let inserts = starts_with_keyword(sql, "INSERT") || starts_with_keyword(sql, "REPLACE");
         if !inserts {
             return Err(DbError::usage("insert takes an INSERT or a REPLACE, whose new row has the key"));
         }
-        if let Some(returning) = upsert_returning(sql, key) {
-            return self.insert_returning(&returning, params, key);
+        if may_update(sql) {
+            return self.insert_returning(sql, params, key);
         }
         if let Some(id) = self.insert_with_rowid(sql, params)? {
             return Ok(id);
         }
-        self.insert_returning(&returning_integer(sql, key), params, key).map_err(|error| match error.code() {
-            Some(code) if code == SQLITE_ERROR => DbError::from_database(
-                error.kind(),
-                code,
-                None,
-                &format!("no row was added: its table has no rowid, and insert can't give {} as an integer: {}", key, error.message()),
-            ),
-            _ => error,
-        })
+        self.insert_returning(sql, params, key)
     }
 
     /// SQLite runs every transaction as serializable, so each isolation level is already met.

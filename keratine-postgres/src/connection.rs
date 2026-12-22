@@ -17,6 +17,8 @@ use crate::{PostgresOptions, SslMode};
 const NO_SUCH_STATEMENT: &str = "26000";
 /// SQLSTATE 0A000, which a kept statement gets when its table changed so that its result's columns differ.
 const FEATURE_NOT_SUPPORTED: &str = "0A000";
+/// SQLSTATE 42883, which `insert` gets for a key whose type has no `&` with a `bigint`.
+const UNDEFINED_FUNCTION: &str = "42883";
 
 /// One connection to a PostgreSQL server.
 pub struct PostgresConnection {
@@ -897,12 +899,20 @@ impl Connection for PostgresConnection {
 
     /// PostgreSQL has no generated id to report after an INSERT, so the statement asks for the column with
     /// `RETURNING`, as PostgreSQL's JDBC driver does for generated keys, and one with a `RETURNING` of its own returns
-    /// it after its own columns, so the key is the last.
+    /// it after its own columns, so the key is the last. If the key's type is no integer, the server refuses the
+    /// statement before it runs (#128).
     fn insert(&mut self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
-        let rows = self.query(&sql::with_returning(sql, key), params)?;
+        let rows = match self.query(&sql::with_returning(sql, &sql::integer_column(key)), params) {
+            // The types' names are the server's, and the rest of its message is in its language.
+            Err(error) if error.sql_state() == Some(UNDEFINED_FUNCTION) && error.message().contains(" & bigint") => {
+                let message = format!("no row was added or changed: insert can't give {} as an integer: {}", key, error.message());
+                return Err(DbError::with_sql_state(error.kind(), UNDEFINED_FUNCTION, &message));
+            }
+            ran => ran?,
+        };
         match rows.first().map(|row| row.get_at::<i64>(row.len().saturating_sub(1))) {
             Some(Ok(id)) => Ok(id),
-            Some(Err(_)) => Err(DbError::statement(&format!("the generated {} is not an integer", key))),
+            Some(Err(_)) => Err(DbError::statement(&format!("the row's {} is NULL, not an integer", key))),
             None => Err(DbError::statement("the INSERT added no row")),
         }
     }

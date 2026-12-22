@@ -134,6 +134,7 @@ A method that reads input from the server returns `Err` on anything malformed: a
 The trait has no default for it, since each database has its own source: SQLite and MySQL report the id with the INSERT's reply, and their drivers return it.
 SQLite's says nothing of a row that an upsert updated, nor of one in a `WITHOUT ROWID` table, so for `ON CONFLICT … DO UPDATE` and for such a table its drivers append `RETURNING key` as well (#110, #120); find out what a new database reports there.
 PostgreSQL has nothing of the kind, so its driver appends `RETURNING key`.
+A key that is no integer should be refused before the row is written, since outside a transaction it is committed by the time that the driver reads it: PostgreSQL's driver returns `key & -1::bigint`, which exists for integers alone, and SQLite's a `CASE` that fails (#128).
 Oracle neither; its driver appends `RETURNING key INTO :n` with an output bind, which is how Oracle's JDBC driver returns generated keys.
 `key` is the column's name as the application wrote it; write a plain name unquoted, so that the database folds its case as it folded the table's (Oracle folds to upper case).
 

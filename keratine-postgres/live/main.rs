@@ -101,6 +101,7 @@ fn check(url: &str) -> Result<(), DbError> {
     aborted(&db)?;
     commented_inserts(&db)?;
     returning_inserts(&db)?;
+    integer_keys(&db)?;
     copies(&options)?;
     left_open(url)?;
     concurrency(&db)?;
@@ -309,6 +310,37 @@ fn returning_inserts(db: &Database) -> Result<(), DbError> {
     let upsert = "INSERT INTO keratine_returned (name) VALUES (?) ON CONFLICT (name) DO UPDATE SET n = 8 RETURNING n";
     assert_eq!(db.insert(upsert, params!["Row 0"], "id")?, 1000);
     db.execute_batch("DROP TABLE keratine_returned, keratine_log")
+}
+
+/// `insert` with a key that is no integer: the server refuses it before a row is added or changed (#128). A key of each
+/// integer type, and of a domain over one, comes back as it is.
+fn integer_keys(db: &Database) -> Result<(), DbError> {
+    db.execute_batch(
+        "DROP TABLE IF EXISTS keratine_keyed; DROP DOMAIN IF EXISTS keratine_id;
+         CREATE DOMAIN keratine_id AS BIGINT;
+         CREATE TABLE keratine_keyed (
+             big BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, small SMALLINT DEFAULT -5, plain INT DEFAULT 2147483647, own keratine_id DEFAULT -9223372036854775808,
+             code UUID DEFAULT gen_random_uuid(), name TEXT UNIQUE, digits TEXT DEFAULT '12', amount NUMERIC DEFAULT 5, seen INT DEFAULT 1)",
+    )?;
+    let insert = "INSERT INTO keratine_keyed (name) VALUES (?)";
+    let upsert = "INSERT INTO keratine_keyed (name) VALUES (?) ON CONFLICT (name) DO UPDATE SET seen = 2";
+    for (at, (key, expected)) in [("big", 1), ("small", -5), ("plain", i32::MAX as i64), ("own", i64::MIN)].into_iter().enumerate() {
+        assert_eq!(db.insert(insert, params![format!("row {}", at)], key)?, expected);
+    }
+    for key in ["code", "name", "digits", "amount", "nokey"] {
+        for (sql, name) in [(insert, "new"), (upsert, "new"), (upsert, "row 0")] {
+            let refused = db.insert(sql, params![name], key).unwrap_err();
+            println!("insert with the key {}: {}", key, refused);
+            assert_eq!((refused.kind(), refused.sql_state()), (ErrorKind::Statement, Some(if key == "nokey" { "42703" } else { "42883" })));
+            assert!(key == "nokey" || refused.message().contains("no row was added or changed"));
+        }
+    }
+    let held = db.query_one("SELECT count(*) AS n, sum(seen) AS seen FROM keratine_keyed", params![])?.unwrap();
+    assert_eq!((held.get::<i64>("n")?, held.get::<i64>("seen")?), (4, 4));
+    // A NULL has the column's type, so its row is there with the error.
+    let null = db.insert("INSERT INTO keratine_keyed (small) VALUES (NULL)", params![], "small").unwrap_err();
+    println!("insert with a key that is NULL: {}", null);
+    db.execute_batch("DROP TABLE keratine_keyed; DROP DOMAIN keratine_id")
 }
 
 /// COPY to and from the client, which the driver refuses or drops, on each path that runs a statement: the error comes

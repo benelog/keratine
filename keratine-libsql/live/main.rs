@@ -120,6 +120,11 @@ fn inserts(db: &Database) -> Result<(), DbError> {
     check("an insert that adds no row is an error", kind_of(&nothing) == Some(ErrorKind::Statement))?;
     let returning = db.insert("INSERT INTO keratine_word (name) VALUES (?) RETURNING name -- 끝", params!["넷"], "id")?;
     check("an INSERT with a RETURNING of its own returns the new row's id", returning == 4)?;
+    let refused = [db.insert(upserts[0], params!["하나"], "name"), db.insert(upserts[0], params!["다섯"], "name"), db.insert(upserts[2], params!["다섯"], "nokey")];
+    // Four words, of which the first was seen three times more.
+    let held = db.query_one("SELECT count(*) AS n, sum(seen) AS seen FROM keratine_word", params![])?.map(|row| (row.get::<i64>("n"), row.get::<i64>("seen")));
+    check("an upsert whose key is no integer, or no column, is an error", refused.iter().all(|added| kind_of(added) == Some(ErrorKind::Statement)))?;
+    check("and adds and changes no row", matches!(held, Some((Ok(4), Ok(7)))))?;
     db.execute_batch("DROP TABLE keratine_word; DROP TABLE keratine_other")
 }
 

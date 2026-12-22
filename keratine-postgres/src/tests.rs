@@ -8,7 +8,7 @@ use crate::connection::{data_row, row_description, server_error};
 use crate::fake::{self, Answer};
 use crate::message::{float_text, Fields, Writer};
 use crate::scram::Scram;
-use crate::sql::{is_copy, number_placeholders, returning_column, rows_of_tag, value_of, with_returning, BOOL, BYTEA, FLOAT8, INT4, INT8};
+use crate::sql::{integer_column, is_copy, number_placeholders, returning_column, rows_of_tag, value_of, with_returning, BOOL, BYTEA, FLOAT8, INT4, INT8};
 use crate::{PostgresOptions, SslMode};
 use keratine_db::Connect;
 
@@ -75,6 +75,12 @@ fn inserts_ask_for_their_key() {
 }
 
 #[test]
+fn a_key_is_asked_for_as_an_integer() {
+    assert_eq!(integer_column("id"), "id & -1::bigint");
+    assert_eq!(integer_column("Todo Id"), "\"Todo Id\" & -1::bigint");
+}
+
+#[test]
 fn a_returning_of_its_own_gets_the_key_as_its_last_column() {
     let insert = "INSERT INTO t (a) VALUES (?)";
     // It is the statement's last clause, so the key goes where a RETURNING would, whatever the clause has already.
@@ -86,7 +92,7 @@ fn a_returning_of_its_own_gets_the_key_as_its_last_column() {
             assert_eq!(with_returning(&format!("{}{}{}", insert, own, rest), "id"), format!("{}{}, id{}", insert, own, rest));
         }
     }
-    assert_eq!(with_returning("INSERT INTO t DEFAULT VALUES RETURNING a", "Todo Id"), "INSERT INTO t DEFAULT VALUES RETURNING a, \"Todo Id\"");
+    assert_eq!(with_returning("INSERT INTO t DEFAULT VALUES RETURNING a", &integer_column("Todo Id")), "INSERT INTO t DEFAULT VALUES RETURNING a, \"Todo Id\" & -1::bigint");
     // One in parentheses belongs to another statement, or to a function of JSON's, and the statement may have its own.
     for sql in [
         "WITH x AS (INSERT INTO u (a) VALUES (?) RETURNING id) INSERT INTO t (u) SELECT id FROM x",
@@ -511,5 +517,5 @@ fn insert_reads_the_key_from_the_last_column() {
     ])]);
     assert_eq!(db.insert("INSERT INTO t (name) VALUES (7) RETURNING name", params![], "id").unwrap(), 3);
     drop(db);
-    assert_eq!(server.join().unwrap(), vec!["INSERT INTO t (name) VALUES (7) RETURNING name, id"]);
+    assert_eq!(server.join().unwrap(), vec!["INSERT INTO t (name) VALUES (7) RETURNING name, id & -1::bigint"]);
 }

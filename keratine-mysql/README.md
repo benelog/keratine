@@ -6,6 +6,7 @@ A `keratine_db` driver for MySQL and MariaDB, written in Rattle with no C librar
 ## Checking it against a live server
 
 `live_check` creates a table, writes every kind of value, reads it back over both protocols, checks a unique violation and a rollback, and drops the table.
+It calls `insert` on a table with no `AUTO_INCREMENT` too, which is an error with the row written, as MySQL tells the driver nothing of the key before (#128, seen on 22 December 2026 on MySQL 8.4.11).
 It prints `all checks passed`, or the error and exits with 1.
 
 ```sh

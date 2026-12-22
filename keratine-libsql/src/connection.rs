@@ -3,7 +3,7 @@
 use kera_json::Json;
 use keratine_client::{ClientError, Request};
 use keratine_db::{Connection, DbError, ErrorKind, Fetch, Row, TransactionOptions, Value};
-use keratine_sqlite_sql::{returning_integer, returning_rowid, starts_with_keyword, upsert_returning};
+use keratine_sqlite_sql::{may_update, refused_key, returning_integer, returning_rowid, starts_with_keyword};
 
 use crate::options::LibsqlOptions;
 use crate::wire;
@@ -214,17 +214,22 @@ impl LibsqlConnection {
         wire::outcome(wire::response_of(&result)?)
     }
 
-    /// Runs `returning`, an INSERT whose last returned column is the key, and gives the last row's; of its rows, none
-    /// is an error.
-    fn insert_returning(&mut self, returning: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
+    /// Runs the INSERT `sql` with its key returned, and gives the last row's; of its rows, none is an error. If the key is
+    /// no integer or no column, SQLite undoes the statement.
+    fn insert_returning(&mut self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
         let mut last = None;
-        self.query_each(returning, params, Fetch::Configured, &mut |row| {
+        let ran = self.query_each(&returning_integer(sql, key), params, Fetch::Configured, &mut |row| {
             last = Some(row.get_at::<i64>(row.len().saturating_sub(1)));
             Ok(())
-        })?;
+        });
+        if let Err(error) = ran {
+            return Err(match refused_key(error.message(), key) {
+                Some(message) => DbError::new(error.kind(), &message),
+                None => error,
+            });
+        }
         match last {
-            Some(Ok(id)) => Ok(id),
-            Some(Err(_)) => Err(DbError::statement(&format!("the row's {} is not an integer", key))),
+            Some(id) => id,
             None => Err(DbError::statement("the INSERT added no row")),
         }
     }
@@ -270,7 +275,7 @@ impl Connection for LibsqlConnection {
     ///
     /// Two kinds of INSERT ask for the column `key` with `RETURNING` instead, since the last insert id then stays at an
     /// earlier insert's: one that may update a row in place of adding one, `ON CONFLICT … DO UPDATE` (#110), and one
-    /// into a `WITHOUT ROWID` table (#120), which writes no row if the key is no integer or no column.
+    /// into a `WITHOUT ROWID` table (#120). Neither writes a row if the key is no integer or no column (#128).
     /// Of several rows, each way gives the last one's.
     ///
     /// Every other INSERT returns its rowid, whose rows the server is asked to leave out, so that it refuses to prepare
@@ -279,19 +284,12 @@ impl Connection for LibsqlConnection {
         if !starts_with_keyword(sql, "INSERT") && !starts_with_keyword(sql, "REPLACE") {
             return Err(DbError::usage("insert takes an INSERT or a REPLACE, whose new row has the key"));
         }
-        if let Some(returning) = upsert_returning(sql, key) {
-            return self.insert_returning(&returning, params, key);
+        if may_update(sql) {
+            return self.insert_returning(sql, params, key);
         }
         let outcome = match self.run(&returning_rowid(sql), params, false) {
             Err(error) if error.message().contains("no such column: rowid") => {
-                return self.insert_returning(&returning_integer(sql, key), params, key).map_err(|error| {
-                    if error.message().contains("integer overflow") {
-                        let message = format!("no row was added: its table has no rowid, and insert can't give {} as an integer: {}", key, error.message());
-                        DbError::new(error.kind(), &message)
-                    } else {
-                        error
-                    }
-                });
+                return self.insert_returning(sql, params, key);
             }
             ran => ran?,
         };

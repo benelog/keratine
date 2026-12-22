@@ -173,14 +173,22 @@ pub(crate) fn returning_column(name: &str) -> String {
     if plain { String::from(name) } else { format!("\"{}\"", name.replace('"', "\"\"")) }
 }
 
-/// An INSERT with the column `key` as the last of what it returns: with `RETURNING key` after its last word, string or
-/// sign, or `, key` there if it has a `RETURNING` of its own, which is its last clause. The `;`, spaces and comments
+/// The column `key` as an INSERT returns it, if it is an integer.
+///
+/// Of all types, only the integers have an `&` with a `bigint`, a domain over one included, so for any other the server
+/// finds no operator (42883) as it reads the statement, and runs nothing (#128). `& -1` leaves every value as it is.
+pub(crate) fn integer_column(key: &str) -> String {
+    format!("{} & -1::bigint", returning_column(key))
+}
+
+/// An INSERT with `what` as the last of what it returns: with `RETURNING what` after its last word, string or
+/// sign, or `, what` there if it has a `RETURNING` of its own, which is its last clause. The `;`, spaces and comments
 /// that may end it stay as they are.
 ///
 /// A `RETURNING` in parentheses is another statement's, as in `WITH x AS (INSERT … RETURNING id) INSERT …`, or a
 /// function's, as in `JSON_VALUE(… RETURNING int)`. PostgreSQL reserves the word, so elsewhere it is a name only where
 /// any word is one, after a `.` or an `AS`.
-pub(crate) fn with_returning(sql: &str, key: &str) -> String {
+pub(crate) fn with_returning(sql: &str, what: &str) -> String {
     let bytes = sql.as_bytes();
     let mut end = 0;
     let mut depth = 0isize;
@@ -222,7 +230,7 @@ pub(crate) fn with_returning(sql: &str, key: &str) -> String {
     // `end` is after an ASCII byte or the last byte of a character, so it is a boundary.
     let (statement, rest) = sql.split_at_checked(end).unwrap_or((sql, ""));
     let clause = if returns { "," } else { " RETURNING" };
-    format!("{}{} {}{}", statement, clause, returning_column(key), rest)
+    format!("{}{} {}{}", statement, clause, what, rest)
 }
 
 pub(crate) const BOOL: u32 = 16;

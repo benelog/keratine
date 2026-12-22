@@ -1,4 +1,4 @@
-use crate::{holds_no_statement, returning_integer, returning_rowid, starts_with_keyword, upsert_returning};
+use crate::{holds_no_statement, may_update, refused_key, returning_integer, returning_rowid, starts_with_keyword};
 
 #[test]
 fn a_keyword_is_found_after_spaces_and_comments() {
@@ -38,21 +38,24 @@ fn comments_and_semicolons_hold_no_statement() {
 #[test]
 fn an_upsert_returns_its_key_last() {
     let upsert = "INSERT INTO t (a) VALUES (?) ON CONFLICT (a) DO UPDATE SET b = 1";
+    let key = "CASE typeof(\"id\") WHEN 'integer' THEN \"id\" ELSE abs(-9223372036854775808) END";
     let cases = [
-        ("", " RETURNING \"id\""),
-        (" ; ;\n", " RETURNING \"id\" ; ;\n"),
-        (" -- 끝", " RETURNING \"id\" -- 끝"),
-        (" -- RETURNING a", " RETURNING \"id\" -- RETURNING a"),
-        ("/* never closed", " RETURNING \"id\"/* never closed"),
-        (" returning a, '이름' ; -- 끝", " returning a, '이름', \"id\" ; -- 끝"),
-        (", c = 'returning'", ", c = 'returning' RETURNING \"id\""),
-        (", c = :returning", ", c = :returning RETURNING \"id\""),
-        (", c = \"닫지 않음", ", c = \"닫지 않음 RETURNING \"id\""),
+        ("", " RETURNING {}"),
+        (" ; ;\n", " RETURNING {} ; ;\n"),
+        (" -- 끝", " RETURNING {} -- 끝"),
+        (" -- RETURNING a", " RETURNING {} -- RETURNING a"),
+        ("/* never closed", " RETURNING {}/* never closed"),
+        (" returning a, '이름' ; -- 끝", " returning a, '이름', {} ; -- 끝"),
+        (", c = 'returning'", ", c = 'returning' RETURNING {}"),
+        (", c = :returning", ", c = :returning RETURNING {}"),
+        (", c = \"닫지 않음", ", c = \"닫지 않음 RETURNING {}"),
     ];
     for (tail, expected) in cases {
-        assert_eq!(upsert_returning(&format!("{}{}", upsert, tail), "id"), Some(format!("{}{}", upsert, expected)));
+        let sql = format!("{}{}", upsert, tail);
+        assert!(may_update(&sql), "{}", sql);
+        assert_eq!(returning_integer(&sql, "id"), format!("{}{}", upsert, expected.replace("{}", key)));
     }
-    assert_eq!(upsert_returning("x do/* or */Update", "a\"b").unwrap(), "x do/* or */Update RETURNING \"a\"\"b\"");
+    assert!(may_update("x do/* or */Update"));
 }
 
 #[test]
@@ -67,7 +70,7 @@ fn a_statement_that_updates_no_row_in_place_of_adding_one_is_left_alone() {
         "INSERT INTO t (do) SELECT updated FROM u",
         "REPLACE INTO t (a) VALUES (?)",
     ] {
-        assert_eq!(upsert_returning(sql, "id"), None, "{}", sql);
+        assert!(!may_update(sql), "{}", sql);
     }
 }
 
@@ -79,4 +82,13 @@ fn an_insert_returns_its_rowid_or_an_integer_key() {
         returning_integer("INSERT INTO t VALUES (1) /* 끝", "a\"b"),
         "INSERT INTO t VALUES (1) RETURNING CASE typeof(\"a\"\"b\") WHEN 'integer' THEN \"a\"\"b\" ELSE abs(-9223372036854775808) END /* 끝"
     );
+}
+
+#[test]
+fn a_refused_key_is_told_from_other_errors() {
+    for message in ["integer overflow", "SQLite error: integer overflow", "no such column: \"code\""] {
+        let said = refused_key(message, "code").unwrap();
+        assert!(said.starts_with("no row was added or changed") && said.ends_with(message), "{}", said);
+    }
+    assert_eq!(refused_key("UNIQUE constraint failed: t.code", "code"), None);
 }

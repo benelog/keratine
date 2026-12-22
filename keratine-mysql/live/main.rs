@@ -63,6 +63,7 @@ fn check(url: &str, key: Option<&str>) -> Result<(), DbError> {
     println!("inserted id {}", first);
     assert_eq!(db.insert("INSERT INTO keratine_check (name) VALUES (?)", params!["second"], "id")?, first + 1);
     assert_eq!(db.execute("UPDATE keratine_check SET small = ? WHERE name = ?", params![-3, "second"])?, 1);
+    new_ids(&db)?;
     // An INSERT that generates no key has none to return.
     assert!(db.insert("INSERT INTO keratine_check (name) SELECT name FROM keratine_check WHERE id < ?", params![0], "id").is_err());
 
@@ -112,6 +113,21 @@ fn check(url: &str, key: Option<&str>) -> Result<(), DbError> {
     large(&options)?;
     println!("all checks passed");
     Ok(())
+}
+
+/// What `insert` gives where MySQL's reply isn't one new row's id.
+fn new_ids(db: &Database) -> Result<(), DbError> {
+    db.execute_batch(
+        "DROP TABLE IF EXISTS keratine_code, keratine_word;
+         CREATE TABLE keratine_code (code CHAR(36) PRIMARY KEY, name VARCHAR(100));
+         CREATE TABLE keratine_word (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100))",
+    )?;
+    // The reply has no column's name or type in it, so a table that generates no id is known only once the row is there.
+    let none = db.insert("INSERT INTO keratine_code VALUES (uuid(), ?)", params!["a"], "code").unwrap_err();
+    println!("insert into a table with no AUTO_INCREMENT: {}", none);
+    assert_eq!(none.kind(), ErrorKind::Statement);
+    assert_eq!(db.query_one("SELECT count(*) AS n FROM keratine_code", params![])?.unwrap().get::<i64>("n")?, 1);
+    db.execute_batch("DROP TABLE keratine_code, keratine_word")
 }
 
 fn count(connection: &mut PooledConnection) -> Result<i64, DbError> {

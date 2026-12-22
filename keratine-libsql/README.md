@@ -29,6 +29,7 @@ It passed again against the same `sqld` 0.24.33 on 21 December 2026, over plain 
 It passed on 22 December 2026 against the same `sqld` 0.24.33, over plain HTTP with no token, with the comments of #109 and the upserts of #110, which returned 0 before.
 It passed again that day against the same server with the `WITHOUT ROWID` tables of #120, for which `insert` returned 0 before, and another table's id in a transaction.
 It passed once more that day against the same server over `/v3/pipeline`, with the `INSERT OR ROLLBACK`s of #125, after which the driver ran the closure's next statement before.
+It passed that day too with upserts whose key is a text column or no column, which add and change no row (#128).
 `execute_many` took 2,500 rows in 3.4 to 4.6 s on its own, since each step commits by itself, and in 76 to 88 ms in a transaction; 200 statements one at a time took 0.85 to 1.0 s.
 The example served its API on the same server that day: a todo added, changed, listed by `done`, deleted, and the page rendered.
 

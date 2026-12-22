@@ -828,8 +828,23 @@ fn an_upsert_that_updates_gives_the_updated_rows_id() {
     for sql in [never, nothing] {
         assert_eq!(db.insert(sql, params!["하나"], "id").unwrap_err().message(), "the INSERT added no row", "{}", sql);
     }
-    assert!(db.insert(upserts[0], params!["하나"], "nokey").is_err());
-    assert!(db.insert(upserts[0], params!["하나"], "name").is_err());
+    // A key that is no integer, or no column, is an error before a row is kept, one added or one updated (#128).
+    let rows = |db: &mut crate::SqliteConnection| {
+        db.query("SELECT name, seen FROM word ORDER BY id", params![]).unwrap().iter().map(|row| (row.get::<String>("name").unwrap(), row.get::<i64>("seen").unwrap())).collect::<Vec<_>>()
+    };
+    let before = rows(&mut db);
+    for key in ["name", "nokey"] {
+        for sql in upserts {
+            for name in ["하나", "새 이름"] {
+                let refused = db.insert(sql, params![name], key).unwrap_err();
+                assert_eq!(refused.kind(), ErrorKind::Statement, "{}: {}", sql, refused);
+                assert!(refused.message().contains("no row was added or changed") && refused.message().contains(key), "{}: {}", sql, refused);
+            }
+        }
+        // Of several rows, the first of which would do, none is.
+        assert!(db.insert(several, params!["새 이름", "둘"], key).is_err());
+    }
+    assert_eq!(rows(&mut db), before);
 
     // A plain INSERT with a RETURNING or a comment of its own is as it was.
     assert_eq!(db.insert("INSERT INTO word (name) VALUES (?) RETURNING name", params!["다섯"], "id").unwrap(), 5);

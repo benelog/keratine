@@ -24,18 +24,12 @@ pub fn holds_no_statement(sql: &str) -> bool {
     true
 }
 
-/// An INSERT that may update a row in place of adding one, `ON CONFLICT … DO UPDATE`, with the column `key` as the last
-/// of what it returns; `None` for any other statement.
+/// Whether the INSERT `sql` may update a row in place of adding one, `ON CONFLICT … DO UPDATE`.
 ///
 /// SQLite's `last_insert_rowid` says nothing of a row that was updated: it stays at an earlier insert's, perhaps into
-/// another table. So such a statement gets a `RETURNING "key"` after its last token, before a `;` or a comment that
-/// ends it, or `, "key"` if it has a `RETURNING` of its own, which is its last clause.
-pub fn upsert_returning(sql: &str, key: &str) -> Option<String> {
-    let ends = Ends::of(sql);
-    if !ends.updates {
-        return None;
-    }
-    Some(ends.with_returning(sql, &quoted(key)))
+/// another table. So such a statement is asked for its key with `returning_integer`.
+pub fn may_update(sql: &str) -> bool {
+    Ends::of(sql).updates
 }
 
 /// The INSERT `sql`, returning its rows' ids by the three names that SQLite has for one.
@@ -47,14 +41,25 @@ pub fn returning_rowid(sql: &str) -> String {
     Ends::of(sql).with_returning(sql, "rowid, oid, _rowid_")
 }
 
-/// The INSERT `sql`, with its column `key` as the last of what it returns, if that is an integer.
+/// The INSERT `sql`, with its column `key` as the last of what it returns, if that is an integer: with a `RETURNING`
+/// after its last token, before a `;` or a comment that ends it, or behind a `,` there if it has a `RETURNING` of its
+/// own, which is its last clause.
 ///
 /// For any other value it fails with SQLite's `integer overflow`, from `abs` of the least integer, the one error that
-/// an expression can raise in every build of SQLite, and SQLite undoes the statement: so no row is written whose key
-/// can't be given, without a savepoint around it. `CASE` evaluates no branch that it doesn't take.
+/// an expression can raise in every build of SQLite, and SQLite undoes the statement: so no row is written or
+/// changed whose key can't be given, without a savepoint around it. `CASE` evaluates no branch that it doesn't take.
 pub fn returning_integer(sql: &str, key: &str) -> String {
     let key = quoted(key);
     Ends::of(sql).with_returning(sql, &format!("CASE typeof({}) WHEN 'integer' THEN {} ELSE abs(-9223372036854775808) END", key, key))
+}
+
+/// What to say when SQLite refused what `returning_integer` made with `message`, if that was for the key: its value is
+/// no integer, or no column has its name.
+pub fn refused_key(message: &str, key: &str) -> Option<String> {
+    if !message.contains("integer overflow") && !message.contains("no such column") {
+        return None;
+    }
+    Some(format!("no row was added or changed: insert can't give {} as an integer: {}", key, message))
 }
 
 /// A column's name in quotes, whose case SQLite ignores as it does a plain name's.

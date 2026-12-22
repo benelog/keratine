@@ -464,7 +464,7 @@ fn an_upsert_asks_for_the_key_of_its_row() {
     assert_eq!(connection.insert(upsert, &[], "id").unwrap(), 3);
     assert_eq!(connection.insert(upsert, &[], "id").unwrap_err().kind(), ErrorKind::Statement);
     let bodies = server.join().unwrap();
-    assert!(bodies[0].contains("SET b = 1 RETURNING \\\"id\\\" -- 끝") && bodies[0].contains("\"want_rows\":true"), "{}", bodies[0]);
+    assert!(bodies[0].contains("SET b = 1 RETURNING CASE typeof(\\\"id\\\")") && bodies[0].contains("END -- 끝") && bodies[0].contains("\"want_rows\":true"), "{}", bodies[0]);
 }
 
 const NO_ROWID: &str = "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\":\"error\",\"error\":\

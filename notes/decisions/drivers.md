@@ -132,8 +132,8 @@ Both remedies that #90 named were measured at O3 against #72's build, and neithe
   Preparing the rest and seeing whether SQLite finds a statement was rejected: it would report a syntax error there, or a table that the first statement has yet to create, in place of the plain refusal.
 - **An INSERT that may update a row asks for its key with `RETURNING`** (#110).
   For `INSERT … ON CONFLICT DO UPDATE` that updates, `sqlite3_changes` is 1 and `sqlite3_last_insert_rowid` stays at an earlier insert's, perhaps into another table: SQLite's driver gave 5 where the updated row's id was 1, and `sqld`, whose statement outside a transaction has a stream of its own, gave 0.
-  So both drivers add `RETURNING "key"`, as PostgreSQL's does, to a statement with the words `DO UPDATE` outside its strings, quoted names and comments; UPDATE is a word that SQLite reserves, so nothing but an upsert has the two together.
-  It goes after the statement's last token, before the `;` or the comment that ends it, and a statement with a `RETURNING` of its own, always its last clause, gets `, "key"` there; the driver reads the last column of the last row, since `last_insert_rowid` is the last row's too.
+  So both drivers add a `RETURNING` of the key, as PostgreSQL's does, to a statement with the words `DO UPDATE` outside its strings, quoted names and comments; UPDATE is a word that SQLite reserves, so nothing but an upsert has the two together.
+  It goes after the statement's last token, before the `;` or the comment that ends it, and a statement with a `RETURNING` of its own, always its last clause, gets the key there, behind a `,`; the driver reads the last column of the last row, since `last_insert_rowid` is the last row's too.
   The key is always in quotes, since SQLite ignores the case of a quoted name too, and `keratine-sqlite` builds SQLite with `SQLITE_DQS=0`, so a name that no column has is an error and not a string.
   So in an upsert alone `key` has to name a column with an integer, where a plain INSERT's id is the row id whatever `key` says.
 - **An INSERT into a `WITHOUT ROWID` table asks for its key with `RETURNING` too, and is known before it runs** (#120).
@@ -147,6 +147,7 @@ Both remedies that #90 named were measured at O3 against #72's build, and neithe
 - **On libSQL the INSERT is sent with that `RETURNING`, and its rows left out of the reply** by `want_rows`, so an ordinary insert is still one exchange, and only one into a table with no rowid takes a second, after a refusal that wrote nothing.
 - **The key comes back if it is an integer, and otherwise no row is written.**
   The `RETURNING` is `CASE typeof("key") WHEN 'integer' THEN "key" ELSE abs(-9223372036854775808) END`, whose `abs` fails with `integer overflow`, and SQLite undoes the statement that failed, in a transaction or not; without it, a text key would be found out after its row was committed.
+  An upsert has the same `CASE` since #128: with a plain `RETURNING "key"`, one asked for a text key gave its error with the row added or updated, and committed outside a transaction.
   Refusing every such table was rejected, since the key is there to be had; a savepoint around the INSERT was too, as three more statements, or three more exchanges.
   Setting the last insert id to 0 before each INSERT and reading it after was rejected, since it finds out once the row is written.
 - **A plain INSERT into a table with a rowid still takes the last insert id.**
@@ -209,6 +210,13 @@ Three things kept that from being true, and each now has one answer for every dr
   PostgreSQL reserves the word, so the driver looks for it outside strings, quoted names and comments, and outside parentheses, where it is another statement's, as in `WITH x AS (INSERT … RETURNING id) INSERT …`, or a JSON function's.
   Reserved or not, any word is a name after a `.` or an `AS`, as in `SELECT 1 AS returning`, so it is no clause there, unless the `.` ends a number, as in `1. RETURNING a`.
   An upsert on SQLite and libSQL is asked with `RETURNING` too ("SQLite's SQL, read by both of its drivers (#109, #110)" above).
+  The key is asked for as `key & -1::bigint`, so that one that is no integer, such as a `uuid`, is refused before the row is written (#128).
+  PostgreSQL has an `&` with a `bigint` for its three integer types, and a domain over one, and for no other type, so the server refuses the statement with 42883 as it reads it, in the same round trip; the driver names the key in front of the server's message.
+  It was read as text before and refused by the driver, with the row committed by then, and a caller that tried again wrote it twice.
+  `key::bigint` was rejected since it takes a text key that holds digits, and `CASE pg_typeof(key) …` since it needs a list of the types and refuses a domain; reading the type from RowDescription before Execute is a round trip more.
+  An `oid` key, which the driver took before, is refused too.
+  What stays: a NULL in an integer column is an error with the row there, and so is an INSERT on MySQL into a table with no `AUTO_INCREMENT`, since MySQL's reply has an id or 0 and nothing of the column, and asking `information_schema` first would be a round trip and a parser of the table's name.
+  On SQLite and libSQL a plain INSERT into a table with a rowid gives the row id whatever `key` names, as it did.
   The column is named by the caller, since PostgreSQL can't say which column is the key, and a plain name goes unquoted, so that PostgreSQL folds its case as it folded the table's.
 
 What still differs is SQL that the databases spell differently, such as a table's definition (`AUTOINCREMENT`, `AUTO_INCREMENT`, `GENERATED ALWAYS AS IDENTITY`).
