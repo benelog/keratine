@@ -50,8 +50,10 @@ app.path("/api", |api| {
 });
 ```
 
-The closure gets the same `App`, with the prefix in force until it returns.
+The closure gets a `&mut Routes`, which has `route`, `get`, `post`, `put`, `patch`, `delete`, `path`, `before` and `after`, each under the prefix, and nothing that sets the application, such as `config` or `on_error`.
+So a module can take its group as `pub fn routes(api: &mut Routes, todos: TodoRepository)`.
 Inside a group, the pattern `"/"` is the prefix itself.
+Its `before` and `after` are for the paths under the prefix alone ([Filters](#filters)).
 
 ## Handlers and state
 
@@ -244,10 +246,14 @@ app.before(|req: &Request| {
     if req.header("X-Api-Key") == Some("secret") { Ok(None) } else { Err(HttpError::unauthorized("no key")) }
 });
 
-// The same, for paths that match a pattern. Ok(Some(response)) answers in place of the handler.
-app.before_path("/admin/*", |req: &Request| match req.cookie("session") {
-    Some(_) => Ok(None),
-    None => Ok(Some(Response::redirect("/login"))),
+// In a group, for its prefix and every path under it. Ok(Some(response)) answers in place of the handler.
+app.path("/admin", |admin| {
+    admin.before(|req: &Request| match req.cookie("session") {
+        Some(_) => Ok(None),
+        None => Ok(Some(Response::redirect("/login"))),
+    });
+    admin.get("/", dashboard);
+    admin.get("/users", users);
 });
 
 // After the handler, an error page or a before filter's answer. It returns the response to send.
@@ -256,13 +262,18 @@ app.after(|_: &Request, response: Response| {
 });
 ```
 
-- Filters run in the order they were registered.
+- `before` filters run from the outside in: those of `app`, then an outer group's, then an inner one's, wherever each was registered.
+  `after` filters run from the inside out, so those of `app` see the response last.
+  Filters of one prefix run in the order they were registered, `before` and `after` alike.
 - A `before` filter returns `Result<Option<Response>, HttpError>`, which `BeforeResult` names.
   Its error goes where a handler's goes: to `on_error`, or the default page, then through the `after` filters, and to an observer as `Outcome::error`; a `DbError` passed on with `?` is a 500 whose message is in the log alone.
   So a filter passes on a function that finds the user, as `current_user` below, with `?`, and builds a `Response` only for what is no error, such as a redirect to a login page.
 - A `before` filter runs before the router looks, so it guards a path with no route too, and it cannot read path parameters.
-- `before_path` inside `app.path(prefix, ...)` takes the prefix. `before` and `after` are for every request wherever they are registered.
-- `/admin/*` does not match `/admin` itself; register the filter for both if both need it.
+- If a `before` filter answers, the ones after it don't run, and every `after` that is for the path does.
+- A group's filter goes by the path and not by where a route was registered: `/admin`, `/admin/`, `/admin/users`, a path under `/admin` with no route, and a route that `app.get("/admin/x", ...)` added are all its, and `/administrators` is not.
+  A path is decoded first, so `/%61dmin/users` is under `/admin`, and so is `/admin%2Fusers`, which a wildcard route beside the group would give its handler as `admin/users`.
+- A group may hold filters alone, to guard paths whose routes are elsewhere: `app.path("/files/private", |files| { files.before(guard); })`.
+- A prefix may have parameters, as `app.path("/teams/{id}", ...)`, though a `before` filter can't read them.
 - A filter gets `&Request` and cannot change it. What a filter works out for a handler, such as the user behind a token, the handler works out again by calling the same function:
 
   ```rust

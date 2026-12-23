@@ -148,9 +148,38 @@ A redirect to a login page is no error, so a filter can still answer with a resp
 - **`Result<(), Response>`.**
   Rejected: an error would be a response that the filter wrote again, which is what this ends, and a redirect that is no error would be an `Err`.
 
-A prefix of `App::path` and a path under it join with one slash (#114): the slashes that end the prefix are dropped, for routes, nested prefixes and `before_path` alike.
+A prefix of `App::path` and a path under it join with one slash (#114): the slashes that end the prefix are dropped, for routes, nested prefixes and filters alike.
 Joined as they were, `path("/", …)` registered `//nested` for `/nested`, a pattern with an empty segment that no request matched, with no error at startup.
 Refusing such a prefix with an `assert!` was rejected, since `/` as "no prefix" and `/api/` each have one plain meaning; a slash that ends a route's own path stays, since `/todos/` is another path than `/todos`.
+
+A group is a `Routes`, whose filters are for the paths under its prefix (#156).
+The closure of `App::path` got the `App` itself until then, so `api.before(…)` read as the group's and ran for every request, and `api.config(…)` set the whole application from inside a group.
+`Routes` has the methods that add routes, `path`, `before` and `after`, and no other, so those that set the application don't compile there.
+There is one `Routes`, at the root of the `App`, which every group's closure gets in turn with its own prefix in force; so the router still sees every route of the application, and the check of #153 finds a route that two groups register.
+`App` keeps `get`, `before` and the rest as methods that hand on to it, since `app.get(…)` is how an application is written.
+
+- **A filter goes by the path, not by the routes that the group registered.**
+  It is for the prefix itself, with a slash at its end or not, and every path under it, compared segment by segment, whether or not a route is there and wherever a route was registered.
+  A filter for the group's own routes alone was rejected: a path with no route would then answer 404 to a client that isn't logged in, which tells it what exists, and a route added elsewhere under `/admin` would be open with nothing in its code to say so.
+- **A path is under a prefix however it is written.**
+  Segments are decoded before they are compared, as the router does, so `/%61dmin` is `/admin`.
+  A segment with an encoded slash is compared both whole, as a parameter takes it, and split, since a route such as `/files/*` gives its handler `private/a` for `/files/private%2Fa`, which a guard on `/files/private` would else let through.
+  The path is read once for each place in the prefix where a `*` may begin, whole before it and split after it.
+  Two readings, all whole and all split, weren't enough: `/{team}/files/*` served `private/x` for `/a%2Fb/files/private%2Fx` past a guard on `/{team}/files/private`, since neither reading has both the parameter and the prefix.
+  A segment that doesn't decode is kept as it came, so the guard runs for `/admin/%ZZ` too, though no route can match it.
+  Each of these errs to the side of running: a guard that runs for a path that is served by nothing costs a 401 in place of a 404.
+  An empty segment is one, as in the router, so `//admin` isn't under `/admin`, and no route of the group matches it either; a wildcard route whose handler folds slashes or `..` checks what it folded itself.
+- **`before` runs from the outside in, and `after` from the inside out, whatever the order of the code.**
+  A filter's place is the number of segments in its group's prefix, 0 for the application's, and filters as deep as each other run in the order they were registered.
+  So an inner filter can rely on the outer guards having let the request through, and the outermost `after` sees the response as every group left it, which `keratine_gzip::filter` needs.
+  The place is found as a filter is registered, so a request pays nothing for it.
+  The order of registration alone was rejected: a guard that `main` adds to the application after the routes are built would run after a group's filters, and an `after` that compresses, written above a group, would hand the group's a body that it can't read.
+  An `after` in the reverse of its registration within one group, as some frameworks have it, was rejected too: `example-todo` adds gzip last so that it runs last, and two lines of one block run as they are read.
+- **`before_path` is gone.**
+  `before_path("/admin/*", …)` missed `/admin`, and `before_path("/admin", …)` missed all below it, so each read as a guard over more than it guarded, and one had to be registered twice.
+  A group does what it did, `app.path("/admin", |admin| { admin.before(…); })`, with no route in it if the routes are elsewhere, and a prefix may have parameters.
+  What is lost is a filter for one exact path or for a pattern with `*`; a filter that wants that reads `req.path()`.
+  Keeping it beside the group's was rejected, since the shorter of the two ways would be the one that leaves a path open.
 
 Two routes of one method with the same shape panic as the second is registered (#153).
 The same shape is the same literals, parameters and `*` in the same places, whatever the parameters are called, as `/todos/{id}` and `/todos/{name}` have, and one path that two modules register.

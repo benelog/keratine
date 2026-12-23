@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::{percent, HandlerResult, Method, Request};
 
 pub(crate) type Handler = Box<dyn Fn(&Request) -> HandlerResult + Send + Sync>;
@@ -17,6 +19,15 @@ impl Part {
             Part::Literal(_) => None,
             Part::Param(name) => Some(name),
             Part::Rest => Some("*"),
+        }
+    }
+
+    /// Whether the part, in a group's prefix, takes `segment` (decoded).
+    fn fits(&self, segment: &str) -> bool {
+        match self {
+            Part::Literal(text) => segment == text.as_str(),
+            Part::Param(_) => !segment.is_empty(),
+            Part::Rest => true,
         }
     }
 
@@ -97,6 +108,36 @@ impl PathPattern {
         if segments.len() == self.parts.len() { Some(params) } else { None }
     }
 
+    /// The number of its segments.
+    pub(crate) fn depth(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Whether the pattern, as a group's prefix, is what `segments` (decoded) begin with, or all of them, where the first
+    /// `whole` of them are taken as they are and those after are split at the slashes in them. A parameter takes any text
+    /// that isn't empty.
+    fn begins(&self, segments: &[Cow<'_, str>], whole: usize) -> bool {
+        let mut at = 0;
+        for (i, segment) in segments.iter().enumerate() {
+            if i < whole {
+                match self.parts.get(at) {
+                    Some(part) if part.fits(segment.as_ref()) => at += 1,
+                    Some(_) => return false,
+                    None => return true,
+                }
+            } else {
+                for piece in segment.split('/') {
+                    match self.parts.get(at) {
+                        Some(part) if part.fits(piece) => at += 1,
+                        Some(_) => return false,
+                        None => return true,
+                    }
+                }
+            }
+        }
+        at >= self.parts.len()
+    }
+
     /// How specific the pattern is, segment by segment: a literal beats a parameter, which beats `*`.
     fn rank(&self) -> Vec<u8> {
         let mut rank = Vec::with_capacity(self.parts.len());
@@ -118,6 +159,44 @@ pub(crate) fn split_path(raw_path: &str) -> Vec<&str> {
         None => raw_path,
     };
     trimmed.split('/').collect()
+}
+
+/// A request's path as a group's filters compare it: decoded, segment by segment.
+///
+/// A guard has to run for every way to write a path that a handler could take for one under its prefix, so a segment
+/// that doesn't decode is kept as it came, and one with an encoded slash is read both ways: whole, as a parameter takes
+/// it, and split, as `*` gives its handler `private/a` for `/files/private%2Fa`.
+pub(crate) struct PathSegments<'r> {
+    segments: Vec<Cow<'r, str>>,
+    has_encoded_slash: bool,
+}
+
+impl<'r> PathSegments<'r> {
+    pub(crate) fn of(request: &'r Request) -> PathSegments<'r> {
+        let raw = split_path(request.raw_path());
+        let mut segments = Vec::with_capacity(raw.len());
+        let mut has_encoded_slash = false;
+        for segment in &raw {
+            segments.push(match percent::percent_decode(segment, false) {
+                Some(text) if segment.contains('%') => {
+                    has_encoded_slash = has_encoded_slash || text.contains('/');
+                    Cow::Owned(text)
+                }
+                _ => Cow::Borrowed(*segment),
+            });
+        }
+        PathSegments { segments, has_encoded_slash }
+    }
+
+    /// Whether the path is `prefix` or one under it. A route's literals and parameters each take a segment whole, and its
+    /// `*` all that follow, so with an encoded slash the path is read once for each place where `*` may begin within the
+    /// prefix, which bounds the readings by the prefix and not by what a client sends.
+    pub(crate) fn is_under(&self, prefix: &PathPattern) -> bool {
+        if prefix.begins(&self.segments, self.segments.len()) {
+            return true;
+        }
+        self.has_encoded_slash && (0..prefix.depth()).any(|whole| prefix.begins(&self.segments, whole))
+    }
 }
 
 struct Route {

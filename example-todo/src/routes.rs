@@ -42,6 +42,9 @@ pub fn build(todos: TodoRepository) -> App {
     app.get("/static/*", move |req: &Request| files.serve(req));
 
     app.path("/api/todos", |api| {
+        // The todos change with each write, so no cache keeps what the API answers.
+        api.after(|_: &Request, response: Response| response.with_header("Cache-Control", "no-store"));
+
         let list = todos.clone();
         api.get("/", move |req: &Request| {
             let done = match req.query_param("done").as_deref() {

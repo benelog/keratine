@@ -20,7 +20,7 @@ fn app() -> App {
 fn creates_lists_updates_and_deletes() {
     let app = app();
     let mut client = TestClient::new(&app);
-    client.get("/api/todos").assert_status(200).assert_contains("[]");
+    client.get("/api/todos").assert_status(200).assert_contains("[]").assert_header("Cache-Control", "no-store");
 
     let before = now_millis();
     let created = client.post_json("/api/todos", &Json::object().with("title", "  write the manual  "));

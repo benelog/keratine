@@ -37,6 +37,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   The TLS port offers `h2` and `http/1.1` by ALPN, so a browser gets HTTP/2 with no setting; a program that serves no HTTPS builds none of the TLS stack.
 * **Plain functions.**
   A handler is `Fn(&Request) -> Result<Response, HttpError>`, registered as a closure or a function name, and what runs is what the code registers.
+  `app.path("/admin", |admin| …)` groups routes, and a filter in the group guards the prefix and every path under it, also one with no route.
 * **Failures are values.**
   A panic in Rattle aborts the process, so every method that reads request input returns a `Result`, and `?` turns an error into an error response.
   An `HttpError` carries the headers that its response needs, such as a 401's `WWW-Authenticate`, and a code that a client can test, onto the default page and the application's own.

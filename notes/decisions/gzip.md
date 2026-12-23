@@ -91,7 +91,7 @@ Cloud Run's front end terminates TLS and doesn't compress what a container answe
   `keratine-compress` was rejected, since it would promise codings that it doesn't have; brotli or zstd would be a crate beside it, tied to its own coder.
 - **One call, and it is a filter.**
   `app.after(keratine_gzip::filter)` turns it on.
-  `after` filters run in the order they were added, so it goes last, after those that set headers or change a body; `example-todo` adds it in `main`, after `routes::build`.
+  The application's `after` filters run after those of its groups, in the order they were added (#156), so it goes last, after those that set headers or change a body; `example-todo` adds it in `main`, after `routes::build`.
   A function that adds the filter for the application, as `keratine_gzip::enable(&mut app)`, was rejected, since it would hide the filter's place in that order, which decides what it sees.
 - **What is compressed is til's rule, with one more test.**
   The request's `Accept-Encoding` takes gzip, the response has no `Content-Encoding`, its status allows a body (not 1xx, 204 or 304) and is not 206, its body has at least 512 bytes, and its type is text, JSON, JavaScript, XML, a web manifest, XHTML or SVG.

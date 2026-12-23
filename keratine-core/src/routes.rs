@@ -1,0 +1,185 @@
+use crate::app::{BeforeResult, HandlerResult};
+use crate::router::{Lookup, PathPattern, PathSegments, Router};
+use crate::{Method, Request, Response};
+
+type Before = Box<dyn Fn(&Request) -> BeforeResult + Send + Sync>;
+type After = Box<dyn Fn(&Request, Response) -> Response + Send + Sync>;
+
+/// A filter and the requests it is for: those under its group's prefix, or every one with no prefix.
+struct Scoped<F> {
+    prefix: Option<PathPattern>,
+    filter: F,
+}
+
+impl<F> Scoped<F> {
+    /// How deep the group is, in segments of its prefix: 0 for a filter that is for every request.
+    fn depth(&self) -> usize {
+        match &self.prefix {
+            Some(prefix) => prefix.depth(),
+            None => 0,
+        }
+    }
+
+    /// Whether the filter is for `request`, whose path is split at the first filter that has a prefix and kept in
+    /// `path` for the next.
+    fn is_for<'r>(&self, request: &'r Request, path: &mut Option<PathSegments<'r>>) -> bool {
+        match &self.prefix {
+            Some(prefix) => path.get_or_insert_with(|| PathSegments::of(request)).is_under(prefix),
+            None => true,
+        }
+    }
+}
+
+/// Routes and filters under a prefix: what the closure of `App::path` gets. It adds to the application's, and has none
+/// of the methods that set the application, such as `App::config`.
+///
+/// ```ignore
+/// app.path("/admin", |admin| {
+///     admin.before(|req: &Request| if is_admin(req)? { Ok(None) } else { Err(HttpError::forbidden("not yours")) });
+///     admin.get("/", dashboard);
+///     admin.get("/users", users);
+/// });
+/// ```
+pub struct Routes {
+    /// Every route of the application, whichever group added it, so that one registered twice is found.
+    router: Router,
+    /// In the order they run: from the shortest prefix to the longest.
+    befores: Vec<Scoped<Before>>,
+    /// In the order they run: from the longest prefix to the shortest.
+    afters: Vec<Scoped<After>>,
+    /// The prefix in force, which ends with no slash.
+    prefix: String,
+}
+
+impl Routes {
+    pub(crate) fn new() -> Routes {
+        Routes { router: Router::default(), befores: Vec::new(), afters: Vec::new(), prefix: String::new() }
+    }
+
+    /// `App::route`, under the group's prefix.
+    pub fn route<F>(&mut self, method: Method, path: &str, handler: F) -> &mut Routes
+    where
+        F: Fn(&Request) -> HandlerResult + Send + Sync + 'static,
+    {
+        let full = self.full_path(path);
+        self.router.add(method, &full, Box::new(handler));
+        self
+    }
+
+    pub fn get<F>(&mut self, path: &str, handler: F) -> &mut Routes
+    where
+        F: Fn(&Request) -> HandlerResult + Send + Sync + 'static,
+    {
+        self.route(Method::Get, path, handler)
+    }
+
+    pub fn post<F>(&mut self, path: &str, handler: F) -> &mut Routes
+    where
+        F: Fn(&Request) -> HandlerResult + Send + Sync + 'static,
+    {
+        self.route(Method::Post, path, handler)
+    }
+
+    pub fn put<F>(&mut self, path: &str, handler: F) -> &mut Routes
+    where
+        F: Fn(&Request) -> HandlerResult + Send + Sync + 'static,
+    {
+        self.route(Method::Put, path, handler)
+    }
+
+    pub fn patch<F>(&mut self, path: &str, handler: F) -> &mut Routes
+    where
+        F: Fn(&Request) -> HandlerResult + Send + Sync + 'static,
+    {
+        self.route(Method::Patch, path, handler)
+    }
+
+    pub fn delete<F>(&mut self, path: &str, handler: F) -> &mut Routes
+    where
+        F: Fn(&Request) -> HandlerResult + Send + Sync + 'static,
+    {
+        self.route(Method::Delete, path, handler)
+    }
+
+    /// A group inside this one, whose prefix is the two joined.
+    pub fn path<F: FnOnce(&mut Routes)>(&mut self, prefix: &str, routes: F) -> &mut Routes {
+        let outer = self.prefix.clone();
+        self.prefix = String::from(self.full_path(prefix).trim_end_matches('/'));
+        routes(self);
+        self.prefix = outer;
+        self
+    }
+
+    /// A filter that runs before routing, for every path under the group's prefix and the prefix itself, whether or not
+    /// a route is there and wherever it was registered. An outer group's run before an inner one's, and those of one
+    /// prefix in the order they were added.
+    pub fn before<F>(&mut self, filter: F) -> &mut Routes
+    where
+        F: Fn(&Request) -> BeforeResult + Send + Sync + 'static,
+    {
+        let added: Scoped<Before> = Scoped { prefix: self.scope(), filter: Box::new(filter) };
+        let depth = added.depth();
+        let at = self.befores.iter().position(|other| other.depth() > depth).unwrap_or(self.befores.len());
+        self.befores.insert(at, added);
+        self
+    }
+
+    /// A filter that sees every response to a request under the group's prefix, or for the prefix itself, an error
+    /// page's included, and may change it. An inner group's run before an outer one's, so the outermost sees the
+    /// response as the others left it, and those of one prefix run in the order they were added.
+    pub fn after<F>(&mut self, filter: F) -> &mut Routes
+    where
+        F: Fn(&Request, Response) -> Response + Send + Sync + 'static,
+    {
+        let added: Scoped<After> = Scoped { prefix: self.scope(), filter: Box::new(filter) };
+        let depth = added.depth();
+        let at = self.afters.iter().position(|other| other.depth() < depth).unwrap_or(self.afters.len());
+        self.afters.insert(at, added);
+        self
+    }
+
+    /// The prefix in force as a filter compares it, or `None` for the whole application.
+    fn scope(&self) -> Option<PathPattern> {
+        if self.prefix.is_empty() { None } else { Some(PathPattern::parse(&self.prefix)) }
+    }
+
+    /// `path` under the prefix, which ends with no slash, with one slash between the two (#114); `/` is the prefix itself.
+    fn full_path(&self, path: &str) -> String {
+        if self.prefix.is_empty() {
+            return String::from(path);
+        }
+        match path.strip_prefix('/').unwrap_or(path) {
+            "" => self.prefix.clone(),
+            rest => format!("{}/{}", self.prefix, rest),
+        }
+    }
+
+    /// Runs the `before` filters that are for `request`, until one answers or fails.
+    pub(crate) fn run_befores(&self, request: &Request) -> BeforeResult {
+        let mut path = None;
+        for before in &self.befores {
+            if before.is_for(request, &mut path) {
+                if let Some(response) = (before.filter)(request)? {
+                    return Ok(Some(response));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Runs the `after` filters that are for `request` over `response`.
+    pub(crate) fn run_afters(&self, request: &Request, response: Response) -> Response {
+        let mut path = None;
+        let mut response = response;
+        for after in &self.afters {
+            if after.is_for(request, &mut path) {
+                response = (after.filter)(request, response);
+            }
+        }
+        response
+    }
+
+    pub(crate) fn find(&self, method: Method, raw_path: &str) -> Lookup<'_> {
+        self.router.find(method, raw_path)
+    }
+}

@@ -243,8 +243,10 @@ fn an_errors_code_is_in_the_default_json() {
 #[test]
 fn filters_run_around_handlers() {
     let mut app = hello_app();
-    app.before_path("/todos/*", |req: &Request| {
-        if req.header("Authorization").is_none() { Ok(Some(Response::text("login first").with_status(Status::UNAUTHORIZED))) } else { Ok(None) }
+    app.path("/todos", |todos| {
+        todos.before(|req: &Request| {
+            if req.header("Authorization").is_none() { Ok(Some(Response::text("login first").with_status(Status::UNAUTHORIZED))) } else { Ok(None) }
+        });
     });
     app.after(|_: &Request, response: Response| response.with_header("X-Frame-Options", "DENY"));
     let refused = get(&app, "/todos/1");
@@ -292,7 +294,9 @@ fn observers_see_the_route_and_the_error() {
     app.path("/api", |api| {
         api.get("/items/{id}", |req: &Request| Ok(Response::text(req.path_param("id")?.to_string())));
     });
-    app.before_path("/private/*", |_: &Request| Ok(Some(Response::text("no").with_status(Status::FORBIDDEN))));
+    app.path("/private", |private| {
+        private.before(|_: &Request| Ok(Some(Response::text("no").with_status(Status::FORBIDDEN))));
+    });
     app.after(|_: &Request, response: Response| response.with_status(Status::ACCEPTED));
     app.observe(watcher.clone());
 
@@ -413,7 +417,9 @@ fn a_prefix_and_a_path_join_with_one_slash() {
         api.path("/", |same| {
             same.get("/w", |_: &Request| Ok(Response::text("api w")));
         });
-        api.before_path("/secret/*", |_: &Request| Ok(Some(Response::text("no").with_status(Status::FORBIDDEN))));
+        api.path("/secret/", |secret| {
+            secret.before(|_: &Request| Ok(Some(Response::text("no").with_status(Status::FORBIDDEN))));
+        });
         api.get("/secret/a", |_: &Request| Ok(Response::text("secret")));
     });
     for (target, body) in [
@@ -431,6 +437,178 @@ fn a_prefix_and_a_path_join_with_one_slash() {
         assert_eq!(get(&app, target).body_text(), body, "{}", target);
     }
     assert_eq!(get(&app, "/api/z").status(), Status::NOT_FOUND);
+}
+
+/// Refuses a request that has no `X-Key`.
+fn keyed(req: &Request) -> BeforeResult {
+    if req.header("X-Key").is_some() { Ok(None) } else { Err(HttpError::unauthorized("no key")) }
+}
+
+/// The paths that a group at `/api` is for, however they are written, and those that only look like them.
+const UNDER_API: [&str; 16] = [
+    "/api", "/api/", "/api?q=1", "/api/x", "/api/x/", "/api/outside", "/api/nothing", "/api//x", "/%61pi", "/%61%70%69/", "/a%70i/x", "/%61pi/nothing",
+    "/api%2Fx", "/api%2fnothing", "/api%2F", "/api/%ZZ",
+];
+const OUTSIDE_API: [&str; 10] = ["/", "/apiary", "/apiary/x", "/ap", "/API", "/other/api", "/other%2Fapi", "/%2561pi", "/api%20", "/api%ZZ"];
+
+#[test]
+fn a_group_s_before_guards_its_prefix_and_every_path_under_it() {
+    for prefix in ["/api", "/api/"] {
+        let mut app = App::new();
+        app.get("/", ok).get("/apiary", ok).get("/api/outside", ok);
+        app.path(prefix, |api| {
+            api.get("/", ok).get("/x", ok);
+            api.before(keyed);
+        });
+        for target in UNDER_API {
+            assert_eq!(get(&app, target).status(), Status::UNAUTHORIZED, "{}", target);
+        }
+        for method in [Method::Head, Method::Post, Method::Options] {
+            assert_eq!(app.handle(Request::new(method, "/api/x")).status(), Status::UNAUTHORIZED, "{}", method);
+        }
+        for target in OUTSIDE_API {
+            let expected = if target == "/" || target == "/apiary" { Status::OK } else { Status::NOT_FOUND };
+            assert_eq!(get(&app, target).status(), expected, "{}", target);
+        }
+        for (target, status) in [("/api", Status::OK), ("/%61pi/x", Status::OK), ("/api/outside", Status::OK), ("/api/nothing", Status::NOT_FOUND)] {
+            assert_eq!(app.handle(Request::new(Method::Get, target).with_header("X-Key", "1")).status(), status, "{}", target);
+        }
+    }
+}
+
+#[test]
+fn a_group_s_after_sees_its_prefix_and_every_path_under_it() {
+    let mut app = App::new();
+    app.get("/", ok).get("/apiary", ok).get("/api/outside", ok);
+    app.path("/api", |api| {
+        api.get("/", ok).get("/x", ok);
+        api.after(|_: &Request, response: Response| response.with_header("X-Api", "1"));
+    });
+    for target in UNDER_API {
+        assert_eq!(get(&app, target).header("X-Api"), Some("1"), "{}", target);
+    }
+    for target in OUTSIDE_API {
+        assert_eq!(get(&app, target).header("X-Api"), None, "{}", target);
+    }
+}
+
+#[test]
+fn a_guard_runs_for_what_a_wildcard_beside_it_would_serve() {
+    let mut app = App::new();
+    app.get("/files/*", |req: &Request| Ok(Response::text(req.path_param("*")?.to_string())));
+    app.path("/files/private", |private| {
+        private.before(keyed);
+    });
+    for target in ["/files/private/a", "/files/private%2Fa", "/files/%70rivate%2fa", "/files%2Fprivate/a", "/files/private"] {
+        assert_eq!(get(&app, target).status(), Status::UNAUTHORIZED, "{}", target);
+    }
+    assert_eq!(get(&app, "/files/public%2Fa").body_text(), "public/a");
+}
+
+#[test]
+fn a_guard_runs_where_a_parameter_and_a_wildcard_both_have_an_encoded_slash() {
+    let mut app = App::new();
+    app.get("/{team}/files/*", |req: &Request| Ok(Response::text(format!("{} {}", req.path_param("team")?, req.path_param("*")?))));
+    app.path("/{team}/files/private", |private| {
+        private.before(keyed);
+    });
+    // The parameter takes its segment whole, and the wildcard gives its handler the rest with the slash in it.
+    for target in ["/a/files/private/x", "/a%2Fb/files/private/x", "/a/files/private%2Fx", "/a%2Fb/files/private%2Fx", "/a%2Fb/files/%70rivate%2fx/%ZZ"] {
+        assert_eq!(get(&app, target).status(), Status::UNAUTHORIZED, "{}", target);
+    }
+    assert_eq!(get(&app, "/a%2Fb/files/public%2Fx").body_text(), "a/b public/x");
+}
+
+#[test]
+fn a_group_s_filters_take_parameters_in_its_prefix() {
+    let mut app = App::new();
+    app.path("/users/{id}", |user| {
+        user.before(keyed);
+    });
+    app.path("/{tenant}/admin", |admin| {
+        admin.before(keyed);
+    });
+    app.path("/static/*", |files| {
+        files.before(keyed);
+    });
+    for target in ["/users/7", "/users/7/", "/users/7/x", "/users/a%2Fb", "/users/%ZZ", "/a/admin", "/a/admin/x", "/a%2Fadmin", "/a%2Fb/admin", "/static/a", "/static/a/b"] {
+        assert_eq!(get(&app, target).status(), Status::UNAUTHORIZED, "{}", target);
+    }
+    for target in ["/users", "/users/", "/a/b", "/a/b/admin", "/admin", "/static"] {
+        assert_eq!(get(&app, target).status(), Status::NOT_FOUND, "{}", target);
+    }
+}
+
+#[test]
+#[should_panic(expected = "a path pattern starts with '/': admin")]
+fn a_filter_under_a_prefix_with_no_slash_panics() {
+    App::new().path("admin", |admin| {
+        admin.before(keyed);
+    });
+}
+
+/// Each filter's name, in the order they ran.
+#[derive(Clone)]
+struct Ran {
+    names: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl Ran {
+    fn before(&self, name: &'static str) -> impl Fn(&Request) -> BeforeResult + Send + Sync + 'static {
+        let names = self.names.clone();
+        move |req: &Request| {
+            names.lock().unwrap().push(name);
+            if req.header("X-Stop") == Some(name) { Ok(Some(Response::text(name))) } else { Ok(None) }
+        }
+    }
+
+    fn after(&self, name: &'static str) -> impl Fn(&Request, Response) -> Response + Send + Sync + 'static {
+        let names = self.names.clone();
+        move |_: &Request, response: Response| {
+            names.lock().unwrap().push(name);
+            response
+        }
+    }
+
+    fn take(&self) -> Vec<&'static str> {
+        std::mem::take(&mut *self.names.lock().unwrap())
+    }
+}
+
+#[test]
+fn an_outer_group_s_filters_run_around_an_inner_one_s() {
+    let ran = Ran { names: Arc::new(Mutex::new(Vec::new())) };
+    let mut app = App::new();
+    // The inner ones first, so that the order comes from the prefixes and not from the code's.
+    app.path("/api", |api| {
+        api.path("/v1", |v1| {
+            v1.get("/x", ok);
+            v1.before(ran.before("v1")).after(ran.after("v1 after"));
+        });
+        api.before(ran.before("api")).after(ran.after("api after"));
+        api.before(ran.before("api 2")).after(ran.after("api after 2"));
+    });
+    app.before(ran.before("app")).after(ran.after("app after"));
+    app.before(ran.before("app 2")).after(ran.after("app after 2"));
+    // A group of its own under the same prefix is as deep, wherever it is written.
+    app.path("/api/v1", |v1| {
+        v1.before(ran.before("v1 again")).after(ran.after("v1 after again"));
+    });
+
+    assert_eq!(get(&app, "/api/v1/x").body_text(), "ok");
+    assert_eq!(
+        ran.take(),
+        vec![
+            "app", "app 2", "api", "api 2", "v1", "v1 again", "v1 after", "v1 after again", "api after", "api after 2", "app after", "app after 2"
+        ]
+    );
+    // One that answers ends the `before` filters, and the response still passes every `after` that is for the path.
+    assert_eq!(app.handle(Request::new(Method::Get, "/api/v1/x").with_header("X-Stop", "api")).body_text(), "api");
+    assert_eq!(ran.take(), vec!["app", "app 2", "api", "v1 after", "v1 after again", "api after", "api after 2", "app after", "app after 2"]);
+    get(&app, "/api/v2");
+    assert_eq!(ran.take(), vec!["app", "app 2", "api", "api 2", "api after", "api after 2", "app after", "app after 2"]);
+    get(&app, "/apiary");
+    assert_eq!(ran.take(), vec!["app", "app 2", "app after", "app after 2"]);
 }
 
 #[test]

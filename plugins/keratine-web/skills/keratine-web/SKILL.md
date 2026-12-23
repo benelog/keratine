@@ -168,7 +168,7 @@ app.get("/search", |req: &Request| {
     Ok(Response::json_value(&Json::object().with("q", q).with("page", page)))
 });
 
-// Routes under a prefix: the group is the same App, handed to the closure.
+// Routes under a prefix: the closure gets a Routes, which adds routes and filters and sets nothing else.
 app.path("/api", |api| {
     api.get("/", |_: &Request| Ok(Response::text("root")));       // GET /api
     api.get("/files/*", |req: &Request| Ok(Response::text(req.path_param("*")?)));   // the rest of the path
@@ -176,9 +176,13 @@ app.path("/api", |api| {
 
 // Filters: a `before` goes on with Ok(None), answers in place of the handler with Ok(Some(response)), or fails with
 // `?` as a handler does, and an `after` sees every response.
-app.before_path("/admin/*", |req: &Request| match req.cookie("session") {
-    Some(_) => Ok(None),
-    None => Ok(Some(Response::redirect("/login"))),
+// In a group they are for the paths under its prefix, and on `app` for every request.
+app.path("/admin", |admin| {
+    admin.before(|req: &Request| match req.cookie("session") {     // /admin, /admin/ and everything below
+        Some(_) => Ok(None),
+        None => Ok(Some(Response::redirect("/login"))),
+    });
+    admin.get("/", |_: &Request| Ok(Response::text("dashboard")));
 });
 app.after(|_: &Request, response: Response| response.with_header("X-Content-Type-Options", "nosniff"));
 
@@ -193,7 +197,7 @@ app.log_requests();
 app.start(8080)?.join();
 ```
 
-The crate of `keratine-core` is `keratine`: `App`, `Request`, `Response`, `HttpError`, `Status`, `Method`, `Headers`, `Cookie`, `SameSite`, `Server`, `ServerConfig`, `Listen`, `Shutdown`, `Stopped`, `HandlerResult`, `BeforeResult`, `RequestObserver`, and `Json`, `ToJson`, `FromJson`, `JsonError` passed on from `kera_json`.
+The crate of `keratine-core` is `keratine`: `App`, `Routes`, `Request`, `Response`, `HttpError`, `Status`, `Method`, `Headers`, `Cookie`, `SameSite`, `Server`, `ServerConfig`, `Listen`, `Shutdown`, `Stopped`, `HandlerResult`, `BeforeResult`, `RequestObserver`, and `Json`, `ToJson`, `FromJson`, `JsonError` passed on from `kera_json`.
 [references/web.md](references/web.md) has every method.
 
 JSON is code that the type writes:
@@ -234,11 +238,12 @@ The keratine-foundation skill has the rest of `kera_json`.
 - A pattern's segment is a literal, `{name}`, or a final `*`, the pattern starts with `/`, and no name comes twice. Anything else panics at registration, which is startup. The rest of a `*` route is `req.path_param("*")`.
 - The most specific route wins, segment by segment: a literal beats `{name}`, which beats `*`. Order never matters: a second route with the same method and shape, as `/todos/{name}` after `/todos/{id}`, panics at registration.
 - A trailing slash is another path: `/todos/` does not match a route registered as `/todos`. Inside `app.path("/todos", ...)`, the pattern `"/"` is the prefix itself, `/todos`. A slash that ends a prefix is dropped, so `app.path("/todos/", ...)` is the same, and `app.path("/", ...)` adds nothing.
-- `/admin/*` needs at least one segment after `/admin`, in a route and in `before_path` alike. A filter that must cover `/admin` too is registered for both.
+- `/admin/*` needs at least one segment after `/admin`, so a route that must answer `/admin` too is registered for both. A group's filter covers both by itself.
 - HEAD is answered by the GET route, unless the path has a HEAD route. A path that matches under other methods answers 405 with `Allow`, and OPTIONS on it answers 204 with `Allow`.
-- `before` and `before_path` run before routing, so they guard paths with no route too. `before_path` inside `app.path` takes the prefix; `before` is for every request wherever it is registered.
+- `before` filters run before routing, so they guard paths with no route too. A `before` or an `after` of a group is for the group's prefix and every path under it, by segment (`/admin` covers `/admin/x` and not `/administrators`) and however the path is percent-encoded, also for routes that were registered outside the group. There is no `before_path`: a filter for some paths goes in a group.
+- `app`'s `before` filters run first, then an outer group's, then an inner one's; `after` filters run the other way round, `app`'s last. Within one prefix, both run in the order they were registered.
 - A `before` filter returns `Result<Option<Response>, HttpError>`, and its error is answered, logged and observed as a handler's is: through `on_error` if there is one, and a 5xx with its message in the log alone.
-- `after` sees every response that `App::handle` makes: a handler's, a `before` filter's, an error page's. It has to return a response.
+- `app.after` sees every response that `App::handle` makes: a handler's, a `before` filter's, an error page's. It has to return a response.
 - `Response` is a value: each `with_` method returns the changed response, so a call whose result is dropped changes nothing.
 - `with_header` replaces a field of that name and `add_header` keeps it, as two `Set-Cookie` lines need; `with_cookie` adds.
 - The server writes `Content-Length`, `Date` and `Connection` itself and drops a handler's. A header whose name is not a token, or whose line holds a CR, an LF or a NUL, is left out, so a value from input cannot add a header, and its name is logged at `WARN` to `keratine.app`.
@@ -335,7 +340,7 @@ Rattle's Rust dialect differs from Rust in places that matter; [references/setup
 | The server process dies with `SIGILL` under a request | A panic: an `unwrap()`, a failed `assert!`, an overflow or a bad index in the dialect. Return a `Result` instead |
 | A panic at startup naming a path pattern | The pattern does not start with `/`, has `*` before its end, a `{name}` that does not fill its segment, or one name twice; or two routes of one method match the same paths, and the message names both |
 | A 404 for `/todos/` | A trailing slash is another path. Register it too, or redirect |
-| A `before_path("/admin/*", ...)` filter does not run for `/admin` | `*` is one segment or more. Register the filter for `/admin` as well |
+| `config`, `logger`, `on_error` or `before_path` is not found on what `app.path` gives | A group is a `Routes`, which adds routes and filters alone. Set the application on `app`, and give a filter for some paths a group of its own with `path` |
 | A 500 where a 400 was meant | An error passed on with `?` is a 500. Return `HttpError::bad_request(...)` or another 4xx for what the client got wrong |
 | A 400 or 404 body is text where JSON was expected | The default page writes JSON only for `Accept: application/json`. Register `on_error` |
 | A header set by a handler is missing | `Content-Length`, `Date`, `Connection` and `Transfer-Encoding` are the server's, and a header with a CR, LF or NUL is dropped, with a `WARN` in `keratine.app` that names it. Percent-encode what input puts into a `Location` |

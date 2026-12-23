@@ -8,7 +8,8 @@ use kera_json::Json;
 use kera_log::{info, warn, Level, Logger};
 
 use crate::observe::{Outcome, Refused, RequestObserver};
-use crate::router::{split_path, Lookup, PathPattern, Router};
+use crate::router::Lookup;
+use crate::routes::Routes;
 use crate::server::{self, Listen, Server, ServerConfig};
 use crate::{HttpError, Method, Request, Response, Status};
 
@@ -19,8 +20,6 @@ pub type HandlerResult = Result<Response, HttpError>;
 /// handler, and `Err(error)` answers it with the error's page, as a handler's error does.
 pub type BeforeResult = Result<Option<Response>, HttpError>;
 
-type Before = Box<dyn Fn(&Request) -> BeforeResult + Send + Sync>;
-type After = Box<dyn Fn(&Request, Response) -> Response + Send + Sync>;
 type ErrorPage = Box<dyn Fn(&Request, &HttpError) -> Response + Send + Sync>;
 
 /// What `dispatch` decided: the response before the `after` filters, the route that ran, and the error that a filter, the router or the handler gave.
@@ -41,12 +40,9 @@ impl Dispatched<'_> {
 /// `handle` runs one request through it without a network, which is what the server and tests both call. Between
 /// the server's read of a request and a handler there is that one call and the closure it picks.
 pub struct App {
-    router: Router,
-    befores: Vec<(Option<PathPattern>, Before)>,
-    afters: Vec<After>,
+    routes: Routes,
     error_page: Option<ErrorPage>,
     observers: Vec<Box<dyn RequestObserver>>,
-    prefix: String,
     config: ServerConfig,
     log_requests: bool,
     logs: Logs,
@@ -119,12 +115,9 @@ fn for_log(text: &str, keeps_lines: bool) -> Cow<'_, str> {
 impl App {
     pub fn new() -> App {
         App {
-            router: Router::default(),
-            befores: Vec::new(),
-            afters: Vec::new(),
+            routes: Routes::new(),
             error_page: None,
             observers: Vec::new(),
-            prefix: String::new(),
             config: ServerConfig::default(),
             log_requests: false,
             logs: Logs::of(&Logger::console(Level::Info)),
@@ -138,8 +131,7 @@ impl App {
     where
         F: Fn(&Request) -> HandlerResult + Send + Sync + 'static,
     {
-        let full = self.full_path(path);
-        self.router.add(method, &full, Box::new(handler));
+        self.routes.route(method, path, handler);
         self
     }
 
@@ -178,53 +170,31 @@ impl App {
         self.route(Method::Delete, path, handler)
     }
 
-    /// Registers the routes that `routes` adds under `prefix`, as in `app.path("/api", |api| { api.get(..); })`.
-    /// A slash that ends the prefix is dropped, so `/api/` is `/api`, and `/` adds nothing.
-    pub fn path<F: FnOnce(&mut App)>(&mut self, prefix: &str, routes: F) -> &mut App {
-        let outer = self.prefix.clone();
-        self.prefix = String::from(self.full_path(prefix).trim_end_matches('/'));
-        routes(self);
-        self.prefix = outer;
+    /// A group: the routes and filters that `routes` adds under `prefix`, as in
+    /// `app.path("/api", |api| { api.get(..); })`. A `before` or an `after` of the group is for the paths under its
+    /// prefix and the prefix itself. A slash that ends the prefix is dropped, so `/api/` is `/api`, and `/` adds nothing.
+    pub fn path<F: FnOnce(&mut Routes)>(&mut self, prefix: &str, routes: F) -> &mut App {
+        self.routes.path(prefix, routes);
         self
     }
 
-    /// `path` under the prefix, which ends with no slash, with one slash between the two (#114); `/` is the prefix itself.
-    fn full_path(&self, path: &str) -> String {
-        if self.prefix.is_empty() {
-            return String::from(path);
-        }
-        match path.strip_prefix('/').unwrap_or(path) {
-            "" => self.prefix.clone(),
-            rest => format!("{}/{}", self.prefix, rest),
-        }
-    }
-
-    /// A filter that runs before routing, for every request. A response that it returns is sent in place of the
-    /// handler's, as a login check's redirect is, and an error is answered, logged and observed as a handler's is.
+    /// A filter that runs before routing, for every request, and before those of any group. A response that it returns
+    /// is sent in place of the handler's, as a login check's redirect is, and an error is answered, logged and observed
+    /// as a handler's is. One for some paths alone goes in a group: `app.path("/admin", |admin| { admin.before(..); })`.
     pub fn before<F>(&mut self, filter: F) -> &mut App
     where
         F: Fn(&Request) -> BeforeResult + Send + Sync + 'static,
     {
-        self.befores.push((None, Box::new(filter)));
+        self.routes.before(filter);
         self
     }
 
-    /// `before`, only for paths that match `path`, such as `/admin/*`.
-    pub fn before_path<F>(&mut self, path: &str, filter: F) -> &mut App
-    where
-        F: Fn(&Request) -> BeforeResult + Send + Sync + 'static,
-    {
-        let full = self.full_path(path);
-        self.befores.push((Some(PathPattern::parse(&full)), Box::new(filter)));
-        self
-    }
-
-    /// A filter that sees every response, an error page's included, and may change it.
+    /// A filter that sees every response, an error page's included, after those of any group, and may change it.
     pub fn after<F>(&mut self, filter: F) -> &mut App
     where
         F: Fn(&Request, Response) -> Response + Send + Sync + 'static,
     {
-        self.afters.push(Box::new(filter));
+        self.routes.after(filter);
         self
     }
 
@@ -294,10 +264,7 @@ impl App {
             observer.started(&request);
         }
         let Dispatched { response, route, error } = self.dispatch(&mut request);
-        let mut response = response;
-        for after in &self.afters {
-            response = after(&request, response);
-        }
+        let response = self.routes.run_afters(&request, response);
         let elapsed = started.elapsed();
         // Before the observers end the request, so a logger's context still sees it, as OpenTelemetry's trace id.
         if self.log_requests {
@@ -339,27 +306,16 @@ impl App {
     }
 
     fn dispatch(&self, request: &mut Request) -> Dispatched<'_> {
-        if !self.befores.is_empty() {
-            let segments = split_path(request.raw_path());
-            for (pattern, filter) in &self.befores {
-                let applies = match pattern {
-                    Some(pattern) => pattern.matches(&segments).is_some(),
-                    None => true,
-                };
-                if applies {
-                    match filter(request) {
-                        Ok(None) => {}
-                        Ok(Some(response)) => return Dispatched::answered(response),
-                        Err(error) => {
-                            let response = self.error_response(request, &error);
-                            return Dispatched { response, route: None, error: Some(error) };
-                        }
-                    }
-                }
+        match self.routes.run_befores(request) {
+            Ok(None) => {}
+            Ok(Some(response)) => return Dispatched::answered(response),
+            Err(error) => {
+                let response = self.error_response(request, &error);
+                return Dispatched { response, route: None, error: Some(error) };
             }
         }
         let method = request.method();
-        let found = match self.router.find(method, request.raw_path()) {
+        let found = match self.routes.find(method, request.raw_path()) {
             Lookup::Found(handler, params, route) => Some((handler, params, route)),
             Lookup::WrongMethod(allowed) => {
                 let mut names = String::new();
