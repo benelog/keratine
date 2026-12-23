@@ -746,6 +746,91 @@ fn floods_of_frames_that_carry_nothing_are_bounded() {
     assert_eq!(connection_error(&mut server, &bytes, now), ErrorCode::ENHANCE_YOUR_CALM);
 }
 
+fn pings(count: usize) -> Vec<u8> {
+    raw(frame::PING, 0, 0, &[0; 8]).repeat(count)
+}
+
+#[test]
+fn a_long_download_outlives_its_clients_pings() {
+    // 900 PINGs between two DATA frames, 4,500 in all, from a client that takes the whole response (#139).
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    server.receive(&client.get(1, "/long"), now).unwrap();
+    assert_eq!(requests(&mut server).len(), 1);
+    let whole: Vec<u8> = (0..65535 + 5 * 1000).map(|i| (i % 251) as u8).collect();
+    server.respond(1, 200, &[], whole.clone(), now).unwrap();
+    let (mut body, mut ended) = data_of(&server.take_output(), 1);
+    assert_eq!(body.len(), 65535);
+    for _ in 0..5 {
+        assert!(!ended);
+        server.receive(&pings(900), now).unwrap();
+        let mut bytes = window_update(0, 1000);
+        bytes.extend_from_slice(&window_update(1, 1000));
+        server.receive(&bytes, now).unwrap();
+        let (more, ends) = data_of(&server.take_output(), 1);
+        assert_eq!(more.len(), 1000);
+        body.extend_from_slice(&more);
+        ended = ends;
+    }
+    assert!(ended);
+    assert!(body == whole);
+}
+
+#[test]
+fn a_window_opened_by_a_byte_gives_no_more_than_1000_pings() {
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    let mut bytes = settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 0)]);
+    bytes.extend_from_slice(&client.get(1, "/"));
+    server.receive(&bytes, now).unwrap();
+    assert_eq!(requests(&mut server).len(), 1);
+    server.respond(1, 200, &[], vec![1; 10], now).unwrap();
+    for _ in 0..3 {
+        server.take_output();
+        server.receive(&window_update(1, 1), now).unwrap();
+        assert_eq!(data_of(&server.take_output(), 1).0.len(), 1);
+        server.receive(&pings(1000), now).unwrap();
+    }
+    assert_eq!(connection_error(&mut server, &pings(1), now), ErrorCode::ENHANCE_YOUR_CALM);
+}
+
+#[test]
+fn a_response_that_sends_no_data_doesnt_start_the_count_of_pings_again() {
+    // Each response is asked for with 600 PINGs after it, and 401 more come once it has been given.
+    // One whose stream's window is closed, though the connection's opens meanwhile.
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    let mut bytes = settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 0)]);
+    bytes.extend_from_slice(&client.get(1, "/"));
+    bytes.extend_from_slice(&pings(600));
+    server.receive(&bytes, now).unwrap();
+    server.respond(1, 200, &[], vec![1; 10], now).unwrap();
+    server.receive(&window_update(0, 1000), now).unwrap();
+    server.receive(&pings(400), now).unwrap();
+    assert!(data_of(&server.take_output(), 1).0.is_empty());
+    assert_eq!(connection_error(&mut server, &pings(1), now), ErrorCode::ENHANCE_YOUR_CALM);
+
+    // One that waits for the connection's window, which another took whole, though its stream's opens meanwhile.
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    server.receive(&client.get(1, "/"), now).unwrap();
+    server.respond(1, 200, &[], vec![1; 65535], now).unwrap();
+    server.take_output();
+    let mut bytes = client.get(3, "/");
+    bytes.extend_from_slice(&pings(600));
+    server.receive(&bytes, now).unwrap();
+    server.respond(3, 200, &[], vec![1; 10], now).unwrap();
+    server.receive(&window_update(3, 1000), now).unwrap();
+    server.receive(&pings(400), now).unwrap();
+    assert!(data_of(&server.take_output(), 3).0.is_empty());
+    assert_eq!(connection_error(&mut server, &pings(1), now), ErrorCode::ENHANCE_YOUR_CALM);
+
+    // One that has no body, whose HEADERS end the stream.
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    let mut bytes = client.get(1, "/");
+    bytes.extend_from_slice(&pings(600));
+    server.receive(&bytes, now).unwrap();
+    server.respond(1, 204, &[], Vec::new(), now).unwrap();
+    server.receive(&pings(400), now).unwrap();
+    assert_eq!(connection_error(&mut server, &pings(1), now), ErrorCode::ENHANCE_YOUR_CALM);
+}
+
 #[test]
 fn a_client_that_never_reads_is_bounded() {
     // A window of 0 for every stream: the responses wait, and each is reset once write_timeout has passed.

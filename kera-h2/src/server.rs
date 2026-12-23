@@ -50,7 +50,8 @@ pub struct ServerConfig {
     /// streams their windows back.
     pub max_body_bytes: usize,
     /// How many frames in a row may come that carry nothing of a request: SETTINGS, PING, PRIORITY, RST_STREAM,
-    /// GOAWAY, empty DATA and CONTINUATION, frames on closed streams, and frames of unknown types.
+    /// GOAWAY, empty DATA and CONTINUATION, frames on closed streams, and frames of unknown types. DATA with bytes
+    /// that the server sends starts the count again, as a request does.
     pub max_idle_frames: u32,
     /// How many streams the client may reset before their responses end, or have refused for opening too many,
     /// beyond the number of responses that ended; more end the connection with `ENHANCE_YOUR_CALM`.
@@ -611,7 +612,7 @@ impl ServerConnection {
         error
     }
 
-    /// Counts a frame that carries nothing of a request.
+    /// Counts a frame that carries nothing of a request, since the last that did or the last DATA sent with bytes.
     fn idle(&mut self) -> Result<(), Fault> {
         self.idle_frames += 1;
         if self.idle_frames > self.config.max_idle_frames {
@@ -1274,6 +1275,8 @@ impl ServerConnection {
         stream.since = now;
         self.data_last = stream.id;
         self.data_since = now;
+        // A client that takes a response isn't flooding; DATA that is empty or waits doesn't come here.
+        self.idle_frames = 0;
         if ends {
             stream.out = Vec::new();
             stream.sent = 0;

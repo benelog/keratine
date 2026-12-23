@@ -404,6 +404,65 @@ fn useful_frames_reset_the_flood_count() {
     h2.receive(&bytes).unwrap();
 }
 
+/// A connection with a request's head sent on stream 1, whose body is still to go.
+fn uploading() -> Connection {
+    let mut h2 = Connection::new(Config::default());
+    h2.receive(&settings(&[])).unwrap();
+    assert_eq!(h2.open_stream(&get(), false).unwrap(), 1);
+    h2.take_output();
+    h2
+}
+
+fn grant(stream: u32, increment: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    write::window_update(&mut out, stream, increment);
+    out
+}
+
+#[test]
+fn a_long_upload_outlives_the_servers_pings() {
+    // 900 PINGs between two DATA frames, 4,500 in all, from a server that takes the whole body (#139).
+    let pings = raw(8, frame::PING, 0, 0, &[0; 8]).repeat(900);
+    let mut h2 = uploading();
+    let body = vec![7; 65535 + 5 * 1000];
+    let mut sent = h2.send_data(1, &body, true).unwrap();
+    assert_eq!(sent, 65535);
+    for _ in 0..5 {
+        h2.receive(&pings).unwrap();
+        h2.receive(&grant(0, 1000)).unwrap();
+        h2.receive(&grant(1, 1000)).unwrap();
+        let count = h2.send_data(1, &body[sent..], true).unwrap();
+        assert_eq!(count, 1000);
+        sent += count;
+    }
+    assert_eq!(sent, body.len());
+    let out = h2.take_output();
+    assert!(frames(&out).iter().any(|(header, _)| header.kind == frame::DATA && header.flags & frame::END_STREAM != 0));
+}
+
+#[test]
+fn an_upload_that_sends_nothing_doesnt_start_the_flood_count_again() {
+    let ping = raw(8, frame::PING, 0, 0, &[0; 8]);
+    // The body waits for the stream's window, though the connection's opens meanwhile.
+    let mut h2 = uploading();
+    assert_eq!(h2.send_data(1, &[7; 65535], false).unwrap(), 65535);
+    h2.receive(&ping.repeat(600)).unwrap();
+    h2.receive(&grant(0, 1000)).unwrap();
+    assert_eq!(h2.send_data(1, &[7; 10], true).unwrap(), 0);
+    h2.receive(&ping.repeat(400)).unwrap();
+    h2.take_output();
+    assert_eq!(connection_error(&mut h2, &ping), ErrorCode::ENHANCE_YOUR_CALM);
+
+    // An empty DATA frame that ends the body carries nothing either.
+    let mut h2 = uploading();
+    assert_eq!(h2.send_data(1, &[7; 10], false).unwrap(), 10);
+    h2.receive(&ping.repeat(600)).unwrap();
+    assert_eq!(h2.send_data(1, &[], true).unwrap(), 0);
+    h2.receive(&ping.repeat(400)).unwrap();
+    h2.take_output();
+    assert_eq!(connection_error(&mut h2, &ping), ErrorCode::ENHANCE_YOUR_CALM);
+}
+
 #[test]
 fn refuses_windows_that_overflow() {
     let (mut h2, _) = open();

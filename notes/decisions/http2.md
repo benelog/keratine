@@ -38,7 +38,8 @@ Limits against the attacks that HTTP/2 implementations have met:
 
 - **A field block of at most 64 KiB** in HEADERS and its CONTINUATION frames before HPACK reads it, and at most `max_head_bytes` (64 KiB) once decoded, which is also sent as `SETTINGS_MAX_HEADER_LIST_SIZE`; a block past either ends the connection, with `ENHANCE_YOUR_CALM` or `COMPRESSION_ERROR`, since HPACK's table would be lost by skipping it.
   This answers the CONTINUATION flood (CVE-2024-27316 and its kin) and HPACK bombs.
-- **At most 1000 frames in a row that carry nothing of a response:** SETTINGS, PING, RST_STREAM, PRIORITY, empty DATA and CONTINUATION, interim heads and frames of unknown types; a head, trailers or DATA with bytes start the count again.
+- **At most 1000 frames in a row that carry nothing of a response:** SETTINGS, PING, RST_STREAM, PRIORITY, empty DATA and CONTINUATION, interim heads and frames of unknown types; a head, trailers or DATA with bytes start the count again, and so does DATA with bytes that the client sends (#139).
+  Without the last, a long upload was cut once its server had sent 1,000 PINGs in all, as a long download was at the server ("HTTP/2 in the server: prior knowledge (#36)" in `decisions/http2-server.md` says why the flood stays bounded); an upload that waits for a window, and the empty DATA that ends one, start nothing again.
   A flood of SETTINGS or PING, whose acknowledgements would fill the output, of RST_STREAM, or of empty frames, ends the connection with `ENHANCE_YOUR_CALM`.
 - **No window passes 2^31 - 1** (6.9.1): a WINDOW_UPDATE that would take the connection's window past it ends the connection, one that would take a stream's resets the stream, and so does a `SETTINGS_INITIAL_WINDOW_SIZE` above it or that would take an open stream's window past it; a WINDOW_UPDATE of 0 is an error too.
 - **DATA beyond a window** is `FLOW_CONTROL_ERROR`, for the connection or the stream.

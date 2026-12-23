@@ -37,7 +37,7 @@ pub struct Config {
     pub max_concurrent_streams: u32,
     /// How many frames in a row may come that carry nothing of a response: SETTINGS, PING, RST_STREAM, PRIORITY,
     /// empty DATA and CONTINUATION, interim heads, and frames of unknown types. More end the connection with
-    /// `ENHANCE_YOUR_CALM`.
+    /// `ENHANCE_YOUR_CALM`; DATA with bytes that this side sends starts the count again, as a response does.
     pub max_idle_frames: u32,
 }
 
@@ -349,6 +349,8 @@ impl Connection {
             }
             let ends = end_stream && sent + count == data.len();
             write::data(&mut self.output, id, &data[sent..sent + count], ends);
+            // A server that takes a request's body isn't flooding.
+            self.idle_frames = 0;
             sent += count;
             if ends {
                 stream.state = ended;
@@ -532,7 +534,7 @@ impl Connection {
         self.reset_stream(at, ErrorCode::PROTOCOL_ERROR, H2Error::Malformed(reason));
     }
 
-    /// Counts a frame that carries nothing of a response.
+    /// Counts a frame that carries nothing of a response, since the last that did or the last DATA sent with bytes.
     fn idle(&mut self) -> Result<(), Fault> {
         self.idle_frames += 1;
         if self.idle_frames > self.config.max_idle_frames {

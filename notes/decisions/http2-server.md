@@ -96,7 +96,12 @@ Limits against the attacks that HTTP/2 servers have met, each with a test in `ke
 - **A header block that decodes to far more than it weighs.**
   HPACK's decoder stops at `max_head_bytes` decoded, through `set_max_header_list_size`, and the connection ends with `ENHANCE_YOUR_CALM`, since the table is lost; a block of 3 KB that decodes to 60 KB is refused.
 - **Floods of SETTINGS, PING, PRIORITY, RST_STREAM, empty frames and frames of unknown types.**
-  At most 1,000 in a row that carry nothing of a request; a request's head or DATA with bytes starts the count again, and WINDOW_UPDATE, which a long download sends many of and which costs no answer, doesn't count.
+  At most 1,000 in a row that carry nothing of a request; a request's head, its end or DATA with bytes starts the count again, and so does DATA with bytes that the server sends (#139); WINDOW_UPDATE, which a long download sends many of and which costs no answer, doesn't count.
+  Before #139 only what the client sent started it again, so a client that took one long response and sent a PING each second was cut after some 17 minutes.
+  A response's HEADERS don't start it again, nor does a response that waits for a window, so a client that takes nothing of its response is still cut after 1,000.
+  The flood stays bounded for a client that opens a stream's window one byte at a time: each byte is a WINDOW_UPDATE of 13 bytes that buys 1,000 PINGs, and it could always buy as many with a request's head or one byte of a request's body, so it gains nothing.
+  A PING is answered with its own 17 bytes, and past 256 KiB of answers that the client doesn't read the server stops reading it.
+  Rejected: leaving PING out of the count, or counting by time, since the first has no bound and the second needs a rate that suits every client.
 - **A window pushed past 2^31 - 1**, as above.
 - **A client that opens streams and never reads.**
   Its responses wait for windows that never open and are reset after `write_timeout`; the bytes that its socket doesn't take stop the server reading it past 256 KiB, and close it after `write_timeout`.
