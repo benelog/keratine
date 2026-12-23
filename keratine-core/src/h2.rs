@@ -477,7 +477,10 @@ fn note_waiting(state: &mut State) {
             state.waiter.note(Wait { held, largest, pace, place: Place::Http2 });
         }
         None => {
-            state.largest = 0;
+            // What a worker has in hand to write may come back to wait, and is the largest then as it was before.
+            if !state.writer.is_out() {
+                state.largest = 0;
+            }
             state.waiter.clear();
         }
     }
@@ -789,6 +792,10 @@ fn answer(shared: &Shared, job: Job) {
     let mut state = conn.state.lock().unwrap();
     if state.is_closed || state.has_layer_failed {
         return;
+    }
+    // A writer whose bytes all went lets go without a word, so what it wrote is forgotten here.
+    if state.unsent.is_empty() && !state.writer.is_out() && state.proto.waiting().is_empty() {
+        state.largest = 0;
     }
     state.largest = state.largest.max(body.len());
     let _ = state.proto.respond(id, status, &fields, body, now);

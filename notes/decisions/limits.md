@@ -130,6 +130,7 @@ An HTTP/2 client that opens its windows wide and then doesn't read its socket ha
 **The largest one doesn't count, so the bound is the limit, the largest response, and what the workers have in hand.**
 A program may have a response larger than the limit, and a slow download of it has to end whole when nothing else waits, or only small ones do.
 What a worker makes and hasn't tried to send isn't counted, as before; the workers bound it.
+Over HTTP/2 this held only for responses that wait for the client's windows until #143: a connection forgot which of its responses was the largest while a worker had its bytes in hand to write, so a response of 32 MiB whose client had opened its windows wide was cut under a limit of 1 MiB with nothing else waiting.
 In a container of 512 MiB, whose limit is 128 MiB, the clients above left the server at 141 MB of resident memory, and its peak was 254 MB, as eight workers made 10 MiB answers at once, each of which is copied behind its head.
 A quarter was taken for the reason that `max_buffered_bytes` takes one: a fixed number protects nothing in a small container and cuts honest clients on a large machine; the two together leave half of the memory for the rest.
 `start` logs it after the bodies' limit, as `keratine: responses that wait for slow clients held to 134217728 bytes (128 MiB) at once`, and the poller logs a warning, a line a second at most, with how many were cut, since the request log and the observers heard of each of them as answered.
@@ -153,6 +154,7 @@ Past it, a download that has longer to go than a new response is taken to have, 
 **How it fits.**
 `keratine-core/src/unsent.rs` has a table of the connections whose responses wait, each with what it holds, its largest response, and the rate of the one that would wait longest; an HTTP/1.1 connection writes its line as it is parked, and an HTTP/2 one wherever it arms its event again, under the lock that it holds.
 The table's lock is the last one taken, and the cut is made with none held.
+So a worker may have an HTTP/1.1 connection in hand as it is cut, and park it again before it sees that its socket is shut; such a connection isn't counted again, since until #143 it was, and another was cut in its place.
 The sum is an atomic, read once for an HTTP/2 answer and for an HTTP/1.1 response that waits, so only past the limit does anyone look through the table.
 `ServerConnection` remembers whether any response has waited since it last found none, so an answer that goes at once doesn't have its connection's streams looked through either.
 The count costs nothing that could be measured, and the whole change about 1% of the requests per second over HTTP/2 for `/health`, and nothing over HTTP/1.1 (`notes/load.md`).
@@ -160,8 +162,17 @@ The count costs nothing that could be measured, and the whole change about 1% of
 An HTTP/2 connection's unsent bytes are kept in pieces now (`pieces.rs`), small ones joined up to 64 KiB so that answers share a write as in #69, and large ones as they came: one buffer for all, grown by doubling and copied down after each write, took up to twice what it held, and the 20 clients with wide windows in the container above left the server at 214 MB, with a peak of 367 MB, where the pieces left it at 121 MB, with a peak of 261 MB.
 
 **Tests.**
-`responses_that_slow_clients_leave_are_held_to_the_limit_and_a_steady_download_ends_whole` has eight clients leave 32 MiB each beside a download of 256 KiB each 20 ms, under room for three and a half: the download ends whole with the request behind it, five of the eight are cut short, and the other three get all of theirs once they read.
-`a_response_larger_than_the_limit_goes_alone_and_beside_small_ones` sends 32 MiB under a limit of 1 MiB.
-`streams_that_wait_for_windows_are_held_to_the_limit_and_the_rest_go_on` has fifteen of a connection's twenty streams reset and the rest read to their end, beside another connection's download, and `a_connection_whose_client_leaves_its_bytes_in_the_socket_is_cut_past_the_limit` closes two connections with wide windows and leaves a third its response.
-`the_response_that_would_wait_longest_is_the_one_cut` checks the choice and the count alone.
-With the limit never enforced, or with the response that would wait shortest cut in place of the longest, each of these but the second failed.
+`responses_that_slow_clients_leave_are_held_to_the_limit_and_a_steady_download_ends_whole` has eight clients leave 32 MiB each beside a download that has read half of its own and reads 512 KiB more as each of them comes, under room for three and a half: the download ends whole with the request behind it, five of the eight are cut short, and the other three get all of theirs once they read, and the answer behind it.
+It waits after each client until that one is counted, or one has been cut for it, and the download's receive buffer is held small, so that it still waits in the server when the eighth comes.
+`a_response_larger_than_the_limit_goes_alone_and_beside_small_ones` sends 32 MiB under a limit of 1 MiB, and `a_response_larger_than_the_limit_goes_alone_from_the_socket` does over HTTP/2 with wide windows.
+`streams_that_wait_for_windows_are_held_to_the_limit_and_the_rest_go_on` has fifteen of a connection's twenty streams reset and the rest read to their end, beside another connection's download, and `a_connection_whose_client_leaves_its_bytes_in_the_socket_is_cut_past_the_limit` closes two connections with wide windows that ask for four responses of 32 MiB each and read nothing, and leaves a third its response, half of which that client had read since it began to wait.
+`the_response_that_would_wait_longest_is_the_one_cut` checks the choice and the count alone, and `a_connection_cut_while_a_worker_has_it_in_hand_is_not_counted_again` the count after a cut.
+With the limit never enforced, or with the response that would wait shortest cut in place of the longest, each of these failed but the two that send one response larger than the limit, which passed.
+With the largest forgotten while a worker writes, `a_response_larger_than_the_limit_goes_alone_from_the_socket` failed, and with a connection counted again after its cut, `a_connection_cut_while_a_worker_has_it_in_hand_is_not_counted_again`.
+
+**What the first and the fourth of these tests got wrong (#143).**
+With 24 busy loops on 8 cores and four copies of a test at a time, the first failed in 56 runs of 60 and the fourth in 17 of 60, and as they are now neither did in 60.
+The first took its download to be waiting still when the eighth client came, and on a busy machine it had ended, so four of the slow ones fitted and four were cut.
+The fourth had its third connection read nothing either, and ask 300 ms before the others.
+Of clients that have taken nothing of responses of one size, the one that has waited longest has shown the slowest rate, so that one was cut when the limit was passed before another connection had two responses waiting; the server, which forgot the largest, passed the limit a response sooner than it should have.
+That choice stands: what it has seen of the three is all that the server knows of them, and a client that reads is told apart as soon as it has read, which the third one now does first.

@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1427,6 +1428,22 @@ pub(crate) fn wait_until(is_so: impl Fn() -> bool) {
     }
 }
 
+/// Reads `bytes` more of a response into `out`.
+fn read_more(stream: &mut TcpStream, out: &mut Vec<u8>, bytes: usize) {
+    let mut piece = vec![0u8; bytes];
+    stream.read_exact(&mut piece).unwrap();
+    out.extend_from_slice(&piece);
+}
+
+/// Holds what the kernel receives ahead of the client to 128 KiB, which it would otherwise raise as the client reads,
+/// up to the 32 MiB that `net.ipv4.tcp_rmem` may allow.
+fn hold_receive_buffer(stream: &TcpStream) {
+    const SOL_SOCKET: u32 = 1;
+    const SO_RCVBUF: u32 = 8;
+    let bytes = 65536u32.to_le_bytes();
+    assert_eq!(std::os::linux::setsockopt_rcvbuf(stream.as_raw_fd() as u32, SOL_SOCKET, SO_RCVBUF, Some(&bytes), 4), 0);
+}
+
 #[test]
 fn responses_that_slow_clients_leave_are_held_to_the_limit_and_a_steady_download_ends_whole() {
     const LARGE: usize = 32 * 1024 * 1024;
@@ -1434,41 +1451,36 @@ fn responses_that_slow_clients_leave_are_held_to_the_limit_and_a_steady_download
     let server = large_app(ServerConfig { workers: 2, max_unsent_bytes: limit, ..ServerConfig::default() });
     let port = server.port();
     let shared = server.shared();
-    // One reads 256 KiB each 20 ms, for more than two seconds.
-    let steady = std::thread::spawn(move || {
-        let mut stream = begin_large(port, "GET /hello/next HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
-        let mut out = vec![b'H'];
-        let mut piece = vec![0u8; 256 * 1024];
-        loop {
-            let count = stream.read(&mut piece).unwrap();
-            if count == 0 {
-                return out;
-            }
-            out.extend_from_slice(&piece[..count]);
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    });
-    std::thread::sleep(Duration::from_millis(500));
+    let ahead = "GET /hello/next HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    // One reads half of its response once it waits, and 512 KiB more as each of the others comes. The sockets hold a
+    // few MiB, so it still waits in the server when the last has come, however long they took (#143).
+    let mut steady = begin_large(port, ahead);
+    hold_receive_buffer(&steady);
+    wait_until(|| shared.unsent.held() >= LARGE);
+    let mut out = vec![b'H'];
+    read_more(&mut steady, &mut out, LARGE / 2);
     // Eight ask for as much and take a little of it: three stay beside the steady one, which is one more than fits, as
-    // the largest doesn't count (#122).
+    // the largest doesn't count (#122). Each is waited for until it is counted, or until one has been cut for it.
     let mut slow = Vec::new();
-    for _ in 0..8 {
-        slow.push(begin_large(port, ""));
-        std::thread::sleep(Duration::from_millis(20));
-        wait_until(|| shared.unsent.held() <= limit + LARGE + 1024);
+    for index in 0..8 {
+        slow.push(begin_large(port, ahead));
+        let waiting = (index + 2).min(4);
+        wait_until(|| shared.connections() == waiting && (waiting * LARGE..waiting * (LARGE + 1024)).contains(&shared.unsent.held()));
+        read_more(&mut steady, &mut out, 512 * 1024);
     }
-    wait_until(|| shared.connections() == 4);
-    let out = steady.join().unwrap();
+    steady.read_to_end(&mut out).unwrap();
     assert!(out.ends_with(b"Hello, next") && out.len() > LARGE, "{} bytes", out.len());
-    // Those that were cut end short, and the rest go on: each gets all of it once it reads.
+    // Those that were cut end short, and the rest go on: each gets all of it once it reads, and the answer behind it.
     let (mut whole, mut short) = (0, 0);
     for stream in &mut slow {
         let mut out = Vec::new();
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-        let _ = stream.read_to_end(&mut out);
-        if out.len() >= LARGE {
+        if let Err(error) = stream.read_to_end(&mut out) {
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset, "after {} bytes", out.len());
+        }
+        if out.len() > LARGE && out.ends_with(b"Hello, next") {
             whole += 1;
         } else {
+            assert!(out.len() < LARGE, "{} bytes", out.len());
             short += 1;
         }
     }
@@ -1523,6 +1535,38 @@ fn the_response_that_would_wait_longest_is_the_one_cut() {
     drop(waiters);
     assert_eq!(unsent.held(), 0);
     assert_eq!(unsent_note(128 << 20), "keratine: responses that wait for slow clients held to 134217728 bytes (128 MiB) at once");
+}
+
+#[test]
+fn a_connection_cut_while_a_worker_has_it_in_hand_is_not_counted_again() {
+    use crate::unsent::{Pace, Place, Unsent, Wait, Waiter};
+    const MB: usize = 1_000_000;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = Arc::new(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+    let now = Instant::now();
+    let unsent = Arc::new(Unsent::new(25 * MB));
+    let mut waiters: Vec<Waiter> = (0..4).map(|_| Waiter::new(&unsent)).collect();
+    let wait = |left: usize| {
+        let pace = Pace { left: left * MB, moved: 0, since: now };
+        Wait { held: 10 * MB, largest: 10 * MB, pace, place: Place::Http1(0, socket.clone()) }
+    };
+    for (left, waiter) in (7..).zip(&mut waiters) {
+        waiter.note(wait(left));
+    }
+    assert_eq!(unsent.past_limit(now).map(|(id, _)| id), Some(waiters[3].id()));
+    // Its worker, which sent some more meanwhile, parks it again before it sees that the socket is shut: that has no
+    // other cut in its place (#143).
+    waiters[3].note(wait(9));
+    assert!(unsent.past_limit(now).is_none() && unsent.held() == 30 * MB, "{} held", unsent.held());
+    waiters[3].clear();
+    // One that wasn't cut is noted again as before, and a new one is counted.
+    waiters[0].note(wait(3));
+    let mut new = Waiter::new(&unsent);
+    new.note(wait(20));
+    assert_eq!((unsent.held(), unsent.past_limit(now).map(|(id, _)| id)), (40 * MB, Some(new.id())));
+    drop(waiters);
+    drop(new);
+    assert_eq!(unsent.held(), 0);
 }
 
 #[test]

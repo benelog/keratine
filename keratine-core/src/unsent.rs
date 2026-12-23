@@ -114,8 +114,13 @@ impl Unsent {
         self.cut.swap(0, Ordering::SeqCst)
     }
 
-    fn note(&self, id: u64, wait: Option<Wait>) {
+    fn note(&self, id: u64, wait: Option<Wait>, was_noted: bool) {
         let mut waits = self.waits.lock().unwrap();
+        // An HTTP/1.1 connection that was noted and isn't here was cut while a worker had it in hand: its socket is
+        // shut or about to be, and counted again it would have another cut in its place (#143).
+        if was_noted && wait.as_ref().is_some_and(|wait| matches!(wait.place, Place::Http1(..))) && !waits.contains_key(&id) {
+            return;
+        }
         if let Some(wait) = &wait {
             self.held.fetch_add(wait.held, Ordering::SeqCst);
         }
@@ -146,15 +151,15 @@ impl Waiter {
     }
 
     pub(crate) fn note(&mut self, wait: Wait) {
+        self.unsent.note(self.id, Some(wait), self.is_noted);
         self.is_noted = true;
-        self.unsent.note(self.id, Some(wait));
     }
 
     /// Nothing of the connection waits any more.
     pub(crate) fn clear(&mut self) {
         if self.is_noted {
             self.is_noted = false;
-            self.unsent.note(self.id, None);
+            self.unsent.note(self.id, None, true);
         }
     }
 }
