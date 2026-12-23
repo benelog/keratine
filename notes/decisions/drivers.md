@@ -29,7 +29,7 @@ So each connection keeps the statements it prepared, by their SQL text, as the M
   An SQLite URL took no query string of the driver's before: the driver opens with `SQLITE_OPEN_URI`, so a URI name such as `sqlite:file:todo.db?mode=ro` handed its whole query to SQLite, which reads `mode`, `cache`, `immutable` and the rest itself.
   So the driver now takes `statement_cache` out of the options after the first `?`, and with a `file:` name hands every other one to SQLite in its order, the name and the options as they were written, since SQLite decodes a URI's escapes itself; before, the driver decoded them once and SQLite again, so a `%25` or a `%3F` in a URI name meant something else.
   With a plain name or `:memory:`, an option other than `statement_cache` is a `Usage` error that names it, as `mode in an SQLite URL needs a file: name, as sqlite:file:todo.db?mode=ro`, and a `?` in a file's name is written `%3F`.
-  Ignoring the options that the driver doesn't know, as the other drivers do, was rejected: the first version of #84 did, and then a `mode=ro` written for SQLite was dropped, so a database asked to be read-only opened to write; refusing them on a plain name, where SQLite would read none, keeps a mistyped option from passing in silence too.
+  Ignoring the options that the driver doesn't know, as the other drivers did until #149, was rejected: the first version of #84 did, and then a `mode=ro` written for SQLite was dropped, so a database asked to be read-only opened to write; refusing them on a plain name, where SQLite would read none, keeps a mistyped option from passing in silence too.
 - **Taken out while it runs, and kept after it succeeds or breaks a constraint.**
   A run takes the statement out of the map, and puts it back once its last step has returned `SQLITE_DONE`, or once `query_each`'s callback stopped it, which is the caller's error and not the statement's.
   A step that fails with a constraint violation, `SQLITE_CONSTRAINT` and its extended codes such as a unique key's 2067, a foreign key's 787 or NOT NULL's 1299, puts it back too (#84): the violation is the data's, SQLite has undone the one statement, and `sqlite3_reset` leaves it fit for its next run, so a form posted twice doesn't cost a parse the next time.
@@ -221,6 +221,16 @@ Three things kept that from being true, and each now has one answer for every dr
   What stays: a NULL in an integer column is an error with the row there, and so is an INSERT on MySQL into a table with no `AUTO_INCREMENT`, since MySQL's reply has an id or 0 and nothing of the column, and asking `information_schema` first would be a round trip and a parser of the table's name.
   On SQLite and libSQL a plain INSERT into a table with a rowid gives the row id whatever `key` names, as it did.
   The column is named by the caller, since PostgreSQL can't say which column is the key, and a plain name goes unquoted, so that PostgreSQL folds its case as it folded the table's.
+
+**An option that a driver doesn't have is refused (#149)**, with a `Usage` error that names it, by the MySQL, PostgreSQL and libSQL drivers; SQLite's did so already for a plain file name, and hands a `file:` name's options to SQLite ("SQLite's statements, kept per connection (#71)" above).
+The three ignored it until then, and TLS is off by default for MySQL and PostgreSQL, so `?sslmod=verify-full`, or `?sslmode=verify-full` on a MySQL URL, connected in plain text and nothing said so.
+
+- The message has the option's name and never its value, since the value may be a secret, as libSQL's `authToken` is.
+- An option with no `=` is refused as well, whether the driver knows its name or not; `DbUrl` still gives it an empty value and says which it was with `valueless_option`, since a driver of someone else's may have options that are flags.
+  An empty piece, as in a URL that ends in `?` or `&`, is no option.
+- A URL copied from a provider has to drop what the driver doesn't have, such as `channel_binding=require` in a PostgreSQL URL or `ssl-mode=REQUIRED` in a MySQL one.
+  A list of well-known options to let pass was rejected: `channel_binding=require` asks that the login be bound to the TLS channel, and the driver doesn't do that, so ignoring it would drop a protection that the URL asks for.
+- A warning in place of an error was rejected, since the drivers have no logger, and a connection that should have been encrypted would still be open.
 
 What still differs is SQL that the databases spell differently, such as a table's definition (`AUTOINCREMENT`, `AUTO_INCREMENT`, `GENERATED ALWAYS AS IDENTITY`).
 That is the application's to write, by `db.target().system`, as `example-todo` does for its one table; a dialect layer that rewrote DDL was rejected as a query builder in disguise.

@@ -464,7 +464,8 @@ fn large(db: &Database, url: &str) -> Result<(), DbError> {
     assert_eq!(count, 20_000);
 
     // Rewritten into statements of many rows, in one transaction, with an upsert.
-    let rewriting = Drivers::new().with(PostgresDriver).open(&format!("{}?rewrite_batched_inserts=true", url), PoolConfig::default())?;
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let rewriting = Drivers::new().with(PostgresDriver).open(&format!("{}{}rewrite_batched_inserts=true", url, separator), PoolConfig::default())?;
     let more: Vec<Vec<Value>> = (40_001..=60_000i64).map(|i| vec![Value::Int(i), Value::from(format!("row {}", i)), Value::from(true)]).collect();
     let started = Instant::now();
     assert_eq!(rewriting.execute_many("INSERT INTO keratine_large (id, name, done) VALUES (?, ?, ?)", &more)?, 20_000);

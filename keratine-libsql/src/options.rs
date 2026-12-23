@@ -60,7 +60,9 @@ impl LibsqlOptions {
     ///
     /// `?authToken=…` gives the token, as libSQL's own clients read it, and `auth_token` sets it without putting it in a
     /// URL. A token goes as `Authorization: Bearer`, and only over TLS or to this machine, since it is a password.
-    /// User information and a path are refused, since nothing would read them.
+    /// User information and a path are refused, since nothing would read them, and so is any other option, by its name,
+    /// and one with no `=`: a misspelt `tls_ca` that was ignored would check the server against other certificates. A
+    /// URL copied from elsewhere drops what isn't one of the two.
     pub fn from_url(url: &str) -> Result<LibsqlOptions, DbError> {
         let parsed = DbUrl::parse(url)?;
         let is_https = match parsed.scheme.to_ascii_lowercase().as_str() {
@@ -73,6 +75,15 @@ impl LibsqlOptions {
         }
         if parsed.database.is_some() {
             return Err(DbError::usage("a libSQL URL has no path; the server's host names its database"));
+        }
+        if let Some(key) = parsed.valueless_option() {
+            return Err(DbError::usage(&format!("{} in a libSQL URL has no value; an option is written name=value", key)));
+        }
+        for (key, _) in &parsed.options {
+            // Its value stays out of the message, since it may be the token.
+            if key != "authToken" && key != "tls_ca" {
+                return Err(DbError::usage(&format!("a libSQL URL has no option {}; it has authToken and tls_ca", key)));
+            }
         }
         let host = if parsed.host.contains(':') { format!("[{}]", parsed.host) } else { parsed.host.clone() };
         let authority = match parsed.port {

@@ -373,6 +373,8 @@ fn urls_come_apart() {
     assert_eq!(url.option("application_name"), Some("a&b"));
     assert_eq!(url.option("flag"), Some(""));
     assert_eq!(url.option("missing"), None);
+    assert_eq!(url.valueless_option(), Some("flag"));
+    assert_eq!(DbUrl::parse("postgres://h/db?&a=&b=1&").unwrap().valueless_option(), None);
     assert!(!format!("{:?}", url).contains("p@ss"));
 
     let bare = DbUrl::parse("mysql://localhost").unwrap();

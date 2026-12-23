@@ -81,7 +81,9 @@ impl MySqlOptions {
     ///   `setFetchSize(Integer.MIN_VALUE)` do;
     /// - `rewrite_batched_statements=true`, to send an INSERT batch of `execute_many` as statements of many rows.
     ///
-    /// Other options are ignored.
+    /// Any other option is an error that names it, and so is one with no `=`, since a misspelt `tls` that was ignored
+    /// would connect in plain text. A URL copied from elsewhere drops what this driver doesn't have, such as
+    /// `ssl-mode=REQUIRED` or PostgreSQL's `sslmode`, and says it as `tls=required`.
     pub fn from_url(url: &str) -> Result<MySqlOptions, DbError> {
         let bad = || DbError::usage("a MySQL URL looks like mysql://user:password@host:3306/database");
         let rest = url.strip_prefix("mysql://").ok_or_else(bad)?;
@@ -111,9 +113,12 @@ impl MySqlOptions {
         let mut options = MySqlOptions::new(host, port, &user, &password);
         options.database = database.filter(|name| !name.is_empty());
         for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
             let (key, value) = match pair.split_once('=') {
                 Some((key, value)) => (key, value),
-                None => continue,
+                None => return Err(DbError::usage(&format!("{} in a MySQL URL has no value; an option is written name=value", pair))),
             };
             match key {
                 "allow_public_key_retrieval" => options.allow_public_key_retrieval = flag(key, value)?,
@@ -135,7 +140,8 @@ impl MySqlOptions {
                     options.statement_cache =
                         value.parse().map_err(|_| DbError::usage("statement_cache in a MySQL URL is a count"))?
                 }
-                _ => {}
+                // Its value stays out of the message, since it may be a secret.
+                _ => return Err(DbError::usage(&format!("a MySQL URL has no option {}; MySqlOptions::from_url lists those it has", key))),
             }
         }
         Ok(options)

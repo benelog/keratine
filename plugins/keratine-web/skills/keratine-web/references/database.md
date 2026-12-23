@@ -50,14 +50,16 @@ An application that should refuse to start without its database runs a statement
 | libSQL | `libsql://host?authToken=TOKEN` and `https://host` over TLS, `http://host:8080` in plain text; `wss://` and `ws://` read as `https://` and `http://` | 443, 80 |
 
 The user, the password and the database may be percent-encoded, and a host may be an IPv6 address in brackets.
-Options follow `?`, joined by `&`, and an option that the driver does not know is ignored.
+Options follow `?`, joined by `&`, as `name=value`.
+An option that the driver doesn't have, or one with no `=`, is refused with a `Usage` error that names it and not its value, so a misspelt `sslmode` never connects in plain text.
+A URL copied from a provider or another client therefore drops what isn't in the driver's table below: `channel_binding=require` from a PostgreSQL URL, and `ssl-mode=REQUIRED` or `sslmode=...` from a MySQL one, where TLS is `tls=required`.
 
 **SQLite.**
 A file is created if it is missing, in WAL mode with foreign keys enforced.
 `sqlite::memory:` is a private database for each connection, so its pool has one connection whatever is asked for.
 `SqliteOptions` has `busy_timeout(Duration)`, `setup(sql)` for a statement, such as a PRAGMA, that runs on each new connection, and `statement_cache(n)` for how many prepared statements each connection keeps by their SQL text, 64 by default and 0 for none, which `statement_cache=N` in the URL sets too, as `sqlite:todo.db?statement_cache=0`.
 A `?` in a file's name is written `%3F`, since the URL's options follow the first `?`.
-With SQLite's URI names, as `sqlite:file:todo.db?mode=ro`, every option other than `statement_cache` goes to SQLite, as `mode`, `cache` and `immutable`; with a plain name or `:memory:`, any other option is refused, unlike the other drivers' unknown options.
+With SQLite's URI names, as `sqlite:file:todo.db?mode=ro`, every option other than `statement_cache` goes to SQLite, as `mode`, `cache` and `immutable`; with a plain name or `:memory:`, any other option is refused, as the other drivers refuse an unknown one.
 SQLite has one writer at a time, so a pool's connections take turns to write: a statement that writes waits for the turn, which a transaction that may write holds from its `BEGIN IMMEDIATE` to its end, and fails with `Concurrency` after `busy_timeout`, 5 seconds by default.
 Reads don't wait, outside a transaction or in a read-only one, so a transaction that only reads is started `read_only()`, or it keeps writers out until it ends.
 

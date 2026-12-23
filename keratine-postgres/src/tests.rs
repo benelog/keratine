@@ -2,14 +2,14 @@ use std::net::TcpListener;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use keratine_db::{params, Connection, Database, DbError, DbTarget, ErrorKind, Fetch, PoolConfig, Value};
+use keratine_db::{params, Connection, Database, DbError, DbTarget, Drivers, ErrorKind, Fetch, PoolConfig, Value};
 
 use crate::connection::{data_row, row_description, server_error};
 use crate::fake::{self, Answer};
 use crate::message::{float_text, Fields, Writer};
 use crate::scram::Scram;
 use crate::sql::{integer_column, is_copy, number_placeholders, returning_column, rows_of_tag, value_of, with_returning, BOOL, BYTEA, FLOAT8, INT4, INT8};
-use crate::{PostgresOptions, SslMode};
+use crate::{PostgresDriver, PostgresOptions, SslMode};
 use keratine_db::Connect;
 
 fn numbered(sql: &str) -> (String, usize) {
@@ -326,6 +326,32 @@ fn urls_become_options() {
     assert_eq!(bare.target().namespace, Some("kera".to_string()));
     for bad in ["mysql://kera@h/db", "postgres://h/db", "postgres://kera@h/db?sslmode=allow", "postgres://kera@h?statement_cache=x"] {
         assert!(PostgresOptions::from_url(bad).is_err(), "{}", bad);
+    }
+}
+
+#[test]
+fn an_unknown_option_is_refused_by_its_name() {
+    for (query, key) in [
+        ("sslmod=s3cret", "sslmod"),
+        ("sslmode=verify-full&sslrootcrt=s3cret", "sslrootcrt"),
+        ("tls=s3cret", "tls"),
+        ("sslmode=require&channel_binding=s3cret", "channel_binding"),
+        ("password=s3cret", "password"),
+        ("=s3cret", ""),
+        ("sslmode", "sslmode"),
+        ("application_name", "application_name"),
+        ("sslrootcert=s3cret&unknown", "unknown"),
+    ] {
+        let url = format!("postgres://app:s3cret@db.local/todo?{}", query);
+        let refused = Drivers::new().with(PostgresDriver).open(&url, PoolConfig::default()).err().unwrap();
+        assert_eq!(refused.kind(), ErrorKind::Usage, "{}", query);
+        let named = [format!("a PostgreSQL URL has no option {};", key), format!("{} in a PostgreSQL URL has no value;", key)];
+        assert!(named.iter().any(|start| refused.message().starts_with(start.as_str())), "{}", refused);
+        assert!(!format!("{} {:?}", refused, refused).contains("s3cret"), "{}", refused);
+    }
+    // An empty piece is no option, and an empty value is one.
+    for query in ["?", "?&", "?sslmode=require&", "?&&sslmode=require", "?application_name="] {
+        assert!(PostgresOptions::from_url(&format!("postgres://app@db.local/todo{}", query)).is_ok(), "{}", query);
     }
 }
 

@@ -140,7 +140,8 @@ impl SqliteOptions {
     /// A path that is one of SQLite's URI names, `file:` and the rest, as `sqlite:file:todo.db?mode=ro`, goes to SQLite
     /// as it was written, escapes and all, with every other option in its order, since SQLite reads that query itself:
     /// `mode`, `cache`, `immutable` and the like. With a plain name or `:memory:`, another option is an error, rather
-    /// than ignored, so that a `mode=ro` meant for SQLite never opens a database to write.
+    /// than ignored, so that a `mode=ro` meant for SQLite never opens a database to write; a URL copied from elsewhere
+    /// drops it, or names its file with `file:`.
     pub fn from_url(url: &str) -> Result<SqliteOptions, DbError> {
         let rest = match url.split_once(':') {
             Some((scheme, rest)) if scheme.eq_ignore_ascii_case("sqlite") => rest,

@@ -1,7 +1,7 @@
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
-use keratine_db::{params, Connection, Database, DbError, ErrorKind, PoolConfig, Value};
+use keratine_db::{params, Connection, Database, DbError, Drivers, ErrorKind, PoolConfig, Value};
 
 use crate::auth::{caching_sha2_password, native_password};
 use crate::connection::{authenticate, binary_values, text_values};
@@ -12,7 +12,7 @@ use crate::replies::{parse_column, Column};
 use crate::rows::{binary_row, text_row};
 use crate::fake::{self, Answer, Script, Step};
 use crate::packet::Channel;
-use crate::{MySqlOptions, TlsMode};
+use crate::{MySqlDriver, MySqlOptions, TlsMode};
 
 fn hex(bytes: &[u8]) -> String {
     kera_sha::to_hex(bytes)
@@ -260,6 +260,31 @@ fn reads_tls_options_from_urls() {
     assert_eq!(MySqlOptions::from_url("mysql://app@db.local?tls=preferred").unwrap().tls, TlsMode::Preferred);
     assert!(MySqlOptions::from_url("mysql://app@db.local?tls=yes").is_err());
     assert!(MySqlOptions::from_url("mysql://app@db.local?tls_verify_host=no").is_err());
+}
+
+#[test]
+fn an_unknown_option_is_refused_by_its_name() {
+    for (query, key) in [
+        ("tsl=s3cret", "tsl"),
+        ("tls=required&tls_verify-host=s3cret", "tls_verify-host"),
+        ("sslmode=s3cret", "sslmode"),
+        ("ssl-mode=s3cret&tls=required", "ssl-mode"),
+        ("TLS=s3cret", "TLS"),
+        ("=s3cret", ""),
+        ("tls", "tls"),
+        ("tls_ca=s3cret&unknown", "unknown"),
+    ] {
+        let url = format!("mysql://app:s3cret@db.local/todo?{}", query);
+        let refused = Drivers::new().with(MySqlDriver).open(&url, PoolConfig::default()).err().unwrap();
+        assert_eq!(refused.kind(), ErrorKind::Usage, "{}", query);
+        let named = [format!("a MySQL URL has no option {};", key), format!("{} in a MySQL URL has no value;", key)];
+        assert!(named.iter().any(|start| refused.message().starts_with(start.as_str())), "{}", refused);
+        assert!(!format!("{} {:?}", refused, refused).contains("s3cret"), "{}", refused);
+    }
+    // An empty piece is no option.
+    for query in ["?", "?&", "?tls=required&", "?&&tls=required"] {
+        assert!(MySqlOptions::from_url(&format!("mysql://app@db.local/todo{}", query)).is_ok(), "{}", query);
+    }
 }
 
 const UPDATE: &str = "UPDATE t SET a = ? WHERE b = ?";

@@ -287,6 +287,7 @@ The rest of the code is the same for every database:
 - `insert` returns the key that the database generated, from SQLite's, MySQL's and libSQL's last insert id, and from PostgreSQL by `RETURNING`, as from SQLite and libSQL for an `ON CONFLICT … DO UPDATE`, which gives the updated row's, and for a `WITHOUT ROWID` table.
 - Each connection to SQLite, MySQL or PostgreSQL keeps up to 64 of the statements it prepared, by their SQL text, so a statement run again isn't parsed again; `statement_cache=N` in the URL changes how many, and `statement_cache=0` keeps none.
 - SQLite's writers take turns in Rattle: a pool's connections wait for one writer to commit and are woken when it does, rather than sleeping in SQLite's busy handler, and a transaction that isn't read-only takes the turn at `BEGIN IMMEDIATE`, so it never fails for another writer; reads don't wait.
+- An option that the driver doesn't have is refused by its name, so a misspelt `sslmode` or `tls` never connects in plain text.
 - Values come back alike: integers as `Int`, a boolean as 1 or 0, which `row.get::<bool>` reads, and NUMERIC and dates as text.
 - `db.target().system` says which database it is (`sqlite`, `mysql` or `postgresql`), for the SQL that does differ, such as a table's definition; a libSQL server says `sqlite`, since its SQL is SQLite's.
 

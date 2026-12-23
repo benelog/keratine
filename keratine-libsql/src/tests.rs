@@ -4,9 +4,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use kera_json::Json;
-use keratine_db::{Connect, Connection, ErrorKind, TransactionOptions, Value};
+use keratine_db::{Connect, Connection, Drivers, ErrorKind, PoolConfig, TransactionOptions, Value};
 
-use crate::{wire, LibsqlConnection, LibsqlOptions};
+use crate::{wire, LibsqlConnection, LibsqlDriver, LibsqlOptions};
 
 #[test]
 fn a_pipeline_carries_each_kind_of_argument() {
@@ -180,6 +180,33 @@ fn urls_name_the_server() {
     let missing = LibsqlOptions::from_url("https://db.local?tls_ca=%2Fnowhere%2Fca.pem").unwrap_err();
     assert_eq!(missing.kind(), ErrorKind::Usage);
     assert!(missing.message().contains("certificates to trust"), "{}", missing);
+}
+
+#[test]
+fn an_unknown_option_is_refused_by_its_name() {
+    for (query, key) in [
+        ("tls_cs=s3cret", "tls_cs"),
+        ("tls=s3cret", "tls"),
+        ("auth_token=s3cret", "auth_token"),
+        ("authToken=s3cret&authtoken=s3cret", "authtoken"),
+        ("=s3cret", ""),
+        ("tls_ca", "tls_ca"),
+        ("authToken=s3cret&unknown", "unknown"),
+    ] {
+        // Over https the certificates are read after the options, so the refusal says nothing of them.
+        for base in ["http://127.0.0.1:8099", "https://db.local"] {
+            let url = format!("{}?{}", base, query);
+            let refused = Drivers::new().with(LibsqlDriver).open(&url, PoolConfig::default()).err().unwrap();
+            assert_eq!(refused.kind(), ErrorKind::Usage, "{}", query);
+            let named = [format!("a libSQL URL has no option {};", key), format!("{} in a libSQL URL has no value;", key)];
+            assert!(named.iter().any(|start| refused.message().starts_with(start.as_str())), "{}", refused);
+            assert!(!format!("{} {:?}", refused, refused).contains("s3cret"), "{}", refused);
+        }
+    }
+    // An empty piece is no option, and an empty token is none.
+    for query in ["?", "?&", "?authToken=abc&", "?&&authToken="] {
+        assert!(LibsqlOptions::from_url(&format!("http://127.0.0.1:8099{}", query)).is_ok(), "{}", query);
+    }
 }
 
 // ---- A Hrana server for the tests, which answers each request with the next of its replies

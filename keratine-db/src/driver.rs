@@ -109,8 +109,10 @@ pub struct DbUrl {
     pub host: String,
     pub port: Option<u16>,
     pub database: Option<String>,
-    /// The options after `?`, in order.
+    /// The options after `?`, in order; one that came with no `=` has an empty value.
     pub options: Vec<(String, String)>,
+    /// The first option that came with no `=`.
+    valueless: Option<String>,
 }
 
 // The password stays out of logs.
@@ -173,16 +175,28 @@ impl DbUrl {
             return Err(bad("the URL names no host"));
         }
         let mut options = Vec::new();
+        let mut valueless = None;
         for pair in query.split('&') {
             if pair.is_empty() {
                 continue;
             }
             match pair.split_once('=') {
                 Some((key, value)) => options.push((String::from(key), percent_decode(value)?)),
-                None => options.push((String::from(pair), String::new())),
+                None => {
+                    options.push((String::from(pair), String::new()));
+                    if valueless.is_none() {
+                        valueless = Some(String::from(pair));
+                    }
+                }
             }
         }
-        Ok(DbUrl { scheme: String::from(scheme), user, password, host: String::from(host), port, database, options })
+        Ok(DbUrl { scheme: String::from(scheme), user, password, host: String::from(host), port, database, options, valueless })
+    }
+
+    /// The first option that came with no `=`, as `flag` in `?flag&key=value`, for a driver whose options all have
+    /// values to refuse.
+    pub fn valueless_option(&self) -> Option<&str> {
+        self.valueless.as_deref()
     }
 
     /// The value of the option `key`, the last if it is given more than once.

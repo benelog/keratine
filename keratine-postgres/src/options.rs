@@ -89,7 +89,9 @@ impl PostgresOptions {
     /// - `rewrite_batched_inserts=true`, to send an INSERT batch of `execute_many` as statements of many rows, as
     ///   PostgreSQL's JDBC driver does with `reWriteBatchedInserts=true`.
     ///
-    /// Other options are ignored.
+    /// Any other option is an error that names it, and so is one with no `=`, since a misspelt `sslmode` that was
+    /// ignored would connect in plain text. A URL copied from elsewhere drops libpq's other options, such as
+    /// `channel_binding=require`, which this driver can't promise.
     pub fn from_url(url: &str) -> Result<PostgresOptions, DbError> {
         let parts = DbUrl::parse(url)?;
         if parts.scheme != "postgres" && parts.scheme != "postgresql" {
@@ -100,6 +102,9 @@ impl PostgresOptions {
         }
         let mut options = PostgresOptions::new(&parts.host, parts.port.unwrap_or(5432), &parts.user, &parts.password);
         options.database = parts.database.clone();
+        if let Some(key) = parts.valueless_option() {
+            return Err(DbError::usage(&format!("{} in a PostgreSQL URL has no value; an option is written name=value", key)));
+        }
         for (key, value) in &parts.options {
             match key.as_str() {
                 "sslmode" => {
@@ -127,7 +132,8 @@ impl PostgresOptions {
                         _ => return Err(bad_option(key, "true or false")),
                     }
                 }
-                _ => {}
+                // Its value stays out of the message, since it may be a secret.
+                _ => return Err(DbError::usage(&format!("a PostgreSQL URL has no option {}; PostgresOptions::from_url lists those it has", key))),
             }
         }
         Ok(options)
