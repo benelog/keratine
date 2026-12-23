@@ -13,18 +13,18 @@ use keratine::{App, Listen, Request, Response, Server, ServerConfig};
 use crate::tests::{server, tls, tls_port};
 use crate::tests_key_update::{connect, Keys};
 
-const ALERT: u8 = 21;
-const APPLICATION_DATA: u8 = 23;
+pub(crate) const ALERT: u8 = 21;
+pub(crate) const APPLICATION_DATA: u8 = 23;
 /// What the client sends past what was refused: more than the largest buffers that Linux gives two sockets by itself.
 const MORE: usize = 16 * 1024 * 1024;
 const REQUEST: &[u8] = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
 /// HTTP/2's preface, SETTINGS with the largest window for a stream, and WINDOW_UPDATE that adds as much to the
 /// connection's as it may hold (RFC 9113, 3.4, 6.5 and 6.9).
-const OPENING: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\
+pub(crate) const OPENING: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\
     \0\0\x06\x04\0\0\0\0\0\0\x04\x7f\xff\xff\xff\
     \0\0\x04\x08\0\0\0\0\0\x7f\xff\0\0";
 /// HEADERS for `GET /large` on stream 1, with END_STREAM and END_HEADERS, in HPACK's static table and literals.
-const GET_LARGE: &[u8] = b"\0\0\x15\x01\x05\0\0\0\x01\x82\x87\x04\x06/large\x41\x09localhost";
+pub(crate) const GET_LARGE: &[u8] = b"\0\0\x15\x01\x05\0\0\0\x01\x82\x87\x04\x06/large\x41\x09localhost";
 
 /// A record under the client's keys with one bit of its tag turned, which doesn't open.
 fn broken(keys: &mut Keys) -> Vec<u8> {

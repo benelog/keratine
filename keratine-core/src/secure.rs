@@ -281,7 +281,8 @@ impl Link {
         }
     }
 
-    /// Closes the connection in the middle of a response, without the layer's end, which would say that it is whole.
+    /// Closes the connection in the middle of what it was sending, without the layer's end, which would say that it is
+    /// whole.
     pub(crate) fn cut(&mut self) {
         let _ = self.stream.shutdown(Shutdown::Both);
     }

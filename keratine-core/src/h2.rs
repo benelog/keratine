@@ -327,15 +327,19 @@ fn interest_of(state: &State) -> Interest {
     }
 }
 
-/// Closes the connection, after close_notify if the socket takes it at once. While a worker writes outside the lock,
-/// the layer's last bytes could land in the middle of its own, so the socket is only shut. The state stays in memory
-/// until the last worker lets go of the connection, so the protocol gives back the room of its unfinished bodies here,
-/// and what a slow client left of its responses; a body in a handler's hands keeps its room until `answer` (#144).
+/// Closes the connection, after close_notify if every byte before it has gone and the socket takes it at once. While
+/// bytes wait here, or a worker writes them outside the lock, the socket may have taken a record in part, and the
+/// layer's last bytes would land in the middle of it, or be numbered after records that never go, so the socket is only
+/// shut (#145).
+///
+/// The state stays in memory until the last worker lets go of the connection, so the protocol gives back the room of
+/// its unfinished bodies here, and what a slow client left of its responses; a body in a handler's hands keeps its room
+/// until `answer` (#144).
 fn close(state: &mut State) {
     state.tracked = None;
     if !state.is_closed {
-        if state.writer.is_out() {
-            let _ = state.link.stream.shutdown(Shutdown::Both);
+        if state.writer.is_out() || !state.unsent.is_empty() {
+            state.link.cut();
         } else {
             state.link.close();
         }

@@ -171,7 +171,7 @@ pub(crate) fn connect(port: u16, is_h2: bool) -> (TcpStream, Keys, Keys) {
     (stream, Keys::new(expand(&master, b"c ap traffic", &hash, 32)), Keys::new(expand(&master, b"s ap traffic", &hash, 32)))
 }
 
-fn set_buffers(socket: u32, sending: u32, receiving: u32) {
+pub(crate) fn set_buffers(socket: u32, sending: u32, receiving: u32) {
     const SOL_SOCKET: u32 = 1;
     const SO_SNDBUF: u32 = 7;
     const SO_RCVBUF: u32 = 8;
@@ -181,7 +181,7 @@ fn set_buffers(socket: u32, sending: u32, receiving: u32) {
 
 /// The server's listening socket on `port`, whose buffer sizes the connections that it accepts take over. The server runs
 /// in this process and nothing has connected yet, so it is the one descriptor here with that port.
-fn listener(port: u16) -> u32 {
+pub(crate) fn listener(port: u16) -> u32 {
     const AF_INET: u16 = 2;
     for descriptor in 0..1024 {
         let mut address = [0u8; 128];

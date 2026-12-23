@@ -41,7 +41,7 @@ How it fits the server ("The server" in `decisions/server.md`):
   When the layer refuses what came, the alert goes alone, with no close_notify behind it, and cleartext sent to the TLS port gets one alert record in the clear; the server's side is shut then, and the connection lingers to drop what the client still sends, so that no reset takes the alert back (#141, "The server" in `decisions/server.md`).
 - **ALPN chooses the protocol, never the first bytes.**
   The server offers `h2` and then `http/1.1`, and a connection whose handshake chose `h2` goes to `h2.rs` with what it has read, its bytes through the layer both ways; RFC 9113 (3.2) has HTTP/2 over TLS chosen by ALPN alone, so the preface's test of the first bytes is for cleartext listeners only.
-  Over HTTP/2, close_notify goes after the last GOAWAY, before the server shuts its side.
+  Over HTTP/2, close_notify goes after the last GOAWAY, before the server shuts its side, and is left out while bytes wait for the socket (#145, "HTTP/2 in the server: prior knowledge (#36)" in `decisions/http2-server.md`).
 - **One server, several listeners.**
   `App::serve(vec![Listen::plain(..), Listen::tls(..)])` serves cleartext and TLS from one set of workers, so a health check or a proxy may keep the first; every layer's `start` runs before any port is bound, so a mistake fails with nothing listening, and `Tls::from_pem_files` has already refused a wrong chain or key when it was built.
   `Request::is_secure` and `scheme` tell a handler which listener its request came to, for a redirect or a `Secure` cookie; a proxy in front that ends TLS says so in a header, such as `X-Forwarded-Proto`, which the application reads if it trusts the proxy.
