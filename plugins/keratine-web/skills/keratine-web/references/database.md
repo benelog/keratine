@@ -71,6 +71,8 @@ Reads don't wait, outside a transaction or in a read-only one, so a transaction 
 | `tls_ca=PATH` | A PEM file of the certificates to trust; the system's bundle by default |
 | `tls_verify_host=false` | Check the chain but not the host name. MySQL's self-generated certificates name no host |
 | `allow_public_key_retrieval=true` | Without TLS, ask the server for its RSA key to send the password under. It trusts whoever answers, so it is for a local container |
+| `connect_timeout=SECONDS` | How long to wait for the server each time while connecting and logging in; 10 by default, and 0 is read as 1 |
+| `read_timeout=SECONDS` | How long a statement waits for the server each time it reads; for ever by default and with 0. A web application should set it, as [below](#a-server-that-goes-silent) |
 | `statement_cache=N` | Prepared statements kept on each connection; 64 by default |
 | `fetch_size=N` | `query_each` reads from a server-side cursor, N rows at a time; without it, it streams |
 | `rewrite_batched_statements=true` | `execute_many` sends an INSERT's rows as statements of many rows |
@@ -86,7 +88,8 @@ Without TLS the driver needs the server's RSA key, from `MySqlOptions::server_pu
 | `sslmode=disable`, `prefer`, `require`, `verify-ca`, `verify-full` | Whether to use TLS 1.3; `disable` by default. Every mode that uses TLS checks the chain, and all but `verify-ca` check the host name too |
 | `sslrootcert=PATH` | A PEM file of the certificates to trust; the system's bundle by default |
 | `application_name=NAME` | What `pg_stat_activity` shows; `keratine` by default |
-| `connect_timeout=SECONDS` | 10 by default |
+| `connect_timeout=SECONDS` | How long to wait for the server each time while connecting and logging in; 10 by default, and 0 is read as 1 |
+| `read_timeout=SECONDS` | How long a statement waits for the server each time it reads; for ever by default and with 0. A web application should set it, as [below](#a-server-that-goes-silent) |
 | `statement_cache=N` | Parsed statements kept on each connection; 64 by default |
 | `fetch_size=N` | `query_each` asks for N rows at a time |
 | `rewrite_batched_inserts=true` | `execute_many` sends an INSERT's rows as statements of up to 128 rows |
@@ -112,6 +115,23 @@ What differs from SQLite's driver:
 - `query_each` reads the whole result first, up to 16 MiB, and `Fetch` changes nothing.
 - `execute_many` sends a thousand rows for each exchange, and each commits by itself outside a transaction, so a large batch is much faster inside one.
 - A NaN binds as NULL, as it does on SQLite, and an infinite float is refused.
+
+### A server that goes silent
+
+On MySQL and PostgreSQL a statement waits for its answer for ever unless `read_timeout` is set, and the caller that waits is one of the web server's workers, so a database that goes silent, as after a failover, ends up stopping the server.
+**A web application should set `read_timeout` in its URL, longer than its slowest statement**, as `postgres://...?read_timeout=30`.
+The default stays unset, since a batch job's statement may run for an hour; give such a job a URL of its own, without it.
+
+When it runs out:
+
+- The caller gets an error of kind `Connection`, whose message ends in `(os error 11)`, and the pool closes that connection and opens another for the next caller.
+- The server may not notice, and may run the statement to its end.
+  Outside a transaction what it changed then stays, so a write that timed out may have happened: look before running it again, or write it so that a second run does no harm.
+- A transaction that was open is rolled back, once the server sees that the connection is gone, and it holds its locks until then; only when the lost statement was the `COMMIT` itself may it have been committed.
+- The limit is for each read, so a large result that keeps coming may take longer than it.
+
+`MySqlOptions::read_timeout(Duration)` and `PostgresOptions::read_timeout(Duration)` set the same without a URL.
+libSQL's driver waits 20 seconds for an answer and has no option for it, and SQLite runs in the process.
 
 ## Statements
 

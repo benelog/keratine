@@ -276,6 +276,7 @@ db.transaction(|tx| {
 ```
 
 - `Database` is the pool and is shared by cloning, as a `JdbcTemplate` is passed around.
+- Set `read_timeout=SECONDS` in a MySQL or PostgreSQL URL, as `?read_timeout=30`: without it, a database that goes silent holds a worker for ever.
 - Placeholders are `?` on every database with `params![...]`, or `:name` with `named_params! { ... }`; never both in one statement.
 - Inside `transaction`, run statements on `tx`. One run on `db` from inside takes another connection and is outside the transaction.
 - A row is read by column name with `row.get::<T>("name")?`, strictly: an integer column does not become a `String`, and a NULL becomes only an `Option`.

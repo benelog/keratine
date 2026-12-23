@@ -30,6 +30,10 @@ These passed against MySQL 8.4.11 and MariaDB 11.8.10 on 22 December 2026 (#108)
 It leaves transactions open on a pool of one, by a script that fails before its `COMMIT`, a procedure that fails after its `START TRANSACTION`, a `BEGIN` alone and a script without a `COMMIT`, and checks after each that the next caller's row is seen by another connection, on the same session.
 These passed against MySQL 8.4.11 and MariaDB 11.8.10 on 22 December 2026 (#96); without the rollback on return, the first of them failed on MySQL, where the other connection saw nothing.
 
+It gives up two UPDATEs with `read_timeout=1` in the URL, each waiting for a row that another transaction holds: both callers get `ErrorKind::Connection` after about a second, and the pool opens another connection.
+The one on its own is run by the server all the same once the row is free, and the one in a transaction is rolled back with what its transaction wrote before (#150).
+Every check passed with it against MySQL 8.4.11 and MariaDB 11.8.10 on 24 December 2026, after unknown options in the URL came to be refused (#149); the paths over TLS were not run again.
+
 Then it checks the options for large volumes on a table of 100,001 rows: `execute_many` a row at a time and with `rewrite_batched_statements`, which has to take 5 executions for 98,000 rows of three parameters, an upsert, and `query_each` streamed and from a cursor, counting the session's `Com_stmt_execute` and `Com_stmt_fetch`, and a callback that stops early.
 These passed against MySQL 8.4 and MariaDB 11 on 20 December 2026.
 

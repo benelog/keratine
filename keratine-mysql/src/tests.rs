@@ -669,3 +669,52 @@ fn connecting_ends_within_its_timeout_to_the_last_answer() {
     assert_eq!(failed.kind(), ErrorKind::Connection);
     assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
 }
+
+#[test]
+fn urls_set_the_timeouts() {
+    let read = |query: &str| MySqlOptions::from_url(&format!("mysql://app@db.local/todo{}", query));
+    let seconds = |count: u64| Duration::from_secs(count);
+    let unset = read("").unwrap();
+    assert_eq!((unset.connect_timeout, unset.read_timeout), (seconds(10), None));
+    let set = read("?connect_timeout=3&read_timeout=30").unwrap();
+    assert_eq!((set.connect_timeout, set.read_timeout), (seconds(3), Some(seconds(30))));
+    // No time at all would fail every connection, and every read.
+    let zero = read("?connect_timeout=0&read_timeout=0").unwrap();
+    assert_eq!((zero.connect_timeout, zero.read_timeout), (seconds(1), None));
+    assert_eq!(read("").unwrap().read_timeout(Duration::ZERO).read_timeout, None);
+    for key in ["connect_timeout", "read_timeout"] {
+        for value in ["", "soon", "-1", "1.5", "30s", "4294967296", "18446744073709551615"] {
+            let refused = read(&format!("?{}={}", key, value)).err().unwrap();
+            assert_eq!(refused.kind(), ErrorKind::Usage, "{}={}", key, value);
+            assert!(refused.message().starts_with(key), "{}", refused);
+        }
+    }
+}
+
+#[test]
+fn a_read_timeout_in_the_url_ends_the_wait_for_a_silent_server() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // The login passes, and the statement gets no answer.
+    let server = fake::converse(listener, Vec::new());
+    let url = format!("mysql://app@127.0.0.1:{}/todo?statement_cache=0&read_timeout=1", port);
+    let db = Drivers::new().with(MySqlDriver).open(&url, PoolConfig::default()).unwrap();
+    let started = Instant::now();
+    assert_eq!(db.execute("DELETE FROM t", params![]).unwrap_err().kind(), ErrorKind::Connection);
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(5), "{:?}", took);
+    // The connection is closed and not kept, which ends the server's side.
+    assert_eq!(server.join().unwrap(), vec!["DELETE FROM t"]);
+    assert_eq!(db.state().idle, 0);
+}
+
+#[test]
+fn a_connect_timeout_in_the_url_ends_the_wait_for_a_greeting() {
+    // The system takes the connection, and nobody greets it.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("mysql://app@127.0.0.1:{}/todo?connect_timeout=1", listener.local_addr().unwrap().port());
+    let started = Instant::now();
+    assert_eq!(MySqlOptions::from_url(&url).unwrap().open().err().unwrap().kind(), ErrorKind::Connection);
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(5), "{:?}", took);
+}

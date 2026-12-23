@@ -56,6 +56,14 @@ fn bad_option(key: &str, what: &str) -> DbError {
     DbError::usage(&format!("{} in a PostgreSQL URL is {}", key, what))
 }
 
+/// A number of seconds up to `u32::MAX`, since Linux reads one past `i64::MAX` as no time at all.
+fn seconds(key: &str, value: &str) -> Result<u64, DbError> {
+    match value.parse::<u32>() {
+        Ok(seconds) => Ok(seconds as u64),
+        Err(_) => Err(bad_option(key, "a number of seconds")),
+    }
+}
+
 impl PostgresOptions {
     pub fn new(host: &str, port: u16, user: &str, password: &str) -> PostgresOptions {
         PostgresOptions {
@@ -82,7 +90,10 @@ impl PostgresOptions {
     /// - `sslmode=disable`, `prefer`, `require`, `verify-ca` or `verify-full`;
     /// - `sslrootcert=PATH`, a PEM file of the certificates to trust; the system's bundle by default;
     /// - `application_name=NAME`, what the server shows in `pg_stat_activity`; `keratine` by default;
-    /// - `connect_timeout=SECONDS`, 10 by default;
+    /// - `connect_timeout=SECONDS`, how long to wait for the server each time while connecting and logging in; 10 by
+    ///   default, and 0 is read as 1;
+    /// - `read_timeout=SECONDS`, how long a statement may wait for the server each time that it reads; without it, or with
+    ///   0, for ever (see `read_timeout` for what becomes of the statement, and why a web application should set it);
     /// - `statement_cache=N`, how many parsed statements each connection keeps (64 by default, 0 for none);
     /// - `fetch_size=N`, how many rows `query_each` asks for at a time; without it, or with 0, the server sends the
     ///   whole result, which the driver still reads a row at a time; it works outside a transaction too;
@@ -119,10 +130,8 @@ impl PostgresOptions {
                 }
                 "sslrootcert" => options.ssl_root_cert = Some(value.clone()),
                 "application_name" => options.application_name = value.clone(),
-                "connect_timeout" => {
-                    let seconds: u64 = value.parse().map_err(|_| bad_option(key, "a number of seconds"))?;
-                    options.connect_timeout = Duration::from_secs(seconds.max(1));
-                }
+                "connect_timeout" => options.connect_timeout = Duration::from_secs(seconds(key, value)?.max(1)),
+                "read_timeout" => options = options.read_timeout(Duration::from_secs(seconds(key, value)?)),
                 "statement_cache" => options.statement_cache = value.parse().map_err(|_| bad_option(key, "a count"))?,
                 "fetch_size" => options.fetch_size = Some(value.parse().map_err(|_| bad_option(key, "a count"))?),
                 "rewrite_batched_inserts" => {
@@ -155,9 +164,15 @@ impl PostgresOptions {
         self
     }
 
-    /// How long a read may wait for the server; none by default, since a query may run long.
+    /// How long a read may wait for the server; without one, or with zero, for ever, since a query may run long.
+    ///
+    /// A web application should set it, longer than its slowest statement: a server that goes silent otherwise holds the
+    /// caller, which is one of the web server's workers, for ever. When it runs out, the caller gets
+    /// `ErrorKind::Connection` and the pool closes the connection, but the server may not notice: it may still finish the
+    /// statement, and outside a transaction keep what it changed, while an open transaction is rolled back. The limit is
+    /// for each read, so a result that keeps coming may take longer.
     pub fn read_timeout(mut self, timeout: Duration) -> PostgresOptions {
-        self.read_timeout = Some(timeout);
+        self.read_timeout = if timeout.is_zero() { None } else { Some(timeout) };
         self
     }
 

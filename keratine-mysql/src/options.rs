@@ -75,6 +75,10 @@ impl MySqlOptions {
     /// - `tls=off`, `tls=preferred` or `tls=required`;
     /// - `tls_ca=PATH`, a PEM file of the certificates to trust, percent-encoded; the system's bundle by default;
     /// - `tls_verify_host=false`, to check the server's chain but not that its certificate names the host;
+    /// - `connect_timeout=SECONDS`, how long to wait for the server each time while connecting and logging in; 10 by
+    ///   default, and 0 is read as 1;
+    /// - `read_timeout=SECONDS`, how long a statement may wait for the server each time that it reads; without it, or with
+    ///   0, for ever (see `read_timeout` for what becomes of the statement, and why a web application should set it);
     /// - `statement_cache=N`, how many prepared statements each connection keeps (64 by default, 0 for none);
     /// - `fetch_size=N`, how many rows `query_each` fetches at a time from a server-side cursor; without it, or with 0,
     ///   it streams the whole result, as Connector/J's `useCursorFetch=true&defaultFetchSize=N` and
@@ -130,6 +134,8 @@ impl MySqlOptions {
                         _ => return Err(DbError::usage("tls in a MySQL URL is off, preferred or required")),
                     }
                 }
+                "connect_timeout" => options.connect_timeout = Duration::from_secs(seconds(key, value)?.max(1)),
+                "read_timeout" => options = options.read_timeout(Duration::from_secs(seconds(key, value)?)),
                 "tls_ca" => options.tls_ca = Some(decode(value)?),
                 "tls_verify_host" => options.tls_verify_host = flag(key, value)?,
                 "fetch_size" => {
@@ -157,9 +163,15 @@ impl MySqlOptions {
         self
     }
 
-    /// How long a read may wait for the server; none by default, since a query may run long.
+    /// How long a read may wait for the server; without one, or with zero, for ever, since a query may run long.
+    ///
+    /// A web application should set it, longer than its slowest statement: a server that goes silent otherwise holds the
+    /// caller, which is one of the web server's workers, for ever. When it runs out, the caller gets
+    /// `ErrorKind::Connection` and the pool closes the connection, but the server may not notice: it may still finish the
+    /// statement, and outside a transaction keep what it changed, while an open transaction is rolled back. The limit is
+    /// for each read, so a result that keeps coming may take longer.
     pub fn read_timeout(mut self, timeout: Duration) -> MySqlOptions {
-        self.read_timeout = Some(timeout);
+        self.read_timeout = if timeout.is_zero() { None } else { Some(timeout) };
         self
     }
 
@@ -239,6 +251,14 @@ impl Connect for MySqlOptions {
 
     fn target(&self) -> DbTarget {
         DbTarget { system: String::from("mysql"), namespace: self.database.clone(), host: Some(self.host.clone()), port: Some(self.port) }
+    }
+}
+
+/// A number of seconds up to `u32::MAX`, since Linux reads one past `i64::MAX` as no time at all.
+fn seconds(key: &str, value: &str) -> Result<u64, DbError> {
+    match value.parse::<u32>() {
+        Ok(seconds) => Ok(seconds as u64),
+        Err(_) => Err(DbError::usage(&format!("{} in a MySQL URL is a number of seconds", key))),
     }
 }
 

@@ -235,6 +235,24 @@ The three ignored it until then, and TLS is off by default for MySQL and Postgre
 What still differs is SQL that the databases spell differently, such as a table's definition (`AUTOINCREMENT`, `AUTO_INCREMENT`, `GENERATED ALWAYS AS IDENTITY`).
 That is the application's to write, by `db.target().system`, as `example-todo` does for its one table; a dialect layer that rewrote DDL was rejected as a query builder in disguise.
 
+## A server that goes silent (#150)
+
+`read_timeout` bounds how long a statement waits for MySQL or PostgreSQL, and a program that opens its database through `Drivers::open` had no way to set it, since only the options types did; the URL now takes `read_timeout=SECONDS` for both, and `connect_timeout=SECONDS` for MySQL as it did for PostgreSQL.
+
+- **It stays unset by default.**
+  A batch job's statement may run for an hour, and Connector/J's and PgJDBC's `socketTimeout` are off by default too; a default of, say, 30 seconds would break such a job only once its table had grown.
+  The price is that a web application has to be told, since a silent server holds its workers one by one until none is left, so the drivers' documentation and the `keratine-web` skill say to set it.
+- **0 means no limit for `read_timeout`, and one second for `connect_timeout`.**
+  The first is `socketTimeout=0` in both JDBC drivers, and is what a program that fills in the URL from its configuration needs to turn it off; the builder's `read_timeout(Duration::ZERO)` means the same now, where the socket refused a zero before and kept `connect_timeout`'s limit in silence.
+  The second is what PostgreSQL's option did already: a connection that waits for ever is never wanted here, though libpq's 0 is that.
+- **A number of seconds is at most `u32::MAX`,** since Linux reads a timeout past `i64::MAX` seconds as no time at all, and every read would fail.
+- **When it runs out, the connection is closed and the statement is not cancelled.**
+  The late answer would otherwise be read as the next statement's (#107, "A connection's state between statements (#96, #100, #107, #108)" in `keratine-db.md`).
+  The server may run the statement to its end and, outside a transaction, keep what it changed; an open transaction is rolled back once the server sees the connection gone.
+  The live checks hold both servers to that, with an UPDATE that waits for a row that another transaction holds.
+  Sending PostgreSQL's CancelRequest or MySQL's `KILL QUERY` over a second connection was left out: it needs a server that answers, which is what is missing, and it would add another connect to the wait.
+- **The limit is for each read,** as in both JDBC drivers, so a result that keeps coming may take longer, and a write to a server that takes nothing is not bounded.
+
 ## Large results and batches
 
 Batch jobs read results larger than memory and write rows by the hundred thousand, and Connector/J has options for both: `setFetchSize(Integer.MIN_VALUE)` to stream, `useCursorFetch` with a fetch size to read from a server-side cursor, and `rewriteBatchedStatements` to send an INSERT batch as one statement of many rows.

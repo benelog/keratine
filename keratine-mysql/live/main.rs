@@ -110,6 +110,12 @@ fn check(url: &str, key: Option<&str>) -> Result<(), DbError> {
     left_open(&options)?;
     round_trips(&options)?;
     pool_checks(&options)?;
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let mut hasty = MySqlOptions::from_url(&format!("{}{}connect_timeout=5&read_timeout=1", url, separator))?;
+    if let Some(pem) = key {
+        hasty = hasty.server_public_key(pem);
+    }
+    read_timeouts(&db, &hasty.pool(1))?;
     large(&options)?;
     println!("all checks passed");
     Ok(())
@@ -284,6 +290,46 @@ fn concurrency(db: &Database) -> Result<(), DbError> {
         }
     }
     db.execute_batch("DROP TABLE keratine_lock")
+}
+
+/// Statements that the server answers later than `hasty`'s `read_timeout` of a second, since they wait for a row that
+/// another transaction holds: the caller gets an error in time, and the server runs the statement to its end all the
+/// same, which stays if the statement was on its own, and is rolled back if it was in a transaction.
+fn read_timeouts(db: &Database, hasty: &Database) -> Result<(), DbError> {
+    db.execute_batch("DROP TABLE IF EXISTS keratine_silent; CREATE TABLE keratine_silent (id BIGINT PRIMARY KEY, n BIGINT NOT NULL)")?;
+    db.execute_many("INSERT INTO keratine_silent (id, n) VALUES (?, ?)", &[vec![Value::Int(1), Value::Int(0)], vec![Value::Int(2), Value::Int(0)]])?;
+    let update = "UPDATE keratine_silent SET n = n + 1 WHERE id = ?";
+    let counts = || db.query_map("SELECT n FROM keratine_silent ORDER BY id", params![], |row| row.get::<i64>("n"));
+    let late = |waits: &dyn Fn() -> Result<u64, DbError>| -> Result<(), DbError> {
+        db.transaction(|tx| {
+            tx.query("SELECT n FROM keratine_silent WHERE id = ? FOR UPDATE", params![1])?;
+            let started = Instant::now();
+            let lost = waits().unwrap_err();
+            let took = started.elapsed();
+            println!("read_timeout=1: {:?} after {:?}: {}", lost.kind(), took, lost);
+            assert_eq!(lost.kind(), ErrorKind::Connection);
+            assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(5));
+            Ok(())
+        })?;
+        // The pool closed that connection, and the next caller gets a new one.
+        assert_eq!(hasty.query("SELECT 1 AS n", params![])?[0].get::<i64>("n")?, 1);
+        Ok(())
+    };
+    late(&|| hasty.execute(update, params![1]))?;
+    let released = Instant::now();
+    while counts()? != vec![1, 0] {
+        assert!(released.elapsed() < Duration::from_secs(5), "the statement that was given up never finished");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    late(&|| hasty.transaction(|tx| {
+        tx.execute(update, params![2])?;
+        tx.execute(update, params![1])
+    }))?;
+    // The transaction that was given up holds row 2 until the server ends it.
+    db.query("SELECT n FROM keratine_silent WHERE id = ? FOR UPDATE", params![2])?;
+    assert_eq!(counts()?, vec![1, 0]);
+    println!("given up by read_timeout: the statement on its own was still run, and the transaction rolled back");
+    db.execute_batch("DROP TABLE keratine_silent")
 }
 
 /// Transactions that statements outside `transaction` left open: the pool rolls each back, so the next caller of a pool
