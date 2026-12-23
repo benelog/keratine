@@ -55,7 +55,15 @@ How the pieces fit:
   Checked by hand on 22 December 2026 against `example-todo`: `http.client` got the 413 for each of 30 POSTs of 20 MB, and so did a client that wrote all of its body before it read.
   nginx's `lingering_close` does the same, with 5 seconds of silence and 30 in all.
   A response with `Connection: close` to a request that has come whole is closed at once as before, even when the client has sent more behind it: a client that asked for the close sends nothing more, and one that had sent its next request ahead to a server that drains or stops may still be reset, which is left as it was.
-  A refusal that the socket doesn't take at once, and bytes that the TLS layer refuses, close the connection as before too.
+  A refusal that the socket doesn't take at once closes the connection as before too.
+- **So does one whose bytes the TLS layer refuses, once its alert has gone (#141).**
+  Cleartext sent to the TLS port, a handshake with nothing in common and a record that doesn't open had the alert written and the socket closed at once, so a client that was still sending got a reset: with 16 MiB behind the bytes that were refused, its writes failed with `Broken pipe` over HTTP/1.1, over HTTP/2 and before the handshake alike.
+  Over HTTP/1.1 and in the handshake the same `linger` sends the alert, shuts the server's side, lets the layer go, and reads and drops, until a second of silence or the connection's own deadline: what is left of `head_timeout` in a handshake or a head and of `body_timeout` in a body, and `head_timeout` at most for a connection that was idle, whose `idle_timeout` is for a client that says nothing.
+  Over HTTP/2 the alert goes behind the bytes that wait for the socket, which were sealed before it, and the connection lingers a second from then, as after its GOAWAY; the streams that it had are let go, since nothing more can be sealed for them.
+  When a worker is writing outside the connection's lock (#69), it is told of the alert as of any other bytes, and sends it after its own; before, the socket was shut with no alert at all.
+  Such a connection holds no worker, counts against `max_connections` and doesn't hold up `stop`, as one that lingers after a refusal.
+  A fatal alert from the client is answered with none, and its connection lingers too, which ends as the client closes.
+  Checked by hand on 23 December 2026 against `example-todo`, with Python's `ssl` over OpenSSL: of 30 connections each, all that sent 20 MB of cleartext read the alert `decode_error`, and all that sent 20 MB behind a record that doesn't open read `bad_record_mac`, over HTTP/1.1 and HTTP/2; with a build from the day before, every one of the 90 ended in `Broken pipe`.
 - **A refusal of a HEAD has no body, as a route's answer has none (#134).**
   RFC 9110 (9.3.2) forbids it, and the refusals wrote theirs, over HTTP/2 as DATA that a client may take for a protocol error.
   Over HTTP/1.1 the connection reads whether the request is a HEAD from the first five bytes of its head, before the head is whole or parsed, since a head that is too long, never ends or can't be parsed is refused too, and the answer of a route asks the same field.

@@ -24,7 +24,8 @@ pub trait Secure: Send + Sync {
 /// One connection's secure layer: fed the bytes that came from the peer, and giving the bytes to send to it.
 pub trait SecureConnection: Send {
     /// Takes bytes that came from the peer, in pieces of any size. After an error, what `take_output` gives (an alert)
-    /// is sent if it can be without waiting, and the connection is closed.
+    /// is sent, the server's side is ended, and what the peer still sends is dropped for a while, without coming here,
+    /// before the connection is closed.
     fn received(&mut self, bytes: &[u8]) -> io::Result<()>;
     /// Whether the handshake is still going; application data moves only once it isn't.
     fn is_handshaking(&self) -> bool;
@@ -34,7 +35,7 @@ pub trait SecureConnection: Send {
     fn write(&mut self, data: &[u8]) -> io::Result<()>;
     /// Takes the bytes to send, in order.
     fn take_output(&mut self) -> Vec<u8>;
-    /// Puts the end of the connection into the output, as TLS's close_notify, once.
+    /// Puts the end of the connection into the output, as TLS's close_notify, once; nothing after an error.
     fn close(&mut self);
     /// Whether the peer has said that it is done, as TLS's close_notify does; nothing more comes from it.
     fn has_peer_closed(&self) -> bool;

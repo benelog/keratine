@@ -42,7 +42,7 @@ fn expand(secret: &[u8], label: &[u8], context: &[u8], length: usize) -> Vec<u8>
 }
 
 /// One direction's traffic secret, with its key, its nonce's base and the count of its records.
-struct Keys {
+pub(crate) struct Keys {
     secret: Vec<u8>,
     key: Aes128Gcm,
     iv: Vec<u8>,
@@ -70,7 +70,7 @@ impl Keys {
         nonce
     }
 
-    fn seal(&mut self, kind: u8, content: &[u8]) -> Vec<u8> {
+    pub(crate) fn seal(&mut self, kind: u8, content: &[u8]) -> Vec<u8> {
         let mut inner = content.to_vec();
         inner.push(kind);
         let length = inner.len() + 16;
@@ -81,7 +81,7 @@ impl Keys {
         record
     }
 
-    fn open(&mut self, header: &[u8], body: &[u8]) -> (u8, Vec<u8>) {
+    pub(crate) fn open(&mut self, header: &[u8], body: &[u8]) -> (u8, Vec<u8>) {
         let nonce = self.nonce();
         let mut inner = self.key.open(&nonce, header, body).unwrap();
         let kind = inner.pop().unwrap();
@@ -110,7 +110,7 @@ fn extension(kind: u8, body: &[u8]) -> Vec<u8> {
 }
 
 /// A connection whose handshake is done, with the client's and the server's application keys.
-fn connect(port: u16, is_h2: bool) -> (TcpStream, Keys, Keys) {
+pub(crate) fn connect(port: u16, is_h2: bool) -> (TcpStream, Keys, Keys) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let scalar = [7u8; 32];

@@ -35,7 +35,7 @@ On 20 December 2026, with curl 8.18.0 over OpenSSL 3.5.5 and nghttp2 1.68.0, aga
 - `curl` without `--cacert` stopped at `SSL certificate OpenSSL verify result: self-signed certificate in certificate chain (19)`.
 - Eight clients that sent the first 8 bytes of a ClientHello's record and stopped, against 4 workers, didn't hold up `curl https://localhost:18443/health`, which got `200` over HTTP/2 in 8 ms; each of the eight was closed 10.01 seconds after it connected, the default `head_timeout`.
 
-`bazel test //keratine-tls:keratine_tls_test` covers the same on the loopback with a certificate made the same way: `keratine-client` over HTTP/1.1 and HTTP/2, `kera-tls`'s client with and without ALPN, `Tls::http2(false)`, close_notify both ways, a handshake that stalls, cleartext sent to the TLS port, clients that close halfway, and mistakes in the certificate or the key.
+`bazel test //keratine-tls:keratine_tls_test` covers the same on the loopback with a certificate made the same way: `keratine-client` over HTTP/1.1 and HTTP/2, `kera-tls`'s client with and without ALPN, `Tls::http2(false)`, close_notify both ways, a handshake that stalls, cleartext sent to the TLS port and records that don't open, with megabytes behind them, clients that close halfway, and mistakes in the certificate or the key.
 
 ## Load
 

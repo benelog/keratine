@@ -11,7 +11,7 @@ Keratine has three settings now, each over the whole server, with defaults that 
 
 **`max_connections`: three quarters of `ulimit -n` by default.**
 It counts the connections in the table of open descriptors that `stop` waits on ("Stopping on a signal, within a deadline (#56)" in `decisions/stopping.md`), which a connection enters at its accept and leaves before its socket closes, so every listener and every shard counts in the one number.
-One that has sent its last bytes and lingers counts until it closes, over both protocols: over HTTP/1.1 after a refusal (#131), and over HTTP/2 after its GOAWAY (#138).
+One that has sent its last bytes and lingers counts until it closes, over both protocols: over HTTP/1.1 after a refusal (#131), over HTTP/2 after its GOAWAY (#138), and over either after the alert for bytes that TLS refuses (#141).
 Until #138 an HTTP/2 connection left the count as it began to linger, with its socket still open, so clients that broke the protocol one after another could take the server past its limit, out of the descriptors that it leaves to the program.
 At the limit, one that lingers over HTTP/2 keeps a new connection in the backlog for a second at most, however much its client sends.
 The reasons that `decisions/server.md` ("The server") accepts this for over HTTP/1.1 hold here, with a shorter bound: a flood gains nothing by it, since a connection that says nothing holds its place for ten times as long, and closing at once would reset the client before it has read why it was sent away.

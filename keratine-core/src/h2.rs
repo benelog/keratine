@@ -98,6 +98,9 @@ struct State {
     /// What it was last armed for, so that an answer arms it again only when that changes.
     armed_for: Interest,
     is_watched: bool,
+    /// The secure layer refused what came, after which it seals nothing: what is left to send is its alert, behind the
+    /// bytes sealed before it, and what still comes is dropped (#141).
+    has_layer_failed: bool,
     /// The connection has sent its last bytes and shut its side; it reads and drops until the client closes, or this.
     linger_until: Option<Instant>,
     is_closed: bool,
@@ -229,6 +232,7 @@ impl H2Conn {
             token: None,
             armed_for: Interest::Once,
             is_watched,
+            has_layer_failed: false,
             linger_until: None,
             is_closed: false,
             waiter,
@@ -321,8 +325,8 @@ fn interest_of(state: &State) -> Interest {
     }
 }
 
-/// Closes the connection, after close_notify or an alert if the socket takes it at once. While a worker writes
-/// outside the lock, the layer's last bytes could land in the middle of its own, so the socket is only shut.
+/// Closes the connection, after close_notify if the socket takes it at once. While a worker writes outside the lock,
+/// the layer's last bytes could land in the middle of its own, so the socket is only shut.
 fn close(state: &mut State) {
     state.tracked = None;
     if !state.is_closed {
@@ -341,7 +345,8 @@ fn close(state: &mut State) {
 /// is one. It runs under the lock, as the encoding does, so the bytes wait in the order that HPACK encoded the header
 /// blocks and TLS numbered the records, and no writer reorders them, since one at a time sends them from the front.
 fn gather(state: &mut State, now: Instant) {
-    if state.is_closed {
+    // A layer that failed would seal nothing more, and its alert is among the bytes that wait already.
+    if state.is_closed || state.has_layer_failed {
         return;
     }
     // Over TLS, the frames are sealed into records after what the layer had to send of its own.
@@ -352,16 +357,34 @@ fn gather(state: &mut State, now: Instant) {
             return;
         }
     };
-    if output.is_empty() {
+    // In cleartext the protocol's own buffer, with no copy unless it joins a small one.
+    add_unsent(state, output, now);
+}
+
+/// Puts bytes, as they go on the wire, behind those that wait for the socket.
+fn add_unsent(state: &mut State, bytes: Vec<u8>, now: Instant) {
+    if bytes.is_empty() {
         return;
     }
     if state.unsent.is_empty() && !state.writer.is_out() {
         state.stalled_since = Some(now);
     }
-    // In cleartext the protocol's own buffer, with no copy unless it joins a small one.
-    state.unsent.push(output);
+    state.unsent.push(bytes);
     // A writer that is out sends them after its own.
     state.writer.tell();
+}
+
+/// The secure layer refused what came. Its alert goes behind the bytes that wait, which were sealed before it, and
+/// those that a worker writes outside the lock, which sends it after them; the connection then lingers as one does
+/// after its GOAWAY, so that a reset doesn't take the alert back. Nothing else can be sealed, so the responses that
+/// wait for the client's windows are let go, and no stream is answered any more.
+fn fail_layer(state: &mut State, now: Instant) {
+    state.has_layer_failed = true;
+    for response in state.proto.waiting() {
+        state.proto.cancel(response.stream, now);
+    }
+    let alert = state.link.closing_bytes();
+    add_unsent(state, alert, now);
 }
 
 /// Notes that the socket took `sent` of the bytes at the front of `unsent`, or closes a connection that broke.
@@ -379,9 +402,15 @@ fn took(state: &mut State, sent: usize, broken: bool, now: Instant) {
     }
 }
 
-/// Whether the protocol has nothing left to do but send its last bytes and shut its side, as `finish_if_done` sees.
+/// Whether nothing is left to do but send the last bytes and shut the server's side: the protocol is done, or the
+/// secure layer failed.
+fn is_over(state: &State) -> bool {
+    state.has_layer_failed || state.proto.failure().is_some() || state.proto.is_finished()
+}
+
+/// Whether the connection has yet to send its last bytes and shut its side, as `finish_if_done` sees to.
 fn is_ending(state: &State) -> bool {
-    state.linger_until.is_none() && (state.proto.failure().is_some() || state.proto.is_finished())
+    state.linger_until.is_none() && is_over(state)
 }
 
 /// Gathers what the protocol has to send and writes it, as far as the socket takes it without waiting, with the lock
@@ -540,13 +569,13 @@ fn settle(state: &mut State, now: Instant) {
     finish_if_done(state, now);
 }
 
-/// Once the protocol has nothing left to do and every byte has gone, shuts the server's side and lingers; a worker
-/// that writes outside the lock does this when it is done.
+/// Once the connection is over and every byte has gone, shuts the server's side and lingers; a worker that writes
+/// outside the lock does this when it is done.
 fn finish_if_done(state: &mut State, now: Instant) {
     if state.is_closed || state.linger_until.is_some() || !state.unsent.is_empty() {
         return;
     }
-    if state.proto.failure().is_some() || state.proto.is_finished() {
+    if is_over(state) {
         // The worker that writes outside the lock takes it again, and sees to it, once its bytes have gone.
         if state.writer.tell() {
             return;
@@ -617,15 +646,18 @@ pub(crate) fn ready(shared: &Shared, conn: Arc<H2Conn>) {
         while reads < READS_PER_TURN && !state.is_closed && state.unsent.left() <= HIGH_WATER {
             match state.link.read_raw(&mut chunk) {
                 Arrived::Bytes(count) => {
-                    if state.linger_until.is_none() {
+                    if state.linger_until.is_none() && !state.has_layer_failed {
                         let Some(came) = chunk.get(..count) else { break };
                         let State { link, proto, .. } = &mut *state;
                         // A connection error is in the output as GOAWAY, which `settle` sends before it lingers.
                         let is_open = link.open(came, |bytes| {
                             let _ = proto.receive(bytes, now);
                         });
-                        // A layer that failed has its alert waiting, which `close` sends if it can.
-                        if !is_open || state.link.has_peer_closed() {
+                        if !is_open {
+                            fail_layer(&mut state, now);
+                            break;
+                        }
+                        if state.link.has_peer_closed() {
                             close(&mut state);
                             break;
                         }
@@ -644,6 +676,10 @@ pub(crate) fn ready(shared: &Shared, conn: Arc<H2Conn>) {
         }
         if !state.is_closed {
             events = state.proto.take_events();
+            // Requests that came whole before the layer failed can't be answered, so none is begun.
+            if state.has_layer_failed {
+                events.clear();
+            }
             // A connection that was accepted, or read for the first time, after the server began to stop.
             if shared.stopping.load(Ordering::SeqCst) {
                 state.proto.go_away(ErrorCode::NO_ERROR);
@@ -740,7 +776,7 @@ fn answer(shared: &Shared, job: Job) {
     let (status, fields, body) = response_parts(response, head_only);
     let now = Instant::now();
     let mut state = conn.state.lock().unwrap();
-    if state.is_closed {
+    if state.is_closed || state.has_layer_failed {
         return;
     }
     state.largest = state.largest.max(body.len());

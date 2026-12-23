@@ -79,7 +79,7 @@ pdOdMccSeGizEwcfgl/KN6fq84PoQAuzDA==
 -----END EC PRIVATE KEY-----
 ";
 
-fn tls() -> Tls {
+pub(crate) fn tls() -> Tls {
     Tls::from_pem(CHAIN_PEM.as_bytes(), KEY_PEM.as_bytes()).unwrap()
 }
 

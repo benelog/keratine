@@ -26,7 +26,8 @@
 //! handshake chose `h2` by ALPN goes to `h2.rs`.
 //!
 //! A request that is refused may still be coming, so its connection isn't closed with the answer: the server's side is
-//! shut, and the connection is parked to read and drop what comes, for a while (`linger`, #131).
+//! shut, and the connection is parked to read and drop what comes, for a while (`linger`, #131); so is one whose bytes
+//! the secure layer refused, once its alert has gone (#141).
 //!
 //! Three limits bound what many clients together can hold (#63): `max_connections` over every listener, past which
 //! the poller stops accepting and the excess waits in the kernel's backlog; `max_buffered_bytes` over the bodies of
@@ -116,11 +117,12 @@ pub struct ServerConfig {
     /// Cloud Run; the drain and `stop_timeout` together stay under the platform's grace period.
     pub drain_after_signal: Duration,
     /// The most connections open at once, over every listener: at the limit the server stops accepting, and a new
-    /// connection waits in the kernel's backlog until one closes. One whose request was refused counts until its client
-    /// has closed it or has sent nothing for a second, and an HTTP/2 one that was sent away with GOAWAY until its client
-    /// has closed it or a second has passed. By default three quarters of the descriptors that
-    /// `ulimit -n` allows, keeping a quarter, at most 1,024, for the program's files and database connections, so that
-    /// the connections run out before the descriptors do; `usize::MAX` for no limit but the descriptors.
+    /// connection waits in the kernel's backlog until one closes. One whose request was refused, or whose bytes TLS
+    /// refused, counts until its client has closed it or has sent nothing for a second, and an HTTP/2 one that was sent
+    /// away with GOAWAY until its client has closed it or a second has passed. By default three quarters of the
+    /// descriptors that `ulimit -n` allows, keeping a quarter, at most 1,024, for the program's files and database
+    /// connections, so that the connections run out before the descriptors do; `usize::MAX` for no limit but the
+    /// descriptors.
     pub max_connections: usize,
     /// The most bytes of request bodies that the server holds at once, over every connection and both protocols: a
     /// body counts from its head, at its `Content-Length` or as its bytes come if it has none, until its response has
@@ -742,8 +744,8 @@ enum Phase {
     /// A response that the socket hasn't taken whole, and whether the connection is kept after it. Nothing is read until
     /// it has gone, so the requests that the client sent ahead wait for it.
     Answer(Outgoing, bool, Slow),
-    /// The request was refused, and the server's side is shut: what still comes is read and dropped, until the client
-    /// closes, says nothing for `LINGER_MILLIS`, or this comes.
+    /// The request, or what came for the secure layer, was refused, and the server's side is shut: what still comes is
+    /// read and dropped, until the client closes, says nothing for `LINGER_MILLIS`, or this comes.
     Lingering(Instant),
 }
 
@@ -1906,9 +1908,12 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
             }
         });
         if !is_open {
-            // The layer refused what came, as TLS refuses cleartext: its alert goes if the socket takes it at once.
-            conn.link.close();
-            return;
+            // The layer refused what came, as TLS refuses cleartext: its alert goes, and the client may still be sending.
+            // Between requests the deadline is `idle_timeout`'s, which one that sends has no claim to.
+            if conn.is_idle {
+                conn.deadline = conn.deadline.min(time_after(Instant::now(), config.head_timeout));
+            }
+            return linger(shared, conn);
         }
         if count < chunk.len() {
             break;
@@ -2304,11 +2309,11 @@ fn refuse(shared: &Shared, mut conn: Conn, failure: Failure, asked: Option<Asked
     conn.link.close();
 }
 
-/// Shuts the server's side of a connection that has had its last answer, and parks it to read and drop what its client
-/// still sends (RFC 9112, 9.6). Closed at once, Linux would answer the rest of a body with a reset, which fails a client
-/// that writes it all before it reads, and may take back the answer that has come. It holds a descriptor and its place
-/// under `max_connections`, and nothing of the request, its body's room or the secure layer; the poller may call it, as
-/// it doesn't wait.
+/// Shuts the server's side of a connection that has had its last answer, or whose secure layer failed and has its alert
+/// to send, and parks it to read and drop what its client still sends (RFC 9112, 9.6). Closed at once, Linux would
+/// answer the rest of a body with a reset, which fails a client that writes it all before it reads, and may take back
+/// the answer that has come. It holds a descriptor and its place under `max_connections`, and nothing of the request,
+/// its body's room or the secure layer; the poller may call it, as it doesn't wait.
 fn linger(shared: &Shared, mut conn: Conn) {
     if conn.link.finish().is_err() {
         return conn.link.close();
@@ -2324,8 +2329,8 @@ fn linger(shared: &Shared, mut conn: Conn) {
     park(shared, conn);
 }
 
-/// Reads and drops a turn's worth of what the client of a refused request still sends, over TLS without opening it, and
-/// closes the connection once the client has, or at `until`.
+/// Reads and drops a turn's worth of what the client of a refused connection still sends, over TLS without opening it,
+/// and closes the connection once the client has, or at `until`.
 fn drop_what_comes(shared: &Shared, mut conn: Conn, until: Instant) {
     let mut chunk = [0u8; 8192];
     for _ in 0..READS_PER_TURN {

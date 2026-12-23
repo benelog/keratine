@@ -1,0 +1,230 @@
+//! What a client sees of bytes that the TLS layer refuses: the alert, whatever it was still sending (#141).
+//!
+//! Each client here writes past the buffers of both sockets before it reads, so that it can have written it all only if
+//! the server read it, and a server that closed at once would reset it.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use keratine::{App, Listen, Request, Response, Server, ServerConfig};
+
+use crate::tests::{server, tls, tls_port};
+use crate::tests_key_update::{connect, Keys};
+
+const ALERT: u8 = 21;
+const APPLICATION_DATA: u8 = 23;
+/// What the client sends past what was refused: more than the largest buffers that Linux gives two sockets by itself.
+const MORE: usize = 16 * 1024 * 1024;
+const REQUEST: &[u8] = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+/// HTTP/2's preface, SETTINGS with the largest window for a stream, and WINDOW_UPDATE that adds as much to the
+/// connection's as it may hold (RFC 9113, 3.4, 6.5 and 6.9).
+const OPENING: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\
+    \0\0\x06\x04\0\0\0\0\0\0\x04\x7f\xff\xff\xff\
+    \0\0\x04\x08\0\0\0\0\0\x7f\xff\0\0";
+/// HEADERS for `GET /large` on stream 1, with END_STREAM and END_HEADERS, in HPACK's static table and literals.
+const GET_LARGE: &[u8] = b"\0\0\x15\x01\x05\0\0\0\x01\x82\x87\x04\x06/large\x41\x09localhost";
+
+/// A record under the client's keys with one bit of its tag turned, which doesn't open.
+fn broken(keys: &mut Keys) -> Vec<u8> {
+    let mut record = keys.seal(APPLICATION_DATA, REQUEST);
+    if let Some(last) = record.last_mut() {
+        *last ^= 1;
+    }
+    record
+}
+
+/// Writes `MORE` bytes, no write of which may fail.
+fn send_more(stream: &mut TcpStream) {
+    let piece = [b'x'; 64 * 1024];
+    for _ in 0..MORE / piece.len() {
+        stream.write_all(&piece).unwrap();
+    }
+}
+
+/// Reads to the server's end, opens each record, which only opens in its order, and gives the application's bytes; the
+/// alert bad_record_mac (RFC 8446, 5.2 and 6) comes once, and nothing behind it.
+fn read_to_alert(stream: &mut TcpStream, keys: &mut Keys) -> Vec<u8> {
+    let mut wire = Vec::new();
+    stream.read_to_end(&mut wire).unwrap();
+    let mut rest = wire.as_slice();
+    let mut data = Vec::new();
+    while rest.len() >= 5 {
+        let (header, after) = rest.split_at(5);
+        let (body, after) = after.split_at((header[3] as usize) << 8 | header[4] as usize);
+        rest = after;
+        match keys.open(header, body) {
+            (ALERT, content) => {
+                assert_eq!((content, rest.len()), (vec![2, 20], 0));
+                return data;
+            }
+            (_, content) => data.extend_from_slice(&content),
+        }
+    }
+    panic!("no alert came");
+}
+
+#[test]
+fn cleartext_past_one_read_gets_the_alert() {
+    let server = server(ServerConfig { workers: 2, ..ServerConfig::default() });
+    let mut stream = TcpStream::connect(("127.0.0.1", tls_port(&server))).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.write_all(REQUEST).unwrap();
+    send_more(&mut stream);
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    // decode_error, in the clear, and no close_notify behind it.
+    assert_eq!(answer, [ALERT, 3, 3, 0, 2, 2, 50]);
+    server.stop();
+}
+
+/// After the handshake, a record that doesn't open, with more behind it.
+fn a_broken_record_gets_the_alert(is_h2: bool) {
+    let server = server(ServerConfig { workers: 2, ..ServerConfig::default() });
+    let (mut stream, mut sealing, mut opening) = connect(tls_port(&server), is_h2);
+    let first = sealing.seal(APPLICATION_DATA, if is_h2 { OPENING } else { REQUEST });
+    stream.write_all(&first).unwrap();
+    // Until the server has answered, so that the record that doesn't open is read alone.
+    let mut byte = [0u8; 1];
+    assert_eq!(stream.peek(&mut byte).unwrap(), 1);
+    stream.write_all(&broken(&mut sealing)).unwrap();
+    send_more(&mut stream);
+    let data = read_to_alert(&mut stream, &mut opening);
+    assert!(if is_h2 { data.starts_with(&[0, 0]) } else { data.starts_with(b"HTTP/1.1 200 OK\r\n") });
+    server.stop();
+}
+
+#[test]
+fn a_record_that_does_not_open_gets_the_alert_over_http1() {
+    a_broken_record_gets_the_alert(false);
+}
+
+#[test]
+fn a_record_that_does_not_open_gets_the_alert_over_http2() {
+    a_broken_record_gets_the_alert(true);
+}
+
+#[test]
+fn an_alert_over_http2_goes_behind_the_bytes_that_waited() {
+    let mut app = App::new();
+    app.get("/large", |_: &Request| Ok(Response::bytes("application/octet-stream", vec![b'x'; MORE])));
+    app.config(ServerConfig { workers: 2, ..ServerConfig::default() });
+    let server = app.serve(vec![Listen::tls("127.0.0.1:0", tls())]).unwrap();
+    let (mut stream, mut sealing, mut opening) = connect(server.port(), true);
+    stream.write_all(&sealing.seal(APPLICATION_DATA, &[OPENING, GET_LARGE].concat())).unwrap();
+    // The response fills the socket, and the server reads no more until most of it has gone.
+    thread::sleep(Duration::from_millis(200));
+    stream.write_all(&broken(&mut sealing)).unwrap();
+    let data = read_to_alert(&mut stream, &mut opening);
+    assert!(data.len() > MORE, "{} bytes", data.len());
+    server.stop();
+}
+
+#[test]
+fn an_alert_over_http2_goes_behind_what_a_worker_is_writing() {
+    // Workers answer twenty requests while another reads the record that doesn't open, so that now and then one of them
+    // is writing outside the connection's lock just then.
+    let server = server(ServerConfig { workers: 4, ..ServerConfig::default() });
+    let (mut stream, mut sealing, mut opening) = connect(tls_port(&server), true);
+    for round in 0..100 {
+        let mut requests = OPENING.to_vec();
+        for id in 0..20u8 {
+            requests.extend_from_slice(&[0, 0, 0x16, 1, 5, 0, 0, 0, 2 * id + 1]);
+            requests.extend_from_slice(b"\x82\x87\x04\x07/health\x41\x09localhost");
+        }
+        stream.write_all(&sealing.seal(APPLICATION_DATA, &requests)).unwrap();
+        // From before the first answer to after the last.
+        thread::sleep(Duration::from_micros(round * 20));
+        stream.write_all(&broken(&mut sealing)).unwrap();
+        read_to_alert(&mut stream, &mut opening);
+        (stream, sealing, opening) = connect(tls_port(&server), true);
+    }
+    server.stop();
+}
+
+/// Sends until the server resets the connection, and gives how long after `started` that was.
+fn send_until_let_go(stream: &mut TcpStream, started: Instant) -> Duration {
+    let mut piece = 0;
+    while stream.write_all(&[b'x'; 1000]).is_ok() {
+        assert!(started.elapsed() < Duration::from_secs(5), "still taken after {:?}", started.elapsed());
+        piece += 1;
+        // At times faster than the server's turns, at times not.
+        if piece % 100 == 0 {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    started.elapsed()
+}
+
+#[test]
+fn a_refused_client_that_goes_on_sending_is_let_go() {
+    // What is left of `head_timeout` in the handshake, all of it on a connection that was idle, and over HTTP/2 a second.
+    let head_timeout = Duration::from_millis(1500);
+    let server = server(ServerConfig { workers: 4, head_timeout, idle_timeout: Duration::from_secs(60), ..ServerConfig::default() });
+    let port = tls_port(&server);
+    let started = Instant::now();
+    let handshaking = thread::spawn(move || {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        send_until_let_go(&mut stream, started)
+    });
+    let others: Vec<_> = [false, true]
+        .into_iter()
+        .map(|is_h2| {
+            thread::spawn(move || {
+                let (mut stream, mut sealing, _) = connect(port, is_h2);
+                stream.write_all(&sealing.seal(APPLICATION_DATA, if is_h2 { OPENING } else { REQUEST })).unwrap();
+                let mut byte = [0u8; 1];
+                assert_eq!(stream.peek(&mut byte).unwrap(), 1);
+                let refused = Instant::now();
+                stream.write_all(&broken(&mut sealing)).unwrap();
+                send_until_let_go(&mut stream, refused)
+            })
+        })
+        .collect();
+    assert!(handshaking.join().unwrap() >= Duration::from_millis(1400));
+    let took: Vec<Duration> = others.into_iter().map(|thread| thread.join().unwrap()).collect();
+    assert!(took[0] >= Duration::from_millis(1400) && took[1] >= Duration::from_millis(900), "{:?}", took);
+    server.stop();
+}
+
+/// A connection that the server refused, whose client has read the alert and keeps its socket.
+fn refused(server: &Server, is_h2: bool) -> TcpStream {
+    let (mut stream, mut sealing, mut opening) = connect(tls_port(server), is_h2);
+    if is_h2 {
+        stream.write_all(&sealing.seal(APPLICATION_DATA, OPENING)).unwrap();
+    }
+    stream.write_all(&broken(&mut sealing)).unwrap();
+    read_to_alert(&mut stream, &mut opening);
+    stream
+}
+
+#[test]
+fn a_refused_connection_counts_until_it_closes_and_does_not_hold_up_stop() {
+    let threads: Vec<_> = [false, true]
+        .into_iter()
+        .map(|is_h2| {
+            thread::spawn(move || {
+                let server = server(ServerConfig { workers: 2, max_connections: 1, ..ServerConfig::default() });
+                let lingering = refused(&server, is_h2);
+                let mut other = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+                other.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+                other.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+                let mut answer = Vec::new();
+                assert!(other.read_to_end(&mut answer).is_err() && answer.is_empty(), "a connection past the limit was served");
+                drop(lingering);
+                other.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                other.read_to_end(&mut answer).unwrap();
+                assert!(answer.starts_with(b"HTTP/1.1 200 OK\r\n"));
+
+                let _lingering = refused(&server, is_h2);
+                let stopped = server.stop();
+                assert_eq!(stopped.cut, 0);
+                assert!(stopped.took < Duration::from_millis(700), "took {:?}", stopped.took);
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+}

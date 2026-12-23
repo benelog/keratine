@@ -159,3 +159,5 @@ impl SecureConnection for Connection {
 mod tests;
 #[cfg(test)]
 mod tests_key_update;
+#[cfg(test)]
+mod tests_refused;
