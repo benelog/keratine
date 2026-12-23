@@ -13,8 +13,8 @@
 //! is given back to the connection's window as it comes, but to a stream's own window only while the bodies that the
 //! connection holds come to no more than `max_body_bytes`, or for the oldest stream that is still sending one, so that
 //! one connection holds about what one HTTP/1.1 connection may, and the oldest body always finishes. A client that
-//! holds its body back with `expect: 100-continue` is told to send it by an interim 100, once the head is accepted and
-//! the body has its room.
+//! holds its body back with `expect: 100-continue` is told to send it by an interim 100, once the head is accepted, by
+//! the caller's `HeadCheck` too if it set one, and the body has its room.
 //!
 //! There is no clock here: `receive`, `respond` and `expire` take the time, and `expire` enforces the timeouts.
 
@@ -98,6 +98,20 @@ pub enum Event {
     /// A request whose body the connection's `Room` had no room for, when its head came with a `content-length` or as
     /// its DATA came without one; it goes as `TooLarge` does, and the caller answers that it may come again later.
     Busy { stream: u32, head: RequestHead },
+    /// A request whose head the connection's `HeadCheck` refused, with the status that it gave, as the head came; it
+    /// goes as `TooLarge` does.
+    Refused { stream: u32, head: RequestHead, status: u16 },
+}
+
+/// What a program asks of a request's head beyond what HTTP/2 does (`set_head_check`), such as a `host` or a method
+/// that it knows.
+///
+/// Each head that isn't malformed is shown to it once, as it comes: before its length is held to `max_body_bytes`,
+/// before its body takes any `Room`, and before a client that waits for a 100 is told to send the body. It runs inside
+/// `receive`, so it only looks at the head.
+pub trait HeadCheck: Send + Sync {
+    /// The status to refuse the request with, or `None` to go on with it.
+    fn refusal(&self, head: &RequestHead) -> Option<u16>;
 }
 
 /// Room for request bodies that many connections share, such as a server's budget of memory (`set_room`).
@@ -131,6 +145,7 @@ enum Early {
     TooLarge,
     TimedOut,
     Busy,
+    Refused(u16),
 }
 
 /// One of the client's streams.
@@ -266,6 +281,8 @@ pub struct ServerConnection {
     quiet_since: Instant,
     /// Room for bodies that this connection shares with others; `None` bounds each connection's bodies alone.
     room: Option<Arc<dyn Room>>,
+    /// What the caller asks of a request's head; `None` takes every head that HTTP/2 does.
+    head_check: Option<Arc<dyn HeadCheck>>,
     /// What the streams took of `room` and the connection hasn't given back yet.
     reserved: usize,
 }
@@ -333,6 +350,7 @@ impl ServerConnection {
             events: Vec::new(),
             quiet_since: now,
             room: None,
+            head_check: None,
             reserved: 0,
         }
     }
@@ -350,6 +368,12 @@ impl ServerConnection {
         }
         self.reserved = 0;
         self.room = Some(room);
+    }
+
+    /// Asks `check` about each request's head from now on: one that it refuses is given out as `Event::Refused` at once,
+    /// before its body.
+    pub fn set_head_check(&mut self, check: Arc<dyn HeadCheck>) {
+        self.head_check = Some(check);
     }
 
     /// How much of its `Room` the connection holds for bodies now.
@@ -971,6 +995,7 @@ impl ServerConnection {
         }
         let content_length = head.content_length;
         let is_awaited = expects_continue(&head.fields);
+        let refusal = self.head_check.as_ref().and_then(|check| check.refusal(&head));
         self.streams.push(Stream {
             id,
             state: rules::opened(block.end_stream),
@@ -993,7 +1018,9 @@ impl ServerConnection {
             room: 0,
         });
         let at = self.streams.len() - 1;
-        if content_length.is_some_and(|length| length > self.config.max_body_bytes as u64) {
+        if let Some(status) = refusal {
+            self.give_out_early(at, Early::Refused(status));
+        } else if content_length.is_some_and(|length| length > self.config.max_body_bytes as u64) {
             self.give_out_early(at, Early::TooLarge);
         } else if block.end_stream {
             self.give_out(at);
@@ -1136,7 +1163,7 @@ impl ServerConnection {
         self.events.push(Event::Request { stream: stream.id, head, body });
     }
 
-    /// Gives a request out before its end, as too large or as too late; what more comes of it is dropped.
+    /// Gives a request out before its end, for what `why` says; what more comes of it is dropped.
     fn give_out_early(&mut self, at: usize, why: Early) {
         let stream = &mut self.streams[at];
         let Some(head) = stream.head.take() else { return };
@@ -1150,6 +1177,7 @@ impl ServerConnection {
             Early::TooLarge => Event::TooLarge { stream: id, head },
             Early::TimedOut => Event::TimedOut { stream: id, head },
             Early::Busy => Event::Busy { stream: id, head },
+            Early::Refused(status) => Event::Refused { stream: id, head, status },
         });
     }
 

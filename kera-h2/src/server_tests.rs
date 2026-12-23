@@ -1042,6 +1042,65 @@ fn no_100_continue_goes_where_no_body_is_wanted() {
     assert_eq!(statuses(&mut server, &mut client), [seen(7, "413", true), seen(9, "503", true)]);
 }
 
+/// A `HeadCheck` that knows no path but `/up`, and counts what it was asked.
+struct KnownPath {
+    asked: std::sync::Mutex<usize>,
+}
+
+impl HeadCheck for KnownPath {
+    fn refusal(&self, head: &RequestHead) -> Option<u16> {
+        *self.asked.lock().unwrap() += 1;
+        if head.path == b"/up" { None } else { Some(404) }
+    }
+}
+
+#[test]
+fn a_head_that_the_caller_refuses_is_given_out_at_once() {
+    let config = ServerConfig { max_body_bytes: 100, ..ServerConfig::default() };
+    let (mut server, mut client, now) = start(config);
+    let room = std::sync::Arc::new(FixedRoom { held: std::sync::Mutex::new(0), limit: 50 });
+    server.set_room(room.clone());
+    let check = std::sync::Arc::new(KnownPath { asked: std::sync::Mutex::new(0) });
+    server.set_head_check(check.clone());
+    // Before the 100, before the body's room (60 of 50) and before its length is held to the limit (101 of 100).
+    for (stream, length) in [(1, "5"), (3, "60"), (5, "101")] {
+        let fields = [
+            (":method", "POST"),
+            (":scheme", "http"),
+            (":path", "/down"),
+            ("content-length", length),
+            ("expect", "100-continue"),
+        ];
+        server.receive(&client.headers(stream, &fields, false), now).unwrap();
+        let events = server.take_events();
+        let [Event::Refused { stream: refused, head, status: 404 }] = events.as_slice() else { panic!("no refusal") };
+        assert_eq!((*refused, head.path.as_slice()), (stream, b"/down".as_slice()));
+        assert!(!server.has_output());
+        assert_eq!(held(&room), 0);
+        // It goes as TooLarge does: the answer, then the stream is stopped with NO_ERROR, and DATA on its way is dropped.
+        server.respond(stream, 404, &[], Vec::new(), now).unwrap();
+        let out = server.take_output();
+        assert_eq!(rst_code(&out, stream), Some(ErrorCode::NO_ERROR.0));
+        assert_eq!(client.heads(&out).len(), 1);
+        server.receive(&data(stream, b"late", true), now).unwrap();
+        assert!(server.take_events().is_empty());
+    }
+    // One that ended with its head is refused too, and its stream just ends.
+    server.receive(&client.get(7, "/down"), now).unwrap();
+    assert!(matches!(server.take_events().as_slice(), [Event::Refused { stream: 7, status: 404, .. }]));
+    server.respond(7, 404, &[], Vec::new(), now).unwrap();
+    assert_eq!(rst_code(&server.take_output(), 7), None);
+    assert_eq!(server.open_streams(), 0);
+    // A head that it takes goes on as before, asked about once.
+    assert_eq!(*check.asked.lock().unwrap(), 4);
+    server.receive(&asking(&mut client, 9, 5, "100-continue", false), now).unwrap();
+    assert_eq!(statuses(&mut server, &mut client), [seen(9, "100", false)]);
+    assert_eq!(held(&room), 5);
+    server.receive(&data(9, b"hello", true), now).unwrap();
+    assert_eq!(requests(&mut server).len(), 1);
+    assert_eq!(*check.asked.lock().unwrap(), 5);
+}
+
 #[test]
 fn interim_answers_are_bounded_as_the_streams_are() {
     // A client that asks and resets at once, over and over, without ever reading.

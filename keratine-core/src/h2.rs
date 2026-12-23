@@ -19,7 +19,8 @@
 //! `workers` still bounds the requests being handled in all, `SETTINGS_MAX_CONCURRENT_STREAMS` those of one
 //! connection, and `max_queued_requests` those that wait for a worker over every connection, past which a request is
 //! answered 503 at once (#63). A stream's body takes its room in the server's `Budget` through `kera_h2::Room`, and
-//! one that finds none is answered 503 too.
+//! one that finds none is answered 503 too. A head that the HTTP/1.1 path would refuse is refused as it comes, before
+//! any of that, by `Http1Rules` (#140).
 
 use std::collections::VecDeque;
 use std::net::{Shutdown, SocketAddr};
@@ -29,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kera_h2::{ErrorCode, Event, Field, RequestHead, ServerConnection};
+use kera_h2::{ErrorCode, Event, Field, HeadCheck, RequestHead, ServerConnection};
 
 use crate::date::http_date_now;
 use crate::pieces::Pieces;
@@ -218,6 +219,7 @@ impl H2Conn {
         let mut proto = ServerConnection::new(protocol_config(config), now);
         // Its streams' bodies take their room from the server's budget, shared with every other connection.
         proto.set_room(room);
+        proto.set_head_check(Arc::new(Http1Rules));
         let _ = proto.receive(read, now);
         let events = proto.take_events();
         let waiter = Waiter::new(unsent);
@@ -750,15 +752,24 @@ fn answer(shared: &Shared, job: Job) {
     let Job { conn, event } = job;
     // An answer to HEAD has no body, whether a route gives it or the server refuses the request (RFC 9110, 9.3.2).
     let head_only = match &event {
-        Event::Request { head, .. } | Event::TooLarge { head, .. } | Event::TimedOut { head, .. } | Event::Busy { head, .. } => {
-            head.method.as_slice() == b"HEAD"
-        }
+        Event::Request { head, .. }
+        | Event::TooLarge { head, .. }
+        | Event::TimedOut { head, .. }
+        | Event::Busy { head, .. }
+        | Event::Refused { head, .. } => head.method.as_slice() == b"HEAD",
     };
     let (id, response) = match event {
         Event::Request { stream, head, body } => match request_of(head, body, &conn.peer, conn.is_secure) {
-            Ok(request) => (stream, shared.app.handle(request)),
-            Err((status, method, target)) => (stream, refusal(shared, &conn, status, method, target.as_deref(), started)),
+            Some(request) => (stream, shared.app.handle(request)),
+            // `Http1Rules` lets no such head through.
+            None => (stream, refusal(shared, &conn, Status::BAD_REQUEST, None, None, started)),
         },
+        Event::Refused { stream, head, status } => {
+            // A method that no route can name is reported without its target, as over HTTP/1.1.
+            let (method, target) = asked(&head);
+            let target = target.filter(|_| method.is_some());
+            (stream, refusal(shared, &conn, Status(status), method, target.as_deref(), started))
+        }
         Event::TooLarge { stream, head } => {
             let (method, target) = asked(&head);
             (stream, refusal(shared, &conn, Status::PAYLOAD_TOO_LARGE, method, target.as_deref(), started))
@@ -816,61 +827,77 @@ fn asked(head: &RequestHead) -> (Option<Method>, Option<String>) {
     (method, target)
 }
 
+/// What the HTTP/1.1 path refuses in a head that HTTP/2 allows, which `kera_h2` asks as the head comes, so that the
+/// refusal goes before the client is told to send the body and before the body takes its room (#140): a method that no
+/// route can name (501), a target that is no path, text that isn't UTF-8, no host, two `host` fields, and one that
+/// differs from `:authority` (400).
+struct Http1Rules;
+
+impl HeadCheck for Http1Rules {
+    fn refusal(&self, head: &RequestHead) -> Option<u16> {
+        let is_text = |bytes: &[u8]| std::str::from_utf8(bytes).is_ok();
+        if std::str::from_utf8(&head.method).ok().and_then(Method::parse).is_none() {
+            return Some(Status::NOT_IMPLEMENTED.code());
+        }
+        let bad = Some(Status::BAD_REQUEST.code());
+        if !head.path.starts_with(b"/") || !is_text(&head.path) {
+            return bad;
+        }
+        let mut host: Option<&[u8]> = None;
+        for field in &head.fields {
+            if !is_text(&field.name) || !is_text(&field.value) {
+                return bad;
+            }
+            if field.name.as_slice() == b"host" {
+                // Even one that says the same, as over HTTP/1.1 (#115, #124).
+                if host.is_some() {
+                    return bad;
+                }
+                host = Some(field.value.as_slice());
+            }
+        }
+        match (host, head.authority.as_deref()) {
+            // The two have to name the same origin (8.3.1).
+            (Some(host), Some(authority)) if host != authority => bad,
+            (_, Some(authority)) if !is_text(authority) => bad,
+            (None, None) => bad,
+            _ => None,
+        }
+    }
+}
+
 /// The request that a stream's head and body make, as the HTTP/1.1 path makes one: the same `Request`, with the
 /// fields in the order they came, `:authority` as `host` when there is no `host`, and the `cookie` fields that
-/// HTTP/2 may split joined into one (8.2.3). A request that the HTTP/1.1 path would refuse is refused alike: a
-/// method that no route can name (501), a target that is no path, text that isn't UTF-8, no host, and two `host`
-/// fields (400).
-fn request_of(head: RequestHead, body: Vec<u8>, peer: &str, is_secure: bool) -> Result<Request, (Status, Option<Method>, Option<String>)> {
+/// HTTP/2 may split joined into one (8.2.3). `Http1Rules` has accepted the head, so its method and its text convert;
+/// `None` if one doesn't.
+fn request_of(head: RequestHead, body: Vec<u8>, peer: &str, is_secure: bool) -> Option<Request> {
     let RequestHead { method, path, authority, fields, .. } = head;
-    let Some(method) = std::str::from_utf8(&method).ok().and_then(Method::parse) else {
-        return Err((Status::NOT_IMPLEMENTED, None, None));
-    };
-    let bad = |target: Option<String>| (Status::BAD_REQUEST, Some(method), target);
-    let Ok(target) = String::from_utf8(path) else { return Err(bad(None)) };
-    if !target.starts_with('/') {
-        return Err(bad(Some(target)));
-    }
+    let method = Method::parse(std::str::from_utf8(&method).ok()?)?;
+    let target = String::from_utf8(path).ok()?;
     let mut request = Request::new(method, &target).with_body(body);
-    let mut host: Option<String> = None;
+    let mut has_host = false;
     let mut cookies: Vec<String> = Vec::new();
     for field in fields {
-        let (Ok(name), Ok(value)) = (String::from_utf8(field.name), String::from_utf8(field.value)) else {
-            return Err(bad(Some(target)));
-        };
+        let name = String::from_utf8(field.name).ok()?;
+        let value = String::from_utf8(field.value).ok()?;
         if name == "cookie" {
             cookies.push(value);
             continue;
         }
-        if name == "host" {
-            // Even one that says the same, as over HTTP/1.1 (#115, #124).
-            if host.is_some() {
-                return Err(bad(Some(target)));
-            }
-            host = Some(value.clone());
-        }
+        has_host |= name == "host";
         request.headers_mut().add(&name, &value);
     }
-    let authority = match authority {
-        Some(authority) => match String::from_utf8(authority) {
-            Ok(authority) => Some(authority),
-            Err(_) => return Err(bad(Some(target))),
-        },
-        None => None,
-    };
-    match (&host, &authority) {
-        // The two have to name the same origin (8.3.1).
-        (Some(host), Some(authority)) if host != authority => return Err(bad(Some(target))),
-        (None, Some(authority)) => request.headers_mut().add("host", authority),
-        (None, None) => return Err(bad(Some(target))),
-        _ => {}
+    if let Some(authority) = authority {
+        if !has_host {
+            request.headers_mut().add("host", &String::from_utf8(authority).ok()?);
+        }
     }
     if !cookies.is_empty() {
         request.headers_mut().add("cookie", &cookies.join("; "));
     }
     request.set_remote_addr(String::from(peer));
     request.set_secure(is_secure);
-    Ok(request)
+    Some(request)
 }
 
 /// Whether a response's field may go into HTTP/2 as it is written: a token, which goes in lower case, that isn't
@@ -999,7 +1026,8 @@ pub(crate) fn finish(conns: &[Arc<H2Conn>]) {
                 Event::Request { stream, .. }
                 | Event::TooLarge { stream, .. }
                 | Event::TimedOut { stream, .. }
-                | Event::Busy { stream, .. } => *stream,
+                | Event::Busy { stream, .. }
+                | Event::Refused { stream, .. } => *stream,
             };
             state.proto.refuse(id, now);
         }

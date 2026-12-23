@@ -25,6 +25,8 @@ struct H2Client {
 #[derive(Default, Debug)]
 struct Answer {
     status: String,
+    /// The interim statuses that came before it.
+    interim: Vec<String>,
     fields: Vec<Field>,
     body: Vec<u8>,
     ended: bool,
@@ -55,8 +57,12 @@ impl H2Client {
 
     fn headers(&mut self, id: u32, fields: &[(&str, &str)], end_stream: bool) {
         let fields: Vec<Field> = fields.iter().map(|(name, value)| Field::new(name, value)).collect();
+        self.head(id, &fields, end_stream);
+    }
+
+    fn head(&mut self, id: u32, fields: &[Field], end_stream: bool) {
         let mut block = Vec::new();
-        self.encoder.encode(&fields, &mut block);
+        self.encoder.encode(fields, &mut block);
         let mut out = Vec::new();
         write::headers(&mut out, id, &block, end_stream, 16384);
         self.send(&out);
@@ -108,7 +114,12 @@ impl H2Client {
                         let answer = &mut answers[at];
                         for field in fields {
                             if field.name == b":status" {
-                                answer.status = String::from_utf8_lossy(&field.value).to_string();
+                                let status = String::from_utf8_lossy(&field.value).to_string();
+                                if status.starts_with('1') {
+                                    answer.interim.push(status);
+                                } else {
+                                    answer.status = status;
+                                }
                             } else {
                                 answer.fields.push(field);
                             }
@@ -295,6 +306,107 @@ fn refuses_what_http1_refuses() {
     let mut seen = seen.lock().unwrap().clone();
     seen.sort();
     assert_eq!(seen, vec!["refused 400 GET /", "refused 413 POST /echo", "refused 501 - -"]);
+}
+
+/// Each head that the server refuses for its method, its path, its host or its text, with `more` after its fields; the
+/// status that refuses it, and what the observers hear.
+fn refused_heads(more: &[(&str, &str)]) -> Vec<(Vec<Field>, &'static str, &'static str)> {
+    let start = |rest: &[(&str, &str)]| -> Vec<Field> {
+        [&[(":scheme", "http")], rest, more].concat().iter().map(|(name, value)| Field::new(name, value)).collect()
+    };
+    // The value of the field called `name`, which these heads have once, as bytes that are no UTF-8.
+    let garbled = |name: &str, value: &[u8]| {
+        let mut fields = start(&[(":method", "POST"), (":authority", "x"), (":path", "/echo"), ("x-note", "")]);
+        for field in &mut fields {
+            if field.name == name.as_bytes() {
+                field.value = value.to_vec();
+            }
+        }
+        fields
+    };
+    let post = |rest: &[(&str, &str)]| start(&[&[(":method", "POST")], rest].concat());
+    vec![
+        (start(&[(":method", "BREW"), (":authority", "x"), (":path", "/echo")]), "501", "refused 501 - -"),
+        (post(&[(":authority", "x"), (":path", "*")]), "400", "refused 400 POST *"),
+        (post(&[(":path", "/echo")]), "400", "refused 400 POST /echo"),
+        (post(&[(":path", "/echo"), ("host", "x"), ("host", "x")]), "400", "refused 400 POST /echo"),
+        (post(&[(":authority", "x"), (":path", "/echo"), ("host", "y")]), "400", "refused 400 POST /echo"),
+        (garbled(":path", b"/\xff"), "400", "refused 400 POST -"),
+        (garbled(":authority", b"\xff"), "400", "refused 400 POST /echo"),
+        (garbled("x-note", b"\xff"), "400", "refused 400 POST /echo"),
+    ]
+}
+
+/// A server that echoes and says what its observers heard of refusals.
+fn echo_app(config: ServerConfig) -> (Server, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut app = App::new();
+    app.post("/echo", |req: &Request| Ok(Response::bytes("application/octet-stream", req.body().to_vec())));
+    app.observe(Seen { seen: seen.clone() });
+    app.config(ServerConfig { http2: true, ..config });
+    (app.start_at("127.0.0.1:0").unwrap(), seen)
+}
+
+/// Sends each of `heads` on a stream of its own, and holds what comes back, and what the observers heard, to what it says.
+fn assert_refused(client: &mut H2Client, seen: &Mutex<Vec<String>>, heads: Vec<(Vec<Field>, &'static str, &'static str)>, end_stream: bool) {
+    let ids: Vec<u32> = (0..heads.len() as u32).map(|i| 2 * i + 1).collect();
+    for (id, (fields, _, _)) in ids.iter().zip(&heads) {
+        client.head(*id, fields, end_stream);
+    }
+    let (answers, goaway) = client.answers(&ids);
+    assert_eq!(goaway, None);
+    for (answer, (_, status, heard)) in answers.iter().zip(&heads) {
+        assert_eq!((answer.status.as_str(), answer.interim.len(), answer.ended), (*status, 0, true), "{}: {:?}", heard, answer);
+    }
+    let mut seen = std::mem::take(&mut *seen.lock().unwrap());
+    let mut heard: Vec<String> = heads.iter().map(|(_, _, heard)| heard.to_string()).collect();
+    seen.sort();
+    heard.sort();
+    assert_eq!(seen, heard);
+}
+
+#[test]
+fn a_refused_head_with_no_body_is_answered_and_reported() {
+    let (server, seen) = echo_app(quick());
+    let mut client = H2Client::connect(server.port(), &[]);
+    assert_refused(&mut client, &seen, refused_heads(&[]), true);
+    server.stop();
+}
+
+#[test]
+fn a_refused_head_gets_its_refusal_and_no_100() {
+    let (server, seen) = echo_app(quick());
+    let mut client = H2Client::connect(server.port(), &[]);
+    // No body follows, as none would from a client that waits for the 100.
+    assert_refused(&mut client, &seen, refused_heads(&[("content-length", "5"), ("expect", "100-continue")]), false);
+    // A head that is accepted still gets its 100, on the same connection.
+    let asking = [(":method", "POST"), (":scheme", "http"), (":authority", "x"), (":path", "/echo"), ("content-length", "5"), ("expect", "100-continue")];
+    client.headers(101, &asking, false);
+    client.data(101, b"hello", true);
+    let (answers, _) = client.answers(&[101]);
+    assert_eq!((answers[0].interim.as_slice(), answers[0].status.as_str(), answers[0].body.as_slice()), (&["100".to_string()][..], "200", &b"hello"[..]));
+    server.stop();
+}
+
+#[test]
+fn a_refused_head_is_answered_before_its_body_and_takes_no_room() {
+    let (server, seen) = echo_app(ServerConfig { max_buffered_bytes: 100, max_body_bytes: 100, ..quick() });
+    let shared = server.shared();
+    // Another connection's body takes all the room there is.
+    let mut first = H2Client::connect(server.port(), &[]);
+    first.headers(1, &[(":method", "POST"), (":scheme", "http"), (":authority", "x"), (":path", "/echo"), ("content-length", "100")], false);
+    crate::tests::wait_until(|| shared.budget.held() == 100);
+    // So a head that took any would be a 503, and one that is too long would be a 413 if its length were read first.
+    for length in ["5", "101"] {
+        let mut client = H2Client::connect(server.port(), &[]);
+        assert_refused(&mut client, &seen, refused_heads(&[("content-length", length)]), false);
+        assert_eq!(shared.budget.held(), 100);
+        // What was on its way is dropped, and the connection goes on.
+        client.data(1, b"hello", true);
+        client.headers(101, &[(":method", "POST"), (":scheme", "http"), (":authority", "x"), (":path", "/echo")], true);
+        assert_eq!(client.answers(&[101]).0[0].status, "200");
+    }
+    server.stop();
 }
 
 #[test]

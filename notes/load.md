@@ -447,6 +447,21 @@ HTTP/2 pays where requests take time: a proxy that puts many clients on a few co
 
 h2load wasn't installed; the load tool above uses the client of #29 instead.
 
+## A head checked before its body (#140)
+
+Measured on 23 December 2026 from 09:09 to 09:11, on the 8-core machine, while other sessions built and proved their own branches: the load average was between 27 and 58.
+Before is `example-todo` at `5d84eab`, and after asks `Http1Rules` about each HTTP/2 head as it comes ("The caller refuses a head before its body (#140)" in `decisions/http2-server.md`); both were built by `bazel build --config=release //example-todo:todo`.
+The client was `keratine-core/bench:load` at O3 with `/health 4 50 10` and four fields added to each request by `-H`: 4 seconds over HTTP/1.1, then 4 over HTTP/2 on 50 connections of 10 streams.
+Each run started a new server on processors 0 to 3, with the client on 4 and 5, and the two took turns, before, after, after and before, three times.
+
+| Build | HTTP/2 x10, mean of six runs | Range | Server's processor time a request over both protocols, user and in all |
+|---|---|---|---|
+| before | 69,773/s | 60,090 to 88,334/s | 12.4 and 26.4 µs |
+| after | 69,771/s | 56,680 to 83,905/s | 12.4 and 26.8 µs |
+
+The two are the same within what one build moved from run to run, and none of the 5.7 million requests failed.
+The check alone, a million times over on a head of six fields and an `:authority` in a dev build at a load average of 45, took 191 to 592 ns a head.
+
 ## Turns between HTTP/2 connections (#60)
 
 Measured on 20 December 2026 on the same 8-core machine, with `example-todo` at `614c54b` built by `bazel build //example-todo:todo` (a dev build, not O3), before and after #60's change to how workers take HTTP/2 jobs ("Turns between connections (#60)" in `decisions/http2-server.md`), with nothing else different between the two programs.
