@@ -154,6 +154,8 @@ Response::json(&todo)
     .attachment("todo.json")                  // Content-Disposition: attachment
 ```
 
+`attachment` takes any name, such as `"한글 문서.pdf"`: one outside ASCII is written in `filename*` as RFC 6266 says, after a `filename` with `_` in place of each character that ASCII lacks, and quotes, backslashes and control characters are dropped.
+
 Also `with_content_type`, `with_body(Vec<u8>)`, `without_header(name)` and `expire_cookie(name)`.
 A filter or a test reads a response with `status()`, `header(name)`, `headers()`, `body()` and `body_text()`.
 

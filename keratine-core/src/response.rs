@@ -103,9 +103,17 @@ impl Response {
     }
 
     /// `Content-Disposition: attachment`, so a browser saves the body as `filename`.
+    ///
+    /// Any name is taken. Quotes, backslashes and control characters are dropped from it, and one outside ASCII goes in
+    /// `filename*` (RFC 6266, 4.3), after a `filename` with `_` in place of each character that ASCII lacks.
     pub fn attachment(self, filename: &str) -> Response {
         let safe: String = filename.chars().filter(|c| *c != '"' && *c != '\\' && !c.is_control()).collect();
-        self.with_header("Content-Disposition", &format!("attachment; filename=\"{}\"", safe))
+        if safe.is_ascii() {
+            return self.with_header("Content-Disposition", &format!("attachment; filename=\"{}\"", safe));
+        }
+        let fallback: String = safe.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
+        let value = format!("attachment; filename=\"{}\"; filename*=UTF-8''{}", fallback, ext_value(&safe));
+        self.with_header("Content-Disposition", &value)
     }
 
     pub fn status(&self) -> Status {
@@ -132,6 +140,21 @@ impl Response {
     pub(crate) fn take_body(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.body)
     }
+}
+
+/// The `value-chars` of RFC 8187 (3.2.1): every byte of `text` but an `attr-char`, percent-encoded.
+///
+/// `percent_encode` escapes ``!#$&+^`|`` too, which are `attr-char`s.
+fn ext_value(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

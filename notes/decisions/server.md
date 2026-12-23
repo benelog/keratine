@@ -119,6 +119,11 @@ Until #63 a parked connection's buffered bytes counted against nothing but its o
 
 The parser refuses anything that two HTTP implementations could read two ways, since that is how requests are smuggled past a proxy: `Content-Length` with `Transfer-Encoding`, conflicting lengths, whitespace before a header's colon, folded lines, two `Host` fields, a missing `Host` in HTTP/1.1, and an absolute form whose authority has no host or has user information (#136).
 
+`Response::attachment` takes any file name (#154).
+Until then a name such as `한글.pdf` went into `filename="…"` as raw UTF-8, which most clients read as ISO-8859-1 and some guess to be UTF-8 (RFC 6266, Appendix D).
+A name outside ASCII now goes in `filename*`, encoded as RFC 8187 says, after a `filename` for a client that doesn't read the other, with `_` in place of each character that ASCII lacks; a name that is all ASCII is written as before.
+`percent_encode` was not used for `filename*`: it escapes ``!#$&+^`|`` too, which RFC 8187's `attr-char` has, and though a client decodes those escapes all the same, the function that leaves exactly the `attr-char`s is a loop of ten lines.
+
 A prefix of `App::path` and a path under it join with one slash (#114): the slashes that end the prefix are dropped, for routes, nested prefixes and `before_path` alike.
 Joined as they were, `path("/", …)` registered `//nested` for `/nested`, a pattern with an empty segment that no request matched, with no error at startup.
 Refusing such a prefix with an `assert!` was rejected, since `/` as "no prefix" and `/api/` each have one plain meaning; a slash that ends a route's own path stays, since `/todos/` is another path than `/todos`.

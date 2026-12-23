@@ -250,6 +250,26 @@ fn cookies() {
 }
 
 #[test]
+fn attachments() {
+    for (name, expected) in [
+        ("report 1.pdf", "attachment; filename=\"report 1.pdf\""),
+        ("한글 문서.pdf", "attachment; filename=\"__ __.pdf\"; filename*=UTF-8''%ED%95%9C%EA%B8%80%20%EB%AC%B8%EC%84%9C.pdf"),
+        // RFC 8187, 3.2.3, which writes the same bytes with lowercase digits; a recipient takes both.
+        ("£ and € rates", "attachment; filename=\"_ and _ rates\"; filename*=UTF-8''%C2%A3%20and%20%E2%82%AC%20rates"),
+        ("a\"b\\c\r\nd.txt", "attachment; filename=\"abcd.txt\""),
+        ("한\"\r\n글\\.txt", "attachment; filename=\"__.txt\"; filename*=UTF-8''%ED%95%9C%EA%B8%80.txt"),
+        // Every ASCII sign: RFC 8187's attr-char (3.2.1) stays, and `'()*,/:;<=>?@[]{}%` are escaped.
+        (
+            "é!#$&+-.^_`|~%'()*,/:;<=>?@[]{}",
+            "attachment; filename=\"_!#$&+-.^_`|~%'()*,/:;<=>?@[]{}\"; filename*=UTF-8''%C3%A9!#$&+-.^_`|~%25%27%28%29%2A%2C%2F%3A%3B%3C%3D%3E%3F%40%5B%5D%7B%7D",
+        ),
+    ] {
+        let response = Response::text("").attachment(name);
+        assert_eq!(response.header("Content-Disposition"), Some(expected), "{:?}", name);
+    }
+}
+
+#[test]
 fn http_dates() {
     assert_eq!(http_date(784111777), "Sun, 06 Nov 1994 08:49:37 GMT");
     assert_eq!(http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
