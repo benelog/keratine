@@ -328,7 +328,9 @@ fn interest_of(state: &State) -> Interest {
 }
 
 /// Closes the connection, after close_notify if the socket takes it at once. While a worker writes outside the lock,
-/// the layer's last bytes could land in the middle of its own, so the socket is only shut.
+/// the layer's last bytes could land in the middle of its own, so the socket is only shut. The state stays in memory
+/// until the last worker lets go of the connection, so the protocol gives back the room of its unfinished bodies here,
+/// and what a slow client left of its responses; a body in a handler's hands keeps its room until `answer` (#144).
 fn close(state: &mut State) {
     state.tracked = None;
     if !state.is_closed {
@@ -339,7 +341,16 @@ fn close(state: &mut State) {
         }
         state.is_closed = true;
         state.unsent = Pieces::default();
+        state.proto.abandon();
         state.waiter.clear();
+    }
+}
+
+/// Lets go of requests that came whole and that no worker will take, since the connection closed before they were
+/// queued: they give back the room of their bodies.
+fn drop_requests(state: &mut State, events: &[Event], now: Instant) {
+    for event in events {
+        state.proto.refuse(event.stream(), now);
     }
 }
 
@@ -378,13 +389,12 @@ fn add_unsent(state: &mut State, bytes: Vec<u8>, now: Instant) {
 
 /// The secure layer refused what came. Its alert goes behind the bytes that wait, which were sealed before it, and
 /// those that a worker writes outside the lock, which sends it after them; the connection then lingers as one does
-/// after its GOAWAY, so that a reset doesn't take the alert back. Nothing else can be sealed, so the responses that
-/// wait for the client's windows are let go, and no stream is answered any more.
+/// after its GOAWAY, so that a reset doesn't take the alert back. Nothing else can be sealed, so no stream is answered
+/// any more, and the protocol lets go of the responses that wait for the client's windows, the bodies still arriving
+/// and the requests that have come whole but aren't queued yet, with their room (#144).
 fn fail_layer(state: &mut State, now: Instant) {
     state.has_layer_failed = true;
-    for response in state.proto.waiting() {
-        state.proto.cancel(response.stream, now);
-    }
+    state.proto.abandon();
     let alert = state.link.closing_bytes();
     add_unsent(state, alert, now);
 }
@@ -501,9 +511,6 @@ pub(crate) fn cut_longest(shared: &Shared, conn: &H2Conn, now: Instant) {
         }
         None => {
             // The parked connection stays in memory until a worker sees that its socket is shut; its responses don't.
-            for response in state.proto.waiting() {
-                state.proto.cancel(response.stream, now);
-            }
             close(&mut state);
         }
     }
@@ -680,11 +687,8 @@ pub(crate) fn ready(shared: &Shared, conn: Arc<H2Conn>) {
             }
         }
         if !state.is_closed {
+            // None if the layer failed: requests that came whole before that can't be answered, so none is begun.
             events = state.proto.take_events();
-            // Requests that came whole before the layer failed can't be answered, so none is begun.
-            if state.has_layer_failed {
-                events.clear();
-            }
             // A connection that was accepted, or read for the first time, after the server began to stop.
             if shared.stopping.load(Ordering::SeqCst) {
                 state.proto.go_away(ErrorCode::NO_ERROR);
@@ -692,6 +696,7 @@ pub(crate) fn ready(shared: &Shared, conn: Arc<H2Conn>) {
             settle(&mut state, now);
         }
         if state.is_closed {
+            drop_requests(&mut state, &events, now);
             conn.is_closed.store(true, Ordering::SeqCst);
             return;
         }
@@ -723,14 +728,17 @@ fn take_or_refuse(shared: &Shared, conn: &Arc<H2Conn>, events: Vec<Event>) {
 /// A connection that the HTTP/1.1 path found to start with the preface: it is parked, and its first requests queued,
 /// and this worker answers the one whose turn it is.
 pub(crate) fn begin(shared: &Shared, conn: Arc<H2Conn>, events: Vec<Event>) {
+    let now = Instant::now();
     if conn.is_closed() {
+        drop_requests(&mut conn.state.lock().unwrap(), &events, now);
         return;
     }
     if shared.stopping.load(Ordering::SeqCst) {
         let mut state = conn.state.lock().unwrap();
         state.proto.go_away(ErrorCode::NO_ERROR);
-        settle(&mut state, Instant::now());
+        settle(&mut state, now);
         if state.is_closed {
+            drop_requests(&mut state, &events, now);
             conn.is_closed.store(true, Ordering::SeqCst);
             return;
         }
@@ -791,6 +799,8 @@ fn answer(shared: &Shared, job: Job) {
     let now = Instant::now();
     let mut state = conn.state.lock().unwrap();
     if state.is_closed || state.has_layer_failed {
+        // Nothing goes to the client; the request's body has gone from memory, so its room goes back.
+        let _ = state.proto.respond(id, status, &fields, body, now);
         return;
     }
     // A writer whose bytes all went lets go without a word, so what it wrote is forgotten here.
@@ -1028,16 +1038,7 @@ pub(crate) fn finish(conns: &[Arc<H2Conn>]) {
             continue;
         }
         let mut state = conn.state.lock().unwrap();
-        for event in &waiting {
-            let id = match event {
-                Event::Request { stream, .. }
-                | Event::TooLarge { stream, .. }
-                | Event::TimedOut { stream, .. }
-                | Event::Busy { stream, .. }
-                | Event::Refused { stream, .. } => *stream,
-            };
-            state.proto.refuse(id, now);
-        }
+        drop_requests(&mut state, &waiting, now);
         flush(&mut state, now);
     }
     for conn in conns {

@@ -28,7 +28,11 @@ const GET_LARGE: &[u8] = b"\0\0\x15\x01\x05\0\0\0\x01\x82\x87\x04\x06/large\x41\
 
 /// A record under the client's keys with one bit of its tag turned, which doesn't open.
 fn broken(keys: &mut Keys) -> Vec<u8> {
-    let mut record = keys.seal(APPLICATION_DATA, REQUEST);
+    broken_with(keys, REQUEST)
+}
+
+fn broken_with(keys: &mut Keys, content: &[u8]) -> Vec<u8> {
+    let mut record = keys.seal(APPLICATION_DATA, content);
     if let Some(last) = record.last_mut() {
         *last ^= 1;
     }
@@ -103,6 +107,54 @@ fn a_record_that_does_not_open_gets_the_alert_over_http1() {
 #[test]
 fn a_record_that_does_not_open_gets_the_alert_over_http2() {
     a_broken_record_gets_the_alert(true);
+}
+
+/// HEADERS for `POST /echo` on stream `id` with `content-length: 60`, without END_STREAM, in HPACK's static table and
+/// literals that aren't indexed.
+fn post_60(id: u8) -> Vec<u8> {
+    let mut frame = vec![0, 0, 0x19, 1, 4, 0, 0, 0, id];
+    frame.extend_from_slice(b"\x83\x87\x04\x05/echo\x01\x09localhost\x0f\x0d\x0260");
+    frame
+}
+
+#[test]
+fn a_connection_that_tls_ended_gives_its_bodies_room_back_before_it_lingers() {
+    let config = ServerConfig { workers: 2, max_buffered_bytes: 100, max_body_bytes: 100, ..ServerConfig::default() };
+    // A body with none of it come yet, and one that came whole and that no worker has begun when the record behind it
+    // doesn't open: that record is longer than the server's one read, so the request comes out of the first read and the
+    // failure out of the second, in the same turn.
+    for is_whole in [false, true] {
+        let server = server(config.clone());
+        let ask = |length: usize| {
+            let mut stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            write!(stream, "POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", length).unwrap();
+            stream.write_all(&vec![b'b'; length]).unwrap();
+            let mut answer = Vec::new();
+            let _ = stream.read_to_end(&mut answer);
+            String::from_utf8_lossy(answer.get(9..12).unwrap_or_default()).to_string()
+        };
+        let (mut stream, mut sealing, mut opening) = connect(tls_port(&server), true);
+        let mut opened = [OPENING, &post_60(1)].concat();
+        if is_whole {
+            opened.extend_from_slice(&[0, 0, 60, 0, 1, 0, 0, 0, 1]);
+            opened.extend_from_slice(&[b'a'; 60]);
+        }
+        let mut wire = sealing.seal(APPLICATION_DATA, &opened);
+        if !is_whole {
+            stream.write_all(&wire).unwrap();
+            wire.clear();
+            let mut byte = [0u8; 1];
+            assert_eq!(stream.peek(&mut byte).unwrap(), 1);
+            assert_eq!(ask(60), "503");
+        }
+        wire.extend_from_slice(&broken_with(&mut sealing, &[b'x'; 16384]));
+        stream.write_all(&wire).unwrap();
+        read_to_alert(&mut stream, &mut opening);
+        // The client keeps its socket, so the server lingers for a second.
+        assert_eq!(ask(60), "200", "whole: {}", is_whole);
+        server.stop();
+    }
 }
 
 #[test]

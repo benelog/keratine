@@ -103,6 +103,19 @@ pub enum Event {
     Refused { stream: u32, head: RequestHead, status: u16 },
 }
 
+impl Event {
+    /// The stream that it came on, which `respond` or `refuse` answers.
+    pub fn stream(&self) -> u32 {
+        match self {
+            Event::Request { stream, .. }
+            | Event::TooLarge { stream, .. }
+            | Event::TimedOut { stream, .. }
+            | Event::Busy { stream, .. }
+            | Event::Refused { stream, .. } => *stream,
+        }
+    }
+}
+
 /// What a program asks of a request's head beyond what HTTP/2 does (`set_head_check`), such as a `host` or a method
 /// that it knows.
 ///
@@ -118,7 +131,9 @@ pub trait HeadCheck: Send + Sync {
 ///
 /// A stream takes room for its body when its head comes, as much as its `content-length` says, or as its DATA comes
 /// if it has none; it gives the room back once its response has been handed in, or once it is refused or reset, so a
-/// body counts from its head until it has been answered, its time in the caller's hands included.
+/// body counts from its head until it has been answered, its time in the caller's hands included. When the connection
+/// fails or is abandoned, the bodies still arriving give theirs back at once, and one in the caller's hands once it is
+/// answered, though the answer goes nowhere.
 pub trait Room: Send + Sync {
     /// Takes `bytes` more, if there is room for them; if there isn't, nothing changes.
     fn take(&self, bytes: usize) -> bool;
@@ -395,7 +410,8 @@ impl ServerConnection {
         std::mem::take(&mut self.events)
     }
 
-    /// Why the connection failed, if it did: the client broke the protocol, and the server sent GOAWAY.
+    /// Why the connection failed, if it did: the client broke the protocol, and the server sent GOAWAY; or `Closed`, if
+    /// the caller abandoned it.
     pub fn failure(&self) -> Option<&H2Error> {
         self.failure.as_ref()
     }
@@ -500,10 +516,14 @@ impl ServerConnection {
 
     /// Answers a stream that `take_events` gave out: HEADERS with `:status` and `fields`, which are lower case and
     /// allowed in HTTP/2, then `body` as DATA as the client's windows allow; an empty body ends the stream with the
-    /// HEADERS. A stream that the client reset meanwhile is forgotten, and gives no error.
+    /// HEADERS. A stream that the client reset meanwhile is forgotten, and gives no error. On a connection that failed
+    /// or was abandoned nothing is sent, but the call still says that the request's body is no longer in memory, and
+    /// gives its `Room` back.
     pub fn respond(&mut self, id: u32, status: u16, fields: &[Field], body: Vec<u8>, now: Instant) -> Result<(), H2Error> {
         if let Some(failure) = &self.failure {
-            return Err(failure.clone());
+            let failure = failure.clone();
+            self.let_go(id);
+            return Err(failure);
         }
         let Some(at) = self.streams.iter().position(|stream| stream.id == id && stream.in_hand) else {
             return Err(H2Error::UnknownStream);
@@ -568,8 +588,13 @@ impl ServerConnection {
     }
 
     /// Resets a stream in hand with `REFUSED_STREAM`, which tells the client that the server didn't act on it, as a
-    /// server that stops does for requests it hasn't begun.
+    /// server that stops does for requests it hasn't begun. On a connection that failed or was abandoned it only lets
+    /// go of the stream, as `respond` does.
     pub fn refuse(&mut self, id: u32, now: Instant) {
+        if self.failure.is_some() {
+            self.let_go(id);
+            return;
+        }
         if let Some(at) = self.streams.iter().position(|stream| stream.id == id && stream.in_hand) {
             self.streams[at].in_hand = false;
             self.streams[at].room = 0;
@@ -577,6 +602,21 @@ impl ServerConnection {
             self.tidy(now);
         }
         self.settle_room();
+    }
+
+    /// Ends the connection with nothing more said, for a caller whose connection is over for a reason that isn't
+    /// HTTP/2's, such as its TLS layer's or a socket that broke: the bodies still arriving, the responses that wait and
+    /// the requests that `take_events` hasn't given out are let go, with their `Room`. A request in the caller's hands
+    /// keeps its room until `respond` or `refuse` says that it is done.
+    pub fn abandon(&mut self) {
+        if self.failure.is_none() {
+            self.failure = Some(H2Error::Closed);
+        }
+        for event in std::mem::take(&mut self.events) {
+            let id = event.stream();
+            self.streams.retain(|stream| stream.id != id);
+        }
+        self.let_streams_go();
     }
 
     /// Enforces the timeouts at `now`: a field block that hasn't come whole in `head_timeout` ends the connection; a
@@ -626,14 +666,33 @@ impl ServerConnection {
 
     // ---- Errors and limits
 
-    /// Ends the connection for a connection error: GOAWAY with `code`, naming the highest stream opened.
+    /// Ends the connection for a connection error: GOAWAY with `code`, naming the highest stream opened. Nothing more is
+    /// read or answered, so what no one has in hand is let go.
     fn fail(&mut self, code: ErrorCode, reason: &'static str) -> H2Error {
         let error = H2Error::Connection(code, reason);
         if self.failure.is_none() {
             write::goaway(&mut self.output, self.highest, code.0, reason.as_bytes());
             self.failure = Some(error.clone());
+            self.let_streams_go();
         }
         error
+    }
+
+    /// Once the connection has failed: lets go of every stream that isn't in the caller's hands, with its body, its
+    /// response and its room, and of a field block that hasn't come whole.
+    fn let_streams_go(&mut self) {
+        self.streams.retain(|stream| stream.in_hand);
+        self.may_wait = false;
+        // A body in hand was given out with its request, so none is left here.
+        self.buffered = 0;
+        self.block = None;
+        self.settle_room();
+    }
+
+    /// Once the connection has failed: the caller is done with the request of stream `id`, if it has it in hand.
+    fn let_go(&mut self, id: u32) {
+        self.streams.retain(|stream| stream.id != id);
+        self.settle_room();
     }
 
     /// Counts a frame that carries nothing of a request, since the last that did or the last DATA sent with bytes.

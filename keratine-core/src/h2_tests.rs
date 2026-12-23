@@ -1075,6 +1075,74 @@ fn a_stream_s_body_past_the_byte_limit_gets_503() {
     server.stop();
 }
 
+/// Opens stream `id` with a body of `length` bytes to come.
+fn post_head(client: &mut H2Client, id: u32, path: &str, length: usize) {
+    let length = length.to_string();
+    client.headers(id, &[(":method", "POST"), (":scheme", "http"), (":authority", "localhost"), (":path", path), ("content-length", &length)], false);
+}
+
+#[test]
+fn a_connection_that_failed_gives_the_room_of_an_unfinished_body_back_before_it_lingers() {
+    let server = h2_app(ServerConfig { max_buffered_bytes: 100, max_body_bytes: 100, ..quick() });
+    let shared = server.shared();
+    let mut failed = H2Client::connect(server.port(), &[]);
+    post_head(&mut failed, 1, "/echo", 80);
+    failed.data(1, &[b'a'; 40], false);
+    crate::tests::wait_until(|| shared.budget.held() == 80);
+    // DATA on stream 0: the GOAWAY and the server's end come, and the client keeps its socket, so the server lingers.
+    failed.data(0, b"x", false);
+    assert_eq!(failed.goaway(), Some(ErrorCode::PROTOCOL_ERROR.0));
+    assert_eq!((shared.budget.held(), shared.connections()), (0, 1));
+    // So another connection's body of 90 finds the room.
+    let (status, body) = post(server.port(), "/echo", &[b'b'; 90]);
+    assert_eq!((status.as_str(), body.len()), ("200", 90));
+    server.stop();
+}
+
+/// A server whose `/held` waits, with the request's body in its hands, until the count that it gives with it is raised.
+fn holding_app() -> (Server, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let (is_open, running) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (gate, count) = (is_open.clone(), running.clone());
+    let mut app = App::new();
+    app.post("/held", move |req: &Request| {
+        count.fetch_add(1, Ordering::SeqCst);
+        let started = Instant::now();
+        while gate.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(2));
+        }
+        Ok(Response::text(req.body().len().to_string()))
+    });
+    app.config(ServerConfig { http2: true, max_buffered_bytes: 100, max_body_bytes: 100, ..quick() });
+    (app.start_at("127.0.0.1:0").unwrap(), is_open, running)
+}
+
+#[test]
+fn a_body_in_a_handler_s_hands_keeps_its_room_until_it_is_done_when_its_connection_fails_or_closes() {
+    for is_closed in [false, true] {
+        let (server, is_open, running) = holding_app();
+        let shared = server.shared();
+        let mut client = H2Client::connect(server.port(), &[]);
+        post_head(&mut client, 1, "/held", 30);
+        client.data(1, &[b'a'; 30], true);
+        post_head(&mut client, 3, "/held", 60);
+        crate::tests::wait_until(|| running.load(Ordering::SeqCst) == 1 && shared.budget.held() == 90);
+        if is_closed {
+            client.stream.shutdown(std::net::Shutdown::Both).unwrap();
+            crate::tests::wait_until(|| shared.connections() == 0);
+        } else {
+            client.data(0, b"x", false);
+            assert_eq!(client.goaway(), Some(ErrorCode::PROTOCOL_ERROR.0));
+        }
+        // The half that never came whole has gone, and the handler's body hasn't.
+        assert_eq!(shared.budget.held(), 30, "closed: {}", is_closed);
+        is_open.store(1, Ordering::SeqCst);
+        crate::tests::wait_until(|| shared.budget.held() == 0);
+        // By the answer, and not since the connection went.
+        assert_eq!(shared.connections(), if is_closed { 0 } else { 1 });
+        server.stop();
+    }
+}
+
 #[test]
 fn an_answer_left_unsent_while_its_connection_is_parked_goes_without_the_sweep() {
     // #94: a worker that leaves bytes for the socket while another worker parks the connection, after its look at what

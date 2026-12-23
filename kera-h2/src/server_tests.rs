@@ -963,6 +963,95 @@ fn bodies_take_room_from_their_head_until_they_are_answered() {
     assert_eq!(held(&room), 0);
 }
 
+#[test]
+fn a_connection_that_fails_keeps_room_only_for_the_bodies_in_hand() {
+    let room = std::sync::Arc::new(FixedRoom { held: std::sync::Mutex::new(0), limit: 100 });
+    let fail = data(0, b"DATA on stream 0", false);
+
+    // A body half received can never become a request.
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    server.set_room(room.clone());
+    server.receive(&client.post(1, 60), now).unwrap();
+    server.receive(&data(1, &[1u8; 30], false), now).unwrap();
+    assert_eq!((server.room_taken(), held(&room)), (60, 60));
+    assert_eq!(connection_error(&mut server, &fail, now), ErrorCode::PROTOCOL_ERROR);
+    assert_eq!((server.room_taken(), held(&room), server.open_streams()), (0, 0, 0));
+    drop(server);
+    assert_eq!(held(&room), 0);
+
+    // One in the caller's hands is in memory until it is answered, though the answer goes nowhere.
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    server.set_room(room.clone());
+    let mut bytes = client.post(1, 20);
+    bytes.extend_from_slice(&data(1, &[1u8; 20], true));
+    bytes.extend_from_slice(&client.post(3, 60));
+    server.receive(&bytes, now).unwrap();
+    assert_eq!(requests(&mut server).len(), 1);
+    assert_eq!((server.room_taken(), held(&room)), (80, 80));
+    connection_error(&mut server, &fail, now);
+    assert_eq!((server.room_taken(), held(&room), server.in_hand()), (20, 20, 1));
+    // The stream whose body was let go is in no one's hands.
+    assert!(server.respond(3, 200, &[], Vec::new(), now).is_err());
+    assert_eq!(held(&room), 20);
+    // Once, however often it is answered.
+    for _ in 0..2 {
+        assert!(matches!(server.respond(1, 200, &[], b"late".to_vec(), now), Err(H2Error::Connection(..))));
+        assert_eq!((server.room_taken(), held(&room), server.in_hand()), (0, 0, 0));
+    }
+    assert!(!server.has_output());
+
+    // A timeout that ends the connection does the same: a field block that doesn't come whole, behind a body's head.
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    server.set_room(room.clone());
+    server.receive(&client.post(1, 60), now).unwrap();
+    let block = client.block(&[(":method", "GET")]);
+    server.receive(&raw(frame::HEADERS, 0, 3, &block), now).unwrap();
+    assert_eq!(held(&room), 60);
+    server.expire(now + Duration::from_secs(11));
+    assert!(server.failure().is_some());
+    assert_eq!((server.room_taken(), held(&room)), (0, 0));
+}
+
+#[test]
+fn an_abandoned_connection_lets_go_of_what_no_one_has_in_hand() {
+    let room = std::sync::Arc::new(FixedRoom { held: std::sync::Mutex::new(0), limit: 100 });
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    server.set_room(room.clone());
+    let whole = |client: &mut Client, stream: u32| {
+        let mut bytes = client.post(stream, 20);
+        bytes.extend_from_slice(&data(stream, &[1u8; 20], true));
+        bytes
+    };
+    // One request that the caller has taken, one that has come whole and waits for it, a body half received, and a
+    // response that waits for the client's window.
+    server.receive(&client.get(1, "/large"), now).unwrap();
+    server.receive(&whole(&mut client, 3), now).unwrap();
+    assert_eq!(requests(&mut server).len(), 2);
+    server.respond(1, 200, &[], vec![b'x'; 100_000], now).unwrap();
+    assert_eq!(server.waiting().len(), 1);
+    server.receive(&whole(&mut client, 5), now).unwrap();
+    server.receive(&client.post(7, 60), now).unwrap();
+    assert_eq!((server.room_taken(), held(&room)), (100, 100));
+    server.take_output();
+
+    // It is called again when the connection closes.
+    for _ in 0..2 {
+        server.abandon();
+        assert!(server.is_finished() && !server.has_output());
+        assert_eq!((server.room_taken(), held(&room), server.in_hand(), server.open_streams()), (20, 20, 1, 1));
+        assert!(server.take_events().is_empty() && server.waiting().is_empty());
+    }
+    // Nothing that comes or that is asked for after it does anything but let go of the request in hand.
+    assert_eq!(server.receive(&client.post(9, 10), now), Err(H2Error::Closed));
+    server.go_away(ErrorCode::NO_ERROR);
+    server.refuse(3, now);
+    assert_eq!((server.room_taken(), held(&room), server.open_streams()), (0, 0, 0));
+    assert_eq!(server.respond(3, 200, &[], b"late".to_vec(), now), Err(H2Error::Closed));
+    assert!(!server.has_output());
+    drop(server);
+    assert_eq!(held(&room), 0);
+}
+
 /// The HEADERS of a POST that asks with `expect` whether to send its body, of `length` bytes.
 fn asking(client: &mut Client, stream: u32, length: usize, expect: &str, end_stream: bool) -> Vec<u8> {
     let length = length.to_string();
