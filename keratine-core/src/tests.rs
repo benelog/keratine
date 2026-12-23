@@ -1437,7 +1437,7 @@ fn read_more(stream: &mut TcpStream, out: &mut Vec<u8>, bytes: usize) {
 
 /// Holds what the kernel receives ahead of the client to 128 KiB, which it would otherwise raise as the client reads,
 /// up to the 32 MiB that `net.ipv4.tcp_rmem` may allow.
-fn hold_receive_buffer(stream: &TcpStream) {
+pub(crate) fn hold_receive_buffer(stream: &TcpStream) {
     const SOL_SOCKET: u32 = 1;
     const SO_RCVBUF: u32 = 8;
     let bytes = 65536u32.to_le_bytes();
@@ -1451,6 +1451,7 @@ fn responses_that_slow_clients_leave_are_held_to_the_limit_and_a_steady_download
     let server = large_app(ServerConfig { workers: 2, max_unsent_bytes: limit, ..ServerConfig::default() });
     let port = server.port();
     let shared = server.shared();
+    shared.window.is_say_cut_off.store(true, std::sync::atomic::Ordering::SeqCst);
     let ahead = "GET /hello/next HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
     // One reads half of its response once it waits, and 512 KiB more as each of the others comes. The sockets hold a
     // few MiB, so it still waits in the server when the last has come, however long they took (#143).
@@ -1487,6 +1488,8 @@ fn responses_that_slow_clients_leave_are_held_to_the_limit_and_a_steady_download
     assert_eq!((whole, short), (3, 5));
     wait_until(|| shared.unsent.held() == 0);
     server.stop();
+    // Each connection that was cut counts once (#147).
+    assert_eq!(shared.unsent.take_cut(), 5);
 }
 
 #[test]
@@ -1525,7 +1528,21 @@ fn the_response_that_would_wait_longest_is_the_one_cut() {
     // 40 MB, of which the largest doesn't count: one goes, the slowest, and the rest are within the limit.
     assert_eq!(unsent.past_limit(now).map(|(id, _)| id), Some(waiters[1].id()));
     assert!(unsent.past_limit(now).is_none());
-    assert_eq!((unsent.held(), unsent.take_cut(), unsent.take_cut()), (30 * MB, 1, 0));
+    // The choice counts as no cut until one is made (#147).
+    assert_eq!((unsent.held(), unsent.take_cut()), (30 * MB, 0));
+    unsent.count_cut();
+    assert_eq!((unsent.take_cut(), unsent.take_cut()), (1, 0));
+    // The one chosen is out of the sum, whatever it notes, until its cut has been made, even if a worker has all of it in
+    // hand in between; what is left is counted then (#148).
+    waiters[1].note(Wait { held: 10 * MB, largest: 10 * MB, pace: paces[1], place: Place::Http2 });
+    waiters[1].clear();
+    waiters[1].note(Wait { held: 10 * MB, largest: 10 * MB, pace: paces[1], place: Place::Http2 });
+    assert!(unsent.held() == 30 * MB && unsent.past_limit(now).is_none(), "{} held", unsent.held());
+    waiters[1].end();
+    waiters[1].note(Wait { held: 4 * MB, largest: 4 * MB, pace: paces[1], place: Place::Http2 });
+    assert_eq!(unsent.held(), 34 * MB);
+    waiters[1].clear();
+    assert_eq!(unsent.held(), 30 * MB);
     // Noted again, it takes the place of what it said before; dropped, it gives it back.
     waiters[0].note(Wait { held: 5 * MB, largest: 5 * MB, pace: paces[0], place: Place::Http2 });
     assert_eq!(unsent.held(), 25 * MB);

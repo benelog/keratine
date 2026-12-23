@@ -1177,11 +1177,11 @@ fn an_answer_left_unsent_while_its_connection_is_parked_goes_without_the_sweep()
     }
     assert_eq!(running.load(Ordering::SeqCst), 1);
     // The connection's next read, a PING's, parks it again, and that parking is held in the window.
-    shared.window.hold_next();
+    shared.window.parking.hold_next();
     let mut out = Vec::new();
     write::ping(&mut out, false, &[0; 8]);
     client.send(&out);
-    assert!(shared.window.wait_held(), "no parking came to the window");
+    assert!(shared.window.parking.wait_held(), "no parking came to the window");
     // Meanwhile the handler answers, and its worker writes until the socket, which the client doesn't read yet, takes
     // no more, and leaves the rest in the connection.
     is_open.store(1, Ordering::SeqCst);
@@ -1192,7 +1192,7 @@ fn an_answer_left_unsent_while_its_connection_is_parked_goes_without_the_sweep()
         thread::sleep(Duration::from_millis(1));
     }
     assert!(conns[0].has_unsent(), "the socket took the whole answer, so the window lost nothing");
-    shared.window.release();
+    shared.window.parking.release();
     // The client reads, and sends nothing that would wake the connection: the rest comes only if it was armed for
     // writing.
     client.stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -1291,6 +1291,7 @@ fn a_response_larger_than_the_limit_goes_alone_from_the_socket() {
 fn a_connection_whose_client_leaves_its_bytes_in_the_socket_is_cut_past_the_limit() {
     let server = big_app(64 << 20);
     let shared = server.shared();
+    shared.window.is_say_cut_off.store(true, Ordering::SeqCst);
     // One response, half the limit, whose client has read half of it since it began to wait, and so has shown that it
     // reads. Until it waits, what goes says nothing of the client (#143).
     let mut lone = wide_client(server.port());
@@ -1330,5 +1331,149 @@ fn a_connection_whose_client_leaves_its_bytes_in_the_socket_is_cut_past_the_limi
     assert!(!conns[0].is_closed(), "the one whose client reads was cut");
     let (rest, ended) = lone.body(1, usize::MAX);
     assert_eq!((begun + rest, ended), (32 << 20, true));
+    server.stop();
+    // Each connection that was closed counts once, however many responses it had (#147).
+    assert_eq!(shared.unsent.take_cut(), 2);
+}
+
+/// Sends a PING and reads frames until its acknowledgement, so that what was sent before it has been read, and gives
+/// the streams that were reset meanwhile.
+fn ping(client: &mut H2Client) -> Vec<u32> {
+    let mut out = Vec::new();
+    write::ping(&mut out, false, &[0; 8]);
+    client.send(&out);
+    let mut reset = Vec::new();
+    loop {
+        let (header, _) = client.frame().expect("the server closed before it answered the PING");
+        match header.kind {
+            frame::PING if header.flags & frame::ACK != 0 => return reset,
+            frame::RST_STREAM => reset.push(header.stream),
+            _ => {}
+        }
+    }
+}
+
+/// A connection with windows of 1,000 bytes and six responses of 1 MiB that wait for them, one more than fits under a
+/// limit of 4 MiB beside the largest, and the worker that is to cut one held between its choice and the cut.
+fn one_too_many(server: &Server) -> H2Client {
+    let shared = server.shared();
+    // The poller would note the connection again, and take the count.
+    shared.window.is_sweep_off.store(true, Ordering::SeqCst);
+    shared.window.is_say_cut_off.store(true, Ordering::SeqCst);
+    let mut client = H2Client::connect(server.port(), &[(kera_h2::SETTINGS_INITIAL_WINDOW_SIZE, 1000)]);
+    for id in [1, 3, 5, 7, 9] {
+        client.get(id, "/big");
+    }
+    crate::tests::wait_until(|| shared.unsent.held() == 5 << 20);
+    shared.window.cut.hold_next();
+    client.get(11, "/big");
+    assert!(shared.window.cut.wait_held(), "no cut came to the window");
+    client
+}
+
+#[test]
+fn a_connection_that_is_being_cut_is_not_cut_again_for_the_same_bytes() {
+    let server = big_app(4 << 20);
+    let shared = server.shared();
+    let mut client = one_too_many(&server);
+    // Meanwhile the other of the two workers reads from the connection and parks it, which notes what it holds, and
+    // then answers another connection twice, and looks for room after each: after the first before it takes the second.
+    assert!(ping(&mut client).is_empty());
+    let mut other = H2Client::connect(server.port(), &[]);
+    for id in [1, 3] {
+        other.get(id, "/none");
+        assert_eq!(other.answers(&[id]).0[0].status, "404");
+    }
+    assert_eq!(shared.unsent.held(), 0, "it is counted while it is being cut");
+    shared.window.cut.release();
+    // One was enough, and what is left is counted again.
+    crate::tests::wait_until(|| shared.unsent.held() == 5 << 20);
+    let ids = [1, 3, 5, 7, 9, 11];
+    let mut out = Vec::new();
+    write::window_update(&mut out, 0, 64 << 20);
+    for id in ids {
+        write::window_update(&mut out, id, 2 << 20);
+    }
+    client.send(&out);
+    let (answers, _) = client.answers(&ids);
+    let ended = answers.iter().filter(|answer| answer.ended).count();
+    let reset = answers.iter().filter(|answer| answer.reset == Some(ErrorCode::CANCEL.0)).count();
+    assert_eq!((ended, reset), (5, 1));
+    crate::tests::wait_until(|| shared.unsent.held() == 0);
+    server.stop();
+    // A stream that was reset counts once (#147).
+    assert_eq!(shared.unsent.take_cut(), 1);
+}
+
+#[test]
+fn a_cut_that_finds_nothing_to_cut_is_not_counted() {
+    let server = big_app(4 << 20);
+    let shared = server.shared();
+    let mut client = one_too_many(&server);
+    // Its client gives up every response before the cut is made.
+    let mut out = Vec::new();
+    for id in [1, 3, 5, 7, 9, 11] {
+        write::rst_stream(&mut out, id, ErrorCode::CANCEL.0);
+    }
+    client.send(&out);
+    assert!(ping(&mut client).is_empty());
+    shared.window.cut.release();
+    // The connection goes on, and is counted as before once something waits again.
+    client.get(13, "/big");
+    crate::tests::wait_until(|| shared.unsent.held() == 1 << 20);
+    // `stop` waits for the worker that was to cut.
+    drop(client);
+    server.stop();
+    assert_eq!((shared.unsent.held(), shared.unsent.take_cut()), (0, 0));
+}
+
+#[test]
+fn the_rate_of_a_slow_connection_lasts_over_its_further_answers_until_all_has_gone() {
+    let is_open = Arc::new(AtomicUsize::new(0));
+    let gate = is_open.clone();
+    let mut app = App::new();
+    app.get("/huge", |_: &Request| Ok(Response::bytes("application/octet-stream", vec![b'x'; 32 << 20])));
+    app.get("/later", move |_: &Request| {
+        let started = Instant::now();
+        while gate.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(Response::bytes("application/octet-stream", vec![b'x'; 1 << 20]))
+    });
+    app.config(ServerConfig { http2: true, max_unsent_bytes: usize::MAX, ..quick() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let shared = server.shared();
+    let mut client = wide_client(server.port());
+    crate::tests::hold_receive_buffer(&client.stream);
+    // Asked for first, since the server reads no more of a connection that this much waits for, and answered later.
+    client.get(1, "/later");
+    client.get(3, "/huge");
+    crate::tests::wait_until(|| shared.unsent.held() >= 16 << 20);
+    let id = shared.h2_conns()[0].waiter();
+    let noted = || shared.unsent.pace(id);
+    let first = noted().unwrap();
+    // Its client takes a part, and another answer joins the rest while it waits (#146).
+    let (begun, _) = client.body(3, 16 << 20);
+    crate::tests::wait_until(|| noted().is_some_and(|pace| pace.moved >= 8 << 20));
+    let before = noted().unwrap();
+    assert!(before.since == first.since);
+    is_open.store(1, Ordering::SeqCst);
+    // What has gone and what is left are together what the first answer was, and then the second with it.
+    let both = before.moved + before.left + (1 << 20);
+    crate::tests::wait_until(|| noted().is_some_and(|pace| pace.since != before.since || pace.moved + pace.left >= both));
+    let after = noted().unwrap();
+    assert!(after.since == before.since, "its wait began anew with the answer");
+    assert!(after.moved >= before.moved, "{} bytes moved, and {} before the answer", after.moved, before.moved);
+    // Once all has gone, the next response that waits starts anew.
+    let (rest, ended) = client.body(3, usize::MAX);
+    assert_eq!((begun + rest, ended), (32 << 20, true));
+    assert_eq!(client.body(1, usize::MAX), (1 << 20, true));
+    crate::tests::wait_until(|| shared.unsent.held() == 0);
+    let gone = Instant::now();
+    client.get(5, "/huge");
+    crate::tests::wait_until(|| shared.unsent.held() >= 16 << 20);
+    let anew = noted().unwrap();
+    assert!(anew.since >= gone && anew.moved < 8 << 20, "{} bytes moved", anew.moved);
+    drop(client);
     server.stop();
 }

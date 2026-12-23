@@ -139,11 +139,16 @@ What a worker makes and hasn't tried to send isn't counted, as before; the worke
 Over HTTP/2 this held only for responses that wait for the client's windows until #143: a connection forgot which of its responses was the largest while a worker had its bytes in hand to write, so a response of 32 MiB whose client had opened its windows wide was cut under a limit of 1 MiB with nothing else waiting.
 In a container of 512 MiB, whose limit is 128 MiB, the clients above left the server at 141 MB of resident memory, and its peak was 254 MB, as eight workers made 10 MiB answers at once, each of which is copied behind its head.
 A quarter was taken for the reason that `max_buffered_bytes` takes one: a fixed number protects nothing in a small container and cuts honest clients on a large machine; the two together leave half of the memory for the rest.
-`start` logs it after the bodies' limit, as `keratine: responses that wait for slow clients held to 134217728 bytes (128 MiB) at once`, and the poller logs a warning, a line a second at most, with how many were cut, since the request log and the observers heard of each of them as answered.
+`start` logs it after the bodies' limit, as `keratine: responses that wait for slow clients held to 134217728 bytes (128 MiB) at once`, and the poller logs a warning, a line a second at most, with how many cuts were made, since the request log and the observers heard of each of them as answered.
+A cut counts where it is made: a stream that was reset, an HTTP/1.1 connection whose socket was shut, or an HTTP/2 connection that was closed, which is one however many responses it had, since its queue of bytes doesn't say, so the line speaks of `3 responses or HTTP/2 connections`.
+Until #147 the choice was what counted, though over HTTP/2 what was chosen may have gone, or be in a worker's hands, by the time that the connection's lock is taken, and then nothing is cut.
 
 **The one that would wait longest, at the rate its client has taken it.**
 The time that the rest of a response will take is what it left divided by what its client took each second since it began to wait, and it is that time, with the size, that the memory is held for.
 What went before it began to wait doesn't count for the rate, since that only filled the socket's buffers.
+The bytes that an HTTP/2 connection has for its socket have one rate together, which lasts until all of them have gone, over every answer that joins them and while a worker has them in hand to write.
+Until #146 it started over at each answer, since the worker that brings one takes all the bytes that wait to write them, so a client that took 1 KiB a second looked like a new one, and one that had read fast lost what it had shown.
+Such answers come from requests that the server had read before, since it reads no more of a connection for which over 256 KiB (`HIGH_WATER`) wait.
 A response that has just begun has shown no rate, so every one starts as if its client had taken 16 KiB a second for five seconds: a new one of 10 MiB comes out at about eleven minutes, before a download that has shown 100 KB/s and after a client that takes 1 KB/s, so a flood of new connections doesn't push out a steady download, nor do clients that trickle outlive an honest new one.
 Below the limit no rate is asked of anyone, so at the defaults a download of any slowness ends whole while the server isn't full of them.
 Past it, a download that has longer to go than a new response is taken to have, since its client is slower than 16 KiB a second or since it is much larger, goes before the new ones of a flood: it would hold its memory longer, and nothing tells its client from one that does so on purpose.
@@ -160,7 +165,10 @@ Past it, a download that has longer to go than a new response is taken to have, 
 **How it fits.**
 `keratine-core/src/unsent.rs` has a table of the connections whose responses wait, each with what it holds, its largest response, and the rate of the one that would wait longest; an HTTP/1.1 connection writes its line as it is parked, and an HTTP/2 one wherever it arms its event again, under the lock that it holds.
 The table's lock is the last one taken, and the cut is made with none held.
-So a worker may have an HTTP/1.1 connection in hand as it is cut, and park it again before it sees that its socket is shut; such a connection isn't counted again, since until #143 it was, and another was cut in its place.
+So another worker may note a connection between the choice and the cut: one that has an HTTP/1.1 connection in hand parks it again before it sees that its socket is shut, and one that has an HTTP/2 connection's lock arms its event again, as the poller does ten times a second.
+A connection that was chosen therefore keeps its line in the table, marked as being cut, and what it holds stays out of the sum and out of the choice, whatever is noted of it meanwhile; counted again, it had another response cut for the same bytes, over HTTP/1.1 until #143 and over HTTP/2 until #148.
+Over HTTP/1.1 the mark goes with the connection, and over HTTP/2 `cut_longest` takes it away under the connection's lock, whether it finds something to cut or not, and what is left of the connection is counted from then on.
+Meanwhile the sum is short of what the cut will leave, so another worker may see room that isn't there, but the one that cuts looks again once it has.
 The sum is an atomic, read once for an HTTP/2 answer and for an HTTP/1.1 response that waits, so only past the limit does anyone look through the table.
 `ServerConnection` remembers whether any response has waited since it last found none, so an answer that goes at once doesn't have its connection's streams looked through either.
 The count costs nothing that could be measured, and the whole change about 1% of the requests per second over HTTP/2 for `/health`, and nothing over HTTP/1.1 (`notes/load.md`).
@@ -173,8 +181,12 @@ It waits after each client until that one is counted, or one has been cut for it
 `a_response_larger_than_the_limit_goes_alone_and_beside_small_ones` sends 32 MiB under a limit of 1 MiB, and `a_response_larger_than_the_limit_goes_alone_from_the_socket` does over HTTP/2 with wide windows.
 `streams_that_wait_for_windows_are_held_to_the_limit_and_the_rest_go_on` has fifteen of a connection's twenty streams reset and the rest read to their end, beside another connection's download, and `a_connection_whose_client_leaves_its_bytes_in_the_socket_is_cut_past_the_limit` closes two connections with wide windows that ask for four responses of 32 MiB each and read nothing, and leaves a third its response, half of which that client had read since it began to wait.
 `the_response_that_would_wait_longest_is_the_one_cut` checks the choice and the count alone, and `a_connection_cut_while_a_worker_has_it_in_hand_is_not_counted_again` the count after a cut.
+`a_connection_that_is_being_cut_is_not_cut_again_for_the_same_bytes` holds a worker between its choice of an HTTP/2 connection and the cut, while the other worker notes the connection and looks for room, and sees one stream reset of six; `a_cut_that_finds_nothing_to_cut_is_not_counted` has the client give up its streams in that gap.
+`the_rate_of_a_slow_connection_lasts_over_its_further_answers_until_all_has_gone` has an answer join 32 MiB that a client has read half of, and reads the rate that is noted before and after, and again once all has gone.
+Each of these three failed with the code before #146, #147 and #148, and the test that closes two connections counted three cuts.
 With the limit never enforced, or with the response that would wait shortest cut in place of the longest, each of these failed but the two that send one response larger than the limit, which passed.
 With the largest forgotten while a worker writes, `a_response_larger_than_the_limit_goes_alone_from_the_socket` failed, and with a connection counted again after its cut, `a_connection_cut_while_a_worker_has_it_in_hand_is_not_counted_again`.
+With 16 busy loops on 8 cores and four tests at a time, these tests, 11 with the one for #94, passed in all of 268 runs.
 
 **What the first and the fourth of these tests got wrong (#143).**
 With 24 busy loops on 8 cores and four copies of a test at a time, the first failed in 56 runs of 60 and the fourth in 17 of 60, and as they are now neither did in 60.

@@ -58,15 +58,31 @@ pub(crate) struct Wait {
     pub(crate) place: Place,
 }
 
+/// A connection's line in the table.
+struct Line {
+    wait: Wait,
+    /// It was chosen to be cut, and what it holds is out of the sum until the cut is made, whatever its workers note
+    /// meanwhile: counted again, it would have another response cut for the same bytes (#143, #148). Over HTTP/2 it ends
+    /// with `Waiter::end`, and over HTTP/1.1 with the connection.
+    is_being_cut: bool,
+}
+
+impl Line {
+    /// What the sum has of it.
+    fn counted(&self) -> usize {
+        if self.is_being_cut { 0 } else { self.wait.held }
+    }
+}
+
 /// The connections whose responses wait, and what they hold.
 pub(crate) struct Unsent {
     limit: usize,
-    /// The sum of what `waits` holds, written with its lock held and read without it, so that an answer under the limit
-    /// costs one look at it.
+    /// The sum of what the lines of `waits` count, written with its lock held and read without it, so that an answer
+    /// under the limit costs one look at it.
     held: AtomicUsize,
     /// By the identifiers of their `Waiter`s.
-    waits: Mutex<HashMap<u64, Wait>>,
-    /// The responses cut since the poller last said so in the log.
+    waits: Mutex<HashMap<u64, Line>>,
+    /// The cuts made since the poller last said so in the log.
     cut: AtomicUsize,
     next: AtomicU64,
 }
@@ -80,9 +96,15 @@ impl Unsent {
         self.limit
     }
 
-    /// The bytes that the responses that wait hold now.
+    /// The bytes that the responses that wait hold now, but for those of a connection that is being cut.
     pub(crate) fn held(&self) -> usize {
         self.held.load(Ordering::SeqCst)
+    }
+
+    /// The pace that was noted last for the connection `id`, if any of it waits.
+    #[cfg(test)]
+    pub(crate) fn pace(&self, id: u64) -> Option<Pace> {
+        self.waits.lock().unwrap().get(&id).map(|line| line.wait.pace)
     }
 
     /// Whether they may hold more than the limit, which an answer asks before it reads the clock.
@@ -90,47 +112,56 @@ impl Unsent {
         self.held() > self.limit
     }
 
-    /// Takes out the connection whose response would wait longest, for the caller to cut it, if those that wait hold
-    /// more than the limit without the largest of them, which may be larger than the limit alone. The caller asks again
-    /// until there is none, holding no lock.
+    /// Chooses the connection whose response would wait longest, for the caller to cut it, if those that wait hold more
+    /// than the limit without the largest of them, which may be larger than the limit alone. It isn't counted, nor
+    /// chosen again, until the cut has been made. The caller asks again until there is none, holding no lock.
     pub(crate) fn past_limit(&self, now: Instant) -> Option<(u64, Place)> {
         if self.held() <= self.limit {
             return None;
         }
         let mut waits = self.waits.lock().unwrap();
-        let largest = waits.values().map(|wait| wait.largest).max().unwrap_or(0);
+        let largest = waits.values().filter(|line| !line.is_being_cut).map(|line| line.wait.largest).max().unwrap_or(0);
         if self.held().saturating_sub(largest) <= self.limit {
             return None;
         }
-        let id = waits.iter().max_by_key(|(_, wait)| wait.pace.remaining(now)).map(|(id, _)| *id)?;
-        let wait = waits.remove(&id)?;
-        self.held.fetch_sub(wait.held, Ordering::SeqCst);
-        self.cut.fetch_add(1, Ordering::SeqCst);
-        Some((id, wait.place))
+        let id = waits.iter().filter(|(_, line)| !line.is_being_cut).max_by_key(|(_, line)| line.wait.pace.remaining(now)).map(|(id, _)| *id)?;
+        let line = waits.get_mut(&id)?;
+        self.held.fetch_sub(line.counted(), Ordering::SeqCst);
+        line.is_being_cut = true;
+        Some((id, line.wait.place.clone()))
     }
 
-    /// How many responses were cut since this was last asked; an HTTP/2 connection cut whole counts once.
+    /// Counts a cut that was made, which `past_limit` can't, as what it chose may have gone before the cut (#147).
+    pub(crate) fn count_cut(&self) {
+        self.cut.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How many cuts were made since this was last asked: each a response, or an HTTP/2 connection closed with all of
+    /// its responses.
     pub(crate) fn take_cut(&self) -> usize {
         self.cut.swap(0, Ordering::SeqCst)
     }
 
-    fn note(&self, id: u64, wait: Option<Wait>, was_noted: bool) {
+    fn note(&self, id: u64, wait: Wait) {
         let mut waits = self.waits.lock().unwrap();
-        // An HTTP/1.1 connection that was noted and isn't here was cut while a worker had it in hand: its socket is
-        // shut or about to be, and counted again it would have another cut in its place (#143).
-        if was_noted && wait.as_ref().is_some_and(|wait| matches!(wait.place, Place::Http1(..))) && !waits.contains_key(&id) {
-            return;
+        let is_being_cut = waits.get(&id).is_some_and(|line| line.is_being_cut);
+        let line = Line { wait, is_being_cut };
+        self.held.fetch_add(line.counted(), Ordering::SeqCst);
+        if let Some(old) = waits.insert(id, line) {
+            self.held.fetch_sub(old.counted(), Ordering::SeqCst);
         }
-        if let Some(wait) = &wait {
-            self.held.fetch_add(wait.held, Ordering::SeqCst);
+    }
+
+    /// Takes the connection's line out, unless it is being cut and `is_cut_kept`; says whether the line is still there.
+    fn clear(&self, id: u64, is_cut_kept: bool) -> bool {
+        let mut waits = self.waits.lock().unwrap();
+        if is_cut_kept && waits.get(&id).is_some_and(|line| line.is_being_cut) {
+            return true;
         }
-        let old = match wait {
-            Some(wait) => waits.insert(id, wait),
-            None => waits.remove(&id),
-        };
-        if let Some(old) = old {
-            self.held.fetch_sub(old.held, Ordering::SeqCst);
+        if let Some(old) = waits.remove(&id) {
+            self.held.fetch_sub(old.counted(), Ordering::SeqCst);
         }
+        false
     }
 }
 
@@ -151,21 +182,29 @@ impl Waiter {
     }
 
     pub(crate) fn note(&mut self, wait: Wait) {
-        self.unsent.note(self.id, Some(wait), self.is_noted);
+        self.unsent.note(self.id, wait);
         self.is_noted = true;
     }
 
-    /// Nothing of the connection waits any more.
+    /// Nothing of the connection waits now. One that is being cut stays so, since what a worker has in hand to write may
+    /// come back to wait before the cut is made.
     pub(crate) fn clear(&mut self) {
         if self.is_noted {
-            self.is_noted = false;
-            self.unsent.note(self.id, None, true);
+            self.is_noted = self.unsent.clear(self.id, true);
+        }
+    }
+
+    /// The connection's cut is being made, with the lock held under which it is noted, so what is left of it is counted
+    /// again as it is noted next; or the connection has closed.
+    pub(crate) fn end(&mut self) {
+        if self.is_noted {
+            self.is_noted = self.unsent.clear(self.id, false);
         }
     }
 }
 
 impl Drop for Waiter {
     fn drop(&mut self) {
-        self.clear();
+        self.end();
     }
 }

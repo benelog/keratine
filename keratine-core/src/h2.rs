@@ -109,7 +109,9 @@ struct State {
     waiter: Waiter,
     /// The largest response that it was given since none waited last.
     largest: usize,
-    /// When the bytes in `unsent` began to wait, and how many the socket took since; `None` while none do.
+    /// When the bytes in `unsent` were first seen to wait, and how many the socket took since. It lasts while a worker has
+    /// them in hand to write, and until all have gone, which `add_unsent` sees, as a writer may let go without a word; it
+    /// means nothing while none wait (#146).
     unsent_since: Option<Instant>,
     unsent_moved: usize,
 }
@@ -346,7 +348,7 @@ fn close(state: &mut State) {
         state.is_closed = true;
         state.unsent = Pieces::default();
         state.proto.abandon();
-        state.waiter.clear();
+        state.waiter.end();
     }
 }
 
@@ -385,6 +387,7 @@ fn add_unsent(state: &mut State, bytes: Vec<u8>, now: Instant) {
     }
     if state.unsent.is_empty() && !state.writer.is_out() {
         state.stalled_since = Some(now);
+        state.unsent_since = None;
     }
     state.unsent.push(bytes);
     // A writer that is out sends them after its own.
@@ -447,12 +450,9 @@ fn flush(state: &mut State, now: Instant) {
 fn waiting(state: &mut State) -> Option<(usize, Pace, Option<u32>)> {
     let responses = state.proto.waiting();
     let has_unsent = !state.unsent.is_empty() && !state.writer.is_out();
-    if !has_unsent {
-        state.unsent_since = None;
-        // The clock is read only for a connection that a client keeps waiting.
-        if responses.is_empty() {
-            return None;
-        }
+    // The clock is read only for a connection that a client keeps waiting.
+    if !has_unsent && responses.is_empty() {
+        return None;
     }
     let now = Instant::now();
     let mut held = 0usize;
@@ -501,13 +501,17 @@ fn note_waiting(state: &mut State) {
 }
 
 /// The responses that wait are past `max_unsent_bytes`, and the one that would wait longest is this connection's: resets
-/// its stream, or, if it is the bytes that the client leaves in the socket that would, closes the connection.
-pub(crate) fn cut_longest(shared: &Shared, conn: &H2Conn, now: Instant) {
+/// its stream, or, if it is the bytes that the client leaves in the socket that would, closes the connection. It says
+/// whether it did either: what waited may have gone since the connection was chosen, or a worker may have it in hand to
+/// write, which notes it again if it doesn't all go.
+pub(crate) fn cut_longest(shared: &Shared, conn: &H2Conn, now: Instant) -> bool {
     let mut state = conn.state.lock().unwrap();
     if state.is_closed {
-        return;
+        return false;
     }
-    let Some((_, _, stream)) = waiting(&mut state) else { return };
+    // What is left is counted again from here on, by `rearm` below or by the worker that has it in hand (#148).
+    state.waiter.end();
+    let Some((_, _, stream)) = waiting(&mut state) else { return false };
     match stream {
         Some(stream) => {
             state.proto.cancel(stream, now);
@@ -520,9 +524,10 @@ pub(crate) fn cut_longest(shared: &Shared, conn: &H2Conn, now: Instant) {
     }
     if state.is_closed {
         conn.is_closed.store(true, Ordering::SeqCst);
-        return;
+        return true;
     }
     rearm(shared, conn, &mut state);
+    true
 }
 
 /// With the lock held, after an answer was gathered: takes the bytes that wait, to write them outside the lock, if no
@@ -599,8 +604,7 @@ fn finish_if_done(state: &mut State, now: Instant) {
         // Over TLS, close_notify goes after the last frames, and the side is shut once it has gone.
         let last = state.link.closing_bytes();
         if !last.is_empty() {
-            state.stalled_since = Some(now);
-            state.unsent.push(last);
+            add_unsent(state, last, now);
             flush(state, now);
             if state.is_closed || !state.unsent.is_empty() {
                 return;

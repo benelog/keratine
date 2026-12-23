@@ -276,7 +276,7 @@ pub(crate) struct Shared {
     queued: AtomicUsize,
     /// Every HTTP/2 connection that hasn't closed, for the poller's timeouts and for `stop`.
     h2s: Mutex<Vec<Arc<H2Conn>>>,
-    /// For a test of #94, the window in which an HTTP/2 connection is being parked.
+    /// For tests, what holds a worker where another may come between (#94, #148), and what stays off meanwhile.
     #[cfg(test)]
     pub(crate) window: Window,
     /// For a test of #91, how many wakes of the poller have passed its look for deadlines.
@@ -320,28 +320,46 @@ impl Shared {
     }
 }
 
-/// For a test of #94: holds the next HTTP/2 connection to be parked between its look at what it waits for and
-/// `armed`, while the test does what a worker might in that window, and can leave out the poller's sweep, which
-/// would otherwise send, within `SWEEP_MILLIS`, bytes that the window left behind.
+/// For tests of what a worker might do in a window that another leaves open.
 #[cfg(test)]
 pub(crate) struct Window {
-    /// 0 while nothing is to be held, 1 for the next parking, 2 while one is held, and 3 once the test lets it go.
-    step: AtomicUsize,
+    /// Between an HTTP/2 connection's look at what it waits for, as it is parked, and `armed` (#94).
+    pub(crate) parking: Gate,
+    /// Between the choice of an HTTP/2 connection to cut and the cut (#148).
+    pub(crate) cut: Gate,
+    /// Leaves out the poller's sweep, which would otherwise send, within `SWEEP_MILLIS`, bytes that the window left
+    /// behind, and note again what waits.
     pub(crate) is_sweep_off: AtomicBool,
+    /// Leaves out the poller's warning about cuts, so that a test can take their count.
+    pub(crate) is_say_cut_off: AtomicBool,
+}
+
+/// Holds the next worker that comes to it, once a test asks for that.
+#[cfg(test)]
+pub(crate) struct Gate {
+    /// 0 while nothing is to be held, 1 for the next worker, 2 while one is held, and 3 once the test lets it go.
+    step: AtomicUsize,
 }
 
 #[cfg(test)]
 impl Window {
     fn new() -> Window {
-        Window { step: AtomicUsize::new(0), is_sweep_off: AtomicBool::new(false) }
+        Window { parking: Gate::new(), cut: Gate::new(), is_sweep_off: AtomicBool::new(false), is_say_cut_off: AtomicBool::new(false) }
+    }
+}
+
+#[cfg(test)]
+impl Gate {
+    fn new() -> Gate {
+        Gate { step: AtomicUsize::new(0) }
     }
 
-    /// Holds the next HTTP/2 connection that is parked in the window.
+    /// Holds the next worker that comes.
     pub(crate) fn hold_next(&self) {
         self.step.store(1, Ordering::SeqCst);
     }
 
-    /// Waits up to 5 seconds for a parking to be held, and gives whether one is.
+    /// Waits up to 5 seconds for a worker to be held, and gives whether one is.
     pub(crate) fn wait_held(&self) -> bool {
         let started = Instant::now();
         while self.step.load(Ordering::SeqCst) != 2 && started.elapsed() < Duration::from_secs(5) {
@@ -350,12 +368,12 @@ impl Window {
         self.step.load(Ordering::SeqCst) == 2
     }
 
-    /// Lets the held parking go on.
+    /// Lets the held worker go on.
     pub(crate) fn release(&self) {
         self.step.store(3, Ordering::SeqCst);
     }
 
-    /// In the window: waits, if this is the parking to hold, until the test lets it go, or 10 seconds.
+    /// Waits, if this is the worker to hold, until the test lets it go, or 10 seconds.
     fn pass(&self) {
         if self.step.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return;
@@ -1368,13 +1386,18 @@ fn look_for_stuck(shared: &Shared, last_woken: &mut [u64]) -> bool {
     is_any_held
 }
 
-/// Logs how many responses were cut for `max_unsent_bytes` since the last look, if any were: one line for all of them, since
-/// they come in floods, and their observers and request log have taken them for answered.
+/// Logs how many cuts were made for `max_unsent_bytes` since the last look, if any were: one line for all of them, since
+/// they come in floods, and their observers and request log have taken them for answered. An HTTP/2 connection that was
+/// closed is one cut, however many responses it had, as its bytes don't say.
 fn say_cut(shared: &Shared) {
+    #[cfg(test)]
+    if shared.window.is_say_cut_off.load(Ordering::SeqCst) {
+        return;
+    }
     let count = shared.unsent.take_cut();
     if count > 0 {
         let limit = shared.unsent.limit();
-        warn!(shared.app.logs().server, "keratine: cut {} {} that slow clients kept waiting, to hold them to max_unsent_bytes, {} bytes ({} MiB)", count, if count == 1 { "response" } else { "responses" }, limit, limit >> 20);
+        warn!(shared.app.logs().server, "keratine: cut {} {} that slow clients kept waiting, to hold them to max_unsent_bytes, {} bytes ({} MiB)", count, if count == 1 { "response or HTTP/2 connection" } else { "responses or HTTP/2 connections" }, limit, limit >> 20);
     }
 }
 
@@ -1557,7 +1580,7 @@ fn park_or_refuse(shared: &Shared, mut waiting: Waiting) -> Option<Waiting> {
         }
         Waiting::Http2(conn) => {
             #[cfg(test)]
-            shared.window.pass();
+            shared.window.parking.pass();
             conn.armed(shared, Some(token));
             None
         }
@@ -2118,14 +2141,20 @@ pub(crate) fn make_room(shared: &Shared) {
     while let Some((id, place)) = shared.unsent.past_limit(now) {
         match place {
             Place::Http1(token, stream) => {
-                // Shut first, so that a worker that has it in hand finds it so; a parked one is dropped here.
-                let _ = stream.shutdown(std::net::Shutdown::Both);
+                // Shut first, so that a worker that has it in hand finds it so; a parked one is dropped here. A socket
+                // that can't be shut is one whose client has gone, which no cut ended.
+                if stream.shutdown(std::net::Shutdown::Both).is_ok() {
+                    shared.unsent.count_cut();
+                }
                 drop(unpark(shared, token));
             }
             Place::Http2 => {
+                #[cfg(test)]
+                shared.window.cut.pass();
                 let conn = shared.h2s.lock().unwrap().iter().find(|conn| conn.waiter() == id).cloned();
-                if let Some(conn) = conn {
-                    h2::cut_longest(shared, &conn, now);
+                // One that isn't there has closed, and its line went with it.
+                if conn.is_some_and(|conn| h2::cut_longest(shared, &conn, now)) {
+                    shared.unsent.count_cut();
                 }
             }
         }
