@@ -141,6 +141,15 @@ A prefix of `App::path` and a path under it join with one slash (#114): the slas
 Joined as they were, `path("/", …)` registered `//nested` for `/nested`, a pattern with an empty segment that no request matched, with no error at startup.
 Refusing such a prefix with an `assert!` was rejected, since `/` as "no prefix" and `/api/` each have one plain meaning; a slash that ends a route's own path stays, since `/todos/` is another path than `/todos`.
 
+Two routes of one method with the same shape panic as the second is registered (#153).
+The same shape is the same literals, parameters and `*` in the same places, whatever the parameters are called, as `/todos/{id}` and `/todos/{name}` have, and one path that two modules register.
+The first registered ran and the other never did, with nothing to say so; it is a bug in the application that is there at startup, so `Router::add` asserts it, as `PathPattern::parse` asserts a malformed pattern, and names both patterns.
+So there is no rule left for equally specific patterns: two that match one path have equal ranks only where each part is of the same kind, up to a `*` or the path's end, and a literal in one place equals the path's own text there, so the two have one shape.
+Patterns that overlap without that, as `/{a}/new` and `/todos/{id}` do on `/todos/new`, are ranked from the first segment on, and both stay.
+A HEAD route beside a GET one stays too, since HEAD falls back to GET and a route of its own overrides that.
+A name that comes twice in one pattern panics as well, as `/a/{id}/b/{id}`, where `path_param("id")` gave the first and nothing gave the second.
+A warning in the log was rejected: a route that never runs has no use to anyone, so the program shouldn't start with it.
+
 ## Shards of workers, and how many (#59)
 
 `workers` was 32 on any machine, every worker waited on one `epoll` set, and every park and unpark took one `Mutex` over the one table of parked connections.

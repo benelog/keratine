@@ -47,6 +47,65 @@ fn a_literal_segment_beats_a_parameter() {
     assert_eq!(get(&app, "/todos/x").status(), Status::NOT_FOUND);
 }
 
+fn ok(_: &Request) -> HandlerResult {
+    Ok(Response::text("ok"))
+}
+
+#[test]
+#[should_panic(expected = "two GET routes match the same paths, so the second would never run: /todos/{id} and /todos/{name}")]
+fn a_second_route_with_other_names_panics() {
+    App::new().get("/todos/{id}", ok).get("/users/{id}", ok).get("/todos/{name}", ok);
+}
+
+#[test]
+#[should_panic(expected = "two POST routes match the same paths, so the second would never run: /api/todos and /api/todos")]
+fn a_path_registered_twice_panics() {
+    App::new().post("/api/todos", ok).path("/api", |api| {
+        api.post("/todos", ok);
+    });
+}
+
+#[test]
+#[should_panic(expected = "two GET routes match the same paths, so the second would never run: /{user}/files/* and /{owner}/files/*")]
+fn a_second_wildcard_in_the_same_place_panics() {
+    App::new().get("/{user}/files/*", ok).get("/{owner}/files/*", ok);
+}
+
+#[test]
+#[should_panic(expected = "'id' names two parameters of a path pattern: /a/{id}/b/{id}")]
+fn a_name_given_twice_in_a_pattern_panics() {
+    App::new().get("/a/{id}/b/{id}", ok);
+}
+
+#[test]
+#[should_panic(expected = "'*' names two parameters of a path pattern: /{*}/*")]
+fn a_parameter_named_as_the_wildcard_beside_it_panics() {
+    App::new().get("/{*}/*", ok);
+}
+
+#[test]
+fn routes_that_differ_in_method_or_shape_register() {
+    let mut app = App::new();
+    // Each matches a path that another matches too, or has another's text in another place.
+    for pattern in ["/{a}/{b}", "/todos/{id}", "/{kind}/new", "/todos/new", "/todos/*", "/todos/{id}/*", "/todos", "/todos/", "/{a}", "/*"] {
+        let text = String::from(pattern);
+        app.get(pattern, move |_: &Request| Ok(Response::text(text.clone())));
+    }
+    app.post("/todos/{id}", ok);
+    for (target, route) in [
+        ("/todos/new", "/todos/new"),
+        ("/todos/7", "/todos/{id}"),
+        ("/users/new", "/{kind}/new"),
+        ("/users/7", "/{a}/{b}"),
+        ("/todos/7/a", "/todos/{id}/*"),
+        ("/todos", "/todos"),
+        ("/users", "/{a}"),
+        ("/users/7/a", "/*"),
+    ] {
+        assert_eq!(get(&app, target).body_text(), route, "{}", target);
+    }
+}
+
 #[test]
 fn a_wildcard_takes_the_rest() {
     let app = hello_app();
@@ -71,6 +130,18 @@ fn head_falls_back_to_get() {
     let app = hello_app();
     let response = app.handle(Request::new(Method::Head, "/hello/x"));
     assert_eq!(response.status(), Status::OK);
+}
+
+#[test]
+fn a_head_route_registers_beside_get_and_overrides_it() {
+    // In either order, and whatever the parameters are called.
+    let mut app = App::new();
+    app.get("/a/{id}", ok).route(Method::Head, "/a/{name}", |_: &Request| Ok(Response::no_content()));
+    app.route(Method::Head, "/b", |_: &Request| Ok(Response::no_content())).get("/b", ok);
+    for target in ["/a/1", "/b"] {
+        assert_eq!(app.handle(Request::new(Method::Head, target)).status(), Status::NO_CONTENT);
+        assert_eq!(get(&app, target).status(), Status::OK);
+    }
 }
 
 #[test]

@@ -128,7 +128,8 @@ impl App {
         }
     }
 
-    /// Registers a handler for `method` and a path pattern such as `/todos/{id}` or `/files/*`.
+    /// Registers a handler for `method` and a path pattern such as `/todos/{id}` or `/files/*`. A malformed pattern
+    /// panics, and so does one that matches the same paths as another of the method, as `/todos/{name}` does then.
     pub fn route<F>(&mut self, method: Method, path: &str, handler: F) -> &mut App
     where
         F: Fn(&Request) -> HandlerResult + Send + Sync + 'static,

@@ -229,11 +229,11 @@ The keratine-foundation skill has the rest of `kera_json`.
 - `Json::parse(text)?` in a handler is a 500, since a `JsonError` is an error like any other. For a request's body use `req.body_json()?` or `req.body_as::<T>()?`, which answer 400.
 - `path_param_i64` answers 404 for a value that is not an integer (it names no resource), and `param_i64` answers 400. `path_param` for a name the route's pattern lacks is a bug, so it answers 500.
 - `query_param`, `form_param`, `param` and `cookie` return `Option<String>`, owned. `param` reads the query string first and then a form body.
-- A pattern's segment is a literal, `{name}`, or a final `*`, and the pattern starts with `/`. Anything else panics at registration, which is startup. The rest of a `*` route is `req.path_param("*")`.
-- The most specific route wins, segment by segment: a literal beats `{name}`, which beats `*`. Among equals the first registered wins, so order rarely matters.
+- A pattern's segment is a literal, `{name}`, or a final `*`, the pattern starts with `/`, and no name comes twice. Anything else panics at registration, which is startup. The rest of a `*` route is `req.path_param("*")`.
+- The most specific route wins, segment by segment: a literal beats `{name}`, which beats `*`. Order never matters: a second route with the same method and shape, as `/todos/{name}` after `/todos/{id}`, panics at registration.
 - A trailing slash is another path: `/todos/` does not match a route registered as `/todos`. Inside `app.path("/todos", ...)`, the pattern `"/"` is the prefix itself, `/todos`. A slash that ends a prefix is dropped, so `app.path("/todos/", ...)` is the same, and `app.path("/", ...)` adds nothing.
 - `/admin/*` needs at least one segment after `/admin`, in a route and in `before_path` alike. A filter that must cover `/admin` too is registered for both.
-- HEAD is answered by the GET route. A path that matches under other methods answers 405 with `Allow`, and OPTIONS on it answers 204 with `Allow`.
+- HEAD is answered by the GET route, unless the path has a HEAD route. A path that matches under other methods answers 405 with `Allow`, and OPTIONS on it answers 204 with `Allow`.
 - `before` and `before_path` run before routing, so they guard paths with no route too. `before_path` inside `app.path` takes the prefix; `before` is for every request wherever it is registered.
 - `after` sees every response that `App::handle` makes: a handler's, a `before` filter's, an error page's. It has to return a response.
 - `Response` is a value: each `with_` method returns the changed response, so a call whose result is dropped changes nothing.
@@ -329,7 +329,7 @@ Rattle's Rust dialect differs from Rust in places that matter; [references/setup
 | A `rattle_test` over a binary that links SQLite fails analysis naming `axioms` | The test's harness is a crate of its own: `axioms = ["keratine_sqlite", "<the binary's crate>"]`, with the same `cc_deps` |
 | `?` does not compile on a `Result<_, String>` or a `ClientError` in a handler | They are not `std::error::Error`. `.map_err(HttpError::internal)?` |
 | The server process dies with `SIGILL` under a request | A panic: an `unwrap()`, a failed `assert!`, an overflow or a bad index in the dialect. Return a `Result` instead |
-| A panic at startup naming a path pattern | The pattern does not start with `/`, has `*` before its end, or a `{name}` that does not fill its segment |
+| A panic at startup naming a path pattern | The pattern does not start with `/`, has `*` before its end, a `{name}` that does not fill its segment, or one name twice; or two routes of one method match the same paths, and the message names both |
 | A 404 for `/todos/` | A trailing slash is another path. Register it too, or redirect |
 | A `before_path("/admin/*", ...)` filter does not run for `/admin` | `*` is one segment or more. Register the filter for `/admin` as well |
 | A 500 where a 400 was meant | An error passed on with `?` is a 500. Return `HttpError::bad_request(...)` or another 4xx for what the client got wrong |

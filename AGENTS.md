@@ -14,7 +14,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
   A module moves to `.rt` with contracts when its behaviour is worth proving, such as the HTTP parser.
 - **A panic aborts the process.**
   Rattle has no unwinding, so a panic in one handler kills the server and every request in flight.
-  A method that can fail on a request's input returns a `Result`, and `assert!` is only for bugs found at startup, such as a malformed route pattern.
+  A method that can fail on a request's input returns a `Result`, and `assert!` is only for bugs found at startup, such as a malformed route pattern or a route registered twice.
 
 ## Design Principles
 

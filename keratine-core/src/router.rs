@@ -10,6 +10,26 @@ enum Part {
     Rest,
 }
 
+impl Part {
+    /// The name of the parameter that the part gives.
+    fn name(&self) -> Option<&str> {
+        match self {
+            Part::Literal(_) => None,
+            Part::Param(name) => Some(name),
+            Part::Rest => Some("*"),
+        }
+    }
+
+    /// Whether the two match the same text, whatever their parameters' names.
+    fn is_like(&self, other: &Part) -> bool {
+        match (self, other) {
+            (Part::Literal(text), Part::Literal(other)) => text == other,
+            (Part::Param(_), Part::Param(_)) | (Part::Rest, Part::Rest) => true,
+            _ => false,
+        }
+    }
+}
+
 /// A route's path: literal segments, `{name}` segments and an optional trailing `*`.
 #[derive(Debug, Clone)]
 pub(crate) struct PathPattern {
@@ -33,7 +53,19 @@ impl PathPattern {
                 parts.push(Part::Literal(String::from(*segment)));
             }
         }
+        // `path_param` would give the first of two with one name, and nothing the second.
+        for (i, part) in parts.iter().enumerate() {
+            if let Some(name) = part.name() {
+                assert!(!parts[..i].iter().any(|before| before.name() == Some(name)), "'{}' names two parameters of a path pattern: {}", name, pattern);
+            }
+        }
         PathPattern { parts }
+    }
+
+    /// Whether the two match exactly the same paths: the same literals, parameters and `*` in the same places. Two that
+    /// match one path and are equally specific are always so, since a path has one text for a literal in one place.
+    fn has_shape_of(&self, other: &PathPattern) -> bool {
+        self.parts.len() == other.parts.len() && self.parts.iter().zip(other.parts.iter()).all(|(part, other)| part.is_like(other))
     }
 
     /// The parameters, if `segments` (still percent-encoded) match.
@@ -111,14 +143,26 @@ pub(crate) struct Router {
 }
 
 impl Router {
+    /// Registers a route. One whose method and shape another has already could never run, which is a bug in the app as a
+    /// malformed pattern is, so it panics (#153).
     pub(crate) fn add(&mut self, method: Method, pattern: &str, handler: Handler) {
         let text = String::from(pattern);
         let pattern = PathPattern::parse(pattern);
+        for route in &self.routes {
+            assert!(
+                route.method != method || !route.pattern.has_shape_of(&pattern),
+                "two {} routes match the same paths, so the second would never run: {} and {}",
+                method,
+                route.text,
+                text
+            );
+        }
         let rank = pattern.rank();
         self.routes.push(Route { method, text, pattern, rank, handler });
     }
 
-    /// The most specific route for the path and method; among equals, the first registered. HEAD falls back to GET.
+    /// The most specific route for the path and method. HEAD falls back to GET, and among equals, which `add` leaves
+    /// only to a HEAD and a GET route, its own comes first.
     pub(crate) fn find(&self, method: Method, raw_path: &str) -> Lookup<'_> {
         let segments = split_path(raw_path);
         let mut best: Option<(&Route, Vec<(String, String)>, bool)> = None;

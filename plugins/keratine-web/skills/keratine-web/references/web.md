@@ -25,17 +25,18 @@ Each of these returns `&mut App`, so calls chain.
 A pattern starts with `/`, and each segment is a literal, `{name}`, or a final `*`.
 `{name}` fills a whole segment and matches one that is not empty.
 `*` matches one segment or more, and the handler reads the rest of the path as `req.path_param("*")`.
+No two parameters of a pattern have the same name.
 A pattern that breaks these rules panics when it is registered, which is at startup.
 
 **Which route runs.**
 The most specific one, compared segment by segment: a literal beats `{name}`, which beats `*`.
 So `/todos/new` and `/todos/{id}` can both be registered, in either order.
-Among patterns that are equally specific, the first registered runs.
+A second route with the same method and the same shape panics when it is registered, with a message that names both patterns, since it could never run: `/todos/{name}` after `/todos/{id}`, whatever the parameters are called, or one path registered twice.
 A trailing slash is a segment: `/todos/` does not match `/todos`.
 Segments are percent-decoded before they are compared and before they become parameters.
 
 **Methods.**
-HEAD runs the GET route, and the server sends the head without the body, as it does when it refuses a HEAD itself.
+HEAD runs the GET route unless the path has a HEAD route of its own, and the server sends the head without the body, as it does when it refuses a HEAD itself.
 A path that matches only under other methods answers 405 with an `Allow` header, and OPTIONS on such a path answers 204 with `Allow`.
 
 **Prefixes.**
