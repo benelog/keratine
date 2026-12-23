@@ -166,13 +166,13 @@ mod tests {
         let mut app = App::new();
         app.post("/login", |req: &Request| {
             let user = req.require_param("user")?;
-            Ok(Response::redirect("/me").with_cookie(&Cookie::new("user", &user)))
+            Ok(Response::redirect("/me").with_cookie(&Cookie::new("user", &user)?))
         });
         app.get("/me", |req: &Request| match req.cookie("user") {
             Some(user) => Ok(Response::text(format!("hello {}", user))),
             None => Err(HttpError::unauthorized("log in first")),
         });
-        app.post("/logout", |_: &Request| Ok(Response::no_content().expire_cookie("user")));
+        app.post("/logout", |_: &Request| Response::no_content().expire_cookie("user"));
         app
     }
 

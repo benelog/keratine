@@ -245,8 +245,39 @@ fn a_prefix_and_a_path_join_with_one_slash() {
 fn cookies() {
     let request = Request::new(Method::Get, "/").with_header("Cookie", "a=1; session=xyz");
     assert_eq!(request.cookie("session"), Some("xyz".to_string()));
-    let response = Response::text("").with_cookie(&Cookie::new("session", "abc").max_age(60));
+    let response = Response::text("").with_cookie(&Cookie::new("session", "abc").unwrap().max_age(60));
     assert_eq!(response.header("Set-Cookie"), Some("session=abc; Path=/; Max-Age=60; HttpOnly; SameSite=Lax"));
+}
+
+#[test]
+fn cookie_text_is_checked() {
+    // The signs of base64url with its padding, then RFC 6265's quoted form (4.1.1), an empty one, and each end of the
+    // ranges of its cookie-octet.
+    for value in ["", "eyJhbGciOiJIUzI1NiJ9.e30_-w==", "\"abc\"", "\"\"", "!#+-:<[]~"] {
+        let response = Response::text("").with_cookie(&Cookie::new("session", value).unwrap());
+        assert_eq!(response.header("Set-Cookie"), Some(format!("session={}; Path=/; HttpOnly; SameSite=Lax", value).as_str()));
+    }
+    for value in [
+        "x; Domain=example.com", "s3cret;", "s3 cret", "s3cret\r", "s3\ncret", "s3\0cret", "s3\u{7f}cret", "s3,cret", "s3\\cret", "s3cr\u{e9}t",
+        "\"", "\"s3cret", "s3cret\"", "\"s3\"cret\"", "\"s3;cret\"",
+    ] {
+        let error = Cookie::new("session", value).unwrap_err();
+        assert_eq!(error.status(), Status::INTERNAL_SERVER_ERROR, "{:?}", value);
+        assert_eq!(error.message(), "the value of cookie 'session' has a character that a cookie can't hold", "{:?}", value);
+    }
+    for name in ["", "a=b", "a b", "a;b", "a\r\nb", "\u{e9}"] {
+        assert!(Cookie::new(name, "1").is_err(), "{:?}", name);
+        assert!(Response::text("").expire_cookie(name).is_err(), "{:?}", name);
+    }
+    for text in ["/a; Secure", "/a\r\nb", "/a\0"] {
+        let cookie = Cookie::new("session", "1").unwrap();
+        assert_eq!(cookie.clone().path(text).unwrap_err().message(), "the path of cookie 'session' has a control character or a semicolon");
+        assert_eq!(cookie.domain(text).unwrap_err().message(), "the domain of cookie 'session' has a control character or a semicolon");
+    }
+    let expired = Response::text("").expire_cookie("session").unwrap();
+    assert_eq!(expired.header("Set-Cookie"), Some("session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"));
+    let elsewhere = Cookie::new("session", "").unwrap().path("/admin").unwrap().domain("example.com").unwrap().max_age(0);
+    assert_eq!(elsewhere.to_header_value(), "session=; Path=/admin; Domain=example.com; Max-Age=0; HttpOnly; SameSite=Lax");
 }
 
 #[test]

@@ -124,6 +124,19 @@ Until then a name such as `한글.pdf` went into `filename="…"` as raw UTF-8, 
 A name outside ASCII now goes in `filename*`, encoded as RFC 8187 says, after a `filename` for a client that doesn't read the other, with `_` in place of each character that ASCII lacks; a name that is all ASCII is written as before.
 `percent_encode` was not used for `filename*`: it escapes ``!#$&+^`|`` too, which RFC 8187's `attr-char` has, and though a client decodes those escapes all the same, the function that leaves exactly the `attr-char`s is a loop of ten lines.
 
+A `Cookie`'s text is checked where it is given, and a bad one is an error (#151).
+Its name, value, path and domain were written as they were, so a value from input could add attributes with a `;`, such as `x; Domain=example.com; Max-Age=99999999`, and one with a CR or an LF lost the whole header later, in silence.
+`Cookie::new`, `path` and `domain` return a `Result` now, as every method that input can reach does: a name is a token, a value RFC 6265's `cookie-octet`s (4.1.1), in double quotes or not, and a path and a domain have no control character and no `;`.
+The error is a 500 whose message names the cookie and not its value, since the value is often a session's secret and the message goes to the log.
+`expire_cookie` returns a `Result` for the same reason, so a handler can end with it, with no `Ok` around it.
+
+- **Encoding the value.**
+  Rejected: `Request::cookie`, and every script and server that reads the cookie, would have to decode it the same way.
+- **Leaving a bad cookie out in silence.**
+  Rejected: a login would then fail with nothing to say why.
+- **`expire_cookie` that returns a `Response`, unchanged for a name that isn't a token.**
+  Rejected for the same silence: browsers keep such a cookie when a script sets it, so a logout would leave it in place and say nothing.
+
 A prefix of `App::path` and a path under it join with one slash (#114): the slashes that end the prefix are dropped, for routes, nested prefixes and `before_path` alike.
 Joined as they were, `path("/", …)` registered `//nested` for `/nested`, a pattern with an empty segment that no request matched, with no error at startup.
 Refusing such a prefix with an `assert!` was rejected, since `/` as "no prefix" and `/api/` each have one plain meaning; a slash that ends a route's own path stays, since `/todos/` is another path than `/todos`.

@@ -1,6 +1,7 @@
 use kera_json::{Json, ToJson};
 
-use crate::{Headers, Status};
+use crate::head::is_token;
+use crate::{Headers, HttpError, Status};
 
 /// An HTTP response: a status, header fields and a body held in memory.
 ///
@@ -97,9 +98,12 @@ impl Response {
         self.add_header("Set-Cookie", &value)
     }
 
-    /// Tells the client to drop cookie `name`.
-    pub fn expire_cookie(self, name: &str) -> Response {
-        self.with_cookie(&Cookie::new(name, "").max_age(0))
+    /// Tells the client to drop the cookie `name` that has `Path=/` and no domain, or fails if `name` isn't a token.
+    ///
+    /// A browser tells cookies apart by name, domain and path, so one with another path or a domain is dropped with
+    /// both as it was set: `with_cookie(&Cookie::new(name, "")?.path("/admin")?.max_age(0))`.
+    pub fn expire_cookie(self, name: &str) -> Result<Response, HttpError> {
+        Ok(self.with_cookie(&Cookie::new(name, "")?.max_age(0)))
     }
 
     /// `Content-Disposition: attachment`, so a browser saves the body as `filename`.
@@ -165,6 +169,9 @@ pub enum SameSite {
 }
 
 /// A `Set-Cookie` value. It starts as `Path=/; HttpOnly; SameSite=Lax`, the safe choice for a session cookie.
+///
+/// What takes text checks it, so that text from input can't add an attribute: a bad one is a 500 whose message, for the
+/// log, names the cookie and not its value.
 #[derive(Clone, Debug)]
 pub struct Cookie {
     name: String,
@@ -178,8 +185,16 @@ pub struct Cookie {
 }
 
 impl Cookie {
-    pub fn new(name: &str, value: &str) -> Cookie {
-        Cookie {
+    /// `name` has to be a token, and `value` made of RFC 6265's `cookie-octet`s (4.1.1), in double quotes or not:
+    /// ASCII with no control character, space, `"`, `,`, `;` or `\`. Encode any other value first.
+    pub fn new(name: &str, value: &str) -> Result<Cookie, HttpError> {
+        if !is_token(name.as_bytes()) {
+            return Err(HttpError::internal(format!("the cookie name {:?} is not a token", name)));
+        }
+        if !is_cookie_value(value.as_bytes()) {
+            return Err(HttpError::internal(format!("the value of cookie '{}' has a character that a cookie can't hold", name)));
+        }
+        Ok(Cookie {
             name: String::from(name),
             value: String::from(value),
             path: Some(String::from("/")),
@@ -188,17 +203,25 @@ impl Cookie {
             http_only: true,
             secure: false,
             same_site: Some(SameSite::Lax),
+        })
+    }
+
+    /// Fails if `path` has a control character or a `;`.
+    pub fn path(mut self, path: &str) -> Result<Cookie, HttpError> {
+        if !is_attribute_value(path) {
+            return Err(HttpError::internal(format!("the path of cookie '{}' has a control character or a semicolon", self.name)));
         }
-    }
-
-    pub fn path(mut self, path: &str) -> Cookie {
         self.path = Some(String::from(path));
-        self
+        Ok(self)
     }
 
-    pub fn domain(mut self, domain: &str) -> Cookie {
+    /// Fails if `domain` has a control character or a `;`.
+    pub fn domain(mut self, domain: &str) -> Result<Cookie, HttpError> {
+        if !is_attribute_value(domain) {
+            return Err(HttpError::internal(format!("the domain of cookie '{}' has a control character or a semicolon", self.name)));
+        }
         self.domain = Some(String::from(domain));
-        self
+        Ok(self)
     }
 
     pub fn max_age(mut self, seconds: i64) -> Cookie {
@@ -249,4 +272,17 @@ impl Cookie {
         }
         text
     }
+}
+
+/// RFC 6265's `cookie-value` (4.1.1): `cookie-octet`s, which may stand in double quotes.
+fn is_cookie_value(value: &[u8]) -> bool {
+    let octets = match value {
+        [b'"', inner @ .., b'"'] => inner,
+        _ => value,
+    };
+    octets.iter().all(|byte| byte.is_ascii_graphic() && !b"\",;\\".contains(byte))
+}
+
+fn is_attribute_value(text: &str) -> bool {
+    !text.chars().any(|c| c == ';' || c.is_control())
 }

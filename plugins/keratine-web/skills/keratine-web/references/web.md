@@ -150,13 +150,13 @@ Response::json(&todo)
     .with_status(Status::CREATED)
     .with_header("Location", "/todos/7")      // replaces a field of that name
     .add_header("Link", "</a>; rel=next")     // keeps the others of that name
-    .with_cookie(&Cookie::new("seen", "1"))
+    .with_cookie(&Cookie::new("seen", "1")?)
     .attachment("todo.json")                  // Content-Disposition: attachment
 ```
 
 `attachment` takes any name, such as `"한글 문서.pdf"`: one outside ASCII is written in `filename*` as RFC 6266 says, after a `filename` with `_` in place of each character that ASCII lacks, and quotes, backslashes and control characters are dropped.
 
-Also `with_content_type`, `with_body(Vec<u8>)`, `without_header(name)` and `expire_cookie(name)`.
+Also `with_content_type`, `with_body(Vec<u8>)`, `without_header(name)` and `expire_cookie(name)`, which returns a `Result` ("Cookies and a login" below).
 A filter or a test reads a response with `status()`, `header(name)`, `headers()`, `body()` and `body_text()`.
 
 `Status` is a `u16` in a struct with constants: `Status::OK`, `CREATED`, `ACCEPTED`, `NO_CONTENT`, `MOVED_PERMANENTLY`, `FOUND`, `SEE_OTHER`, `NOT_MODIFIED`, `TEMPORARY_REDIRECT`, `PERMANENT_REDIRECT`, `BAD_REQUEST`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `METHOD_NOT_ALLOWED`, `NOT_ACCEPTABLE`, `REQUEST_TIMEOUT`, `CONFLICT`, `GONE`, `LENGTH_REQUIRED`, `PAYLOAD_TOO_LARGE`, `UNSUPPORTED_MEDIA_TYPE`, `UNPROCESSABLE_ENTITY`, `TOO_MANY_REQUESTS`, `REQUEST_HEADER_FIELDS_TOO_LARGE`, `INTERNAL_SERVER_ERROR`, `NOT_IMPLEMENTED`, `BAD_GATEWAY`, `SERVICE_UNAVAILABLE`, `HTTP_VERSION_NOT_SUPPORTED`.
@@ -262,15 +262,24 @@ use keratine::{Cookie, SameSite};
 app.post("/login", move |req: &Request| {
     let name = req.require_param("user")?;
     let token = sessions.start(&name)?;                    // the application's own store
-    Ok(Response::redirect_with("/", Status::SEE_OTHER).with_cookie(&Cookie::new("session", &token).secure(true).max_age(86400)))
+    Ok(Response::redirect_with("/", Status::SEE_OTHER).with_cookie(&Cookie::new("session", &token)?.secure(true).max_age(86400)))
 });
-app.post("/logout", |_: &Request| Ok(Response::redirect_with("/", Status::SEE_OTHER).expire_cookie("session")));
+app.post("/logout", |_: &Request| Response::redirect_with("/", Status::SEE_OTHER).expire_cookie("session"));
 ```
 
 A `Cookie` starts as `Path=/; HttpOnly; SameSite=Lax`, and `path`, `domain`, `max_age`, `http_only`, `secure` and `same_site(Option<SameSite>)` change it.
 `SameSite::None` adds `Secure` by itself, since a browser drops the cookie otherwise.
 Core has no session store and no CSRF token: a session is a random token in a cookie and a row or a map on the server, which the application writes.
-A cookie's value is sent as given, so keep it to a token; encode anything else.
+A cookie's text is checked, so a value from input cannot add an attribute such as `; Domain=example.com`: `Cookie::new`, `path`, `domain` and `expire_cookie` return a `Result`, whose error is a 500 that names the cookie in the log and not its value.
+A name is a token, and a value is ASCII with no control character, space, `"`, `,`, `;` or `\`, or such text in double quotes, as RFC 6265 has it; base64url and hex pass as they are, and anything else is encoded first, as with `percent_encode`, and decoded after `req.cookie`, which gives the value as it came, quotes included.
+A path or a domain has no control character and no `;`.
+
+`expire_cookie(name)` drops the cookie with `Path=/` and no domain alone, since a browser tells cookies apart by name, domain and path.
+For another, expire it with the path and the domain that it was set with:
+
+```rust
+Ok(response.with_cookie(&Cookie::new("seen", "")?.path("/admin")?.max_age(0)))
+```
 
 ## The server
 
