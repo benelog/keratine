@@ -5,6 +5,8 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
+use std::os::fd::AsRawFd;
+use std::os::linux;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,6 +15,13 @@ use kera_sha::{hkdf_sha256_expand, hkdf_sha256_extract, hmac_sha256, Sha256};
 use keratine::ServerConfig;
 
 use crate::tests::{server, tls_port};
+
+/// What the floods set the sockets' buffers to, which Linux doubles; with its own sizes it takes about 200,000 requests
+/// from each client to fill them, and new keys on both sides for each (#142).
+const SMALL: u32 = 16 * 1024;
+/// The same for a flooding client's receive buffer. Doubled, it is the 64 KiB window that the client has offered by then;
+/// with half of it the client took longer to read the answers at the end, though no more of them had been sent.
+const SMALL_WINDOW: u32 = 32 * 1024;
 
 const HANDSHAKE: u8 = 22;
 const APPLICATION_DATA: u8 = 23;
@@ -162,6 +171,31 @@ fn connect(port: u16, is_h2: bool) -> (TcpStream, Keys, Keys) {
     (stream, Keys::new(expand(&master, b"c ap traffic", &hash, 32)), Keys::new(expand(&master, b"s ap traffic", &hash, 32)))
 }
 
+fn set_buffers(socket: u32, sending: u32, receiving: u32) {
+    const SOL_SOCKET: u32 = 1;
+    const SO_SNDBUF: u32 = 7;
+    const SO_RCVBUF: u32 = 8;
+    assert_eq!(linux::setsockopt_sndbuf(socket, SOL_SOCKET, SO_SNDBUF, Some(&sending.to_le_bytes()), 4), 0);
+    assert_eq!(linux::setsockopt_rcvbuf(socket, SOL_SOCKET, SO_RCVBUF, Some(&receiving.to_le_bytes()), 4), 0);
+}
+
+/// The server's listening socket on `port`, whose buffer sizes the connections that it accepts take over. The server runs
+/// in this process and nothing has connected yet, so it is the one descriptor here with that port.
+fn listener(port: u16) -> u32 {
+    const AF_INET: u16 = 2;
+    for descriptor in 0..1024 {
+        let mut address = [0u8; 128];
+        let mut size = [128, 0, 0, 0];
+        if linux::getsockname(descriptor, &mut address, &mut size) == 0
+            && address[..2] == AF_INET.to_le_bytes()
+            && address[2..4] == port.to_be_bytes()
+        {
+            return descriptor;
+        }
+    }
+    panic!("no socket listens on port {}", port);
+}
+
 /// Sends KeyUpdate requests until the server reads no more of them, and gives the client's keys after them, how many
 /// went or began to, and what of the last ones the socket didn't take.
 fn flood(stream: &mut TcpStream, mut keys: Keys) -> (Keys, usize, Vec<u8>) {
@@ -194,10 +228,12 @@ fn others_are_answered_while_clients_flood(is_h2: bool) {
     let long = Duration::from_secs(60);
     let server = server(ServerConfig { workers: 2, head_timeout: long, ..ServerConfig::default() });
     let port = tls_port(&server);
+    set_buffers(listener(port), SMALL, SMALL);
     let threads: Vec<_> = (0..2)
         .map(|_| {
             thread::spawn(move || {
                 let (mut stream, mut sealing, opening) = connect(port, is_h2);
+                set_buffers(stream.as_raw_fd() as u32, SMALL, SMALL_WINDOW);
                 if is_h2 {
                     let begun = sealing.seal(APPLICATION_DATA, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0");
                     stream.write_all(&begun).unwrap();

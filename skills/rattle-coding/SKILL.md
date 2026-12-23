@@ -277,6 +277,10 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **A signal is read, not handled, and only if every thread blocks it.**
   `std::signal::Signals::new` blocks the signals and gives a `signalfd`; a thread blocks what its parent blocked when it started, so it is called first in `main`, and it fails once any thread has started (#56).
   Its descriptor goes into an `epoll` set like any other, which is how a program waits for a second signal and something else at once.
+- **A test that has to fill a socket makes its buffers small, on the listener for the server's side.**
+  std has no method for `SO_SNDBUF` and `SO_RCVBUF`, but `std::os::linux::setsockopt_sndbuf(fd, 1, 7, Some(&bytes), 4)` and `setsockopt_rcvbuf(fd, 1, 8, …)` set them, and a socket takes over its listener's when it is accepted, so a test in the server's process finds the listener with `getsockname` by its port (#142).
+  In `keratine-tls` that took a flood from about 200,000 records a client to about 8,000; the client's buffers alone, at 64 KiB, took it to 110,000.
+  `getsockname` wants a 128-byte buffer and the size `[128, 0, 0, 0]`, and its goals and `setsockopt`'s, such as `getsockname-requires-clause-buffer_3_form`, were answered by a `proofs/Lib.antt` with the default tactic, as `clock_gettime`'s are.
 - **No signal can be set to ignored, and no limit can be set.**
   `std::os::linux` has no `rt_sigaction`, its `rt_sigprocmask_block` is private to `Signals::new`, and `Signal` names `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, `SIGTERM` and `SIGWINCH` alone, so `SIGXFSZ` keeps its default action and ends a process that writes a file at `ulimit -f` (#77).
   `prlimit64` reads a limit, but its `may_pass` wants the new limit's pointer to be 0, so a test can't lower one; a shell test sets it with `ulimit` before it starts the program.

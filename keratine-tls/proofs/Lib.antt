@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+-- The `requires` of the system calls in `tests_key_update.rs`, which finds the server's listener and makes the sockets'
+-- buffers small: buffers of the sizes that the calls take. The crate itself has no goal that needs it.
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
