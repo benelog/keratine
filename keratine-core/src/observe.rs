@@ -10,7 +10,7 @@ pub struct Outcome<'a> {
     /// The pattern of the route that ran, such as `/api/todos/{id}`, with the prefixes of `App::path` in it.
     /// `None` if no route ran: none matched, or a `before` filter answered.
     pub route: Option<&'a str>,
-    /// The error that the router or a handler returned, if the response is its error page.
+    /// The error that a `before` filter, the router or a handler gave, if the response is its error page.
     pub error: Option<&'a HttpError>,
     /// The time from `started` to the response being final, before it is written.
     pub elapsed: Duration,

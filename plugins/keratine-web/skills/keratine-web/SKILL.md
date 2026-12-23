@@ -174,10 +174,11 @@ app.path("/api", |api| {
     api.get("/files/*", |req: &Request| Ok(Response::text(req.path_param("*")?)));   // the rest of the path
 });
 
-// Filters: a `before` answers in place of the handler by returning Some, and an `after` sees every response.
+// Filters: a `before` goes on with Ok(None), answers in place of the handler with Ok(Some(response)), or fails with
+// `?` as a handler does, and an `after` sees every response.
 app.before_path("/admin/*", |req: &Request| match req.cookie("session") {
-    Some(_) => None,
-    None => Some(Response::redirect("/login")),
+    Some(_) => Ok(None),
+    None => Ok(Some(Response::redirect("/login"))),
 });
 app.after(|_: &Request, response: Response| response.with_header("X-Content-Type-Options", "nosniff"));
 
@@ -192,7 +193,7 @@ app.log_requests();
 app.start(8080)?.join();
 ```
 
-The crate of `keratine-core` is `keratine`: `App`, `Request`, `Response`, `HttpError`, `Status`, `Method`, `Headers`, `Cookie`, `SameSite`, `Server`, `ServerConfig`, `Listen`, `Shutdown`, `Stopped`, `HandlerResult`, `RequestObserver`, and `Json`, `ToJson`, `FromJson`, `JsonError` passed on from `kera_json`.
+The crate of `keratine-core` is `keratine`: `App`, `Request`, `Response`, `HttpError`, `Status`, `Method`, `Headers`, `Cookie`, `SameSite`, `Server`, `ServerConfig`, `Listen`, `Shutdown`, `Stopped`, `HandlerResult`, `BeforeResult`, `RequestObserver`, and `Json`, `ToJson`, `FromJson`, `JsonError` passed on from `kera_json`.
 [references/web.md](references/web.md) has every method.
 
 JSON is code that the type writes:
@@ -236,6 +237,7 @@ The keratine-foundation skill has the rest of `kera_json`.
 - `/admin/*` needs at least one segment after `/admin`, in a route and in `before_path` alike. A filter that must cover `/admin` too is registered for both.
 - HEAD is answered by the GET route, unless the path has a HEAD route. A path that matches under other methods answers 405 with `Allow`, and OPTIONS on it answers 204 with `Allow`.
 - `before` and `before_path` run before routing, so they guard paths with no route too. `before_path` inside `app.path` takes the prefix; `before` is for every request wherever it is registered.
+- A `before` filter returns `Result<Option<Response>, HttpError>`, and its error is answered, logged and observed as a handler's is: through `on_error` if there is one, and a 5xx with its message in the log alone.
 - `after` sees every response that `App::handle` makes: a handler's, a `before` filter's, an error page's. It has to return a response.
 - `Response` is a value: each `with_` method returns the changed response, so a call whose result is dropped changes nothing.
 - `with_header` replaces a field of that name and `add_header` keeps it, as two `Set-Cookie` lines need; `with_cookie` adds.

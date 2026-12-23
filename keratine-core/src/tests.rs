@@ -244,7 +244,7 @@ fn an_errors_code_is_in_the_default_json() {
 fn filters_run_around_handlers() {
     let mut app = hello_app();
     app.before_path("/todos/*", |req: &Request| {
-        if req.header("Authorization").is_none() { Some(Response::text("login first").with_status(Status::UNAUTHORIZED)) } else { None }
+        if req.header("Authorization").is_none() { Ok(Some(Response::text("login first").with_status(Status::UNAUTHORIZED))) } else { Ok(None) }
     });
     app.after(|_: &Request, response: Response| response.with_header("X-Frame-Options", "DENY"));
     let refused = get(&app, "/todos/1");
@@ -292,7 +292,7 @@ fn observers_see_the_route_and_the_error() {
     app.path("/api", |api| {
         api.get("/items/{id}", |req: &Request| Ok(Response::text(req.path_param("id")?.to_string())));
     });
-    app.before_path("/private/*", |_: &Request| Some(Response::text("no").with_status(Status::FORBIDDEN)));
+    app.before_path("/private/*", |_: &Request| Ok(Some(Response::text("no").with_status(Status::FORBIDDEN))));
     app.after(|_: &Request, response: Response| response.with_status(Status::ACCEPTED));
     app.observe(watcher.clone());
 
@@ -319,6 +319,65 @@ fn observers_see_the_route_and_the_error() {
     .map(|line: &&str| line.to_string())
     .collect();
     assert_eq!(seen, expected);
+}
+
+/// A login check as an application writes it, whose error a filter passes on with `?`.
+fn user_of(req: &Request) -> Result<String, HttpError> {
+    req.cookie("user").ok_or_else(|| HttpError::unauthorized("log in first"))
+}
+
+#[test]
+fn a_filter_s_error_goes_to_on_error_the_after_filters_and_the_observers() {
+    let watcher = Watcher { seen: Arc::new(Mutex::new(Vec::new())) };
+    let mut app = hello_app();
+    app.before(|req: &Request| {
+        let user = user_of(req)?;
+        if user == "guest" { Ok(Some(Response::redirect("/welcome"))) } else { Ok(None) }
+    });
+    app.after(|_: &Request, response: Response| response.with_header("X-Frame-Options", "DENY"));
+    app.on_error(|_: &Request, error: &HttpError| Response::text(format!("page: {}", error.message())).with_status(error.status()));
+    app.observe(watcher.clone());
+
+    let refused = get(&app, "/hello/a");
+    assert_eq!(refused.status(), Status::UNAUTHORIZED);
+    assert_eq!(refused.body_text(), "page: log in first");
+    assert_eq!(refused.header("X-Frame-Options"), Some("DENY"));
+    let guest = app.handle(Request::new(Method::Get, "/hello/a").with_header("Cookie", "user=guest"));
+    assert_eq!(guest.header("Location"), Some("/welcome"));
+    let allowed = app.handle(Request::new(Method::Get, "/hello/a").with_header("Cookie", "user=ann"));
+    assert_eq!(allowed.body_text(), "Hello, a");
+
+    let seen = watcher.seen.lock().unwrap().clone();
+    let finished: Vec<&str> = seen.iter().filter(|line| line.starts_with("finished")).map(|line| line.as_str()).collect();
+    assert_eq!(finished, vec!["finished 401 - log in first", "finished 302 - -", "finished 200 /hello/{name} -"]);
+}
+
+/// An error of a crate below the application, as `DbError` is.
+#[derive(Debug)]
+struct StoreError;
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no such table: session")
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+#[test]
+fn a_filter_s_other_error_is_a_500_that_is_logged_and_hidden() {
+    use kera_log::Logger;
+    fn session() -> Result<Option<Response>, StoreError> {
+        Err(StoreError)
+    }
+    let memory = Captured::new("%-5level %logger %msg");
+    let mut app = hello_app();
+    app.before(|_: &Request| Ok(session()?));
+    app.logger(Logger::builder().appender(memory.clone()).build());
+    let response = get(&app, "/hello/a");
+    assert_eq!(response.status(), Status::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.body_text(), "Internal Server Error");
+    assert_eq!(memory.lines(), vec!["ERROR keratine.app keratine: GET /hello/a failed with 500: no such table: session"]);
 }
 
 #[test]
@@ -354,7 +413,7 @@ fn a_prefix_and_a_path_join_with_one_slash() {
         api.path("/", |same| {
             same.get("/w", |_: &Request| Ok(Response::text("api w")));
         });
-        api.before_path("/secret/*", |_: &Request| Some(Response::text("no").with_status(Status::FORBIDDEN)));
+        api.before_path("/secret/*", |_: &Request| Ok(Some(Response::text("no").with_status(Status::FORBIDDEN))));
         api.get("/secret/a", |_: &Request| Ok(Response::text("secret")));
     });
     for (target, body) in [

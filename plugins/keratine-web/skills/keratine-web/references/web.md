@@ -239,15 +239,15 @@ A 5xx is logged whether or not `on_error` is set.
 ## Filters
 
 ```rust
-// Before routing, for every request. Some(response) answers in place of the handler; None goes on.
+// Before routing, for every request. Ok(None) goes on, and an error answers as a handler's does.
 app.before(|req: &Request| {
-    if req.header("X-Api-Key") == Some("secret") { None } else { Some(Response::text("no key").with_status(Status::UNAUTHORIZED)) }
+    if req.header("X-Api-Key") == Some("secret") { Ok(None) } else { Err(HttpError::unauthorized("no key")) }
 });
 
-// The same, for paths that match a pattern.
+// The same, for paths that match a pattern. Ok(Some(response)) answers in place of the handler.
 app.before_path("/admin/*", |req: &Request| match req.cookie("session") {
-    Some(_) => None,
-    None => Some(Response::redirect("/login")),
+    Some(_) => Ok(None),
+    None => Ok(Some(Response::redirect("/login"))),
 });
 
 // After the handler, an error page or a before filter's answer. It returns the response to send.
@@ -257,6 +257,9 @@ app.after(|_: &Request, response: Response| {
 ```
 
 - Filters run in the order they were registered.
+- A `before` filter returns `Result<Option<Response>, HttpError>`, which `BeforeResult` names.
+  Its error goes where a handler's goes: to `on_error`, or the default page, then through the `after` filters, and to an observer as `Outcome::error`; a `DbError` passed on with `?` is a 500 whose message is in the log alone.
+  So a filter passes on a function that finds the user, as `current_user` below, with `?`, and builds a `Response` only for what is no error, such as a redirect to a login page.
 - A `before` filter runs before the router looks, so it guards a path with no route too, and it cannot read path parameters.
 - `before_path` inside `app.path(prefix, ...)` takes the prefix. `before` and `after` are for every request wherever they are registered.
 - `/admin/*` does not match `/admin` itself; register the filter for both if both need it.
@@ -399,7 +402,7 @@ server.join();
 - The handshake counts against `head_timeout`: a client that stalls in it is closed then, and holds no worker meanwhile. Each handshake costs the server about 2 ms of one core; a flood is bounded by `workers` and is a firewall's or a proxy's to limit by address.
 - A client whose bytes TLS refuses (cleartext on the TLS port, nothing in common, a record that doesn't open) gets the alert, even one that is still sending: the server ends its side and drops what comes until the client closes, sends nothing for a second, or its time is up (`head_timeout`, or `body_timeout` in a body; over HTTP/2 a second after the alert). No handler runs for it and no observer hears of it; it counts against `max_connections`, and `stop` doesn't wait for it.
 - `req.is_secure()` and `req.scheme()` tell a handler that its request came over TLS, for a redirect or a `Secure` cookie. Behind a proxy that ends TLS, read its `X-Forwarded-Proto` instead, if the proxy is trusted.
-- Redirecting cleartext to HTTPS is a `before` filter on the cleartext app's requests: `if !req.is_secure() { Some(Response::redirect(..)) }`.
+- Redirecting cleartext to HTTPS is a `before` filter on the cleartext app's requests: `if req.is_secure() { Ok(None) } else { Ok(Some(Response::redirect(..))) }`.
 - Left to a proxy in front: reloading a certificate without a restart, several certificates by host name, ACME, client certificates, TLS 1.2 and RSA certificates.
 
 ## Observers

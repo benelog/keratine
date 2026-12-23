@@ -42,7 +42,7 @@ mod url;
 /// The bytes of HTTP/1.1 with no IO, framed with proved contracts; `keratine-client` reads responses with it.
 pub mod wire;
 
-pub use app::{App, Draining, HandlerResult};
+pub use app::{App, BeforeResult, Draining, HandlerResult};
 pub use body::Body;
 pub use error::HttpError;
 pub use headers::Headers;

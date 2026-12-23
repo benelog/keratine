@@ -15,11 +15,15 @@ use crate::{HttpError, Method, Request, Response, Status};
 /// What a handler returns.
 pub type HandlerResult = Result<Response, HttpError>;
 
-type Before = Box<dyn Fn(&Request) -> Option<Response> + Send + Sync>;
+/// What a `before` filter returns: `Ok(None)` lets the request go on, `Ok(Some(response))` answers it in place of the
+/// handler, and `Err(error)` answers it with the error's page, as a handler's error does.
+pub type BeforeResult = Result<Option<Response>, HttpError>;
+
+type Before = Box<dyn Fn(&Request) -> BeforeResult + Send + Sync>;
 type After = Box<dyn Fn(&Request, Response) -> Response + Send + Sync>;
 type ErrorPage = Box<dyn Fn(&Request, &HttpError) -> Response + Send + Sync>;
 
-/// What `dispatch` decided: the response before the `after` filters, the route that ran, and the error it returned.
+/// What `dispatch` decided: the response before the `after` filters, the route that ran, and the error that a filter, the router or the handler gave.
 struct Dispatched<'s> {
     response: Response,
     route: Option<&'s str>,
@@ -196,10 +200,10 @@ impl App {
     }
 
     /// A filter that runs before routing, for every request. A response that it returns is sent in place of the
-    /// handler's, as a login check does.
+    /// handler's, as a login check's redirect is, and an error is answered, logged and observed as a handler's is.
     pub fn before<F>(&mut self, filter: F) -> &mut App
     where
-        F: Fn(&Request) -> Option<Response> + Send + Sync + 'static,
+        F: Fn(&Request) -> BeforeResult + Send + Sync + 'static,
     {
         self.befores.push((None, Box::new(filter)));
         self
@@ -208,7 +212,7 @@ impl App {
     /// `before`, only for paths that match `path`, such as `/admin/*`.
     pub fn before_path<F>(&mut self, path: &str, filter: F) -> &mut App
     where
-        F: Fn(&Request) -> Option<Response> + Send + Sync + 'static,
+        F: Fn(&Request) -> BeforeResult + Send + Sync + 'static,
     {
         let full = self.full_path(path);
         self.befores.push((Some(PathPattern::parse(&full)), Box::new(filter)));
@@ -343,8 +347,13 @@ impl App {
                     None => true,
                 };
                 if applies {
-                    if let Some(response) = filter(request) {
-                        return Dispatched::answered(response);
+                    match filter(request) {
+                        Ok(None) => {}
+                        Ok(Some(response)) => return Dispatched::answered(response),
+                        Err(error) => {
+                            let response = self.error_response(request, &error);
+                            return Dispatched { response, route: None, error: Some(error) };
+                        }
                     }
                 }
             }

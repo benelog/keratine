@@ -137,6 +137,17 @@ The error is a 500 whose message names the cookie and not its value, since the v
 - **`expire_cookie` that returns a `Response`, unchanged for a name that isn't a token.**
   Rejected for the same silence: browsers keep such a cookie when a script sets it, so a logout would leave it in place and say nothing.
 
+A `before` filter returns `Result<Option<Response>, HttpError>`, named `BeforeResult` (#155).
+`Ok(None)` goes on, `Ok(Some(response))` answers, and `Err(error)` is answered as a handler's error is: by `on_error` or the default page, with a 5xx logged and its message hidden, then through the `after` filters, and in an observer's `Outcome::error`, with no route.
+It returned an `Option<Response>` until then, so a filter that refused a request wrote the refusal by hand, in a form of its own beside `on_error`'s, no observer saw an error, and a `DbError` had to become a response in the filter, with nothing in the log.
+A redirect to a login page is no error, so a filter can still answer with a response of its own.
+`after` stays as it is: it sees a response that is made, and what fails there has nowhere to go.
+
+- **A second method beside `before`, for filters that fail.**
+  Rejected: it would be two of `before` and two of `before_path` for one difference.
+- **`Result<(), Response>`.**
+  Rejected: an error would be a response that the filter wrote again, which is what this ends, and a redirect that is no error would be an `Err`.
+
 A prefix of `App::path` and a path under it join with one slash (#114): the slashes that end the prefix are dropped, for routes, nested prefixes and `before_path` alike.
 Joined as they were, `path("/", …)` registered `//nested` for `/nested`, a pattern with an empty segment that no request matched, with no error at startup.
 Refusing such a prefix with an `assert!` was rejected, since `/` as "no prefix" and `/api/` each have one plain meaning; a slash that ends a route's own path stays, since `/todos/` is another path than `/todos`.
