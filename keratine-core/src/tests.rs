@@ -607,6 +607,50 @@ fn a_header_value_cannot_add_a_header() {
     assert_eq!(String::from_utf8(head).unwrap(), "HTTP/1.1 200 OK\r\nX-C: c\r\n\r\n");
 }
 
+/// A server that logs to `memory`, over both protocols: `/go/{to}` redirects to its parameter, `/two` has a header with
+/// a NUL and one whose name has a line break, and `/own` has those that the server writes itself or that HTTP/2 lacks.
+pub(crate) fn left_out_app(memory: &Captured) -> Server {
+    let mut app = App::new();
+    app.get("/go/{to}", |req: &Request| Ok(Response::redirect(&format!("https://secret.example/{}", req.path_param("to")?))));
+    app.get("/two", |_: &Request| {
+        Ok(Response::text("two").with_header("X\r\nForged", "secret").with_header("X-Nul", "secret\0").with_header("X-Fine", "yes"))
+    });
+    app.get("/own", |_: &Request| {
+        let response = Response::text("own").with_header("Content-Length", "99").with_header("Date", "today").with_header("Connection", "a\r\nb");
+        Ok(response.with_header("Transfer-Encoding", "chunked"))
+    });
+    app.logger(kera_log::Logger::builder().spec("info,keratine.server=warn").unwrap().appender(memory.clone()).build());
+    app.config(ServerConfig { workers: 2, http2: true, ..ServerConfig::default() });
+    app.start_at("127.0.0.1:0").unwrap()
+}
+
+/// What `left_out_app` logs for `/go/a%0D%0AX-Injected:%201` and then `/two`, over either protocol.
+pub(crate) const LEFT_OUT_LINES: [&str; 2] = [
+    "WARN keratine.app keratine: GET /go/a%0D%0AX-Injected: 1 was answered without Location: a header's name has to be a token, and its value can't have a CR, an LF or a NUL",
+    "WARN keratine.app keratine: GET /two was answered without X%0D%0AForged, X-Nul: a header's name has to be a token, and its value can't have a CR, an LF or a NUL",
+];
+
+#[test]
+fn a_header_that_cannot_be_sent_is_logged_by_its_name() {
+    let memory = Captured::new("%level %logger %msg");
+    let server = left_out_app(&memory);
+    let ask = |path: &str| exchange(server.port(), &format!("GET {} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", path));
+
+    let fine = ask("/go/home");
+    assert!(fine.contains("\r\nLocation: https://secret.example/home\r\n"), "{}", fine);
+    // The headers that the server writes itself are left out with no line, even one with a line break.
+    let own = ask("/own");
+    assert!(own.contains("\r\nContent-Length: 3\r\n") && !own.contains("99") && !own.contains("chunked"), "{}", own);
+    assert_eq!(memory.lines(), Vec::<String>::new());
+
+    let redirect = ask("/go/a%0D%0AX-Injected:%201");
+    assert!(redirect.starts_with("HTTP/1.1 302 ") && !redirect.contains("Location") && !redirect.contains("Injected"), "{}", redirect);
+    let two = ask("/two");
+    assert!(two.contains("\r\nX-Fine: yes\r\n") && two.ends_with("two") && !two.contains("secret") && !two.contains("Forged"), "{}", two);
+    server.stop();
+    assert_eq!(memory.lines(), LEFT_OUT_LINES);
+}
+
 #[test]
 fn small_chunks_and_requests_are_taken_without_moving_the_rest() {
     use crate::wire::{Chunk, Inbox};
@@ -1981,17 +2025,17 @@ fn observers_see_what_the_server_refuses() {
 
 /// Keeps each record as `%level %logger - %msg`, or as its pattern says.
 #[derive(Clone)]
-struct Captured {
+pub(crate) struct Captured {
     pattern: kera_log::Pattern,
     lines: Arc<Mutex<Vec<String>>>,
 }
 
 impl Captured {
-    fn new(pattern: &str) -> Captured {
+    pub(crate) fn new(pattern: &str) -> Captured {
         Captured { pattern: kera_log::Pattern::parse(pattern).unwrap(), lines: Arc::new(Mutex::new(Vec::new())) }
     }
 
-    fn lines(&self) -> Vec<String> {
+    pub(crate) fn lines(&self) -> Vec<String> {
         self.lines.lock().unwrap().clone()
     }
 }

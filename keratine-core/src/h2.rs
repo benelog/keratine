@@ -33,11 +33,13 @@ use std::time::{Duration, Instant};
 use kera_h2::{ErrorCode, Event, Field, HeadCheck, RequestHead, ServerConnection};
 
 use crate::date::http_date_now;
+use crate::head;
 use crate::pieces::Pieces;
 use crate::poll::Interest;
 use crate::secure::{Arrived, Link};
 use crate::server::{admit, job_done, make_room, park_h2, queue_jobs, rearm as rearm_in, refusal as refusal_of, take_turn, Shared, Tracked, READS_PER_TURN};
 use crate::unsent::{Pace, Place, Unsent, Wait, Waiter};
+use crate::wire;
 use crate::{Method, Refused, Request, Response, ServerConfig, Status};
 
 /// How long a connection that has sent its GOAWAY keeps reading, and dropping, what the client still sends, so that
@@ -777,9 +779,14 @@ fn answer(shared: &Shared, job: Job) {
         | Event::Busy { head, .. }
         | Event::Refused { head, .. } => head.method.as_slice() == b"HEAD",
     };
+    let mut served = None;
     let (id, response) = match event {
         Event::Request { stream, head, body } => match request_of(head, body, &conn.peer, conn.is_secure) {
-            Some(request) => (stream, shared.app.handle(request)),
+            Some(request) => {
+                let (response, request) = shared.app.run(request);
+                served = Some(request);
+                (stream, response)
+            }
             // `Http1Rules` lets no such head through.
             None => (stream, refusal(shared, &conn, Status::BAD_REQUEST, None, None, started)),
         },
@@ -803,7 +810,10 @@ fn answer(shared: &Shared, job: Job) {
             (stream, refusal(shared, &conn, Status::SERVICE_UNAVAILABLE, method, target.as_deref(), started))
         }
     };
-    let (status, fields, body) = response_parts(response, head_only);
+    let (status, fields, body, left_out) = response_parts(response, head_only);
+    if let Some(request) = served {
+        shared.app.warn_left_out(&request, &left_out);
+    }
     let now = Instant::now();
     let mut state = conn.state.lock().unwrap();
     if state.is_closed || state.has_layer_failed {
@@ -925,34 +935,38 @@ fn request_of(head: RequestHead, body: Vec<u8>, peer: &str, is_secure: bool) -> 
     Some(request)
 }
 
-/// Whether a response's field may go into HTTP/2 as it is written: a token, which goes in lower case, that isn't
-/// one the server writes itself, nor one of HTTP/1.1's connections (8.2.2).
-fn is_passed_on(name: &str) -> bool {
-    let is_token = !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte));
-    let lower = name.to_ascii_lowercase();
-    let is_ours = matches!(lower.as_str(), "content-length" | "date" | "te") || kera_h2::is_connection_specific(lower.as_bytes());
-    is_token && !is_ours
+/// Whether a response's field, by its name in lower case, is one that the server writes itself, or one of HTTP/1.1's
+/// connections, which HTTP/2 has no place for (8.2.2).
+fn is_ours(lower: &str) -> bool {
+    matches!(lower, "content-length" | "date" | "te") || kera_h2::is_connection_specific(lower.as_bytes())
 }
 
 /// A response's status, its fields for HTTP/2, and its body: `date` and `content-length` as the HTTP/1.1 path writes
-/// them, the names in lower case, and no value with a CR, an LF or a NUL, as there.
-fn response_parts(mut response: Response, head_only: bool) -> (u16, Vec<Field>, Vec<u8>) {
+/// them, the names in lower case, and no name that isn't a token nor value with a CR, an LF or a NUL, as there. With
+/// them come the names of the fields left out for that, for `App::warn_left_out`.
+fn response_parts(mut response: Response, head_only: bool) -> (u16, Vec<Field>, Vec<u8>, Vec<String>) {
     let status = response.status();
     let body = response.take_body();
+    let mut left_out = Vec::new();
     let mut fields = Vec::with_capacity(response.headers().iter().count() + 2);
     for (name, value) in response.headers().iter() {
-        let value = value.trim_matches(|c| c == ' ' || c == '\t');
-        if !is_passed_on(name) || value.bytes().any(|byte| byte == 0 || byte == b'\r' || byte == b'\n') {
+        let lower = name.to_ascii_lowercase();
+        if is_ours(&lower) {
             continue;
         }
-        fields.push(Field::new(&name.to_ascii_lowercase(), value));
+        let value = value.trim_matches(|c| c == ' ' || c == '\t');
+        if !head::is_token(name.as_bytes()) || !wire::is_clean(value.as_bytes()) {
+            left_out.push(name.clone());
+            continue;
+        }
+        fields.push(Field::new(&lower, value));
     }
     fields.push(Field::new("date", &http_date_now()));
     if status.forbids_body() {
-        return (status.code(), fields, Vec::new());
+        return (status.code(), fields, Vec::new(), left_out);
     }
     fields.push(Field::new("content-length", &body.len().to_string()));
-    (status.code(), fields, if head_only { Vec::new() } else { body })
+    (status.code(), fields, if head_only { Vec::new() } else { body }, left_out)
 }
 
 /// The poller's look at every HTTP/2 connection: the protocol's timeouts, a lingering connection whose time is up,

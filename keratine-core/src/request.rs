@@ -91,6 +91,10 @@ impl Request {
         self.remote_addr = Some(address);
     }
 
+    pub(crate) fn drop_body(&mut self) {
+        self.body = Vec::new();
+    }
+
     pub(crate) fn set_path_params(&mut self, params: Vec<(String, String)>) {
         self.path_params = params;
     }

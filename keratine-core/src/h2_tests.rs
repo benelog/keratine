@@ -238,6 +238,33 @@ fn answers_a_request_as_http1_does() {
 }
 
 #[test]
+fn a_header_that_cannot_be_sent_is_logged_by_its_name_as_over_http1() {
+    use crate::tests::{left_out_app, Captured, LEFT_OUT_LINES};
+    let memory = Captured::new("%level %logger %msg");
+    let server = left_out_app(&memory);
+    let mut client = H2Client::connect(server.port(), &[]);
+    let mut ask = |id: u32, path: &str| {
+        client.get(id, path);
+        client.answers(&[id]).0.remove(0)
+    };
+
+    assert_eq!(ask(1, "/go/home").field("location").as_deref(), Some("https://secret.example/home"));
+    let own = ask(3, "/own");
+    assert_eq!(own.field("content-length").as_deref(), Some("3"));
+    assert!(own.field("connection").is_none() && own.field("transfer-encoding").is_none());
+    assert_eq!(memory.lines(), Vec::<String>::new());
+
+    let redirect = ask(5, "/go/a%0D%0AX-Injected:%201");
+    assert_eq!(redirect.status, "302");
+    assert!(redirect.field("location").is_none() && redirect.field("x-injected").is_none());
+    let two = ask(7, "/two");
+    assert_eq!((two.field("x-fine").as_deref(), two.body.as_slice()), (Some("yes"), &b"two"[..]));
+    assert!(two.fields.iter().all(|field| !field.value.starts_with(b"secret")));
+    server.stop();
+    assert_eq!(memory.lines(), LEFT_OUT_LINES);
+}
+
+#[test]
 fn answers_several_streams_of_one_connection_at_once() {
     // Eight workers, of which one connection may have six.
     let server = h2_app(ServerConfig { workers: 8, ..ServerConfig::default() });

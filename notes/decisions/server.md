@@ -150,6 +150,19 @@ A HEAD route beside a GET one stays too, since HEAD falls back to GET and a rout
 A name that comes twice in one pattern panics as well, as `/a/{id}/b/{id}`, where `path_param("id")` gave the first and nothing gave the second.
 A warning in the log was rejected: a route that never runs has no use to anyone, so the program shouldn't start with it.
 
+A response's header that can't be sent is logged by its name, at `WARN` to `keratine.app` (#152).
+One whose name isn't a token, or whose value has a CR, an LF or a NUL, is left out of the response, which keeps a value from adding a header; a redirect whose `Location` was built from input with a line break then went out as a 302 with none, and its author saw a blank page and no line.
+The line has the request's method and path, escaped by `for_log`, and the names, escaped too, as `keratine: GET /go was answered without Location: …`; the value stays out, since it may be a secret, as a `Set-Cookie`'s is.
+It is `keratine.app` and not `keratine.server`, since the handler or the filter that wrote the header is what has to change, as with a 5xx.
+A header that the server writes itself and drops from a handler's response gets no line, whatever its value: `Content-Length`, `Date`, `Connection` and `Transfer-Encoding`, and over HTTP/2 the others that `is_ours` in `h2.rs` lists.
+A client that finds a route with such a header can cause a line for each request, and no more, since one response's names share a line; that is what `log_requests` and a 5xx cost already, so nothing counts or bounds them, and `keratine.app=error` turns them off.
+Through an `Async` appender's default a `WARN` waits for room where a request line is dropped, so such a flood slows its own requests down before it loses a warning.
+A response with nothing wrong isn't looked at twice.
+Over HTTP/1.1 `head_bytes` checks every byte as before, and its contract is as it was: `response_bytes` compares the length that came back with that of the lines it gave, and looks for the line that is missing only if they differ; over HTTP/2 `response_parts` had the check in its own loop.
+Both give the names back to the caller, which has the request again from `App::run`, without its body.
+A check in `App::handle` was rejected: it would show the warning to a test that has no server, and put the request's trace id on it, which has ended by the time the response is written, but it would read every header twice, and could come to disagree with what the server leaves out.
+A 500 in place of the response was rejected too, since a client could then turn a page that works but for one header into an error.
+
 ## Shards of workers, and how many (#59)
 
 `workers` was 32 on any machine, every worker waited on one `epoll` set, and every park and unpark took one `Mutex` over the one table of parked connections.

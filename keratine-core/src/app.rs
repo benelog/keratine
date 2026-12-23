@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use kera_json::Json;
-use kera_log::{info, Level, Logger};
+use kera_log::{info, warn, Level, Logger};
 
 use crate::observe::{Outcome, Refused, RequestObserver};
 use crate::router::{split_path, Lookup, PathPattern, Router};
@@ -71,7 +71,7 @@ impl Draining {
 
 /// The loggers that Keratine's own messages go to, all named from the application's logger.
 pub(crate) struct Logs {
-    /// `keratine.app`: a 5xx's message.
+    /// `keratine.app`: a 5xx's message, and the headers of a response that can't be sent.
     pub(crate) app: Logger,
     /// `keratine.requests`: each request, with `log_requests`.
     pub(crate) requests: Logger,
@@ -277,6 +277,12 @@ impl App {
 
     /// Runs one request through the filters and the router.
     pub fn handle(&self, request: Request) -> Response {
+        self.run(request).0
+    }
+
+    /// `handle`, with the request given back for `warn_left_out`, without its body, whose memory goes as the handler is
+    /// done.
+    pub(crate) fn run(&self, request: Request) -> (Response, Request) {
         let started = Instant::now();
         let mut request = request;
         for observer in &self.observers {
@@ -299,7 +305,25 @@ impl App {
                 observer.finished(&request, &outcome);
             }
         }
-        response
+        request.drop_body();
+        (response, request)
+    }
+
+    /// Logs the names of the headers that the server left out of the response to `request`, if there are any, in one
+    /// line: those whose name isn't a token, or whose value has a CR, an LF or a NUL (#152). The values stay out of the
+    /// log, since one may be a secret, as a cookie's is.
+    pub(crate) fn warn_left_out(&self, request: &Request, names: &[String]) {
+        if names.is_empty() || !self.logs.app.enabled(Level::Warn) {
+            return;
+        }
+        let names = names.join(", ");
+        warn!(
+            self.logs.app,
+            "keratine: {} {} was answered without {}: a header's name has to be a token, and its value can't have a CR, an LF or a NUL",
+            request.method(),
+            for_log(request.path(), false),
+            for_log(&names, false)
+        );
     }
 
     /// Tells the observers of a request that the server refused before it reached `handle`.

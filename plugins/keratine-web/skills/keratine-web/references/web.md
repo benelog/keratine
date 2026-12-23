@@ -168,6 +168,8 @@ What the server does with a response:
 
 - It writes `Content-Length`, `Date` and `Connection` itself, and drops those and `Transfer-Encoding` if a handler set them.
 - It leaves out a header whose name is not a token or whose line holds a CR, an LF or a NUL. No value taken from input can add a header to a response; the build proves it.
+  Each response that loses one logs a line at `WARN` to `keratine.app` with the method, the path and the header's name, never its value: `keratine: GET /go was answered without Location: a header's name has to be a token, and its value can't have a CR, an LF or a NUL`.
+  The server's own four get no line. `TestClient` and `App::handle` have no server, so there the header is still in the response, and nothing is logged.
 - A status that forbids a body (1xx, 204, 304) is sent without one.
 
 ## Errors

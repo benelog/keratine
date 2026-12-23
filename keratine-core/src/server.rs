@@ -2089,10 +2089,12 @@ fn answer(shared: &Shared, mut conn: Conn, head: Head, body: Vec<u8>) -> Option<
     }
     request.set_remote_addr(conn.peer.to_string());
     request.set_secure(conn.link.is_secure());
-    let response = shared.app.handle(request);
+    let (response, request) = shared.app.run(request);
     // Read after the handler, so that a server that began to drain or to stop meanwhile says so in this response.
     let keep_alive = head.keep_alive && !shared.draining.load(Ordering::SeqCst) && !shared.stopping.load(Ordering::SeqCst);
-    let out = response_bytes(response, conn.is_head, keep_alive, head.is_http10);
+    let (out, left_out) = response_bytes(response, conn.is_head, keep_alive, head.is_http10);
+    shared.app.warn_left_out(&request, &left_out);
+    drop(request);
     send_on(shared, conn, Outgoing::new(out), keep_alive, None)
 }
 
@@ -2331,7 +2333,7 @@ fn refuse(shared: &Shared, mut conn: Conn, failure: Failure, asked: Option<Asked
             is_secure: conn.link.is_secure(),
             elapsed: conn.started.elapsed(),
         });
-        if conn.link.send(&response_bytes(refusal(status), conn.is_head, false, false)).is_ok() {
+        if conn.link.send(&response_bytes(refusal(status), conn.is_head, false, false).0).is_ok() {
             return linger(shared, conn);
         }
     }
@@ -2388,10 +2390,6 @@ pub(crate) fn refusal(status: Status) -> Response {
     response
 }
 
-fn is_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
-}
-
 fn parse_head(raw: &[u8]) -> Result<Head, Failure> {
     let bad = Failure::Answer(Status::BAD_REQUEST);
     let parsed = match head::parse_head(raw) {
@@ -2430,10 +2428,12 @@ fn parse_head(raw: &[u8]) -> Result<Head, Failure> {
 
 // ---- Responses
 
-/// A response's bytes on an HTTP/1.1 connection: its head, and its body unless the request's method was HEAD.
-fn response_bytes(mut response: Response, head_only: bool, keep_alive: bool, is_http10: bool) -> Vec<u8> {
+/// A response's bytes on an HTTP/1.1 connection: its head, and its body unless the request's method was HEAD. With them
+/// come the names of the headers that can't be sent and were left out, for `App::warn_left_out`.
+fn response_bytes(mut response: Response, head_only: bool, keep_alive: bool, is_http10: bool) -> (Vec<u8>, Vec<String>) {
     let status = response.status();
     let body = response.take_body();
+    let mut left_out = Vec::new();
     let mut lines: Vec<Vec<u8>> = Vec::with_capacity(response.headers().iter().count() + 4);
     lines.push(format!("HTTP/1.1 {} {}", status.code(), status.reason()).into_bytes());
     for (name, value) in response.headers().iter() {
@@ -2441,7 +2441,11 @@ fn response_bytes(mut response: Response, head_only: bool, keep_alive: bool, is_
             || name.eq_ignore_ascii_case("Transfer-Encoding")
             || name.eq_ignore_ascii_case("Connection")
             || name.eq_ignore_ascii_case("Date");
-        if is_ours || name.is_empty() || !name.bytes().all(is_token_byte) {
+        if is_ours {
+            continue;
+        }
+        if !head::is_token(name.as_bytes()) {
+            left_out.push(name.clone());
             continue;
         }
         let mut line = Vec::with_capacity(name.len() + 2 + value.len());
@@ -2461,8 +2465,16 @@ fn response_bytes(mut response: Response, head_only: bool, keep_alive: bool, is_
     }
     // A line with a CR, an LF or a NUL in it is left out, so no value can add a header of its own.
     let mut out = wire::head_bytes(&lines);
+    // `head_bytes` has looked at every byte, and its length tells whether it left a line out, so a response with nothing
+    // wrong isn't looked at again.
+    if out.len() < lines.iter().map(|line| line.len() + 2).sum::<usize>() + 2 {
+        for line in lines.iter().filter(|line| !wire::is_clean(line)) {
+            let name = line.split(|&byte| byte == b':').next().unwrap_or_default();
+            left_out.push(String::from_utf8_lossy(name).into_owned());
+        }
+    }
     if !head_only && !status.forbids_body() {
         out.extend_from_slice(&body);
     }
-    out
+    (out, left_out)
 }
