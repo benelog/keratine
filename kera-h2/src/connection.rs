@@ -100,6 +100,21 @@ struct Stream {
     failure: Option<H2Error>,
 }
 
+impl Stream {
+    /// Why the stream failed, once the caller has taken what comes before the failure: the head and the data that came
+    /// before the peer reset the stream or the connection failed, which the caller would have had if it had polled
+    /// between the two. A refused stream gives its error at once, since its request may go again, and so does one that
+    /// this side reset, since a malformed response isn't to be taken (8.1.1).
+    fn failure_now(&self) -> Option<&H2Error> {
+        let failure = self.failure.as_ref()?;
+        let after_the_rest = matches!(failure, H2Error::Reset(_) | H2Error::GoAway { .. } | H2Error::Connection(..));
+        if after_the_rest && (self.head.is_some() || !self.data.is_empty()) {
+            return None;
+        }
+        Some(failure)
+    }
+}
+
 /// A field block that HEADERS started and that waits for CONTINUATION.
 struct OpenBlock {
     stream: u32,
@@ -372,7 +387,9 @@ impl Connection {
     }
 
     /// Takes what came on the stream since the last poll, and gives back to the peer's windows what the caller took.
-    /// A stream that failed gives its error, every time it is polled.
+    /// A stream that the peer reset, or whose connection failed, gives the head and the data that came before that first,
+    /// with `ended` false, and then its error, every time it is polled; one that the peer refused or that this side reset
+    /// gives its error at once.
     pub fn poll(&mut self, id: u32) -> Result<Progress, H2Error> {
         let progress = self.poll_held(id)?;
         self.consume(id, progress.data.len());
@@ -383,12 +400,15 @@ impl Connection {
     /// it back by `consume` as it uses it, so that data it holds unread holds the peer at the stream's window.
     pub fn poll_held(&mut self, id: u32) -> Result<Progress, H2Error> {
         let at = self.index(id)?;
-        if let Some(failure) = &self.streams[at].failure {
+        if let Some(failure) = self.streams[at].failure_now() {
             return Err(failure.clone());
         }
         let stream = &mut self.streams[at];
         let head = stream.head.take();
         let data = std::mem::take(&mut stream.data);
+        if stream.failure.is_some() {
+            return Ok(Progress { head, data, ended: false, trailers: Vec::new() });
+        }
         let ended = stream.state.peer_ended();
         let trailers = std::mem::take(&mut stream.trailers);
         Ok(Progress { head, data, ended, trailers })
@@ -515,7 +535,8 @@ impl Connection {
     }
 
     /// A stream error: RST_STREAM with `code`, unless this side has reset the stream already, and the stream fails
-    /// with `error` if it hadn't failed. What it held of the body gives the connection's window back.
+    /// with `error` if it hadn't failed. What it held of the body then gives the connection's window back; a stream that
+    /// had failed keeps what the caller is still to take.
     fn reset_stream(&mut self, at: usize, code: ErrorCode, error: H2Error) {
         let stream = &mut self.streams[at];
         let (state, sends) = streams::reset_here(stream.state);
@@ -523,9 +544,10 @@ impl Connection {
             write::rst_stream(&mut self.output, stream.id, code.0);
         }
         stream.state = state;
-        if stream.failure.is_none() {
-            stream.failure = Some(error);
+        if stream.failure.is_some() {
+            return;
         }
+        stream.failure = Some(error);
         let held = std::mem::take(&mut stream.data).len();
         self.give_back(None, held);
     }
@@ -792,7 +814,12 @@ impl Connection {
             // A server that answered whole may stop the request's body this way (8.1).
             return Ok(());
         }
-        stream.failure = Some(if code == ErrorCode::REFUSED_STREAM { H2Error::Refused } else { H2Error::Reset(code) });
+        if code != ErrorCode::REFUSED_STREAM {
+            // What came before is the caller's, and gives the connection's window back once it is taken or let go.
+            stream.failure = Some(H2Error::Reset(code));
+            return Ok(());
+        }
+        stream.failure = Some(H2Error::Refused);
         let held = std::mem::take(&mut stream.data).len();
         self.give_back(None, held);
         Ok(())

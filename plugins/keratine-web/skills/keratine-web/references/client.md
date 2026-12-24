@@ -108,6 +108,7 @@ fn download(client: &Client, url: &str, file: &mut std::fs::File) -> Result<u64,
 - **`body_timeout` bounds each wait for more of the body**, not the whole of it, since such a body may never end. A caller that wants a deadline for the whole checks the time between reads and drops the response.
 - **Over HTTP/2, a head may come before the request's body has gone**, and the reads of the response then send the rest of it. A caller that needs the request to arrive whole reads the response to its end; one that drops it resets the stream.
 - **A chunk of a chunked HTTP/1.1 body is held whole until it ends**, so one chunk is held to `max_body_bytes`; servers send chunks of a few KiB.
+- **A body that the server cuts gives what came of it first, and then the failure**: `BodyCut` over HTTP/1.1, and `Http2` over HTTP/2, where the server resets the stream. So a caller that acts on each piece as it comes has to be able to undo it, or wait for the end.
 - After a failure, every later read gives it again.
 
 JSON goes out as text and comes back through `Json::parse`:

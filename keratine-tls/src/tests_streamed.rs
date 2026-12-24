@@ -95,19 +95,15 @@ fn a_body_larger_than_every_buffer_comes_as_it_is_made() {
 
 #[test]
 fn a_body_that_fails_halfway_is_an_error_to_its_client() {
-    // It fails only once the client has read what came before, since over HTTP/2 a reset that follows at once may overtake
-    // it in the client.
-    let (has_read, reads) = channel::<()>();
-    let reads = Arc::new(Mutex::new(reads));
+    // It fails at once after its first piece, so the client may find the two in one read.
     let mut app = App::new();
-    app.get("/fails", move |_: &Request| {
-        let (mut left, reads) = (1, reads.clone());
+    app.get("/fails", |_: &Request| {
+        let mut left = 1;
         Ok(Response::stream("text/plain", move || {
             left -= 1;
             if left >= 0 {
                 return Ok(Some(b"half".to_vec()));
             }
-            let _ = reads.lock().unwrap().recv_timeout(Duration::from_secs(10));
             Err(HttpError::internal("the table went away"))
         }))
     });
@@ -115,7 +111,6 @@ fn a_body_that_fails_halfway_is_an_error_to_its_client() {
     for (http2, origin) in ways(&server) {
         let mut response = get(http2, &format!("{}/fails", origin));
         assert_eq!(read(&mut response, 4), b"half");
-        has_read.send(()).unwrap();
         let failed = response.read_body(&mut [0u8; 16]);
         if http2 {
             assert!(matches!(failed, Err(ClientError::Http2(_))), "{:?}", failed);

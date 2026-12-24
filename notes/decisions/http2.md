@@ -98,6 +98,25 @@ Giving the window back when the data is taken from the stream, as `send` does, w
 Data held unread holds the connection's window as well, so four readers that stop at once fill its 1 MiB and the connection's other streams wait for them; giving the connection's window back as data comes, and holding only the streams', was left out, since the connection's window is what bounds the streams together, to 1 MiB rather than 256 KiB for each of up to 100.
 A body dropped before its end resets its stream with `CANCEL`, and gives back what it held, and the connection goes on; once the stream ends, it is released at once, with what is left of the data the caller's.
 The stream frames the body, so `framing()` is `Length` of a `content-length` that `kera_h2` holds the DATA to, `UntilClose` without one, or `Empty`.
+
+What a caller gets of a stream that the server reset (#186) is what came before the reset, and then the error, `H2Error::Reset` with the server's code, at every read after that.
+Before, `on_rst_stream` dropped what the caller hadn't taken and `poll` gave the failure first, so a server that sent a piece and then failed gave its client the piece or not by whether a read fell between the two frames.
+Now the stream keeps its head and data beside its failure, and `poll` and `poll_held` give them first, with `ended` false even if the server had ended its response, since the reset says that something went wrong with it.
+A connection that fails, by the server's GOAWAY with an error or by a frame that breaks the protocol, fails its streams the same way: what each had comes first.
+Where the socket ends or fails, no stream has a failure of its own, and `H2Body::fetch` already took what the stream had before it looked at the connection's failure.
+`send_streaming` that finds the head, data and the reset in one read returns the head, then the piece, and then the error, and with no data the head and then the error: it is what a caller gets when the frames come apart, and what HTTP/1.1 gives before `BodyCut`.
+The error at once was rejected there, since the status is worth having and the same response would again end in one of two ways by chance.
+Two kinds of failure are still given at once, and drop what came:
+
+- `Refused` says that the server didn't act on the request, which goes again on another connection, so nothing of this stream is an answer.
+- `Malformed` and `ResetHere` are this side's resets of a response that broke the protocol, which a client must not accept (8.1.1); of such a body the caller has what it read before the fault was found, as before.
+
+`send` gives the error and no body, as before.
+One thing changed for it: a head that came in one read with the reset now counts as an answer, as one that came earlier did, so an idempotent request on a kept connection isn't sent again after it.
+What the caller hasn't taken of a stream that was reset still holds the connection's window, and is given back once: when `poll` takes it, by `consume` after `poll_held`, or when the stream is released with it untaken.
+A frame that comes on the stream after the reset is answered with `STREAM_CLOSED` as before, and takes nothing from the caller.
+A `failure` that dropped the head and the data as it was set, beside a second one that waited for them, was rejected for one function, `Stream::failure_now`, that says which failures wait.
+
 A connection that no pool holds, because the client keeps no connections or has gone, is closed by the body when its stream ends, which it knows by being the connection's last `Arc`.
 
 For the pool, a connection is idle while it holds no stream (#55).
@@ -124,11 +143,13 @@ Five more are about a head that comes before the body has gone (#106), four of t
 `send` and `send_streaming` each get 200,000 bytes and 2 MiB back whole, the second past the 256 KiB that the response may hold, a streamed response dropped with most of its request unsent leaves the connection to the next request, a `max_body_bytes` of 64 KiB refuses the echo while it is being sent, and a body that takes 650 ms to send isn't cut by a `body_timeout` of 300 ms.
 The fifth server never opens the window and drips its response, a byte each 50 ms, and the request times out at `write_timeout`.
 All five failed before the change.
+Tests in both crates put a head, data and the reset, or a GOAWAY with an error, in one read (#186), and get the data and then the error; one in `kera-h2` lets go of such data in each of four ways and sees the connection's window given back once, with another stream's data held so that a second time would show.
 Others send a second request over the first one's connection with a body of 100,000 bytes, more than a stream's first window, which waits for the server's WINDOW_UPDATEs; fail one request with a body shorter than its `content-length` and another with `transfer-encoding` while a third goes on over the same connection; and send a POST again on a new connection after `REFUSED_STREAM` and GOAWAY.
 
 On 20 December 2026, `bazel run //keratine-client:live_check -- http://example.com/ https://www.google.com/ https://github.com/ https://example.com/ https://www.google.com/robots.txt` fetched every `https` URL over HTTP/2, each twice and then four times at once, and the four shared the origin's one connection: `www.google.com` (91,144 bytes in 441 ms on a new connection, then 155 ms on the kept one), `github.com` (532,987 bytes, past a stream's 256 KiB window, in 158 ms and then 83 ms), `example.com`, and Google's `robots.txt`; `http://example.com/` came over HTTP/1.1, as before.
 On 20 December 2026, after #45, the same run fetched each `https` URL four times at once on a new client as well, which had no connection yet: each origin got one HTTP/2 connection, which one fetch opened and the other three took, at 430 to 489 ms for `www.google.com` and 180 ms for `github.com`.
 On 22 December 2026, after #99, #106 and #103, both runs passed again, each `https` fetch over HTTP/2; they send no request bodies, so #106 is checked by the tests on the loopback alone.
+On 25 December 2026, after #186, `bazel run //keratine-client:live_check` passed again, with `www.google.com` over HTTP/2; no live server resets a stream for it, so #186 is checked by the tests on the loopback alone.
 
 Left out, for now:
 

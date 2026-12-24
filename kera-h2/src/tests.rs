@@ -707,6 +707,128 @@ fn reads_goaway_and_refused_streams() {
 }
 
 #[test]
+fn gives_what_came_before_a_reset_and_then_the_error() {
+    let (mut h2, mut peer) = open();
+    let mut bytes = peer.headers(1, &[(":status", "200")], false);
+    bytes.extend_from_slice(&data(1, b"half", false));
+    bytes.extend_from_slice(&raw(4, frame::RST_STREAM, 0, 1, &[0, 0, 0, 2]));
+    // One more frame on the stream, which is answered, and takes nothing from the caller.
+    bytes.extend_from_slice(&data(1, b"late", false));
+    h2.receive(&bytes).unwrap();
+    assert!(h2.has_progress(1));
+    let progress = h2.poll(1).unwrap();
+    assert_eq!((progress.head.unwrap().status, progress.data.as_slice(), progress.ended), (200, &b"half"[..], false));
+    assert!(h2.has_progress(1));
+    for _ in 0..2 {
+        assert_eq!(h2.poll(1).unwrap_err(), H2Error::Reset(ErrorCode::INTERNAL_ERROR));
+    }
+    assert!(h2.is_open());
+
+    // A whole response that a reset follows while the request's body is still to go isn't given as ended.
+    let mut h2 = Connection::new(Config::default());
+    h2.receive(&settings(&[])).unwrap();
+    let id = h2.open_stream(&get(), false).unwrap();
+    let mut bytes = Peer::new().headers(id, &[(":status", "200")], false);
+    bytes.extend_from_slice(&data(id, b"whole", true));
+    bytes.extend_from_slice(&raw(4, frame::RST_STREAM, 0, id, &[0, 0, 0, 2]));
+    h2.receive(&bytes).unwrap();
+    let progress = h2.poll(id).unwrap();
+    assert_eq!((progress.data.as_slice(), progress.ended), (&b"whole"[..], false));
+    assert_eq!(h2.poll(id).unwrap_err(), H2Error::Reset(ErrorCode::INTERNAL_ERROR));
+}
+
+#[test]
+fn gives_what_came_before_the_connection_failed_and_then_the_error() {
+    // The peer's GOAWAY with an error, and a frame that breaks the protocol.
+    for last in [raw(8, frame::GOAWAY, 0, 0, &[0, 0, 0, 1, 0, 0, 0, 2]), raw(4, frame::RST_STREAM, 0, 0, &[0, 0, 0, 2])] {
+        let (mut h2, mut peer) = open();
+        let mut bytes = peer.headers(1, &[(":status", "200")], false);
+        bytes.extend_from_slice(&data(1, b"half", false));
+        bytes.extend_from_slice(&last);
+        let _ = h2.receive(&bytes);
+        let failure = h2.failure().unwrap().clone();
+        let progress = h2.poll(1).unwrap();
+        assert_eq!((progress.head.unwrap().status, progress.data.as_slice(), progress.ended), (200, &b"half"[..], false));
+        assert_eq!(h2.poll(1).unwrap_err(), failure);
+    }
+}
+
+#[test]
+fn a_refused_or_malformed_response_is_an_error_at_once() {
+    let ends: [(Vec<u8>, H2Error); 3] = [
+        (raw(4, frame::RST_STREAM, 0, 1, &[0, 0, 0, 7]), H2Error::Refused),
+        (raw(8, frame::GOAWAY, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 0]), H2Error::Refused),
+        (data(1, b"more", false), H2Error::Malformed("more DATA than content-length")),
+    ];
+    for (end, error) in ends {
+        let (mut h2, mut peer) = open();
+        let mut bytes = peer.headers(1, &[(":status", "200"), ("content-length", "4")], false);
+        bytes.extend_from_slice(&data(1, b"half", false));
+        bytes.extend_from_slice(&end);
+        h2.receive(&bytes).unwrap();
+        assert_eq!(h2.poll(1).unwrap_err(), error);
+    }
+}
+
+/// The increments of the WINDOW_UPDATEs for the connection in `h2`'s output, which has none for a stream.
+fn connection_updates(h2: &mut Connection) -> Vec<u32> {
+    let sent = frames(&h2.take_output());
+    let updates = sent.iter().filter(|(header, _)| header.kind == frame::WINDOW_UPDATE);
+    updates
+        .map(|(header, payload)| {
+            assert_eq!(header.stream, 0);
+            frame::window_update(payload).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn a_reset_streams_data_gives_the_connections_window_back_once() {
+    // How the caller lets go of the data that came before the reset: it takes it by `poll`, takes it by `poll_held`
+    // and uses it, releases the stream with what it took held, or releases it with nothing taken.
+    for way in 0..4 {
+        let mut h2 = Connection::new(Config { stream_window: 65536, connection_window: 65536, ..Config::default() });
+        h2.receive(&settings(&[])).unwrap();
+        h2.open_stream(&get(), true).unwrap();
+        let other = h2.open_stream(&get(), true).unwrap();
+        h2.take_output();
+        let mut peer = Peer::new();
+        let mut bytes = peer.headers(1, &[(":status", "200")], false);
+        bytes.extend_from_slice(&peer.headers(other, &[(":status", "200")], false));
+        // The other stream's data is held too, so that bytes given back twice would be taken from what it holds.
+        bytes.extend_from_slice(&data(other, &[0; 16384], false));
+        bytes.extend_from_slice(&data(1, &[0; 16384], false));
+        bytes.extend_from_slice(&data(1, &[0; 16384], false));
+        bytes.extend_from_slice(&raw(4, frame::RST_STREAM, 0, 1, &[0, 0, 0, 2]));
+        h2.receive(&bytes).unwrap();
+        // The caller has taken nothing, so the window stays spent.
+        assert_eq!(connection_updates(&mut h2), Vec::<u32>::new());
+        match way {
+            0 => assert_eq!(h2.poll(1).unwrap().data.len(), 32768),
+            1 | 2 => {
+                assert_eq!(h2.poll_held(1).unwrap().data.len(), 32768);
+                assert_eq!(connection_updates(&mut h2), Vec::<u32>::new());
+                if way == 2 {
+                    h2.release(1);
+                    assert_eq!(connection_updates(&mut h2), Vec::<u32>::new());
+                }
+                h2.consume(1, 32768);
+            }
+            _ => h2.release(1),
+        }
+        assert_eq!(connection_updates(&mut h2), vec![32768], "way {}", way);
+        // Nothing is given back again: the other stream's 16,384 bytes are then all that waits, short of the half window
+        // at which an update goes, which a second giving back would reach.
+        h2.release(1);
+        assert_eq!(connection_updates(&mut h2), Vec::<u32>::new());
+        assert_eq!(h2.poll_held(other).unwrap().data.len(), 16384);
+        h2.receive(&data(other, &[0; 16384], false)).unwrap();
+        h2.consume(other, 16384);
+        assert_eq!(connection_updates(&mut h2), Vec::<u32>::new());
+    }
+}
+
+#[test]
 fn refuses_data_and_headers_after_the_end_of_the_response() {
     let (mut h2, mut peer) = open();
     h2.receive(&peer.headers(1, &[(":status", "200")], true)).unwrap();
@@ -730,6 +852,7 @@ fn answers_frames_after_the_peers_reset_with_stream_closed() {
     h2.take_output();
     h2.receive(&raw(4, frame::WINDOW_UPDATE, 0, 1, &[0, 0, 0, 1])).unwrap();
     assert_eq!(rst_code(&h2.take_output(), 1), Some(ErrorCode::STREAM_CLOSED.0));
+    assert!(h2.poll(1).unwrap().head.is_some());
     assert_eq!(h2.poll(1).unwrap_err(), H2Error::Reset(ErrorCode::CANCEL));
     // Once this side has reset the stream, what comes on it is ignored, and RST_STREAM is never answered (5.4.2).
     h2.receive(&raw(4, frame::RST_STREAM, 0, 1, &[0, 0, 0, 8])).unwrap();

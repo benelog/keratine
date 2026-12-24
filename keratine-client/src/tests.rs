@@ -1616,6 +1616,101 @@ fn a_streamed_response_whose_connection_ends_right_after_it_is_returned() {
     server.join().unwrap();
 }
 
+/// A server that answers the one request of each of two connections with a head and, on the second, a piece of the body,
+/// and in the same write what `end` gives for the stream.
+fn serve_a_cut_stream(end: fn(u32) -> Vec<u8>) -> (u16, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        for piece in [&b""[..], &b"half"[..]] {
+            let mut peer = H2Peer::accept(&listener);
+            let request = peer.requests(1).remove(0);
+            let mut out = peer.head_frame(request.id, &[(":status", "200")], false);
+            if !piece.is_empty() {
+                kera_h2::write::data(&mut out, request.id, piece, false);
+            }
+            out.extend_from_slice(&end(request.id));
+            peer.write(&out);
+            peer.drain();
+        }
+    });
+    (port, handle)
+}
+
+/// A streamed response gives its head and what came of its body, and then the error, though all came in one read; a
+/// whole one is an error.
+fn what_came_before_the_cut_is_read(end: fn(u32) -> Vec<u8>) {
+    let (port, server) = serve_a_cut_stream(end);
+    for piece in [&b""[..], &b"half"[..]] {
+        let client = h2_client();
+        let mut response = client.send_streaming(&Request::get(&url(port, "/cut")).unwrap()).unwrap();
+        assert_eq!(response.status(), 200);
+        let mut buffer = [0u8; 16];
+        if !piece.is_empty() {
+            assert_eq!(response.read_body(&mut buffer).unwrap(), piece.len());
+            assert_eq!(&buffer[..piece.len()], piece);
+        }
+        for _ in 0..2 {
+            let error = response.read_body(&mut buffer).unwrap_err();
+            assert!(matches!(error, ClientError::Http2(_)), "{:?}", error);
+        }
+        assert!(!response.is_ended());
+    }
+    server.join().unwrap();
+
+    let (port, server) = serve_a_cut_stream(end);
+    for _ in 0..2 {
+        let error = h2_client().get(&url(port, "/cut")).unwrap_err();
+        assert!(matches!(error, ClientError::Http2(_)), "{:?}", error);
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn what_came_before_a_reset_is_read_and_then_the_error() {
+    what_came_before_the_cut_is_read(|id| {
+        let mut out = Vec::new();
+        kera_h2::write::rst_stream(&mut out, id, kera_h2::ErrorCode::INTERNAL_ERROR.0);
+        out
+    });
+}
+
+#[test]
+fn a_request_answered_with_a_head_and_a_reset_doesnt_go_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let mut peer = H2Peer::accept(&listener);
+        let first = peer.requests(1).remove(0);
+        peer.head(first.id, &[(":status", "200")], true);
+        let second = peer.requests(1).remove(0);
+        let mut out = peer.head_frame(second.id, &[(":status", "200")], false);
+        kera_h2::write::data(&mut out, second.id, b"half", false);
+        kera_h2::write::rst_stream(&mut out, second.id, kera_h2::ErrorCode::INTERNAL_ERROR.0);
+        peer.write(&out);
+        // What else the client sends, until it closes.
+        let more = peer.requests(1).len();
+        listener.set_nonblocking(true).unwrap();
+        (more, listener.accept().is_ok())
+    });
+    let client = h2_client();
+    assert_eq!(client.get(&url(port, "/first")).unwrap().status(), 200);
+    // An idempotent request on a kept connection, which would go again if it hadn't been answered.
+    let error = client.get(&url(port, "/second")).unwrap_err();
+    assert!(matches!(error, ClientError::Http2(kera_h2::H2Error::Reset(kera_h2::ErrorCode::INTERNAL_ERROR))), "{:?}", error);
+    drop(client);
+    assert_eq!(server.join().unwrap(), (0, false));
+}
+
+#[test]
+fn what_came_before_the_connection_failed_is_read_and_then_the_error() {
+    what_came_before_the_cut_is_read(|id| {
+        let mut out = Vec::new();
+        kera_h2::write::goaway(&mut out, id, kera_h2::ErrorCode::INTERNAL_ERROR.0, b"");
+        out
+    });
+}
+
 /// Reads frames until `count` bytes of a request's DATA have come, without giving their window back. Gives the stream.
 fn read_unanswered(peer: &mut H2Peer, count: usize) -> u32 {
     let mut read = 0;

@@ -22,7 +22,8 @@ use crate::{ClientConfig, ClientError, Phase};
 /// The head's methods are those of `Response`. `trailers()` is empty until the body has been read to its end.
 /// `read_body` gives a failure as a `ClientError`, and `Read::read` as an `io::Error` of the same text, of kind
 /// `UnexpectedEof` for `BodyCut`, `TimedOut` for a timeout and `InvalidData` for a refused body or trailers.
-/// After a failure, every read gives it again.
+/// A body that the server cuts gives what came of it first, and then the failure: `BodyCut` over HTTP/1.1, and `Http2`
+/// over HTTP/2, where the server resets the stream. After a failure, every read gives it again.
 pub struct StreamingResponse {
     /// The head, with no body, and the trailers once the body has ended.
     head: Response,
