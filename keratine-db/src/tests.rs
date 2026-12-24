@@ -390,6 +390,60 @@ fn urls_come_apart() {
     }
 }
 
+/// Secrets as someone who doesn't escape them writes them into a URL, whose every piece `leaks` knows: three pieces with
+/// each two of the characters that mean something in a URL between them, and some that look like a port or an option.
+fn unescaped_secrets() -> Vec<String> {
+    let marks = ["?", "@", "/", ":", "&", "=", "#", "%", "[", "]"];
+    let mut all: Vec<String> = Vec::new();
+    for first in marks {
+        for second in marks {
+            all.push(format!("s3c{}r3t{}m0re", first, second));
+        }
+    }
+    for odd in ["12?m0re", "s3c@12?m0re", "s3c@r3t:12?m0re=1", "?s3c", "s3c?", "s3c?r3t&m0re", "s3c@r3t?m0re=1&s3c"] {
+        all.push(String::from(odd));
+    }
+    all
+}
+
+fn leaks(text: &str) -> bool {
+    ["s3c", "r3t", "m0re"].iter().any(|piece| text.contains(piece))
+}
+
+#[test]
+fn no_part_of_a_secret_is_in_an_error_or_in_debug() {
+    let mut refused = 0;
+    for secret in unescaped_secrets() {
+        for url in [
+            format!("postgres://kera:{}@db.local:5433/todo?sslmode=require", secret),
+            format!("postgres://kera:{}@db.local", secret),
+            format!("libsql://db.local?authToken={}", secret),
+        ] {
+            let said = match DbUrl::parse(&url) {
+                Ok(parsed) => format!("{:?}", parsed),
+                Err(error) => {
+                    refused += 1;
+                    format!("{} {:?}", error, error)
+                }
+            };
+            assert!(!leaks(&said), "{}: {}", url, said);
+        }
+    }
+    assert!(refused > 0);
+}
+
+#[test]
+fn an_unescaped_question_mark_in_a_password_is_refused_with_how_to_escape_it() {
+    for url in ["postgres://kera:pa?ss@h/db", "postgres://kera:p@ss?word@h/db", "postgres://kera:12?34@h/db", "postgres://kera@h/db?application_name=a@b"] {
+        let refused = DbUrl::parse(url).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Usage, "{}", url);
+        assert!(refused.message().contains("%3F") && refused.message().contains("%40"), "{}", refused);
+    }
+    let escaped = DbUrl::parse("postgres://kera:p%40ss%3Fword@h/db?application_name=a%40b").unwrap();
+    assert_eq!((escaped.password.as_str(), escaped.option("application_name")), ("p@ss?word", Some("a@b")));
+    assert_eq!(format!("{:?}", escaped), "DbUrl { scheme: \"postgres\", user: \"kera\", host: \"h\", port: None, database: Some(\"db\"), options: 1 }");
+}
+
 #[test]
 fn rows_come_one_at_a_time_and_batches_add_up() {
     let (db, log, _) = database(1);

@@ -56,7 +56,7 @@ mod value;
 
 pub use connection::{Connect, Connection, Fetch};
 pub use database::Database;
-pub use driver::{percent_decode, scheme_of, DbUrl, Driver, Drivers};
+pub use driver::{percent_decode, scheme_of, split_options, DbUrl, Driver, Drivers};
 pub use error::{DbError, ErrorKind};
 pub use named::{list, IntoParam, NamedParams, Param};
 pub use observe::{DbTarget, StatementEvent, StatementKind, StatementObserver};

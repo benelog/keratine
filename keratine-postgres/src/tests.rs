@@ -355,6 +355,46 @@ fn an_unknown_option_is_refused_by_its_name() {
     }
 }
 
+/// Secrets with what means something in a URL left unescaped, as in `keratine-db`'s tests; `leaks` knows every piece.
+fn unescaped_secrets() -> Vec<String> {
+    let marks = ["?", "@", "/", ":", "&", "=", "#", "%", "[", "]"];
+    let mut all: Vec<String> = Vec::new();
+    for first in marks {
+        for second in marks {
+            all.push(format!("s3c{}r3t{}m0re", first, second));
+        }
+    }
+    for odd in ["12?m0re", "s3c@12?m0re", "s3c@r3t:12?m0re=1", "?s3c", "s3c?", "s3c?r3t&m0re", "s3c@r3t?m0re=1&s3c"] {
+        all.push(String::from(odd));
+    }
+    all
+}
+
+fn leaks(text: &str) -> bool {
+    ["s3c", "r3t", "m0re"].iter().any(|piece| text.contains(piece))
+}
+
+#[test]
+fn no_part_of_a_secret_is_in_an_error_or_in_debug() {
+    for secret in unescaped_secrets() {
+        for url in [
+            format!("postgres://kera:{}@db.local:5433/todo?sslmode=require", secret),
+            format!("postgres://kera:{}@db.local", secret),
+            format!("postgres://kera@db.local/todo?password={}", secret),
+        ] {
+            let said = match PostgresOptions::from_url(&url) {
+                Ok(options) => format!("{:?}", options),
+                Err(error) => format!("{} {:?}", error, error),
+            };
+            assert!(!leaks(&said), "{}: {}", url, said);
+            if let Err(error) = Drivers::new().with(PostgresDriver).open(&url, PoolConfig::default()) {
+                assert_eq!(error.kind(), ErrorKind::Usage, "{}", url);
+                assert!(!leaks(&format!("{} {:?}", error, error)), "{}: {}", url, error);
+            }
+        }
+    }
+}
+
 #[test]
 fn fields_never_read_past_the_body() {
     let mut fields = Fields::new(&[0, 1, b'a', 0, b'b']);

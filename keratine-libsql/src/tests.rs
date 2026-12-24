@@ -188,10 +188,10 @@ fn an_unknown_option_is_refused_by_its_name() {
         ("tls_cs=s3cret", "tls_cs"),
         ("tls=s3cret", "tls"),
         ("auth_token=s3cret", "auth_token"),
-        ("authToken=s3cret&authtoken=s3cret", "authtoken"),
         ("=s3cret", ""),
         ("tls_ca", "tls_ca"),
-        ("authToken=s3cret&unknown", "unknown"),
+        ("tls_ca=s3cret&unknown", "unknown"),
+        ("authToken=s3cret&tls_ca", "tls_ca"),
     ] {
         // Over https the certificates are read after the options, so the refusal says nothing of them.
         for base in ["http://127.0.0.1:8099", "https://db.local"] {
@@ -203,9 +203,55 @@ fn an_unknown_option_is_refused_by_its_name() {
             assert!(!format!("{} {:?}", refused, refused).contains("s3cret"), "{}", refused);
         }
     }
+    // Behind the token it may be the token's own rest, so it isn't named.
+    for query in ["authToken=abc&s3cret", "authToken=abc&s3cret=1", "authToken=abc&tls_ca=x&s3cret"] {
+        let refused = LibsqlOptions::from_url(&format!("http://127.0.0.1:8099?{}", query)).unwrap_err();
+        assert!(refused.message().contains("%26") && !format!("{:?}", refused).contains("s3cret"), "{}", refused);
+    }
     // An empty piece is no option, and an empty token is none.
     for query in ["?", "?&", "?authToken=abc&", "?&&authToken="] {
         assert!(LibsqlOptions::from_url(&format!("http://127.0.0.1:8099{}", query)).is_ok(), "{}", query);
+    }
+}
+
+/// Secrets with what means something in a URL left unescaped, as in `keratine-db`'s tests; `leaks` knows every piece.
+fn unescaped_secrets() -> Vec<String> {
+    let marks = ["?", "@", "/", ":", "&", "=", "#", "%", "[", "]"];
+    let mut all: Vec<String> = Vec::new();
+    for first in marks {
+        for second in marks {
+            all.push(format!("s3c{}r3t{}m0re", first, second));
+        }
+    }
+    for odd in ["12?m0re", "s3c@12?m0re", "s3c@r3t:12?m0re=1", "?s3c", "s3c?", "s3c?r3t&m0re", "s3c@r3t?m0re=1&s3c"] {
+        all.push(String::from(odd));
+    }
+    all
+}
+
+fn leaks(text: &str) -> bool {
+    ["s3c", "r3t", "m0re"].iter().any(|piece| text.contains(piece))
+}
+
+#[test]
+fn no_part_of_a_secret_is_in_an_error_or_in_debug() {
+    for secret in unescaped_secrets() {
+        for url in [
+            format!("https://db.local?authToken={}", secret),
+            format!("http://127.0.0.1:8099?authToken={}", secret),
+            format!("http://127.0.0.1:8099?auth_token={}", secret),
+            format!("http://kera:{}@127.0.0.1:8099", secret),
+        ] {
+            let said = match LibsqlOptions::from_url(&url) {
+                Ok(options) => format!("{:?}", options),
+                Err(error) => format!("{} {:?}", error, error),
+            };
+            assert!(!leaks(&said), "{}: {}", url, said);
+            if let Err(error) = Drivers::new().with(LibsqlDriver).open(&url, PoolConfig::default()) {
+                assert_eq!(error.kind(), ErrorKind::Usage, "{}", url);
+                assert!(!leaks(&format!("{} {:?}", error, error)), "{}: {}", url, error);
+            }
+        }
     }
 }
 

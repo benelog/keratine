@@ -115,28 +115,27 @@ pub struct DbUrl {
     valueless: Option<String>,
 }
 
-// The password stays out of logs.
+// The password and the options stay out of logs. An option's value may be a secret, as libSQL's token is, and so may its
+// name be, where an `&` that wasn't escaped has cut one in two (#160).
 impl fmt::Debug for DbUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "DbUrl {{ scheme: {:?}, user: {:?}, host: {:?}, port: {:?}, database: {:?}, options: {:?} }}",
-            self.scheme, self.user, self.host, self.port, self.database, self.options
+            "DbUrl {{ scheme: {:?}, user: {:?}, host: {:?}, port: {:?}, database: {:?}, options: {} }}",
+            self.scheme, self.user, self.host, self.port, self.database, self.options.len()
         )
     }
 }
 
 impl DbUrl {
+    /// Takes `url` apart. An error quotes nothing of it, since a password that isn't escaped may have been cut anywhere.
     pub fn parse(url: &str) -> Result<DbUrl, DbError> {
         let bad = |why: &str| DbError::usage(&format!("{}; a database URL looks like scheme://user:password@host:port/database", why));
         let (scheme, rest) = match url.split_once("://") {
             Some((scheme, rest)) if scheme_of(url) == Some(scheme) => (scheme, rest),
             _ => return Err(bad("the URL has no scheme://")),
         };
-        let (rest, query) = match rest.split_once('?') {
-            Some((rest, query)) => (rest, query),
-            None => (rest, ""),
-        };
+        let (rest, query) = split_options(rest)?;
         let (credentials, location) = match rest.rfind('@') {
             Some(at) => (&rest[..at], &rest[at + 1..]),
             None => ("", rest),
@@ -167,7 +166,7 @@ impl DbUrl {
         let port = match port {
             Some(port) => match port.parse::<u16>() {
                 Ok(port) => Some(port),
-                Err(_) => return Err(bad(&format!("the port '{}' is not a number up to 65535", port))),
+                Err(_) => return Err(bad("the port is not a number up to 65535")),
             },
             None => None,
         };
@@ -209,6 +208,21 @@ impl DbUrl {
         }
         found
     }
+}
+
+/// A database URL before its first `?`, and the options after it, for a driver that takes its URL apart itself.
+///
+/// An `@` after the `?` has to be escaped, so that a password with a `?` that isn't, as in `user:pa?ss@host`, is told
+/// from options: it would be cut at the `?`, and its pieces taken for the host, the port and an option's name, which
+/// messages quote.
+pub fn split_options(url: &str) -> Result<(&str, &str), DbError> {
+    let (address, options) = url.split_once('?').unwrap_or((url, ""));
+    if options.contains('@') {
+        return Err(DbError::usage(
+            "a database URL has an @ after its first ?; write a ? in the user or the password as %3F, and an @ in an option as %40",
+        ));
+    }
+    Ok((address, options))
 }
 
 /// Decodes `%XX` escapes; the result has to be UTF-8.

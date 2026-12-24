@@ -191,9 +191,10 @@ Say in the docs whether a batch that fails part way keeps the rows before the er
 
 ### URLs and options
 
-- The URL is `scheme://user:password@host:port/database?option=value&…`, and `keratine_db::DbUrl::parse` takes it apart, with percent-decoding and IPv6 hosts in brackets.
+- The URL is `scheme://user:password@host:port/database?option=value&…`, and `keratine_db::DbUrl::parse` takes it apart, with percent-decoding and IPv6 hosts in brackets; a driver with a parser of its own starts with `keratine_db::split_options`.
   Oracle's would be `oracle://user:password@host:1521/service_name`.
 - Options are in snake_case, as the other drivers' are, and keep the names they already have where they mean the same: `statement_cache`, `fetch_size`, and TLS options in the database's own words where it has them (`sslmode` for PostgreSQL); an unknown option, one with no `=` (`DbUrl::valueless_option`) and a bad value are `Usage` errors that name the option, and an unknown one's never its value, which may be a secret.
+  No message quotes another part of the URL, and the first wrong option in the URL's order is the one named, since an unescaped password or token is cut into pieces that look like a port or an option ("One URL picks the database" in `notes/decisions/drivers.md`, #160); copy the test `no_part_of_a_secret_is_in_an_error_or_in_debug`.
 - TLS is off by default, as MySQL's is, and every mode that uses it checks the server's chain, as `kera-tls` does with rustls-webpki, and, unless it is turned off, the host name; there is no mode that encrypts without checking (see "MySQL details" in `notes/decisions/drivers.md`).
   `kera-tls` speaks TLS 1.3 only, which Oracle's TCPS supports from 23ai; Oracle's own network encryption (not TLS) would be a new piece of work.
 - The `Debug` of the options leaves out the password.

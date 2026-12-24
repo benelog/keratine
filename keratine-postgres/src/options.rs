@@ -113,10 +113,10 @@ impl PostgresOptions {
         }
         let mut options = PostgresOptions::new(&parts.host, parts.port.unwrap_or(5432), &parts.user, &parts.password);
         options.database = parts.database.clone();
-        if let Some(key) = parts.valueless_option() {
-            return Err(DbError::usage(&format!("{} in a PostgreSQL URL has no value; an option is written name=value", key)));
-        }
         for (key, value) in &parts.options {
+            if value.is_empty() && parts.valueless_option() == Some(key.as_str()) {
+                return Err(DbError::usage(&format!("{} in a PostgreSQL URL has no value; an option is written name=value", key)));
+            }
             match key.as_str() {
                 "sslmode" => {
                     options.ssl_mode = match value.as_str() {
@@ -141,7 +141,8 @@ impl PostgresOptions {
                         _ => return Err(bad_option(key, "true or false")),
                     }
                 }
-                // Its value stays out of the message, since it may be a secret.
+                // Its value stays out of the message, since it may be a secret, and so may what follows an `&` in it, which
+                // is why the first option that is wrong is the one named.
                 _ => return Err(DbError::usage(&format!("a PostgreSQL URL has no option {}; PostgresOptions::from_url lists those it has", key))),
             }
         }

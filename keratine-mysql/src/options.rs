@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use keratine_db::{Connect, Connection, Database, DbError, DbTarget, Driver, PoolConfig};
+use keratine_db::{split_options, Connect, Connection, Database, DbError, DbTarget, Driver, PoolConfig};
 
 use crate::MySqlConnection;
 
@@ -91,10 +91,7 @@ impl MySqlOptions {
     pub fn from_url(url: &str) -> Result<MySqlOptions, DbError> {
         let bad = || DbError::usage("a MySQL URL looks like mysql://user:password@host:3306/database");
         let rest = url.strip_prefix("mysql://").ok_or_else(bad)?;
-        let (rest, query) = match rest.find('?') {
-            Some(at) => (&rest[..at], &rest[at + 1..]),
-            None => (rest, ""),
-        };
+        let (rest, query) = split_options(rest)?;
         let (credentials, location) = match rest.rfind('@') {
             Some(at) => (&rest[..at], &rest[at + 1..]),
             None => ("", rest),
@@ -146,7 +143,8 @@ impl MySqlOptions {
                     options.statement_cache =
                         value.parse().map_err(|_| DbError::usage("statement_cache in a MySQL URL is a count"))?
                 }
-                // Its value stays out of the message, since it may be a secret.
+                // Its value stays out of the message, since it may be a secret, and so may what follows an `&` in it, which
+                // is why the first option that is wrong is the one named.
                 _ => return Err(DbError::usage(&format!("a MySQL URL has no option {}; MySqlOptions::from_url lists those it has", key))),
             }
         }

@@ -225,12 +225,28 @@ Three things kept that from being true, and each now has one answer for every dr
 **An option that a driver doesn't have is refused (#149)**, with a `Usage` error that names it, by the MySQL, PostgreSQL and libSQL drivers; SQLite's did so already for a plain file name, and hands a `file:` name's options to SQLite ("SQLite's statements, kept per connection (#71)" above).
 The three ignored it until then, and TLS is off by default for MySQL and PostgreSQL, so `?sslmod=verify-full`, or `?sslmode=verify-full` on a MySQL URL, connected in plain text and nothing said so.
 
-- The message has the option's name and never its value, since the value may be a secret, as libSQL's `authToken` is.
+- The message has the option's name and never its value, since the value may be a secret, as libSQL's `authToken` is; what else it may quote is below (#160).
 - An option with no `=` is refused as well, whether the driver knows its name or not; `DbUrl` still gives it an empty value and says which it was with `valueless_option`, since a driver of someone else's may have options that are flags.
   An empty piece, as in a URL that ends in `?` or `&`, is no option.
 - A URL copied from a provider has to drop what the driver doesn't have, such as `channel_binding=require` in a PostgreSQL URL or `ssl-mode=REQUIRED` in a MySQL one.
   A list of well-known options to let pass was rejected: `channel_binding=require` asks that the login be bound to the TLS channel, and the driver doesn't do that, so ignoring it would drop a protection that the URL asks for.
 - A warning in place of an error was rejected, since the drivers have no logger, and a connection that should have been encrypted would still be open.
+
+**What a message may quote of a URL (#160).**
+A password or a token that isn't escaped is cut where it has a character that means something in a URL, and its pieces are read as the host, the port or an option's name.
+`postgres://kera:pa?ss@host/db` said `the port 'pa' is not a number up to 65535`, `mysql://kera:p@ss?word@host/db` said that there is no option `word@host/db`, and `{:?}` on a `DbUrl` printed the `authToken`.
+
+- **An `@` after the first `?` is refused, before anything is read,** by `keratine_db::split_options`, which `DbUrl::parse` and the MySQL driver's own parser share.
+  A `?` in a password always leaves one there, the `@` that ends the password, so every such URL is caught, and the message says to write `%3F` and quotes nothing.
+  It also refuses `?application_name=a@b`, which was taken, and says to write `%40`: `user:p@host/db?application_name=a@b` can as well be a password with an `@` and a `?` in it, so nothing tells the two apart.
+  Refusing only where another error was about to be written was rejected: a URL that was cut and then read without an error would go on to connect to a piece of the password, and the error for that names the host.
+- **`DbUrl::parse` quotes nothing of the URL,** the port included.
+- **A driver names the first option that is wrong, in the URL's order.**
+  In `?password=a&b` that is `password`, and not `b`, which is a piece of its value.
+- **What follows `authToken` isn't named** by the libSQL driver, since it may be the rest of a token with an `&`; the message says what the one other option is, and to write `%26`.
+- **`DbUrl`'s `Debug` has the number of its options and neither names nor values,** since a name can be such a piece too.
+
+Tests in `keratine-db` and in each of the three drivers put over a hundred secrets with such characters into a URL, unescaped, and look for each of their pieces in the errors and in `Debug`.
 
 What still differs is SQL that the databases spell differently, such as a table's definition (`AUTOINCREMENT`, `AUTO_INCREMENT`, `GENERATED ALWAYS AS IDENTITY`).
 That is the application's to write, by `db.target().system`, as `example-todo` does for its one table; a dialect layer that rewrote DDL was rejected as a query builder in disguise.

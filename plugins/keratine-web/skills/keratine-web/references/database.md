@@ -50,6 +50,8 @@ An application that should refuse to start without its database runs a statement
 | libSQL | `libsql://host?authToken=TOKEN` and `https://host` over TLS, `http://host:8080` in plain text; `wss://` and `ws://` read as `https://` and `http://` | 443, 80 |
 
 The user, the password and the database may be percent-encoded, and a host may be an IPv6 address in brackets.
+A password with a `?` has to have it as `%3F`, and an option with an `@` as `%40`: a URL of a server with an `@` after its first `?` is refused, by a message that says so and quotes nothing of the URL.
+An `&` in a token or in any option's value is `%26`.
 Options follow `?`, joined by `&`, as `name=value`.
 An option that the driver doesn't have, or one with no `=`, is refused with a `Usage` error that names it and not its value, so a misspelt `sslmode` never connects in plain text.
 A URL copied from a provider or another client therefore drops what isn't in the driver's table below: `channel_binding=require` from a PostgreSQL URL, and `ssl-mode=REQUIRED` or `sslmode=...` from a MySQL one, where TLS is `tls=required`.
