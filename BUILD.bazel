@@ -14,3 +14,22 @@ config_setting(
     flag_values = {":release": "true"},
     visibility = ["//visibility:public"],
 )
+
+# A build with no proof, for the loop of editing a program and running it: `--config=unproved`, which `.bazelrc` defines
+# as `--//:unproved`, skips the proof of the programs whose `proved` selects on `:unproved_build`. The default is proved,
+# and so is a release build, whatever else is set: `:unproved_build` is false when `:release` is set too.
+# A program that links C can't select on it, and declares an unproved target instead (notes/decisions/building.md).
+bool_flag(
+    name = "unproved",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "unproved_build",
+    flag_values = {
+        ":release": "false",
+        ":unproved": "true",
+    },
+    visibility = ["//visibility:public"],
+)

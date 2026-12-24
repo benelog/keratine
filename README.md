@@ -158,8 +158,33 @@ rattle_binary(
 With `src/main.rs` as in the next section, `bazel run //:app` builds the program, proves it, and serves.
 The first build proves Rattle's standard library and the crates it uses, which took a quarter of an hour on 8 cores; later builds reuse that.
 
-That is a dev build, for trying a change.
-The build to deploy is a release build, with every optimization, which a program asks for by selecting `o3` on Keratine's flag, and `.bazelrc` names:
+That is a dev build, and every edit is proved again before it runs, 15.6 seconds on 8 cores for the program above after one string changed.
+While you edit and try, `--config=unproved` skips that, for a program whose `proved` selects on Keratine's flag:
+
+```starlark
+rattle_binary(
+    name = "app",
+    proved = select({
+        "@keratine//:unproved_build": False,
+        "//conditions:default": True,
+    }),
+    deps = [...],
+)
+```
+
+with the config in `.bazelrc`:
+
+```
+build:unproved --@keratine//:unproved
+```
+
+`bazel run --config=unproved //:app` then compiled and served the same edit in half a second.
+It skips the proof of the program and of every crate below it, so nothing says that what runs is memory safe, though overflow and bounds are still checked at run time.
+The build to test and to deploy stays the proved one, which is what you get without the config: `bazel test` with it refuses the program, since a test is proved and can't take an unproved crate, and `--config=release` beside it gives the proved release build.
+Both builds write `bazel-bin/app`, so build without the config again before you copy that file anywhere.
+A program that links SQLite can't select `proved`, and takes a second target instead, as below.
+
+The build to deploy is a release build, proved and with every optimization, which a program asks for by selecting `o3` on Keratine's flag, and `.bazelrc` names:
 
 ```starlark
 rattle_binary(
@@ -203,6 +228,9 @@ The SQLite driver links SQLite's C library, so a program that uses it takes thre
 - In `BUILD.bazel`, `cc_deps = ["@keratine//keratine-sqlite:sqlite_shim"]` and `axioms = ["keratine_sqlite"]` on the binary, so that its verdict states that it assumes the driver's C functions.
 - In `MODULE.bazel`, a copy of the `rules_rust` dependency and of the `rust.toolchain(...)` block, through `register_toolchains`, from Keratine's `MODULE.bazel`, since C is linked with Rust's toolchain and that reads only the root module's settings.
 - In `.bazelrc`, `build --@rules_rust//rust/toolchain/channel=nightly`.
+
+Its loop without the proof is a target beside it, since Rattle's rules decide how to link C before Bazel reads a `select()`: a second `rattle_binary`, such as `app_unproved`, with the same `cc_deps`, `foreign_stack` and `deps`, `proved = False` in place of `axioms`, and `tags = ["manual"]` to keep it out of `//...`.
+`example-todo/BUILD.bazel` has one, and `bazel run //example-todo:todo_unproved` served an edit in 4 to 7 seconds where `//example-todo:todo` took 68 to 81, both on a machine busy with other builds (`notes/decisions/building.md` has the runs).
 
 ## Hello, world
 
@@ -602,6 +630,7 @@ common --override_module=rattle=/path/to/rattle/rattle
 ```sh
 bazel test //...                          # build, prove and test
 bazel run //example-todo:todo             # the example, on http://localhost:8080
+bazel run //example-todo:todo_unproved    # the same with no proof, for trying an edit
 bazel run --config=release //example-todo:todo   # the same, built at O3, as it would be deployed
 bazel run //example-todo:todo -- --db postgres://user:password@127.0.0.1:5432/todo   # the same, on PostgreSQL
 bazel run //example-todo:todo -- --db http://127.0.0.1:8099                          # the same, on a libSQL server

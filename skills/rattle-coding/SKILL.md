@@ -231,6 +231,12 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   The `rattle_binary` macro takes a `select` for `o3`, and `rattle_test`'s harness doesn't take `o3`, so tests stay on the dev build.
 - **`whole_program` selects on the same flag as `o3`, and needs it.**
   `whole_program = select({"//:release_build": True, "//conditions:default": False})` beside `o3`'s on `example-todo`, which links C (#88), built with `--config=release` in 25 s, 4 actions run and 521 from the action cache, and its `.rattle.text` was 2.29 MiB against O3's 2.61 MiB; `True` without the select would fail the dev build with ``fail("`whole_program` needs `o3`")`` from `bazel/rules.bzl`.
+- **`proved` can select on a flag, unless the program has `cc_deps`.**
+  `proved = select({"@keratine//:unproved_build": False, "//conditions:default": True})` on a `rattle_binary` that links no C built unproved with `--config=unproved` and proved without it (#167).
+  On `example-todo` the package stopped loading, with the flag or without it, at ``todo calls foreign code, so it needs either foreign `axioms` or `proved = False` ``, since the macro chooses its rules from `proved` while the package loads, when a `select()` is neither `True` nor `False`; a `select()` for `axioms` gave `Error: type 'select' is not iterable`.
+  Such a program takes a second `rattle_binary` with `proved = False`, no `axioms` and the tag `manual`, as `example-todo:todo_unproved` does, which is also the fast loop for working on `example-todo`.
+- **A `BUILD` file takes no `**kwargs`.**
+  Two targets that shared a dict of attributes failed with `**kwargs arguments are not allowed in BUILD files. Pass the arguments in explicitly.`, so they share constants, such as the list of `deps`.
 - **`--test_filter` runs every test; one test runs by its id, from the harness.**
   `bazel test //keratine-core:keratine_core_test --test_filter=NAME` ran all 51 tests of the crate (#94), since `run_tests.sh` reads no filter.
   After `bazel build` of the test, `bazel-bin/PKG/CRATE.tests.test-list` gives each test's id before its name, and `bazel-bin/PKG/TEST_harness ID` runs that one, ending with status 50 when it passed, 132 when it panicked, and 52 when the test is in the other harness, `TEST_io_harness`; that is how a test was run 30 times in a row, and with a planted bug, in seconds.

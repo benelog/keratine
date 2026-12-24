@@ -6,6 +6,10 @@ test --test_output=errors
 # `--config=release` builds the programs that select on //:release_build at O3 (notes/decisions/building.md).
 build:release --//:release
 
+# `--config=unproved` skips the proof of the programs that select on //:unproved_build, for trying an edit
+# (the same notes). With `--config=release` too, they are proved.
+build:unproved --//:unproved
+
 # user.bazelrc says where Rattle is checked out, for example:
 #   common --override_module=rattle=/home/me/rattle/rattle
 try-import %workspace%/user.bazelrc

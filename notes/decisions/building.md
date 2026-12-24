@@ -50,3 +50,92 @@ Rejected:
   So `example-todo` and `keratine-core/bench:load` keep `o3` alone; a program whose own code is a larger part of its time than Keratine's server, which spends half of it in the kernel, may measure it again.
 
 What the release build gains is a quarter to a third of the server's user time for each request, and from nothing to about a quarter of the rate, by request; the kernel's share, the request log's wakeups, SQLite and the HTTP/2 connection's lock are the same in both, and `notes/load.md` has the profile that shows them.
+
+## Editing without the proof: `--config=unproved` (#167)
+
+A program written as the README says is proved again at every edit, which is most of the time between a change and seeing it served.
+`proved = False` on its `rattle_binary` ends that, but it is an edit of the rule, easily committed, and it was written down only for those who work on Keratine.
+
+So Keratine's root package has a second flag beside `//:release`, and a program selects on it:
+
+```starlark
+rattle_binary(
+    name = "app",
+    proved = select({
+        "@keratine//:unproved_build": False,
+        "//conditions:default": True,
+    }),
+    ...
+)
+```
+
+with `build:unproved --@keratine//:unproved` in its `.bazelrc`.
+
+- **The default is proved.**
+  A program that forgets the flag, or never heard of it, gets its verdict, and pays in time only.
+- **A release build is proved, whatever else is set.**
+  `//:unproved_build` is true when `//:unproved` is set and `//:release` is not, so `--config=unproved --config=release`, in either order, gives the release build with its proof.
+  In the scratch module below, `bazel aquery` listed the same actions for the two configs together as for `--config=release` alone, the contracts, the theorem and the verdict among them, and the verdict had `-O3`.
+  That holds for a program that selects `o3` and `proved` on the two settings; one that writes `o3 = True` itself gets an unproved O3 program from `--config=unproved`, as it asked.
+- **Tests stay proved, and say so.**
+  `rattle_test` proves its harness, so `bazel build --config=unproved //:app_test` failed analysis with `a proved crate can't depend on @@//:app.tests, which isn't proved`.
+  That is left as it is, since the build to test is the proved one.
+- **Nothing in the executable says that it is unproved.**
+  Both builds write `bazel-bin/app`, so the documents say to build again before copying it.
+- **The crates below need no flag.**
+  An unproved program may depend on proved crates, and building it runs none of their proofs, so the libraries of Keratine and std stay as they are.
+
+### A program that links C takes a second target
+
+`example-todo` links SQLite, and can't select `proved`.
+With `cc_deps`, `rattle_binary` is a macro that declares other rules for a proved program (`_conditional_binary`, whose verdict takes the axioms) than for an unproved one (`_hosted_binary`), and it chooses while the package loads, from `attributes.get("proved", True) != bool(foreign)`, when a `select()` has no value yet and equals neither `True` nor `False`.
+With the `select()` beside `axioms = ["keratine_sqlite"]`, and with `axioms` left out, the package stopped loading, with the config and without it alike:
+
+```
+Error in fail: todo calls foreign code, so it needs either foreign `axioms` or `proved = False`
+```
+
+and with a `select()` for `axioms` too:
+
+```
+Error: type 'select' is not iterable
+```
+
+So `example-todo` has `todo_unproved` beside `todo`: the same sources and `deps`, `proved = False`, no `axioms`, and the tag `manual`, which keeps it out of `bazel test //...`.
+`bazel run //example-todo:todo_unproved` needs no config, and its name says what it is.
+A second target was rejected for the release build, since it proves and tests the sources twice, and this one does neither.
+The two share the list of `deps` as a constant, since a `BUILD` file takes no `**kwargs`.
+Its cost is that a crate's name is its target's, so the unproved program is the crate `todo_unproved`.
+
+### What it saves
+
+Seconds from the start of `bazel run` to the new text on `/health`, after one string in that handler changed, a new string each time, on 24 December 2026.
+The machine has 8 cores and other sessions were building on it, Bazel was held to 2 of them (`--local_resources=cpu=2`), and the load average of each run is in parentheses, so the times are long and the ratio is what they show.
+
+| Program | Proved | Unproved |
+|---|---|---|
+| `//example-todo:todo` and `todo_unproved`, load 23 to 31 | 81.3 (25), 68.4 (23) | 4.4 (31), 4.1 (25), 6.9 (25) |
+| The same, load 42 to 47 | 198.7 (44), 232.7 (46), 216.2 (42), 210.2 (43) | 8.9 (47), 8.1 (43), 7.7 (45), 4.5 (46), 3.9 (44) |
+| A hello world in a module of its own, load 31 to 33 | 79.5 (33), 69.5 (32), 65.6 (31) | 5.8 (33), 7.4 (33), 4.4 (32) |
+
+One run of `todo_unproved` at a load of 7 took 0.8 s; the proved program wasn't timed then.
+#167 has the hello world without that load, on 8 cores: 15.6 s proved, about 0.5 s with `proved = False`, and 0.4 s through a `select()`, which are the figures in `README.md`.
+
+After an edit of `example-todo`, the proved build ran 11 actions and the unproved one 7, and in the hello world 5 and 4.
+
+The first build of a project gets shorter too.
+The hello world's first build with `--config=unproved`, in a new output base with no disk cache, ran 47 actions, which compiled std and Keratine's crates and proved nothing, in 101 s at a load of 40 on 2 cores.
+The proved build with nothing cached wasn't timed beside it: with 49 of its 101 actions from a disk cache, though not the proof of `core`, it took 653 s at about the same load, and `README.md`'s quarter of an hour is from 8 cores.
+
+Rejected:
+
+- **`proved = False` by hand**, which was the only way: it is an edit of a file under version control, and an unproved program to deploy is one forgotten line away.
+- **Unproved by default, with a config to prove.**
+  The proof is what the framework is for, and a program would lose it by leaving something out.
+- **Refusing the two configs together.**
+  A `config_setting` can't fail, so it would take a flag rule of Keratine's own that reads the other flag, and the refusal would tell a user to do what the setting now does.
+- **The name `--config=dev`.**
+  "Dev build" already names the build without O3, which is proved.
+- **`bazel run //:app.dev`**, Rattle's own fast loop: it rechecks the proof of what changed and doesn't run the program, and a program that isn't being proved has no use for it.
+- **An `alias` that selects between the two targets of `example-todo`.**
+  It would let `--config=unproved` reach a program that links C, but the proved program would have to give its name to the alias, and with it `bazel-bin/example-todo/todo`, which the documents and `tools/rollout/run.sh` are given, and the crate's name in the test's `axioms`.

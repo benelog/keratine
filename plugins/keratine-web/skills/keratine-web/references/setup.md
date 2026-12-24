@@ -135,6 +135,20 @@ SQLite is C, built from source and linked into the program, so a program that us
    build --@rules_rust//rust/toolchain/channel=nightly
    ```
 
+Such a program can't take `--config=unproved` ("Editing without the proof" below): with a `select()` for `proved`, the package stops loading with ``app calls foreign code, so it needs either foreign `axioms` or `proved = False` ``.
+It gets a second target instead, run with `bazel run //:app_unproved`:
+
+```starlark
+rattle_binary(
+    name = "app_unproved",
+    cc_deps = ["@keratine//keratine-sqlite:sqlite_shim"],
+    foreign_stack = 1048576,
+    proved = False,                # in place of `axioms`
+    tags = ["manual"],             # keeps it out of //...
+    deps = APP_DEPS,               # a list at the top of BUILD.bazel, which :app names too
+)
+```
+
 A `rattle_test` over that binary needs the same `cc_deps`, and names the binary's own crate in `axioms` too, since the test's harness is a crate of its own:
 
 ```starlark
@@ -157,6 +171,7 @@ When the user wants "no C" or "fully proved", that is the answer: leave `keratin
 bazel build //:app            # compiles and proves
 bazel build --config=release //:app   # the same at O3, the build to deploy
 bazel run //:app              # serves
+bazel run --config=unproved //:app    # serves without proving, while editing
 bazel run //:app -- --port 9090     # what follows -- goes to the program
 bazel test //...              # every rattle_test
 ```
@@ -170,6 +185,35 @@ bazel test //...              # every rattle_test
 - Cloud Run, Kubernetes, `docker stop` and systemd send SIGTERM and kill the program with SIGKILL after a grace period (10 s on Cloud Run and for `docker stop`, 30 s by default on Kubernetes), so a program they run calls `Shutdown::subscribe()` first in `main` and ends with `server.stop_on(shutdown)` rather than `join()` (see [web.md](web.md#stopping)). Without it, the program is killed with its requests in flight, and in a container, where it is PID 1, SIGTERM does nothing at all, so `docker stop` takes its whole 10 s. Kubernetes may still send new connections for some seconds after SIGTERM, while its proxies and load balancers learn that the pod is going, so a program it runs sets `drain_after_signal`, which keeps the port open and serves them, each told to go elsewhere, before the stop: `app.config(ServerConfig { drain_after_signal: Duration::from_secs(15), ..ServerConfig::default() })` fits the default `terminationGracePeriodSeconds` of 30 with `stop_timeout`'s 5 s and the flushes after (see [web.md](web.md#stopping)). On a kind cluster under load, a rollout of three pods failed 42 to 68 requests with no drain, each refused or closed before its answer, and none with 3 or 15 s; 15 leaves room for a cloud load balancer, which learns of a leaving pod later than kube-proxy does. That replaces the `preStop` hook that sleeps, which does the same from outside the program and counts against the same grace period; on Cloud Run, leave it at its default of 0.
 - On Cloud Run, startup CPU boost, on by default, gives a revision of 1 vCPU 2 while its instance starts, which is when the server counts the processors, so it starts with `keratine: 8 workers in 2 shards`; with `gcloud run deploy --no-cpu-boost` it counts one.
 - On Cloud Run, a program that looks up a host by name (a database, an API through `keratine_client`, an OpenTelemetry collector) needs the second-generation execution environment: `gcloud run deploy --execution-environment gen2`. The first generation, the default, runs containers under gVisor, where Rattle's std loses every name server's answer, and the program fails at its first lookup with `failed to lookup address information: no name server answered`, often after `cannot resolve HOST:`. A server that calls nothing by name runs on either.
+
+## Editing without the proof
+
+`bazel run //:app` proves the program again after every edit, 15.6 seconds on 8 cores for a hello world after one string changed.
+`bazel run --config=unproved //:app` compiled and served the same edit in half a second.
+It takes a `select()` on the binary and a line in `.bazelrc`:
+
+```starlark
+rattle_binary(
+    name = "app",
+    proved = select({
+        "@keratine//:unproved_build": False,
+        "//conditions:default": True,
+    }),
+    deps = [...],
+)
+```
+
+```
+build:unproved --@keratine//:unproved
+```
+
+- It skips the proof of the program and of every crate below it, so it says nothing about memory safety. Overflow and bounds are still checked at run time.
+- Without the config the program is proved, so a forgotten flag costs time and never the proof. Do not write `proved = False` on the binary by hand, which is easily committed.
+- Finish every change with the proved build and `bazel test //...` without the config: code that compiles and runs can still be refused by the prover.
+- A `rattle_test` is proved, so `bazel test --config=unproved` fails with `a proved crate can't depend on @@//:app.tests, which isn't proved`.
+- `--config=unproved --config=release` is the proved release build: the flag for a release wins.
+- Both builds write `bazel-bin/app`. Before copying it anywhere, build `--config=release` again.
+- The first build in a new project is shorter too, since nothing proves the standard library: 101 seconds on 2 busy cores with nothing cached, where the proved one takes about a quarter of an hour on 8.
 
 ## Rust habits that break in Rattle
 

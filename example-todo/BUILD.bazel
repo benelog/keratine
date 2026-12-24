@@ -19,6 +19,26 @@ embedded_files(
     strip_prefix = "static/",
 )
 
+# The crates of the program, proved and unproved.
+TODO_DEPS = [
+    ":todo_static",
+    "//kera-json:kera_json",
+    "//kera-log:kera_log",
+    "//kera-otlp:kera_otlp",
+    "//kera-template:kera_template",
+    "//keratine-core:keratine",
+    "//keratine-db:keratine_db",
+    "//keratine-gzip:keratine_gzip",
+    "//keratine-libsql:keratine_libsql",
+    "//keratine-mysql:keratine_mysql",
+    "//keratine-otel:keratine_otel",
+    "//keratine-postgres:keratine_postgres",
+    "//keratine-sqlite:keratine_sqlite",
+    "//keratine-static:keratine_static",
+    "//keratine-tls:keratine_tls",
+    "@rattle//library/std",
+]
+
 # A todo list with a JSON API and one page, on SQLite by default, or on MySQL, PostgreSQL or a libSQL server with --db URL.
 # With --cert and --key it serves HTTPS too, through keratine-tls, on --https-port (8443).
 # SQLite is C, so the program names the C library in cc_deps, and its verdict assumes the contracts of
@@ -41,24 +61,21 @@ rattle_binary(
         "//keratine-client:keratine_client",
         "//keratine-test:keratine_test",
     ],
-    deps = [
-        ":todo_static",
-        "//kera-json:kera_json",
-        "//kera-log:kera_log",
-        "//kera-otlp:kera_otlp",
-        "//kera-template:kera_template",
-        "//keratine-core:keratine",
-        "//keratine-db:keratine_db",
-        "//keratine-gzip:keratine_gzip",
-        "//keratine-libsql:keratine_libsql",
-        "//keratine-mysql:keratine_mysql",
-        "//keratine-otel:keratine_otel",
-        "//keratine-postgres:keratine_postgres",
-        "//keratine-sqlite:keratine_sqlite",
-        "//keratine-static:keratine_static",
-        "//keratine-tls:keratine_tls",
-        "@rattle//library/std",
-    ],
+    deps = TODO_DEPS,
+)
+
+# The same program with no proof, for the loop of editing a handler and running it: `bazel run //example-todo:todo_unproved`.
+# It is a target of its own because a program that links C can't select `proved` on //:unproved_build
+# (notes/decisions/building.md). `manual` keeps it out of `//...`, and //example-todo:todo is the one to test and deploy.
+rattle_binary(
+    name = "todo_unproved",
+    srcs = [":todo_src"],
+    root = "todo_src/main.rs",
+    cc_deps = ["//keratine-sqlite:sqlite_shim"],
+    foreign_stack = 1048576,
+    proved = False,
+    tags = ["manual"],
+    deps = TODO_DEPS,
 )
 
 # Standard error and the log file on /dev/full, as on a full disk (#74): it answers, and exits 0 on SIGTERM.

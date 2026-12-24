@@ -41,6 +41,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
 - `bazel test //...` builds, proves and tests everything; the programs that link SQLite get a verdict that assumes its C functions.
 - `bazel run //example-todo:todo` serves the example on port 8080.
   With `--config=release` it is built at O3, the build to deploy and to measure; `notes/decisions/building.md` says how a program selects it.
+  `bazel run //example-todo:todo_unproved` serves it with no proof, for trying an edit; a program that links no C selects `proved` on `//:unproved_build` instead, for `--config=unproved`.
   With `-- --cert $PWD/chain.pem --key $PWD/leaf.key` it serves HTTPS on 8443 too, with HTTP/2 by ALPN; `keratine-tls/README.md` makes a certificate and fetches it with `curl --cacert`.
   With `-- --otel http://localhost:4000` it sends traces to a Spider Sense started with `java -jar spider-sense.jar`.
 - `bazel run //keratine-mysql:live_check -- mysql://kera:kerapw@127.0.0.1:3307/keratine?allow_public_key_retrieval=true` checks the MySQL driver against a live server.
