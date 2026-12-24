@@ -2,7 +2,7 @@ use std::net::TcpListener;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use keratine_db::{params, Connection, Database, DbError, DbTarget, Drivers, ErrorKind, Fetch, PoolConfig, Value};
+use keratine_db::{params, Connection, Database, DbError, DbTarget, Drivers, ErrorKind, Fetch, Lock, PoolConfig, Value};
 
 use crate::connection::{data_row, row_description, server_error};
 use crate::fake::{self, Answer};
@@ -761,4 +761,29 @@ fn after_a_write_that_ran_out_a_connection_sends_nothing_more() {
     assert!(!one.is_alive(Duration::from_secs(1)));
     drop(one);
     assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_lock_is_what_the_advisory_lock_functions_say() {
+    let says = |held: &str| {
+        // One column of type boolean, 16.
+        let described = [&[0u8, 1][..], b"held\0", &[0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 1, 0xff, 0xff, 0xff, 0xff, 0, 0]].concat();
+        let data = [&[0u8, 1, 0, 0, 0, 1][..], held.as_bytes()].concat();
+        let bound = [fake::message(b'1', &[]), fake::message(b'2', &[]), fake::message(b'T', &described)].concat();
+        Answer::at_once(&[bound, fake::message(b'D', &data), fake::complete("SELECT 1"), fake::ready(b'I')])
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = fake::converse(listener, vec![says("f"), says("t"), says("t"), says("f")]);
+    let mut one = PostgresOptions::new("127.0.0.1", port, "app", "").statement_cache(0).open().unwrap();
+    let limit = Duration::from_secs(60);
+    assert_eq!(one.lock("nightly", limit).unwrap(), Lock::Busy);
+    assert_eq!(one.lock("nightly", limit).unwrap(), Lock::Held);
+    one.unlock("nightly").unwrap();
+    assert_eq!(one.unlock("nightly").unwrap_err().message(), "this PostgreSQL session no longer held the lock nightly");
+    drop(one);
+    let (lock, unlock) = ("SELECT pg_try_advisory_lock($1)", "SELECT pg_advisory_unlock($1)");
+    assert_eq!(server.join().unwrap(), vec![lock, lock, unlock, unlock]);
+    // The first eight bytes of the name's SHA-256, by `printf keratine_migrate | sha256sum`.
+    assert_eq!(crate::connection::lock_key("keratine_migrate"), 0xdeb6bd69f47f66b9u64 as i64);
 }

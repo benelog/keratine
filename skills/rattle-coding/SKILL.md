@@ -401,10 +401,13 @@ These came from proving rustls-webpki, rustls-pki-types and untrusted as the dia
 
 - **An unproved build that passes is half the port.**
   The same crates compiled with `--unproved` for #24, and the proved build still refused five things, all below.
+- **An array of arrays has no `concat`.**
+  `[says(0), says(1)].concat()`, where `says` returns `[Answer; 2]`, gave `` `[[Answer; 2]; 5]` has no method `concat` in scope `` (#184); `.into_iter().flatten().collect::<Vec<Answer>>()` does the same.
 - **A constant that calls a `const fn`, or holds a range, needs `const_eval = True`.**
   Without it: ``the codegen interfaces don't describe `core::slice::RefSlice`, so one is out of date, or a constant needs it and the crate's rule lacks `const_eval = True` ``.
   `const LOOK_AGAIN: Duration = Duration::from_millis(50)` in `keratine-client`, a crate written from scratch, gave the same error for `core::time::Duration`; a constant of milliseconds as a `u64` needs no flag.
   `const LINGER: Duration = Duration::from_secs(1)` in `keratine-core` gave it again, in `rattle contracts`, the first step of a proved build, which an unproved build skips.
+  A constant in a test module gives it as well, as `const LIMIT: Duration` in `keratine-db`'s tests did (#184), and there a function that returns the `Duration` does.
 - **A supertrait that a blanket impl provides can loop the trait solver.**
   `trait PemObjectFilter: PemObject` beside `impl<T: PemObjectFilter> PemObject for T` gave ``the bounds here lead back to themselves, or are too large or deep for `--search-depth` `` at each impl; dropping the supertrait, which the blanket impl makes true anyway, ended it.
 - **A `dyn` that borrows from a generic value can't be proved yet.**

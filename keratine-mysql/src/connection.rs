@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kera_tls::{TlsConfig, TrustAnchors};
-use keratine_db::{Connection, DbError, ErrorKind, Fetch, Limit, Row, TransactionOptions, Value};
+use keratine_db::{Connection, DbError, ErrorKind, Fetch, Limit, Lock, Row, TransactionOptions, Value};
 
 use crate::auth::{self, CACHING_SHA2};
 use crate::batch;
@@ -32,6 +32,8 @@ pub struct MySqlConnection {
     max_packet: Option<usize>,
     /// `read_timeout`, which holds each wait of a statement for the server, and which a check of the connection sets aside.
     limit: Option<Limit>,
+    /// The database that the URL names, for the names of its locks.
+    database: String,
 }
 
 /// ER_UNKNOWN_STMT_HANDLER: the server no longer has a statement that the cache holds.
@@ -264,6 +266,7 @@ impl MySqlConnection {
             rewrites_batches: options.rewrite_batched_statements,
             max_packet: None,
             limit: options.read_timeout.map(Limit::ReadTimeout),
+            database: options.database.clone().unwrap_or_default(),
         };
         if options.statement_cache > 0 {
             // The server holds at most max_prepared_stmt_count statements for all its connections.
@@ -638,6 +641,13 @@ fn keeps_transaction(sql: &str, status: u16, error: &DbError) -> bool {
     is_plain && (is_idle || matches!(error.kind(), ErrorKind::UniqueViolation | ErrorKind::ForeignKeyViolation))
 }
 
+/// The name that the lock `name` has on the server: MySQL's locks are the whole server's, so it is the database's too, and
+/// at most 64 characters long, so it is a digest. A server may take a database's name in either case, so case is left out.
+pub(crate) fn lock_name(database: &str, name: &str) -> String {
+    let digest = kera_sha::sha256(format!("{}\0{}", database.to_lowercase(), name).as_bytes());
+    format!("keratine_{}", kera_sha::to_hex(&digest[..20]))
+}
+
 fn status_of(reply: &Reply) -> u16 {
     match reply {
         Reply::Done(done) => done.status,
@@ -876,6 +886,15 @@ impl MySqlConnection {
 }
 
 impl MySqlConnection {
+    /// What the server's function says of the lock `name`, or `None` for its NULL.
+    fn ask_about_lock(&mut self, sql: &str, name: &str) -> Result<Option<i64>, DbError> {
+        let rows = self.query(sql, &[Value::Text(lock_name(&self.database, name))])?;
+        match rows.first() {
+            Some(row) => row.get_at(0),
+            None => Ok(None),
+        }
+    }
+
     /// Runs one statement that has no parameters and returns no rows, as COM_QUERY, in one round trip.
     fn command(&mut self, sql: &str) -> Result<(), DbError> {
         self.run(sql, &[], &mut Sink::Discard).map(|_| ())
@@ -929,6 +948,22 @@ impl Connection for MySqlConnection {
             None => self.ping()?,
         };
         Ok(Some(status & SERVER_STATUS_IN_TRANS != 0))
+    }
+
+    /// `GET_LOCK` with no wait, whose lock is the session's: neither COMMIT nor DDL ends it.
+    fn lock(&mut self, name: &str, _limit: Duration) -> Result<Lock, DbError> {
+        match self.ask_about_lock("SELECT GET_LOCK(?, 0)", name)? {
+            Some(1) => Ok(Lock::Held),
+            Some(0) => Ok(Lock::Busy),
+            _ => Err(DbError::statement(&format!("the MySQL server couldn't say whether the lock {} is free", name))),
+        }
+    }
+
+    fn unlock(&mut self, name: &str) -> Result<(), DbError> {
+        match self.ask_about_lock("SELECT RELEASE_LOCK(?)", name)? {
+            Some(1) => Ok(()),
+            _ => Err(DbError::statement(&format!("this MySQL session no longer held the lock {}", name))),
+        }
     }
 
     fn savepoint(&mut self, name: &str) -> Result<(), DbError> {

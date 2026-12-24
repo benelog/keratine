@@ -1,0 +1,111 @@
+//! The table of the scripts that ran, and what it says of a list of them.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use keratine_db::{params, DbError, PooledConnection};
+
+use crate::{MigrateError, Migration};
+
+/// In SQL that every database takes. The times are milliseconds since the Unix epoch, and `finished_at` is NULL for a
+/// script that began and didn't finish.
+const CREATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS keratine_migration (
+    version BIGINT NOT NULL PRIMARY KEY,
+    name VARCHAR(200) NOT NULL,
+    digest VARCHAR(64) NOT NULL,
+    started_at BIGINT NOT NULL,
+    finished_at BIGINT
+)";
+
+/// The longest name that the table holds, in characters.
+const MAX_NAME: usize = 200;
+
+/// A row of the table.
+#[derive(Clone, Debug)]
+pub(crate) struct Ran {
+    pub(crate) version: i64,
+    pub(crate) name: String,
+    pub(crate) digest: String,
+    pub(crate) is_finished: bool,
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis().min(i64::MAX as u128) as i64)
+}
+
+/// The SHA-256 of a script's text, as it is written.
+pub(crate) fn digest(script: &str) -> String {
+    kera_sha::to_hex(&kera_sha::sha256(script.as_bytes()))
+}
+
+/// Refuses a list whose versions don't go up, or whose names don't fit the table.
+pub(crate) fn check_list(steps: &[Migration]) -> Result<(), MigrateError> {
+    let mut before: Option<i64> = None;
+    for step in steps {
+        if let Some(before) = before {
+            if step.version <= before {
+                return Err(MigrateError::List(format!("version {} comes after version {}, and versions go up", step.version, before)));
+            }
+        }
+        if step.name.is_empty() || step.name.chars().count() > MAX_NAME {
+            return Err(MigrateError::List(format!("the name of version {} has to have 1 to {} characters", step.version, MAX_NAME)));
+        }
+        before = Some(step.version);
+    }
+    Ok(())
+}
+
+/// The rows of the table, which it makes if it isn't there.
+pub(crate) fn read(connection: &mut PooledConnection) -> Result<Vec<Ran>, DbError> {
+    connection.execute_batch(CREATE_TABLE)?;
+    connection.query_map("SELECT version, name, digest, finished_at FROM keratine_migration ORDER BY version", params![], |row| {
+        Ok(Ran {
+            version: row.get("version")?,
+            name: row.get("name")?,
+            digest: row.get("digest")?,
+            is_finished: row.get::<Option<i64>>("finished_at")?.is_some(),
+        })
+    })
+}
+
+/// The first of `steps` that hasn't run, by the table's rows, which are in order; an error if they don't belong together.
+pub(crate) fn pending<'a>(steps: &'a [Migration], system: &str, history: &[Ran]) -> Result<Option<&'a Migration>, MigrateError> {
+    if let Some(ran) = history.iter().find(|ran| !ran.is_finished) {
+        return Err(MigrateError::Unfinished { version: ran.version, name: ran.name.clone() });
+    }
+    let last = match steps.last() {
+        Some(step) => step.version,
+        None => return Ok(None),
+    };
+    for ran in history {
+        match steps.iter().find(|step| step.version == ran.version) {
+            Some(step) if digest(step.script(system)) != ran.digest => {
+                return Err(MigrateError::Changed { version: step.version, name: step.name.clone() });
+            }
+            None if ran.version < last => return Err(MigrateError::Missing { version: ran.version, name: ran.name.clone() }),
+            _ => {}
+        }
+    }
+    let next = steps.iter().find(|step| !history.iter().any(|ran| ran.version == step.version));
+    if let (Some(step), Some(newest)) = (next, history.last()) {
+        if step.version < newest.version {
+            return Err(MigrateError::OutOfOrder { version: step.version, name: step.name.clone(), after: newest.version });
+        }
+    }
+    Ok(next)
+}
+
+/// Writes down that `step` begins.
+pub(crate) fn begin(connection: &mut PooledConnection, step: &Migration, script: &str) -> Result<(), DbError> {
+    let sql = "INSERT INTO keratine_migration (version, name, digest, started_at) VALUES (?, ?, ?, ?)";
+    connection.execute(sql, params![step.version, step.name.as_str(), digest(script), now_millis()]).map(|_| ())
+}
+
+/// Writes down that a script has finished; `false` if nothing says that it began.
+pub(crate) fn finish(connection: &mut PooledConnection, version: i64) -> Result<bool, DbError> {
+    let sql = "UPDATE keratine_migration SET finished_at = ? WHERE version = ? AND finished_at IS NULL";
+    Ok(connection.execute(sql, params![now_millis(), version])? > 0)
+}
+
+pub(crate) fn has_begun(connection: &mut PooledConnection, version: i64) -> Result<bool, DbError> {
+    Ok(connection.query_one("SELECT version FROM keratine_migration WHERE version = ?", params![version])?.is_some())
+}

@@ -30,6 +30,7 @@ TODO_DEPS = [
     "//keratine-db:keratine_db",
     "//keratine-gzip:keratine_gzip",
     "//keratine-libsql:keratine_libsql",
+    "//keratine-migrate:keratine_migrate",
     "//keratine-mysql:keratine_mysql",
     "//keratine-otel:keratine_otel",
     "//keratine-postgres:keratine_postgres",

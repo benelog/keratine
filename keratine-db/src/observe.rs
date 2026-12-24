@@ -32,7 +32,7 @@ pub enum StatementKind {
     Batch,
     /// A transaction's start or end, or a savepoint's, which the pool asks of the driver. The event's `sql` says it
     /// in standard SQL, as `BEGIN ISOLATION LEVEL SERIALIZABLE` or `ROLLBACK TO SAVEPOINT keratine_1`, whatever
-    /// the driver sent.
+    /// the driver sent. So is a lock's, as `LOCK name` and `UNLOCK name`, whose time has the wait for it.
     Transaction,
 }
 

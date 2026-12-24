@@ -45,6 +45,7 @@ mod connection;
 mod database;
 mod driver;
 mod error;
+mod lock;
 mod named;
 mod observe;
 mod params;
@@ -55,7 +56,7 @@ mod socket;
 mod transaction;
 mod value;
 
-pub use connection::{Connect, Connection, Fetch};
+pub use connection::{Connect, Connection, Fetch, Lock};
 pub use database::Database;
 pub use driver::{percent_decode, scheme_of, split_options, DbUrl, Driver, Drivers};
 pub use error::{DbError, ErrorKind};

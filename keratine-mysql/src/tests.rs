@@ -2,7 +2,7 @@ use std::net::{TcpListener, TcpStream};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use keratine_db::{params, Connection, Database, DbError, Drivers, ErrorKind, PoolConfig, Value};
+use keratine_db::{params, Connection, Database, DbError, Drivers, ErrorKind, Lock, PoolConfig, Value};
 
 use crate::auth::{caching_sha2_password, native_password};
 use crate::connection::{authenticate, binary_values, text_values};
@@ -890,4 +890,44 @@ fn after_a_write_that_ran_out_a_connection_sends_nothing_more() {
     assert!(!one.is_alive(Duration::from_secs(1)));
     drop(one);
     assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_locks_name_is_the_databases_too_and_fits_the_server() {
+    use crate::connection::lock_name;
+
+    let name = lock_name("Todo", "keratine_migrate");
+    // MySQL refuses a name of over 64 characters.
+    assert!(name.starts_with("keratine_") && name.len() == 49, "{}", name);
+    assert_eq!(name, lock_name("todo", "keratine_migrate"));
+    assert_ne!(name, lock_name("other", "keratine_migrate"));
+    assert_ne!(name, lock_name("todo", "nightly"));
+    assert_ne!(lock_name("ab", "c"), lock_name("a", "bc"));
+}
+
+#[test]
+fn a_lock_is_what_get_lock_says() {
+    // What the server says to the statement's preparation, with one column and one parameter, and to its execution.
+    let says = |value: Option<i64>| {
+        let mut row = vec![0x00, if value.is_none() { 0x04 } else { 0x00 }];
+        if let Some(value) = value {
+            row.extend_from_slice(&value.to_le_bytes());
+        }
+        let prepared = vec![vec![0x00, 1, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0], fake::column("?", 253), fake::column("GET_LOCK(?, 0)", 8)];
+        let ran = vec![vec![1], fake::column("GET_LOCK(?, 0)", 8), row, vec![0xfe, 0, 0, IDLE as u8, 0, 0, 0]];
+        [Answer { after: Duration::ZERO, packets: prepared }, Answer { after: Duration::ZERO, packets: ran }]
+    };
+    let answers = [says(Some(0)), says(Some(1)), says(None), says(Some(1)), says(Some(0))].into_iter().flatten().collect::<Vec<Answer>>();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = fake::converse(listener, answers);
+    let mut one = MySqlOptions::new("127.0.0.1", port, "app", "").statement_cache(0).open().unwrap();
+    let limit = Duration::from_secs(60);
+    assert_eq!(one.lock("nightly", limit).unwrap(), Lock::Busy);
+    assert_eq!(one.lock("nightly", limit).unwrap(), Lock::Held);
+    assert_eq!(one.lock("nightly", limit).unwrap_err().kind(), ErrorKind::Statement);
+    one.unlock("nightly").unwrap();
+    assert_eq!(one.unlock("nightly").unwrap_err().message(), "this MySQL session no longer held the lock nightly");
+    drop(one);
+    server.join().unwrap();
 }

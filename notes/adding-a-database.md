@@ -160,6 +160,20 @@ The pool tells observers of each as a statement, in those words, whatever the dr
 
 Outside `transaction`, every statement commits by itself on every database, which for Oracle means the driver commits after each statement (OCI's `OCI_COMMIT_ON_SUCCESS`, or TTC's auto-commit flag).
 
+### A lock by name: `lock` and `unlock`
+
+`with_lock(name, limit, work)` of a pooled connection calls `Connection::lock` until it says that the connection has the lock, and `unlock` afterwards; `keratine-migrate` runs each schema change under one, so a driver without them can't migrate.
+The defaults refuse with a `Usage` error, so a driver compiles without them.
+
+- The lock belongs to the session, and the database lets it go when the session ends, however it ends; `unlock` fails if the session no longer had it, and the pool then closes the connection.
+- Ask without waiting and return `Lock::Busy`: the pool waits and asks again, so that `read_timeout` bounds each question.
+- It has to outlive a `COMMIT` where the database's schema changes commit, as MySQL's and Oracle's do.
+- Make the name fit: MySQL's is the whole server's and 64 characters at most, PostgreSQL's a `bigint`, so both drivers send a digest, and MySQL's has the database in it.
+- A database with one writer and no such lock opens its write transaction instead and returns `Lock::HeldByTransaction`, as SQLite's and libSQL's drivers do; the pool commits it.
+- For Oracle: `DBMS_LOCK.REQUEST` with a handle from `ALLOCATE_UNIQUE`, `timeout => 0` and `release_on_commit => FALSE`, which needs a grant on `DBMS_LOCK`; its answer 1 is `Busy`.
+
+`notes/decisions/drivers.md` ("A lock by name (#184)") has the reasons.
+
 ### Large results: `query_each` and `Fetch`
 
 `query_each(sql, params, fetch, each)` hands each row to a callback and keeps none.
@@ -210,7 +224,7 @@ A length that the server sends is bounded before it sizes anything, and a count 
 
 ## What the application still writes per database
 
-Keratine doesn't rewrite SQL that the databases spell differently, and an application branches on `db.target().system` for it, as `example-todo` does for its one table:
+Keratine doesn't rewrite SQL that the databases spell differently, and an application branches on `db.target().system` for it, or has `keratine-migrate` do so for a table's definition, as `example-todo` does with `Migration::on`:
 
 ```rust
 match db.target().system.as_str() {
@@ -230,6 +244,7 @@ For Oracle, also: `CREATE TABLE IF NOT EXISTS` only from 23ai, `FETCH FIRST n RO
 - **A live check**, `live/main.rs`, run with `bazel run //keratine-oracle:live_check -- URL`: every kind of value written and read back, a unique violation, a rollback, a nested transaction undone with the outer one kept, an isolation level seen by what another connection's commit shows, a change refused in a read-only transaction, a deadlock between two connections whose victim gets `Concurrency`, the statement cache counted by the server's own statistics, `insert`, `query_each` streamed and with a fetch size, a callback that stops early, and `execute_many` with a batch that fails part way.
   `keratine-postgres/live/main.rs` and `keratine-mysql/live/main.rs` are the models; record each run that passed, with the commands that start the server, in the crate's `README.md`, as `keratine-mysql/README.md` does.
   For Oracle, `docker run -d -p 127.0.0.1:1521:1521 -e ORACLE_PASSWORD=… gvenzl/oracle-free` starts a server.
+- **Migrations on it:** the driver goes into `keratine-migrate/live/main.rs`, whose check has four programs migrate at once, a script fail halfway, and a session die with the lock.
 - **The example on the new database:** `bazel run //example-todo:todo -- --db oracle://…`, after adding the table's definition for it.
 - **`bazel test //...`** passes, which also proves the new crate memory safe.
   For a fast loop before that, `rattle build --unproved` compiles a program in seconds (`skills/rattle-coding/SKILL.md`, "The build loop").
@@ -245,4 +260,4 @@ Move it to `.rt` once the driver works, and read Rattle's own skill before writi
 - `README.md`: the module table, "Using Keratine in your project", "A database", and the Status table, with what was proved and which live runs passed.
 - `AGENTS.md`: the line under "Design Principles" that names the drivers, and the `live_check` command under "Building".
 - `notes/decisions/drivers.md`: the road taken in "First decision", and in `notes/decisions/network-drivers.md` anything that differs from the three drivers.
-- `example-todo/src/repository.rs`: the table's definition for the new database, and `example-todo/BUILD.bazel` and `src/main.rs`: the driver in `Drivers`.
+- `example-todo/src/schema.rs`: the table's definition for the new database, and `example-todo/BUILD.bazel` and `src/main.rs`: the driver in `Drivers`.

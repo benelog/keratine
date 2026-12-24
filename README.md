@@ -76,6 +76,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 |---|---|---|
 | `keratine-core` | `keratine` | The HTTP/1.1 server, with HTTP/2 by prior knowledge when asked and by ALPN under `keratine-tls`, routing, requests, responses and filters |
 | `keratine-db` | `keratine_db` | Values, rows, the `Connection` trait, a connection pool, transactions, and `Drivers`, which picks a driver by a URL |
+| `keratine-migrate` | `keratine_migrate` | Schema migrations: numbered SQL scripts in the program, each run once under a lock and written down in the database, with any driver |
 | `keratine-sqlite` | `keratine_sqlite` | The SQLite driver, over SQLite's C library |
 | `keratine-mysql` | `keratine_mysql` | The MySQL driver, in Rattle |
 | `keratine-postgres` | `keratine_postgres` | The PostgreSQL driver, in Rattle |
@@ -219,6 +220,7 @@ build:release --@keratine//:release
 | An HTTP client, for `http` and `https` | `@keratine//keratine-client:keratine_client` |
 | Databases, and the MySQL, PostgreSQL and libSQL drivers | `@keratine//keratine-db:keratine_db`, `@keratine//keratine-mysql:keratine_mysql`, `@keratine//keratine-postgres:keratine_postgres`, `@keratine//keratine-libsql:keratine_libsql` |
 | The SQLite driver | `@keratine//keratine-sqlite:keratine_sqlite`, and see below |
+| Schema migrations | `@keratine//keratine-migrate:keratine_migrate` |
 | JSON, hashes, RSA, ciphers or X25519 and P-256 alone | `@keratine//kera-json:kera_json`, `@keratine//kera-sha:kera_sha`, `@keratine//kera-rsa:kera_rsa`, `@keratine//kera-aead:kera_aead`, `@keratine//kera-ecc:kera_ecc` |
 | A TLS 1.3 client or server | `@keratine//kera-tls:kera_tls` |
 | HTTP/2's protocol, or HPACK, alone | `@keratine//kera-h2:kera_h2`, `@keratine//kera-hpack:kera_hpack` |
@@ -368,6 +370,28 @@ Once the database has ended a transaction by itself, as MySQL does for a deadloc
 A transaction that a script left open, as `execute_batch("BEGIN; …; COMMIT")` does when a statement in it fails, is rolled back when its connection goes back to the pool, so the next caller never runs inside it.
 
 A function that takes `&mut Transaction` has to be called in one, and a function that takes `&mut PooledConnection` runs inside a transaction, with `tx`, or outside, with `&mut db.connection()?`.
+
+The schema is a list of scripts in the program, which `keratine-migrate` runs once each and writes down in the table `keratine_migration`, as Flyway does:
+
+```rust
+use keratine_migrate::{Migration, Migrations};
+
+let migrations = Migrations::new(vec![
+    Migration::new(1, "create note", "CREATE TABLE note (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL)")
+        .on("mysql", "CREATE TABLE note (id BIGINT AUTO_INCREMENT PRIMARY KEY, text TEXT NOT NULL)")
+        .on("postgresql", "CREATE TABLE note (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, text TEXT NOT NULL)"),
+    Migration::new(2, "add due", "ALTER TABLE note ADD COLUMN due BIGINT"),
+]);
+let ran = migrations.run(&db)?;   // the versions that ran now: [1, 2] on a new database, [2] on one that had 1, then []
+```
+
+- Instances that start at once run each script once between them, under a lock that the database lets go when an instance dies.
+- A script that was edited after it ran is refused; a change is a new script at the end.
+- A script that fails leaves nothing on SQLite, PostgreSQL and libSQL.
+  MySQL commits at each schema change, so what ran before the failure stays, and nothing more runs until a person has looked, which the error says how to do.
+- It runs at startup, as in `example-todo`, or from a command of its own before a rollout; during one the version before runs on the new schema, so a column is added first and dropped a release later.
+
+`connection.with_lock("nightly", limit, |connection| …)` is the lock alone, for other work that one instance does at a time.
 
 For batch jobs, a result larger than memory is read a row at a time, and many rows go in a few round trips:
 
@@ -657,11 +681,11 @@ No module is left out of a proof with `unproved`.
 
 | What | Verdict |
 |---|---|
-| `kera-json`, `kera-log`, `kera-time`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-webpki-algs`, `kera-tls`, `kera-wipe`, `kera-cgroup`, `kera-gzip`, `kera-otlp`, `kera-hpack`, `kera-h2`, `kera-template` and its compiler, `kera-embed` and its tool, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-libsql`, `keratine-sqlite` and its `sql`, `keratine-otel`, `keratine-gzip`, `keratine-cors`, `keratine-static`, `keratine-tls`, `keratine-test` | Proved memory safe, every module, with their tests |
+| `kera-json`, `kera-log`, `kera-time`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-webpki-algs`, `kera-tls`, `kera-wipe`, `kera-cgroup`, `kera-gzip`, `kera-otlp`, `kera-hpack`, `kera-h2`, `kera-template` and its compiler, `kera-embed` and its tool, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-libsql`, `keratine-migrate`, `keratine-sqlite` and its `sql`, `keratine-otel`, `keratine-gzip`, `keratine-cors`, `keratine-static`, `keratine-tls`, `keratine-test` | Proved memory safe, every module, with their tests |
 | `third_party/rustcrypto-sha2` and `third_party/cfg-if`, RustCrypto's SHA-2 compression ported to weigh against `kera-sha` (#24), which nothing else uses | Proved memory safe, with their tests |
 | `third_party/rustls-webpki` 0.104.0-alpha.9 (#34), `third_party/rustls-pki-types` 1.16.0 and `third_party/untrusted` 0.9.0, ported for `kera-tls` (#25), and the shims `third_party/zeroize` and `third_party/base64` | Proved memory safe, with their tests; pki-types' one unsafe call, whose `requires` its `proofs/` proves |
-| `keratine-mysql`'s, `keratine-postgres`'s, `keratine-libsql`'s, `kera-tls`'s and `keratine-client`'s `live_check`, and `kera-tls`'s `live_server` | Executables with an unconditional verdict |
-| `example-todo`, and `keratine-sqlite`'s tests | An executable with a verdict that assumes `keratine_sqlite`'s C functions as axioms |
+| `keratine-mysql`'s, `keratine-postgres`'s, `keratine-libsql`'s, `keratine-migrate`'s, `kera-tls`'s and `keratine-client`'s `live_check`, and `kera-tls`'s `live_server` | Executables with an unconditional verdict |
+| `example-todo`, and `keratine-sqlite`'s and `keratine-migrate`'s tests | An executable with a verdict that assumes `keratine_sqlite`'s C functions as axioms |
 
 `example-todo` links SQLite, so its verdict is conditional:
 
@@ -710,6 +734,7 @@ The crypto crates' constant time, and that their secrets are wiped, are not prov
   - The PostgreSQL driver passes its live check against PostgreSQL 17, with SCRAM-SHA-256, streamed and fetched results, and batches pipelined and rewritten; `keratine-postgres/README.md` lists the runs.
   - Both live checks also run nested transactions, isolation levels and read-only transactions against their servers, and `keratine-sqlite`'s tests do on SQLite.
   - The libSQL driver passes its live check against `sqld` 0.24.33, with a transaction that the server ended, one that `INSERT OR ROLLBACK` ended, and batches that stop at their first error; `keratine-libsql/README.md` lists the run and what was left out.
+  - `keratine-migrate` passes its live check on MySQL 8.4, MariaDB 11, PostgreSQL 17 and `sqld` 0.24.33, with four programs that migrate at once and a script that fails halfway; `keratine-migrate/README.md` lists the runs.
   - The example serves its API on SQLite, on MySQL, on PostgreSQL and on `sqld`, with only its URL changed.
 - **TLS 1.3, `kera-tls`:**
   - Its client replays RFC 8448's 1-RTT and HelloRetryRequest traces byte for byte.

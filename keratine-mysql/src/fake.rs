@@ -72,7 +72,7 @@ impl Peer<TcpStream> {
     }
 }
 
-fn column(name: &str, kind: u8) -> Vec<u8> {
+pub(crate) fn column(name: &str, kind: u8) -> Vec<u8> {
     let mut out = Vec::new();
     for part in ["def", "", "", "", name, ""] {
         put_lenenc_bytes(&mut out, part.as_bytes());

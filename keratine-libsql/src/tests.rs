@@ -4,7 +4,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use kera_json::Json;
-use keratine_db::{Connect, Connection, Drivers, ErrorKind, PoolConfig, TransactionOptions, Value};
+use keratine_db::{Connect, Connection, Drivers, ErrorKind, Lock, PoolConfig, TransactionOptions, Value};
 
 use crate::{wire, LibsqlConnection, LibsqlDriver, LibsqlOptions};
 
@@ -579,4 +579,27 @@ fn an_insert_into_a_table_without_a_rowid_asks_for_the_key() {
         assert!(asked.contains("VALUES (3) RETURNING rowid, oid, _rowid_; -- 끝") && asked.contains("\"want_rows\":false"), "{}", asked);
     }
     assert!(bodies[2].contains("RETURNING CASE typeof(\\\"id\\\")") && bodies[2].contains("\"want_rows\":true"), "{}", bodies[2]);
+}
+
+/// What a server says to a `BEGIN IMMEDIATE` that found the write lock taken.
+const BUSY: &str = "{\"baton\":\"b1\",\"base_url\":null,\"results\":[{\"type\":\"error\",\"error\":\
+    {\"message\":\"SQLite error: database is locked\",\"code\":\"SQLITE_BUSY\"}},\
+    {\"type\":\"ok\",\"response\":{\"type\":\"get_autocommit\",\"is_autocommit\":true}}]}";
+
+#[test]
+fn a_lock_is_the_servers_write_transaction() {
+    let (port, server) = serve(vec![BUSY, BEGUN, INSERTED_IN_IT, COMMITTED, BEGUN, TIMED_OUT, CLOSED]);
+    let mut connection = connect(port);
+    let limit = Duration::from_secs(60);
+    assert_eq!(connection.lock("nightly", limit).unwrap(), Lock::Busy);
+    assert_eq!(connection.in_transaction().unwrap(), Some(false));
+    assert_eq!(connection.lock("nightly", limit).unwrap(), Lock::HeldByTransaction);
+    connection.execute("INSERT INTO t (a) VALUES (1)", &[]).unwrap();
+    connection.commit().unwrap();
+    // The server gave the lock to another that waited for it.
+    assert_eq!(connection.lock("nightly", limit).unwrap(), Lock::HeldByTransaction);
+    assert_eq!(connection.execute("INSERT INTO t (a) VALUES (1)", &[]).unwrap_err().kind(), ErrorKind::Concurrency);
+    assert_eq!(connection.commit().unwrap_err().kind(), ErrorKind::Concurrency);
+    let bodies = server.join().unwrap();
+    assert!(bodies[0].contains("\"BEGIN IMMEDIATE\"") && bodies[1].starts_with("{\"baton\":null,"), "{} {}", bodies[0], bodies[1]);
 }

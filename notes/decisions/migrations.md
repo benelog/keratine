@@ -1,0 +1,68 @@
+# Decisions: schema migrations
+
+`keratine-migrate`, which runs each change of a schema once; `decisions.md` lists the other files.
+
+## Schema migrations: `keratine-migrate` (#184)
+
+`example-todo` made its table with `CREATE TABLE IF NOT EXISTS` at each start, which leaves a table that exists as it is, so a deployed one could never gain a column.
+`keratine-migrate` runs numbered scripts, each once, and writes them down in the database, as Flyway and sqlx's `migrate!` do.
+
+### A crate of its own, which knows no database
+
+- `keratine-db` got the lock by name alone ("A lock by name (#184)" in `drivers.md`), since that is what a driver has to implement; a table of versions is a policy, and an application may want another.
+- The crate names no driver and no system.
+  Its table is SQL that every database takes (BIGINT and VARCHAR, times as milliseconds), and what a database does when a script fails is found out by looking and not by a list ("A script that fails halfway" below).
+  Its tests run on SQLite, whose C they name in `axioms`; the crate has none.
+- **Scripts are values in the program**: `Migration::new(1, "create note", "…")`, with `.on("mysql", "…")` for the SQL of a database that spells it another way.
+  A directory read at run time was rejected, as nothing in Keratine is looked up by name at run time, and the executable would no longer be whole without it; a file can still come in through `kera-embed`.
+- **The version is a number that the program gives**, and the list has to go up, so that two branches that both add a version 7 meet as a conflict in the source or as a refused list, and not as an order that depends on who was deployed first.
+- Undoing a migration and making one from the difference of two schemas are left out: a change is undone by another migration, which is the one way that also works once rows were written.
+
+### The table, and what is refused
+
+`keratine_migration` has a row for each script: version, name, digest, `started_at` and `finished_at`.
+
+- **The digest is SHA-256 of the script that ran on this database, byte for byte.**
+  Leaving out white space, as some tools do, needs a reader of SQL's strings to be right, and a script that ran has no reason to be reformatted.
+  The name isn't compared, since it changes nothing.
+- **An edited script is refused** before anything runs, and so is a version that ran and is gone from the list while later ones are in it, and a new one below the newest that ran.
+  Running the last one anyway, as Flyway's `outOfOrder` does, gives two databases of one program different schemas.
+- **Versions above the list's last are let be.**
+  They are what a newer program ran, and during a rollout, or after one is taken back, the old program starts again over them; refusing them would turn a restart in the middle of a rollout into an outage.
+  Whether the old program works on the new schema is the author's to see to, and the guide says how.
+
+### One script, one lock, one transaction
+
+- `run` takes the lock, reads the table, runs the first script that is missing, lets go, and starts again until nothing is missing.
+  One lock over the whole list was rejected: where the lock is the write transaction, as on SQLite and libSQL, a failing `COMMIT` at its end would take back the scripts that ran before, and a libSQL server ends a transaction that others wait for after five seconds.
+  So two programs that start at once may each run some of the scripts, which the live check on libSQL showed, and each script still runs once.
+- Each script runs in `transaction`, a savepoint where the lock is a transaction, with its row.
+  So a script has no `BEGIN` or `COMMIT` of its own, and a statement that refuses to run in a transaction, such as PostgreSQL's `CREATE INDEX CONCURRENTLY`, can't be in one; a step outside a transaction is left for when somebody needs it, since it can fail halfway on every database.
+- A program that waits for the lock for longer than `lock_timeout`, 60 seconds by default, fails and names the lock.
+  It isn't endless, so that a stuck migration shows as an instance that doesn't start, with a message, and not as one that hangs.
+
+### A script that fails halfway
+
+The row goes in first, with no `finished_at`, in the script's own transaction, and `finished_at` is set as the last thing in it.
+
+- **SQLite, PostgreSQL and libSQL take a schema change back with its transaction**, so a script that fails leaves nothing, its row included, and a corrected one runs from its start.
+- **MySQL commits at each schema change**, and the first one commits the row with it.
+  If the script fails after that, or the process dies, the row stays without `finished_at`, and every later run is refused with `Unfinished` until a person has looked: they compare the schema with the script, and delete the row to have it run again or set `finished_at` to go on after it.
+  Nothing here can know which of the script's statements took hold, so going on by itself would be a guess, and `IF NOT EXISTS` everywhere would hide a wrong table.
+- **Nothing asks which database it is.**
+  After a failure `run` looks for the row: gone, the failure left nothing (`Kept::Nothing`); there, a part stayed (`Kept::Part`); and if it can't be read, or the script ended the transaction by itself, it isn't known (`Kept::Unknown`).
+  A script that MySQL ran whole has lost its transaction by the end, which the pool says, so its `finished_at` is set outside one, where the row is there; if the process dies between the two, the next run says `Unfinished` of a script that did finish, which errs on the side of a person looking.
+- The error says what stayed and what to do, since whoever reads it at a failed deployment has not read this.
+- The advice that follows for MySQL is one schema change to a script.
+
+### A database made before there was a table of versions
+
+`example-todo`'s first migration is the `CREATE TABLE IF NOT EXISTS` that its versions before ran at each start: over their databases it changes nothing and is written down, and a new database gets the table from it.
+A `baseline` call, as Flyway has, was rejected: it is a second way to say what has run, which somebody has to call once on some databases and never on others.
+It works only since the table made before is the one that the statement describes; where databases differ, the first migration is the schema that all of them have, and the second brings them together.
+Later migrations go without `IF NOT EXISTS`, so that a table that shouldn't be there is an error.
+
+### At startup, or as a command
+
+`Migrations::run(&db)` is a call, and where it stands is the application's choice; `keratine-web`'s `references/database.md` ("Migrations") says what each means during a rollout, when the old version still runs beside the new schema.
+`example-todo` runs it at startup, since it is one program with one table.

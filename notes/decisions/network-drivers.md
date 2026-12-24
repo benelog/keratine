@@ -92,6 +92,10 @@ The message is now `the PostgreSQL server sent nothing for 30 s (read_timeout), 
 - JSON comes back as text by its column type (#113), since its charset doesn't tell it from bytes.
   MySQL 8.4.11 reported a JSON column, and `JSON_EXTRACT` of it, with the binary charset (63), which makes a `Blob` of any other type, and `JSON_OBJECT`'s result or a subquery's with the connection's (45), in both protocols.
   MariaDB's JSON is a LONGTEXT, which was read as text before.
+- **A lock by name is `GET_LOCK(name, 0)`** (#184, "A lock by name (#184)" in `drivers.md`), which belongs to the session: no `COMMIT` ends it, so it outlives the ones that each schema change makes.
+  MySQL's names are the whole server's and at most 64 characters, so the driver sends `keratine_` and 40 hex digits of the SHA-256 of the URL's database and the name; two applications on one server don't wait for each other.
+  The database is the URL's and not `DATABASE()`, which a script changes with `USE`, and its case is left out, since a server may take a name in either.
+  The lock is one server's: behind a proxy that spreads sessions over several primaries, as Galera or group replication may have, two sessions can each hold it.
 
 ## PostgreSQL in Rattle
 
@@ -122,6 +126,11 @@ libpq would have brought OpenSSL and Kerberos, global state that Rattle's FFI co
   Bytes that arrive between the server's `S` and the TLS handshake are refused, since they didn't come through TLS (CVE-2021-23222 in libpq).
 - A NUL in SQL, a statement's name or a startup parameter is refused before anything is sent, since the protocol's C strings would end there and the rest would be read as the message's next fields.
 - The message reader is dialect code; like MySQL's, it is the candidate for `.rt` contracts that say it never reads past a message.
+- **A lock by name is `pg_try_advisory_lock(key)`** (#184, "A lock by name (#184)" in `drivers.md`), the session's and not the transaction's, so a `ROLLBACK` in the work doesn't let it go.
+  The key is the first eight bytes of the name's SHA-256: PostgreSQL's own `hashtext` was rejected, since it has 32 bits and its documentation doesn't mention it.
+  The locks are the database's own, so the database isn't in the key.
+  A proxy that gives each transaction another session, as PgBouncer does with `pool_mode=transaction`, breaks it, since the lock stays with a session that another client gets; a migration goes to the server itself.
+  `pg_advisory_xact_lock`, which such a proxy allows, was rejected: it would hold one transaction over all of the work.
 
 ## libSQL over HTTP
 
@@ -161,3 +170,12 @@ til wrote it first, as `til_libsql`, to move from Go to Keratine, and it moved h
   It comes as `?authToken=`, as libSQL's own clients read it, or through `auth_token`, and goes as `Authorization: Bearer` only over TLS or to this machine; `Debug` leaves it out.
   A `base_url` that the server names for a stream is followed only within TLS, if the URL was `https://`, so that the token never leaves it.
   `tls_ca=PATH` trusts a private CA in place of the system's bundle, as the other drivers' option does.
+- **The write transaction is its lock by name** (#184, "A lock by name (#184)" in `drivers.md`), since the server has no advisory lock: `lock` sends `BEGIN IMMEDIATE`, on a stream that the pool commits.
+  This is what `sqld` 0.24.33 did on 25 December 2026, with one stream holding the transaction and another asking for it:
+  - The one that asked waited until the holder had had it for 5 seconds, and then got it; it got it at once if the holder had had it for longer than that.
+  - The holder's next statement failed with `TRANSACTION_TIMEOUT`, and nothing that it had run was kept, a schema change included.
+    A single statement of 8.6 seconds was not cut and reported success, but its transaction was over and its row gone, which the driver sees from `get_autocommit` in the same reply.
+  - A holder that nobody waited for kept it for 7 seconds, with a statement each second, and could commit.
+  So two never run the same work and none is half done, which is what the lock is for, and the driver takes it rather than refuse.
+  But the server and not the caller's limit decides how long the wait is, and work of more than 5 seconds is undone if somebody waits: a long migration there is run by one program alone.
+  A lock row with a time it expires at was rejected, since a holder that is slow and not dead would be taken for dead.

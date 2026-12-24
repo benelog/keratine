@@ -1,0 +1,38 @@
+# keratine-migrate
+
+Runs a list of numbered SQL scripts against a `keratine_db::Database`, each once and in order, and writes them down in the table `keratine_migration`.
+`src/lib.rs` shows how a program uses it, `plugins/keratine-web/skills/keratine-web/references/database.md` ("Migrations") says how to write scripts and what to do during a rollout, and `notes/decisions/migrations.md` says why it is built this way.
+
+It has no driver among its dependencies.
+Its tests run on SQLite, in memory and in files, and have six pools of the same file migrate at once.
+
+## Checking it against a live server
+
+`live_check` runs a list from nothing, again, with a step added, and with a script that was changed, which is refused.
+A script then fails halfway: on MySQL what ran before the failure stays, the next run is refused, and it goes on once the part is undone by hand; on PostgreSQL and libSQL nothing stays.
+Four pools, as four programs, run the same six scripts at once, and each script runs once between them.
+Then it checks the lock alone: a second connection that waits no longer than it was told, a lock that is free once its connection is back in the pool, and one that is free once its session was killed; on libSQL, the server gives the lock to the one that waits after five seconds, and the first holder is told and has lost its rows.
+It prints `all checks passed`, or the error and exits with 1.
+It drops `keratine_migration` and its own `migrate_*` tables, so point it at a scratch database.
+
+```sh
+skills/live-check/scripts/servers.sh up mysql mariadb postgres libsql
+bazel run //keratine-migrate:live_check -- 'mysql://kera:kerapw@127.0.0.1:3307/keratine?allow_public_key_retrieval=true'
+bazel run //keratine-migrate:live_check -- mysql://kera:kerapw@127.0.0.1:3309/keratine
+bazel run //keratine-migrate:live_check -- postgres://kera:kerapw@127.0.0.1:5433/keratine
+bazel run //keratine-migrate:live_check -- http://127.0.0.1:8099
+```
+
+It passed on 25 December 2026 against MySQL 8.4.11, MariaDB 11.8.10, PostgreSQL 17.12 and `sqld` 0.24.33 (ebdb7b6d, 2026-12-16), each over plain TCP or HTTP on the loopback.
+On MySQL, MariaDB and PostgreSQL one of the four pools ran all six scripts and the others none; on `sqld` they shared them, as 1 and 5, 2 and 6, 3, and 4, since the lock is let go after each script and the server gives it to another that waits.
+On `sqld` the connection that waited got the lock after 5.0 s, and the first holder's error was `Transaction timed out (TRANSACTION_TIMEOUT)`.
+
+`example-todo` started that day over a `todo` table that the version before had made, with a row in it, on SQLite, MySQL and PostgreSQL: it wrote its first migration down, kept the row, and at the second start ran nothing.
+
+What has not been checked: Turso, a proxy such as PgBouncer or ProxySQL in front of the server, and a cluster with several primaries, where MySQL's lock is one server's.
+
+## Left out
+
+- **Undoing a migration**, and making one from the difference of two schemas.
+- **A script outside a transaction**, which PostgreSQL's `CREATE INDEX CONCURRENTLY` and SQLite's `VACUUM` need.
+- **Another name for the table**, for two applications that share one database.

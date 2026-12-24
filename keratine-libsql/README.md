@@ -32,6 +32,7 @@ It passed once more that day against the same server over `/v3/pipeline`, with t
 It passed that day too with upserts whose key is a text column or no column, which add and change no row (#128).
 It passed on 24 December 2026 against the same `sqld` 0.24.33, over plain HTTP with no token, after unknown options in the URL came to be refused; `?tls_cs=…` was refused by its name before connecting (#149).
 It passed again that day against the same server, after a URL's secrets came to be kept out of errors (#160) and `tls_ca` over `http://` to be refused (#161).
+It passed on 25 December 2026 against the same server, after the driver got its lock by name (#184), which `keratine-migrate`'s own live check covers.
 `execute_many` took 2,500 rows in 3.4 to 4.6 s on its own, since each step commits by itself, and in 76 to 88 ms in a transaction; 200 statements one at a time took 0.85 to 1.0 s.
 The example served its API on the same server that day: a todo added, changed, listed by `done`, deleted, and the page rendered.
 

@@ -1,8 +1,10 @@
 //! One connection: nothing between statements, and a stream on the server while a transaction is open.
 
+use std::time::Duration;
+
 use kera_json::Json;
 use keratine_client::{ClientError, Request};
-use keratine_db::{Connection, DbError, ErrorKind, Fetch, Row, TransactionOptions, Value};
+use keratine_db::{Connection, DbError, ErrorKind, Fetch, Lock, Row, TransactionOptions, Value};
 use keratine_sqlite_sql::{may_update, refused_key, returning_integer, returning_rowid, starts_with_keyword};
 
 use crate::options::LibsqlOptions;
@@ -234,6 +236,27 @@ impl LibsqlConnection {
         }
     }
 
+    /// Opens a transaction with `sql`, on a stream that stays open until it ends.
+    fn begin_with(&mut self, sql: &str) -> Result<(), DbError> {
+        self.in_transaction = true;
+        let begun = match wire::execute(sql, &[], false) {
+            Ok(request) => self.send_one(request, false).and_then(|result| wire::response_of(&result).map(|_| ())),
+            Err(error) => Err(error),
+        };
+        // A stream that BEGIN failed on is left for the server to drop.
+        match begun {
+            Ok(()) if self.baton.is_some() => Ok(()),
+            Ok(()) => {
+                self.forget_stream();
+                Err(DbError::connection("the libSQL server kept no stream open for the transaction"))
+            }
+            Err(error) => {
+                self.forget_stream();
+                Err(error)
+            }
+        }
+    }
+
     /// Ends the transaction with `sql`, and the stream with it.
     fn end(&mut self, sql: &str) -> Result<(), DbError> {
         if !self.in_transaction {
@@ -328,22 +351,20 @@ impl Connection for LibsqlConnection {
         if options.read_only {
             return Err(DbError::usage("a libSQL server over HTTP has no read-only transaction that it enforces"));
         }
-        self.in_transaction = true;
-        let begun = match wire::execute("BEGIN", &[], false) {
-            Ok(request) => self.send_one(request, false).and_then(|result| wire::response_of(&result).map(|_| ())),
+        self.begin_with("BEGIN")
+    }
+
+    /// The server has no lock by name, so the lock is its write transaction, which shuts out every writer, whatever the
+    /// name, and which goes with its stream.
+    ///
+    /// The server decides how long this waits, and not `limit`: it lets a holder be for five seconds, and then ends its
+    /// transaction and gives the lock to whoever waits. The holder has lost all that it ran under the lock by then, and
+    /// is told so, so two never run the same work, but work of more than five seconds may be undone.
+    fn lock(&mut self, _name: &str, _limit: Duration) -> Result<Lock, DbError> {
+        match self.begin_with("BEGIN IMMEDIATE") {
+            Ok(()) => Ok(Lock::HeldByTransaction),
+            Err(error) if error.is_concurrency_failure() => Ok(Lock::Busy),
             Err(error) => Err(error),
-        };
-        // A stream that BEGIN failed on is left for the server to drop.
-        match begun {
-            Ok(()) if self.baton.is_some() => Ok(()),
-            Ok(()) => {
-                self.forget_stream();
-                Err(DbError::connection("the libSQL server kept no stream open for the transaction"))
-            }
-            Err(error) => {
-                self.forget_stream();
-                Err(error)
-            }
         }
     }
 

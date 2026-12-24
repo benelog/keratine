@@ -138,3 +138,13 @@ Both remedies that #90 named were measured at O3 against #72's build, and neithe
   Setting the last insert id to 0 before each INSERT and reading it after was rejected, since it finds out once the row is written.
 - **A plain INSERT into a table with a rowid still takes the last insert id.**
   Adding `RETURNING` to every INSERT was rejected: it took 0.5 to 1.2 µs more an insert, where looking for `DO UPDATE` took about 0.2 µs (`notes/load.md`, "Finding an upsert in an INSERT (#110)"), and it would fail for a `key` that isn't the column's name, which SQLite's driver has never read.
+
+## The write transaction in place of a lock by name (#184)
+
+SQLite has no advisory lock, so the driver's `Connection::lock` is `BEGIN IMMEDIATE`, and says `HeldByTransaction` ("A lock by name (#184)" in `drivers.md`).
+
+- It waits for the turn to write first and then for SQLite's own lock, for `limit` in all; the busy timeout is what is left of it for that one statement, and is set back after it.
+- Another process, or a pool made from other options, shares no turn and meets SQLite's lock, which the operating system lets go when a process dies.
+- What runs under the lock is one transaction, so nothing of it is kept if the process dies, and a statement that SQLite refuses inside one can't run there: `VACUUM`, a change of `journal_mode`, and `PRAGMA foreign_keys`, which does nothing without saying so.
+  A migration that rebuilds a table that others refer to therefore runs on a pool whose connections were opened with foreign keys off, by `SqliteOptions::setup("PRAGMA foreign_keys = OFF")`, or the `DROP TABLE` deletes the rows that refer to it by `ON DELETE CASCADE`.
+- A lock file beside the database was rejected: it stays when the process dies unless the operating system locks it, which is what SQLite does already.

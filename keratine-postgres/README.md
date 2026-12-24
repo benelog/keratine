@@ -31,5 +31,6 @@ It passed again against PostgreSQL 17.12 on 24 December 2026, after unknown opti
 It passed once more that day, after a URL's secrets came to be kept out of errors (#160) and `sslrootcert` with no `sslmode` to be refused (#161).
 It passed again that day, after a wait that runs out came to name its limit (#162): the two UPDATEs get `the PostgreSQL server sent nothing for 1 s (read_timeout), and may still finish the statement`.
 It passed once more that day, after `read_timeout` came to bound a write too (#163), with a parameter of 8 MiB that goes out under `read_timeout=1`.
+It passed again against PostgreSQL 17.12 on 25 December 2026, after the driver got its lock by name (#184), which `keratine-migrate`'s own live check covers.
 `read_timeout` holds each wait of a statement for the server, to read and to write, and `connect_timeout` each wait of a login; that a server which takes no more bytes is given up in time is checked by the crate's tests, against a server that reads nothing.
 TLS (`sslmode`) has not been checked against a live server yet.

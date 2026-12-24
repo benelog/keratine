@@ -27,6 +27,17 @@ impl Default for Fetch {
     }
 }
 
+/// What came of asking for a lock with `Connection::lock`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lock {
+    /// Another connection has it.
+    Busy,
+    /// This connection has it, until `Connection::unlock` or its end.
+    Held,
+    /// This connection has it by the transaction that `Connection::lock` has opened, until that ends.
+    HeldByTransaction,
+}
+
 /// One open connection to a database. A driver implements this, and the pool hands it to one thread at a time.
 pub trait Connection: Send {
     /// Runs one statement that returns no rows, binding `params` to its `?` placeholders in order, and returns how
@@ -124,6 +135,29 @@ pub trait Connection: Send {
     /// on MySQL doesn't.
     fn in_transaction(&mut self) -> Result<Option<bool>, DbError> {
         Ok(None)
+    }
+
+    /// Takes the lock called `name` for this connection, which no other connection to the same database can hold
+    /// meanwhile, as an advisory lock does, and says whether it has it. The database lets it go when the connection
+    /// ends, however it ends, so that a process that died leaves none behind.
+    ///
+    /// The driver waits for it for at most `limit`, or not at all: the pool asks again until the limit is over. So a
+    /// server's driver asks without waiting, and its `read_timeout` holds each question and never the wait.
+    ///
+    /// A database that has no such lock and one writer at a time, as SQLite, opens its write transaction in its place,
+    /// says `HeldByTransaction`, and shuts every writer out, whatever the name. The pool asks for no lock inside a
+    /// transaction, and for one at a time.
+    ///
+    /// The default refuses, so that a driver without it never lets two run what one should.
+    fn lock(&mut self, name: &str, limit: Duration) -> Result<Lock, DbError> {
+        let _ = limit;
+        Err(DbError::usage(&format!("this database's driver has no locks, so it can't take the lock {}", name)))
+    }
+
+    /// Lets go of the lock that `lock` said is `Held`; an error if the connection no longer had it. One that is
+    /// `HeldByTransaction` goes with the transaction, which the pool commits.
+    fn unlock(&mut self, name: &str) -> Result<(), DbError> {
+        Err(DbError::usage(&format!("this database's driver has no locks, so it doesn't hold the lock {}", name)))
     }
 
     /// Whether the connection still works; the pool asks before it hands out one that has rested for longer than

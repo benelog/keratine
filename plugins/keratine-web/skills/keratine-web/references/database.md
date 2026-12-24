@@ -3,9 +3,9 @@
 `keratine_db` (`@keratine//keratine-db:keratine_db`) has the pool, statements, rows, transactions and errors, and knows no database.
 A driver crate implements it for one: `keratine_sqlite`, `keratine_mysql` (MySQL and MariaDB), `keratine_postgres` and `keratine_libsql` (a libSQL server, Turso's or `sqld`).
 The types follow Spring's `JdbcTemplate`, `NamedParameterJdbcTemplate` and `TransactionTemplate`, so that is the analogy to reason by, not sqlx or an ORM.
-SQL is written by hand, and there is no query builder, no migration tool and no mapping by derive.
+SQL is written by hand, and there is no query builder and no mapping by derive; `keratine_migrate` runs the scripts that change the schema.
 
-Contents: [Opening a database](#opening-a-database), [URLs and their options](#urls-and-their-options), [Statements](#statements), [Parameters](#parameters), [Rows and values](#rows-and-values), [A repository](#a-repository), [Transactions](#transactions), [Large results and batches](#large-results-and-batches), [The pool](#the-pool), [Errors](#errors), [SQL that differs](#sql-that-differs).
+Contents: [Opening a database](#opening-a-database), [URLs and their options](#urls-and-their-options), [Statements](#statements), [Parameters](#parameters), [Rows and values](#rows-and-values), [A repository](#a-repository), [Transactions](#transactions), [Large results and batches](#large-results-and-batches), [The pool](#the-pool), [A lock by name](#a-lock-by-name), [Errors](#errors), [SQL that differs](#sql-that-differs), [Migrations](#migrations).
 
 ## Opening a database
 
@@ -38,7 +38,7 @@ let db = MySqlOptions::new("127.0.0.1", 3306, "kera", "secret").database("todo")
 ```
 
 Connections are opened as callers need them, so `open` and `pool` succeed with a server that is down; the first statement reports it.
-An application that should refuse to start without its database runs a statement at startup, as `example-todo` does by creating its table.
+An application that should refuse to start without its database runs a statement at startup, as `example-todo` does with its migrations.
 
 ## URLs and their options
 
@@ -395,6 +395,22 @@ let db = drivers.open(&url, config)?;
 - A transaction that a script or a `BEGIN` of your own left open is rolled back when its connection returns, so `execute_batch("BEGIN; ...; COMMIT")` that fails in the middle leaves nothing behind; prefer `transaction`.
 - `db.observed(observer)` shows every statement to a `StatementObserver`, as `keratine_otel::Otel` is; see [observability-and-pages.md](observability-and-pages.md).
 
+## A lock by name
+
+`with_lock` runs work that one connection to the database does at a time, in this process or another, as ShedLock does for a job that every instance has scheduled:
+
+```rust
+let done = db.connection()?.with_lock("nightly", Duration::from_secs(5), |connection| {
+    connection.execute("DELETE FROM session WHERE expires_at < ?", params![now])
+})?;
+```
+
+- It waits for the lock for the limit, and then fails with `Concurrency` without running the work; with `Duration::ZERO` it asks once.
+- The lock is let go when the closure returns, and by the database when the process dies.
+- It is no transaction: what ran stays even if the closure returns `Err`. Put what belongs together in `connection.transaction` inside it. It is refused inside a transaction, and so is a second lock inside the first, with `Usage`.
+- PostgreSQL has it as a session's advisory lock, per database, and MySQL as `GET_LOCK`. Neither works through a proxy that gives each transaction another session, as PgBouncer's `pool_mode=transaction` does, and MySQL's is one server's, not a cluster's.
+- **On SQLite and libSQL it is the database's one write transaction**, whatever the name: every other writer waits, and what ran is committed only at the end, so keep it short. A libSQL server gives it to another that waits after five seconds and undoes what the first one ran, which then fails with `Concurrency`; it, and not the limit, decides how long the wait is.
+
 ## Errors
 
 Every method returns `Result<_, DbError>`, and a `DbError` has a kind that is the same on every database.
@@ -404,7 +420,7 @@ Every method returns `Result<_, DbError>`, and a `DbError` has a kind that is th
 | `Connection` | The connection could not be made, or broke | 500 or 503; the same call may work later |
 | `UniqueViolation` | A UNIQUE or PRIMARY KEY constraint refused a row | 409 |
 | `ForeignKeyViolation` | A FOREIGN KEY constraint refused a change | 409 or 422 |
-| `Concurrency` | The transaction lost to another one | Run the transaction again |
+| `Concurrency` | The transaction lost to another one, or a `with_lock` was not given its lock in time | Run the transaction again |
 | `PoolTimeout` | No connection came free in time | 503 |
 | `Conversion` | A column did not convert to the type asked for, or no column has that name | A bug |
 | `Statement` | The database refused the statement for another reason | A bug |
@@ -428,16 +444,67 @@ The statements are the same for every database as long as the SQL is common to t
 Where it is not, as in a table's definition, `db.target().system` says which database the pool is connected to: `sqlite`, `mysql` or `postgresql`, and `sqlite` for a libSQL server.
 
 ```rust
-fn create_table(db: &Database) -> &'static str {
-    match db.target().system.as_str() {
-        "mysql" => "CREATE TABLE IF NOT EXISTS todo (id BIGINT AUTO_INCREMENT PRIMARY KEY, title VARCHAR(200) NOT NULL, done BOOLEAN NOT NULL DEFAULT FALSE)",
-        "postgresql" => "CREATE TABLE IF NOT EXISTS todo (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, title VARCHAR(200) NOT NULL, done BOOLEAN NOT NULL DEFAULT FALSE)",
-        _ => "CREATE TABLE IF NOT EXISTS todo (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)",
-    }
-}
-
-db.execute_batch(create_table(&db))?;
+let recent = match db.target().system.as_str() {
+    "mysql" => "SELECT id FROM todo WHERE made > NOW() - INTERVAL 1 DAY",
+    "postgresql" => "SELECT id FROM todo WHERE made > now() - interval '1 day'",
+    _ => "SELECT id FROM todo WHERE made > datetime('now', '-1 day')",
+};
 ```
 
-There is no migration tool: a schema is SQL that the application runs with `execute_batch`, at startup or from a command of its own.
+A table's definition differs too, which `Migration::on` chooses in the same way ([Migrations](#migrations)).
 A new driver, such as one for Oracle, implements `keratine_db::Connection`, `Connect` and `Driver`; `notes/adding-a-database.md` in the repository is the checklist.
+
+## Migrations
+
+`keratine_migrate` (`@keratine//keratine-migrate:keratine_migrate`) runs numbered SQL scripts, each once and in order, and writes them down in the table `keratine_migration`, as Flyway does.
+The scripts are values in the program, and nothing is read from a directory; a long one can come from a file through `kera-embed`.
+
+```rust
+use keratine_migrate::{MigrateError, Migration, Migrations};
+
+pub fn migrations() -> Migrations {
+    Migrations::new(vec![
+        Migration::new(1, "create note", "CREATE TABLE note (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL)")
+            .on("mysql", "CREATE TABLE note (id BIGINT AUTO_INCREMENT PRIMARY KEY, text TEXT NOT NULL)")
+            .on("postgresql", "CREATE TABLE note (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, text TEXT NOT NULL)"),
+        Migration::new(2, "add due", "ALTER TABLE note ADD COLUMN due BIGINT"),
+    ])
+}
+
+let ran: Vec<i64> = migrations().run(&db)?;      // Result<_, MigrateError>: the versions that ran now
+```
+
+- A script is one or more statements separated by `;`, as `execute_batch` takes, with no `BEGIN` or `COMMIT` of its own, since each runs in a transaction. `.on(system, sql)` replaces it on one database, by `db.target().system`, and an empty one runs nothing there.
+- Versions go up in the list, and any `i64` will do, such as `20261225`. Never edit, remove or insert before a script that has run anywhere: `run` refuses, with `Changed`, `Missing` or `OutOfOrder`. A change of the schema is a new script at the end.
+- Versions above the list's last are ignored, so the program of the version before still starts on a database that a newer one migrated.
+- Instances that start at once run each script once between them, under `with_lock`. One waits for another for up to 60 seconds for each script, or `lock_timeout(limit)`, and then fails with a `Database` error of kind `Concurrency`.
+- The role in the URL needs the right to create tables.
+
+**A script that fails** stops `run` with `MigrateError::Failed`, whose `kept` says what stayed; the scripts before it stay.
+
+- On SQLite, PostgreSQL and libSQL nothing of it stays (`Kept::Nothing`): correct it and run again.
+- MySQL and MariaDB commit at each `CREATE`, `ALTER` or `DROP`, so what ran before the failure stays (`Kept::Part`), and every run after that is refused with `Unfinished`, also when the process died in the middle. A person compares the schema with the script, then undoes the part and deletes the script's row from `keratine_migration`, or finishes it by hand and sets the row's `finished_at`. **Write one schema change to a script there**, so that there is no halfway.
+- `Kept::Unknown` is a lost connection: run again, and the table says.
+
+**A database that already has tables**, made by hand or with `CREATE TABLE IF NOT EXISTS` at startup: let the first migration be that same `CREATE TABLE IF NOT EXISTS`. It changes nothing there, is written down, and makes the table on a new database, as in `example-todo`. Later scripts go without `IF NOT EXISTS`.
+
+**During a rollout the version before still runs**, on the schema that the new one has just changed, whichever way the scripts are started. So a script has to suit both:
+
+- Add in one release: a table, or a column that is nullable or has a default, since the old version's `INSERT` doesn't name it. Name the columns in every `INSERT`, and read rows by name.
+- Take away in a later one: drop or rename a column only when no running version uses it. A rename is a new column, code that writes both, a script that copies, and a drop a release later.
+- Taking a release back starts the old program on the new schema, which works for the same scripts and for no others.
+- A script that locks a large table stops the old version's statements too, as PostgreSQL's `CREATE INDEX` stops writes; `CREATE INDEX CONCURRENTLY` runs in no transaction, so run it by hand.
+
+**Where to run it:**
+
+| | At startup, before the server listens | As a command of its own, before the rollout |
+|---|---|---|
+| How | `migrations().run(&db)?` in `main` | The same line behind an argument, such as `todo migrate`, in a Kubernetes or Cloud Run job |
+| Suits | A small application, whose scripts take seconds | Scripts that take long, many instances, or a program whose own role may not change tables |
+| When it fails | The new instance exits, and the old ones go on serving | The rollout doesn't start |
+| Mind | Instances wait for the one that migrates, so a startup probe that gives up sooner kills them, on MySQL perhaps halfway through a script; a program that starts with no database reachable doesn't start | Deploying without the command leaves the new version on the old schema, which its first statement finds out |
+
+- `read_timeout` in the URL holds a script too, which the server may go on running after the caller has given up: give long scripts a URL without it.
+- On libSQL run them from one place: a script of more than five seconds is undone if another instance waits.
+- On SQLite `PRAGMA foreign_keys` does nothing inside a migration. A script that makes a table anew and drops the old one deletes the rows that refer to it with `ON DELETE CASCADE`, so run it on a pool of `SqliteOptions::file(path).setup("PRAGMA foreign_keys = OFF")`.
+- In a test, `migrations().run(&SqliteOptions::memory().pool(1))` makes the schema.

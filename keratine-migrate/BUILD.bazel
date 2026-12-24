@@ -1,0 +1,37 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+# Numbered SQL scripts, each run once under a lock and written down in the database, over keratine_db with any driver.
+rattle_library(
+    name = "keratine_migrate",
+    test_deps = ["//keratine-sqlite:keratine_sqlite"],
+    deps = [
+        "//kera-sha:kera_sha",
+        "//keratine-db:keratine_db",
+        "@rattle//library/std",
+    ],
+)
+
+# The tests run on SQLite, whose C they name; the crate itself has none.
+rattle_test(
+    name = "keratine_migrate_test",
+    size = "small",
+    cc_deps = ["//keratine-sqlite:sqlite_shim"],
+    axioms = ["keratine_sqlite"],
+    crate = ":keratine_migrate",
+)
+
+# Runs migrations on a live server: `bazel run //keratine-migrate:live_check -- mysql://user:password@127.0.0.1:3306/db`.
+# It makes and drops tables of its own, keratine_migration among them, so point it at a scratch database.
+rattle_binary(
+    name = "live_check",
+    root = "live/main.rs",
+    srcs = ["live/main.rs"],
+    deps = [
+        ":keratine_migrate",
+        "//keratine-db:keratine_db",
+        "//keratine-libsql:keratine_libsql",
+        "//keratine-mysql:keratine_mysql",
+        "//keratine-postgres:keratine_postgres",
+        "@rattle//library/std",
+    ],
+)

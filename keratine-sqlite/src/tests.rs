@@ -1006,3 +1006,48 @@ fn a_new_file_opened_at_once_is_in_wal_mode() {
         }
     }
 }
+
+#[test]
+fn a_lock_is_the_write_transaction_and_waits_no_longer_than_asked() {
+    use keratine_db::Lock;
+    use std::time::{Duration, Instant};
+
+    let file = TempDb::new("lock");
+    let options = SqliteOptions::file(&file.path);
+    let mut first = options.open().unwrap();
+    // One takes turns with the first, and one, as from another process, meets SQLite's lock alone.
+    let mut near = options.open().unwrap();
+    let mut far = SqliteOptions::file(&file.path).open().unwrap();
+    first.execute_batch(schema()).unwrap();
+    assert_eq!(first.lock("a", Duration::from_secs(5)).unwrap(), Lock::HeldByTransaction);
+    assert_eq!(first.in_transaction().unwrap(), Some(true));
+    for other in [&mut near, &mut far] {
+        // The busy timeout is 5 seconds, and the lock's name says nothing here.
+        for limit in [Duration::ZERO, Duration::from_millis(200)] {
+            let started = Instant::now();
+            assert_eq!(other.lock("b", limit).unwrap(), Lock::Busy);
+            let waited = started.elapsed();
+            assert!(waited + Duration::from_millis(50) >= limit && waited < Duration::from_secs(3), "{:?}", waited);
+            assert!(!other.holds_turn && other.in_transaction().unwrap() == Some(false));
+        }
+    }
+    // A statement waits for as long as the busy timeout says again.
+    let waiting = std::thread::spawn(move || {
+        let added = far.execute("INSERT INTO deck (name) VALUES ('far')", params![]);
+        (added, far)
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    first.execute("INSERT INTO deck (name) VALUES ('first')", params![]).unwrap();
+    first.commit().unwrap();
+    assert!(!first.holds_turn);
+    let (added, mut far) = waiting.join().unwrap();
+    assert_eq!(added.unwrap(), 1);
+
+    // The lock goes with its connection, and so does what ran under it.
+    assert_eq!(near.lock("a", Duration::from_secs(5)).unwrap(), Lock::HeldByTransaction);
+    near.execute("INSERT INTO deck (name) VALUES ('near')", params![]).unwrap();
+    drop(near);
+    assert_eq!(far.lock("a", Duration::ZERO).unwrap(), Lock::HeldByTransaction);
+    assert_eq!(far.query("SELECT name FROM deck ORDER BY id", params![]).unwrap().len(), 2);
+    far.rollback().unwrap();
+}

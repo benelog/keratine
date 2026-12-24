@@ -27,9 +27,11 @@ pub struct PooledConnection {
     failed: Option<ErrorKind>,
     /// What every statement is told once the database has ended the transaction by itself, until `transaction` returns.
     lost: Option<DbError>,
+    /// `with_lock` holds a lock on it.
+    pub(crate) holds_lock: bool,
 }
 
-fn no_rows<T>(_: &T) -> Option<u64> {
+pub(crate) fn no_rows<T>(_: &T) -> Option<u64> {
     None
 }
 
@@ -39,7 +41,7 @@ fn that_many(rows: &u64) -> Option<u64> {
 
 impl PooledConnection {
     pub(crate) fn new(connection: Box<dyn Connection>, pool: Arc<Pool>, observer: Option<Arc<dyn StatementObserver>>, fetch: Fetch) -> PooledConnection {
-        PooledConnection { connection: Some(connection), pool, observer, fetch, is_broken: false, depth: 0, must_roll_back: false, failed: None, lost: None }
+        PooledConnection { connection: Some(connection), pool, observer, fetch, is_broken: false, depth: 0, must_roll_back: false, failed: None, lost: None, holds_lock: false }
     }
 
     fn inner(&mut self) -> &mut Box<dyn Connection> {
@@ -55,7 +57,7 @@ impl PooledConnection {
     /// On a broken connection nothing runs, COMMIT and ROLLBACK included: the reply to the call that failed may still
     /// come, and the next call would read it as its own. Nor does anything run inside a transaction that the database
     /// has ended, where it would commit by itself.
-    fn observed<T, R, F>(&mut self, written: &str, kind: StatementKind, rows: R, run: F) -> Result<T, DbError>
+    pub(crate) fn observed<T, R, F>(&mut self, written: &str, kind: StatementKind, rows: R, run: F) -> Result<T, DbError>
     where
         R: FnOnce(&T) -> Option<u64>,
         F: FnOnce(&mut Box<dyn Connection>) -> Result<T, DbError>,
@@ -210,9 +212,7 @@ impl PooledConnection {
     pub(crate) fn enter(&mut self, options: &TransactionOptions) -> Result<Option<String>, DbError> {
         if self.depth == 0 {
             self.observed(&options.begin_sql(), StatementKind::Transaction, no_rows, |connection| connection.begin(options))?;
-            self.depth = 1;
-            self.must_roll_back = false;
-            self.lost = None;
+            self.entered();
             return Ok(None);
         }
         if !options.is_default() {
@@ -222,6 +222,18 @@ impl PooledConnection {
         self.observed(&format!("SAVEPOINT {}", name), StatementKind::Transaction, no_rows, |connection| connection.savepoint(&name))?;
         self.depth += 1;
         Ok(Some(name))
+    }
+
+    /// Notes that a transaction has been opened.
+    pub(crate) fn entered(&mut self) {
+        self.depth = 1;
+        self.must_roll_back = false;
+        self.lost = None;
+    }
+
+    /// Has the connection closed when it is dropped, and run nothing more until then.
+    pub(crate) fn give_up(&mut self) {
+        self.is_broken = true;
     }
 
     /// Ends what `enter` started: the transaction if `savepoint` is `None`, and that savepoint otherwise.

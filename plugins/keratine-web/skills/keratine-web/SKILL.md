@@ -7,8 +7,8 @@ description: >-
   actix-web, sqlx or serde does not compile: read this skill before answering, even a one-line question or a pasted
   build error.
   Use it whenever a request names Keratine, or contains @keratine//, keratine_db, keratine_sqlite, keratine_mysql,
-  keratine_postgres, keratine_libsql, keratine_test, keratine_client, keratine_otel, keratine_gzip,
-  keratine_cors or example-todo, and for any task
+  keratine_postgres, keratine_libsql, keratine_migrate, keratine_test, keratine_client, keratine_otel,
+  keratine_gzip, keratine_cors or example-todo, and for any task
   in such a project: Bazel setup, routes, handlers, filters, errors, cookies, JSON bodies, SQL with params! or
   named_params!, transactions, TestClient, calling another service over HTTP, tracing, logging, gzip and
   CORS.
@@ -381,7 +381,7 @@ Rattle's Rust dialect differs from Rust in places that matter; [references/setup
 |---|---|
 | Labels for every crate, SQLite's extra steps, running and shipping the binary, Rust habits that break in Rattle | [references/setup.md](references/setup.md) |
 | Routing, `Request`, `Response`, errors, filters, cookies, the server's limits and timeouts, observers, gzip with `keratine_gzip`, CORS with `keratine_cors`, static files with `keratine_static` | [references/web.md](references/web.md) |
-| Drivers and URLs, parameters, rows, transactions, large results, batches, pools, errors | [references/database.md](references/database.md) |
+| Drivers and URLs, parameters, rows, transactions, large results, batches, pools, errors, locks, migrations with `keratine_migrate` | [references/database.md](references/database.md) |
 | `TestClient`, a handler alone, a database in tests, the test's `BUILD.bazel` | [references/testing.md](references/testing.md) |
 | Calling another service: `keratine_client` over HTTP and HTTPS | [references/client.md](references/client.md) |
 | Tracing with `keratine_otel`, logging through `kera_log`, pages from `kera_template` | [references/observability-and-pages.md](references/observability-and-pages.md) |

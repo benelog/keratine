@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use keratine_db::{percent_decode, Connect, Connection, Database, DbError, DbTarget, Driver, ErrorKind, Fetch, PoolConfig, Row, TransactionOptions, Value};
+use keratine_db::{percent_decode, Connect, Connection, Database, DbError, DbTarget, Driver, ErrorKind, Fetch, Lock, PoolConfig, Row, TransactionOptions, Value};
 use keratine_sqlite_sql::{holds_no_statement, may_update, refused_key, returning_integer, returning_rowid, starts_with_keyword};
 
 const SQLITE_OK: i32 = 0;
@@ -111,8 +111,7 @@ impl SqliteOptions {
             }
             return Err(DbError::from_database(ErrorKind::Connection, code as i64, None, &format!("cannot open {}: {}", self.path, message)));
         }
-        let millis = self.busy_timeout.as_millis().min(i32::MAX as u128) as i32;
-        ffi::ksq_busy_timeout(handle, millis);
+        set_busy_timeout(handle, self.busy_timeout);
         let mut connection = SqliteConnection {
             handle,
             query_only: false,
@@ -302,6 +301,11 @@ impl WriteTurn {
         *self.taken.lock().unwrap() = false;
         self.given_back.notify_one();
     }
+}
+
+/// Has SQLite's busy handler wait for another connection's lock for at most `timeout`.
+fn set_busy_timeout(handle: usize, timeout: Duration) {
+    ffi::ksq_busy_timeout(handle, timeout.as_millis().min(i32::MAX as u128) as i32);
 }
 
 fn error_message(handle: usize) -> String {
@@ -819,6 +823,28 @@ impl Connection for SqliteConnection {
     /// only once it has read or written.
     fn in_transaction(&mut self) -> Result<Option<bool>, DbError> {
         Ok(Some(ffi::ksq_autocommit(self.handle) == 0))
+    }
+
+    /// SQLite has no lock by name, so the lock is its write transaction, which shuts out every writer, in this process
+    /// and others, whatever the name, and which SQLite rolls back when the process dies. It waits for the turn to write
+    /// and then for SQLite's lock for `limit` in all, in place of the busy timeout.
+    fn lock(&mut self, _name: &str, limit: Duration) -> Result<Lock, DbError> {
+        let started = Instant::now();
+        if let (Some(turn), false) = (&self.turn, self.holds_turn) {
+            if turn.take(limit).is_err() {
+                return Ok(Lock::Busy);
+            }
+            self.holds_turn = true;
+        }
+        set_busy_timeout(self.handle, limit.saturating_sub(started.elapsed()));
+        let begun = self.run("BEGIN IMMEDIATE");
+        set_busy_timeout(self.handle, self.turn_timeout);
+        self.give_turn_back();
+        match begun {
+            Ok(()) => Ok(Lock::HeldByTransaction),
+            Err(error) if error.is_concurrency_failure() => Ok(Lock::Busy),
+            Err(error) => Err(error),
+        }
     }
 
     /// The savepoints' statements are kept as any statement, by their SQL text, which holds the name that the pool

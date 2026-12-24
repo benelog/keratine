@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kera_tls::{TlsConfig, TrustAnchors};
-use keratine_db::{Connection, DbError, ErrorKind, Fetch, Limit, Row, TransactionOptions, Value};
+use keratine_db::{Connection, DbError, ErrorKind, Fetch, Limit, Lock, Row, TransactionOptions, Value};
 
 use crate::channel::Channel;
 use crate::message::{broken, Fields, Message, Writer};
@@ -252,6 +252,15 @@ pub(crate) fn data_row(body: &[u8], types: &[u32]) -> Result<Vec<Value>, DbError
         return Err(broken("a row from the PostgreSQL server has bytes after its last value"));
     }
     Ok(values)
+}
+
+/// The key of the lock `name`: PostgreSQL's advisory locks have a `bigint` each, so it is a digest's first eight bytes.
+pub(crate) fn lock_key(name: &str) -> i64 {
+    let mut key: u64 = 0;
+    for &byte in kera_sha::sha256(name.as_bytes()).iter().take(8) {
+        key = (key << 8) | byte as u64;
+    }
+    key as i64
 }
 
 fn connect_socket(options: &PostgresOptions, limit: Duration) -> Result<TcpStream, DbError> {
@@ -759,6 +768,14 @@ impl PostgresConnection {
         }
     }
 
+    /// What the server's function says of the lock `name`.
+    fn ask_about_lock(&mut self, sql: &str, name: &str) -> Result<bool, DbError> {
+        match self.query(sql, &[Value::Int(lock_key(name))])?.first() {
+            Some(row) => row.get_at(0),
+            None => Err(DbError::statement(&format!("the PostgreSQL server said nothing of the lock {}", name))),
+        }
+    }
+
     fn rows_of(outcome: &Outcome, rows: Vec<Vec<Value>>) -> Vec<Row> {
         let columns = match &outcome.columns {
             Some(columns) => columns,
@@ -800,6 +817,19 @@ impl Connection for PostgresConnection {
     /// The status in the last ReadyForQuery, which ends every round, one that failed too.
     fn in_transaction(&mut self) -> Result<Option<bool>, DbError> {
         Ok(Some(self.status != b'I'))
+    }
+
+    /// A session's advisory lock, asked for with no wait; its key is the database's own, and no COMMIT or ROLLBACK ends it.
+    /// It takes one session for the connection, so not a proxy that gives each transaction another one.
+    fn lock(&mut self, name: &str, _limit: Duration) -> Result<Lock, DbError> {
+        Ok(if self.ask_about_lock("SELECT pg_try_advisory_lock(?)", name)? { Lock::Held } else { Lock::Busy })
+    }
+
+    fn unlock(&mut self, name: &str) -> Result<(), DbError> {
+        if self.ask_about_lock("SELECT pg_advisory_unlock(?)", name)? {
+            return Ok(());
+        }
+        Err(DbError::statement(&format!("this PostgreSQL session no longer held the lock {}", name)))
     }
 
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {

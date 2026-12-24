@@ -1172,3 +1172,192 @@ fn a_check_never_takes_longer_than_the_caller_waits() {
     assert_eq!(db.state(), PoolState { used: 0, idle: 0, max: 1, waiting: 0 });
     db.execute("INSERT", params![]).unwrap();
 }
+
+/// A lock that every connection of a `Locking` pool asks for, and what they did.
+#[derive(Default)]
+struct Locks {
+    log: Vec<String>,
+    /// How many times the lock is still busy.
+    busy: usize,
+    /// Whether the lock is a transaction, as SQLite's is.
+    by_transaction: bool,
+    /// Whether a transaction is open.
+    open: bool,
+    refuses_unlock: bool,
+}
+
+struct Locking {
+    locks: Arc<Mutex<Locks>>,
+}
+
+impl Connection for Locking {
+    fn execute(&mut self, sql: &str, _params: &[Value]) -> Result<u64, DbError> {
+        self.execute_batch(sql).map(|_| 1)
+    }
+
+    fn insert(&mut self, sql: &str, params: &[Value], _key: &str) -> Result<i64, DbError> {
+        self.execute(sql, params).map(|_| 1)
+    }
+
+    fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
+        self.execute(sql, params).map(|_| Vec::new())
+    }
+
+    fn execute_batch(&mut self, sql: &str) -> Result<(), DbError> {
+        let mut locks = self.locks.lock().unwrap();
+        locks.log.push(sql.to_string());
+        match sql {
+            "BEGIN" => locks.open = true,
+            "COMMIT" | "ROLLBACK" => locks.open = false,
+            "INSERT OR ROLLBACK" => {
+                locks.open = false;
+                return Err(DbError::statement("rolled back"));
+            }
+            "fails" => return Err(DbError::statement("it failed")),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn in_transaction(&mut self) -> Result<Option<bool>, DbError> {
+        Ok(Some(self.locks.lock().unwrap().open))
+    }
+
+    fn lock(&mut self, name: &str, _limit: Duration) -> Result<Lock, DbError> {
+        let mut locks = self.locks.lock().unwrap();
+        if locks.busy > 0 {
+            locks.busy -= 1;
+            return Ok(Lock::Busy);
+        }
+        locks.log.push(format!("lock {}", name));
+        if locks.by_transaction {
+            locks.open = true;
+            return Ok(Lock::HeldByTransaction);
+        }
+        Ok(Lock::Held)
+    }
+
+    fn unlock(&mut self, name: &str) -> Result<(), DbError> {
+        let mut locks = self.locks.lock().unwrap();
+        locks.log.push(format!("unlock {}", name));
+        if locks.refuses_unlock { Err(DbError::statement("not held")) } else { Ok(()) }
+    }
+}
+
+impl Connect for Arc<Mutex<Locks>> {
+    fn connect(&self) -> Result<Box<dyn Connection>, DbError> {
+        self.lock().unwrap().log.push("OPEN".to_string());
+        Ok(Box::new(Locking { locks: self.clone() }))
+    }
+}
+
+/// A pool of one, whose connection has been opened, over `locks`.
+fn locking(locks: Locks) -> (Database, Arc<Mutex<Locks>>) {
+    let locks = Arc::new(Mutex::new(locks));
+    let db = Database::new(locks.clone(), PoolConfig { max_connections: 1, acquire_timeout: Duration::from_millis(100), validation_interval: Duration::from_secs(3600) });
+    (db, locks)
+}
+
+fn taken(locks: &Arc<Mutex<Locks>>) -> Vec<String> {
+    std::mem::take(&mut locks.lock().unwrap().log)
+}
+
+/// Longer than any wait here; a `Duration` constant would need `const_eval`.
+fn long() -> Duration {
+    Duration::from_secs(10)
+}
+
+#[test]
+fn a_lock_is_waited_for_and_let_go_whatever_the_work_returns() {
+    let (db, locks) = locking(Locks { busy: 2, ..Locks::default() });
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let db = db.observed(Watcher { seen: seen.clone() });
+    let value: Result<i64, DbError> = db.connection().unwrap().with_lock("nightly", long(), |connection| {
+        connection.transaction(|tx| tx.execute("INSERT a", params![]))?;
+        Ok(5)
+    });
+    assert_eq!(value.unwrap(), 5);
+    assert_eq!(taken(&locks), vec!["OPEN", "lock nightly", "BEGIN", "INSERT a", "COMMIT", "unlock nightly"]);
+    // The wait is one event.
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!((seen[0].as_str(), seen[4].as_str(), seen.len()), ("other_sql Transaction LOCK nightly - -", "other_sql Transaction UNLOCK nightly - -", 5));
+
+    let failed: Result<u64, DbError> = db.connection().unwrap().with_lock("nightly", long(), |connection| connection.execute("fails", params![]));
+    assert_eq!(failed.unwrap_err().message(), "it failed");
+    assert_eq!(taken(&locks), vec!["lock nightly", "fails", "unlock nightly"]);
+    assert_eq!(db.state().idle, 1);
+}
+
+#[test]
+fn a_lock_that_stays_busy_is_an_error_that_names_it() {
+    let (db, locks) = locking(Locks { busy: usize::MAX, ..Locks::default() });
+    let started = std::time::Instant::now();
+    let mut has_run = false;
+    let refused: Result<(), DbError> = db.connection().unwrap().with_lock("nightly", Duration::from_millis(250), |_| {
+        has_run = true;
+        Ok(())
+    });
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Concurrency);
+    assert_eq!(refused.message(), "the lock nightly didn't come free within 250 ms: another connection holds it");
+    assert!(!has_run && started.elapsed() >= Duration::from_millis(250));
+    // With no time to wait, it asks once.
+    locks.lock().unwrap().busy = 1;
+    assert!(db.connection().unwrap().with_lock("nightly", Duration::ZERO, |_| Ok::<(), DbError>(())).is_err());
+    assert_eq!(locks.lock().unwrap().busy, 0);
+    // The connection was sound all the time.
+    db.connection().unwrap().with_lock("nightly", Duration::MAX, |_| Ok::<(), DbError>(())).unwrap();
+    assert_eq!(taken(&locks), vec!["OPEN", "lock nightly", "unlock nightly"]);
+}
+
+#[test]
+fn a_lock_that_is_a_transaction_is_committed_and_transactions_in_it_are_savepoints() {
+    let (db, locks) = locking(Locks { by_transaction: true, ..Locks::default() });
+    let failed: Result<(), DbError> = db.connection().unwrap().with_lock("nightly", long(), |connection| {
+        connection.transaction(|tx| tx.execute("INSERT a", params![]))?;
+        connection.transaction(|tx| tx.execute("fails", params![]).map(|_| ()))
+    });
+    assert_eq!(failed.unwrap_err().message(), "it failed");
+    let undone = "ROLLBACK TO SAVEPOINT keratine_1; RELEASE SAVEPOINT keratine_1";
+    let expected = vec!["OPEN", "lock nightly", "SAVEPOINT keratine_1", "INSERT a", "RELEASE SAVEPOINT keratine_1", "SAVEPOINT keratine_1", "fails", undone, "COMMIT"];
+    assert_eq!(taken(&locks), expected);
+
+    // Once the database has ended it, the lock is gone and what ran is undone, so nothing more runs, and that is an error.
+    let lost: Result<(), DbError> = db.connection().unwrap().with_lock("nightly", long(), |connection| {
+        assert!(connection.execute("INSERT OR ROLLBACK", params![]).is_err());
+        assert!(connection.execute("INSERT b", params![]).is_err());
+        Ok(())
+    });
+    assert!(lost.unwrap_err().message().contains("ended before"));
+    assert_eq!(taken(&locks), vec!["lock nightly", "INSERT OR ROLLBACK", "ROLLBACK"]);
+    db.execute("INSERT c", params![]).unwrap();
+    assert_eq!(taken(&locks), vec!["INSERT c"]);
+}
+
+#[test]
+fn a_connection_that_may_hold_a_lock_still_is_closed() {
+    let (db, locks) = locking(Locks { refuses_unlock: true, ..Locks::default() });
+    assert_eq!(db.connection().unwrap().with_lock("nightly", long(), |_| Ok::<(), DbError>(())).unwrap_err().message(), "not held");
+    assert_eq!(db.state(), PoolState { used: 0, idle: 0, max: 1, waiting: 0 });
+    assert_eq!(taken(&locks), vec!["OPEN", "lock nightly", "unlock nightly"]);
+}
+
+#[test]
+fn a_lock_is_refused_inside_a_transaction_or_another_lock_and_by_a_driver_without_them() {
+    let (db, locks) = locking(Locks::default());
+    let refused = db.transaction(|tx| tx.with_lock("nightly", long(), |_| Ok::<(), DbError>(())));
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::Usage);
+    let refused = db.connection().unwrap().with_lock("nightly", long(), |connection| connection.with_lock("other", long(), |_| Ok::<(), DbError>(())));
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::Usage);
+    assert_eq!(taken(&locks), vec!["OPEN", "BEGIN", "ROLLBACK", "lock nightly", "unlock nightly"]);
+
+    // `Recording` was written before there were locks.
+    let (db, log, _) = database(1);
+    let mut has_run = false;
+    let refused: Result<(), DbError> = db.connection().unwrap().with_lock("nightly", long(), |_| {
+        has_run = true;
+        Ok(())
+    });
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::Usage);
+    assert!(!has_run && log.lock().unwrap().is_empty());
+}

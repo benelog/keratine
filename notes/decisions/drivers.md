@@ -186,3 +186,31 @@ Rattle's std has `SystemTime`, `Instant` and `Duration`, and no calendar type, a
 So a todo keeps `created_at` as milliseconds since the Unix epoch in an `INTEGER` or `BIGINT` column, which reads back the same from every database and is what JavaScript's `Date` takes.
 The application reads the clock and passes the time to `TodoRepository::add`, as Spider Silk's example passes `now` to `Card.create`, instead of leaving it to a column default that differs between the databases.
 The calendar is `kera-time` (#54), for a table that already holds times as text, such as RFC 3339; a new table still does best with the integer, which needs no parsing and sorts the same in every database.
+
+## A lock by name (#184)
+
+Two instances of a program that start at once would both run a schema change, so `keratine-migrate` needs what one connection to a database has at a time, whichever process it belongs to.
+`PooledConnection::with_lock(name, limit, work)` runs `work` while the connection holds it, over two methods of `Connection`, `lock` and `unlock`; each driver takes the lock that its database has, and the core of `keratine-db` knows none of them.
+
+- **The lock belongs to the connection, and goes with it.**
+  A process that dies leaves none behind, since the database ends its session.
+  A row in a table as the lock was rejected: it stays when the process dies, and then nobody migrates until a person deletes it.
+- **It is let go before the connection returns to the pool**, which keeps connections open, so a lock that `with_lock` forgot would be held for ever.
+  If letting go fails, the connection may still have it, so the pool closes that connection, and the database lets go.
+- **A closure, and no guard**, as `transaction` is one: the work is what is inside it, and the error of letting go has somewhere to be returned, which a `Drop` has not.
+- **It is no transaction.**
+  What the work ran stays when it returns `Err`, and what belongs together goes in `transaction` inside it.
+- **`Lock` has two ways to hold it.**
+  `Held` is a session's lock, on MySQL and PostgreSQL.
+  `HeldByTransaction` is the database's write transaction, on SQLite and libSQL, which have one writer at a time and no lock by name: the driver leaves it open, the pool treats it as the outermost transaction, so that a `transaction` in the work is a savepoint, and commits it at the end.
+  A failing `COMMIT` there takes back all that ran under the lock, so its error comes back from `with_lock`.
+  The write transaction shuts out every writer, whatever the name, so a program there holds such a lock for as short as it can.
+- **The waiting is the pool's.**
+  `Connection::lock` answers `Busy`, and the pool asks again every 100 ms until the limit is over; then the caller gets `Concurrency`, whose message names the lock and how long it waited.
+  A statement that waits on the server, as `GET_LOCK(name, 60)` and `pg_advisory_lock` do, was rejected: the server says nothing while it waits, so a `read_timeout` shorter than the wait closes the connection with an error about a silent server ("A server that goes silent (#150)" in `network-drivers.md`), and PostgreSQL's has no limit of its own but `lock_timeout`, which the session would have to set and set back.
+  A question that asks and returns is an ordinary statement, which `read_timeout` bounds as any other.
+  The cost is up to 100 ms after a lock comes free, and no queue: which of those that wait gets it is chance.
+- **Both methods have a default that refuses**, with `Usage`, so a driver outside this repository goes on compiling, and its `with_lock` says that it has no locks and doesn't run the work.
+  A default that let the work run was rejected, since two would run what one should.
+  `lock` and `unlock` run no transaction's words, so the observers see `LOCK name` and `UNLOCK name` as a `StatementKind::Transaction`; a new kind would have broken each `match` over them outside this repository.
+- **One lock at a time, and outside a transaction**, or `Usage`: on SQLite a second one is the first again, and inside a transaction it can't be the write transaction that it needs.

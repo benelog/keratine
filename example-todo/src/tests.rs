@@ -3,6 +3,7 @@ use std::sync::Arc;
 use kera_tls::TrustAnchors;
 use keratine::{App, Json, Listen, ServerConfig};
 use keratine_client::Client;
+use keratine_db::params;
 use keratine_sqlite::SqliteOptions;
 use keratine_test::TestClient;
 use keratine_tls::Tls;
@@ -200,4 +201,26 @@ fn serves_the_api_over_https_to_keratine_client() {
     let plain = Client::new().get(&format!("http://127.0.0.1:{}/api/todos", server.port())).unwrap();
     assert!(plain.text().unwrap().contains("serve it over TLS"));
     server.stop();
+}
+
+#[test]
+fn a_database_of_the_version_before_keeps_its_todos_and_is_written_down() {
+    let db = SqliteOptions::memory().pool(1);
+    // As the version before `keratine-migrate` made it, at each start.
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS todo (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             title TEXT NOT NULL,
+             done INTEGER NOT NULL DEFAULT 0,
+             created_at INTEGER NOT NULL
+         )",
+    )
+    .unwrap();
+    db.execute("INSERT INTO todo (title, created_at) VALUES (?, ?)", params!["from before", 1]).unwrap();
+    for _ in 0..2 {
+        let app = routes::build(TodoRepository::create(db.clone()).unwrap());
+        TestClient::new(&app).get("/api/todos").assert_status(200).assert_contains("from before");
+        let ran = db.query("SELECT version FROM keratine_migration WHERE finished_at IS NOT NULL", params![]).unwrap();
+        assert_eq!(ran.len(), 1);
+    }
 }

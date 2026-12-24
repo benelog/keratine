@@ -16,7 +16,7 @@
 //! ```
 //!
 //! The database is a URL, from `--db` or else `DATABASE_URL`, and the code is the same for each: only the table's
-//! definition differs, and `repository.rs` picks it by the database the pool is connected to.
+//! definition differs, in `schema.rs`, whose scripts run at the start if they haven't yet.
 //!
 //! Without `--otel`, OpenTelemetry's environment variables decide: `OTEL_EXPORTER_OTLP_ENDPOINT` turns tracing on,
 //! and `OTEL_SERVICE_NAME` renames the service from `todo`.
@@ -33,6 +33,7 @@
 
 mod repository;
 mod routes;
+mod schema;
 mod templates;
 mod todo;
 
@@ -42,8 +43,9 @@ use std::time::Duration;
 use kera_log::{error, info, Async, Console, Logger, Pattern, RollingFile};
 use kera_otlp::Endpoint;
 use keratine::{Listen, ServerConfig, Shutdown};
-use keratine_db::{scheme_of, DbError, Drivers, PoolConfig};
+use keratine_db::{scheme_of, Drivers, PoolConfig};
 use keratine_libsql::LibsqlDriver;
+use keratine_migrate::MigrateError;
 use keratine_mysql::MySqlDriver;
 use keratine_otel::{Otel, OtelConfig};
 use keratine_postgres::PostgresDriver;
@@ -113,10 +115,10 @@ fn read_settings() -> Result<Settings, String> {
     Ok(settings)
 }
 
-/// The todos in the database that the URL names; a bare path is an SQLite file.
+/// The todos in the database that the URL names, whose schema is brought up to date first; a bare path is an SQLite file.
 ///
 /// The pool has a connection for each worker, so that no handler waits for one, whatever `--workers` says (#66).
-fn open_repository(settings: &Settings, otel: Option<&Otel>) -> Result<TodoRepository, DbError> {
+fn open_repository(settings: &Settings, otel: Option<&Otel>) -> Result<TodoRepository, MigrateError> {
     let drivers = Drivers::new().with(SqliteDriver).with(MySqlDriver).with(PostgresDriver).with(LibsqlDriver);
     let url = match scheme_of(&settings.db_url) {
         Some(_) => settings.db_url.clone(),

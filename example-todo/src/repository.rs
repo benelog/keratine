@@ -1,43 +1,13 @@
-//! The todo table: its definition for each database, and the statements that read and change it.
+//! The statements that read and change the todo table, which `schema.rs` defines.
 
 use keratine_db::{named_params, Database, DbError, Row};
+use keratine_migrate::MigrateError;
 
+use crate::schema;
 use crate::todo::{Todo, TodoInput};
 
 fn todo_from_row(row: &Row) -> Result<Todo, DbError> {
     Ok(Todo { id: row.get("id")?, title: row.get("title")?, done: row.get("done")?, created_at: row.get("created_at")? })
-}
-
-/// The SQL that differs between the databases: here, only the table's definition, chosen by the database that the
-/// pool is connected to.
-fn create_table(db: &Database) -> &'static str {
-    match db.target().system.as_str() {
-        "mysql" => {
-            "CREATE TABLE IF NOT EXISTS todo (
-                 id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                 title VARCHAR(200) NOT NULL,
-                 done BOOLEAN NOT NULL DEFAULT FALSE,
-                 created_at BIGINT NOT NULL
-             )"
-        }
-        "postgresql" => {
-            "CREATE TABLE IF NOT EXISTS todo (
-                 id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-                 title VARCHAR(200) NOT NULL,
-                 done BOOLEAN NOT NULL DEFAULT FALSE,
-                 created_at BIGINT NOT NULL
-             )"
-        }
-        // SQLite, and a libSQL server, whose driver names its target `sqlite` since it takes SQLite's SQL.
-        _ => {
-            "CREATE TABLE IF NOT EXISTS todo (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 title TEXT NOT NULL,
-                 done INTEGER NOT NULL DEFAULT 0,
-                 created_at INTEGER NOT NULL
-             )"
-        }
-    }
 }
 
 const COLUMNS: &str = "SELECT id, title, done, created_at FROM todo";
@@ -50,9 +20,9 @@ pub struct TodoRepository {
 }
 
 impl TodoRepository {
-    /// Creates the table if it is missing.
-    pub fn create(db: Database) -> Result<TodoRepository, DbError> {
-        db.execute_batch(create_table(&db))?;
+    /// The todos in `db`, once the scripts of `schema.rs` that it lacks have run.
+    pub fn create(db: Database) -> Result<TodoRepository, MigrateError> {
+        schema::migrations().run(&db)?;
         Ok(TodoRepository { db })
     }
 
