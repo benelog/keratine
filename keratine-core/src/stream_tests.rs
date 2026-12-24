@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use kera_h2::{frame, write, ErrorCode};
 
 use crate::h2_tests::H2Client;
-use crate::tests::Captured;
+use crate::tests::{hold_receive_buffer, Captured};
 use crate::*;
 
 /// Says when what holds it was dropped.
@@ -318,6 +318,63 @@ fn a_client_that_takes_nothing_is_cut_and_frees_its_source() {
     let stream = send(server.port(), GET);
     wait_for("the source goes", || is_dropped.load(Ordering::SeqCst));
     drop(stream);
+    server.stop();
+}
+
+#[test]
+fn what_a_client_may_leave_unacknowledged_follows_write_timeout() {
+    let millis = |write_timeout| crate::server::unacknowledged_millis(write_timeout);
+    assert_eq!(millis(ServerConfig::default().write_timeout), Some(61_000));
+    assert_eq!(millis(Duration::ZERO), Some(1000));
+    // Past what Linux takes by itself, its own time stays, which a longer one would replace.
+    assert_eq!(millis(Duration::from_millis(449_500)), Some(900_000));
+    assert_eq!(millis(Duration::from_secs(450)), None);
+    assert_eq!(millis(Duration::MAX), None);
+}
+
+/// A client whose window has closed acknowledges none of the small pieces that its server's socket goes on taking, which
+/// is all that a vanished one does, but for the network; `tools/vanish/run.sh` has that.
+#[test]
+fn a_stream_whose_pieces_nobody_acknowledges_is_ended() {
+    let write_timeout = Duration::from_millis(300);
+    let (sender, receiver) = body_channel(1 << 20);
+    let response = Response::from_source("text/plain", receiver.endless());
+    let server = start(serving(ServerConfig { write_timeout, ..config() }, response));
+    let stream = connect(server.port());
+    hold_receive_buffer(&stream);
+    (&stream).write_all(GET.as_bytes()).unwrap();
+    // Enough to fill what the client's side receives ahead, and a little now and then.
+    let mut size = 256 * 1024;
+    let started = Instant::now();
+    while sender.send(vec![b'x'; size]).is_ok() {
+        size = 16;
+        assert!(started.elapsed() < Duration::from_secs(10), "the stream goes on");
+        thread::sleep(Duration::from_millis(20));
+    }
+    // By Linux and not by the server, whose time starts again as the socket takes each piece.
+    assert!(started.elapsed() >= write_timeout * 2, "after {:?}", started.elapsed());
+    drop(stream);
+    server.stop();
+}
+
+#[test]
+fn a_client_that_rests_for_less_than_write_timeout_gets_its_whole_download() {
+    const LENGTH: usize = 24 * 1024 * 1024;
+    let write_timeout = Duration::from_millis(1500);
+    let server = start(serving(ServerConfig { write_timeout, ..config() }, Response::text("").with_body(vec![b'x'; LENGTH])));
+    let mut stream = connect(server.port());
+    hold_receive_buffer(&stream);
+    stream.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    // Its window is closed through each rest, which Linux counts too, and four of them last longer than Linux's time.
+    let mut out = Vec::new();
+    for _ in 0..4 {
+        thread::sleep(write_timeout * 3 / 4);
+        let mut part = vec![0u8; 4 * 1024 * 1024];
+        stream.read_exact(&mut part).unwrap();
+        out.extend_from_slice(&part);
+    }
+    stream.read_to_end(&mut out).unwrap();
+    assert!(out.len() > LENGTH && out.ends_with(b"xxxx"), "{} bytes", out.len());
     server.stop();
 }
 

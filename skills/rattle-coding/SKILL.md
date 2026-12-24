@@ -298,6 +298,9 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   std has no method for `SO_SNDBUF` and `SO_RCVBUF`, but `std::os::linux::setsockopt_sndbuf(fd, 1, 7, Some(&bytes), 4)` and `setsockopt_rcvbuf(fd, 1, 8, …)` set them, and a socket takes over its listener's when it is accepted, so a test in the server's process finds the listener with `getsockname` by its port (#142).
   In `keratine-tls` that took a flood from about 200,000 records a client to about 8,000; the client's buffers alone, at 64 KiB, took it to 110,000.
   `getsockname` wants a 128-byte buffer and the size `[128, 0, 0, 0]`, and its goals and `setsockopt`'s, such as `getsockname-requires-clause-buffer_3_form`, were answered by a `proofs/Lib.antt` with the default tactic, as `clock_gettime`'s are.
+- **A test can stand in for a vanished peer with one whose window is closed.**
+  `unshare -Urn` failed on Ubuntu with `write failed /proc/self/uid_map: Operation not permitted`, and a test has no network to take away, but Linux's `TCP_USER_TIMEOUT` counts a peer that reads nothing as it does one that is gone (#187).
+  `std::os::linux::setsockopt_user_timeout(fd, 6, 18, Some(&millis.to_le_bytes()), 4)` proved in `keratine-core` with no answer; `tools/vanish/run.sh` has the real case, with containers.
 - **A `write_all` under `set_write_timeout` can take several times the limit.**
   Linux gives a write that ran out of time as a short one, `Ok` with a smaller count, if a part of it went into the buffers first, and `write_all` then writes the rest with the whole limit again: 40 MiB to a server that read nothing, in writes of 64 KiB, took 6.3 s under a limit of 2 s (#163).
   `keratine_db::Socket` takes a short write after the limit's length for the timeout that it is.

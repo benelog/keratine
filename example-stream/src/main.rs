@@ -1,7 +1,7 @@
 //! Responses whose bodies are made as they are sent, to watch with `curl -N` or in a browser.
 //!
 //! `bazel run //example-stream:stream -- [PORT]` serves on the loopback, on 8080 by default, over HTTP/1.1 and over HTTP/2
-//! with prior knowledge:
+//! with prior knowledge; an address with its port, as `0.0.0.0:8080`, serves there instead:
 //!
 //! - `/export?rows=5&delay=500` is a CSV file, one row at a time, each made once the client has taken the last, after a
 //!   delay that stands for a query. The server pulls it, so it needs no thread of its own.
@@ -134,8 +134,9 @@ fn app(listeners: &Listeners) -> App {
 fn run() -> std::io::Result<()> {
     let shutdown = Shutdown::subscribe()?;
     let port = std::env::args().nth(1).unwrap_or_else(|| String::from("8080"));
+    let address = if port.contains(':') { port } else { format!("127.0.0.1:{}", port) };
     let listeners = Listeners::new(unix_seconds());
-    let server = app(&listeners).start_at(&format!("127.0.0.1:{}", port))?;
+    let server = app(&listeners).start_at(&address)?;
     thread::spawn(move || loop {
         thread::sleep(Duration::from_millis(200));
         if let Err(error) = listeners.tell(unix_seconds()) {

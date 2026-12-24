@@ -37,6 +37,9 @@
 //! A fourth bounds what clients that read slowly hold (#122): `max_unsent_bytes` over the responses that wait for their
 //! clients over both protocols, past which the one that would wait longest is cut (`unsent.rs`).
 //!
+//! A client that vanishes without closing is found out by what it doesn't acknowledge: Linux ends its connection within a
+//! time that follows `write_timeout` (`acknowledge_within`, #187).
+//!
 //! A response's body may be made as it is sent (`stream.rs`, #180): the worker that sends it asks its source for a piece
 //! once the socket has taken the one before. One whose source has nothing for now is parked with no deadline, and the
 //! thread that wakes it puts it among the ring's turns, for a worker to take it from its slot.
@@ -93,6 +96,10 @@ pub struct ServerConfig {
     pub body_timeout: Duration,
     /// How long a response may wait with its client taking none of it, before its connection is closed. It bounds each
     /// wait and not the whole response, so a slow download of a large file goes on, and holds no worker.
+    /// A client that has vanished, as one whose machine lost power, is found out by what was sent to it and never
+    /// acknowledged: Linux ends its connection after twice this and a second, about a minute by default, whatever was
+    /// sent, an event of a stream included. So it does one of a client that is alive and reads nothing for as long. With
+    /// more than some seven minutes here, Linux's own time holds, about 15 minutes.
     pub write_timeout: Duration,
     /// How long a kept-alive connection may wait for its next request: it is closed if none has begun `head_timeout`
     /// after that. One that has begun, however late, has `head_timeout` for its head from its first byte; the empty
@@ -231,6 +238,12 @@ const QUIET_LOOK_MILLIS: u64 = 1000;
 const STUCK_LOOK_MILLIS: u64 = 20;
 /// A century, as far off as a deadline is that doesn't fit in an `Instant`.
 const FAR_OFF_SECONDS: u64 = 100 * 365 * 24 * 60 * 60;
+/// What Linux's time for a client that acknowledges nothing has over twice `write_timeout`, in seconds, for the
+/// poller's delays.
+const UNACKNOWLEDGED_MARGIN_SECONDS: u64 = 1;
+/// The longest that such a time is set, in seconds. Linux gives up after about 15 minutes by itself
+/// (`net.ipv4.tcp_retries2`), and a longer one would replace that.
+const LONGEST_UNACKNOWLEDGED_SECONDS: u64 = 15 * 60;
 /// How a HEAD request begins; a method is written in capitals (RFC 9110, 9.1).
 const HEAD_REQUEST: &[u8] = b"HEAD ";
 /// How long a connection whose request was refused may stay silent before it is closed, while the server drops what its
@@ -1529,6 +1542,7 @@ enum Accepted {
 
 /// Accepts the connections that are waiting at one listener, up to a turn's worth and `max_connections`.
 fn accept_some(shared: &Shared, config: &ServerConfig, listening: &Listening, next_shard: &mut usize) -> Accepted {
+    let unacknowledged = unacknowledged_millis(config.write_timeout);
     for _ in 0..ACCEPTS_PER_TURN {
         if !shared.open.has_room() {
             return Accepted::Full;
@@ -1539,6 +1553,9 @@ fn accept_some(shared: &Shared, config: &ServerConfig, listening: &Listening, ne
                     continue;
                 }
                 let _ = stream.set_nodelay(true);
+                if let Some(millis) = unacknowledged {
+                    acknowledge_within(stream.as_raw_fd(), millis);
+                }
                 let secure = match &listening.secure {
                     Some(secure) => match secure.open() {
                         Ok(layer) => Some(layer),
@@ -1572,6 +1589,30 @@ fn accept_some(shared: &Shared, config: &ServerConfig, listening: &Listening, ne
         }
     }
     Accepted::Waiting
+}
+
+/// How long what was sent to a client may go unacknowledged before Linux ends its connection, in milliseconds, or `None`
+/// for Linux's own time.
+///
+/// Linux counts a client that acknowledges but has closed its window, since it doesn't read, as it does one that has
+/// vanished, and from the moment that the window closed. The server's own time for it, `write_timeout`, begins later,
+/// when its socket last took something, which may be as much as a `write_timeout` after (`look_again`). So twice that
+/// leaves a client that is alive to the server, and this ends only what the server can't see.
+pub(crate) fn unacknowledged_millis(write_timeout: Duration) -> Option<u32> {
+    let time = write_timeout.saturating_mul(2).saturating_add(Duration::from_secs(UNACKNOWLEDGED_MARGIN_SECONDS));
+    if time > Duration::from_secs(LONGEST_UNACKNOWLEDGED_SECONDS) {
+        return None;
+    }
+    u32::try_from(time.as_millis()).ok()
+}
+
+/// Has Linux end a connection whose peer has acknowledged nothing for `millis` (`TCP_USER_TIMEOUT`, tcp(7)). A socket that
+/// refuses keeps Linux's own time.
+fn acknowledge_within(fd: RawFd, millis: u32) {
+    const IPPROTO_TCP: u32 = 6;
+    const TCP_USER_TIMEOUT: u32 = 18;
+    let Ok(descriptor) = u32::try_from(fd) else { return };
+    let _ = linux::setsockopt_user_timeout(descriptor, IPPROTO_TCP, TCP_USER_TIMEOUT, Some(&millis.to_le_bytes()), 4);
 }
 
 /// Puts a connection in the table and arms its event. A connection that can't be watched is closed.

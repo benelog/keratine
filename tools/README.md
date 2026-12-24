@@ -55,6 +55,19 @@ tools/rollout/run.sh /tmp/todo 0 15
 kind delete cluster --name keratine-rollout
 ```
 
+## A client that vanishes
+
+`tools/vanish/run.sh STREAM_BINARY [PATH]` prints how long `example-stream` holds the connection of a client that vanished without a word, as `notes/decisions/limits.md` ("A client that vanishes (#187)") records.
+It needs `docker` alone: the server and the client are two containers of `ubuntu:24.04` on a network that it makes, the client reads for 5 seconds and is then disconnected from the network, so nothing of the host's changes, and all three are removed at the end.
+What it times ends as the server closes its socket, which it reads from `/proc` in the server's container several times a second.
+
+```sh
+bazel build //example-stream:stream
+tools/vanish/run.sh bazel-bin/example-stream/stream
+```
+
+It takes about a minute, and waits 20 at most, or `$LIMIT` seconds.
+
 ## The starters
 
 `tools/starter.sh [web] [sqlite]` does with `starter/web` and `starter/sqlite` what `README.md` ("Using Keratine in your project") tells a user to do, against the working tree, and prints `all starters passed` or what failed.

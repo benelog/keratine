@@ -186,9 +186,8 @@ A stream with news gets none.
   Rejected: it does nothing for HTTP/1.1, and a proxy counts what a stream sends.
 
 Over HTTP/2 the comment does a second thing: `kera-h2` ends a connection whose client sends 1,000 PINGs with no DATA between them, and a comment is DATA.
-A vanished client isn't found at the first comment: the write goes into the socket's buffer, and Linux gives up on the peer when its retransmissions run out, about 15 minutes after with its default `net.ipv4.tcp_retries2`, or at once if the peer's machine answers with a reset.
-That time is Linux's documentation's, and wasn't measured here.
-A `TCP_USER_TIMEOUT` on the socket would shorten it, for which std has `setsockopt_user_timeout`; it was left out here, since it would hold for every response and not for events alone.
+A vanished client isn't found at the first comment: the write goes into the socket's buffer, and Linux gives up on the peer once that has gone unacknowledged for about a minute, by the defaults, or at once if the peer's machine answers with a reset.
+Until #187 that took Linux's own time, measured at 13 minutes ("A client that vanishes (#187)" in `limits.md`).
 
 **No list of listeners in core.**
 The program keeps its senders in a `Vec` behind a `Mutex`, or in a map by user or by job, and tells them with `retain(|listener| listener.send(&event).is_ok())`, which forgets those that have gone.

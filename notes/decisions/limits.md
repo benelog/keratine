@@ -208,3 +208,56 @@ The first took its download to be waiting still when the eighth client came, and
 The fourth had its third connection read nothing either, and ask 300 ms before the others.
 Of clients that have taken nothing of responses of one size, the one that has waited longest has shown the slowest rate, so that one was cut when the limit was passed before another connection had two responses waiting; the server, which forgot the largest, passed the limit a response sooner than it should have.
 That choice stands: what it has seen of the three is all that the server knows of them, and a client that reads is told apart as soon as it has read, which the third one now does first.
+
+## A client that vanishes (#187)
+
+A client whose machine loses power or network sends no FIN, so the server learns of it only when Linux gives up on data that nobody acknowledges.
+Until then a listener of `event_stream` kept its place in `max_connections`, its queue of up to 64 KiB and its sender in the program's list, and `write_timeout` didn't help, since a small event goes into the socket's buffer and counts as written.
+Every accepted connection now has Linux's `TCP_USER_TIMEOUT` (tcp(7)), set by `accept_some` to twice `write_timeout` and a second, 61 seconds by default.
+It is the socket's, so it holds over TLS and HTTP/2 as over HTTP/1.1, and for every response.
+
+**Measured**, on 25 December 2026 on Linux 7.0, with `example-stream`'s `/events`, which sends an event each second, and Linux's default `net.ipv4.tcp_retries2` of 15.
+The server and the client were containers on a network of their own, and `docker network disconnect` took the client's link away.
+The time is from there until the server closed its socket.
+
+| | Before | After |
+|---|---|---|
+| The client's address no longer answers ARP, as on one network | 797 s | 62, 62, 79, 79, 80 s |
+| Packets go out and nothing comes back, as behind a router | 797 s | 62, 62, 63, 63 s |
+
+The "before" is one run each, 13 minutes and 17 seconds, where Linux's documentation of `tcp_retries2` has 924.6 seconds for the least.
+`tools/vanish/run.sh` repeats the first row (`tools/README.md`); its commit's parent is the "before", with `example-stream`'s argument of an address added.
+The second had a fixed ARP entry for the client in the server's container beside it.
+Those of the first row that took some 80 seconds are Linux's timer: watched in `/proc/net/tcp` in one of them, it had 7 seconds left to the time asked, and two seconds later 21.
+What set it anew was not looked for; the second row never had it, so the address that can't be reached is likely to be behind it.
+So the bound is about a minute, and no exact one.
+
+- **Twice `write_timeout`, and not once.**
+  The option doesn't tell a client that has vanished from one that is alive and has closed its window because it doesn't read: Linux counts both, the second from when the window closed.
+  The server's own time for a slow reader starts again when its socket takes something, which may be later than that.
+  A program that sent as fast as its socket took it, to a client that read 1,000 bytes each half second into a small receive buffer, was ended by an option of 5 seconds 1.3 seconds after the socket had last taken some, and by one of 3 seconds after 0.2.
+  So with the two times equal Linux would cut a download that `write_timeout` still allows.
+  A response has a try at the socket at the latest when its `write_timeout` is up, so the server cuts one whose client takes nothing within twice that and the poller's delays, and the second is for those.
+  Linux then ends only what the server can't see.
+- **Not a field of `ServerConfig`.**
+  Rejected: it would have to stay above twice `write_timeout` to keep that field's promise, and a program that says how long a client may take nothing has said what it needs.
+- **Not above 15 minutes.**
+  The option replaces Linux's own time, so a longer one would keep a vanished client for longer than none does.
+  A `write_timeout` of more than 449.5 seconds, `Duration::MAX` included, leaves the socket as it was, and then a client that is alive and doesn't read is never cut by Linux.
+- **The option off while a response waits in the server.**
+  Rejected: it takes system calls for each such response, and the last few hundred kilobytes of a download are in the socket when nothing waits in the server any more.
+
+What ends sooner than before: a client that is alive and reads nothing for a minute loses what is in the socket's buffer for it.
+That is an event stream whose page is suspended, which comes back with its `Last-Event-ID`, or the end of a download whose client pauses, which `write_timeout` would have cut had it been larger.
+
+**What is left for `SO_KEEPALIVE`.**
+The option counts only what was sent, so a connection that is never written to isn't covered.
+`head_timeout`, `body_timeout` and `idle_timeout` end those that wait for a client, and `event_stream` writes a comment after 15 quiet seconds.
+A body made as it is sent, by a source or a `BodySender` that is quiet and has no `longest_quiet`, is left: it has no deadline, so a client that vanishes meanwhile is kept until something is sent.
+It was left as it is, since such a program can send something or give a `longest_quiet`.
+
+**Tests**, in `keratine-core/src/stream_tests.rs`.
+`a_client_that_rests_for_less_than_write_timeout_gets_its_whole_download` pauses four times for three quarters of `write_timeout` with its window closed, longer in all than the option's time, and gets all of 24 MiB; with the option at half of `write_timeout` it was reset.
+`a_stream_whose_pieces_nobody_acknowledges_is_ended` stands in for a vanished client with one whose window is closed, which needs no network of its own; without the option its stream went on.
+`what_a_client_may_leave_unacknowledged_follows_write_timeout` has the sum and its bounds.
+The build proves the call's `requires` with no answer written.
