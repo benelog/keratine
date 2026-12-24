@@ -1368,7 +1368,7 @@ One into a `WITHOUT ROWID` table costs 5 to 8 µs more, since SQLite is asked, a
 Measured on 24 December 2026 from 09:01 to 09:03 on the same 8-core machine, before #159 (`7a95972`) and after it.
 Another session was building and proving all the while, with two of the prover's processes taking about three processors between them at the start, and the load average was 27 to 38, which counts the runs' own threads.
 The server was a scratch program over `keratine-static`, built at O3 without proofs, with `http2` on and the other settings at their defaults, which read its files at the start and served them as `StaticFiles` serves what a build embeds: `example-todo`'s `style.css`, 1,497 bytes, and 60,000 and 1,048,576 random bytes.
-A proved program can't embed the last, since Rattle has no proof of a byte string of over 65,536 bytes, which is why there is one in between.
+A proved program couldn't embed the last then, since Rattle has no proof of a byte string of over 65,536 bytes, which is why there is one in between; since #173 `embedded_files` writes such a file in pieces.
 The client was the release build of `keratine-core/bench:load`, on processors 4 to 7 with the server on 0 to 3, a second over HTTP/1.1 and a second over HTTP/2: 50 connections of 10 streams for the stylesheet, 16 of 4 for the 60,000 bytes and 8 of 4 for the MiB.
 Each of six rounds started a new server for each file and each build, in turn, in the other order every second round, and a copy of the "before" program under another name ran beside the two, to show the noise.
 The processor time is the server's, the sum of `/proc/PID/task/*/schedstat` over the requests; every request got a 200, and `curl` got the same bytes from both.

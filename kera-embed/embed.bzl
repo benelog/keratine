@@ -9,6 +9,13 @@ _STD = Label("@rattle//library/std")
 _PATH_CHARACTERS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~/"
 _NAME_CHARACTERS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
 
+# The proof of a crate with this many bytes takes less memory than Rattle's rules reckon with for any crate's.
+# notes/decisions/static.md, "Large files in pieces (#173)", has what was measured.
+_MAX_BYTES = 512 * 1024
+
+# What a proof took at most for each MiB of the files, in megabytes.
+_MEGABYTES_A_MIB = 5200
+
 def _check_path(name, src, path):
     if not path:
         fail("%s: %s is the whole of strip_prefix, so it has no path" % (name, src))
@@ -19,7 +26,7 @@ def _check_path(name, src, path):
         if segment in ["", ".", ".."]:
             fail("%s: %s has an empty, . or .. segment" % (name, src))
 
-def embedded_files(name, srcs, strip_prefix = "", gzip = False, **kwargs):
+def embedded_files(name, srcs, strip_prefix = "", gzip = False, max_bytes = _MAX_BYTES, **kwargs):
     """A crate NAME whose `files()` returns a `kera_embed::Files` over `srcs`, each with its SHA-256.
 
     `srcs` are files of the calling package, usually a glob, and each is found by its path in the package with
@@ -33,8 +40,10 @@ def embedded_files(name, srcs, strip_prefix = "", gzip = False, **kwargs):
     at build time, for a server to send to a client that takes gzip. Other arguments, such as `visibility`, go to the
     crate's `rattle_library`.
 
-    A file of over 65,536 bytes stops the build, since Rattle has no proof of so long a byte string. With
-    `proved = False` it doesn't, but then nothing above the crate can be proved either.
+    The files and their gzip copies have at most `max_bytes` together, 524,288 if it isn't given, and the build stops on
+    more and names the largest, since the memory that the crate's proof takes grows with them. A larger `max_bytes`
+    takes up to 5.2 GB for each MiB, which `proof_megabytes` then reserves unless it is given. With `proved = False`
+    there is no limit, but then nothing above the crate can be proved either.
     """
     if not srcs:
         fail("%s has no files" % name)
@@ -52,11 +61,16 @@ def embedded_files(name, srcs, strip_prefix = "", gzip = False, **kwargs):
         _check_path(name, src, path)
         pairs.append("%s=$(execpath %s)" % (path, src))
 
+    if type(max_bytes) != "int" or max_bytes < 0:
+        fail("%s: max_bytes is a number of bytes, not %r" % (name, max_bytes))
+
     flags = "--gzip " if gzip else ""
 
-    # Only a plain False lifts the limit on a file's size: what a select() gives isn't known here.
-    if kwargs.get("proved", True) == False:
-        flags += "--unproved "
+    # Only a plain False lifts the limit: what a select() gives isn't known here.
+    if kwargs.get("proved", True) != False:
+        flags += "--max-bytes %d " % max_bytes
+        if max_bytes > _MAX_BYTES:
+            kwargs.setdefault("proof_megabytes", _MEGABYTES_A_MIB * max_bytes // (1024 * 1024))
 
     root = name + "/lib.rs"
 
