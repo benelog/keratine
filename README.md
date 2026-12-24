@@ -44,6 +44,9 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   A panic in Rattle aborts the process, so every method that reads request input returns a `Result`, and `?` turns an error into an error response.
   `req.param_as::<bool>("done")?` reads a parameter as any type with a `FromStr`, an application's own enum too, and answers 400 for one that doesn't parse.
   An `HttpError` carries the headers that its response needs, such as a 401's `WWW-Authenticate`, and a code that a client can test, onto the default page and the application's own.
+* **Forms with files.**
+  `req.multipart()?` gives the parts of a browser's `multipart/form-data` as slices of the body, with no copy, and answers 400 with what was wrong; `form_param` finds its texts as it does a plain form's.
+  The parser, `kera-multipart`, has contracts that the build proves: no body can panic it, and the parts it gives are the body, with nothing left out.
 * **JSON from one list of fields.**
   `json_fields!(Todo { id: "id", created_at: "createdAt" })` writes the code that turns a struct into JSON and reads it back, or one of the two alone, and a field of the struct that the list forgets is a compile error.
   A body that doesn't fit answers 400 with the path to what is wrong, as `field '[2].title' is not a string`.
@@ -66,7 +69,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   Rattle has no `include_bytes!`, so `embedded_files` writes a package's `static/` into a crate at build time, and `keratine-static` serves it from memory with a type by extension, an `ETag` that the build computed, a 304 for a client that has the file, and a 206 for one that asks for a byte range.
   With `gzip = True` the build also keeps a gzip copy of each file that shrinks, which a client that takes gzip gets with no compression at run time.
 * **Standalone pieces.**
-  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH, ECDSA P-256 and P-384 verification and ECDSA P-256 signing (`kera-ecc`), signature algorithms for rustls-webpki (`kera-webpki-algs`), a TLS 1.3 client and server (`kera-tls`), HPACK for HTTP/2 (`kera-hpack`), HTTP/2's frames, streams and flow control without I/O (`kera-h2`), a wipe for secrets (`kera-wipe`), the processors and the memory that a control group allows (`kera-cgroup`), dates, fixed-offset zones and RFC 3339 (`kera-time`), gzip compression (`kera-gzip`), files built into a program (`kera-embed`) and templates compiled to Rust (`kera-template`) depend on nothing but std, each other and the crates ported under `third_party/`, so any Rattle program can take them alone.
+  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH, ECDSA P-256 and P-384 verification and ECDSA P-256 signing (`kera-ecc`), signature algorithms for rustls-webpki (`kera-webpki-algs`), a TLS 1.3 client and server (`kera-tls`), HPACK for HTTP/2 (`kera-hpack`), HTTP/2's frames, streams and flow control without I/O (`kera-h2`), a wipe for secrets (`kera-wipe`), the processors and the memory that a control group allows (`kera-cgroup`), dates, fixed-offset zones and RFC 3339 (`kera-time`), gzip compression (`kera-gzip`), forms with files (`kera-multipart`), files built into a program (`kera-embed`) and templates compiled to Rust (`kera-template`) depend on nothing but std, each other and the crates ported under `third_party/`, so any Rattle program can take them alone.
 * **Skills for coding agents.**
   Two Agent Skills, for the framework and for the standalone crates, install into Claude Code and Codex from this repository as a plugin marketplace ("AI coding agents" below).
 
@@ -89,6 +92,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `keratine-tls` | `keratine_tls` | HTTPS for the server: TLS 1.3 from `kera-tls` under a listener, with `h2` and `http/1.1` by ALPN |
 | `keratine-static` | `keratine_static` | Static files built into the program, served with a type by extension, an `ETag`, 304s and byte ranges |
 | `kera-json` | `kera_json` | JSON values, parsing and writing, and a macro that converts a struct both ways from one list of its fields |
+| `kera-multipart` | `kera_multipart` | Forms with files, `multipart/form-data`: a proved parser that gives slices of the body, and a writer |
 | `kera-log` | `kera_log` | Logging: levels, named loggers, appenders, rolling files and patterns, with a logger passed as a value, and appenders written from a thread of their own |
 | `kera-time` | `kera_time` | Instants, the Gregorian calendar from 0000 to 9999, zones as fixed offsets, and RFC 3339 read with any offset and written in UTC |
 | `kera-sha` | `kera_sha` | SHA-1, SHA-256, SHA-384 and SHA-512, HMAC-SHA-256 and HMAC-SHA-384, HKDF, and PBKDF2-HMAC-SHA-256 |
@@ -225,6 +229,7 @@ build:release --@keratine//:release
 | A TLS 1.3 client or server | `@keratine//kera-tls:kera_tls` |
 | HTTP/2's protocol, or HPACK, alone | `@keratine//kera-h2:kera_h2`, `@keratine//kera-hpack:kera_hpack` |
 | Tracing with OpenTelemetry | `@keratine//keratine-otel:keratine_otel`, `@keratine//kera-otlp:kera_otlp` |
+| Forms with files, without the web framework | `@keratine//kera-multipart:kera_multipart` |
 | Templates | `@keratine//kera-template:kera_template`, and see "Templates" below |
 | gzip compression | `@keratine//kera-gzip:kera_gzip` |
 | Dates, zones as fixed offsets, RFC 3339 | `@keratine//kera-time:kera_time` |
@@ -681,7 +686,7 @@ No module is left out of a proof with `unproved`.
 
 | What | Verdict |
 |---|---|
-| `kera-json`, `kera-log`, `kera-time`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-webpki-algs`, `kera-tls`, `kera-wipe`, `kera-cgroup`, `kera-gzip`, `kera-otlp`, `kera-hpack`, `kera-h2`, `kera-template` and its compiler, `kera-embed` and its tool, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-libsql`, `keratine-migrate`, `keratine-sqlite` and its `sql`, `keratine-otel`, `keratine-gzip`, `keratine-cors`, `keratine-static`, `keratine-tls`, `keratine-test` | Proved memory safe, every module, with their tests |
+| `kera-json`, `kera-multipart`, `kera-log`, `kera-time`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-webpki-algs`, `kera-tls`, `kera-wipe`, `kera-cgroup`, `kera-gzip`, `kera-otlp`, `kera-hpack`, `kera-h2`, `kera-template` and its compiler, `kera-embed` and its tool, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-libsql`, `keratine-migrate`, `keratine-sqlite` and its `sql`, `keratine-otel`, `keratine-gzip`, `keratine-cors`, `keratine-static`, `keratine-tls`, `keratine-test` | Proved memory safe, every module, with their tests |
 | `third_party/rustcrypto-sha2` and `third_party/cfg-if`, RustCrypto's SHA-2 compression ported to weigh against `kera-sha` (#24), which nothing else uses | Proved memory safe, with their tests |
 | `third_party/rustls-webpki` 0.104.0-alpha.9 (#34), `third_party/rustls-pki-types` 1.16.0 and `third_party/untrusted` 0.9.0, ported for `kera-tls` (#25), and the shims `third_party/zeroize` and `third_party/base64` | Proved memory safe, with their tests; pki-types' one unsafe call, whose `requires` its `proofs/` proves |
 | `keratine-mysql`'s, `keratine-postgres`'s, `keratine-libsql`'s, `keratine-migrate`'s, `kera-tls`'s and `keratine-client`'s `live_check`, and `kera-tls`'s `live_server` | Executables with an unconditional verdict |
@@ -714,6 +719,9 @@ The rest of Keratine is proved memory safe, with no functional contract.
   - The parser is total, with its 128-level bound in the proof.
   - It accepts exactly what a twin of RFC 8259's grammar accepts.
   - Parsing what the writer wrote gives the value back, for every value without floats; "What is proved about JSON" in `notes/decisions/proofs.md` says what is claimed about numbers and why floats are left out of the round trip.
+- **Forms with files:** `kera-multipart`'s parser, which is total.
+  - The parts that it gives are the whole body between its first boundary and its last, each ends at the first delimiter, and there are no more of them, nor of their header fields, than the limits say.
+  - "What is proved about multipart forms" lists the claims.
 - **HPACK:** `kera-hpack`'s decoder, which is total.
   - It never reads past a block, and accepts Huffman code only with at most 7 bits of EOS's padding.
   - It keeps its dynamic table within the limit the caller set, accepts only indices that name an entry, and stops at the caller's limit on a header list.

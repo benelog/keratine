@@ -1,0 +1,36 @@
+//! Why a body was refused.
+
+/// What was wrong with a form's content type or its body. `MultipartError` says it in words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// The content type isn't `multipart/form-data`, or can't be read.
+    NotFormData,
+    /// The content type gives no boundary.
+    NoBoundary,
+    /// The boundary isn't 1 to 70 of the characters that RFC 2046 (5.1.1) allows, or there are two.
+    BadBoundary,
+    /// No line of the body is the boundary's.
+    NoStart,
+    /// The body ends before the line that closes the form.
+    Unfinished,
+    /// Something else than a line's end, or `--`, follows a boundary.
+    BadDelimiter,
+    /// There are more parts than the limit.
+    TooManyParts,
+    /// A part's head is longer than the limit.
+    HeadTooLong,
+    /// No empty line ends a part's head.
+    NoHeadEnd,
+    /// A line of a part's head isn't a header field, or one that is read comes twice.
+    BadField,
+    /// A part has no `Content-Disposition: form-data`.
+    NoDisposition,
+    /// The parameters of a part's `Content-Disposition` can't be read, or one that is read comes twice.
+    BadDisposition,
+    /// A part has no `name`.
+    NoName,
+    /// A part has a `filename*`, which form data doesn't use (RFC 7578, 4.2).
+    ExtendedFilename,
+    /// A part's name, file name or content type isn't UTF-8.
+    NotUtf8,
+}

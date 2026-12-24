@@ -1,0 +1,46 @@
+-- Facts about the specs of `specs/Head.antt`, for the proofs of `src/head.rt`.
+
+from RattleGenerated.Prelude use List, Option, Some, [], drop, length, take, ℕ, ◌+◌, ◌++◌, inl, inr, ◌≡◌, ◌⊎◌
+from Rattle.kera_multipart.specs.Head use Within
+from native.List use take-append-drop
+from std.List use append-nil, append_assoc
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub within-whole : (whole : List ℕ) → Within whole whole
+within-whole whole = ([], [], sym (append-nil whole))
+
+-- `&whole[a..b]`, `&whole[a..]` and `&whole[..b]`.
+pub within-slice : (whole : List ℕ) (a b : ℕ) → Within whole (drop a (take b whole))
+within-slice whole a b =
+    ( take a (take b whole)
+    , drop b whole
+    , sym (take-append-drop b whole)
+        ∙ ap (λ front. front ++ drop b whole) (sym (take-append-drop a (take b whole)))
+        ∙ append_assoc (take a (take b whole)) (drop a (take b whole)) (drop b whole)
+    )
+
+pub within-drop : (whole : List ℕ) (a : ℕ) → Within whole (drop a whole)
+within-drop whole a =
+    (take a whole, [], sym (take-append-drop a whole) ∙ ap (λ back. take a whole ++ back) (sym (append-nil (drop a whole))))
+
+pub within-take : (whole : List ℕ) (b : ℕ) → Within whole (take b whole)
+within-take whole b = ([], drop b whole, sym (take-append-drop b whole))
+
+pub within-within : (whole middle part : List ℕ) → Within whole middle → Within middle part → Within whole part
+within-within whole middle part (before, after, outer) (before2, after2, inner) =
+    ( before ++ before2
+    , after2 ++ after
+    , outer
+        ∙ ap (λ text. before ++ (text ++ after)) inner
+        ∙ ap (λ text. before ++ text)
+            (append_assoc before2 (part ++ after2) after ∙ ap (λ text. before2 ++ text) (append_assoc part after2 after))
+        ∙ sym (append_assoc before before2 (part ++ (after2 ++ after)))
+    )
+
+-- What holds of whatever an option held, and of `value`, holds of whatever it holds once it was perhaps set to `value`.
+pub kept : {A : Type 0} (P : A → Type 0) (before after : Option A) (value : A) → (after ≡ Some value) ⊎ (after ≡ before)
+    → P value → ((x : A) → before ≡ Some x → P x) → (x : A) → after ≡ Some x → P x
+kept P before after value (inl set) held _ x is =
+    let same : value ≡ x = cc in
+    subst P same held
+kept P before after value (inr left) _ held x is = held x (sym left ∙ is)

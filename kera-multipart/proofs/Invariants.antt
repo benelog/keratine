@@ -1,0 +1,119 @@
+-- What each loop keeps, and why each ends.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kera_multipart.crate.given use
+    head-boundary_of-given, head-is_boundary-given, head-is_clean-given, head-next_param-given, head-read_disposition-given,
+    head-read_field-given, head-read_head-given, head-same_name-given, head-token_end-given, head-value_end-given,
+    split-begins-given, split-count_blanks-given, split-find-given, split-sections_after-given
+from Rattle.kera_multipart.types use split-Section
+from Rattle.kera_multipart.specs.Head use Within, boundary_bytes
+from Rattle.kera_multipart.specs.Split use HeadsWithin, Parts, blank, starts
+from RattleGenerated.Prelude use List, None, Some, drop, false, length, take, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+
+-- ---- split.rt
+
+abbrev pub split-begins {𝓁} : split-begins-given {𝓁, _}
+split-begins = record {
+  loop-j = λ now.
+      (now.at + length now.needle.now ≤ length now.bytes.now) × (now.j ≤ length now.needle.now)
+      × (starts now.needle.now (drop now.at now.bytes.now)
+          ≡ starts (drop now.j now.needle.now) (drop (now.at + now.j) now.bytes.now));
+  loop-j-measure = λ now. length now.needle - now.j;
+}
+
+abbrev pub split-find {𝓁} : split-find-given {𝓁, _}
+split-find = record {
+  loop-i = λ now.
+      (now.i ≤ length now.bytes.now) × ((j : ℕ) → j < now.i → starts now.needle.now (drop j now.bytes.now) ≡ false);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub split-count_blanks {𝓁} : split-count_blanks-given {𝓁, _}
+split-count_blanks = record {
+  loop-i = λ now. (now.i ≤ length now.bytes.now) × (blank (take now.i now.bytes.now) ≡ true);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+-- Whatever parts the rest turns out to be, they and the ones found are the parts of the whole.
+abbrev pub split-sections_after {𝓁} : split-sections_after-given {𝓁, _}
+split-sections_after = record {
+  part = λ now.
+      (length now.sections ≤ now.max_parts) × HeadsWithin now.max_head now.sections
+      × ((more : List split-Section) → Parts now.delimiter.now now.rest.now more
+          → Parts now.delimiter.now now.start.now (now.sections ++ more));
+  part-measure = λ now. length now.rest;
+}
+
+-- ---- head.rt
+
+abbrev pub head-value_end {𝓁} : head-value_end-given {𝓁, _}
+head-value_end = record {
+  loop-end = λ now. now.end ≤ length now.text.now;
+  loop-end-measure = λ now. length now.text - now.end;
+}
+
+abbrev pub head-token_end {𝓁} : head-token_end-given {𝓁, _}
+head-token_end = record {
+  loop-end = λ now. (now.from ≤ now.end) × (now.from ≤ length now.text.now → now.end ≤ length now.text.now);
+  loop-end-measure = λ now. length now.text - now.end;
+}
+
+abbrev pub head-same_name {𝓁} : head-same_name-given {𝓁, _}
+head-same_name = record {
+  loop-i = λ now. (length now.name.now ≡ length now.other.now) × (now.i ≤ length now.name.now);
+  loop-i-measure = λ now. length now.name - now.i;
+}
+
+abbrev pub head-is_boundary {𝓁} : head-is_boundary-given {𝓁, _}
+head-is_boundary = record {
+  loop-byte = λ now. boundary_bytes now.args.boundary.now ≡ boundary_bytes now.byte-iterator;
+}
+
+abbrev pub head-next_param {𝓁} : head-next_param-given {𝓁, _}
+head-next_param = record {
+  loop-start = λ now. now.start ≤ length now.text.now;
+  loop-start-measure = λ now. length now.text - now.start;
+  loop-close = λ now. (now.open + 1 ≤ now.close) × (now.close ≤ length now.text.now);
+  loop-close-measure = λ now. length now.text - now.close;
+  loop-end = λ now. (now.open ≤ now.end) × (now.end ≤ length now.text.now);
+  loop-end-measure = λ now. length now.text - now.end;
+}
+
+abbrev pub head-read_field {𝓁} : head-read_field-given {𝓁, _}
+head-read_field = record {
+  loop-start = λ now. now.start ≤ length now.line.now;
+  loop-start-measure = λ now. length now.line - now.start;
+  loop-end = λ now. (now.start ≤ now.end) × (now.end ≤ length now.line.now);
+  loop-end-measure = λ now. now.end;
+}
+
+abbrev pub head-is_clean {𝓁} : head-is_clean-given {𝓁, _}
+head-is_clean = record { loop-byte = λ _. ⊤; }
+
+abbrev pub head-boundary_of {𝓁} : head-boundary_of-given {𝓁, _}
+head-boundary_of = record {
+  param = λ now.
+      Within now.content_type.now now.rest.now
+      × ((found : _) → now.boundary ≡ Some found → Within now.content_type.now found.now);
+  param-measure = λ now. length now.rest;
+}
+
+abbrev pub head-read_disposition {𝓁} : head-read_disposition-given {𝓁, _}
+head-read_disposition = record {
+  param = λ now.
+      Within now.value.now now.rest.now
+      × ((found : _) → now.name ≡ Some found → Within now.value.now found.now)
+      × ((found : _) → now.filename ≡ Some found → Within now.value.now found.now);
+  param-measure = λ now. length now.rest;
+}
+
+abbrev pub head-read_head {𝓁} : head-read_head-given {𝓁, _}
+head-read_head = record {
+  field = λ now.
+      ((rest : _) → now.next ≡ Some rest → Within now.head.now rest.now)
+      × ((found : _) → now.disposition ≡ Some found → Within now.head.now found.now)
+      × ((found : _) → now.content_type ≡ Some found → Within now.head.now found.now);
+  field-measure = λ now. elim now.next [ None ↦ 0 | Some rest ↦ length rest.now + 1 ];
+}

@@ -1,0 +1,331 @@
+//! A part's head (RFC 7578, 4), and the parameters of a header field, read as slices of what they are in.
+//!
+//! Every function is total, so no head can panic the program here, and the contracts say that what is found lies within
+//! what was given.
+
+use crate::reason::Reason;
+use crate::split::find;
+
+ghost { use Rattle.kera_multipart.specs.Head as spec };
+ghost { from native.List use drop, take };
+
+const LINE_END: &[u8] = b"\r\n";
+const CONTENT_DISPOSITION: &[u8] = b"content-disposition";
+const CONTENT_TYPE: &[u8] = b"content-type";
+const FORM_DATA: &[u8] = b"form-data";
+const MULTIPART_FORM_DATA: &[u8] = b"multipart/form-data";
+const BOUNDARY: &[u8] = b"boundary";
+const NAME: &[u8] = b"name";
+const FILENAME: &[u8] = b"filename";
+const EXTENDED_FILENAME: &[u8] = b"filename*";
+
+/// What a part's head says, each as it was sent.
+#[derive(Clone, Copy)]
+pub struct Head<'a> {
+    pub name: &'a [u8],
+    pub filename: Option<&'a [u8]>,
+    pub content_type: Option<&'a [u8]>,
+}
+
+/// What a `Content-Disposition` names.
+#[derive(Clone, Copy)]
+struct Names<'a> {
+    name: &'a [u8],
+    filename: Option<&'a [u8]>,
+}
+
+/// A header field: its name, and its value without the spaces around it.
+#[derive(Clone, Copy)]
+struct Field<'a> {
+    name: &'a [u8],
+    value: &'a [u8],
+}
+
+/// A header field's first parameter, its value without the quotes around it, and what follows it.
+#[derive(Clone, Copy)]
+struct Param<'a> {
+    name: &'a [u8],
+    value: &'a [u8],
+    rest: &'a [u8],
+}
+
+/// What was found where a parameter may stand.
+#[derive(Clone, Copy)]
+enum Next<'a> {
+    Found(Param<'a>),
+    End,
+    Bad,
+}
+
+/// The boundary that a `Content-Type` of `multipart/form-data` gives.
+#[total]
+pub fn boundary_of(content_type: &[u8]) -> Result<&[u8], Reason>
+    ensures within { (boundary : _) → result ≡ Ok boundary → spec.Within content_type.now boundary.now }
+    ensures allowed { (boundary : _) → result ≡ Ok boundary → spec.IsBoundary boundary.now }
+{
+    let end = value_end(content_type);
+    if !same_name(&content_type[..end], MULTIPART_FORM_DATA) {
+        return Err(Reason::NotFormData);
+    }
+    let mut boundary: Option<&[u8]> = None;
+    let mut rest = &content_type[end..];
+    'param: loop {
+        match next_param(rest) {
+            Next::Bad => return Err(Reason::NotFormData),
+            Next::End => break,
+            Next::Found(param) => {
+                if same_name(param.name, BOUNDARY) {
+                    if boundary.is_some() {
+                        return Err(Reason::BadBoundary);
+                    }
+                    boundary = Some(param.value);
+                }
+                rest = param.rest;
+            }
+        }
+    }
+    match boundary {
+        None => Err(Reason::NoBoundary),
+        Some(boundary) => if is_boundary(boundary) { Ok(boundary) } else { Err(Reason::BadBoundary) },
+    }
+}
+
+/// Reads a part's head, which is its header fields with a CR LF between them. Fields other than `Content-Disposition`
+/// and `Content-Type` are ignored, as RFC 7578 (4.8) asks.
+#[total]
+pub fn read_head(head: &[u8]) -> Result<Head<'_>, Reason>
+    ensures name { (found : _) → result ≡ Ok found → spec.Within head.now found.name.now }
+    ensures filename { (found filename : _) → result ≡ Ok found → found.filename ≡ Some filename → spec.Within head.now filename.now }
+    ensures content_type {
+        (found content_type : _) → result ≡ Ok found → found.content_type ≡ Some content_type → spec.Within head.now content_type.now
+    }
+{
+    let mut disposition: Option<&[u8]> = None;
+    let mut content_type: Option<&[u8]> = None;
+    let mut next = Some(head);
+    'field: while let Some(rest) = next {
+        let end = match find(rest, LINE_END) {
+            Some(at) => at,
+            None => rest.len(),
+        };
+        let Some(field) = read_field(&rest[..end]) else { return Err(Reason::BadField) };
+        if same_name(field.name, CONTENT_DISPOSITION) {
+            if disposition.is_some() {
+                return Err(Reason::BadField);
+            }
+            disposition = Some(field.value);
+        } else if same_name(field.name, CONTENT_TYPE) {
+            if content_type.is_some() {
+                return Err(Reason::BadField);
+            }
+            content_type = Some(field.value);
+        }
+        next = if end + 2 <= rest.len() { Some(&rest[end + 2..]) } else { None };
+    }
+    let Some(disposition) = disposition else { return Err(Reason::NoDisposition) };
+    let Names { name, filename } = read_disposition(disposition)?;
+    Ok(Head { name, filename, content_type })
+}
+
+/// Reads the value of a `Content-Disposition`: `form-data`, a `name`, and perhaps a `filename` (RFC 7578, 4.2).
+#[total]
+fn read_disposition(value: &[u8]) -> Result<Names<'_>, Reason>
+    ensures name { (found : _) → result ≡ Ok found → spec.Within value.now found.name.now }
+    ensures filename { (found filename : _) → result ≡ Ok found → found.filename ≡ Some filename → spec.Within value.now filename.now }
+{
+    let end = value_end(value);
+    if !same_name(&value[..end], FORM_DATA) {
+        return Err(Reason::NoDisposition);
+    }
+    let mut name: Option<&[u8]> = None;
+    let mut filename: Option<&[u8]> = None;
+    let mut rest = &value[end..];
+    'param: loop {
+        match next_param(rest) {
+            Next::Bad => return Err(Reason::BadDisposition),
+            Next::End => break,
+            Next::Found(param) => {
+                if same_name(param.name, NAME) {
+                    if name.is_some() {
+                        return Err(Reason::BadDisposition);
+                    }
+                    name = Some(param.value);
+                } else if same_name(param.name, FILENAME) {
+                    if filename.is_some() {
+                        return Err(Reason::BadDisposition);
+                    }
+                    filename = Some(param.value);
+                } else if same_name(param.name, EXTENDED_FILENAME) {
+                    return Err(Reason::ExtendedFilename);
+                }
+                rest = param.rest;
+            }
+        }
+    }
+    match name {
+        None => Err(Reason::NoName),
+        Some(name) => Ok(Names { name, filename }),
+    }
+}
+
+/// Reads a line as a header field: a token, a colon right after it, and a value with no CR, LF or NUL. A line that a
+/// space starts, which would go on with the line before it, is none.
+#[total]
+fn read_field(line: &[u8]) -> Option<Field<'_>>
+    ensures { (field : _) → result ≡ Some field → spec.Within line.now field.value.now }
+{
+    let colon = token_end(line, 0);
+    if colon == 0 || colon >= line.len() || line[colon] != b':' {
+        return None;
+    }
+    let mut start = colon + 1;
+    while start < line.len() && is_blank(line[start]) {
+        start += 1;
+    }
+    let mut end = line.len();
+    while end > start && is_blank(line[end - 1]) {
+        end -= 1;
+    }
+    let value = &line[start..end];
+    if !is_clean(value) {
+        return None;
+    }
+    Some(Field { name: &line[..colon], value })
+}
+
+/// Whether `value` has no CR, LF or NUL.
+#[total]
+fn is_clean(value: &[u8]) -> bool {
+    for &byte in value {
+        if byte == b'\r' || byte == b'\n' || byte == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The first parameter of `text`, which follows a value or another parameter: `;`, a token, `=`, and a value in quotes
+/// or without. The value ends at the next quote, and a backslash is a character like any other, since a browser sends
+/// a quote in a name as `%22` and a backslash as it is (RFC 7578, 2, and HTML's "multipart/form-data encoding").
+#[total]
+fn next_param(text: &[u8]) -> Next<'_>
+    ensures {
+        (param : _) → result ≡ types.Found param
+          → spec.Within text.now param.value.now × spec.Within text.now param.rest.now × (length param.rest.now < length text.now)
+    }
+{
+    let mut start = 0;
+    let mut is_separated = false;
+    while start < text.len() && (is_blank(text[start]) || text[start] == b';') {
+        if text[start] == b';' {
+            is_separated = true;
+        }
+        start += 1;
+    }
+    if start == text.len() {
+        return Next::End;
+    }
+    let equals = token_end(text, start);
+    if !is_separated || equals == start || equals >= text.len() || text[equals] != b'=' {
+        return Next::Bad;
+    }
+    let name = &text[start..equals];
+    let open = equals + 1;
+    if open < text.len() && text[open] == b'"' {
+        let mut close = open + 1;
+        while close < text.len() && text[close] != b'"' {
+            close += 1;
+        }
+        if close == text.len() {
+            return Next::Bad;
+        }
+        return Next::Found(Param { name, value: &text[open + 1..close], rest: &text[close + 1..] });
+    }
+    let mut end = open;
+    while end < text.len() && !is_blank(text[end]) && text[end] != b';' {
+        if text[end] == b'"' {
+            return Next::Bad;
+        }
+        end += 1;
+    }
+    Next::Found(Param { name, value: &text[open..end], rest: &text[end..] })
+}
+
+/// Where a header field's value ends and its parameters begin: at the first `;`, space or tab.
+#[total]
+fn value_end(text: &[u8]) -> usize
+    ensures { result ≤ length text.now }
+{
+    let mut end = 0;
+    while end < text.len() && !is_blank(text[end]) && text[end] != b';' {
+        end += 1;
+    }
+    end
+}
+
+/// Where the token that starts at `from` ends.
+#[total]
+fn token_end(text: &[u8], from: usize) -> usize
+    ensures { (from ≤ result) × (from ≤ length text.now → result ≤ length text.now) }
+{
+    let mut end = from;
+    while end < text.len() && is_token_byte(text[end]) {
+        end += 1;
+    }
+    end
+}
+
+/// Whether `name` is `other` in any case; `other` is in lower case.
+#[total]
+fn same_name(name: &[u8], other: &[u8]) -> bool {
+    if name.len() != other.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < name.len() {
+        if name[i].to_ascii_lowercase() != other[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `boundary` is 1 to 70 characters of RFC 2046's `bchars`, of which the last isn't a space (5.1.1).
+#[total]
+fn is_boundary(boundary: &[u8]) -> bool
+    ensures { result ≡ true → spec.IsBoundary boundary.now }
+{
+    let count = boundary.len();
+    if count == 0 || count > 70 || boundary[count - 1] == b' ' {
+        return false;
+    }
+    for &byte in boundary {
+        if !is_boundary_byte(byte) {
+            return false;
+        }
+    }
+    true
+}
+
+#[total]
+fn is_boundary_byte(byte: u8) -> bool
+    ensures { result ≡ spec.boundary_byte byte }
+{
+    (byte >= b'0' && byte <= b'9') || (byte >= b'A' && byte <= b'Z') || (byte >= b'a' && byte <= b'z') || byte == b'\''
+        || byte == b'(' || byte == b')' || byte == b'+' || byte == b'_' || byte == b',' || byte == b'-' || byte == b'.'
+        || byte == b'/' || byte == b':' || byte == b'=' || byte == b'?' || byte == b' '
+}
+
+#[total]
+fn is_blank(byte: u8) -> bool {
+    byte == b' ' || byte == b'\t'
+}
+
+/// Whether a token may have `byte` (RFC 9110, 5.6.2).
+#[total]
+fn is_token_byte(byte: u8) -> bool {
+    (byte >= b'0' && byte <= b'9') || (byte >= b'A' && byte <= b'Z') || (byte >= b'a' && byte <= b'z') || byte == b'!'
+        || byte == b'#' || byte == b'$' || byte == b'%' || byte == b'&' || byte == b'\'' || byte == b'*' || byte == b'+'
+        || byte == b'-' || byte == b'.' || byte == b'^' || byte == b'_' || byte == b'`' || byte == b'|' || byte == b'~'
+}

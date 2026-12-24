@@ -79,6 +79,7 @@ fn creates_lists_and_deletes() {
 | `get(target)`, `delete(target)` | `target` is a path with an optional `?query` |
 | `post_json(target, &json)`, `put_json`, `patch_json` | A JSON body with its content type |
 | `post_form(target, &[("user", "kera")])` | A form body |
+| `post_multipart(target, &form)` | A form with files, `keratine::Form::new().with_text("title", "a cat").with_file("photo", "cat.png", "image/png", bytes)` |
 | `send(request)` | Any `keratine::Request`, for another method, a raw body or one request's headers |
 | `cookie(name)` | A cookie that the client holds |
 

@@ -280,6 +280,48 @@ fn parameters_from_query_and_form() {
 }
 
 #[test]
+fn a_multipart_form_gives_its_parts_and_its_texts_as_parameters() {
+    let form = Form::new()
+        .with_text("title", "고양이")
+        .with_text("page", " 7 ")
+        .with_text("tag", "a")
+        .with_text("tag", "b")
+        .with_file("photo", "../a \"cat\".png", "image/png", vec![0, 255, 13, 10])
+        .with_file("notes", "notes.txt", "text/plain", "text");
+    let req = Request::new(Method::Post, "/?tag=query").with_multipart(&form);
+    let parts = req.multipart().unwrap();
+    assert_eq!(parts.len(), 6);
+    assert_eq!(parts[4].name(), "photo");
+    assert_eq!(parts[4].filename().as_deref(), Some("../a \"cat\".png"));
+    assert_eq!(parts[4].content_type(), Some("image/png"));
+    assert_eq!(parts[4].content(), &[0, 255, 13, 10]);
+
+    assert_eq!(req.form_param("title").as_deref(), Some("고양이"));
+    assert_eq!(req.require_param_as::<u32>("page").unwrap(), 7);
+    assert_eq!(req.form_params("tag"), ["a", "b"]);
+    assert_eq!(req.param("tag").as_deref(), Some("query"));
+    // A file is no text, even one whose bytes are.
+    assert_eq!(req.form_param("photo"), None);
+    assert_eq!(req.form_param("notes"), None);
+}
+
+#[test]
+fn a_body_that_is_no_multipart_form_is_a_400_that_says_why() {
+    let error = Request::new(Method::Post, "/").with_form(&[("a", "b")]).multipart().unwrap_err();
+    assert_eq!(error.status(), Status::BAD_REQUEST);
+    assert_eq!(error.message(), "the body is not a multipart form: the content type is not multipart/form-data");
+    assert_eq!(Request::new(Method::Post, "/").multipart().unwrap_err().status(), Status::BAD_REQUEST);
+
+    let cut = Request::new(Method::Post, "/")
+        .with_header("Content-Type", "multipart/form-data; boundary=b")
+        .with_body("--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\ntext");
+    let error = cut.multipart().unwrap_err();
+    assert_eq!(error.status(), Status::BAD_REQUEST);
+    assert_eq!(error.message(), "the body is not a multipart form: part 1: the body ends before its closing boundary");
+    assert_eq!(cut.form_param("a"), None);
+}
+
+#[test]
 fn server_errors_hide_their_message() {
     let app = hello_app();
     let response = get(&app, "/boom");

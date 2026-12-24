@@ -1,0 +1,171 @@
+//! The parts of a multipart body (RFC 2046, 5.1.1), split at its boundary.
+//!
+//! Every function is total, so no body can panic the program here, and `sections`' contract says that the body is its
+//! parts and the lines between them, with nothing left out: `specs/Split.antt` has the words.
+
+use crate::reason::Reason;
+
+ghost { use Rattle.kera_multipart.specs.Split as spec };
+ghost { from native.List use drop, take };
+
+const LINE_END: &[u8] = b"\r\n";
+const HEAD_END: &[u8] = b"\r\n\r\n";
+const DASHES: &[u8] = b"--";
+const DELIMITER_START: &[u8] = b"\r\n--";
+
+/// A part as it lies in the body: its header fields, without the empty line that ends them, and its content.
+#[derive(Clone, Copy)]
+pub struct Section<'a> {
+    pub head: &'a [u8],
+    pub content: &'a [u8],
+}
+
+/// Why a body was refused, and how many parts were read before.
+#[derive(Clone, Copy)]
+pub struct Refused {
+    pub reason: Reason,
+    pub parts: usize,
+}
+
+/// The parts of `body`, which `boundary` separates: at most `max_parts`, none with a head above `max_head` bytes.
+#[total]
+pub fn sections<'a>(body: &'a [u8], boundary: &[u8], max_parts: usize, max_head: usize) -> Result<Vec<Section<'a>>, Refused>
+    ensures form { (sections : _) → result ≡ Ok sections → spec.Form boundary.now body.now sections }
+    ensures few { (sections : _) → result ≡ Ok sections → length sections ≤ max_parts }
+    ensures short { (sections : _) → result ≡ Ok sections → spec.HeadsWithin max_head sections }
+{
+    let mut delimiter: Vec<u8> = Vec::new();
+    delimiter.extend_from_slice(DELIMITER_START);
+    delimiter.extend_from_slice(boundary);
+    let Some(rest) = after_first(body, &delimiter) else {
+        return Err(Refused { reason: Reason::NoStart, parts: 0 });
+    };
+    sections_after(rest, &delimiter, max_parts, max_head)
+}
+
+/// What follows the first boundary: at the front of the body without its CR LF, or else after the text before it,
+/// which RFC 2046 has a reader ignore.
+#[total]
+fn after_first<'a>(body: &'a [u8], delimiter: &[u8]) -> Option<&'a [u8]>
+    ensures { (rest : _) → result ≡ Some rest → spec.Opens delimiter.now body.now rest.now }
+{
+    if delimiter.len() >= 2 && begins(body, 0, &delimiter[2..]) {
+        return Some(&body[delimiter.len() - 2..]);
+    }
+    let at = find(body, delimiter)?;
+    Some(&body[at + delimiter.len()..])
+}
+
+/// The parts of a body from where its first boundary ends.
+#[total]
+fn sections_after<'a>(start: &'a [u8], delimiter: &[u8], max_parts: usize, max_head: usize) -> Result<Vec<Section<'a>>, Refused>
+    ensures parts { (sections : _) → result ≡ Ok sections → spec.Parts delimiter.now start.now sections }
+    ensures few { (sections : _) → result ≡ Ok sections → length sections ≤ max_parts }
+    ensures short { (sections : _) → result ≡ Ok sections → spec.HeadsWithin max_head sections }
+{
+    let mut sections: Vec<Section<'a>> = Vec::new();
+    let mut rest = start;
+    'part: loop {
+        let parts = sections.len();
+        if begins(rest, 0, DASHES) {
+            if is_closed(&rest[2..]) {
+                return Ok(sections);
+            }
+            return Err(Refused { reason: Reason::BadDelimiter, parts });
+        }
+        let Some(inner) = after_line_end(rest) else {
+            return Err(Refused { reason: Reason::BadDelimiter, parts });
+        };
+        if parts >= max_parts {
+            return Err(Refused { reason: Reason::TooManyParts, parts });
+        }
+        let Some(at) = find(inner, delimiter) else {
+            return Err(Refused { reason: Reason::Unfinished, parts });
+        };
+        let section = &inner[..at];
+        let Some(end) = find(section, HEAD_END) else {
+            return Err(Refused { reason: Reason::NoHeadEnd, parts });
+        };
+        if end > max_head {
+            return Err(Refused { reason: Reason::HeadTooLong, parts });
+        }
+        sections.push(Section { head: &section[..end], content: &section[end + 4..] });
+        rest = &inner[at + delimiter.len()..];
+    }
+}
+
+/// What follows the end of the line that a boundary is on, which may have spaces and tabs before its CR LF.
+#[total]
+fn after_line_end(rest: &[u8]) -> Option<&[u8]>
+    ensures { (after : _) → result ≡ Some after → spec.LineEnd rest.now after.now }
+{
+    let blanks = count_blanks(rest);
+    if !begins(rest, blanks, LINE_END) {
+        return None;
+    }
+    Some(&rest[blanks + 2..])
+}
+
+/// Whether what follows the last boundary's `--` is spaces and tabs, and then the body's end or a CR LF, after which
+/// RFC 2046 has a reader ignore what comes.
+#[total]
+fn is_closed(rest: &[u8]) -> bool
+    ensures { result ≡ true → spec.Closed rest.now }
+{
+    let blanks = count_blanks(rest);
+    blanks == rest.len() || begins(rest, blanks, LINE_END)
+}
+
+/// How many spaces and tabs `bytes` starts with.
+#[total]
+fn count_blanks(bytes: &[u8]) -> usize
+    ensures { (result ≤ length bytes.now) × (spec.blank (take result bytes.now) ≡ true) }
+{
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    i
+}
+
+/// Where `needle` first is in `bytes`. It takes linear time for a needle whose first byte isn't in it again, as every
+/// one here is, since a try that fails after some bytes has passed over no other place to start.
+#[total]
+pub fn find(bytes: &[u8], needle: &[u8]) -> Option<usize>
+    ensures first { (at : ℕ) → result ≡ Some at → spec.FirstAt needle.now bytes.now at }
+    ensures fits { (at : ℕ) → result ≡ Some at → at + length needle.now ≤ length bytes.now }
+    ensures none { result ≡ None → spec.Absent needle.now bytes.now }
+{
+    if needle.len() == 0 {
+        return Some(0);
+    }
+    let first = needle[0];
+    let mut i = 0;
+    while i < bytes.len() {
+        // Almost every byte of a file fails this test, which costs less than a call.
+        if bytes[i] == first && begins(bytes, i, needle) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether `needle` is in `bytes` at `at`, which isn't past the end.
+#[total]
+fn begins(bytes: &[u8], at: usize, needle: &[u8]) -> bool
+    ensures value { at ≤ length bytes.now → result ≡ spec.starts needle.now (drop at bytes.now) }
+    ensures fits { result ≡ true → at + length needle.now ≤ length bytes.now }
+{
+    if at > bytes.len() || needle.len() > bytes.len() - at {
+        return false;
+    }
+    let mut j = 0;
+    while j < needle.len() {
+        if bytes[at + j] != needle[j] {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}

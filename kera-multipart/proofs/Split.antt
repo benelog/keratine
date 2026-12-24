@@ -1,0 +1,77 @@
+-- Facts about the specs of `specs/Split.antt`, for the proofs of `src/split.rt`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], drop, eqb, false, length, take, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌++◌, ◌||◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.kera_multipart.specs.Split use FirstAt, HeadsWithin, LineEnd, Opens, Parts, blank, section, starts
+from Rattle.kera_multipart.types use split-Section
+from native.List use drop-drop, get_elem?, length-drop, length-take_of_le, take-append-drop
+from std.List use append_assoc
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- ---- Finding bytes
+
+pub starts-short : (needle bytes : List ℕ) → length bytes < length needle → starts needle bytes ≡ false
+starts-short [] _ short = absurd omega
+starts-short (x ∷ xs) [] _ = refl
+starts-short (x ∷ xs) (y ∷ ys) short =
+    let shorter : length ys < length xs = grind (short) in
+    grind_qf (starts-short xs ys shorter)
+
+pub starts-front : (needle bytes : List ℕ) → starts needle bytes ≡ true → bytes ≡ needle ++ drop (length needle) bytes
+starts-front [] _ _ = refl
+starts-front (x ∷ xs) [] found = absurd (grind_qf (found))
+starts-front (x ∷ xs) (y ∷ ys) found =
+    let same : y ≡ x = grind (found) in
+    let more : starts xs ys ≡ true = grind (found) in
+    grind (same, starts-front xs ys more)
+
+pub found-at : (needle bytes : List ℕ) (at : ℕ) → starts needle (drop at bytes) ≡ true
+    → bytes ≡ take at bytes ++ (needle ++ drop (at + length needle) bytes)
+found-at needle bytes at found =
+    let front : drop at bytes ≡ needle ++ drop (length needle) (drop at bytes) = starts-front needle (drop at bytes) found in
+    let further : drop (length needle) (drop at bytes) ≡ drop (at + length needle) bytes = drop-drop (length needle) at bytes in
+    sym (take-append-drop at bytes) ∙ ap (λ rest. take at bytes ++ rest) (front ∙ ap (λ rest. needle ++ rest) further)
+
+pub starts-step : (needle bytes : List ℕ) (j i x y : ℕ) → get_elem? needle j ≡ Some x → get_elem? bytes i ≡ Some y
+    → starts (drop j needle) (drop i bytes) ≡ (eqb x y && starts (drop (j + 1) needle) (drop (i + 1) bytes))
+starts-step needle bytes j i x y at_needle at_bytes =
+    rw (drop_next needle j at_needle, drop_next bytes i at_bytes) refl
+
+-- ---- Blanks
+
+pub blank-snoc : (bytes : List ℕ) (byte : ℕ) → blank (bytes ++ [ byte ]) ≡ (blank bytes && (eqb byte 32 || eqb byte 9))
+blank-snoc [] byte = grind_qf
+blank-snoc (first ∷ rest) byte = grind_qf (blank-snoc rest byte)
+
+-- ---- Parts
+
+pub heads-snoc : (max : ℕ) (parts : List split-Section) (part : split-Section) → HeadsWithin max parts
+    → length part.head.now ≤ max → HeadsWithin max (parts ++ [ part ])
+heads-snoc max [] part _ short = (short, tt)
+heads-snoc max (first ∷ rest) part held short = (held.0, heads-snoc max rest part held.1 short)
+
+-- A part found in `inner`, from its front to the delimiter at `at`, with the end of its fields at `end`, goes before
+-- whatever parts follow.
+pub part-added : (delimiter rest inner : List ℕ) (part : split-Section) (at end : ℕ) (more : List split-Section)
+    → LineEnd rest inner → FirstAt delimiter inner at → at + length delimiter ≤ length inner
+    → FirstAt [ 13, 10, 13, 10 ] (take at inner) end → end + 4 ≤ length (take at inner)
+    → part.head.now ≡ take end (take at inner) → part.content.now ≡ drop (end + 4) (take at inner)
+    → Parts delimiter (drop (at + length delimiter) inner) more → Parts delimiter rest (part ∷ more)
+part-added delimiter rest inner part at end more line first fits first_end fits_end head content parts =
+    let whole : section part ≡ take at inner =
+        ap (λ front. front ++ ([ 13, 10, 13, 10 ] ++ part.content.now)) head
+          ∙ ap (λ back. take end (take at inner) ++ ([ 13, 10, 13, 10 ] ++ back)) content
+          ∙ sym (found-at [ 13, 10, 13, 10 ] (take at inner) end first_end.0) in
+    let at_is : length (section part) ≡ at = ap length whole ∙ length-take_of_le at inner (omega only (fits)) in
+    let end_is : length part.head.now ≡ end = ap length head ∙ length-take_of_le end (take at inner) (omega only (fits_end)) in
+    ( inner
+    , drop (at + length delimiter) inner
+    , line
+    , found-at delimiter inner at first.0 ∙ ap (λ front. front ++ (delimiter ++ drop (at + length delimiter) inner)) (sym whole)
+    , subst (λ n. FirstAt delimiter inner n) (sym at_is) first
+    , subst (λ n. FirstAt [ 13, 10, 13, 10 ] (section part) n) (sym end_is)
+        (subst (λ text. FirstAt [ 13, 10, 13, 10 ] text end) (sym whole) first_end)
+    , parts
+    )

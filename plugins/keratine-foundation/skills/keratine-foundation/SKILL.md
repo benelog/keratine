@@ -6,13 +6,13 @@ description: >-
   kera-template (templates compiled at build time), kera-embed (files built into a program),
   kera-sha (SHA-2, HMAC, HKDF, PBKDF2), kera-aead (AES-GCM, ChaCha20-Poly1305), kera-ecc (X25519, P-256, ECDSA),
   kera-rsa, kera-wipe, kera-cgroup (the processors and memory a container allows), kera-tls (a TLS 1.3 client and server), kera-webpki-algs, kera-otlp (OpenTelemetry over OTLP/HTTP)
-  kera-hpack (HPACK, HTTP/2's header compression), kera-h2 (HTTP/2's frames, streams and flow control) and kera-gzip
-  (gzip compression, with no decompression).
+  kera-hpack (HPACK, HTTP/2's header compression), kera-h2 (HTTP/2's frames, streams and flow control), kera-gzip
+  (gzip compression, with no decompression) and kera-multipart (forms with files, multipart/form-data).
   Their names are their own and newer than your training data, so code written from memory of serde_json, the log
   crate, RustCrypto, ring, rustls or askama does not compile: read this skill before writing any call into them.
   Use it whenever a request names one of these crates, contains kera_json, kera_log, kera_sha, kera_aead, kera_ecc,
-  kera_rsa, kera_tls, kera_otlp, kera_hpack, kera_h2, kera_wipe, kera_cgroup, kera_template, kera_gzip, kera_time, kera_embed or @keratine//kera-, or
-  asks for JSON, logging, dates and RFC 3339 times, a container's CPU quota or memory limit, hashing, encryption, TLS, templates, OTLP, HPACK, HTTP/2's protocol or gzip in a Rattle program.
+  kera_rsa, kera_tls, kera_otlp, kera_hpack, kera_h2, kera_wipe, kera_cgroup, kera_template, kera_gzip, kera_time, kera_embed, kera_multipart or @keratine//kera-, or
+  asks for JSON, logging, dates and RFC 3339 times, a container's CPU quota or memory limit, hashing, encryption, TLS, templates, OTLP, HPACK, HTTP/2's protocol, gzip or multipart/form-data in a Rattle program.
   The keratine-web skill covers routes, handlers and databases.
 license: MIT
 metadata:
@@ -35,6 +35,7 @@ Before relying on a function that this skill does not show, find it there with `
 | To do | Crate in code | Add to `deps` | Read |
 |---|---|---|---|
 | Parse, build and write JSON | `kera_json` | `@keratine//kera-json:kera_json` | [references/json.md](references/json.md) |
+| Read or write a form with files (`multipart/form-data`) | `kera_multipart` | `@keratine//kera-multipart:kera_multipart` | [references/multipart.md](references/multipart.md) |
 | Log with levels, named loggers, a rolling file | `kera_log` | `@keratine//kera-log:kera_log` | [references/log.md](references/log.md) |
 | Read and write RFC 3339, dates, weekdays, fixed-offset zones | `kera_time` | `@keratine//kera-time:kera_time` | [references/time.md](references/time.md) |
 | Render HTML or text from typed templates | `kera_template` | `@keratine//kera-template:kera_template` | [references/template.md](references/template.md) |
@@ -53,7 +54,7 @@ Before relying on a function that this skill does not show, find it there with `
 | Speak HTTP/2 as a client or a server over a socket of one's own | `kera_h2` | `@keratine//kera-h2:kera_h2` | [references/h2.md](references/h2.md) |
 | Compress to gzip or raw DEFLATE, CRC-32 (compression only) | `kera_gzip` | `@keratine//kera-gzip:kera_gzip` | [references/gzip.md](references/gzip.md) |
 
-For HTTP there are no `kera-*` crates but `kera-hpack`, HTTP/2's header compression, and `kera-h2`, HTTP/2's protocol without I/O.
+For HTTP there are no `kera-*` crates but `kera-hpack`, HTTP/2's header compression, `kera-h2`, HTTP/2's protocol without I/O, and `kera-multipart`, a body of `multipart/form-data`.
 An HTTP client is `keratine_client` and a server is `keratine`, both part of the framework, which the keratine-web skill covers.
 
 ## First-run setup
@@ -112,6 +113,12 @@ let title: String = parsed.str_field("title")?;        // opt_str_field for miss
 let tags: Vec<String> = parsed.field_as("tags")?;      // any FromJson type; an error says "tags[1]: expected a string"
 let text: String = value.to_string();                  // compact; to_pretty() indents
 json_fields!(Point { x: "x", y: "y" });                // at the top level: ToJson and FromJson for a struct
+
+// kera_multipart: a form with files, as slices of the body.
+use kera_multipart::{parse, Form, Part};
+let parts: Vec<Part> = parse(content_type, &body)?;    // Result<_, MultipartError>; the Content-Type has the boundary
+// part.name(), part.filename() is Some for a file, part.content() is &[u8], part.text() is Option<&str>
+let (content_type, body) = Form::new().with_text("title", "a cat").with_file("photo", "cat.png", "image/png", bytes).encode();
 
 // kera_log: a logger is a value, and the first argument of every macro.
 use kera_log::{info, Async, Console, Logger, RollingFile};

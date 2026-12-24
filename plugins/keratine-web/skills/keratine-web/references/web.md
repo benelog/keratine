@@ -105,7 +105,8 @@ The body has been read in full before the handler runs.
 | `{name}` as an integer | `path_param_i64(name) -> Result<i64, HttpError>` | 404 |
 | `{name}` as a type | `path_param_as::<T>(name) -> Result<T, HttpError>`, for `T: FromStr` | 404 |
 | A query parameter | `query_param(name) -> Option<String>`, `query_params(name) -> Vec<String>` | |
-| A form field (`application/x-www-form-urlencoded`) | `form_param(name)`, `form_params(name)` | |
+| A form field, of a plain form or a text of a multipart one | `form_param(name)`, `form_params(name)` | `None` |
+| A form with files (`multipart/form-data`) | `multipart() -> Result<Vec<Part>, HttpError>` ([Forms with files](#forms-with-files)) | 400 saying why |
 | Either, the query string first | `param(name) -> Option<String>` | |
 | One that has to be there | `require_param(name) -> Result<String, HttpError>` | 400 naming it |
 | One as an integer | `param_i64(name) -> Result<Option<i64>, HttpError>` | `None` if missing, 400 if not a number |
@@ -148,11 +149,35 @@ A request is also a value that a test or a filter's test builds:
 let request = Request::new(Method::Post, "/todos?draft=1")
     .with_header("Authorization", "Bearer abc")
     .with_json(&Json::object().with("title", "write"));      // sets Content-Type
-// also: with_body(bytes or text), with_form(&[("q", "a b")])
+// also: with_body(bytes or text), with_form(&[("q", "a b")]), with_multipart(&Form::new().with_file("doc", "a.txt", "text/plain", "text"))
 let response = app.handle(request);
 ```
 
 `percent_decode`, `percent_encode` and `parse_query` are public for code that handles a URL itself.
+
+### Forms with files
+
+A page sends a file with `<form method="post" enctype="multipart/form-data">` and an `<input type="file" name="photo">`, and the handler gets the parts as slices of the body:
+
+```rust
+app.post("/photos", with(&photos, |photos: &PhotoStore, req: &Request| {
+    let title = req.require_param("title")?;                    // a text of the form, as in any other
+    for part in req.multipart()? {
+        // An input that was left empty sends a file with no name and no bytes.
+        if part.name() == "photo" && part.filename().is_some_and(|name| !name.is_empty()) {
+            let id = photos.keep(&title, part.content())?;      // under a key of the application's own
+            return Ok(Response::redirect(&format!("/photos/{}", id)));
+        }
+    }
+    Err(HttpError::bad_request("choose a photo"))
+}));
+```
+
+- `part.filename()` is `Some` for a file and `None` for a text. It is what the client says, as `../../etc/passwd`, so keep it as data and never use it as a path. `part.content_type()` is the client's word too: serve a kept file with a type of your own choosing, and with `Response::attachment` when it can be HTML or SVG.
+- `part.content()` is `&[u8]`, and `part.text()` an `Option<&str>`, `None` if it isn't UTF-8.
+- The whole body is in memory, up to `max_body_bytes` (10 MiB by default, 413 beyond), so raise that for larger files, and send ones larger than memory to an object store by a signed URL, or through a proxy.
+- Each `form_param`, `param` and `multipart` reads the body again. For files of many megabytes call `multipart` once and take the texts from its parts.
+- 1,000 parts and 8,192 bytes of header fields in each are the most. `kera_multipart::parse_within(req.content_type().unwrap_or(""), req.body(), &limits)` takes other limits, with `@keratine//kera-multipart:kera_multipart` in `deps`; the keratine-foundation skill has the rest of that crate.
 
 ## Response
 
@@ -595,7 +620,7 @@ None of these has a method in `keratine`, so do not write one from memory of ano
 | Compression | A proxy in front, or `app.after(keratine_gzip::filter)` where none compresses (see [Compression](#compression)) |
 | Static files | The proxy, or `keratine-static` over files that the build writes into the program (see [Static files](#static-files)) |
 | Sessions, CSRF tokens | Application code over `Cookie` and a store |
-| Multipart forms, file uploads | Not parsed. Take the file as the request's body (`req.body()`), up to `max_body_bytes` |
+| Uploads larger than memory | A signed URL of an object store, or a proxy. A form's files are in memory (see [Forms with files](#forms-with-files)) |
 | Streaming responses, SSE, WebSocket | Not offered: a response's body is in memory |
 | CORS | `keratine-cors` (see [CORS](#cors)) |
 | Request attributes set by a filter | A function that the handler calls |

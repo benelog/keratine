@@ -9,7 +9,7 @@
 //!
 //! The assertions panic with the response's body in the message, which is what a test wants.
 
-use keratine::{App, Json, Method, Request, Response, Status};
+use keratine::{App, Form, Json, Method, Request, Response, Status};
 
 /// A client for one app, which keeps the cookies that its responses set.
 pub struct TestClient<'a> {
@@ -101,6 +101,11 @@ impl<'a> TestClient<'a> {
 
     pub fn post_form(&mut self, target: &str, fields: &[(&str, &str)]) -> TestResponse {
         self.send(Request::new(Method::Post, target).with_form(fields))
+    }
+
+    /// Posts a form with files, as `multipart/form-data`.
+    pub fn post_multipart(&mut self, target: &str, form: &Form) -> TestResponse {
+        self.send(Request::new(Method::Post, target).with_multipart(form))
     }
 }
 
@@ -239,6 +244,25 @@ mod tests {
             client.post_form("/set", &[("cookie", set)]).assert_status(204);
             assert_eq!(client.cookie("a"), kept, "{:?}", set);
         }
+    }
+
+    #[test]
+    fn posts_a_form_with_a_file() {
+        let mut app = App::new();
+        app.post("/photos", |req: &Request| {
+            let title = req.require_param("title")?;
+            for part in req.multipart()? {
+                if part.name() == "photo" && part.is_file() {
+                    return Ok(Response::text(format!("{}: {} bytes", title, part.content().len())));
+                }
+            }
+            Err(HttpError::bad_request("no photo"))
+        });
+        let mut client = TestClient::new(&app);
+        let form = Form::new().with_text("title", "a cat");
+        client.post_multipart("/photos", &form).assert_status(400).assert_contains("no photo");
+        let form = form.with_file("photo", "cat.png", "image/png", vec![1, 2, 3]);
+        client.post_multipart("/photos", &form).assert_status(200).assert_contains("a cat: 3 bytes");
     }
 
     /// This crate takes `keratine` and not `kera_json`, as most applications do, so the macro that `keratine` passes on

@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# A form's body as multipart/form-data (RFC 7578), read as slices of the body, and written. It needs nothing but std, so
+# any Rattle program can take it alone.
+rattle_library(
+    name = "kera_multipart",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "kera_multipart_test",
+    size = "small",
+    crate = ":kera_multipart",
+)

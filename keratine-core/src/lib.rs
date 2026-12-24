@@ -51,6 +51,7 @@ pub use error::HttpError;
 pub use guard::guarded;
 pub use headers::Headers;
 pub use kera_json::{json_fields, FromJson, Json, JsonError, ToJson};
+pub use kera_multipart::{Form, Part};
 pub use method::Method;
 pub use observe::{Outcome, Refused, RequestObserver};
 pub use request::Request;

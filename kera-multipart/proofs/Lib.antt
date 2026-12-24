@@ -1,0 +1,344 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Split
+pub mod Head
+
+use Rattle.kera_multipart.crate.needs as needs
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from Rattle.kera_multipart.crate.proofs.Head use kept, within-drop, within-slice, within-take, within-whole, within-within
+from Rattle.kera_multipart.crate.proofs.Split use
+    blank-snoc, found-at, heads-snoc, part-added, starts-front, starts-short, starts-step
+from Rattle.kera_multipart.specs.Head use Within
+from Rattle.kera_multipart.specs.Split use Closed, FirstAt, Opens, Parts, blank, starts
+from RattleGenerated.Prelude use
+    List, Some, [], drop, eqb, false, inl, inr, length, refl, take, true, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use drop-length, drop_of_length-le, length-append, length-drop, length-take_of_le, take-append-drop, take-length
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic =
+    (auto, append-nil, append_assoc, take_next, take-length, drop_of_length-le, blank-snoc, length-drop)
+
+-- ---- split.rt: finding
+
+pub split-begins-returns-then-len-len {𝓁} : needs.split-begins-returns-then-len-len-goal {𝓁}
+split-begins-returns-then-len-len known within =
+    let bytes = known.args.bytes.now in
+    let short : length (drop known.args.at bytes) < length known.args.needle.now =
+        elim known.after-if-at-len-2.branch
+        [ inl way ↦ absurd (omega only (way.if-at-len.is, known.len.ensures.value, within))
+        | inr way ↦
+            omega only
+              ( length-drop known.args.at bytes
+              , way.if-len-len.is
+              , way.len-else-at-len.ensures.value
+              , way.len-else-at-len-2.ensures.value
+              )
+        ] in
+    sym (starts-short known.args.needle.now (drop known.args.at bytes) short)
+
+pub split-begins-returns-then-bytes-needle {𝓁} : needs.split-begins-returns-then-bytes-needle-goal {𝓁}
+split-begins-returns-then-bytes-needle known _ =
+    let step = starts-step known.args.needle.now known.args.bytes.now known.loop-j.j (known.args.at + known.loop-j.j)
+        known.element-needle.value known.element-bytes.value known.element-needle.is known.element-bytes.is in
+    let differ : eqb known.element-needle.value known.element-bytes.value ≡ false = grind (known.if-bytes-needle.is) in
+    sym (known.loop-j.invariant.2 ∙ step ∙ rw differ refl)
+
+pub split-begins-loop-j-preserved {𝓁} : needs.split-begins-loop-j-preserved-goal {𝓁}
+split-begins-loop-j-preserved known =
+    let step = starts-step known.args.needle.now known.args.bytes.now known.loop-j.j (known.args.at + known.loop-j.j)
+        known.element-needle.value known.element-bytes.value known.element-needle.is known.element-bytes.is in
+    let equal : eqb known.element-needle.value known.element-bytes.value ≡ true = grind (known.if-bytes-needle.is) in
+    let next : (known.args.at + known.loop-j.j) + 1 ≡ known.args.at + (known.loop-j.j + 1) = omega in
+    rw known.j.is
+      ( known.loop-j.invariant.0
+      , grind
+      , known.loop-j.invariant.2 ∙ step ∙ rw equal (ap (λ i. starts (drop (known.loop-j.j + 1) known.args.needle.now) (drop i known.args.bytes.now)) next)
+      )
+
+pub split-find-loop-i-preserved {𝓁} : needs.split-find-loop-i-preserved-goal {𝓁}
+split-find-loop-i-preserved known =
+    let needle = known.args.needle.now in
+    let bytes = known.args.bytes.now in
+    let at = known.loop-i.i in
+    let within : at < length bytes = omega only (known.loop-i-test.is, known.len-2.ensures.value) in
+    let not_here : starts needle (drop at bytes) ≡ false =
+        elim known.not-then-bytes-first.branch
+        [ inl way ↦
+            let step = starts-step needle bytes 0 at known.element-needle.value known.element-bytes.value known.element-needle.is
+                known.element-bytes.is in
+            let differ : eqb known.element-needle.value known.element-bytes.value ≡ false = grind (way.if-bytes-first.is) in
+            step ∙ rw differ refl
+        | inr way ↦ sym (way.begins.ensures.value (omega only (within))) ∙ way.if-begins.is
+        ] in
+    rw known.i.is
+      ( (omega only (within))
+      , (λ j before.
+          let cases : (j < at) ⊎ (j ≡ at) = omega only (before) in
+          elim cases
+          [ inl earlier ↦ known.loop-i.invariant.1 j earlier
+          | inr here ↦ subst (λ n. starts needle (drop n bytes) ≡ false) (sym here) not_here
+          ])
+      )
+
+-- ---- split.rt: the line of a boundary
+
+pub split-after_line_end-returns {𝓁} : needs.split-after_line_end-returns-goal {𝓁}
+split-after_line_end-returns known after is =
+    let rest = known.args.rest.now in
+    let blanks = known.count_blanks-blanks.result in
+    let found : starts [ 13, 10 ] (drop blanks rest) ≡ true = sym (known.begins.ensures.value known.count_blanks-blanks.ensures.value.0) ∙ known.if-not-begins.is in
+    let same : drop (blanks + 2) rest ≡ after.now = grind (known.index.ensures.value) in
+    ( take blanks rest
+    , known.count_blanks-blanks.ensures.value.1
+    , found-at [ 13, 10 ] rest blanks found ∙ ap (λ back. take blanks rest ++ ([ 13, 10 ] ++ back)) same
+    )
+
+pub split-is_closed-returns {𝓁} : needs.split-is_closed-returns-goal {𝓁}
+split-is_closed-returns known closed =
+    let rest = known.args.rest.now in
+    let blanks = known.count_blanks-blanks.result in
+    ( take blanks rest
+    , drop blanks rest
+    , known.count_blanks-blanks.ensures.value.1
+    , sym (take-append-drop blanks rest)
+    , elim known.after-if-blanks-len.branch
+      [ inl way ↦
+          elim way.after-if-blanks-len-2.branch
+          [ inl end ↦ inl (drop_of_length-le rest (omega only (end.if-blanks-len.is, known.len.ensures.value)))
+          | inr line ↦ inr (sym (line.begins.ensures.value known.count_blanks-blanks.ensures.value.0) ∙ line.if-begins.is)
+          ]
+      | inr way ↦ absurd (grind_qf (closed, way.value-is))
+      ]
+    )
+
+-- ---- split.rt: the body
+
+pub split-after_first-returns-then-begins {𝓁} : needs.split-after_first-returns-then-begins-goal {𝓁}
+split-after_first-returns-then-begins known rest is =
+    let body = known.args.body.now in
+    let delimiter = known.args.delimiter.now in
+    let dashes : known.index.result.now ≡ drop 2 delimiter = known.index.ensures.value in
+    let found : starts (drop 2 delimiter) body ≡ true =
+        ap (λ needle. starts needle body) (sym dashes) ∙ sym (known.begins.ensures.value omega) ∙ known.if-begins.is in
+    let count : length (drop 2 delimiter) ≡ known.len-then-begins.result - 2 =
+        length-drop 2 delimiter ∙ ap (λ n. n - 2) (sym known.len-then-begins.ensures.value) in
+    let same : drop (known.len-then-begins.result - 2) body ≡ rest.now = grind (known.index-then-begins.ensures.value) in
+    inl
+      (starts-front (drop 2 delimiter) body found
+        ∙ ap (λ n. drop 2 delimiter ++ drop n body) count
+        ∙ ap (λ back. drop 2 delimiter ++ back) same)
+
+pub split-after_first-returns {𝓁} : needs.split-after_first-returns-goal {𝓁}
+split-after_first-returns known rest is =
+    let body = known.args.body.now in
+    let delimiter = known.args.delimiter.now in
+    let at = known.in_ok-at.field-0 in
+    let first = known.find-at.ensures.first at known.in_ok-at.is in
+    let fits = known.find-at.ensures.fits at known.in_ok-at.is in
+    let same : drop (at + length delimiter) body ≡ rest.now = grind (known.index-2.ensures.value, known.len-2.ensures.value) in
+    let count : length (take at body) ≡ at = length-take_of_le at body (omega only (fits)) in
+    inr
+      ( take at body
+      , found-at delimiter body at first.0 ∙ ap (λ back. take at body ++ (delimiter ++ back)) same
+      , subst (λ n. FirstAt delimiter body n) (sym count) first
+      )
+
+pub split-sections_after-returns-then-is_closed-clause-parts {𝓁} : needs.split-sections_after-returns-then-is_closed-clause-parts-goal {𝓁}
+split-sections_after-returns-then-is_closed-clause-parts known sections is =
+    let rest = known.part.rest.now in
+    let found : starts [ 45, 45 ] rest ≡ true = sym (known.begins.ensures.value omega) ∙ known.if-begins.is in
+    let after : known.index.result.now ≡ drop 2 rest = known.index.ensures.value in
+    let closed : Closed (drop 2 rest) = subst Closed after (known.is_closed.ensures.value known.if-is_closed.is) in
+    let whole = known.part.invariant.2 [] (drop 2 rest, starts-front [ 45, 45 ] rest found, closed) in
+    let same : known.part.sections ≡ sections = grind_qf (is) in
+    subst (λ parts. Parts known.args.delimiter.now known.args.start.now parts) (append-nil known.part.sections ∙ same) whole
+
+pub split-sections_after-part-preserved {𝓁} : needs.split-sections_after-part-preserved-goal {𝓁}
+split-sections_after-part-preserved known =
+    let delimiter = known.args.delimiter.now in
+    let start = known.args.start.now in
+    let sections = known.part.sections in
+    let inner = known.in-Some.field-0.now in
+    let at = known.in-Some-find.field-0 in
+    let end = known.in-Some-find-2.field-0 in
+    let section : known.index-section.result.now ≡ take at inner = known.index-section.ensures.value in
+    let pushed = known.push.ensures.value in
+    let head : known.index-2.result.now ≡ take end (take at inner) = known.index-2.ensures.value ∙ ap (take end) section in
+    let content : known.index-3.result.now ≡ drop (end + 4) (take at inner) =
+        known.index-3.ensures.value ∙ ap (drop (end + 4)) section in
+    let rest : known.index-rest.result.now ≡ drop (at + length delimiter) inner =
+        known.index-rest.ensures.value ∙ ap (λ n. drop (at + n) inner) known.len.ensures.value in
+    let line = known.after_line_end-inner.ensures.value known.in-Some.field-0 known.in-Some.is in
+    let first = known.find-at.ensures.first at known.in-Some-find.is in
+    let fits = known.find-at.ensures.fits at known.in-Some-find.is in
+    let first_end = subst (λ text. FirstAt [ 13, 10, 13, 10 ] text end) section (known.find-end.ensures.first end known.in-Some-find-2.is) in
+    let fits_end : end + 4 ≤ length (take at inner) =
+        subst (λ text. end + 4 ≤ length text) section (known.find-end.ensures.fits end known.in-Some-find-2.is) in
+    let short : length known.index-2.result.now ≤ known.args.max_head = grind (head, known.if-end-max_head.is, fits_end, length-take_of_le) in
+    rw pushed
+      ( grind (known.len-parts.ensures.value, known.if-parts-max_parts.is, length-append)
+      , heads-snoc known.args.max_head sections _ known.part.invariant.1 short
+      , λ more parts.
+          subst (λ all. Parts delimiter start all) (sym (append_assoc sections [ _ ] more))
+            (known.part.invariant.2 (_ ∷ more)
+              (part-added delimiter known.part.rest.now inner _ at end more line first fits first_end fits_end head content
+                (subst (λ text. Parts delimiter text more) rest parts)))
+      )
+
+pub split-sections-returns-clause-form {𝓁} : needs.split-sections-returns-clause-form-goal {𝓁}
+split-sections-returns-clause-form known sections is =
+    let delimiter : known.borrow-extend_from_slice-2.new ≡ [ 13, 10, 45, 45 ] ++ known.args.boundary.now =
+        equal_appends known.extend_from_slice-2.ensures.value
+          ∙ ap (λ front. front ++ known.args.boundary.now)
+              (equal_appends known.extend_from_slice.ensures.value
+                ∙ ap (λ front. front ++ [ 13, 10, 45, 45 ]) known.new-delimiter.ensures.value) in
+    ( known.in-Some.field-0.now
+    , subst (λ d. Opens d known.args.body.now known.in-Some.field-0.now) (known.deref.ensures.value ∙ delimiter)
+        (known.after_first-rest.ensures.value known.in-Some.field-0 known.in-Some.is)
+    , subst (λ d. Parts d known.in-Some.field-0.now sections) (known.deref-2.ensures.value ∙ delimiter)
+        (known.sections_after.ensures.parts sections is)
+    )
+
+-- ---- head.rt: what is found lies within what was given
+
+pub head-next_param-returns-then-text-eq34 {𝓁} : needs.head-next_param-returns-then-text-eq34-goal {𝓁}
+head-next_param-returns-then-text-eq34 known param is =
+    let text = known.args.text.now in
+    let value : param.value.now ≡ drop (known.open.result + 1) (take known.loop-close.close text) =
+        grind (is, known.index.ensures.value) in
+    let rest : param.rest.now ≡ drop (known.loop-close.close + 1) text = grind (is, known.index-then-text-eq34.ensures.value) in
+    ( subst (Within text) (sym value) (within-slice text _ _)
+    , subst (Within text) (sym rest) (within-drop text _)
+    , rw rest (grind (length-drop (known.loop-close.close + 1) text))
+    )
+
+pub head-next_param-returns {𝓁} : needs.head-next_param-returns-goal {𝓁}
+head-next_param-returns known param is =
+    let text = known.args.text.now in
+    let value : param.value.now ≡ drop known.open.result (take known.loop-end.end text) = grind (is, known.index-2.ensures.value) in
+    let rest : param.rest.now ≡ drop known.loop-end.end text = grind (is, known.index-3.ensures.value) in
+    ( subst (Within text) (sym value) (within-slice text _ _)
+    , subst (Within text) (sym rest) (within-drop text _)
+    , rw rest (grind (length-drop known.loop-end.end text))
+    )
+
+pub head-read_field-returns {𝓁} : needs.head-read_field-returns-goal {𝓁}
+head-read_field-returns known field is =
+    let line = known.args.line.now in
+    let value : field.value.now ≡ drop known.loop-start.start (take known.loop-end.end line) =
+        grind (is, known.index-value.ensures.value) in
+    subst (Within line) (sym value) (within-slice line _ _)
+
+pub head-boundary_of-param-init {𝓁} : needs.head-boundary_of-param-init-goal {𝓁}
+head-boundary_of-param-init known =
+    ( subst (Within known.args.content_type.now) (sym known.index-rest.ensures.value) (within-drop _ _)
+    , λ found is. absurd (grind_qf (is))
+    )
+
+pub head-boundary_of-param-preserved {𝓁} : needs.head-boundary_of-param-preserved-goal {𝓁}
+head-boundary_of-param-preserved known =
+    let whole = known.args.content_type.now in
+    let param = known.in-Found.field-0 in
+    let found = known.next_param.ensures.value param known.in-Found.is in
+    let boundary : (known.if-same_name.boundary ≡ Some param.value) ⊎ (known.if-same_name.boundary ≡ known.param.boundary) =
+        elim known.if-same_name.branch [ inl way ↦ inl way.boundary-is | inr way ↦ inr way.boundary-is ] in
+    ( within-within whole known.param.rest.now param.rest.now known.param.invariant.0 found.1
+    , kept (λ part. Within whole part.now) known.param.boundary known.if-same_name.boundary param.value boundary
+        (within-within whole known.param.rest.now param.value.now known.param.invariant.0 found.0) known.param.invariant.1
+    )
+
+pub head-read_disposition-param-init {𝓁} : needs.head-read_disposition-param-init-goal {𝓁}
+head-read_disposition-param-init known =
+    ( subst (Within known.args.value.now) (sym known.index-rest.ensures.value) (within-drop _ _)
+    , (λ found is. absurd (grind_qf (is)))
+    , (λ found is. absurd (grind_qf (is)))
+    )
+
+pub head-read_disposition-param-preserved {𝓁} : needs.head-read_disposition-param-preserved-goal {𝓁}
+head-read_disposition-param-preserved known =
+    let whole = known.args.value.now in
+    let param = known.in-Found.field-0 in
+    let found = known.next_param.ensures.value param known.in-Found.is in
+    let value = within-within whole known.param.rest.now param.value.now known.param.invariant.0 found.0 in
+    let name : (known.if-same_name.name ≡ Some param.value) ⊎ (known.if-same_name.name ≡ known.param.name) =
+        elim known.if-same_name.branch [ inl way ↦ inl way.name-is | inr way ↦ inr way.name-is ] in
+    let filename : (known.if-same_name.filename ≡ Some param.value) ⊎ (known.if-same_name.filename ≡ known.param.filename) =
+        elim known.if-same_name.branch
+        [ inl way ↦ inr way.filename-is
+        | inr way ↦
+            elim way.if-same_name-else-same_name.branch
+            [ inl file ↦ inl (way.filename-is ∙ file.filename-is) | inr file ↦ inr (way.filename-is ∙ file.filename-is) ]
+        ] in
+    ( within-within whole known.param.rest.now param.rest.now known.param.invariant.0 found.1
+    , kept (λ part. Within whole part.now) known.param.name known.if-same_name.name param.value name value known.param.invariant.1
+    , kept (λ part. Within whole part.now) known.param.filename known.if-same_name.filename param.value filename value
+        known.param.invariant.2
+    )
+
+pub head-read_head-field-init {𝓁} : needs.head-read_head-field-init-goal {𝓁}
+head-read_head-field-init known =
+    ( (λ rest is.
+        let same : known.args.head ≡ rest = grind_qf (is) in
+        subst (λ part. Within known.args.head.now part.now) same (within-whole known.args.head.now))
+    , (λ found is. absurd (grind_qf (is)))
+    , (λ found is. absurd (grind_qf (is)))
+    )
+
+pub head-read_head-field-preserved {𝓁} : needs.head-read_head-field-preserved-goal {𝓁}
+head-read_head-field-preserved known =
+    let whole = known.args.head.now in
+    let rest = known.in-Some.field-0 in
+    let field = known.in-Some-read_field.field-0 in
+    let outer = known.field.invariant.0 rest known.in-Some.is in
+    let line = subst (Within rest.now) (sym known.index.ensures.value) (within-take rest.now _) in
+    let value = within-within whole rest.now field.value.now outer
+        (within-within rest.now known.index.result.now field.value.now line
+          (known.read_field-field.ensures.value field known.in-Some-read_field.is)) in
+    let disposition : (known.if-same_name.disposition ≡ Some field.value) ⊎ (known.if-same_name.disposition ≡ known.field.disposition) =
+        elim known.if-same_name.branch [ inl way ↦ inl way.disposition-is | inr way ↦ inr way.disposition-is ] in
+    let content_type : (known.if-same_name.content_type ≡ Some field.value) ⊎ (known.if-same_name.content_type ≡ known.field.content_type) =
+        elim known.if-same_name.branch
+        [ inl way ↦ inr way.content_type-is
+        | inr way ↦
+            elim way.if-same_name-else-same_name.branch
+            [ inl kind ↦ inl (way.content_type-is ∙ kind.content_type-is)
+            | inr kind ↦ inr (way.content_type-is ∙ kind.content_type-is)
+            ]
+        ] in
+    ( (λ next is.
+        elim known.if-end-len.branch
+        [ inl way ↦
+            let same : way.index-then-end-len.result ≡ next = grind_qf (way.value-is, is) in
+            subst (λ part. Within whole part.now) same
+              (within-within whole rest.now way.index-then-end-len.result.now outer
+                (subst (Within rest.now) (sym way.index-then-end-len.ensures.value) (within-drop rest.now _)))
+        | inr way ↦ absurd (grind_qf (way.value-is, is))
+        ])
+    , kept (λ part. Within whole part.now) known.field.disposition known.if-same_name.disposition field.value disposition value
+        known.field.invariant.1
+    , kept (λ part. Within whole part.now) known.field.content_type known.if-same_name.content_type field.value content_type value
+        known.field.invariant.2
+    )
+
+pub head-read_head-returns-clause-name {𝓁} : needs.head-read_head-returns-clause-name-goal {𝓁}
+head-read_head-returns-clause-name known found is =
+    let whole = known.args.head.now in
+    let disposition = known.in-Some-disposition.field-0 in
+    let names = known.in_ok-name.field-0 in
+    let same : names.name ≡ found.name = grind_qf (is) in
+    subst (λ part. Within whole part.now) same
+      (within-within whole disposition.now names.name.now (known.field.invariant.1 disposition known.in-Some-disposition.is)
+        (known.read_disposition-name.ensures.name names known.in_ok-name.is))
+
+pub head-read_head-returns-clause-filename {𝓁} : needs.head-read_head-returns-clause-filename-goal {𝓁}
+head-read_head-returns-clause-filename known found filename is named =
+    let whole = known.args.head.now in
+    let disposition = known.in-Some-disposition.field-0 in
+    let names = known.in_ok-name.field-0 in
+    let same : names.filename ≡ Some filename = grind_qf (is, named) in
+    within-within whole disposition.now filename.now (known.field.invariant.1 disposition known.in-Some-disposition.is)
+      (known.read_disposition-name.ensures.filename names filename known.in_ok-name.is same)

@@ -205,7 +205,7 @@ app.log_requests();
 app.start(8080)?.join();
 ```
 
-The crate of `keratine-core` is `keratine`: `App`, `Routes`, `Request`, `Response`, `HttpError`, `Status`, `Method`, `Headers`, `Cookie`, `SameSite`, `Server`, `ServerConfig`, `Listen`, `Shutdown`, `Stopped`, `HandlerResult`, `BeforeResult`, `guarded`, `with`, `RequestObserver`, and `Json`, `ToJson`, `FromJson`, `JsonError` and `json_fields!` passed on from `kera_json`.
+The crate of `keratine-core` is `keratine`: `App`, `Routes`, `Request`, `Response`, `HttpError`, `Status`, `Method`, `Headers`, `Cookie`, `SameSite`, `Server`, `ServerConfig`, `Listen`, `Shutdown`, `Stopped`, `HandlerResult`, `BeforeResult`, `guarded`, `with`, `RequestObserver`, and `Json`, `ToJson`, `FromJson`, `JsonError` and `json_fields!` passed on from `kera_json`, and `Part` and `Form` from `kera_multipart`.
 [references/web.md](references/web.md) has every method.
 
 A struct's JSON is a list of its fields and their keys:
@@ -274,7 +274,8 @@ The keratine-foundation skill has the rest of `kera_json`.
 - A `Cookie` starts as `Path=/; HttpOnly; SameSite=Lax`. `Cookie::new(name, value)`, `path` and `domain` check their text and return a `Result`, so a handler writes `.with_cookie(&Cookie::new("session", &token)?.max_age(3600))`. `expire_cookie(name)` returns a `Result` too, and tells the client to drop the cookie with `Path=/` and no domain. A name that starts with `__Host-` or `__Secure-` gets `Secure` by itself in both, and with `__Host-`, `domain` and any `path` but `/` fail.
 - A request's body is read whole before the handler runs, up to `ServerConfig::max_body_bytes` (10 MiB by default, 413 beyond), and a response's body is held in memory. There is no streaming either way.
 - The server speaks HTTP/1.1, and HTTPS with `@keratine//keratine-tls:keratine_tls`: `app.serve(vec![Listen::plain("0.0.0.0:8080"), Listen::tls("0.0.0.0:8443", Tls::from_pem_files("fullchain.pem", "privkey.pem")?)])`, with a P-256 certificate. The TLS port offers HTTP/2 by ALPN by default (`Tls::http2(false)` turns it off); in cleartext, HTTP/2 with prior knowledge is off by default (`ServerConfig { http2: true, .. }` for a proxy or a gRPC client in front). Certificate reloading, several certificates, ACME and large uploads from many clients belong to a proxy in front. Compression does too, or, where nothing in front compresses (Cloud Run, a server facing its clients), `app.after(keratine_gzip::filter)` from `@keratine//keratine-gzip:keratine_gzip`.
-- Core has no sessions, multipart forms or WebSocket. Each is application code over `Request` and `Response`, or a proxy's job; do not invent a method for one.
+- A form with a file (`multipart/form-data`) is `req.multipart()? -> Vec<Part>`, a 400 for a body that isn't one. A part with `filename()` is a file and `content()` its bytes, in memory with the rest of the body; `form_param` and `param` find the texts and never a file. The file name is the client's text: never use it as a path.
+- Core has no sessions or WebSocket. Each is application code over `Request` and `Response`, or a proxy's job; do not invent a method for one.
 - CORS is `keratine_cors::Cors`, in a crate of its own: `Cors::origins(&["https://app.example.com"]).methods(&[Method::Put]).headers(&["Content-Type"]).add_to(&mut app)`; see references/web.md, "CORS".
 - Static files are built into the program by `embedded_files` (`@keratine//kera-embed:embed.bzl`) and served by `keratine_static::StaticFiles`, not read with `std::fs`, which finds nothing under `bazel run`; see references/web.md, "Static files".
 - Statuses are `Status` constants (`Status::CREATED`), or `Status(418)` for one without a constant.

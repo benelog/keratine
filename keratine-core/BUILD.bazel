@@ -8,6 +8,7 @@ rattle_library(
         "//kera-h2:kera_h2",
         "//kera-json:kera_json",
         "//kera-log:kera_log",
+        "//kera-multipart:kera_multipart",
         "//kera-time:kera_time",
         "@rattle//library/std",
     ],

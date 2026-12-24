@@ -2,6 +2,7 @@ use std::fmt::Display;
 use std::str::FromStr;
 
 use kera_json::{FromJson, Json};
+use kera_multipart::{Form, Part};
 
 use crate::{percent, url, Headers, HttpError, Method, Status};
 
@@ -73,6 +74,14 @@ impl Request {
         }
         self.headers.set("Content-Type", "application/x-www-form-urlencoded");
         self.body = body.into_bytes();
+        self
+    }
+
+    /// A form body with files (`multipart/form-data`), with its content type.
+    pub fn with_multipart(mut self, form: &Form) -> Request {
+        let (content_type, body) = form.encode();
+        self.headers.set("Content-Type", &content_type);
+        self.body = body;
         self
     }
 
@@ -197,7 +206,10 @@ impl Request {
         all_of(url::parse_query(&self.query), name)
     }
 
-    /// The first value of `name` in a form body.
+    /// The first value of `name` in a form body, `application/x-www-form-urlencoded` or `multipart/form-data`, where
+    /// only a text counts and a file is left to `multipart`. A body that doesn't parse has none.
+    ///
+    /// Each call reads the body again, so a form with a large file is better read once, with `multipart`.
     pub fn form_param(&self, name: &str) -> Option<String> {
         first_of(self.form_pairs(), name)
     }
@@ -208,17 +220,31 @@ impl Request {
     }
 
     fn form_pairs(&self) -> Vec<(String, String)> {
-        let is_form = match self.content_type() {
-            Some(kind) => kind.to_ascii_lowercase().starts_with("application/x-www-form-urlencoded"),
-            None => false,
-        };
-        if !is_form {
+        let Some(kind) = self.content_type() else { return Vec::new() };
+        if kera_multipart::is_form_data(kind) {
+            return self.multipart_texts();
+        }
+        if !kind.to_ascii_lowercase().starts_with("application/x-www-form-urlencoded") {
             return Vec::new();
         }
         match std::str::from_utf8(&self.body) {
             Ok(text) => url::parse_query(text),
             Err(_) => Vec::new(),
         }
+    }
+
+    fn multipart_texts(&self) -> Vec<(String, String)> {
+        let Ok(parts) = self.multipart() else { return Vec::new() };
+        let mut pairs = Vec::new();
+        for part in parts {
+            if part.is_file() {
+                continue;
+            }
+            if let Some(text) = part.text() {
+                pairs.push((part.name().into_owned(), String::from(text)));
+            }
+        }
+        pairs
     }
 
     /// `name` from the query string, or else from a form body.
@@ -312,6 +338,16 @@ impl Request {
         match T::from_json(&self.body_json()?) {
             Ok(value) => Ok(value),
             Err(error) => Err(HttpError::bad_request(&error.to_string())),
+        }
+    }
+
+    /// The parts of a form that was sent with files (`multipart/form-data`), texts and files in the order they came, as
+    /// slices of the body, or a 400 that says why it isn't one. It takes 1,000 parts with 8,192 bytes of header fields
+    /// each; `kera_multipart::parse_within` takes other limits.
+    pub fn multipart(&self) -> Result<Vec<Part<'_>>, HttpError> {
+        match kera_multipart::parse(self.content_type().unwrap_or(""), &self.body) {
+            Ok(parts) => Ok(parts),
+            Err(error) => Err(HttpError::bad_request(&format!("the body is not a multipart form: {}", error))),
         }
     }
 }

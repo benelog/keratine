@@ -1,0 +1,24 @@
+-- What the contracts of `src/head.rt` say, on lists of bytes.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], eqb, leb, length, true, ℕ, ◌&&◌, ◌+◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+
+-- `part` is in `whole`, one byte after another.
+abbrev pub Within : List ℕ → List ℕ → Type 0
+Within whole part = (before after : List ℕ) × (whole ≡ before ++ (part ++ after))
+
+-- RFC 2046's `bchars` (5.1.1): a digit, a letter, or one of '()+_,-./:=? and a space.
+abbrev pub boundary_byte : ℕ → Bool
+boundary_byte byte =
+    (leb 48 byte && leb byte 57) || (leb 65 byte && leb byte 90) || (leb 97 byte && leb byte 122) || eqb byte 39
+      || eqb byte 40 || eqb byte 41 || eqb byte 43 || eqb byte 95 || eqb byte 44 || eqb byte 45 || eqb byte 46
+      || eqb byte 47 || eqb byte 58 || eqb byte 61 || eqb byte 63 || eqb byte 32
+
+abbrev pub boundary_bytes : List ℕ → Bool
+boundary_bytes [] = true
+boundary_bytes (byte ∷ rest) = boundary_byte byte && boundary_bytes rest
+
+-- Such characters, 1 to 70 of them.
+abbrev pub IsBoundary : List ℕ → Type 0
+IsBoundary boundary = (1 ≤ length boundary) × (length boundary ≤ 70) × (boundary_bytes boundary ≡ true)

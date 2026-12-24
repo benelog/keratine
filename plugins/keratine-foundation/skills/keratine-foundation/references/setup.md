@@ -93,6 +93,7 @@ rattle_test(
 | Crate | Label | In code | Depends on |
 |---|---|---|---|
 | `kera-json` | `@keratine//kera-json:kera_json` | `kera_json` | std |
+| `kera-multipart` | `@keratine//kera-multipart:kera_multipart` | `kera_multipart` | std |
 | `kera-log` | `@keratine//kera-log:kera_log` | `kera_log` | std |
 | `kera-template` | `@keratine//kera-template:kera_template` | `kera_template` | std; and `template_sources` from `@keratine//kera-template:templates.bzl` |
 | `kera-wipe` | `@keratine//kera-wipe:kera_wipe` | `kera_wipe` | std |

@@ -294,3 +294,32 @@ What these claims assume, and what they leave out:
 - That each pseudo-field comes once and before the fields, and that a request has no pseudo-field but the four, are checked by the code and its tests and by h2spec, not claimed.
 - That `server.rs` asks these functions where it should, acts on their answers, and gives the windows back as `decisions/http2-server.md` says, is dialect code with tests, as the client's `connection.rs` is.
 - Rattle's own trust base applies, as for HTTP.
+
+## What is proved about multipart forms
+
+A form's body is whatever a client sent, so `kera-multipart/src/split.rt`, which finds the parts, and `head.rt`, which reads a part's head and the `Content-Type`'s boundary, are plain Rattle with contracts against `kera-multipart/specs/Split.antt` and `Head.antt`, which the build proves (#182).
+Every function in both is `#[total]`, so no body and no content type can panic them.
+
+- **The body is its parts, and nothing is left out.**
+  `sections` gives parts only if the body is a boundary, and then for each part the end of the boundary's line, the part's fields, an empty line, its content, and a CR LF, `--` and the boundary; and after the last one `--`, spaces and tabs, and the body's end or a CR LF (`Form`, `Parts`).
+  So each part's fields and content are the body's bytes between two boundaries, all of them, in their order.
+  What comes before the first boundary, and after the CR LF of the last, is what RFC 2046 has a reader ignore, and the first boundary is at the body's front or is the first that follows a CR LF (`Opens`).
+- **A part ends at the first boundary, and its fields at the first empty line.**
+  In what follows a boundary's line, no delimiter is at any place before the part's end, and no CR LF CR LF in the part before the end of its fields (`FirstAt`), so no content that is given holds the delimiter.
+- **The limits hold.**
+  At most `max_parts` parts are given (`few`), and none with more than `max_head` bytes of fields (`short`).
+- **What a head gives lies in the head.**
+  The name, the file name and the content type that `read_head` gives, and the boundary that `boundary_of` gives, are each bytes that stand one after another in what was read (`Within`).
+- **A boundary is one.**
+  `boundary_of` gives 1 to 70 bytes, each of RFC 2046's `bchars` (`IsBoundary`).
+
+What these claims assume, and what they leave out:
+
+- `Within` doesn't say that the name is the value of the parameter called `name`: a reader that gave another piece of the head, or an empty one, would meet it, and the tests show that it is the right one.
+  Nor do the contracts say which heads are refused, that a boundary is the one the content type names, or that a well-formed body is accepted; the tests check these, with what curl and Chrome sent, that body cut at every byte, and seven other bytes at every place of it.
+  A twin of the parameters' grammar was left out for its length: it would say again what `next_param` does.
+- `part.rs`, which checks that the names are UTF-8, undoes `%22`, `%0D` and `%0A` and makes the errors, and `form.rs`, which writes a form, are dialect code with tests.
+- Rattle's own trust base applies, as for HTTP.
+
+Twenty bugs were planted, one at a time, and the build refused each: among them a search that steps by two or that skips the needle's last byte, content that starts a byte early, a rest that starts too early, a part too many, no limit on the fields, `x` taken for a space after a boundary, anything taken for the form's end, a delimiter without its dashes, a boundary of 71 bytes or with a `;`, a parameter's value, a file name and a content type from elsewhere than the head, a parameter read past the text's end, and a loop that doesn't move on.
+Some were refused at the clause, the invariant, the measure or the index that they break, and the others inside the handwritten answer to one, which names the facts that the bug took away.

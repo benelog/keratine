@@ -1,0 +1,73 @@
+-- The syntax of a multipart body (RFC 2046, 5.1.1) on lists of bytes: what the contracts of `src/split.rt` say.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], drop, eqb, false, length, take, true, ℕ, ⊤,
+    ◌&&◌, ◌+◌, ◌++◌, ◌||◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.kera_multipart.types use split-Section
+
+-- ---- Finding bytes
+
+-- Whether `bytes` starts with `needle`.
+abbrev pub starts : List ℕ → List ℕ → Bool
+starts [] _ = true
+starts (_ ∷ _) [] = false
+starts (x ∷ xs) (y ∷ ys) = eqb x y && starts xs ys
+
+-- `needle` is in `bytes` at `at`, and nowhere before.
+abbrev pub FirstAt : List ℕ → List ℕ → ℕ → Type 0
+FirstAt needle bytes at =
+    (starts needle (drop at bytes) ≡ true) × ((j : ℕ) → j < at → starts needle (drop j bytes) ≡ false)
+
+abbrev pub Absent : List ℕ → List ℕ → Type 0
+Absent needle bytes = (j : ℕ) → j < length bytes → starts needle (drop j bytes) ≡ false
+
+-- ---- The line of a boundary
+
+-- Only spaces and tabs.
+abbrev pub blank : List ℕ → Bool
+blank [] = true
+blank (byte ∷ rest) = (eqb byte 32 || eqb byte 9) && blank rest
+
+-- `rest` is spaces and tabs, a CR LF, and then `after`.
+abbrev pub LineEnd : List ℕ → List ℕ → Type 0
+LineEnd rest after = (padding : List ℕ) × (blank padding ≡ true) × (rest ≡ padding ++ ([ 13, 10 ] ++ after))
+
+-- `rest` is spaces and tabs, and then nothing, or a CR LF and what a reader ignores.
+abbrev pub Closed : List ℕ → Type 0
+Closed rest =
+    (padding after : List ℕ) × (blank padding ≡ true) × (rest ≡ padding ++ after)
+      × ((after ≡ []) ⊎ (starts [ 13, 10 ] after ≡ true))
+
+-- ---- The body
+
+-- A part as it lies between two boundaries: its header fields, an empty line, and its content.
+abbrev pub section : split-Section → List ℕ
+section part = part.head.now ++ ([ 13, 10, 13, 10 ] ++ part.content.now)
+
+-- `rest`, which follows a boundary, is `parts` and nothing else. With no part it is `--` and the end of the form. With
+-- one it is the end of the boundary's line, the part, `delimiter` (a CR LF, `--` and the boundary) and the rest, where
+-- `delimiter` is nowhere before the part's end, and the part's fields end at its first empty line.
+abbrev pub Parts : List ℕ → List ℕ → List split-Section → Type 0
+Parts _ rest [] = (after : List ℕ) × (rest ≡ [ 45, 45 ] ++ after) × Closed after
+Parts delimiter rest (part ∷ parts) =
+    (inner after : List ℕ) × LineEnd rest inner × (inner ≡ section part ++ (delimiter ++ after))
+      × FirstAt delimiter inner (length (section part)) × FirstAt [ 13, 10, 13, 10 ] (section part) (length part.head.now)
+      × Parts delimiter after parts
+
+-- `rest` follows the first boundary of `body`: at the front, without the CR LF of `delimiter`, or after text that has no
+-- `delimiter`, which a reader ignores.
+abbrev pub Opens : List ℕ → List ℕ → List ℕ → Type 0
+Opens delimiter body rest =
+    (body ≡ drop 2 delimiter ++ rest)
+      ⊎ ((preamble : List ℕ) × (body ≡ preamble ++ (delimiter ++ rest)) × FirstAt delimiter body (length preamble))
+
+-- `body` is a form of `parts`, which `boundary` separates.
+abbrev pub Form : List ℕ → List ℕ → List split-Section → Type 0
+Form boundary body parts =
+    (rest : List ℕ) × Opens ([ 13, 10, 45, 45 ] ++ boundary) body rest × Parts ([ 13, 10, 45, 45 ] ++ boundary) rest parts
+
+-- No part's header fields are longer than `max`.
+abbrev pub HeadsWithin : ℕ → List split-Section → Type 0
+HeadsWithin _ [] = ⊤
+HeadsWithin max (part ∷ parts) = (length part.head.now ≤ max) × HeadsWithin max parts

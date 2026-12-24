@@ -492,6 +492,11 @@ These came from proving rustls-webpki, rustls-pki-types and untrusted as the dia
 - **A `for` over a `Vec` by value, which keeps some elements, proves from one invariant.**
   `with_host` in `head.rt` pushes the fields that pass a test; `now.replaced ++ without_host now.field-iterator ≡ with_host now.args.fields now.args.authority`, with `without_host` a recursive spec that uses `cond`, proved the exact clause and the loop with no answer, and `now.args` still names the `Vec` that the loop took.
   An answer about another property first states `result ≡ spec …` as a `let`, with `grind (append-nil, known.loop-field.invariant, known.next.ensures.value, known.in-None.is)`; writing `= auto` there is ``error: `auto` is a `ruleset` or `instances`, a name for a list, and no term``.
+- **A loop that builds a list whose meaning is a recursive relation says what it keeps of any rest.**
+  `sections_after` in `kera-multipart`'s `split.rt` (#182) pushes the parts it finds, and its spec `Parts delimiter rest parts` recurs from the front, where a loop has only the front so far; the invariant `(more : List split-Section) → Parts delimiter rest more → Parts delimiter start (sections ++ more)` ends with `more = []`, and each turn passes on `part ∷ more` through `append_assoc`.
+- **A loop that ends by its condition leaves its invariant and nothing else to prove from.**
+  With `break` at the bottom of `read_head`'s loop, the three clauses after it had to go through the last turn's `if`s again; with `while let Some(rest) = next`, and `next` set at the bottom, they proved from the invariant alone, with the measure `elim now.next [ None ↦ 0 | Some rest ↦ length rest.now + 1 ]`.
+  The branch of an `if` that is an expression has `value-is`, not `next-is`: ``its fields are `if-end-len`, `index-then-end-len`, `value-is` ``.
 - **A planted bug under a handwritten answer breaks the answer first.**
   Removing `decode`'s padding check made the build stop at ``record `needs.huffman-decode-known-25` has no field `if-pending-power` ``, a name in the answer, not at the clause; with the answer deleted, the build refused the `returns` goal, the Huffman clause itself.
 

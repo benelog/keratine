@@ -1398,3 +1398,15 @@ The rates can't tell the builds apart on so busy a machine: only the MiB's media
 | 1 MiB, HTTP/2 | 2,670 (2,000 to 3,705) | 2,444 (2,038 to 3,140) | 3,652 (2,444 to 4,391) |
 
 How much of the body is copied behind the head over HTTP/1.1, up to 64 KiB with it, was tried at 16 KiB too, at 08:22 at a load average of 28 to 35: in five rounds of 2 seconds with the 60,000 bytes, whose rest then takes a second write, the server took 44.9 µs a request (38.7 to 46.4), against 41.3 µs (37.8 to 42.1) with 64 KiB, so 64 KiB stayed.
+
+## Splitting a multipart form (#182)
+
+`Request::multipart` on what `curl -F` sent for a text and a file of 9,000,000 random bytes, in a scratch server at O3, timed in the handler with `Instant`, on 25 December 2026 on the 8-core laptop at a load average of about 30, ten requests to each build, in two turns of five:
+
+| | Median (lowest to highest) |
+|---|---|
+| The search calls `begins` at every byte | 34.6 ms (12.6 to 61.6) |
+| It compares the first byte before it calls | 7.6 ms (3.5 to 11.8) |
+
+The second is what `kera-multipart` does, about 0.8 ns a byte there; almost no byte of a file is the CR that a delimiter starts with.
+A dev build of the first took 46 ms for the same file from Chrome.
