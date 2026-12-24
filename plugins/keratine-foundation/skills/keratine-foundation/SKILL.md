@@ -26,7 +26,7 @@ Each depends on nothing but Rattle's std, the other `kera-*` crates, and the cra
 They are written in [Rattle](https://github.com/anthropics/rattle), a Rust-like language whose compiler proves every program memory safe, and every one of them is proved so, with no C underneath.
 
 They have no releases: a project takes a commit of Keratine's `main`.
-This skill was written against `main` of 20 December 2026.
+This skill describes `main` as of 25 December 2026.
 When it and the source disagree, the source wins, and the source is on the machine: in a checkout, or under `$(bazel info output_base)/external/` in the directory whose name starts with `keratine`.
 Before relying on a function that this skill does not show, find it there with `grep -rn "pub fn name"`.
 
@@ -100,7 +100,7 @@ rattle_binary(
 
 `bazel run //:tool` compiles `src/main.rs`, proves it and runs it.
 None of these crates links C, so a program needs no `cc_deps` and no `axioms` for them, and its verdict is unconditional.
-[references/setup.md](references/setup.md) has the rest: the checkout, the first build's cost, tests, and the Rust habits that break in Rattle.
+[references/setup.md](references/setup.md) has the rest: the checkout, the first build's cost, running an edit without the proof, tests, and the Rust habits that break in Rattle.
 
 ## Each crate at a glance
 
@@ -220,9 +220,9 @@ It needs `template_sources` in `BUILD.bazel` and two changed attributes on the b
 - **Memory safety is proved; constant time is tested.**
   Rattle proves each crate memory safe.
   That the crypto runs in constant time on its secrets was checked by reading its machine code, and is not a proof.
-  Some functions also have functional contracts that the build proves: the JSON parser and writer, and `escape_html`.
-- **One signer, client only, compression only.**
-  `kera-ecc` signs with ECDSA on P-256 and SHA-256 and with nothing else, `kera-rsa` verifies signatures and does not sign, RSA has the public half alone, `kera-tls` is a client with no server side, and `kera-gzip` compresses and does not decompress.
+  Some functions also have functional contracts that the build proves: the JSON parser and writer, `escape_html`, the parser of `kera-multipart`, HPACK's decoder, and HTTP/2's frames, stream states, windows and requests.
+- **One signer, TLS 1.3 only, compression only.**
+  `kera-ecc` signs with ECDSA on P-256 and SHA-256 and with nothing else, `kera-rsa` verifies signatures and does not sign, RSA has the public half alone, `kera-tls` is a client and a server of TLS 1.3 and of nothing older, whose server takes a P-256 certificate and no other, and `kera-gzip` compresses and does not decompress.
   When the user needs what is missing, say so; do not improvise a primitive.
 
 ## When something fails
@@ -248,17 +248,17 @@ It needs `template_sources` in `BUILD.bazel` and two changed attributes on the b
 
 | Task | Read |
 |---|---|
-| The Rattle checkout, the first build, tests, Rust habits that break in Rattle | [references/setup.md](references/setup.md) |
+| The Rattle checkout, the first build, `--config=unproved`, tests, Rust habits that break in Rattle | [references/setup.md](references/setup.md) |
 | `Json`, readers, `ToJson`, `FromJson` and `json_fields!`, what the parser accepts and what is proved | [references/json.md](references/json.md) |
 | `Logger`, specs, appenders, rolling, patterns, an appender of one's own | [references/log.md](references/log.md) |
 | Instants, RFC 3339, dates, weekdays, zones, and why there is no zone database | [references/time.md](references/time.md) |
 | Template syntax, `template_sources`, escaping, the compiler's errors | [references/template.md](references/template.md) |
 | Files built into a program with `embedded_files`, and the paths it takes | [references/embed.md](references/embed.md) |
 | Hashes, HMAC, HKDF, PBKDF2, AEADs, X25519, P-256, ECDSA, RSA, wiping | [references/crypto.md](references/crypto.md) |
-| A TLS 1.3 client, trust anchors, checking a chain, what TLS leaves out | [references/tls.md](references/tls.md) |
+| A TLS 1.3 client and server, trust anchors, checking a chain, what TLS leaves out | [references/tls.md](references/tls.md) |
 | Spans, trace context, metrics and logs over OTLP/HTTP | [references/otlp.md](references/otlp.md) |
 | HTTP/2 header blocks with HPACK | [references/hpack.md](references/hpack.md) |
-| HTTP/2's frames, streams and flow control for a client | [references/h2.md](references/h2.md) |
+| HTTP/2's frames, streams and flow control, for a client and for a server | [references/h2.md](references/h2.md) |
 | gzip and DEFLATE, what they write, how fast, and what is left out | [references/gzip.md](references/gzip.md) |
 
 For why a crate is built as it is and what was rejected, `notes/decisions.md` in Keratine's repository lists the files under `notes/decisions/`.

@@ -127,7 +127,7 @@ Where an upstream failed, say so to this service's own client instead, which is 
 
 ```rust
 use std::sync::Arc;
-use keratine::{App, HttpError, Request, Response, Status};
+use keratine::{with, App, HttpError, Request, Response, Status};
 use keratine_client::Client;
 
 fn upstream(error: keratine_client::ClientError) -> HttpError {
@@ -136,14 +136,13 @@ fn upstream(error: keratine_client::ClientError) -> HttpError {
 
 pub fn build(client: Arc<Client>) -> App {
     let mut app = App::new();
-    let rates = client.clone();
-    app.get("/rates", move |_: &Request| {
-        let response = rates.get("https://api.example.com/rates").map_err(upstream)?;
+    app.get("/rates", with(&client, |client: &Arc<Client>, _: &Request| {
+        let response = client.get("https://api.example.com/rates").map_err(upstream)?;
         if !response.is_success() {
             return Err(HttpError::new(Status::BAD_GATEWAY, "the rates service refused"));
         }
         Ok(Response::raw_json(response.text().map_err(upstream)?))
-    });
+    }));
     app
 }
 ```

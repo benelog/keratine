@@ -47,10 +47,13 @@ A program that links SQLite gives its test the same `cc_deps`, and `axioms` with
 
 ```rust
 use keratine::{App, Json};
+use keratine_sqlite::SqliteOptions;
 use keratine_test::TestClient;
 
 fn app() -> App {
-    routes::build(TodoRepository::create(SqliteOptions::memory().pool(1)).unwrap())
+    let db = SqliteOptions::memory().pool(1);
+    migrations().run(&db).unwrap();           // the scripts that main runs (database.md, "Migrations")
+    routes::build(TodoRepository::new(db))
 }
 
 #[test]

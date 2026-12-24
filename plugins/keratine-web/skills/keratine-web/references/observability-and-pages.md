@@ -62,22 +62,29 @@ fn main() {
 - A failing appender, such as a file on a full disk, never panics: it says so once on standard error and drops records until it works again.
 - `Async::new(appender)` writes from a thread of its own, so a request's line costs its worker a copy into a queue of 8,192; a full queue drops lines below `WARN` and counts them, and warnings wait. `root.flush(timeout)` writes what is queued, so call it before the program exits. The keratine-foundation skill has `WhenFull` and the rest.
 
-A handler logs through a logger that its closure owns:
+A handler gets its logger as it gets a repository, from `with`.
+`with` hands over one value, so a handler that needs both takes a tuple, and its parameter's pattern names the two:
 
 ```rust
+use kera_log::{info, Logger};
+use keratine::{with, App, HandlerResult, Request, Response, Status};
+
+fn add((todos, log): &(TodoRepository, Logger), req: &Request) -> HandlerResult {
+    let input: TodoInput = req.body_as()?;
+    let todo = todos.add(&input.title)?;
+    info!(log, "added todo {}", todo.id);
+    Ok(Response::json(&todo).with_status(Status::CREATED))
+}
+
 pub fn build(todos: TodoRepository, log: Logger) -> App {
     let mut app = App::new();
-    let add = todos.clone();
-    let add_log = log.clone();
-    app.post("/todos", move |req: &Request| {
-        let input: TodoInput = req.body_as()?;
-        let todo = add.add(&input.title)?;
-        info!(add_log, "added todo {}", todo.id);
-        Ok(Response::json(&todo).with_status(Status::CREATED))
-    });
+    let state = (todos, log);                // each route below clones it once, as it is registered
+    app.post("/todos", with(&state, add));
     app
 }
 ```
+
+From three on, a struct of the application's own that derives `Clone` reads better: `fn add(state: &State, req: &Request)`, with `state.todos` and `state.log`.
 
 Do not log a 5xx by hand before returning it: Keratine logs the error's message with the method and the path.
 
@@ -211,7 +218,7 @@ rattle_binary(
 `src/main.rs` declares `mod templates;`, and a handler calls the function named after the file:
 
 ```rust
-app.get("/", move |_: &Request| Ok(Response::html(templates::index(&page.list()?))));
+app.get("/", with(&todos, |todos: &TodoRepository, _: &Request| Ok(Response::html(templates::index(&todos.list()?)))));
 ```
 
 - `templates::index(...)` returns `kera_template::Html`, with every `${...}` value escaped, and `Response::html` takes it as it is.

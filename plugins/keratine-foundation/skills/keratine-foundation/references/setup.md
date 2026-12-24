@@ -94,8 +94,11 @@ rattle_test(
 |---|---|---|---|
 | `kera-json` | `@keratine//kera-json:kera_json` | `kera_json` | std |
 | `kera-multipart` | `@keratine//kera-multipart:kera_multipart` | `kera_multipart` | std |
-| `kera-log` | `@keratine//kera-log:kera_log` | `kera_log` | std |
+| `kera-log` | `@keratine//kera-log:kera_log` | `kera_log` | `kera_time` |
+| `kera-time` | `@keratine//kera-time:kera_time` | `kera_time` | std |
 | `kera-template` | `@keratine//kera-template:kera_template` | `kera_template` | std; and `template_sources` from `@keratine//kera-template:templates.bzl` |
+| `kera-embed` | `@keratine//kera-embed:kera_embed` | `kera_embed` | std; and `embedded_files` from `@keratine//kera-embed:embed.bzl` |
+| `kera-cgroup` | `@keratine//kera-cgroup:kera_cgroup` | `kera_cgroup` | std |
 | `kera-wipe` | `@keratine//kera-wipe:kera_wipe` | `kera_wipe` | std |
 | `kera-sha` | `@keratine//kera-sha:kera_sha` | `kera_sha` | `kera_wipe` |
 | `kera-aead` | `@keratine//kera-aead:kera_aead` | `kera_aead` | `kera_wipe` |
@@ -118,6 +121,7 @@ A program over them alone needs no `cc_deps`, no `axioms` and no `rules_rust` bl
 ```sh
 bazel build //:mytool         # compiles and proves
 bazel run //:mytool -- args   # what follows -- goes to the program
+bazel run --config=unproved //:mytool -- args   # the same without proving, while editing
 bazel test //...              # every rattle_test, each #[test] in its own process
 ```
 
@@ -127,6 +131,33 @@ bazel test //...              # every rattle_test, each #[test] in its own proce
 - The executable is `bazel-bin/mytool`, an x86-64 Linux binary, and the machine that runs it needs AVX2 too.
 - `#[test] fn name()` passes if it returns, and may return a `Result`. A test that panics fails alone, so `unwrap()` is fine in tests.
 - Tests are proved with their crate: one with undefined behaviour fails the build, not the run.
+
+## Editing without the proof
+
+`bazel run //:mytool` proves the program again after every edit, which is most of the wait.
+`bazel run --config=unproved //:mytool` only compiles it, which takes a `select()` on the binary and a line in `.bazelrc`:
+
+```starlark
+rattle_binary(
+    name = "mytool",
+    proved = select({
+        "@keratine//:unproved_build": False,
+        "//conditions:default": True,
+    }),
+    deps = [...],
+)
+```
+
+```
+build:unproved --@keratine//:unproved
+```
+
+- It skips the proof of the program and of every crate below it, so it says nothing about memory safety. Overflow and bounds are still checked at run time.
+- Without the config the program is proved, so a forgotten flag costs time and never the proof. Do not write `proved = False` on the binary by hand, which is easily committed.
+- Finish every change with the proved build and `bazel test //...` without the config: code that compiles and runs can still be refused by the prover.
+- A `rattle_test` is proved, so `bazel test --config=unproved` fails with `a proved crate can't depend on @@//:mytool.tests, which isn't proved`.
+- Both builds write `bazel-bin/mytool`, so build without the config again before copying it anywhere. `--config=unproved --config=release` is the proved release build, if `o3` selects on `@keratine//:release_build` as above.
+- A program that links C of its own can't select `proved`, since the package then stops loading: it takes a second `rattle_binary` with `proved = False`, no `axioms` and `tags = ["manual"]`. None of the `kera-*` crates links C.
 
 ## Rust habits that break in Rattle
 

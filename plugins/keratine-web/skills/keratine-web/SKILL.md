@@ -23,10 +23,10 @@ metadata:
 
 A web framework written in [Rattle](https://github.com/anthropics/rattle), a Rust-like language whose compiler proves every program memory safe.
 A handler is a plain function from `&Request` to `Result<Response, HttpError>`, and the application registers each one in code.
-The same repository has a database layer with drivers for SQLite, MySQL and PostgreSQL, an HTTP client, a test client, and OpenTelemetry tracing.
+The same repository has a database layer with drivers for SQLite, MySQL, PostgreSQL and libSQL, an HTTP client, a test client, and OpenTelemetry tracing.
 
 Keratine has no releases: a project takes a commit of `main` from <https://github.com/benelog/keratine>.
-This skill was written against `main` of 20 December 2026.
+This skill describes `main` as of 25 December 2026.
 When it and the source disagree, the source wins, and the source is on the machine: in a checkout, or under `$(bazel info output_base)/external/` in the directory whose name starts with `keratine`.
 Before relying on a method that this skill does not show, find it there with `grep -rn "pub fn name"`.
 
@@ -45,7 +45,7 @@ Before relying on a method that this skill does not show, find it there with `gr
    For a struct whose fields are its JSON's, `json_fields!` writes the first two from a list of the fields and their keys.
    There is no serde, and Rattle has no procedural macros to add one.
 4. **No DI container and no global state.**
-   `main` builds the object graph by calling constructors, and handlers are closures over clones of what they need (a `Database`, a repository, a `Logger`).
+   `main` builds the object graph by calling constructors, and `with(&state, handler)` hands a handler what it needs (a repository, a `Logger`, a tuple of both) as its first argument.
 5. **No `async`.**
    A handler is ordinary blocking code that runs on one of the server's worker threads from the request's first byte to its last.
 6. **The web tier and the database tier are separate crates.**
@@ -53,7 +53,7 @@ Before relying on a method that this skill does not show, find it there with `gr
    The application joins them: a `DbError` returned with `?` from a handler becomes a 500.
 7. **C is the exception.**
    Only `keratine-sqlite` links C, and a program that uses it gets a verdict that assumes SQLite's functions.
-   The MySQL and PostgreSQL drivers, TLS and the crypto under it are all Rattle.
+   The MySQL, PostgreSQL and libSQL drivers, TLS and the crypto under it are all Rattle.
 
 ## First-run setup
 
@@ -229,18 +229,19 @@ A type that does more, such as a check, a default or an enum, writes the impl it
 ```rust
 use keratine::{FromJson, Json, JsonError, ToJson};
 
-impl ToJson for Todo {
+impl ToJson for Priority {                                      // an enum, as a string
     fn to_json(&self) -> Json {
-        Json::object().with("id", self.id).with("title", &self.title).with("done", self.done)
+        Json::from(match self { Priority::Low => "low", Priority::High => "high" })
     }
 }
 
-impl FromJson for TodoInput {
-    fn from_json(json: &Json) -> Result<TodoInput, JsonError> {
-        if json.as_object().is_none() {
-            return Err(JsonError::new("expected an object"));
+impl FromJson for Booking {
+    fn from_json(json: &Json) -> Result<Booking, JsonError> {
+        let seats: u32 = json.opt_field_as("seats")?.unwrap_or(1);      // a default
+        if seats > 8 {
+            return Err(JsonError::new("at most 8 seats"));              // a check: 400 with this message
         }
-        Ok(TodoInput { title: json.opt_str_field("title")?, done: json.opt_bool_field("done")? })
+        Ok(Booking { name: json.str_field("name")?, seats })
     }
 }
 ```

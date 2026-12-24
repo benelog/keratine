@@ -155,7 +155,7 @@ let id: i64 = db.insert("INSERT INTO todo (title) VALUES (?)", params!["write th
 let rows: Vec<Row> = db.query("SELECT id, title FROM todo", params![])?;
 let row: Option<Row> = db.query_one("SELECT id, title FROM todo WHERE id = ?", params![id])?;
 let titles: Vec<String> = db.query_map("SELECT title FROM todo ORDER BY id", params![], |row| row.get("title"))?;
-db.execute_batch("CREATE TABLE IF NOT EXISTS a (id INTEGER); CREATE TABLE IF NOT EXISTS b (id INTEGER)")?;
+db.execute_batch("DELETE FROM note; DELETE FROM todo")?;
 ```
 
 | Method | Returns |
@@ -167,7 +167,7 @@ db.execute_batch("CREATE TABLE IF NOT EXISTS a (id INTEGER); CREATE TABLE IF NOT
 | `query_map(sql, params, map)` | Each row turned into a `T` by `map: FnMut(&Row) -> Result<T, DbError>` |
 | `query_each(sql, params, each)` | The count; rows are handed over one at a time and not kept |
 | `execute_many(sql, batch)` | The rows changed in all, over one statement run for each element |
-| `execute_batch(sql)` | Nothing; several statements separated by `;`, with no parameters, as a schema script is |
+| `execute_batch(sql)` | Nothing; several statements separated by `;`, with no parameters. A table is made by a [migration](#migrations) |
 
 `insert` gets the new row's id the same way on every database: from SQLite's, MySQL's and libSQL's last insert id, and from PostgreSQL by appending `RETURNING key`.
 An `INSERT ... ON CONFLICT (...) DO UPDATE` on SQLite and libSQL gets the updated row's id, by `RETURNING key` too, so there `key` has to be the column's name.
@@ -262,6 +262,11 @@ pub struct TodoRepository {
 }
 
 impl TodoRepository {
+    /// Over a database that has the table: `main` has run the migrations.
+    pub fn new(db: Database) -> TodoRepository {
+        TodoRepository { db }
+    }
+
     pub fn list(&self) -> Result<Vec<Todo>, DbError> {
         self.db.query_map(&format!("{} ORDER BY id", COLUMNS), named_params!(), todo_from_row)
     }

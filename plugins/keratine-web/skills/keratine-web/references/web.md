@@ -2,7 +2,7 @@
 
 Everything here is in the crate `keratine`, whose label is `@keratine//keratine-core:keratine`.
 
-Contents: [Routing](#routing), [Handlers and state](#handlers-and-state), [Request](#request), [Response](#response), [Errors](#errors), [Filters](#filters), [CORS](#cors), [Cookies and a login](#cookies-and-a-login), [The server](#the-server), [Observers](#observers), [Compression](#compression), [Static files](#static-files), [What core leaves out](#what-core-leaves-out).
+Contents: [Routing](#routing), [Handlers and state](#handlers-and-state), [Request](#request), [Response](#response), [A body made as it is sent](#a-body-made-as-it-is-sent), [Server-sent events](#server-sent-events), [Errors](#errors), [Filters](#filters), [CORS](#cors), [Cookies and a login](#cookies-and-a-login), [The server](#the-server), [Stopping](#stopping), [HTTPS](#https), [Observers](#observers), [Compression](#compression), [Static files](#static-files), [What core leaves out](#what-core-leaves-out).
 
 ## Routing
 
@@ -539,13 +539,13 @@ app.path("/open", |open| {
 ## Cookies and a login
 
 ```rust
-use keratine::{Cookie, SameSite};
+use keratine::{with, Cookie, Request, Response, Status};
 
-app.post("/login", move |req: &Request| {
+app.post("/login", with(&sessions, |sessions: &Sessions, req: &Request| {
     let name = req.require_param("user")?;
     let token = sessions.start(&name)?;                    // the application's own store
     Ok(Response::redirect_with("/", Status::SEE_OTHER).with_cookie(&Cookie::new("session", &token)?.secure(true).max_age(86400)))
-});
+}));
 app.post("/logout", |_: &Request| Response::redirect_with("/", Status::SEE_OTHER).expire_cookie("session"));
 ```
 
@@ -733,13 +733,13 @@ rattle_binary(
 ```
 
 ```rust
+use keratine::{with, Request};
 use keratine_static::StaticFiles;
 
 let files = StaticFiles::new(app_static::files())       // app_static is the crate's name
     .with_type("glb", "model/gltf-binary");             // adds to, or overrides, the table by extension
-let icon = files.clone();
-app.get("/static/*", move |req: &Request| files.serve(req));
-app.get("/favicon.ico", move |req: &Request| icon.serve_path(req, "favicon.ico"));
+app.get("/static/*", with(&files, StaticFiles::serve));
+app.get("/favicon.ico", with(&files, |files: &StaticFiles, req: &Request| files.serve_path(req, "favicon.ico")));
 ```
 
 - `serve` takes the path from `req.path_param("*")`, so its route ends in `*`; `serve_path` takes one that the code gives. Both return a `HandlerResult`.
@@ -766,6 +766,6 @@ None of these has a method in `keratine`, so do not write one from memory of ano
 | Uploads larger than memory | A signed URL of an object store, or a proxy. A form's files are in memory (see [Forms with files](#forms-with-files)) |
 | WebSocket, a request's body as it comes | Not offered. A page that only listens takes [server-sent events](#server-sent-events) and sends with ordinary requests |
 | CORS | `keratine-cors` (see [CORS](#cors)) |
-| Request attributes set by a filter | A function that the handler calls |
+| Request attributes set by a filter | `guarded`, whose guard hands the handler what it found (see [Filters](#filters)) |
 | `async` handlers | None. A handler blocks a worker |
 | Dates and time zones | `kera_time` (`@keratine//kera-time:kera_time`), a `kera-*` crate that the keratine-foundation skill covers: `Instant::parse_rfc3339` and `to_rfc3339`, dates and weekdays, and zones as fixed offsets such as `+09:00`, with no zone database, so `Asia/Seoul` is refused. `example-todo` keeps times as milliseconds since the Unix epoch, an `i64` that every database stores alike |

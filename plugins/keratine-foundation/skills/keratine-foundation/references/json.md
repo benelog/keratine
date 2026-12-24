@@ -138,23 +138,48 @@ There is no renaming by a rule, no default and no enum: write the impls by hand 
 An impl by hand is the way for everything that the macro doesn't do.
 
 ```rust
-pub struct Todo { pub id: i64, pub title: String, pub done: bool }
+pub enum Priority { Low, High }
 
-impl ToJson for Todo {
+impl ToJson for Priority {                                      // an enum, as a string
     fn to_json(&self) -> Json {
-        Json::object().with("id", self.id).with("title", &self.title).with("done", self.done)
+        Json::from(match self { Priority::Low => "low", Priority::High => "high" })
     }
 }
 
-#[derive(Debug, Default)]
-pub struct TodoInput { pub title: Option<String>, pub done: Option<bool> }
+impl FromJson for Priority {
+    fn from_json(json: &Json) -> Result<Priority, JsonError> {
+        match json.as_str() {
+            Some("low") => Ok(Priority::Low),
+            Some("high") => Ok(Priority::High),
+            _ => Err(JsonError::new("expected low or high")),
+        }
+    }
+}
 
-impl FromJson for TodoInput {
-    fn from_json(json: &Json) -> Result<TodoInput, JsonError> {
+pub struct Contact { pub name: String, pub phone: Option<String> }
+
+impl ToJson for Contact {
+    fn to_json(&self) -> Json {
+        let json = Json::object().with("name", &self.name);
+        match &self.phone {
+            Some(phone) => json.with("phone", phone),
+            None => json,                                       // left out, where the macro writes null
+        }
+    }
+}
+
+pub struct Search { pub text: Option<String>, pub limit: u32 }
+
+impl FromJson for Search {
+    fn from_json(json: &Json) -> Result<Search, JsonError> {
         if json.as_object().is_none() {
             return Err(JsonError::new("expected an object"));
         }
-        Ok(TodoInput { title: json.opt_str_field("title")?, done: json.opt_bool_field("done")? })
+        let limit = json.opt_field_as("limit")?.unwrap_or(20);  // a default
+        if limit > 100 {
+            return Err(JsonError::new("the limit is at most 100"));     // a check
+        }
+        Ok(Search { text: json.opt_str_field("text")?, limit })
     }
 }
 ```
@@ -181,21 +206,16 @@ impl FromJson for Tags {
 }
 ```
 
-A type with another inside reads it with `field_as`, and a list the same way:
+A type with another inside, or a list of them, is no reason for an impl by hand, since the macro reads each field through its own type's impl:
 
 ```rust
-impl FromJson for Order {
-    fn from_json(json: &Json) -> Result<Order, JsonError> {
-        Ok(Order {
-            address: json.field_as("address")?,       // Address: FromJson
-            lines: json.field_as("lines")?,           // Vec<Line>, for Line: FromJson
-            gift: json.opt_field_as("gift")?,         // Option<Gift>
-        })
-    }
-}
+pub struct Order { pub address: Address, pub lines: Vec<Line>, pub gift: Option<Gift> }
+json_fields!(FromJson for Order { address: "address", lines: "lines", gift: "gift" });     // Address, Line and Gift: FromJson
 ```
 
-Check that the value is an object before reading optional fields, as `TodoInput` does: every `opt_*_field` gives `None` on an array or a string, so a wrong body would otherwise read as an empty input.
+An impl by hand reads the same three with `json.field_as("address")?`, `json.field_as("lines")?` and `json.opt_field_as("gift")?`.
+
+Check that the value is an object before reading optional fields, as `Search` does: every `opt_*_field` gives `None` on an array or a string, so a wrong body would otherwise read as an empty input.
 
 ## Writing
 
