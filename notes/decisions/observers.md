@@ -73,7 +73,7 @@ Jaeger's all-in-one image took the traces and answered 404 at `/v1/metrics` and 
   A record carries the trace and span of the request on its thread, from the thread-local that the spans use, as its own `traceId` and `spanId`, not as attributes.
   Records are grouped into one instrumentation scope per logger name, since Spider Sense reads the scope as the logger, and the logger's thread goes as `thread.name`.
   A 5xx's record carries `exception.type` and `exception.message`, through `Logger::log_with`; Rattle has no stack walking, so there is no `exception.stacktrace`.
-  `exception.type`, there and on the request's span, is the type of the error that `?` converted, and `HttpError` for one that the application made (#158, "The server" in `decisions/server.md`).
+  `exception.type`, there and on the request's span, is the type of the error that `?` converted, and `HttpError` for one that the application made ("An error's headers, code and cause (#158)" in `decisions/responses.md`).
   The endpoint is `/v1/logs` beside `/v1/traces`, or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, and `OTEL_LOGS_EXPORTER=none` sends none; the console and the file still get every record.
 - **`Logger::flush` reaches the collector, and `Otel::flush` is still called for spans and metrics (#81).**
   The `Otel` appender implements `Appender::flush` as its log exporter's flush, within the timeout that the logger gives it, so the records that wait for `/v1/logs` are sent by the same call that writes those that wait for the console and the file.

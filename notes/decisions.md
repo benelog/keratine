@@ -8,10 +8,16 @@ A file is meant to be read whole, in one read of an agent's tools, which return 
 With one sentence to a line, of about 150 characters, 60 KB is 400 to 450 lines and about 15,000 tokens, which leaves room for a file to grow between splits; `wc -c notes/decisions/*.md` shows where each stands.
 The limit was 300 lines until 21 December 2026, set when one file of 1,094 lines and 130 KB had become too long to read at once; it split three files that one read took whole.
 
-- `decisions/drivers.md`, the database drivers: "SQLite through C, MySQL in Rattle", "SQLite's statements, kept per connection (#71)", "SQLite's writers take turns (#72)", "`mmap_size` and a lighter turn, measured (#90)", "SQLite's SQL, read by both of its drivers (#109, #110)", "MySQL details", "One URL picks the database", "Large results and batches", "PostgreSQL in Rattle", "libSQL over HTTP", "Named parameters", "Times in `example-todo`".
+- `decisions/drivers.md`, what the database drivers share: "SQLite through C, MySQL in Rattle", "One URL picks the database", "Large results and batches", "Named parameters", "Times in `example-todo`".
+- `decisions/sqlite.md`, SQLite: "SQLite's statements, kept per connection (#71)", "SQLite's writers take turns (#72)", "`mmap_size` and a lighter turn, measured (#90)", "SQLite's SQL, read by both of its drivers (#109, #110)".
+- `decisions/network-drivers.md`, the drivers over the network: "A server that goes silent (#150)", "MySQL details", "PostgreSQL in Rattle", "libSQL over HTTP".
 - `decisions/keratine-db.md`, `keratine-db`: "keratine-db as a whole (#27)", "The pool's size, and its handoff (#66)", "Past 16 processors, and a handoff to the woken (#78)", "A connection's state between statements (#96, #100, #107, #108)".
 - `decisions/building.md`, building a program: "A release build: `--config=release` (#57)", "Editing without the proof: `--config=unproved` (#167)".
-- `decisions/server.md`, the server: "The server", "Shards of workers, and how many (#59)", "Processors and memory from the control group (#67)", "Where it listens, in the log and in the error (#169)", "A response's body (#159)".
+- `decisions/routes.md`, routes, filters and handlers: "A filter that fails (#155)", "A group, and the filters for its prefix (#114, #156)", "What a check found, for the handler: `guarded` (#157)", "A handler's state: `with` (#168)", "Two routes of the same shape (#153)".
+- `decisions/requests.md`, what a request carries: "What the parser refuses (#136)", "A parameter read as a type (#172)".
+- `decisions/responses.md`, responses and errors: "A response's body (#159)", "A file name in `attachment` (#154)", "Cookies (#151, #166)", "A header that can't be sent (#152)", "An error's headers, code and cause (#158)".
+- `decisions/server.md`, how the server takes connections and answers them: "The server", "Where it listens, in the log and in the error (#169)".
+- `decisions/workers.md`, the server's workers: "Shards of workers, and how many (#59)", "Processors and memory from the control group (#67)".
 - `decisions/stopping.md`, stopping the server: "Stopping on a signal, within a deadline (#56)", "Draining before stopping, for Kubernetes (#62)", "A drain from code, and a readiness route (#75)".
 - `decisions/limits.md`, the server's limits: "Limits on connections, bodies and waiting requests (#63)", "The soft limit on descriptors (#79)", "The byte limit in a container (#80)", "Responses that wait for their clients (#122)".
 - `decisions/https.md`, HTTPS in the server: "HTTPS: TLS from a crate beside the server (#39)".
@@ -43,7 +49,7 @@ They go where a precise claim says something a reader can't see at a glance: the
 Rattle has no unwinding, so a panic aborts the process.
 In a server that means one bad request kills every request in flight.
 So every method that reads request input returns a `Result`: `path_param`, `param_as`, `body_json`, `body_as`.
-`HttpError` converts from any `std::error::Error` with `?`, as a 500 whose message is logged and not sent, but for one whose type borrows or has a parameter, which takes `.map_err(HttpError::internal)?` (#158, "The server" in `decisions/server.md`).
+`HttpError` converts from any `std::error::Error` with `?`, as a 500 whose message is logged and not sent, but for one whose type borrows or has a parameter, which takes `.map_err(HttpError::internal)?` ("An error's headers, code and cause (#158)" in `decisions/responses.md`).
 The only `assert!`s are in route registration, which runs at startup, where failing fast is right.
 A full disk is not input, but `eprintln!` panics when standard error can't be written, so a server's own messages go through `writeln!(std::io::stderr(), …)` with the error ignored (#74, "Stopping on a signal, within a deadline (#56)" in `decisions/stopping.md`).
 

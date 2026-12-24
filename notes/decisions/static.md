@@ -23,7 +23,7 @@ Keratine takes that step, settled on the points below.
   So a file is reached by the URL that shows its name, the generated source needs no escaping in its string literals, and no table entry looks like a path that climbs.
 - **The constants are private, and a function hands out the table.**
   `skills/rattle-coding/SKILL.md` records that another crate's static with a pointer can't be read in a proof, so each file is a private `const FILE_n: &[u8]`, and `files()` builds a `Files` over them at each call; it copies no bytes.
-  Since #159 a response copies none either: it points to the file, its gzip copy or the range of either that it sends (`server.md`, "A response's body (#159)").
+  Since #159 a response copies none either: it points to the file, its gzip copy or the range of either that it sends (`responses.md`, "A response's body (#159)").
   `Files` sorts its entries by path and finds one by binary search, and a path that the build didn't write, `..` and all, finds nothing: there is no file system underneath to climb.
 - **A byte string, as til wrote it.**
   Printable ASCII stays as it is and every other byte is `\xNN`, as `third_party/write-out-bytes.py` writes them, so a stylesheet stays readable in the generated source; til measured a crate of 130 KB of literals, the largest file 51 KB, compiling and proving in seconds.
@@ -109,7 +109,7 @@ RFC 9110 (14) defines `Range`, `206 Partial Content`, `Content-Range`, `If-Range
   Reading is one pass with no allocation, so a long list of small ranges, the attack of RFC 9110 (17.15), costs a scan of a field that the server's limit on heads already bounds, and then a whole 200.
   A HEAD's `Range` is ignored, as RFC 9110 (14.2) asks, since ranges are defined for GET alone.
 - **A range is over the bytes that are sent: the gzip copy's, when it is sent.**
-  RFC 9110 (14.1.2) counts a range in the selected representation's bytes, and a client that takes gzip selects the copy (`gzip.md`, "gzip copies made at build time (#73)"), so its 206 has the copy's bytes with `Content-Encoding: gzip`, the copy's strong `ETag`, and `Content-Range` over the copy's length, and its 416 names that length.
+  RFC 9110 (14.1.2) counts a range in the selected representation's bytes, and a client that takes gzip selects the copy ("gzip copies made at build time (#73)" above), so its 206 has the copy's bytes with `Content-Encoding: gzip`, the copy's strong `ETag`, and `Content-Range` over the copy's length, and its 416 names that length.
   So a download resumed with the same `Accept-Encoding` gets the rest of the same bytes, and its `If-Range` with the copy's tag holds.
   Ignoring `Accept-Encoding` when `Range` is present, to give ranges of the file alone, was rejected: the same URL would then send the copy whole and the file in parts, under two tags, and a client that resumed the copy with a range would get the file's bytes after the copy's.
   The 416 of a copy has no `Content-Encoding`, as its 304 has none, since it has no body to decode.

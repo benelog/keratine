@@ -2,7 +2,7 @@
 //!
 //! How a body is held is private, so that one made as it is sent can be a third kind later without breaking what takes
 //! or reads one: a handler gives bytes through `From`, and a filter asks `Response::body`, which has an answer for a body
-//! that isn't in memory already. `notes/decisions/server.md` ("A response's body (#159)") says how it would join.
+//! that isn't in memory already. `notes/decisions/responses.md` ("A response's body (#159)") says how it would join.
 
 use std::borrow::Cow;
 

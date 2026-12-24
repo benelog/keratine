@@ -49,7 +49,7 @@ A `POST` spends most of its time committing, so saving the preparations of its t
 ## SQLite's statements kept (#71)
 
 Measured on 21 December 2026 from 03:58 to 04:02, on the 8-core machine of "Release and dev builds of the server (#57)" below, while other sessions built and loaded their own servers: the load average was between 42 and 67 through the runs, so the rate of one binary differed by up to three times from run to run, and the server's processor time and instructions for each request are the steadier measure.
-Before is `example-todo` at `175b939`, whose SQLite driver prepared each statement for one use, and after keeps up to 64 statements on each connection ("SQLite's statements, kept per connection (#71)" in `decisions/drivers.md`); both were built by `bazel build --config=release //example-todo:todo`, and nothing else differed.
+Before is `example-todo` at `175b939`, whose SQLite driver prepared each statement for one use, and after keeps up to 64 statements on each connection ("SQLite's statements, kept per connection (#71)" in `decisions/sqlite.md`); both were built by `bazel build --config=release //example-todo:todo`, and nothing else differed.
 The client was `keratine-core/bench:load` from the same build, with `/api/todos 5 50 10`: 5 seconds over HTTP/1.1 on 50 kept-alive connections, then 5 over HTTP/2 on 50 connections of 10 streams each.
 Each run started a new server with its defaults on processors 0 to 3 (`taskset -c 0-3`, so 16 workers in 4 shards and a pool of 16), the client on 4 and 5, and two todos in a fresh SQLite file on `/dev/shm`; the two took turns, before, after, after and before, in three sets, and each run started when no other session's load client was running.
 `perf stat -e instructions:u,instructions:k -p PID` counted the server's instructions in the second and third sets, on the processors' performance cores.
@@ -88,7 +88,7 @@ So the parse that #57 found the largest part of a `GET /api/todos` is gone, and 
 ## SQLite's column names kept, and statements after a constraint error (#84)
 
 Measured on 21 December 2026 from 09:39 to 09:43, on the 8-core machine of "Release and dev builds of the server (#57)" below, while three other sessions built, proved and loaded their own branches: the load average was between 33 and 61 through the runs, and is given for each.
-Before is `example-todo` at `d2f9aa5`, whose SQLite driver read a kept statement's column names into new strings at each run, and after keeps them with the statement, keeps a statement after a constraint error, and keeps savepoints ("SQLite's statements, kept per connection (#71)" in `decisions/drivers.md`); both were built by `bazel build --config=release //example-todo:todo`, and nothing else differed.
+Before is `example-todo` at `d2f9aa5`, whose SQLite driver read a kept statement's column names into new strings at each run, and after keeps them with the statement, keeps a statement after a constraint error, and keeps savepoints ("SQLite's statements, kept per connection (#71)" in `decisions/sqlite.md`); both were built by `bazel build --config=release //example-todo:todo`, and nothing else differed.
 Neither request breaks a constraint or takes a savepoint, so what can differ here is the names: a `GET /api/todos` reads two rows of four columns, and a `POST` is a transaction of an insert and a select of the new row.
 The client was `keratine-core/bench:load` at O3 from the before build, with `/api/todos 5 50 10`, and for a `POST` the body `'{"title":"load"}'`: 5 seconds over HTTP/1.1 on 50 kept-alive connections, then 5 over HTTP/2 on 50 connections of 10 streams each.
 Each run started a new server with its defaults on processors 0 to 3 (`taskset -c 0-3`, so 16 workers and a pool of 16), the client on 4 and 5, and two todos in a fresh SQLite file on `/dev/shm`; the two builds took turns, before, after, after and before, for each request in each of three sets, and each run waited until no other session's `load` was running.
@@ -129,7 +129,7 @@ Every one of the 9.5 million requests got a 200 or, for a `POST`, a 201, no serv
 ## SQLite's writers take turns (#72)
 
 Measured on 21 December 2026 from 04:31 to 04:38, on the 8-core machine of "Release and dev builds of the server (#57)" below, while other sessions proved their crates: the load average was between 9 and 61 through the runs, and is given for each.
-Before is `example-todo` at `9bbb9d8`, whose SQLite writers waited for each other in SQLite's busy handler, and after takes turns in Rattle ("SQLite's writers take turns (#72)" in `decisions/drivers.md`); both were built by `bazel build --config=release //example-todo:todo`, and nothing else differed.
+Before is `example-todo` at `9bbb9d8`, whose SQLite writers waited for each other in SQLite's busy handler, and after takes turns in Rattle ("SQLite's writers take turns (#72)" in `decisions/sqlite.md`); both were built by `bazel build --config=release //example-todo:todo`, and nothing else differed.
 The client was `keratine-core/bench:load` from the same build, with `/api/todos 5 50 10`, and for a `POST` the body `'{"title":"load"}'`: 5 seconds over HTTP/1.1 on 50 kept-alive connections, then 5 over HTTP/2 on 50 connections of 10 streams each.
 Each run started a new server with its defaults on processors 0 to 3 (`taskset -c 0-3`, so 16 workers and a pool of 16), the client on 4 and 5, and two todos in a fresh SQLite file on `/dev/shm`; the two builds took turns, before, after, after and before, and the other way round in the next set.
 `perf stat -e instructions:u,instructions:k -p PID` counted the server's instructions in the last two sets.
@@ -230,7 +230,7 @@ Every one of the 7.4 million requests got a 200 or a 201, and every server exite
 
 A test that times the turn alone, in the driver's test harness (a dev build, not O3) on processors 0 to 3, gave 483 to 1,044 ns for a `take` and a `give_back` with no other writer under #72's turn, where `notify_one` makes a `futex` call each time, and 54 to 103 ns for `atomic`; with 16 threads that each held the turn for 5 µs, a turn took 7.1 to 8.3 µs under #72's and 6.3 to 8.5 µs under `atomic`.
 So what `atomic` saves is under a microsecond for a write that no other writer waits for, a hundredth of a `POST` here, and nothing once writers queue, as they do under this load.
-"`mmap_size` and a lighter turn, measured (#90)" in `decisions/drivers.md` says why.
+"`mmap_size` and a lighter turn, measured (#90)" in `decisions/sqlite.md` says why.
 
 ## Stalled clients
 
@@ -777,7 +777,7 @@ On a machine this busy the rates spread by a factor of five between runs of one 
 
 ## Workers past the core count, and shards (#59)
 
-Measured on 20 December 2026 on the same 8-core machine, shared with other sessions' builds, with `example-todo` built by `bazel build //example-todo:todo` (a dev build, not O3): before, at `8c36a96`, with one `epoll` set and one table for every worker, and after, with the shards of "Shards of workers, and how many (#59)" in `decisions/server.md`; nothing else differed.
+Measured on 20 December 2026 on the same 8-core machine, shared with other sessions' builds, with `example-todo` built by `bazel build //example-todo:todo` (a dev build, not O3): before, at `8c36a96`, with one `epoll` set and one table for every worker, and after, with the shards of "Shards of workers, and how many (#59)" in `decisions/workers.md`; nothing else differed.
 Each run started a new server with `--workers N`, its request log on and written to files through `Async`, and three todos, in a fresh SQLite file or in MySQL 8.4 in Docker on the loopback (`skills/live-check/scripts/servers.sh up mysql`, the table dropped before each run), with the default pool of 10 connections.
 The client was `keratine-core/bench:load` with `PATH 5 50 1`: 5 seconds over HTTP/1.1 on 50 kept-alive connections, then 5 over HTTP/2 with one stream on each.
 Before and after took turns at each count, and twice, the second time in the other order, from 19:30 to 19:41; the load average was 15 when the runs began, and between 20 and 55 during them, so a rate moves by a quarter or more from run to run, and the two runs in a cell are the two rounds.
@@ -947,7 +947,7 @@ Earlier rounds the same evening, at 21:04 and 21:19 with no pause between server
 
 ## Waking the poller for a held shard (#68)
 
-Measured on 21 December 2026 from 04:58 to 05:02 on the same 8-core machine, shared with other sessions' builds and load runs, with `example-todo` built by `bazel build --config=release //example-todo:todo` (O3): before, at `9892b1d`, and after, with the wake of "How help starts (#68)" in `decisions/server.md`; nothing else differed.
+Measured on 21 December 2026 from 04:58 to 05:02 on the same 8-core machine, shared with other sessions' builds and load runs, with `example-todo` built by `bazel build --config=release //example-todo:todo` (O3): before, at `9892b1d`, and after, with the wake of "How help starts (#68)" in `decisions/workers.md`; nothing else differed.
 Each run started a new server with `--workers 32`, which made 6 shards on the six processors that `taskset -c 0-5` gave it, its request log on and written through `Async`, and three todos in a fresh SQLite file on `/dev/shm`.
 The client was `keratine-core/bench:load` built with `--config=release`, on the same six processors, with `PATH 5 50 1`: 5 seconds over HTTP/1.1 on 50 kept-alive connections, then 5 over HTTP/2 with one stream on each, as in #59.
 Before and after took turns, after first and the order turned round each round, four rounds; the load average was 13 when the runs began and 28 to 57 for most of them, so a rate moved by half or more from run to run, and each cell lists the four runs in the order they ran.
@@ -974,7 +974,7 @@ A first version, which stopped looking at the first look that found no shard hel
 ## The poller's deadlines read without a lock (#91)
 
 Measured on 21 December 2026 from 12:22 to 12:25 on the same 8-core machine, shared with other sessions: the load average was 29 when the runs began and 33 to 49 through them.
-The two programs were `example-todo` built by `bazel build --config=release //example-todo:todo` (O3): before, at `b04971c`, and after, with the earliest deadline of each shard in an atomic, as "A wake that takes no lock (#91)" in `decisions/server.md` says; nothing else differed.
+The two programs were `example-todo` built by `bazel build --config=release //example-todo:todo` (O3): before, at `b04971c`, and after, with the earliest deadline of each shard in an atomic, as "A wake that takes no lock (#91)" in `decisions/workers.md` says; nothing else differed.
 The runs were made as in "Waking the poller for a held shard (#68)" above: a new server for each run with `--workers 32`, 6 shards on the six processors that `taskset -c 0-5` gave it, its request log on, and three todos in a fresh SQLite file on `/dev/shm`, and `keratine-core/bench:load` built with `--config=release` on the same processors with `/health 5 50 1`, 5 seconds over HTTP/1.1 on 50 kept-alive connections and 5 over HTTP/2 with one stream on each.
 Before and after took turns, after first and the order turned round each round, six rounds, each run waiting until no other session's `load` ran.
 `perf` isn't allowed on the machine now (`perf_event_paranoid` is 4), so the poller's cost is its thread's processor time over the 10 seconds from the first field of `/proc/PID/task/TID/schedstat`, in nanoseconds, and its wakes its voluntary context switches; the poller is the fourth thread by id, whose switches rose by 4 a second in the 2 idle seconds before each run, as its sleep of 250 ms does.

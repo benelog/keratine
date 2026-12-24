@@ -1,0 +1,163 @@
+# Decisions: the drivers over the network
+
+One part of the decisions; `notes/decisions.md` lists the others.
+What they share with SQLite's is in `drivers.md`, and SQLite's SQL, which libSQL takes too, in `sqlite.md`.
+
+## A server that goes silent (#150)
+
+`read_timeout` bounds how long a statement waits for MySQL or PostgreSQL, and a program that opens its database through `Drivers::open` had no way to set it, since only the options types did; the URL now takes `read_timeout=SECONDS` for both, and `connect_timeout=SECONDS` for MySQL as it did for PostgreSQL.
+
+- **It stays unset by default.**
+  A batch job's statement may run for an hour, and Connector/J's and PgJDBC's `socketTimeout` are off by default too; a default of, say, 30 seconds would break such a job only once its table had grown.
+  The price is that a web application has to be told, since a silent server holds its workers one by one until none is left, so the drivers' documentation and the `keratine-web` skill say to set it.
+- **0 means no limit for `read_timeout`, and one second for `connect_timeout`.**
+  The first is `socketTimeout=0` in both JDBC drivers, and is what a program that fills in the URL from its configuration needs to turn it off; the builder's `read_timeout(Duration::ZERO)` means the same now, where the socket refused a zero before and kept `connect_timeout`'s limit in silence.
+  The second is what PostgreSQL's option did already: a connection that waits for ever is never wanted here, though libpq's 0 is that.
+- **A number of seconds is at most `u32::MAX`,** since Linux reads a timeout past `i64::MAX` seconds as no time at all, and every read would fail.
+- **When it runs out, the connection is closed and the statement is not cancelled.**
+  The late answer would otherwise be read as the next statement's (#107, "A connection's state between statements (#96, #100, #107, #108)" in `keratine-db.md`).
+  The server may run the statement to its end and, outside a transaction, keep what it changed; an open transaction is rolled back once the server sees the connection gone.
+  The live checks hold both servers to that, with an UPDATE that waits for a row that another transaction holds.
+  Sending PostgreSQL's CancelRequest or MySQL's `KILL QUERY` over a second connection was left out: it needs a server that answers, which is what is missing, and it would add another connect to the wait.
+- **The limit is for each read,** as in both JDBC drivers, so a result that keeps coming may take longer; since #163 it is for each write too, below.
+
+### `read_timeout` bounds a write too (#163)
+
+A statement larger than the socket's buffers, such as one with a BLOB or a batch of `execute_many`, waits in the write once the server or the network takes no more bytes, and nothing bounded that wait: the kernel gives a dead peer up after many minutes, and one that keeps answering with a closed window never.
+The limit in force now holds for both directions, `connect_timeout` while a connection logs in, the pool's for its check, and `read_timeout` for a statement.
+
+- **The JDBC drivers had no answer to take over.**
+  Connector/J 26.10.0 and PgJDBC 42.7.15 give `socketTimeout` to Java's `Socket.setSoTimeout` and to nothing else (`NativeSocketConnection.connect` and `NativeProtocol.setSocketTimeout`, and `PGStream.setNetworkTimeout`), which bounds a `read()` alone; Connector/J describes it as a timeout "on network socket operations" and PgJDBC as one "for socket read operations", and in both a write to a server that takes nothing waits for the kernel.
+- **One limit and not a `write_timeout` of its own.**
+  Whoever sets `read_timeout` wants a database that is gone to give its caller back, and doesn't know in which direction it will be waiting; a second option is a second one to forget, and forgetting it is what holds the workers.
+  Nor would the two have different values: a write may wait for the server's work as a read does, since PostgreSQL reads on in a batch's pipeline only as it runs the statements before, so whoever leaves `read_timeout` unset for a long statement would have to leave the other unset too.
+  The price is a name that says half of it, which the message makes up for: `the PostgreSQL server took nothing more for 30 s (read_timeout)`.
+- **Renaming it `socket_timeout` was rejected:** `read_timeout` is in the URLs of #150 already, and an unknown option is an error.
+- **`keratine-client` keeps its own `write_timeout`,** whose default of 30 seconds suits a request to any host; a statement has no such default, as #150 says.
+- **A write goes in parts of 64 KiB while a limit is in force, each with the whole limit,** so a large statement over a slow network may take longer than the limit in all, and fails only if 64 KiB don't go within it.
+  Without parts, a short write couldn't be told from one that had been making progress until just before.
+- **A short write after the limit's length is the timeout.**
+  Linux gives a write that ran out of time after a part had gone into the buffers as a short one and no error, and the next waits as long again: taken as progress, it made the tests' login and their statement wait three times the limit.
+- **After a failed write the driver writes nothing more,** and each later statement gets the first one's error at once.
+  With that check taken out, a second statement went out into the middle of the first one's parameter, as the kernel had found room for it by then, and was waited for as a silent server's; what the driver sends as it closes, COM_STMT_CLOSE and COM_QUIT or Terminate, would do the same.
+  The pool refuses such a statement too (#107), so this is for the close, and for a connection without a pool.
+  Over TLS a record that is half written can't be taken up again either, and `kera-tls` fails its stream by itself.
+- **A statement whose write ran out is not run,** since the server never gets the whole of it, so the message doesn't say that it may still finish.
+  What went before it on the connection may have run: on MySQL, the rows of an `execute_many` outside a transaction that had their answers.
+- **Without `read_timeout` nothing changed:** a write waits for as long as the kernel does.
+
+The tests send a parameter of 40 MiB, past the 4 MiB and 32 MiB that Linux lets the two sockets hold, to a server that reads nothing, in plain TCP and over TLS, and a login of that size.
+
+### The message says which limit ran out (#162)
+
+Linux reports a socket's timeout as `Resource temporarily unavailable (os error 11)`, and both drivers passed that on, so a log said neither that a limit had run out nor which setting to change.
+The message is now `the PostgreSQL server sent nothing for 30 s (read_timeout), and may still finish the statement`, and the kind is still `Connection`, by which the pool closes the connection.
+
+- **One socket has four limits in turn, so it carries the one in force.**
+  `connect_timeout` holds until the login is over, `read_timeout` from then on, and the pool's check of a resting connection sets its own for one round trip.
+  The fourth is what was left of `acquire_timeout`, where the pool opens a connection in place of a dead one: naming `connect_timeout` there would give a length that nobody had set.
+  `keratine_db::Limit` has the four, and a driver sets one where it used to set a bare duration.
+- **`keratine_db::Socket` does it for both drivers,** since the rule was the same text in each, and a third driver would have to find it out again; it takes the server's name for its messages and knows no database.
+- **It keeps the message beside giving it as the read's error,** because `kera-tls` puts an error of its own in the socket's place, `no whole TLS record has come yet`; the driver asks the socket after a failure, as `keratine-client` does.
+  In the TLS handshake the socket is gone with the failure, and there `kera-tls` quotes the socket's error, so the message comes through behind `the TLS handshake with the MySQL server failed`.
+- **That the server may still finish the statement is in the message,** and only in `read_timeout`'s, since it is what someone who reads the log has to know before running the statement again, and the documentation is a step further away.
+- **`cannot connect to …: connection timed out`** is left as it was: it comes from connecting, says what happened, and names no error number.
+
+## MySQL details
+
+- Parameters always go through server-side prepared statements, so a parameter never becomes SQL text.
+  Each connection keeps the statements it prepared, by their SQL text, so a statement used again skips COM_STMT_PREPARE and its round trip.
+  It keeps at most `statement_cache` of them (64 by default), and no more than the server's `max_prepared_stmt_count`, which it reads when it connects; the one used longest ago is closed to make room, and all are closed when the connection is dropped.
+  The map's hasher has a random key, since an application may build SQL from input and a fixed seed would let a client fill one bucket.
+  If the server says a kept statement is gone (error 1243, or 1615 to prepare again), the driver prepares it again and retries, which is safe because the execution failed; if the server is full (1461), it closes every statement it keeps and tries once more.
+  `statement_cache=0` closes each statement after its one use, as the driver did before.
+- Multi-statements are off for the connection, and `execute_batch` turns them on for its one call with `COM_SET_OPTION`.
+  Stacked queries are then impossible in `query` and `execute`, even with SQL built by concatenation.
+- `caching_sha2_password`'s full authentication needs TLS or the server's RSA key.
+  Over TLS the password goes as it is, NUL-terminated, inside the encrypted connection, as MySQL's own client sends it.
+  Without TLS, the key comes from `server_public_key`, or from the server when `allow_public_key_retrieval` is set, which trusts the network, as Connector/J's option of the same name does.
+  The driver takes a key only as the one answer to its own request for it, which only that option sends (#97).
+  Until then it encrypted the password to any key that came, so a server that sent its own unasked got the password with the option off, with `server_public_key` set, and even inside TLS; now that is a connection error, before anything made from the password is written, and a switch of plugins ends an open request.
+- TLS is off by default, as it was before it existed, and `tls=preferred` or `tls=required` turns it on.
+  MySQL's default is preferred, but its generated certificates name no host, so a default that checks certificates would break every container, and one that doesn't would protect nothing.
+  Both modes check the chain, against `tls_ca` or the system's bundle, and the host name unless `tls_verify_host=false`; there is no mode that encrypts without checking, as MySQL's `REQUIRED` does, since anyone on the path could then read the password.
+  `preferred` uses TLS if the server's greeting offers it; once SSLRequest is sent, a failed handshake fails the connection, with no fallback to plain TCP.
+- Whether a transaction is open comes from the status flags of the server's last reply (#96), for the pool, which rolls back what a caller left open ("A connection's state between statements (#96, #100, #107, #108)" in `keratine-db.md`).
+  An ERR packet carries no flags, and an error may have changed the status: a deadlock rolls the whole transaction back, DDL commits it before it fails, and a procedure may fail after its `START TRANSACTION`.
+  So after an error the driver sends COM_PING, whose OK carries them, but only once somebody asks, and not after the errors that surely change nothing: a SELECT, INSERT, UPDATE, DELETE or REPLACE outside a transaction in autocommit mode, and one that a unique or foreign key refused inside one.
+  A list of the errors that end a transaction was rejected: it differs between MySQL and MariaDB, and for the lock wait timeout it depends on `innodb_rollback_on_timeout`.
+  After a script, the reply to the `COM_SET_OPTION` that turns multi-statements off says it, whether the script failed or not.
+- DECIMAL, dates and times come back as text, so no precision is lost to a float or a time zone.
+  A BIGINT UNSIGNED above `i64::MAX` comes back as text too.
+- JSON comes back as text by its column type (#113), since its charset doesn't tell it from bytes.
+  MySQL 8.4.11 reported a JSON column, and `JSON_EXTRACT` of it, with the binary charset (63), which makes a `Blob` of any other type, and `JSON_OBJECT`'s result or a subquery's with the connection's (45), in both protocols.
+  MariaDB's JSON is a LONGTEXT, which was read as text before.
+
+## PostgreSQL in Rattle
+
+Like MySQL, PostgreSQL is a network protocol whose client side is small, so `keratine-postgres` speaks protocol 3.0 itself, with no libpq.
+libpq would have brought OpenSSL and Kerberos, global state that Rattle's FFI contracts can't describe, and a second crate whose verdict assumes C.
+
+- Every `execute` and `query` goes over the extended protocol, Parse, Bind, Describe, Execute and Sync in one write and one round trip, so a parameter never becomes SQL text and a call runs one statement: Parse refuses a second one.
+  `execute_batch` uses the simple protocol, which runs a script.
+- **COPY to or from the client is not supported, and goes with Flush in place of Sync (#112).**
+  The driver answers a `COPY … FROM STDIN` with CopyFail, so its caller gets SQLSTATE 57014, and drops the data of a `COPY … TO STDOUT`.
+  A server that waits for a COPY's data ignores a Sync, and after the error it skips everything up to one, so `execute` and `query`, whose Sync went out with Execute, waited for ever.
+  Now a statement whose first word is COPY is sent as one with a fetch size is, with Flush, and its Sync goes once the COPY has ended, so there is one Sync and one ReadyForQuery however it ends, for one round trip more.
+  A second Sync after the CopyFail, as #112 proposed, was tried and rejected: PostgreSQL refuses a COPY into a view after it has asked for the data and before it reads anything, so it answers the first Sync and the second too, and the next statement on the connection got no rows.
+  In `execute_many` a COPY's runs go one at a time, since a Bind that comes while the server waits for data ends the session ("protocol synchronization was lost").
+- Each connection keeps up to `statement_cache` statements parsed under names of its own (`keratine_1`, …), by their SQL text, as the MySQL driver keeps its prepared statements; the one used longest ago is closed to make room, and its Close rides in the next round's write.
+  A kept statement that the server lost (SQLSTATE 26000, after `DISCARD ALL`) or that no longer fits its table (0A000, "cached plan must not change result type") is parsed again and run once more, but only outside a transaction, since inside one the error has already aborted it.
+- Parameters go as text with no type, and the server reads each as the type its place wants.
+  So `params![true]`, which is `Int(1)`, binds to a BOOLEAN column, and the SQL that works on SQLite and MySQL works here.
+  Sending typed parameters (int8 for an `Int`) was rejected for that reason: `done = $1` with an int8 is an error on a BOOLEAN column.
+  A blob goes in binary, as the raw bytes of a bytea.
+- Results come in text: integers to `Int`, floats to `Float`, booleans to `Int` 1 or 0, bytea to `Blob`, and the rest, NUMERIC and dates included, to `Text`, as MySQL's DECIMAL and dates do.
+- Authentication is SCRAM-SHA-256, PostgreSQL's default since 14, which proves the client knows the password without sending it, and has the server prove that it knows it too; a server that sends AuthenticationOk without that proof, once SCRAM started, is refused.
+  PBKDF2 went into `kera-sha` and base64 encoding beside the decoding in `kera-rsa`, since both are general.
+  The iteration count comes from the server, so it is capped at a million rounds.
+  A password in clear is sent only over TLS, and md5 is refused: PostgreSQL deprecates it, and a server that asks for it can be asked to use SCRAM.
+  The password is not normalized by SASLprep, so a password that SASLprep would change, which takes non-ASCII characters, fails to log in.
+- `sslmode` takes libpq's names, but every mode that uses TLS checks the server's chain, for the reason given for MySQL; `prefer` and `require` check the host name too, so `require` is libpq's `verify-full`, and `verify-ca` skips the host.
+  Bytes that arrive between the server's `S` and the TLS handshake are refused, since they didn't come through TLS (CVE-2021-23222 in libpq).
+- A NUL in SQL, a statement's name or a startup parameter is refused before anything is sent, since the protocol's C strings would end there and the rest would be read as the message's next fields.
+- The message reader is dialect code; like MySQL's, it is the candidate for `.rt` contracts that say it never reads past a message.
+
+## libSQL over HTTP
+
+libSQL is SQLite as a server, which Turso hosts, and `keratine-libsql` reaches it by Hrana over HTTP: each call is a `POST /v3/pipeline` in JSON, sent by `keratine-client` and read by `kera_json`.
+til wrote it first, as `til_libsql`, to move from Go to Keratine, and it moved here because a driver is "a crate of its own, `keratine-<database>`" (#50).
+
+- **HTTP, not WebSocket and not C.**
+  libSQL's C client would have brought Rust's libsql crate behind a C shim, a second crate whose verdict assumes foreign code; Hrana over HTTP needs nothing that Keratine lacks, so the whole driver is inside what Rattle proves.
+  Hrana over WebSocket was rejected for now: a socket kept per connection would need a ping to find a dead one, and `kera-tls` and `keratine-client` speak HTTP already; `wss://` and `ws://` URLs are read as their HTTP forms.
+- **A connection holds no socket.**
+  Outside a transaction a statement is one exchange that opens a stream, runs and closes it, and `keratine-client`'s pool keeps the TCP or TLS connections; so `is_alive` is the default, and a pool's size bounds only the statements in flight.
+  A transaction is a stream kept open: `begin` sends no `close`, and each reply's baton goes with the next request until `commit` or `rollback`.
+- **`Connect::target` says `sqlite`.**
+  The SQL is SQLite's, and an application branches on the system for a table's definition, as `example-todo` does; a system of its own, such as `libsql`, would have made every such branch name it twice.
+- **What the servers taught, each seen on 20 December 2026.**
+  `sqld` 0.24.33 reports a broken constraint with the primary code `SQLITE_CONSTRAINT` alone, so the kind comes from SQLite's message (`UNIQUE constraint failed`, `FOREIGN KEY constraint failed`); a server that sends the extended code is read by the code.
+  It counts the parameters itself and refuses a mismatch with `ARGS_INVALID`, so the driver doesn't count them, as `keratine-sqlite` has to.
+  It takes `BEGIN TRANSACTION READONLY` and still runs the changes inside it, and refuses `PRAGMA query_only`, so `begin` refuses a read-only transaction with a `Usage` error.
+  A transaction that holds the write lock while another statement waits is ended by the server after about five seconds, and the waiter runs; the holder's next statement gets `TRANSACTION_TIMEOUT`, and the stream is then in autocommit, so the driver answers every later statement of that transaction, and its `commit`, with `Concurrency` without sending it, rather than let it commit by itself.
+  A stream that the server dropped, as `sqld` drops one that rested for 12 seconds with `STREAM_EXPIRED`, or that a failed exchange lost, ends the transaction the same way, with `Connection`: til's driver opened a new stream for the next statement, which ran outside the transaction, and let `commit` pass.
+  Turso closes an HTTP connection that has rested for 4 to 5 seconds (til's measurement), and `keratine-client` doesn't send a POST again, since the server may have run it, so the driver's client keeps an idle connection for 3 seconds only, and sends a statement that starts with SELECT once more if nothing of an answer came.
+- **Hrana 3, for `get_autocommit`** (#125).
+  A failed `INSERT OR ROLLBACK` rolls the whole transaction back and says only that a constraint was broken, so over Hrana 2 the driver ran a closure's next statements on a stream in autocommit, each committed by itself.
+  Each pipeline inside a transaction now ends with `get_autocommit`, so its answer comes with the statement's and costs no exchange, and `in_transaction` says what the server last said; once it says that no transaction is open, the driver refuses what follows, as after `TRANSACTION_TIMEOUT`, and `commit` fails.
+  It covers a batch, a script and a savepoint's statements alike, since all of them go through `send`, and a COMMIT that a closure ran itself.
+  A reply without the answer ends the transaction with `Connection`, since the next statement might run outside it.
+- **A server that speaks only Hrana 2 is refused, with no way back.**
+  `sqld` 0.24.33 refuses `get_autocommit` over `/v2/pipeline`, "only supported in protocol version hrana3 and higher", so a driver that fell back would lose the check in silence; a 404 from `/v3/pipeline` gives an error that names Hrana 3 instead.
+  Turso's service was not asked: its HTTP reference documents `/v2/pipeline` alone, but its own clients, the JavaScript driver in `serverless/javascript` of `tursodatabase/turso` and the Rust crate `libsql` 0.10.0, send to `/v3/pipeline`, the first with `get_autocommit` in its pipelines (read on 22 December 2026).
+- **`execute_many` is one `batch` request for each thousand rows,** whose every step runs only if the one before it succeeded, so it stops at the first error and keeps the rows before it, as SQLite's does.
+  Several `execute` requests in one pipeline were rejected, since the server runs every request of a pipeline even after one fails.
+  Each step commits by itself outside a transaction, so 2,500 rows took 3.4 to 4.6 s against 76 to 88 ms inside one (`notes/load.md`); a job that writes many rows runs its batch in `transaction`.
+- **Values.**
+  An integer travels as text both ways, since a JSON number may be a double elsewhere, and a blob as base64 by `kera-rsa`, which the server writes without padding and reads with it.
+  A NaN goes as NULL, as SQLite binds it, and an infinite float is refused with `Usage`, since JSON has no number for it.
+- **The token is a password.**
+  It comes as `?authToken=`, as libSQL's own clients read it, or through `auth_token`, and goes as `Authorization: Bearer` only over TLS or to this machine; `Debug` leaves it out.
+  A `base_url` that the server names for a stream is followed only within TLS, if the URL was `https://`, so that the token never leaves it.
+  `tls_ca=PATH` trusts a private CA in place of the system's bundle, as the other drivers' option does.

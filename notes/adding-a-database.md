@@ -4,7 +4,7 @@ This note is for whoever adds a fourth database to Keratine, such as Oracle, SQL
 It says what a driver is, what each method has to do so that an application moves to the new database by changing its URL alone, and what the SQLite, MySQL and PostgreSQL drivers already decided, so that a new one doesn't decide it again differently.
 Oracle is the running example, since it is the database most often asked for and differs from the other three in the most places.
 
-`notes/decisions/drivers.md` has the reasons behind the three drivers; this note is the checklist that follows from them.
+`notes/decisions/drivers.md`, `sqlite.md` and `network-drivers.md` have the reasons behind the three drivers; this note is the checklist that follows from them.
 
 ## What a driver is
 
@@ -41,7 +41,7 @@ keratine-oracle/
 
 ## First decision: the protocol in Rattle, or a C library
 
-The three drivers took two roads, and `notes/decisions/drivers.md` ("SQLite through C, MySQL in Rattle", "PostgreSQL in Rattle") explains each.
+The three drivers took two roads, and `notes/decisions/drivers.md` ("SQLite through C, MySQL in Rattle") and `notes/decisions/network-drivers.md` ("PostgreSQL in Rattle") explain each.
 
 - **The protocol in Rattle,** as MySQL and PostgreSQL: the code that reads what the server sends is inside what Rattle proves, the binary needs no foreign code, and its verdict assumes nothing.
   This is the default, and a protocol whose client side is small and documented should take it.
@@ -198,7 +198,7 @@ Say in the docs whether a batch that fails part way keeps the rows before the er
 - Options are in snake_case, as the other drivers' are, and keep the names they already have where they mean the same: `statement_cache`, `fetch_size`, and TLS options in the database's own words where it has them (`sslmode` for PostgreSQL); an unknown option, one with no `=` (`DbUrl::valueless_option`) and a bad value are `Usage` errors that name the option, and an unknown one's never its value, which may be a secret.
   No message quotes another part of the URL, and the first wrong option in the URL's order is the one named, since an unescaped password or token is cut into pieces that look like a port or an option ("One URL picks the database" in `notes/decisions/drivers.md`, #160); copy the test `no_part_of_a_secret_is_in_an_error_or_in_debug`.
 - An option that only TLS uses, such as a CA's file, is an error where TLS is off, in a URL and in `open` (#161).
-- TLS is off by default, as MySQL's is, and every mode that uses it checks the server's chain, as `kera-tls` does with rustls-webpki, and, unless it is turned off, the host name; there is no mode that encrypts without checking (see "MySQL details" in `notes/decisions/drivers.md`).
+- TLS is off by default, as MySQL's is, and every mode that uses it checks the server's chain, as `kera-tls` does with rustls-webpki, and, unless it is turned off, the host name; there is no mode that encrypts without checking (see "MySQL details" in `notes/decisions/network-drivers.md`).
   `kera-tls` speaks TLS 1.3 only, which Oracle's TCPS supports from 23ai; Oracle's own network encryption (not TLS) would be a new piece of work.
 - The `Debug` of the options leaves out the password.
 - A password goes in clear only over TLS; a login that proves the password without sending it, as SCRAM does, is preferred, and one that is broken, as md5 is in PostgreSQL, is refused.
@@ -244,5 +244,5 @@ Move it to `.rt` once the driver works, and read Rattle's own skill before writi
 
 - `README.md`: the module table, "Using Keratine in your project", "A database", and the Status table, with what was proved and which live runs passed.
 - `AGENTS.md`: the line under "Design Principles" that names the drivers, and the `live_check` command under "Building".
-- `notes/decisions/drivers.md`: the road taken in "First decision", and anything that differs from the three drivers.
+- `notes/decisions/drivers.md`: the road taken in "First decision", and in `notes/decisions/network-drivers.md` anything that differs from the three drivers.
 - `example-todo/src/repository.rs`: the table's definition for the new database, and `example-todo/BUILD.bazel` and `src/main.rs`: the driver in `Drivers`.

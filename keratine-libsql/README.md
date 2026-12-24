@@ -1,7 +1,7 @@
 # keratine-libsql
 
 A `keratine_db` driver for libSQL servers, Turso's and `sqld`, that speaks Hrana over HTTP (`POST /v3/pipeline`, in JSON) through `keratine-client`, written in Rattle with no C.
-`src/lib.rs` says what it supports, and "libSQL over HTTP" in `notes/decisions/drivers.md` says why.
+`src/lib.rs` says what it supports, and "libSQL over HTTP" in `notes/decisions/network-drivers.md` says why.
 It came from til, which wrote it as `til_libsql` to move from Go to Keratine and has served its production database with it since 20 December 2026.
 
 It needs a server that speaks Hrana 3, as `sqld` 0.24.33 does; one that has no `/v3/pipeline` answers 404, and the first statement fails with a `Connection` error that says so.

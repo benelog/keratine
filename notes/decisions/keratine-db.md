@@ -158,7 +158,7 @@ In each deadlock one transaction passed and the other got the kind, and the one 
   A parameter could be an `i64`, `i32` or `u32`, and a column read as `i64` or `i32`, so a count couldn't be read as a `usize`, and a `u32` that went in couldn't come out.
   `i8`, `i16`, `i32`, `u8`, `u16` and `u32` go in as they are, and a column reads as any of those, or as `u64` or `usize`, if its value fits; a value that doesn't is a `Conversion` error that names the value and the type.
   A `u64` or `usize` has no `From`: one above `i64::MAX` has no `Int` to become, and a conversion that could fail is the caller's to write, with `i64::try_from`.
-  `f32` is left out both ways, since a `DOUBLE` doesn't fit it; DECIMAL and dates stay text ("MySQL details" in `drivers.md`).
+  `f32` is left out both ways, since a `DOUBLE` doesn't fit it; DECIMAL and dates stay text ("MySQL details" in `network-drivers.md`).
 - **`get_at` names its column in a conversion error,** as `get` did.
 
 ### The pool checked a connection at every use
@@ -186,7 +186,7 @@ A connection that dies inside the interval fails its statement with a `Connectio
 ## The pool's size, and its handoff (#66)
 
 `PoolConfig::max_connections` was 10 by default, which is HikariCP's default, while since #59 the server's default is four workers for each processor, 32 on 8 cores.
-#59 found 64 workers answering `/api/todos` up to a fifth fewer than 32 with that pool, and as many with a pool of 64 ("Shards of workers, and how many (#59)" in `server.md`).
+#59 found 64 workers answering `/api/todos` up to a fifth fewer than 32 with that pool, and as many with a pool of 64 ("Shards of workers, and how many (#59)" in `workers.md`).
 The question was whether the size was the cost, or the way a returned connection reaches a caller who waits.
 
 ### What the pool's time goes to
@@ -217,7 +217,7 @@ What the waiting costs is the waiting itself, which the size removes.
 ### Four connections for each processor, from 10 to 64
 
 `PoolConfig::default()` now opens up to four connections for each processor that the process may run on, at least 10 and at most 64; 32 if Linux doesn't say.
-Since #67 the processors are counted by `kera_cgroup::available_parallelism`, as the server's are, so a container's CPU quota counts, rounded up: 10 connections under `docker run --cpus 1`, where the affinity mask would have given 64 on a large machine ("Processors and memory from the control group (#67)" in `decisions/server.md`).
+Since #67 the processors are counted by `kera_cgroup::available_parallelism`, as the server's are, so a container's CPU quota counts, rounded up: 10 connections under `docker run --cpus 1`, where the affinity mask would have given 64 on a large machine ("Processors and memory from the control group (#67)" in `decisions/workers.md`).
 With a pool of 32 and 32 workers on MySQL the rate was 36,200 a second against 28,900 with 10, and the p99 3.1 ms against 4.7 ms; with 16 it was 31,600.
 What was weighed:
 
@@ -299,7 +299,7 @@ The observer is shown that `ROLLBACK`, since it is a sign of a script that ends 
 
 - **A clean connection pays no round trip.**
   A driver answers from what the database last said: PostgreSQL's ReadyForQuery carries the status after every round, MySQL's OK and EOF carry `SERVER_STATUS_IN_TRANS`, and SQLite is asked in the process, by `sqlite3_get_autocommit`.
-  "MySQL details" in `drivers.md` has the one case where MySQL has to be asked, after an error that may have changed it.
+  "MySQL details" in `network-drivers.md` has the one case where MySQL has to be asked, after an error that may have changed it.
 - **`sqlite3_txn_state` wasn't enough,** though the turn to write goes by it: it says that nothing is open after a deferred `BEGIN` that has read and written nothing yet.
 - **libSQL needs nothing.**
   Outside `transaction` each exchange closes its stream, and the server rolls back what a script left open with it, so its driver says that none is open outside `transaction`.
@@ -335,7 +335,7 @@ Before each statement inside `transaction`, and before its `COMMIT`, `PooledConn
   That worked before, as statements that commit one by one, which is not what `transaction` promises; such a script goes to `execute_batch`, outside one.
 - **Checking after each statement instead,** and adding to its error, was rejected: on MySQL it would ask after errors that the closure is about to return anyway, when the answer changes nothing.
 - **A `ROLLBACK` still goes to the driver** for a transaction that has ended, since SQLite's turns `PRAGMA query_only` off; there it runs no SQL, which would be an error, and on MySQL and PostgreSQL it does nothing.
-- **libSQL's driver answers from Hrana 3's `get_autocommit`** (#125), which it sends behind each statement of a transaction, in the same exchange ("libSQL over HTTP" in `drivers.md`); it refuses by itself, too, what follows a transaction that the server ended.
+- **libSQL's driver answers from Hrana 3's `get_autocommit`** (#125), which it sends behind each statement of a transaction, in the same exchange ("libSQL over HTTP" in `network-drivers.md`); it refuses by itself, too, what follows a transaction that the server ended.
 
 ### The check of a resting connection has a limit (#100)
 

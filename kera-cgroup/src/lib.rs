@@ -19,7 +19,7 @@
 //! hierarchy's mount that `/proc/self/mountinfo` lists, or `/sys/fs/cgroup` if that can't be read.
 //! A file that is absent or can't be read means no limit, as it does in Rust's std, so nothing here fails or panics
 //! on what the system shows.
-//! `notes/decisions/server.md` ("Processors and memory from the control group (#67)") in Keratine's repository says
+//! `notes/decisions/workers.md` ("Processors and memory from the control group (#67)") in Keratine's repository says
 //! why it is read this way.
 
 #![targets("x86_64-linux")]

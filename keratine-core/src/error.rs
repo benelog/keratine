@@ -98,7 +98,8 @@ impl fmt::Display for HttpError {
 }
 
 // HttpError itself is not a std::error::Error, so this blanket impl doesn't overlap `From<T> for T`.
-// `type_name` asks for `Any`. `notes/decisions/server.md` ("The server") says which errors that leaves out (#158).
+// `type_name` asks for `Any`. `notes/decisions/responses.md` ("An error's headers, code and cause (#158)") says which
+// errors that leaves out.
 impl<E: std::error::Error + Any> From<E> for HttpError {
     fn from(cause: E) -> HttpError {
         let mut error = HttpError::internal(cause);

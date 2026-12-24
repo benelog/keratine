@@ -1,7 +1,7 @@
 # keratine-postgres
 
 A `keratine_db` driver for PostgreSQL, written in Rattle with no C library.
-`src/lib.rs` says what it supports, and "PostgreSQL in Rattle" and "Large results and batches" in `notes/decisions/drivers.md` say why.
+`src/lib.rs` says what it supports, and "PostgreSQL in Rattle" in `notes/decisions/network-drivers.md` and "Large results and batches" in `notes/decisions/drivers.md` say why.
 
 ## Checking it against a live server
 
