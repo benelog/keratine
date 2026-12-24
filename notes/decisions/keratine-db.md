@@ -351,6 +351,6 @@ A connection that doesn't answer is closed, and its caller goes on to the next r
 - **A second,** where HikariCP's `validationTimeout` is five: the check is one round trip that runs nothing, and a caller may meet several dead connections in a row, each of which costs it the limit.
   A server that takes longer than that to answer a ping loses its resting connections, which costs a login each.
 - **No option for it,** since `validation_interval` and `acquire_timeout` bound it from both sides; one can come when somebody needs it.
-- **The limit is for each read,** as `read_timeout` is, and the answer is one small packet; a server that sent it a byte at a time could take longer.
+- **The limit is for each read and each write,** as `read_timeout` is, and the answer is one small packet; a server that sent it a byte at a time could take longer.
 - **The time of MySQL's connecting** was unbounded at its end for the same reason: `open` set `read_timeout` before it asked for `max_prepared_stmt_count`, and sets it last now.
 - **SQLite and libSQL keep the trait's `is_alive`,** which waits for nothing: SQLite runs in the process, and a libSQL connection holds no socket.

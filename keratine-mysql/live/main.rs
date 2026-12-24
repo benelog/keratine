@@ -329,6 +329,10 @@ fn read_timeouts(db: &Database, hasty: &Database) -> Result<(), DbError> {
     // The transaction that was given up holds row 2 until the server ends it.
     db.query("SELECT n FROM keratine_silent WHERE id = ? FOR UPDATE", params![2])?;
     assert_eq!(counts()?, vec![1, 0]);
+    // A parameter that goes in many parts, each of which has the second, reaches a server that takes it.
+    let large = [Value::Blob(vec![7u8; 8 << 20])];
+    assert_eq!(hasty.query("SELECT LENGTH(?) AS n", &large[..])?[0].get::<i64>("n")?, 8 << 20);
+    println!("a parameter of 8 MiB went out under read_timeout=1");
     println!("given up by read_timeout: the statement on its own was still run, and the transaction rolled back");
     db.execute_batch("DROP TABLE keratine_silent")
 }

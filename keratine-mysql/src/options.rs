@@ -78,8 +78,9 @@ impl MySqlOptions {
     ///   `tls_ca` are an error without a `tls` that uses TLS, since the connection would be in plain text;
     /// - `connect_timeout=SECONDS`, how long to wait for the server each time while connecting and logging in; 10 by
     ///   default, and 0 is read as 1;
-    /// - `read_timeout=SECONDS`, how long a statement may wait for the server each time that it reads; without it, or with
-    ///   0, for ever (see `read_timeout` for what becomes of the statement, and why a web application should set it);
+    /// - `read_timeout=SECONDS`, how long a statement may wait for the server each time that it reads, and each time that
+    ///   the server takes no more of what it writes; without it, or with 0, for ever (see `read_timeout` for what becomes
+    ///   of the statement, and why a web application should set it);
     /// - `statement_cache=N`, how many prepared statements each connection keeps (64 by default, 0 for none);
     /// - `fetch_size=N`, how many rows `query_each` fetches at a time from a server-side cursor; without it, or with 0,
     ///   it streams the whole result, as Connector/J's `useCursorFetch=true&defaultFetchSize=N` and
@@ -175,13 +176,18 @@ impl MySqlOptions {
         self
     }
 
-    /// How long a read may wait for the server; without one, or with zero, for ever, since a query may run long.
+    /// How long a statement may wait for the server each time that it reads or writes; without one, or with zero, for
+    /// ever, since a query may run long.
     ///
     /// A web application should set it, longer than its slowest statement: a server that goes silent otherwise holds the
     /// caller, which is one of the web server's workers, for ever. When it runs out, the caller gets
     /// `ErrorKind::Connection` and the pool closes the connection, but the server may not notice: it may still finish the
     /// statement, and outside a transaction keep what it changed, while an open transaction is rolled back. The limit is
     /// for each read, so a result that keeps coming may take longer.
+    ///
+    /// It bounds a write too, which waits once the server takes no more bytes and the socket's buffers are full, as they
+    /// are in the middle of a large parameter or a batch: each 64 KiB has to go within the limit. The server never gets
+    /// the whole of a statement whose write ran out, so it doesn't run that one.
     pub fn read_timeout(mut self, timeout: Duration) -> MySqlOptions {
         self.read_timeout = if timeout.is_zero() { None } else { Some(timeout) };
         self

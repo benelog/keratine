@@ -1,9 +1,9 @@
-//! The TCP socket under a driver that speaks a database server's protocol: it holds each read to a limit, and says
-//! which limit it was when one runs out.
+//! The TCP socket under a driver that speaks a database server's protocol: it holds each wait for the server to a
+//! limit, to read and to write, and says which limit it was when one runs out.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::DbError;
 
@@ -42,17 +42,23 @@ fn written(length: Duration) -> String {
     if length.subsec_nanos() == 0 { format!("{} s", length.as_secs()) } else { format!("{} ms", length.as_millis().max(1)) }
 }
 
-/// A TCP stream to a database server, whose reads wait no longer than the limit in force.
+/// The most bytes that one write hands to Linux while a limit is in force.
+const PART: usize = 65536;
+
+/// A TCP stream to a database server, whose reads and writes wait no longer than the limit in force.
+///
+/// A write waits when the server, or the network, takes no more bytes and the socket's buffers are full. A longer one
+/// goes in parts of 64 KiB, each held to the limit by itself, so a large statement may take longer than the limit in all.
 ///
 /// Linux reports a socket's timeout as `Resource temporarily unavailable (os error 11)`, which names neither the limit
-/// nor its length. So a read that runs out of time gives an error that says both, of the kind that Linux's has, and
-/// `failure` gives it again: what lies over the socket may put an error of its own in its place, as TLS does.
+/// nor its length. So a wait that runs out of time gives an error that says both, and `failure` gives it again: what
+/// lies over the socket may put an error of its own in its place, as TLS does.
 pub struct Socket {
     stream: TcpStream,
     /// The server as messages call it, such as `PostgreSQL`.
     server: &'static str,
     limit: Option<Limit>,
-    /// What the last read says if it ran out of time.
+    /// What the last read or write says if it ran out of time.
     ran_out: Option<String>,
 }
 
@@ -62,10 +68,12 @@ impl Socket {
         Socket { stream, server, limit: None, ran_out: None }
     }
 
-    /// Holds each read from now on to `limit`, or to none.
+    /// Holds each read and each write from now on to `limit`, or to none.
     pub fn set_limit(&mut self, limit: Option<Limit>) {
         self.limit = limit;
-        let _ = self.stream.set_read_timeout(limit.map(|limit| limit.length()));
+        let length = limit.map(|limit| limit.length());
+        let _ = self.stream.set_read_timeout(length);
+        let _ = self.stream.set_write_timeout(length);
     }
 
     /// The error of kind `Connection` for a read or a write that failed with `error`, here or in what lies over the
@@ -102,7 +110,22 @@ impl Read for Socket {
 impl Write for Socket {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.ran_out = None;
-        self.stream.write(bytes)
+        let limit = match self.limit {
+            Some(limit) => limit,
+            None => return self.stream.write(bytes),
+        };
+        let part = &bytes[..bytes.len().min(PART)];
+        let started = Instant::now();
+        let kind = match self.stream.write(part) {
+            // A write that ran out of time after the buffers had room for some of it is a short one to Linux, and the
+            // next would wait as long again. Linux counts in ticks of up to 10 ms, so it may wake a little early.
+            Ok(count) if count < part.len() && started.elapsed() + Duration::from_millis(20) >= limit.length() => io::ErrorKind::TimedOut,
+            Err(error) if is_timeout(&error) => error.kind(),
+            written => return written,
+        };
+        let message = format!("the {} server took nothing more for {} ({})", self.server, written(limit.length()), limit.name());
+        self.ran_out = Some(message.clone());
+        Err(io::Error::new(kind, message))
     }
 
     fn flush(&mut self) -> io::Result<()> {

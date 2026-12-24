@@ -802,12 +802,12 @@ fn a_connect_timeout_in_the_url_ends_the_wait_for_a_greeting() {
     assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(5), "{:?}", took);
 }
 
-/// A pool of one over `fake::deaf`, over TLS or not, whose statements have half a second for each wait.
-fn pool_that_goes_deaf(over_tls: bool) -> (Database, JoinHandle<usize>) {
+/// A pool of one over `fake::deaf`, over TLS or not, whose statements have `limit` for each wait.
+fn pool_that_goes_deaf(over_tls: bool, limit: Duration) -> (Database, JoinHandle<usize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = fake::deaf(listener, over_tls);
-    let mut options = MySqlOptions::new("127.0.0.1", port, "app", "").statement_cache(0).read_timeout(Duration::from_millis(500));
+    let mut options = MySqlOptions::new("127.0.0.1", port, "app", "").statement_cache(0).read_timeout(limit);
     if over_tls {
         options = with_the_fakes_ca(options);
     }
@@ -823,7 +823,7 @@ fn with_the_fakes_ca(options: MySqlOptions) -> MySqlOptions {
 
 #[test]
 fn a_silent_server_is_named_with_the_limit_over_tls_too() {
-    let (db, server) = pool_that_goes_deaf(true);
+    let (db, server) = pool_that_goes_deaf(true, Duration::from_millis(500));
     let silent = db.execute("DELETE FROM t", params![]).unwrap_err();
     assert_eq!(silent.kind(), ErrorKind::Connection);
     assert_eq!(silent.message(), "the MySQL server sent nothing for 500 ms (read_timeout), and may still finish the statement");
@@ -840,4 +840,54 @@ fn a_silent_server_is_named_with_the_limit_over_tls_too() {
     assert!(silent.message().contains("the MySQL server sent nothing for 200 ms (connect_timeout)"), "{}", silent);
     assert!(!silent.message().contains("os error"), "{}", silent);
     server.join().unwrap();
+}
+
+/// More than both sockets hold: Linux lets one hold 4 MiB to send and 32 MiB that nobody has read, by default at most.
+const TOO_MUCH: usize = 40 << 20;
+
+#[test]
+fn a_server_that_takes_no_more_bytes_is_given_up_within_the_limit() {
+    for over_tls in [false, true] {
+        let (db, server) = pool_that_goes_deaf(over_tls, Duration::from_secs(2));
+        let large = [Value::Blob(vec![7u8; TOO_MUCH])];
+        let started = Instant::now();
+        let stuck = db.execute("INSERT INTO t VALUES (?)", &large[..]).unwrap_err();
+        let took = started.elapsed();
+        assert_eq!(stuck.kind(), ErrorKind::Connection, "{}", stuck);
+        assert_eq!(stuck.message(), "the MySQL server took nothing more for 2 s (read_timeout)");
+        // One wait, however little room the buffers had left.
+        assert!(took >= Duration::from_millis(1900) && took < Duration::from_millis(3800), "{:?}", took);
+        assert_eq!(db.state().idle, 0);
+        db.execute("DELETE FROM t", params![]).unwrap();
+        drop(db);
+        assert_eq!(server.join().unwrap(), 1);
+    }
+}
+
+#[test]
+fn a_login_that_the_server_takes_no_more_of_ends_within_connect_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _server = fake::greet(listener);
+    let options = MySqlOptions::new("127.0.0.1", port, &"x".repeat(TOO_MUCH), "").connect_timeout(Duration::from_secs(1));
+    let started = Instant::now();
+    let stuck = options.open().err().unwrap();
+    assert_eq!(stuck.message(), "the MySQL server took nothing more for 1 s (connect_timeout)");
+    assert!(started.elapsed() < Duration::from_millis(1900), "{:?}", started.elapsed());
+}
+
+#[test]
+fn after_a_write_that_ran_out_a_connection_sends_nothing_more() {
+    // No pool stands before the driver here: a second statement would go into the middle of the first one's parameter.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _server = fake::deaf(listener, false);
+    let mut one = MySqlOptions::new("127.0.0.1", port, "app", "").statement_cache(0).read_timeout(Duration::from_secs(1)).open().unwrap();
+    let stuck = one.execute("INSERT INTO t VALUES (?)", &[Value::Blob(vec![7u8; TOO_MUCH])]).unwrap_err();
+    let started = Instant::now();
+    let refused = one.execute("DELETE FROM t", &[]).unwrap_err();
+    assert_eq!((refused.kind(), refused.message()), (ErrorKind::Connection, stuck.message()));
+    assert!(!one.is_alive(Duration::from_secs(1)));
+    drop(one);
+    assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
 }

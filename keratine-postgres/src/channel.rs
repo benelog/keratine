@@ -32,11 +32,14 @@ pub(crate) struct Channel {
     inbox: Vec<u8>,
     taken: usize,
     scratch: Vec<u8>,
+    /// What a write failed with, which every write after it gets at once: a part of what it had to send may have gone out,
+    /// so nothing that follows would be read as what it is, and a server that takes nothing would be waited for again.
+    failed: Option<DbError>,
 }
 
 impl Channel {
     pub(crate) fn new(stream: TcpStream) -> Channel {
-        Channel { transport: Transport::Plain(Socket::new(stream, "PostgreSQL")), inbox: Vec::new(), taken: 0, scratch: vec![0u8; 16384] }
+        Channel { transport: Transport::Plain(Socket::new(stream, "PostgreSQL")), inbox: Vec::new(), taken: 0, scratch: vec![0u8; 16384], failed: None }
     }
 
     fn read_some(&mut self) -> Result<(), DbError> {
@@ -109,12 +112,22 @@ impl Channel {
     }
 
     pub(crate) fn write_all(&mut self, bytes: &[u8]) -> Result<(), DbError> {
+        if let Some(failed) = &self.failed {
+            return Err(failed.clone());
+        }
         let written = match &mut self.transport {
             Transport::Plain(socket) => socket.write_all(bytes).and_then(|_| socket.flush()),
             Transport::Tls(tls) => tls.write_all(bytes).and_then(|_| tls.flush()),
             Transport::Gone => return Err(broken("the PostgreSQL connection failed during the TLS handshake")),
         };
-        written.map_err(|error| self.transport.lost(&error))
+        match written {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let failed = self.transport.lost(&error);
+                self.failed = Some(failed.clone());
+                Err(failed)
+            }
+        }
     }
 
     /// Runs a TLS handshake on the socket, after the server agreed to SSLRequest.

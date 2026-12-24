@@ -278,7 +278,34 @@ That is the application's to write, by `db.target().system`, as `example-todo` d
   The server may run the statement to its end and, outside a transaction, keep what it changed; an open transaction is rolled back once the server sees the connection gone.
   The live checks hold both servers to that, with an UPDATE that waits for a row that another transaction holds.
   Sending PostgreSQL's CancelRequest or MySQL's `KILL QUERY` over a second connection was left out: it needs a server that answers, which is what is missing, and it would add another connect to the wait.
-- **The limit is for each read,** as in both JDBC drivers, so a result that keeps coming may take longer, and a write to a server that takes nothing is not bounded.
+- **The limit is for each read,** as in both JDBC drivers, so a result that keeps coming may take longer; since #163 it is for each write too, below.
+
+### `read_timeout` bounds a write too (#163)
+
+A statement larger than the socket's buffers, such as one with a BLOB or a batch of `execute_many`, waits in the write once the server or the network takes no more bytes, and nothing bounded that wait: the kernel gives a dead peer up after many minutes, and one that keeps answering with a closed window never.
+The limit in force now holds for both directions, `connect_timeout` while a connection logs in, the pool's for its check, and `read_timeout` for a statement.
+
+- **The JDBC drivers had no answer to take over.**
+  Connector/J 26.10.0 and PgJDBC 42.7.15 give `socketTimeout` to Java's `Socket.setSoTimeout` and to nothing else (`NativeSocketConnection.connect` and `NativeProtocol.setSocketTimeout`, and `PGStream.setNetworkTimeout`), which bounds a `read()` alone; Connector/J describes it as a timeout "on network socket operations" and PgJDBC as one "for socket read operations", and in both a write to a server that takes nothing waits for the kernel.
+- **One limit and not a `write_timeout` of its own.**
+  Whoever sets `read_timeout` wants a database that is gone to give its caller back, and doesn't know in which direction it will be waiting; a second option is a second one to forget, and forgetting it is what holds the workers.
+  Nor would the two have different values: a write may wait for the server's work as a read does, since PostgreSQL reads on in a batch's pipeline only as it runs the statements before, so whoever leaves `read_timeout` unset for a long statement would have to leave the other unset too.
+  The price is a name that says half of it, which the message makes up for: `the PostgreSQL server took nothing more for 30 s (read_timeout)`.
+- **Renaming it `socket_timeout` was rejected:** `read_timeout` is in the URLs of #150 already, and an unknown option is an error.
+- **`keratine-client` keeps its own `write_timeout`,** whose default of 30 seconds suits a request to any host; a statement has no such default, as #150 says.
+- **A write goes in parts of 64 KiB while a limit is in force, each with the whole limit,** so a large statement over a slow network may take longer than the limit in all, and fails only if 64 KiB don't go within it.
+  Without parts, a short write couldn't be told from one that had been making progress until just before.
+- **A short write after the limit's length is the timeout.**
+  Linux gives a write that ran out of time after a part had gone into the buffers as a short one and no error, and the next waits as long again: taken as progress, it made the tests' login and their statement wait three times the limit.
+- **After a failed write the driver writes nothing more,** and each later statement gets the first one's error at once.
+  With that check taken out, a second statement went out into the middle of the first one's parameter, as the kernel had found room for it by then, and was waited for as a silent server's; what the driver sends as it closes, COM_STMT_CLOSE and COM_QUIT or Terminate, would do the same.
+  The pool refuses such a statement too (#107), so this is for the close, and for a connection without a pool.
+  Over TLS a record that is half written can't be taken up again either, and `kera-tls` fails its stream by itself.
+- **A statement whose write ran out is not run,** since the server never gets the whole of it, so the message doesn't say that it may still finish.
+  What went before it on the connection may have run: on MySQL, the rows of an `execute_many` outside a transaction that had their answers.
+- **Without `read_timeout` nothing changed:** a write waits for as long as the kernel does.
+
+The tests send a parameter of 40 MiB, past the 4 MiB and 32 MiB that Linux lets the two sockets hold, to a server that reads nothing, in plain TCP and over TLS, and a login of that size.
 
 ### The message says which limit ran out (#162)
 

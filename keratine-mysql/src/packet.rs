@@ -48,12 +48,15 @@ pub(crate) struct Channel {
     inbox: Inbox,
     /// Where reads land before they join `inbox`.
     scratch: Vec<u8>,
+    /// What a write failed with, which every write after it gets at once: a part of what it had to send may have gone out,
+    /// so nothing that follows would be read as what it is, and a server that takes nothing would be waited for again.
+    failed: Option<DbError>,
     sequence: u8,
 }
 
 impl Channel {
     pub(crate) fn new(stream: TcpStream) -> Result<Channel, DbError> {
-        Ok(Channel { transport: Transport::Plain(Socket::new(stream, "MySQL")), inbox: Inbox::new(), scratch: vec![0u8; 16384], sequence: 0 })
+        Ok(Channel { transport: Transport::Plain(Socket::new(stream, "MySQL")), inbox: Inbox::new(), scratch: vec![0u8; 16384], failed: None, sequence: 0 })
     }
 
     /// Starts a new command, whose first packet has sequence 0.
@@ -78,12 +81,22 @@ impl Channel {
     }
 
     fn write_all(&mut self, bytes: &[u8]) -> Result<(), DbError> {
+        if let Some(failed) = &self.failed {
+            return Err(failed.clone());
+        }
         let written = match &mut self.transport {
             Transport::Plain(socket) => socket.write_all(bytes).and_then(|_| socket.flush()),
             Transport::Tls(tls) => tls.write_all(bytes).and_then(|_| tls.flush()),
             Transport::Gone => return Err(broken("the MySQL connection failed during the TLS handshake")),
         };
-        written.map_err(|error| self.transport.lost(&error))
+        match written {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let failed = self.transport.lost(&error);
+                self.failed = Some(failed.clone());
+                Err(failed)
+            }
+        }
     }
 
     pub(crate) fn read_packet(&mut self) -> Result<Vec<u8>, DbError> {

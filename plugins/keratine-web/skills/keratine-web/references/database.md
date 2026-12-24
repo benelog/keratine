@@ -76,7 +76,7 @@ Reads don't wait, outside a transaction or in a read-only one, so a transaction 
 | `tls_verify_host=false` | Check the chain but not the host name. Needs `tls`. MySQL's self-generated certificates name no host |
 | `allow_public_key_retrieval=true` | Without TLS, ask the server for its RSA key to send the password under. It trusts whoever answers, so it is for a local container |
 | `connect_timeout=SECONDS` | How long to wait for the server each time while connecting and logging in; 10 by default, and 0 is read as 1 |
-| `read_timeout=SECONDS` | How long a statement waits for the server each time it reads; for ever by default and with 0. A web application should set it, as [below](#a-server-that-goes-silent) |
+| `read_timeout=SECONDS` | How long a statement waits for the server each time it reads or writes; for ever by default and with 0. A web application should set it, as [below](#a-server-that-goes-silent) |
 | `statement_cache=N` | Prepared statements kept on each connection; 64 by default |
 | `fetch_size=N` | `query_each` reads from a server-side cursor, N rows at a time; without it, it streams |
 | `rewrite_batched_statements=true` | `execute_many` sends an INSERT's rows as statements of many rows |
@@ -93,7 +93,7 @@ Without TLS the driver needs the server's RSA key, from `MySqlOptions::server_pu
 | `sslrootcert=PATH` | A PEM file of the certificates to trust; the system's bundle by default. Needs an `sslmode` that uses TLS |
 | `application_name=NAME` | What `pg_stat_activity` shows; `keratine` by default |
 | `connect_timeout=SECONDS` | How long to wait for the server each time while connecting and logging in; 10 by default, and 0 is read as 1 |
-| `read_timeout=SECONDS` | How long a statement waits for the server each time it reads; for ever by default and with 0. A web application should set it, as [below](#a-server-that-goes-silent) |
+| `read_timeout=SECONDS` | How long a statement waits for the server each time it reads or writes; for ever by default and with 0. A web application should set it, as [below](#a-server-that-goes-silent) |
 | `statement_cache=N` | Parsed statements kept on each connection; 64 by default |
 | `fetch_size=N` | `query_each` asks for N rows at a time |
 | `rewrite_batched_inserts=true` | `execute_many` sends an INSERT's rows as statements of up to 128 rows |
@@ -134,6 +134,10 @@ When it runs out:
   Outside a transaction what it changed then stays, so a write that timed out may have happened: look before running it again, or write it so that a second run does no harm.
 - A transaction that was open is rolled back, once the server sees that the connection is gone, and it holds its locks until then; only when the lost statement was the `COMMIT` itself may it have been committed.
 - The limit is for each read, so a large result that keeps coming may take longer than it.
+
+`read_timeout` bounds a write too, which waits once the server takes no more bytes, as in the middle of a BLOB or a batch: each 64 KiB has to go within the limit, so a large statement on a slow network may take longer in all.
+There is no `write_timeout` to set beside it.
+The error is of kind `Connection` as well, such as `the PostgreSQL server took nothing more for 30 s (read_timeout)`, and the server doesn't run that statement, since it never got the whole of it; earlier rows of an `execute_many` on MySQL, outside a transaction, stay.
 
 `MySqlOptions::read_timeout(Duration)` and `PostgresOptions::read_timeout(Duration)` set the same without a URL.
 libSQL's driver waits 20 seconds for an answer and has no option for it, and SQLite runs in the process.

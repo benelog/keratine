@@ -33,7 +33,7 @@ pub struct PostgresConnection {
     fetch: Fetch,
     /// Whether `execute_many` sends an INSERT's rows as statements of many rows.
     rewrites_inserts: bool,
-    /// `read_timeout`, which each read of a statement's reply is held to, and which a check of the connection sets aside.
+    /// `read_timeout`, which holds each wait of a statement for the server, and which a check of the connection sets aside.
     limit: Option<Limit>,
 }
 
@@ -919,13 +919,10 @@ impl Connection for PostgresConnection {
     }
 
     /// Sync alone is answered by ReadyForQuery, a round trip that runs nothing.
-    /// The answer is waited for as long as `limit` for each read.
+    /// Each wait of it, to write and to read, is held to `limit`.
     fn is_alive(&mut self, limit: Duration) -> bool {
-        if send(&mut self.channel, |out| out.sync()).is_err() {
-            return false;
-        }
         self.channel.set_limit(Some(Limit::LivenessCheck(limit)));
-        let answered = self.read_round(&mut Sink::Discard);
+        let answered = send(&mut self.channel, |out| out.sync()).and_then(|_| self.read_round(&mut Sink::Discard));
         self.channel.set_limit(self.limit);
         matches!(answered, Ok(outcome) if outcome.error.is_none())
     }

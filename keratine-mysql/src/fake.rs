@@ -377,3 +377,13 @@ pub(crate) fn silent_before_tls(listener: TcpListener) -> JoinHandle<()> {
         let _ = std::io::copy(&mut peer.stream, &mut std::io::sink());
     })
 }
+
+/// Greets one client, and reads nothing of its login; the connection stays open as long as the handle does.
+pub(crate) fn greet(listener: TcpListener) -> JoinHandle<TcpStream> {
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut peer = Peer { stream, inbox: Inbox::new(), sequence: 0 };
+        peer.send(&greeting("mysql_native_password", 0));
+        peer.stream
+    })
+}

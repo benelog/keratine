@@ -30,7 +30,7 @@ pub struct MySqlConnection {
     rewrites_batches: bool,
     /// The server's max_allowed_packet, read the first time a batch is rewritten.
     max_packet: Option<usize>,
-    /// `read_timeout`, which each read of a statement's reply is held to, and which a check of the connection sets aside.
+    /// `read_timeout`, which holds each wait of a statement for the server, and which a check of the connection sets aside.
     limit: Option<Limit>,
 }
 
@@ -1018,7 +1018,7 @@ impl Connection for MySqlConnection {
         outcome.map(|_| ())
     }
 
-    /// COM_PING, whose answer is waited for as long as `limit` for each read.
+    /// COM_PING, each wait of which, to write and to read, is held to `limit`.
     fn is_alive(&mut self, limit: Duration) -> bool {
         self.channel.set_limit(Some(Limit::LivenessCheck(limit)));
         let is_alive = self.ping().is_ok();
