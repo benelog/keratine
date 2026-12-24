@@ -396,6 +396,32 @@ fn no_part_of_a_secret_is_in_an_error_or_in_debug() {
 }
 
 #[test]
+fn a_tls_option_with_no_tls_is_refused() {
+    for (query, key) in [
+        ("sslrootcert=/ca.pem", "sslrootcert"),
+        ("sslrootcert=/ca.pem&sslmode=disable", "sslrootcert"),
+        ("sslmode=disable&sslrootcert=/ca.pem", "sslrootcert"),
+        ("sslmode=require&sslrootcert=/ca.pem&sslmode=disable", "sslrootcert"),
+    ] {
+        let refused = Drivers::new().with(PostgresDriver).open(&format!("postgres://app@db.local/todo?{}", query), PoolConfig::default()).err().unwrap();
+        assert_eq!(refused.kind(), ErrorKind::Usage, "{}", query);
+        assert!(refused.message().starts_with(&format!("{} in a ", key)) && refused.message().contains("needs"), "{}", refused);
+    }
+    for mode in ["prefer", "require", "verify-ca", "verify-full"] {
+        for query in [format!("sslmode={}&sslrootcert=/ca.pem", mode), format!("sslrootcert=/ca.pem&sslmode={}", mode)] {
+            let options = PostgresOptions::from_url(&format!("postgres://app@db.local/todo?{}", query)).unwrap();
+            assert_eq!(options.ssl_root_cert.as_deref(), Some("/ca.pem"), "{}", query);
+        }
+    }
+    assert!(PostgresOptions::from_url("postgres://app@db.local/todo?sslmode=disable").is_ok());
+    // From code it is refused as it opens, before it connects: nothing listens at port 1.
+    let built = PostgresOptions::new("127.0.0.1", 1, "app", "").ssl_root_cert("/ca.pem");
+    let refused = built.open().err().unwrap();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{}", refused);
+    assert_eq!(built.ssl_mode(SslMode::Require).open().err().unwrap().kind(), ErrorKind::Connection);
+}
+
+#[test]
 fn fields_never_read_past_the_body() {
     let mut fields = Fields::new(&[0, 1, b'a', 0, b'b']);
     assert_eq!(fields.i16().unwrap(), 1);

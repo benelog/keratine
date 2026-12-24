@@ -292,6 +292,7 @@ The rest of the code is the same for every database:
 - SQLite's writers take turns in Rattle: a pool's connections wait for one writer to commit and are woken when it does, rather than sleeping in SQLite's busy handler, and a transaction that isn't read-only takes the turn at `BEGIN IMMEDIATE`, so it never fails for another writer; reads don't wait.
 - `read_timeout=SECONDS` in a MySQL or PostgreSQL URL bounds how long a statement waits for the server; it is unset by default, and a web application should set it, or a server that goes silent holds its workers for ever.
 - An option that the driver doesn't have is refused by its name, so a misspelt `sslmode` or `tls` never connects in plain text, and no error quotes a part of a URL that may be a password or a token.
+- A CA's file with TLS off is refused too, as `sslrootcert` with no `sslmode`, where the connection would be in plain text.
 - Values come back alike: integers as `Int`, a boolean as 1 or 0, which `row.get::<bool>` reads, and NUMERIC and dates as text.
 - `db.target().system` says which database it is (`sqlite`, `mysql` or `postgresql`), for the SQL that does differ, such as a table's definition; a libSQL server says `sqlite`, since its SQL is SQLite's.
 

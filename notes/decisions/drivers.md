@@ -248,6 +248,17 @@ A password or a token that isn't escaped is cut where it has a character that me
 
 Tests in `keratine-db` and in each of the three drivers put over a hundred secrets with such characters into a URL, unescaped, and look for each of their pieces in the errors and in `Debug`.
 
+**A TLS option that would have no effect is refused (#161).**
+`?sslrootcert=/etc/ca.pem` with no `sslmode` was a plain connection, since `disable` is the default, though whoever writes a CA's file expects its server to be checked; libpq's default is `prefer`, so there the same URL at least tries TLS.
+`sslrootcert` now needs an `sslmode` other than `disable`, MySQL's `tls_ca` and `tls_verify_host` a `tls` other than `off`, and libSQL's `tls_ca` a scheme that uses TLS, whatever the order of the options.
+
+- **Turning TLS on because a CA is given was rejected:** it would have to guess between `prefer`, `require` and `verify-full`, and a URL that says `sslmode=disable` beside a CA contradicts itself.
+- **`prefer` and `preferred` are enough,** since they check the server with the file if it offers TLS; that such a connection may be plain is what those modes say.
+- **The builders are held to it as they open.**
+  `PostgresOptions::ssl_root_cert` and `MySqlOptions::tls_ca_file` may be called before the mode is set, so `open` checks, before it connects, and a pool reports it at its first statement.
+  A program that takes the mode from its configuration gives no CA when that is off.
+  `tls_verify_host(false)` without TLS is let pass from code: it asks for less and not for more, so nothing that was asked for is missing; in a URL it is refused with the rest, since it says that TLS was meant.
+
 What still differs is SQL that the databases spell differently, such as a table's definition (`AUTOINCREMENT`, `AUTO_INCREMENT`, `GENERATED ALWAYS AS IDENTITY`).
 That is the application's to write, by `db.target().system`, as `example-todo` does for its one table; a dialect layer that rewrote DDL was rejected as a query builder in disguise.
 

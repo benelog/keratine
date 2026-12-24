@@ -255,6 +255,24 @@ fn no_part_of_a_secret_is_in_an_error_or_in_debug() {
     }
 }
 
+#[test]
+fn a_tls_option_with_no_tls_is_refused() {
+    for (query, key) in [
+        ("http://127.0.0.1:8099?tls_ca=/ca.pem", "tls_ca"),
+        ("ws://127.0.0.1:8099?tls_ca=/ca.pem&authToken=abc", "tls_ca"),
+        ("http://db.local?tls_ca=", "tls_ca"),
+    ] {
+        let refused = Drivers::new().with(LibsqlDriver).open(&format!("{}", query), PoolConfig::default()).err().unwrap();
+        assert_eq!(refused.kind(), ErrorKind::Usage, "{}", query);
+        assert!(refused.message().starts_with(&format!("{} in a ", key)) && refused.message().contains("needs"), "{}", refused);
+    }
+    // Over TLS the file is read.
+    for url in ["https://db.local?tls_ca=/nowhere/ca.pem", "libsql://db.local?tls_ca=/nowhere/ca.pem", "wss://db.local?tls_ca=/nowhere/ca.pem"] {
+        let missing = LibsqlOptions::from_url(url).unwrap_err();
+        assert!(missing.message().contains("certificates to trust"), "{}", missing);
+    }
+}
+
 // ---- A Hrana server for the tests, which answers each request with the next of its replies
 
 /// Takes one connection for each of `replies`, reads its request, answers with that reply as JSON and closes; the

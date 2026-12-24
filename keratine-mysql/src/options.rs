@@ -74,7 +74,8 @@ impl MySqlOptions {
     /// - `allow_public_key_retrieval=true`;
     /// - `tls=off`, `tls=preferred` or `tls=required`;
     /// - `tls_ca=PATH`, a PEM file of the certificates to trust, percent-encoded; the system's bundle by default;
-    /// - `tls_verify_host=false`, to check the server's chain but not that its certificate names the host;
+    /// - `tls_verify_host=false`, to check the server's chain but not that its certificate names the host; this and
+    ///   `tls_ca` are an error without a `tls` that uses TLS, since the connection would be in plain text;
     /// - `connect_timeout=SECONDS`, how long to wait for the server each time while connecting and logging in; 10 by
     ///   default, and 0 is read as 1;
     /// - `read_timeout=SECONDS`, how long a statement may wait for the server each time that it reads; without it, or with
@@ -113,6 +114,7 @@ impl MySqlOptions {
         }
         let mut options = MySqlOptions::new(host, port, &user, &password);
         options.database = database.filter(|name| !name.is_empty());
+        let mut needs_tls = None;
         for pair in query.split('&') {
             if pair.is_empty() {
                 continue;
@@ -133,8 +135,14 @@ impl MySqlOptions {
                 }
                 "connect_timeout" => options.connect_timeout = Duration::from_secs(seconds(key, value)?.max(1)),
                 "read_timeout" => options = options.read_timeout(Duration::from_secs(seconds(key, value)?)),
-                "tls_ca" => options.tls_ca = Some(decode(value)?),
-                "tls_verify_host" => options.tls_verify_host = flag(key, value)?,
+                "tls_ca" => {
+                    options.tls_ca = Some(decode(value)?);
+                    needs_tls = Some(key);
+                }
+                "tls_verify_host" => {
+                    options.tls_verify_host = flag(key, value)?;
+                    needs_tls = Some(key);
+                }
                 "fetch_size" => {
                     options.fetch_size = Some(value.parse().map_err(|_| DbError::usage("fetch_size in a MySQL URL is a count"))?)
                 }
@@ -148,7 +156,13 @@ impl MySqlOptions {
                 _ => return Err(DbError::usage(&format!("a MySQL URL has no option {}; MySqlOptions::from_url lists those it has", key))),
             }
         }
-        Ok(options)
+        // After them all, since `tls` may come behind the others (#161).
+        match needs_tls {
+            Some(key) if options.tls == TlsMode::Off => {
+                Err(DbError::usage(&format!("{} in a MySQL URL needs TLS, as tls=required", key)))
+            }
+            _ => Ok(options),
+        }
     }
 
     pub fn database(mut self, name: &str) -> MySqlOptions {
@@ -193,7 +207,8 @@ impl MySqlOptions {
     }
 
     /// A PEM file of the certificates that the server's chain has to lead to, such as the `ca.pem` that MySQL makes
-    /// for itself. Without one, the system's bundle (`kera_tls::SYSTEM_BUNDLE`) is used.
+    /// for itself. Without one, the system's bundle (`kera_tls::SYSTEM_BUNDLE`) is used. With one and
+    /// `TlsMode::Off`, the default, `open` is an error of kind `Usage`.
     pub fn tls_ca_file(mut self, path: &str) -> MySqlOptions {
         self.tls_ca = Some(String::from(path));
         self
@@ -229,6 +244,9 @@ impl MySqlOptions {
     }
 
     pub fn open(&self) -> Result<MySqlConnection, DbError> {
+        if self.tls_ca.is_some() && self.tls == TlsMode::Off {
+            return Err(DbError::usage("tls_ca_file needs TLS, as tls(TlsMode::Required)"));
+        }
         MySqlConnection::open(self)
     }
 

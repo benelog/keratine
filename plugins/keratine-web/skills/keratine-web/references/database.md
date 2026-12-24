@@ -55,6 +55,8 @@ An `&` in a token or in any option's value is `%26`.
 Options follow `?`, joined by `&`, as `name=value`.
 An option that the driver doesn't have, or one with no `=`, is refused with a `Usage` error that names it and not its value, so a misspelt `sslmode` never connects in plain text.
 A URL copied from a provider or another client therefore drops what isn't in the driver's table below: `channel_binding=require` from a PostgreSQL URL, and `ssl-mode=REQUIRED` or `sslmode=...` from a MySQL one, where TLS is `tls=required`.
+An option for TLS is refused where TLS is off, so a CA's file alone never gives a plain connection: `sslrootcert` needs an `sslmode` other than `disable`, MySQL's `tls_ca` and `tls_verify_host` need `tls=required` or `preferred`, and libSQL's `tls_ca` needs `https://` or `libsql://`.
+`PostgresOptions::ssl_root_cert` and `MySqlOptions::tls_ca_file` are held to the same when a connection opens, which a pool does at its first statement.
 
 **SQLite.**
 A file is created if it is missing, in WAL mode with foreign keys enforced.
@@ -70,8 +72,8 @@ Reads don't wait, outside a transaction or in a read-only one, so a transaction 
 | Option | Meaning |
 |---|---|
 | `tls=off`, `preferred`, `required` | Whether to use TLS 1.3; `off` by default |
-| `tls_ca=PATH` | A PEM file of the certificates to trust; the system's bundle by default |
-| `tls_verify_host=false` | Check the chain but not the host name. MySQL's self-generated certificates name no host |
+| `tls_ca=PATH` | A PEM file of the certificates to trust; the system's bundle by default. Needs `tls` |
+| `tls_verify_host=false` | Check the chain but not the host name. Needs `tls`. MySQL's self-generated certificates name no host |
 | `allow_public_key_retrieval=true` | Without TLS, ask the server for its RSA key to send the password under. It trusts whoever answers, so it is for a local container |
 | `connect_timeout=SECONDS` | How long to wait for the server each time while connecting and logging in; 10 by default, and 0 is read as 1 |
 | `read_timeout=SECONDS` | How long a statement waits for the server each time it reads; for ever by default and with 0. A web application should set it, as [below](#a-server-that-goes-silent) |
@@ -88,7 +90,7 @@ Without TLS the driver needs the server's RSA key, from `MySqlOptions::server_pu
 | Option | Meaning |
 |---|---|
 | `sslmode=disable`, `prefer`, `require`, `verify-ca`, `verify-full` | Whether to use TLS 1.3; `disable` by default. Every mode that uses TLS checks the chain, and all but `verify-ca` check the host name too |
-| `sslrootcert=PATH` | A PEM file of the certificates to trust; the system's bundle by default |
+| `sslrootcert=PATH` | A PEM file of the certificates to trust; the system's bundle by default. Needs an `sslmode` that uses TLS |
 | `application_name=NAME` | What `pg_stat_activity` shows; `keratine` by default |
 | `connect_timeout=SECONDS` | How long to wait for the server each time while connecting and logging in; 10 by default, and 0 is read as 1 |
 | `read_timeout=SECONDS` | How long a statement waits for the server each time it reads; for ever by default and with 0. A web application should set it, as [below](#a-server-that-goes-silent) |
@@ -106,7 +108,7 @@ The driver speaks Hrana over HTTP through `keratine_client`, with no C, and its 
 | Option | Meaning |
 |---|---|
 | `authToken=TOKEN` | The token, sent as `Authorization: Bearer`; `LibsqlOptions::auth_token(&token)` sets it without a URL. It goes only over TLS, or over `http://` to this machine |
-| `tls_ca=PATH` | A PEM file of the certificates to trust; the system's bundle by default |
+| `tls_ca=PATH` | A PEM file of the certificates to trust; the system's bundle by default. Needs `https://` or `libsql://` |
 
 What differs from SQLite's driver:
 

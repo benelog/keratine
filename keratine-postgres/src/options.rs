@@ -88,7 +88,8 @@ impl PostgresOptions {
     /// options may follow a `?`, joined by `&`:
     ///
     /// - `sslmode=disable`, `prefer`, `require`, `verify-ca` or `verify-full`;
-    /// - `sslrootcert=PATH`, a PEM file of the certificates to trust; the system's bundle by default;
+    /// - `sslrootcert=PATH`, a PEM file of the certificates to trust; the system's bundle by default; an error without an
+    ///   `sslmode` that uses TLS, since the connection would be in plain text;
     /// - `application_name=NAME`, what the server shows in `pg_stat_activity`; `keratine` by default;
     /// - `connect_timeout=SECONDS`, how long to wait for the server each time while connecting and logging in; 10 by
     ///   default, and 0 is read as 1;
@@ -146,6 +147,10 @@ impl PostgresOptions {
                 _ => return Err(DbError::usage(&format!("a PostgreSQL URL has no option {}; PostgresOptions::from_url lists those it has", key))),
             }
         }
+        // After them all, since the mode may come behind the file (#161).
+        if options.ssl_root_cert.is_some() && options.ssl_mode == SslMode::Disable {
+            return Err(DbError::usage("sslrootcert in a PostgreSQL URL needs an sslmode that uses TLS, such as sslmode=verify-full"));
+        }
         Ok(options)
     }
 
@@ -184,6 +189,7 @@ impl PostgresOptions {
     }
 
     /// A PEM file of the certificates that the server's chain has to lead to. Without one, the system's bundle is used.
+    /// With one and no `ssl_mode` that uses TLS, `open` is an error of kind `Usage`.
     pub fn ssl_root_cert(mut self, path: &str) -> PostgresOptions {
         self.ssl_root_cert = Some(String::from(path));
         self
@@ -212,6 +218,9 @@ impl PostgresOptions {
     }
 
     pub fn open(&self) -> Result<PostgresConnection, DbError> {
+        if self.ssl_root_cert.is_some() && self.ssl_mode == SslMode::Disable {
+            return Err(DbError::usage("ssl_root_cert needs an ssl_mode that uses TLS, such as SslMode::VerifyFull"));
+        }
         PostgresConnection::open(self)
     }
 

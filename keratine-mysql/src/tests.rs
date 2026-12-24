@@ -327,6 +327,35 @@ fn no_part_of_a_secret_is_in_an_error_or_in_debug() {
     }
 }
 
+#[test]
+fn a_tls_option_with_no_tls_is_refused() {
+    for (query, key) in [
+        ("tls_ca=/ca.pem", "tls_ca"),
+        ("tls_ca=/ca.pem&tls=off", "tls_ca"),
+        ("tls=off&tls_ca=/ca.pem", "tls_ca"),
+        ("tls=required&tls_ca=/ca.pem&tls=off", "tls_ca"),
+        ("tls_verify_host=true", "tls_verify_host"),
+        ("tls_verify_host=false&tls=off", "tls_verify_host"),
+        ("tls=off&tls_verify_host=true", "tls_verify_host"),
+    ] {
+        let refused = Drivers::new().with(MySqlDriver).open(&format!("mysql://app@db.local/todo?{}", query), PoolConfig::default()).err().unwrap();
+        assert_eq!(refused.kind(), ErrorKind::Usage, "{}", query);
+        assert!(refused.message().starts_with(&format!("{} in a ", key)) && refused.message().contains("needs"), "{}", refused);
+    }
+    for mode in ["preferred", "required"] {
+        for query in [format!("tls={}&tls_ca=/ca.pem&tls_verify_host=false", mode), format!("tls_verify_host=false&tls_ca=/ca.pem&tls={}", mode)] {
+            let options = MySqlOptions::from_url(&format!("mysql://app@db.local/todo?{}", query)).unwrap();
+            assert_eq!((options.tls_ca.as_deref(), options.tls_verify_host), (Some("/ca.pem"), false), "{}", query);
+        }
+    }
+    assert!(MySqlOptions::from_url("mysql://app@db.local/todo?tls=off").is_ok());
+    // From code it is refused as it opens, before it connects: nothing listens at port 1.
+    let built = MySqlOptions::new("127.0.0.1", 1, "app", "").tls_ca_file("/ca.pem");
+    let refused = built.open().err().unwrap();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{}", refused);
+    assert_eq!(built.tls(TlsMode::Required).open().err().unwrap().kind(), ErrorKind::Connection);
+}
+
 const UPDATE: &str = "UPDATE t SET a = ? WHERE b = ?";
 const DELETE: &str = "DELETE FROM t WHERE b = ?";
 

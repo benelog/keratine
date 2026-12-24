@@ -54,7 +54,7 @@ impl LibsqlOptions {
     ///
     /// - `libsql://host`, as Turso gives it, and `https://host[:port]`, over TLS 1.3 with the server's chain checked
     ///   against the system's CA bundle, or against `tls_ca=PATH`, a PEM file of the certificates to trust;
-    /// - `http://host:port`, in plain text, as `sqld` serves by default;
+    /// - `http://host:port`, in plain text, as `sqld` serves by default, where `tls_ca` is an error;
     /// - `wss://` and `ws://`, which libSQL's own clients use for WebSocket, read as `https://` and `http://`, since this
     ///   driver speaks Hrana over HTTP alone.
     ///
@@ -91,6 +91,9 @@ impl LibsqlOptions {
                 return Err(DbError::usage(&format!("{} in a libSQL URL has no value; an option is written name=value", key)));
             }
             has_token = has_token || key == "authToken";
+        }
+        if !is_https && parsed.option("tls_ca").is_some() {
+            return Err(DbError::usage("tls_ca in a libSQL URL needs TLS, as https:// or libsql:// in place of http://"));
         }
         let host = if parsed.host.contains(':') { format!("[{}]", parsed.host) } else { parsed.host.clone() };
         let authority = match parsed.port {

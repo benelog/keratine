@@ -28,4 +28,5 @@ It passed against PostgreSQL 17.12 on 20 December 2026, over plain TCP with SCRA
 It passed again against PostgreSQL 17.12 on 20 December 2026, after the pool's default size came to follow the processors (#66).
 It passed again against PostgreSQL 17.12 on 21 December 2026, after the driver came to copy its text with `String::from` in place of `to_string()` (#83).
 It passed again against PostgreSQL 17.12 on 24 December 2026, after unknown options in the URL came to be refused (#149).
+It passed once more that day, after a URL's secrets came to be kept out of errors (#160) and `sslrootcert` with no `sslmode` to be refused (#161).
 TLS (`sslmode`) has not been checked against a live server yet.
