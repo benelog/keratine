@@ -89,7 +89,7 @@ impl Keys {
     }
 }
 
-fn read_record(stream: &mut TcpStream) -> ([u8; 5], Vec<u8>) {
+pub(crate) fn read_record(stream: &mut TcpStream) -> ([u8; 5], Vec<u8>) {
     let mut header = [0u8; 5];
     stream.read_exact(&mut header).unwrap();
     let mut body = vec![0u8; (header[3] as usize) << 8 | header[4] as usize];

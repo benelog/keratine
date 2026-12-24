@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use keratine::{App, Listen, Request, Response, Server, ServerConfig};
 
 use crate::tests::{server, tls, tls_port};
-use crate::tests_key_update::{connect, Keys};
+use crate::tests_key_update::{connect, read_record, Keys};
 
 pub(crate) const ALERT: u8 = 21;
 pub(crate) const APPLICATION_DATA: u8 = 23;
@@ -37,6 +37,22 @@ fn broken_with(keys: &mut Keys, content: &[u8]) -> Vec<u8> {
         *last ^= 1;
     }
     record
+}
+
+/// Sends HTTP/2 `frames` with a PING behind them, and reads to the PING's acknowledgement, so that the server has read
+/// them all. The first byte that it sends says nothing of them: it sends its SETTINGS as soon as the handshake is done,
+/// before it has read any (RFC 9113, 3.4), and the client may see those first (#174).
+fn send_and_wait_until_read(stream: &mut TcpStream, sealing: &mut Keys, opening: &mut Keys, frames: &[u8]) {
+    let ping = b"\0\0\x08\x06\0\0\0\0\0was read";
+    let answer = b"\0\0\x08\x06\x01\0\0\0\0was read";
+    stream.write_all(&sealing.seal(APPLICATION_DATA, &[frames, ping].concat())).unwrap();
+    let mut data = Vec::new();
+    while !data.ends_with(answer) {
+        let (header, body) = read_record(stream);
+        let (kind, content) = opening.open(&header, &body);
+        assert_eq!(kind, APPLICATION_DATA);
+        data.extend_from_slice(&content);
+    }
 }
 
 /// Writes `MORE` bytes, no write of which may fail.
@@ -87,15 +103,18 @@ fn cleartext_past_one_read_gets_the_alert() {
 fn a_broken_record_gets_the_alert(is_h2: bool) {
     let server = server(ServerConfig { workers: 2, ..ServerConfig::default() });
     let (mut stream, mut sealing, mut opening) = connect(tls_port(&server), is_h2);
-    let first = sealing.seal(APPLICATION_DATA, if is_h2 { OPENING } else { REQUEST });
-    stream.write_all(&first).unwrap();
-    // Until the server has answered, so that the record that doesn't open is read alone.
-    let mut byte = [0u8; 1];
-    assert_eq!(stream.peek(&mut byte).unwrap(), 1);
+    // Until the server has read what comes first, so that the record that doesn't open is read alone. Over HTTP/1.1 it
+    // sends nothing before its answer.
+    if is_h2 {
+        send_and_wait_until_read(&mut stream, &mut sealing, &mut opening, OPENING);
+    } else {
+        stream.write_all(&sealing.seal(APPLICATION_DATA, REQUEST)).unwrap();
+        assert_eq!(stream.peek(&mut [0u8; 1]).unwrap(), 1);
+    }
     stream.write_all(&broken(&mut sealing)).unwrap();
     send_more(&mut stream);
     let data = read_to_alert(&mut stream, &mut opening);
-    assert!(if is_h2 { data.starts_with(&[0, 0]) } else { data.starts_with(b"HTTP/1.1 200 OK\r\n") });
+    assert!(if is_h2 { data.is_empty() } else { data.starts_with(b"HTTP/1.1 200 OK\r\n") });
     server.stop();
 }
 
@@ -135,17 +154,14 @@ fn a_connection_that_tls_ended_gives_its_bodies_room_back_before_it_lingers() {
             String::from_utf8_lossy(answer.get(9..12).unwrap_or_default()).to_string()
         };
         let (mut stream, mut sealing, mut opening) = connect(tls_port(&server), true);
-        let mut opened = [OPENING, &post_60(1)].concat();
+        let mut wire = Vec::new();
         if is_whole {
-            opened.extend_from_slice(&[0, 0, 60, 0, 1, 0, 0, 0, 1]);
-            opened.extend_from_slice(&[b'a'; 60]);
-        }
-        let mut wire = sealing.seal(APPLICATION_DATA, &opened);
-        if !is_whole {
-            stream.write_all(&wire).unwrap();
-            wire.clear();
-            let mut byte = [0u8; 1];
-            assert_eq!(stream.peek(&mut byte).unwrap(), 1);
+            send_and_wait_until_read(&mut stream, &mut sealing, &mut opening, OPENING);
+            let body = [&[0, 0, 60, 0, 1, 0, 0, 0, 1][..], &[b'a'; 60]].concat();
+            wire = sealing.seal(APPLICATION_DATA, &[post_60(1), body].concat());
+        } else {
+            // The body's room is taken as its head is read.
+            send_and_wait_until_read(&mut stream, &mut sealing, &mut opening, &[OPENING, &post_60(1)].concat());
             assert_eq!(ask(60), "503");
         }
         wire.extend_from_slice(&broken_with(&mut sealing, &[b'x'; 16384]));
