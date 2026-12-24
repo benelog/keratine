@@ -157,6 +157,35 @@ fn json_bodies_in_and_out() {
     assert!(broken.body_text().starts_with("the body is not JSON"));
 }
 
+struct Titled(String);
+
+impl FromJson for Titled {
+    fn from_json(json: &Json) -> Result<Titled, JsonError> {
+        Ok(Titled(json.str_field("title")?))
+    }
+}
+
+#[test]
+fn a_body_read_as_a_type_says_where_it_is_wrong() {
+    let mut app = App::new();
+    app.post("/all", |req: &Request| {
+        let all: Vec<Titled> = req.body_as()?;
+        Ok(Response::text(all.iter().map(|one| one.0.as_str()).collect::<Vec<_>>().join(",")))
+    });
+    app.post("/one", |req: &Request| Ok(Response::text(req.body_as::<Titled>()?.0)));
+    let post = |target: &str, body: &str| {
+        let response = app.handle(Request::new(Method::Post, target).with_header("Accept", "application/json").with_body(body));
+        (response.status(), response.body_text().to_string())
+    };
+    assert_eq!(post("/all", r#"[{"title":"a"},{"title":"b"}]"#), (Status::OK, "a,b".to_string()));
+    let (status, body) = post("/all", r#"[{"title":"a"},{"title":"b"},{"title":3}]"#);
+    assert_eq!(status, Status::BAD_REQUEST);
+    assert_eq!(Json::parse(&body).unwrap().str_field("error").unwrap(), "field '[2].title' is not a string");
+    let (status, body) = post("/one", r#"{"title":3}"#);
+    assert_eq!(status, Status::BAD_REQUEST);
+    assert_eq!(Json::parse(&body).unwrap().str_field("error").unwrap(), "field 'title' is not a string");
+}
+
 #[test]
 fn parameters_from_query_and_form() {
     let app = hello_app();

@@ -62,7 +62,7 @@ There is no `From` for `i8`, `i16`, `u8`, `u16`, `f32` or `Vec<String>`: cast th
 ## Parsing and reading
 
 ```rust
-let value = Json::parse(r#"{"title":"x","done":true,"count":3,"note":null}"#)?;   // Result<Json, JsonError>
+let value = Json::parse(r#"{"title":"x","done":true,"count":3,"note":null,"tags":["a"]}"#)?;   // Result<Json, JsonError>
 
 value.str_field("title")?;        // String; an error that names the field if it is missing or not a string
 value.i64_field("count")?;        // i64
@@ -70,6 +70,8 @@ value.bool_field("done")?;        // bool
 value.f64_field("count")?;        // f64; an Int is read as a float too
 value.opt_str_field("note")?;     // Option<String>: None if the field is missing or null
 value.field("title")?;            // &Json, or "missing field 'title'"
+value.field_as::<Vec<String>>("tags")?;       // any FromJson type, such as a nested object or a list
+value.opt_field_as::<Address>("address")?;    // Option<Address>: None if the field is missing or null
 value.get("title");               // Option<&Json>
 ```
 
@@ -82,13 +84,14 @@ value.get("title");               // Option<&Json>
 | `field(key)` | `Result<&Json, JsonError>` |
 | `str_field`, `i64_field`, `f64_field`, `bool_field` | `Result<T, JsonError>`, with `str_field` giving a `String` |
 | `opt_str_field`, `opt_i64_field`, `opt_bool_field` | `Result<Option<T>, JsonError>` |
+| `field_as::<T>(key)`, for `T: FromJson` | `Result<T, JsonError>`; a `null` goes to `T`, so `field_as::<Option<T>>` is a field that must be there and may be null |
+| `opt_field_as::<T>(key)`, for `T: FromJson` | `Result<Option<T>, JsonError>`; `None` if the field is missing or null |
 
-There is no `value["key"]` indexing, no `opt_f64_field`, and no reader for a nested array or object: go through `get` or `field` and then `as_array` or `as_object`.
+There is no `value["key"]` indexing and no `opt_f64_field`.
+A nested object or list is read with `field_as`, whose errors say where they are; an object whose keys are data goes through `as_object`.
 
 ```rust
-for item in value.field("items")?.as_array().ok_or_else(|| JsonError::new("items is not an array"))? {
-    let name = item.str_field("name")?;
-}
+let items: Vec<Item> = value.field_as("items")?;   // an error in one reads "field 'items[2].name' is not a string"
 for (key, member) in value.as_object().ok_or_else(|| JsonError::new("expected an object"))? {
     // keys that are data, in document order
 }
@@ -127,6 +130,20 @@ Both traits are implemented for `Json`, `bool`, `i64`, `f64`, `String`, `Vec<T>`
 So `Vec<Todo>` and `Option<Todo>` convert once `Todo` does, and a `Vec<i32>` or a `HashMap` does not.
 `Option<T>` reads `null` as `None`; a missing field is the `opt_*_field` readers' business, since `from_json` only sees a value that is there.
 
+A type with another inside reads it with `field_as`, and a list the same way:
+
+```rust
+impl FromJson for Order {
+    fn from_json(json: &Json) -> Result<Order, JsonError> {
+        Ok(Order {
+            address: json.field_as("address")?,       // Address: FromJson
+            lines: json.field_as("lines")?,           // Vec<Line>, for Line: FromJson
+            gift: json.opt_field_as("gift")?,         // Option<Gift>
+        })
+    }
+}
+```
+
 Check that the value is an object before reading optional fields, as `TodoInput` does: every `opt_*_field` gives `None` on an array or a string, so a wrong body would otherwise read as an empty input.
 
 ## Writing
@@ -147,6 +164,18 @@ value.to_pretty();    // two spaces a level, one item a line
 It prints as `message at byte N`, and it is a `std::error::Error`, so `?` carries it into a `Box<dyn Error>` or, in a Keratine handler, into a 500.
 In a handler prefer `req.body_json()` and `req.body_as::<T>()`, which answer 400 with the message instead.
 `JsonError::new(message)` makes one in a `FromJson` impl.
+
+The message has the path to what was wrong, from the value that was read: `field_as` and `opt_field_as` add the key, and `Vec<T>` adds the index of the item.
+
+| Where | Message |
+|---|---|
+| A field of the value itself | `field 'title' is not a string`, `missing field 'title'` |
+| A field of an item, or of a nested object | `field '[2].title' is not a string`, `missing field 'address.city'` |
+| Deeper | `field '[1].orders[0].count' is not an integer` |
+| An item or a field as a whole, and an error made with `JsonError::new` | `[1]: expected an integer`, `address: expected an object` |
+
+`T::from_json(value.field("address")?)` and `value.field("a")?.str_field("b")` lose the key of the outer field, so write `value.field_as("address")?`.
+Two `JsonError`s are equal if their messages and offsets are.
 
 ## What the parser accepts
 
@@ -174,7 +203,7 @@ The accessors, `ToJson` and `FromJson` are dialect code, proved memory safe with
 |---|---|
 | `#[derive(Serialize, Deserialize)]` | Write `impl ToJson` and `impl FromJson` by hand |
 | `json!({ "a": 1 })` | `Json::object().with("a", 1)` |
-| `value["a"]["b"]` | `value.get("a").and_then(|a| a.get("b"))`, or `value.field("a")?.field("b")?` |
+| `value["a"]["b"]` | `value.get("a").and_then(|a| a.get("b"))`, or `value.field("a")?.field("b")?`, whose error names only the last key |
 | `serde_json::from_str::<T>(text)` | `T::from_json_text(text)` |
 | `serde_json::to_string(&value)` | `value.to_json().to_string()` |
 | `Json::String`, `Json::Number` | `Json::Str`, and `Json::Int` or `Json::Float` |

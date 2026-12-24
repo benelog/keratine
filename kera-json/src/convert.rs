@@ -102,8 +102,11 @@ impl<T: FromJson> FromJson for Vec<T> {
         match json.as_array() {
             Some(items) => {
                 let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    out.push(T::from_json(item)?);
+                for (index, item) in items.iter().enumerate() {
+                    match T::from_json(item) {
+                        Ok(value) => out.push(value),
+                        Err(error) => return Err(error.in_item(index)),
+                    }
                 }
                 Ok(out)
             }

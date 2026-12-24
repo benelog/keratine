@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::{parse, write, Json, JsonError};
+use crate::{parse, write, FromJson, Json, JsonError};
 
 impl Json {
     /// Parses one JSON value, with nothing but whitespace around it.
@@ -140,35 +140,35 @@ impl Json {
     pub fn field(&self, key: &str) -> Result<&Json, JsonError> {
         match self.get(key) {
             Some(value) => Ok(value),
-            None => Err(JsonError::new(&format!("missing field '{}'", key))),
+            None => Err(JsonError::missing(key)),
         }
     }
 
     pub fn str_field(&self, key: &str) -> Result<String, JsonError> {
         match self.field(key)?.as_str() {
             Some(value) => Ok(String::from(value)),
-            None => Err(JsonError::new(&format!("field '{}' is not a string", key))),
+            None => Err(JsonError::field_is_not(key, "a string")),
         }
     }
 
     pub fn i64_field(&self, key: &str) -> Result<i64, JsonError> {
         match self.field(key)?.as_i64() {
             Some(value) => Ok(value),
-            None => Err(JsonError::new(&format!("field '{}' is not an integer", key))),
+            None => Err(JsonError::field_is_not(key, "an integer")),
         }
     }
 
     pub fn f64_field(&self, key: &str) -> Result<f64, JsonError> {
         match self.field(key)?.as_f64() {
             Some(value) => Ok(value),
-            None => Err(JsonError::new(&format!("field '{}' is not a number", key))),
+            None => Err(JsonError::field_is_not(key, "a number")),
         }
     }
 
     pub fn bool_field(&self, key: &str) -> Result<bool, JsonError> {
         match self.field(key)?.as_bool() {
             Some(value) => Ok(value),
-            None => Err(JsonError::new(&format!("field '{}' is not a boolean", key))),
+            None => Err(JsonError::field_is_not(key, "a boolean")),
         }
     }
 
@@ -177,7 +177,7 @@ impl Json {
         match self.get(key) {
             None | Some(Json::Null) => Ok(None),
             Some(Json::Str(value)) => Ok(Some(value.clone())),
-            Some(_) => Err(JsonError::new(&format!("field '{}' is not a string", key))),
+            Some(_) => Err(JsonError::field_is_not(key, "a string")),
         }
     }
 
@@ -186,7 +186,7 @@ impl Json {
         match self.get(key) {
             None | Some(Json::Null) => Ok(None),
             Some(Json::Int(value)) => Ok(Some(*value)),
-            Some(_) => Err(JsonError::new(&format!("field '{}' is not an integer", key))),
+            Some(_) => Err(JsonError::field_is_not(key, "an integer")),
         }
     }
 
@@ -195,7 +195,27 @@ impl Json {
         match self.get(key) {
             None | Some(Json::Null) => Ok(None),
             Some(Json::Bool(value)) => Ok(Some(*value)),
-            Some(_) => Err(JsonError::new(&format!("field '{}' is not a boolean", key))),
+            Some(_) => Err(JsonError::field_is_not(key, "a boolean")),
+        }
+    }
+
+    /// The field `key` read as a `T` through its own `FromJson`, such as a nested object or a list.
+    /// An error inside it has the path from here, as `address.city`.
+    pub fn field_as<T: FromJson>(&self, key: &str) -> Result<T, JsonError> {
+        match T::from_json(self.field(key)?) {
+            Ok(value) => Ok(value),
+            Err(error) => Err(error.in_field(key)),
+        }
+    }
+
+    /// A field read as a `T` that may be missing or null.
+    pub fn opt_field_as<T: FromJson>(&self, key: &str) -> Result<Option<T>, JsonError> {
+        match self.get(key) {
+            None | Some(Json::Null) => Ok(None),
+            Some(value) => match T::from_json(value) {
+                Ok(value) => Ok(Some(value)),
+                Err(error) => Err(error.in_field(key)),
+            },
         }
     }
 

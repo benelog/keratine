@@ -109,6 +109,7 @@ use kera_json::{FromJson, Json, JsonError, ToJson};
 let value = Json::object().with("id", 7).with("tags", Json::array().with_item("a"));
 let parsed = Json::parse(text)?;                       // Result<Json, JsonError>
 let title: String = parsed.str_field("title")?;        // opt_str_field for missing or null
+let tags: Vec<String> = parsed.field_as("tags")?;      // any FromJson type; an error says "tags[1]: expected a string"
 let text: String = value.to_string();                  // compact; to_pretty() indents
 
 // kera_log: a logger is a value, and the first argument of every macro.

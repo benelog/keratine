@@ -111,7 +111,7 @@ The body has been read in full before the handler runs.
 | A cookie | `cookie(name) -> Option<String>` | |
 | The body | `body() -> &[u8]`, `body_text() -> Result<&str, HttpError>` | 400 if not UTF-8 |
 | The body as JSON | `body_json() -> Result<Json, HttpError>` | 400 saying why |
-| The body as a type | `body_as::<T>() -> Result<T, HttpError>`, for `T: FromJson` | 400 with the `JsonError`'s message |
+| The body as a type | `body_as::<T>() -> Result<T, HttpError>`, for `T: FromJson` | 400 with the `JsonError`'s message, which has the path, as `field '[2].title' is not a string` |
 
 A parameter of another type is parsed by the handler, with the failure turned into a 400:
 

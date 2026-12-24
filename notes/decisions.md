@@ -21,6 +21,7 @@ The limit was 300 lines until 21 December 2026, set when one file of 1,094 lines
 - `decisions/template.md`, templates: "Templates: `kera-template`".
 - `decisions/static.md`, static files: "Static files built in: `kera-embed` and `keratine-static` (#52)", "gzip copies made at build time (#73)", "Byte ranges (#86)", "Files over 65,536 bytes (#164)".
 - `decisions/proofs.md`, what is proved: "What is proved about HTTP", "What is proved about MySQL", "What is proved about JSON", "What is proved about HPACK", "What is proved about HTTP/2 frames", "What is proved about HTTP/2 requests".
+- `decisions/json.md`, JSON: "Where a JSON error is (#171)".
 - `decisions/crypto.md`, the crypto under TLS: "TLS: the primitives, then `kera-x509` and `kera-tls`", "Porting RustCrypto and rustls (#24)", "ECDSA signing on P-256 (#37)", "RSA's products reduced by limbs (#47)".
 - `decisions/hpack.md`, HPACK: "HPACK: `kera-hpack` (#28)".
 - `decisions/http2.md`, HTTP/2 in `kera-h2` and the client: "HTTP/2 in the client: `kera-h2` (#29)".

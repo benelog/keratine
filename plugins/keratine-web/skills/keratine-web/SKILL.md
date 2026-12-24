@@ -228,6 +228,8 @@ impl FromJson for TodoInput {
 
 `Vec<T>` and `Option<T>` are `ToJson` and `FromJson` when `T` is, so `Response::json(&todos)` writes an array.
 The readers are `str_field`, `i64_field`, `f64_field`, `bool_field` for a field that must be there, and `opt_str_field`, `opt_i64_field`, `opt_bool_field` for one that may be missing or null.
+`field_as::<T>(key)` and `opt_field_as::<T>(key)` read a field of any `FromJson` type, such as a nested object or a list.
+An error has the path to it, so `body_as::<Vec<TodoInput>>()` answers 400 with `field '[2].title' is not a string`.
 The keratine-foundation skill has the rest of `kera_json`.
 
 ## Contracts that hold everywhere

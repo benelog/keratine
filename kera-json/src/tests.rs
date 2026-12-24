@@ -94,3 +94,138 @@ fn a_type_converts_itself() {
     let back = Vec::<Point>::from_json_text(&text).unwrap();
     assert_eq!(back[1].y, 4);
 }
+
+/// A person with an address, and orders that each have a list of lines.
+#[derive(Debug)]
+struct Person {
+    address: Option<Address>,
+    orders: Vec<Order>,
+}
+
+#[derive(Debug)]
+struct Address {
+    city: String,
+}
+
+#[derive(Debug)]
+struct Order {
+    lines: Vec<Line>,
+}
+
+#[derive(Debug)]
+struct Line {
+    sku: String,
+    count: i64,
+}
+
+impl FromJson for Person {
+    fn from_json(json: &Json) -> Result<Person, JsonError> {
+        Ok(Person { address: json.opt_field_as("address")?, orders: json.field_as("orders")? })
+    }
+}
+
+impl FromJson for Address {
+    fn from_json(json: &Json) -> Result<Address, JsonError> {
+        if json.as_object().is_none() {
+            return Err(JsonError::new("expected an object"));
+        }
+        Ok(Address { city: json.str_field("city")? })
+    }
+}
+
+impl FromJson for Order {
+    fn from_json(json: &Json) -> Result<Order, JsonError> {
+        Ok(Order { lines: json.field_as("lines")? })
+    }
+}
+
+impl FromJson for Line {
+    fn from_json(json: &Json) -> Result<Line, JsonError> {
+        let count = json.i64_field("count")?;
+        if count < 1 {
+            return Err(JsonError::new("a line needs a count of 1 or more"));
+        }
+        Ok(Line { sku: json.str_field("sku")?, count })
+    }
+}
+
+/// What the error says when `text` is read as a `T`.
+fn refusal<T: FromJson>(text: &str) -> String {
+    match T::from_json_text(text) {
+        Ok(_) => String::from("read"),
+        Err(error) => error.to_string(),
+    }
+}
+
+#[test]
+fn an_error_in_a_list_names_the_item() {
+    assert_eq!(refusal::<Vec<Address>>(r#"[{"city":"a"},{"city":"b"},{"city":3}]"#), "field '[2].city' is not a string");
+    assert_eq!(refusal::<Vec<Address>>(r#"[{"city":"a"},{}]"#), "missing field '[1].city'");
+    assert_eq!(refusal::<Vec<Address>>(r#"[{"city":"a"},7]"#), "[1]: expected an object");
+    assert_eq!(refusal::<Vec<i64>>("[1,2.5]"), "[1]: expected an integer");
+    assert_eq!(refusal::<Vec<Vec<i64>>>("[[],[1,true]]"), "[1][1]: expected an integer");
+    assert_eq!(refusal::<Vec<Vec<Address>>>(r#"[[{"city":null}]]"#), "field '[0][0].city' is not a string");
+    assert_eq!(refusal::<Vec<Option<i64>>>(r#"[null,"x"]"#), "[1]: expected an integer");
+}
+
+#[test]
+fn an_error_in_a_nested_object_names_the_way_to_it() {
+    assert_eq!(refusal::<Person>(r#"{"address":{"city":1},"orders":[]}"#), "field 'address.city' is not a string");
+    assert_eq!(refusal::<Person>(r#"{"address":{},"orders":[]}"#), "missing field 'address.city'");
+    assert_eq!(refusal::<Person>(r#"{"address":"Seoul","orders":[]}"#), "address: expected an object");
+    assert_eq!(refusal::<Person>(r#"{"orders":{}}"#), "orders: expected an array");
+}
+
+#[test]
+fn an_error_in_a_list_in_an_object_in_a_list_has_the_whole_path() {
+    let people = |line: &str| format!(r#"[{{"orders":[]}},{{"orders":[{{"lines":[]}},{{"lines":[{{"sku":"a","count":1}},{}]}}]}}]"#, line);
+    assert_eq!(refusal::<Vec<Person>>(&people(r#"{"sku":"b","count":"2"}"#)), "field '[1].orders[1].lines[1].count' is not an integer");
+    assert_eq!(refusal::<Vec<Person>>(&people(r#"{"count":2}"#)), "missing field '[1].orders[1].lines[1].sku'");
+    assert_eq!(refusal::<Vec<Person>>(&people(r#"{"sku":"b","count":0}"#)), "[1].orders[1].lines[1]: a line needs a count of 1 or more");
+}
+
+#[test]
+fn an_error_at_the_top_says_what_it_said() {
+    assert_eq!(refusal::<Address>(r#"{"city":3}"#), "field 'city' is not a string");
+    assert_eq!(refusal::<Address>("{}"), "missing field 'city'");
+    assert_eq!(refusal::<Person>("{}"), "missing field 'orders'");
+    assert_eq!(refusal::<Address>("[]"), "expected an object");
+    assert_eq!(refusal::<Vec<i64>>("{}"), "expected an array");
+    let error = Address::from_json_text("{}").unwrap_err();
+    assert_eq!(error, JsonError::new("missing field 'city'"));
+    assert_eq!(error.offset(), None);
+    assert_ne!(error, JsonError::new("missing field 'address.city'"));
+}
+
+#[test]
+fn reads_nested_values() {
+    let text = r#"{"address":{"city":"Seoul"},"orders":[{"lines":[{"sku":"a","count":2}]}]}"#;
+    let person = Person::from_json_text(text).unwrap();
+    assert_eq!(person.address.unwrap().city, "Seoul");
+    assert_eq!(person.orders[0].lines[0].sku, "a");
+    assert_eq!(person.orders[0].lines[0].count, 2);
+    assert!(Person::from_json_text(r#"{"orders":[]}"#).unwrap().address.is_none());
+    assert!(Person::from_json_text(r#"{"address":null,"orders":[]}"#).unwrap().address.is_none());
+    let value = Json::parse(r#"{"n":null}"#).unwrap();
+    assert_eq!(value.field_as::<Option<i64>>("n"), Ok(None));
+    assert_eq!(value.field_as::<i64>("n").unwrap_err().message(), "n: expected an integer");
+}
+
+/// Reads the JSON text that a string holds.
+struct Quoted(i64);
+
+impl FromJson for Quoted {
+    fn from_json(json: &Json) -> Result<Quoted, JsonError> {
+        Ok(Quoted(i64::from_json_text(json.as_str().unwrap_or(""))?))
+    }
+}
+
+#[test]
+fn a_syntax_error_keeps_its_offset_under_a_path() {
+    let top = Json::parse("[1,]").unwrap_err();
+    assert_eq!(top.offset(), Some(3));
+    let value = Json::parse(r#"{"q":["1","[1,]"]}"#).unwrap();
+    assert_eq!(value.field_as::<Vec<Quoted>>("q").map(|all| all[0].0).unwrap_err().offset(), Some(3));
+    let nested = value.field_as::<Vec<Quoted>>("q").map(|_| ()).unwrap_err();
+    assert_eq!(nested.to_string(), format!("q[1]: {}", top));
+}
