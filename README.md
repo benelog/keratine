@@ -38,6 +38,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 * **Plain functions.**
   A handler is `Fn(&Request) -> Result<Response, HttpError>`, registered as a closure or a function name, and what runs is what the code registers.
   `app.path("/admin", |admin| …)` groups routes, and a filter in the group guards the prefix and every path under it, also one with no route.
+  `guarded(current_user, handler)` hands a handler what its check found, such as the user behind a session, so the handler can't be registered without the check.
 * **Failures are values.**
   A panic in Rattle aborts the process, so every method that reads request input returns a `Result`, and `?` turns an error into an error response.
   An `HttpError` carries the headers that its response needs, such as a 401's `WWW-Authenticate`, and a code that a client can test, onto the default page and the application's own.

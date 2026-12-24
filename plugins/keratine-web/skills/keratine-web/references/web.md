@@ -267,23 +267,53 @@ app.after(|_: &Request, response: Response| {
   Filters of one prefix run in the order they were registered, `before` and `after` alike.
 - A `before` filter returns `Result<Option<Response>, HttpError>`, which `BeforeResult` names.
   Its error goes where a handler's goes: to `on_error`, or the default page, then through the `after` filters, and to an observer as `Outcome::error`; a `DbError` passed on with `?` is a 500 whose message is in the log alone.
-  So a filter passes on a function that finds the user, as `current_user` below, with `?`, and builds a `Response` only for what is no error, such as a redirect to a login page.
+  So a filter passes on a function that checks the session with `?`, and builds a `Response` only for what is no error, such as a redirect to a login page.
 - A `before` filter runs before the router looks, so it guards a path with no route too, and it cannot read path parameters.
 - If a `before` filter answers, the ones after it don't run, and every `after` that is for the path does.
 - A group's filter goes by the path and not by where a route was registered: `/admin`, `/admin/`, `/admin/users`, a path under `/admin` with no route, and a route that `app.get("/admin/x", ...)` added are all its, and `/administrators` is not.
   A path is decoded first, so `/%61dmin/users` is under `/admin`, and so is `/admin%2Fusers`, which a wildcard route beside the group would give its handler as `admin/users`.
 - A group may hold filters alone, to guard paths whose routes are elsewhere: `app.path("/files/private", |files| { files.before(guard); })`.
 - A prefix may have parameters, as `app.path("/teams/{id}", ...)`, though a `before` filter can't read them.
-- A filter gets `&Request` and cannot change it. What a filter works out for a handler, such as the user behind a token, the handler works out again by calling the same function:
+- A filter gets `&Request` and cannot change it, so it has no way to hand a handler what it worked out; a guarded handler does that, as below.
+- A header that every response carries goes in `after`. Responses that the server sends before a request is whole (a 400 for a head it cannot parse, 408, 413, 431, 501) pass no filter.
+
+**A handler that needs what the check found.**
+`guarded(guard, handler)` makes a handler from two functions: the guard is `Fn(&Request) -> Result<T, HttpError>`, and the handler `Fn(&Request, T) -> HandlerResult`.
+
+```rust
+use keratine::{guarded, App, HttpError, Request, Response};
+
+// The guard owns the store it asks, as a handler does, and each route takes one of its own.
+fn current_user(users: &Users) -> impl Fn(&Request) -> Result<User, HttpError> + Send + Sync + 'static {
+    let users = users.clone();
+    move |req: &Request| {
+        let token = req.cookie("session").ok_or_else(|| HttpError::unauthorized("log in first"))?;
+        users.by_session(&token)?.ok_or_else(|| HttpError::unauthorized("log in again"))
+    }
+}
+
+app.get("/me", guarded(current_user(&users), |_: &Request, user: User| Ok(Response::json(&user))));
+app.post("/items/{id}", guarded(current_user(&users), rename));     // fn rename(req: &Request, user: User) -> HandlerResult
+```
+
+- The session is looked up once for each request, and the handler can't be registered without a guard that gives its `User`.
+- The guard's error answers as the handler's own does, through `on_error`, and the handler does not run.
+- The guard is part of its route: it can read path parameters, an observer sees the route's pattern with its error, and it guards no other path. A path with no route is a 404 without it.
+  To refuse every path under a prefix, use a group's `before`; with both on one route, the session is looked up twice, so give a group whose routes are all guarded no such filter.
+- `T` is owned: it can't borrow from the request.
+- Two guards for one route are one closure that calls both and returns a tuple, where the second can use what the first found, and the handler takes the tuple apart:
 
   ```rust
-  fn current_user(req: &Request, users: &Users) -> Result<User, HttpError> {
-      let token = req.cookie("session").ok_or_else(|| HttpError::unauthorized("log in first"))?;
-      users.by_session(&token)?.ok_or_else(|| HttpError::unauthorized("log in again"))
-  }
+  let user = current_user(&users);
+  let admin_and_item = move |req: &Request| {
+      let user = user(req)?;
+      if !user.is_admin {
+          return Err(HttpError::forbidden("for administrators"));
+      }
+      Ok((user, req.path_param_i64("id")?))
+  };
+  app.delete("/items/{id}", guarded(admin_and_item, |_: &Request, (user, item): (User, i64)| remove(&user, item)));
   ```
-
-- A header that every response carries goes in `after`. Responses that the server sends before a request is whole (a 400 for a head it cannot parse, 408, 413, 431, 501) pass no filter.
 
 CORS is a `before` that answers the preflight and an `after` that adds the headers; core has no helper for it.
 

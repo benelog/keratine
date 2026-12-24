@@ -363,6 +363,9 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **A trait object from another crate, with `&mut self` methods, proved with no answer.**
   `keratine-core`'s `Secure` and `SecureConnection` (#39), held as `Option<Box<dyn SecureConnection>>` in a struct that crosses threads and implemented in `keratine-tls` over `kera_tls::ServerConnection`, with a method that returns `Option<&[u8]>`, proved as they were written; a callback that fills two fields of the same struct was passed as a generic `F: FnMut(&[u8])` after `let Conn { link, inbox, .. } = &mut conn;`, not as a `&mut dyn FnMut`.
 
+- **A function that takes two closures and returns `impl Fn(&Request) -> …` proved with no answer, and its closures' types are inferred.**
+  `guarded` in `keratine-core` (#157) returns `impl Fn(&Request) -> HandlerResult + Send + Sync + 'static` over a guard's `Fn(&Request) -> Result<T, HttpError>` and a handler's `Fn(&Request, T) -> HandlerResult`, and went into a `Box<dyn Fn>` as any closure does, so no boxed struct was needed.
+  A handler with one argument too many is refused where it is registered, with ``error: `{closure}` doesn't implement `Fn<(&Request,), Output = Result<Response, HttpError>>` ``.
 - **An `Arc<dyn T>` of another crate's trait, with `Send + Sync` as supertraits, proved with no answer, and so did a `Drop` on a struct that holds one.**
   `kera-h2`'s `trait Room: Send + Sync` (#63), held as `Option<Arc<dyn Room>>` in `ServerConnection`, which sits in a `Mutex` shared by threads and now has a `Drop` that gives its room back, took `keratine-core`'s `Budget` as `let room: Arc<dyn kera_h2::Room> = shared.budget.clone();`, and the build proved both crates as written.
 

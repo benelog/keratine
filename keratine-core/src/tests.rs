@@ -356,6 +356,115 @@ fn a_filter_s_error_goes_to_on_error_the_after_filters_and_the_observers() {
     assert_eq!(finished, vec!["finished 401 - log in first", "finished 302 - -", "finished 200 /hello/{name} -"]);
 }
 
+#[derive(Clone, Debug)]
+struct User {
+    name: String,
+    is_admin: bool,
+}
+
+/// An application's users by their sessions' tokens, which counts its lookups as a table's log would.
+#[derive(Clone)]
+struct Users {
+    lookups: Arc<Mutex<usize>>,
+}
+
+impl Users {
+    fn new() -> Users {
+        Users { lookups: Arc::new(Mutex::new(0)) }
+    }
+
+    fn by_session(&self, token: &str) -> Result<Option<User>, StoreError> {
+        *self.lookups.lock().unwrap() += 1;
+        match token {
+            "a1" => Ok(Some(User { name: String::from("ann"), is_admin: true })),
+            "b2" => Ok(Some(User { name: String::from("bob"), is_admin: false })),
+            "broken" => Err(StoreError),
+            _ => Ok(None),
+        }
+    }
+
+    fn lookups(&self) -> usize {
+        *self.lookups.lock().unwrap()
+    }
+}
+
+/// The guard of a route, over the application's own store, as a handler is over its repository.
+fn current_user(users: &Users) -> impl Fn(&Request) -> Result<User, HttpError> + Send + Sync + 'static {
+    let users = users.clone();
+    move |req: &Request| {
+        let token = req.cookie("session").ok_or_else(|| HttpError::unauthorized("log in first"))?;
+        users.by_session(&token)?.ok_or_else(|| HttpError::unauthorized("log in again"))
+    }
+}
+
+fn get_as(app: &App, target: &str, token: &str) -> Response {
+    app.handle(Request::new(Method::Get, target).with_header("Cookie", &format!("session={}", token)))
+}
+
+#[test]
+fn a_guarded_handler_gets_what_its_guard_found() {
+    let users = Users::new();
+    let runs = Arc::new(Mutex::new(0));
+    let watcher = Watcher { seen: Arc::new(Mutex::new(Vec::new())) };
+    let mut app = App::new();
+    let counted = runs.clone();
+    app.path("/api", |api| {
+        api.get("/me", guarded(current_user(&users), move |_: &Request, user: User| {
+            *counted.lock().unwrap() += 1;
+            Ok(Response::text(user.name))
+        }));
+    });
+    app.on_error(|_: &Request, error: &HttpError| Response::text(format!("page: {}", error.message())).with_status(error.status()));
+    app.observe(watcher.clone());
+
+    assert_eq!(get_as(&app, "/api/me", "a1").body_text(), "ann");
+    assert_eq!(get_as(&app, "/api/me", "b2").body_text(), "bob");
+    assert_eq!((users.lookups(), *runs.lock().unwrap()), (2, 2));
+
+    // Refused by the guard: the page is `on_error`'s, and the handler didn't run.
+    let stranger = get(&app, "/api/me");
+    assert_eq!((stranger.status(), stranger.body_text()), (Status::UNAUTHORIZED, String::from("page: log in first")));
+    let expired = get_as(&app, "/api/me", "old");
+    assert_eq!((expired.status(), expired.body_text()), (Status::UNAUTHORIZED, String::from("page: log in again")));
+    assert_eq!(get_as(&app, "/api/me", "broken").status(), Status::INTERNAL_SERVER_ERROR);
+    assert_eq!((users.lookups(), *runs.lock().unwrap()), (4, 2));
+
+    // The route did run, so an observer has it with the guard's error.
+    let seen = watcher.seen.lock().unwrap().clone();
+    assert_eq!(seen[5], "finished 401 /api/me log in first");
+}
+
+/// A handler by its name, which can't be registered without a guard that gives its user.
+fn rename(req: &Request, user: User) -> HandlerResult {
+    Ok(Response::text(format!("{} renames {}", user.name, req.path_param("id")?)))
+}
+
+#[test]
+fn two_guards_give_a_tuple() {
+    let users = Users::new();
+    let mut app = App::new();
+    app.post("/items/{id}", guarded(current_user(&users), rename));
+    let user = current_user(&users);
+    let admin_and_item = move |req: &Request| {
+        let user = user(req)?;
+        if !user.is_admin {
+            return Err(HttpError::forbidden("for administrators"));
+        }
+        Ok((user, req.path_param_i64("id")?))
+    };
+    app.delete("/items/{id}", guarded(admin_and_item, |_: &Request, (user, item): (User, i64)| {
+        Ok(Response::text(format!("{} deletes {}", user.name, item)))
+    }));
+
+    let renamed = app.handle(Request::new(Method::Post, "/items/7").with_header("Cookie", "session=b2"));
+    assert_eq!(renamed.body_text(), "bob renames 7");
+    let delete = |target: &str, token: &str| app.handle(Request::new(Method::Delete, target).with_header("Cookie", &format!("session={}", token)));
+    assert_eq!(delete("/items/7", "a1").body_text(), "ann deletes 7");
+    assert_eq!(delete("/items/7", "b2").status(), Status::FORBIDDEN);
+    assert_eq!(delete("/items/x", "a1").status(), Status::NOT_FOUND);
+    assert_eq!(users.lookups(), 4);
+}
+
 /// An error of a crate below the application, as `DbError` is.
 #[derive(Debug)]
 struct StoreError;

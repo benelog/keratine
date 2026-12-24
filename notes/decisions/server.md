@@ -181,6 +181,22 @@ There is one `Routes`, at the root of the `App`, which every group's closure get
   What is lost is a filter for one exact path or for a pattern with `*`; a filter that wants that reads `req.path()`.
   Keeping it beside the group's was rejected, since the shorter of the two ways would be the one that leaves a path open.
 
+A handler gets what a check found from `guarded(guard, handler)` (#157).
+`guard` is `Fn(&Request) -> Result<T, HttpError>`, `handler` is `Fn(&Request, T) -> HandlerResult`, and the two make a handler as any other, which `get` and the rest take.
+A filter gets a `&Request` and can't add to it, so a route behind a login filter looked its session up a second time in the handler, and a handler that left the lookup out compiled.
+Now the handler names the `User` that it takes, so it can't be registered without a guard that gives one, and the session is looked up once.
+The guard runs as part of its route, after the router: its error is answered as the handler's own, an observer sees it with the route's pattern, and it can read path parameters.
+So it isn't a way to close a prefix, which stays a group's `before`: a path with no route answers 404 without asking it.
+It is a function that returns `impl Fn(&Request) -> HandlerResult`, in `guard.rs`; Rattle infers the closures' types from its bounds and proves it with no answer, so neither a method on `App` nor a boxed struct was needed.
+
+- **Attributes on the request, as a servlet has.**
+  Rejected: a lookup by name at run time, which the design principles leave out, and a handler whose filter is missing would compile and fail on a request.
+- **Two guards that nest, `guarded(a, guarded(b, handler))`.**
+  It doesn't compile, since the inner one takes the request alone, and a form that took it would hand the values over as nested pairs or need a function for each count of guards.
+  A guard that calls both and returns a tuple is plain code, stops at the first that fails by `?`, and lets the second use what the first found.
+- **A guard for a whole group, whose value every handler of the group gets.**
+  Left out: `Routes` would need the value's type as a parameter, and each route names its guard in a few words as it is.
+
 Two routes of one method with the same shape panic as the second is registered (#153).
 The same shape is the same literals, parameters and `*` in the same places, whatever the parameters are called, as `/todos/{id}` and `/todos/{name}` have, and one path that two modules register.
 The first registered ran and the other never did, with nothing to say so; it is a bug in the application that is there at startup, so `Router::add` asserts it, as `PathPattern::parse` asserts a malformed pattern, and names both patterns.

@@ -21,6 +21,7 @@ mod app;
 mod body;
 mod date;
 mod error;
+mod guard;
 mod h2;
 /// A request's head, parsed with proved contracts; `keratine-client` reuses its field parsing for responses.
 pub mod head;
@@ -46,6 +47,7 @@ pub mod wire;
 pub use app::{App, BeforeResult, Draining, HandlerResult};
 pub use body::Body;
 pub use error::HttpError;
+pub use guard::guarded;
 pub use headers::Headers;
 pub use kera_json::{FromJson, Json, JsonError, ToJson};
 pub use method::Method;

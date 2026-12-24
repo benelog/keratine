@@ -139,7 +139,7 @@ Without it, `docker stop` waits its 10 seconds and kills the program, as Cloud R
 ## The core API at a glance
 
 ```rust
-use keratine::{App, Cookie, HttpError, Json, Request, Response, ServerConfig, Status};
+use keratine::{guarded, App, Cookie, HttpError, Json, Request, Response, ServerConfig, Status};
 
 let mut app = App::new();
 
@@ -186,6 +186,9 @@ app.path("/admin", |admin| {
 });
 app.after(|_: &Request, response: Response| response.with_header("X-Content-Type-Options", "nosniff"));
 
+// A handler that needs what a check found: current_user(&users) is a Fn(&Request) -> Result<User, HttpError>.
+app.get("/me", guarded(current_user(&users), |_: &Request, user: User| Ok(Response::json(&user))));
+
 // One shape for every error response, in place of the default.
 app.on_error(|_: &Request, error: &HttpError| {
     let shown = if error.status().is_server_error() { error.status().reason() } else { error.message() };
@@ -197,7 +200,7 @@ app.log_requests();
 app.start(8080)?.join();
 ```
 
-The crate of `keratine-core` is `keratine`: `App`, `Routes`, `Request`, `Response`, `HttpError`, `Status`, `Method`, `Headers`, `Cookie`, `SameSite`, `Server`, `ServerConfig`, `Listen`, `Shutdown`, `Stopped`, `HandlerResult`, `BeforeResult`, `RequestObserver`, and `Json`, `ToJson`, `FromJson`, `JsonError` passed on from `kera_json`.
+The crate of `keratine-core` is `keratine`: `App`, `Routes`, `Request`, `Response`, `HttpError`, `Status`, `Method`, `Headers`, `Cookie`, `SameSite`, `Server`, `ServerConfig`, `Listen`, `Shutdown`, `Stopped`, `HandlerResult`, `BeforeResult`, `guarded`, `RequestObserver`, and `Json`, `ToJson`, `FromJson`, `JsonError` passed on from `kera_json`.
 [references/web.md](references/web.md) has every method.
 
 JSON is code that the type writes:
@@ -243,6 +246,7 @@ The keratine-foundation skill has the rest of `kera_json`.
 - `before` filters run before routing, so they guard paths with no route too. A `before` or an `after` of a group is for the group's prefix and every path under it, by segment (`/admin` covers `/admin/x` and not `/administrators`) and however the path is percent-encoded, also for routes that were registered outside the group. There is no `before_path`: a filter for some paths goes in a group.
 - `app`'s `before` filters run first, then an outer group's, then an inner one's; `after` filters run the other way round, `app`'s last. Within one prefix, both run in the order they were registered.
 - A `before` filter returns `Result<Option<Response>, HttpError>`, and its error is answered, logged and observed as a handler's is: through `on_error` if there is one, and a 5xx with its message in the log alone.
+- A filter can't hand a handler anything. `guarded(guard, handler)` does: the guard's value is the handler's second argument, its error answers as the handler's own does, and the handler can't be registered without it. Two guards are one closure that returns a tuple; [references/web.md](references/web.md#filters) shows both.
 - `app.after` sees every response that `App::handle` makes: a handler's, a `before` filter's, an error page's. It has to return a response.
 - `Response` is a value: each `with_` method returns the changed response, so a call whose result is dropped changes nothing.
 - `with_header` replaces a field of that name and `add_header` keeps it, as two `Set-Cookie` lines need; `with_cookie` adds.
