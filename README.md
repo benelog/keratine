@@ -62,6 +62,10 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   `Response::stream("text/csv", next)` calls `next` for each piece once the client has taken the last, so an export of any size holds a piece or two in memory and its first rows go before its last are read.
   `body_channel` gives a sender that any thread pushes into, for progress or events, and a client that listens to a quiet one holds no worker, over HTTP/1.1 and HTTP/2, so a server has many more listeners than threads.
   A body that fails halfway ends so that its client can tell, and one whose client leaves frees what made it.
+* **Server-sent events.**
+  `event_stream()` gives a handler its response and a sender that any thread sends an `Event` with, so a page follows progress or notifications with the browser's own `EventSource`.
+  Listeners take no thread and no worker, a quiet stream says a comment every 15 seconds so that no proxy closes it, and a browser that comes back after a restart says the last id that it saw (`Request::last_event_id`).
+  A listener that falls 64 KiB behind is ended, to come back for what it missed, rather than go on with a gap.
 * **CORS in one call.**
   `Cors::origins(&["https://app.example.com"]).methods(&[Method::Put]).headers(&["Content-Type"]).add_to(&mut app)`, from `keratine-cors`, lets a page on that origin call the application, or one group of it: it answers the browser's preflight, also where a login check runs first, and puts the headers on error pages too, so that the page reads a 404 or a 500 as one.
   A list that no browser would match, and any origin together with credentials, stop the program as it starts.
@@ -114,7 +118,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `kera-template` | `kera_template` | HTML and text templates, compiled at build time into typed Rust functions |
 | `kera-embed` | `kera_embed` | Files built into a program at build time, in place of `include_bytes!`, each with its SHA-256 and, if asked, a gzip copy |
 | `example-todo` | | A todo list with a JSON API and a page from a template, on SQLite, MySQL, PostgreSQL or a libSQL server by a URL |
-| `example-stream` | | An export and a stream of ticks whose bodies are made as they are sent, for `curl -N` |
+| `example-stream` | | An export and server-sent events whose bodies are made as they are sent, for `curl -N`, and a page that shows the events |
 
 ## Requirements
 
@@ -763,7 +767,8 @@ The crypto crates' constant time, and that their secrets are wiped, are not prov
 - **Stopping on SIGTERM:**
   - `docker stop` of a container running `example-todo` ends it with exit code 0 in about a quarter of a second, under runc, where it is PID 1, and under gVisor's runsc, where before it was killed with 137 and 143.
   - A request in flight at the signal gets its whole response, and an idle HTTPS connection gets close_notify; "Stopping on a signal, within a deadline (#56)" in `notes/decisions/stopping.md` lists the runs.
-  - `curl -N` shows each row of `example-stream`'s `/export` and each line of its `/ticks` as it is made, over HTTP/1.1 and with `--http2-prior-knowledge`.
+  - `curl -N` shows each row of `example-stream`'s `/export` and each event of its `/events` as it is made, over HTTP/1.1 and with `--http2-prior-knowledge`.
+  - Headless Chrome shows the events of `example-stream`'s page over HTTP/1.1, and after a restart of the server comes back by itself with its `Last-Event-ID` and misses none; "Server-sent events (#181)" in `notes/decisions/responses.md` has the run.
   - With `--drain 3`, `example-todo` answers `curl` with `Connection: close`, and over HTTP/2, for the 3 seconds after SIGTERM, then refuses a connection and exits 0; "Draining before stopping, for Kubernetes (#62)" in `notes/decisions/stopping.md` lists the runs.
   - On a kind cluster under load from outside, a rollout of three pods of `example-todo` failed 42 to 68 requests with no drain, each refused or closed before its answer, and none with `--drain 3` or `--drain 15`; the same section lists the runs, and `tools/rollout/run.sh` repeats them.
 - **A container's CPU quota:**

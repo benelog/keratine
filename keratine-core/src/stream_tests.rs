@@ -23,7 +23,7 @@ impl Drop for Dropped {
     }
 }
 
-fn wait_for(what: &str, holds: impl Fn() -> bool) {
+pub(crate) fn wait_for(what: &str, holds: impl Fn() -> bool) {
     let started = Instant::now();
     while !holds() {
         assert!(started.elapsed() < Duration::from_secs(5), "never: {}", what);
@@ -31,16 +31,16 @@ fn wait_for(what: &str, holds: impl Fn() -> bool) {
     }
 }
 
-fn config() -> ServerConfig {
+pub(crate) fn config() -> ServerConfig {
     ServerConfig { workers: 4, http2: true, ..ServerConfig::default() }
 }
 
-fn start(app: App) -> Server {
+pub(crate) fn start(app: App) -> Server {
     app.start_at("127.0.0.1:0").unwrap()
 }
 
 /// An app whose `/` answers with what `make` makes, once.
-fn serving(config: ServerConfig, response: Response) -> App {
+pub(crate) fn serving(config: ServerConfig, response: Response) -> App {
     let mut app = App::new();
     app.get("/", move |_: &Request| Ok(response.clone()));
     app.get("/health", |_: &Request| Ok(Response::text("ok")));
@@ -54,16 +54,16 @@ fn connect(port: u16) -> TcpStream {
     stream
 }
 
-fn send(port: u16, request: &str) -> TcpStream {
+pub(crate) fn send(port: u16, request: &str) -> TcpStream {
     let mut stream = connect(port);
     stream.write_all(request.as_bytes()).unwrap();
     stream
 }
 
-const GET: &str = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+pub(crate) const GET: &str = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
 
 /// Reads a byte at a time up to and with `end`.
-fn read_to(stream: &mut TcpStream, end: &str) -> String {
+pub(crate) fn read_to(stream: &mut TcpStream, end: &str) -> String {
     let mut out = Vec::new();
     let mut byte = [0u8; 1];
     while !out.ends_with(end.as_bytes()) {
@@ -76,7 +76,7 @@ fn read_to(stream: &mut TcpStream, end: &str) -> String {
 }
 
 /// The next chunk of a chunked body; empty at its end.
-fn read_chunk(stream: &mut TcpStream) -> Vec<u8> {
+pub(crate) fn read_chunk(stream: &mut TcpStream) -> Vec<u8> {
     let line = read_to(stream, "\r\n");
     let size = usize::from_str_radix(line.trim(), 16).unwrap();
     let mut data = vec![0u8; size + 2];
@@ -93,7 +93,7 @@ fn read_rest(stream: &mut TcpStream) -> Vec<u8> {
 }
 
 /// An HTTP/2 client that has asked for `/` on stream 1 and read its head.
-fn h2_get(port: u16) -> H2Client {
+pub(crate) fn h2_get(port: u16) -> H2Client {
     let mut client = H2Client::connect(port, &[]);
     client.get(1, "/");
     loop {
@@ -107,7 +107,7 @@ fn h2_get(port: u16) -> H2Client {
 }
 
 /// The next DATA of stream 1 that has bytes or ends it.
-fn h2_piece(client: &mut H2Client) -> (Vec<u8>, bool) {
+pub(crate) fn h2_piece(client: &mut H2Client) -> (Vec<u8>, bool) {
     loop {
         let (header, payload) = client.frame().expect("a frame");
         assert_ne!(header.kind, frame::RST_STREAM, "{:?}", payload);

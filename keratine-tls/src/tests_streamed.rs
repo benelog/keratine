@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use keratine::{body_channel, App, HttpError, Listen, Request, Response, Server, ServerConfig};
+use keratine::{body_channel, event_stream, App, Event, HttpError, Listen, Request, Response, Server, ServerConfig};
 use keratine_client::{ClientError, StreamingResponse};
 
 use crate::tests::{client, tls, tls_port};
@@ -153,5 +153,51 @@ fn what_a_thread_sends_comes_as_it_is_sent() {
         assert!(read(response, 1).is_empty() && response.is_ended());
     }
     drop(responses);
+    assert_eq!(stopped.join().unwrap().cut, 0);
+}
+
+#[test]
+fn events_come_as_they_are_sent_to_more_listeners_than_workers() {
+    let senders = Arc::new(Mutex::new(Vec::new()));
+    let listening = senders.clone();
+    let mut app = App::new();
+    app.get("/events", move |_: &Request| {
+        let (sender, response) = event_stream();
+        listening.lock().unwrap().push(sender);
+        Ok(response)
+    });
+    app.get("/health", |_: &Request| Ok(Response::text("ok")));
+    // Four workers, and six listeners each way.
+    let server = serve(app);
+    let ways = ways(&server);
+    let mut listeners = Vec::new();
+    for (http2, origin) in &ways {
+        for _ in 0..6 {
+            let response = get(*http2, &format!("{}/events", origin));
+            assert_eq!((response.header("Content-Type"), response.header("Cache-Control")), (Some("text/event-stream"), Some("no-cache")));
+            listeners.push(response);
+        }
+    }
+    let events = [
+        (Event::new("one"), "data: one\n\n"),
+        (Event::new("first\r\nsecond\rthird\n").with_name("note").unwrap(), "event: note\ndata: first\ndata: second\ndata: third\ndata: \n\n"),
+        (Event::new("{\"done\":3}").with_id(3).unwrap(), "id: 3\ndata: {\"done\":3}\n\n"),
+    ];
+    for (event, text) in &events {
+        // Each is read before the next is sent.
+        senders.lock().unwrap().retain(|sender| sender.send(event).is_ok());
+        for listener in &mut listeners {
+            assert_eq!(String::from_utf8(read(listener, text.len())).unwrap(), *text);
+        }
+        for (http2, origin) in &ways {
+            assert_eq!(read(&mut get(*http2, &format!("{}/health", origin)), 2), b"ok");
+        }
+    }
+    assert_eq!(senders.lock().unwrap().len(), 18);
+    let stopped = thread::spawn(move || server.stop());
+    for listener in &mut listeners {
+        assert!(read(listener, 1).is_empty() && listener.is_ended());
+    }
+    drop(listeners);
     assert_eq!(stopped.join().unwrap().cut, 0);
 }

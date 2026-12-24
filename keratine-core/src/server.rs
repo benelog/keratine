@@ -66,7 +66,7 @@ use crate::head::{self, Refusal};
 use crate::poll::{Interest, Poll, Signal};
 use crate::secure::{Arrived, Link, Outgoing, Secure};
 use crate::shutdown::{self, Shutdown};
-use crate::stream::{is_turn_over, Bell, BodySource, Flow, Piece};
+use crate::stream::{is_turn_over, Bell, BodySource, Flow, Piece, Quiet};
 use crate::unsent::{Pace, Place, Unsent, Wait, Waiter};
 use crate::wire::{self, Chunk, Inbox};
 use kera_h2::rules::Preface;
@@ -225,6 +225,8 @@ const LONGEST_WAIT_MILLIS: u64 = 250;
 const SWEEP_MILLIS: u64 = 100;
 /// How often, at most, the poller logs how many responses were cut for `max_unsent_bytes`.
 const SAY_CUT_MILLIS: u64 = 1000;
+/// How often, at most, the poller looks for quiet bodies to ask again.
+const QUIET_LOOK_MILLIS: u64 = 1000;
 /// How often the poller looks again at a shard whose workers are all out, to tell whether it is stuck.
 const STUCK_LOOK_MILLIS: u64 = 20;
 /// A century, as far off as a deadline is that doesn't fit in an `Instant`.
@@ -284,6 +286,8 @@ pub(crate) struct Shared {
     queued: AtomicUsize,
     /// Every HTTP/2 connection that hasn't closed, for the poller's timeouts and for `stop`.
     h2s: Mutex<Vec<Arc<H2Conn>>>,
+    /// The bodies whose sources ask to be asked again when they have been quiet for a while (#181).
+    pub(crate) quiet: Quiet,
     /// For tests, what holds a worker where another may come between (#94, #148), and what stays off meanwhile.
     #[cfg(test)]
     pub(crate) window: Window,
@@ -1058,6 +1062,7 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
         unsent,
         queued: AtomicUsize::new(0),
         h2s: Mutex::new(Vec::new()),
+        quiet: Quiet::new(),
         #[cfg(test)]
         window: Window::new(),
         #[cfg(test)]
@@ -1292,6 +1297,7 @@ fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
     let mut resume_accepting: Option<Instant> = None;
     let mut last_sweep = Instant::now();
     let mut last_said = Instant::now();
+    let mut last_quiet_look = Instant::now();
     let mut has_begun_stopping = false;
     // The shard that the next connection goes to: they take turns.
     let mut next_shard = 0usize;
@@ -1391,6 +1397,10 @@ fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
         if now.saturating_duration_since(last_said) >= Duration::from_millis(SAY_CUT_MILLIS) {
             last_said = now;
             say_cut(shared);
+        }
+        if now.saturating_duration_since(last_quiet_look) >= Duration::from_millis(QUIET_LOOK_MILLIS) {
+            last_quiet_look = now;
+            shared.quiet.ring_overdue();
         }
         if now.saturating_duration_since(last_sweep) >= Duration::from_millis(SWEEP_MILLIS) {
             last_sweep = now;

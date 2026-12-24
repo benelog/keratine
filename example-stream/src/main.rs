@@ -1,19 +1,46 @@
-//! Responses whose bodies are made as they are sent, to watch with `curl -N`.
+//! Responses whose bodies are made as they are sent, to watch with `curl -N` or in a browser.
 //!
 //! `bazel run //example-stream:stream -- [PORT]` serves on the loopback, on 8080 by default, over HTTP/1.1 and over HTTP/2
 //! with prior knowledge:
 //!
 //! - `/export?rows=5&delay=500` is a CSV file, one row at a time, each made once the client has taken the last, after a
 //!   delay that stands for a query. The server pulls it, so it needs no thread of its own.
-//! - `/ticks` is told the time that the program has run, once a second, by one thread for every client. A client that
-//!   listens holds no worker.
+//! - `/events` is a stream of server-sent events, one for each second, sent by one thread to every client. A client that
+//!   listens holds no worker. Its ids are the seconds since 1970, so a client that comes back, even to a server that was
+//!   started again meanwhile, gets the seconds that it missed.
+//! - `/` is a page that shows them, with the browser's `EventSource`.
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use keratine::{body_channel, with, App, BodySender, HandlerResult, Request, Response, SendError, ServerConfig, Shutdown};
+use keratine::{event_stream, with, App, Event, EventSender, HandlerResult, HttpError, Request, Response, ServerConfig, Shutdown};
+
+/// The most seconds that a client which comes back is told of.
+const MOST_MISSED: u64 = 60;
+
+const PAGE: &str = r#"<!doctype html>
+<meta charset="utf-8">
+<title>Events</title>
+<h1>Seconds</h1>
+<p id="state">connecting</p>
+<ol id="events"></ol>
+<script>
+const events = new EventSource("/events");
+const say = text => { document.getElementById("state").textContent = text; };
+const add = text => {
+  const item = document.createElement("li");
+  item.textContent = text;
+  document.getElementById("events").append(item);
+};
+events.onopen = () => say("listening");
+// The browser tries again by itself.
+events.onerror = () => say("away");
+events.addEventListener("welcome", event => add("welcome: " + event.data));
+events.onmessage = event => add(event.lastEventId + ": " + event.data);
+</script>
+"#;
 
 fn export(req: &Request) -> HandlerResult {
     let rows = req.param("rows").and_then(|rows| rows.parse::<u64>().ok()).unwrap_or(5);
@@ -34,31 +61,70 @@ fn export(req: &Request) -> HandlerResult {
     Ok(response.attachment("squares.csv"))
 }
 
-/// The clients of `/ticks`.
-#[derive(Clone, Default)]
+/// The clients of `/events`, and the last second that they were told.
+#[derive(Clone)]
 struct Listeners {
-    senders: Arc<Mutex<Vec<BodySender>>>,
+    told: Arc<Mutex<Told>>,
+}
+
+struct Told {
+    last: u64,
+    senders: Vec<EventSender>,
+}
+
+/// A second, as two lines.
+fn second(at: u64) -> Result<Event, HttpError> {
+    Event::new(format!("second {}\nof its minute", at % 60)).with_id(at)
 }
 
 impl Listeners {
-    fn add(&self) -> Response {
-        let (sender, receiver) = body_channel(16 * 1024);
-        // Before the response is returned, only `try_send`: nothing takes from the queue yet.
-        let _ = sender.try_send("listening\n");
-        self.senders.lock().unwrap().push(sender);
-        Response::from_source("text/plain; charset=utf-8", receiver.endless())
+    fn new(now: u64) -> Listeners {
+        Listeners { told: Arc::new(Mutex::new(Told { last: now, senders: Vec::new() })) }
     }
 
-    /// Tells everyone, without waiting for a client that is slow, which misses this one, and forgets those that have gone.
-    fn tell(&self, text: &str) {
-        self.senders.lock().unwrap().retain(|sender| sender.try_send(text) != Err(SendError::Closed));
+    /// Under one lock, so that no second is told between what the client missed and its place in the list.
+    fn add(&self, req: &Request) -> HandlerResult {
+        let (sender, response) = event_stream();
+        let mut told = self.told.lock().unwrap();
+        // What isn't one of the ids is a client that comes for the first time.
+        let seen = req.last_event_id().and_then(|id| id.parse::<u64>().ok());
+        let welcome = seen.map_or(String::from("hello"), |seen| format!("back after {}", seen));
+        let mut events = vec![Event::new(welcome).with_name("welcome")?];
+        let first = seen.unwrap_or(told.last).saturating_add(1).max(told.last.saturating_sub(MOST_MISSED));
+        for missed in first..=told.last {
+            events.push(second(missed)?);
+        }
+        for event in &events {
+            // The client that is too far behind already gets a part, and comes back for the rest.
+            if sender.send(event).is_err() {
+                break;
+            }
+        }
+        told.senders.push(sender);
+        Ok(response)
     }
+
+    /// Tells everyone each second up to `now`, and forgets those that have gone or fallen behind.
+    fn tell(&self, now: u64) -> Result<(), HttpError> {
+        let mut told = self.told.lock().unwrap();
+        for at in told.last.saturating_add(1)..=now {
+            let event = second(at)?;
+            told.senders.retain(|sender| sender.send(&event).is_ok());
+            told.last = at;
+        }
+        Ok(())
+    }
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
 fn app(listeners: &Listeners) -> App {
     let mut app = App::new();
     app.get("/export", export);
-    app.get("/ticks", with(listeners, |listeners: &Listeners, _: &Request| Ok(listeners.add())));
+    app.get("/events", with(listeners, |listeners: &Listeners, req: &Request| listeners.add(req)));
+    app.get("/", |_: &Request| Ok(Response::html(PAGE)));
     app.after(keratine_gzip::filter);
     app.log_requests();
     app.config(ServerConfig { http2: true, ..ServerConfig::default() });
@@ -68,13 +134,12 @@ fn app(listeners: &Listeners) -> App {
 fn run() -> std::io::Result<()> {
     let shutdown = Shutdown::subscribe()?;
     let port = std::env::args().nth(1).unwrap_or_else(|| String::from("8080"));
-    let listeners = Listeners::default();
+    let listeners = Listeners::new(unix_seconds());
     let server = app(&listeners).start_at(&format!("127.0.0.1:{}", port))?;
-    thread::spawn(move || {
-        let started = Instant::now();
-        loop {
-            thread::sleep(Duration::from_secs(1));
-            listeners.tell(&format!("{} s\n", started.elapsed().as_secs()));
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_millis(200));
+        if let Err(error) = listeners.tell(unix_seconds()) {
+            let _ = writeln!(std::io::stderr(), "stream: {}", error);
         }
     });
     server.stop_on(shutdown);
@@ -91,28 +156,52 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use keratine_test::TestClient;
+    use keratine_test::{TestClient, TestResponse};
 
     #[test]
     fn exports_every_row() {
-        let app = app(&Listeners::default());
+        let app = app(&Listeners::new(0));
         let mut client = TestClient::new(&app);
         let export = client.get("/export?rows=3&delay=0");
         export.assert_status(200).assert_header("Content-Type", "text/csv; charset=utf-8");
         assert_eq!(export.text(), "id,square\r\n1,1\r\n2,4\r\n3,9\r\n");
     }
 
+    fn next(response: &TestResponse) -> String {
+        String::from_utf8(response.next_piece().unwrap()).unwrap()
+    }
+
     #[test]
     fn tells_those_that_listen() {
-        let listeners = Listeners::default();
+        let listeners = Listeners::new(100);
         let app = app(&listeners);
-        let mut client = TestClient::new(&app);
-        let ticks = client.get("/ticks");
-        assert_eq!(ticks.next_piece(), Some(b"listening\n".to_vec()));
-        listeners.tell("1 s\n");
-        assert_eq!(ticks.next_piece(), Some(b"1 s\n".to_vec()));
-        drop(ticks);
-        listeners.tell("2 s\n");
-        assert!(listeners.senders.lock().unwrap().is_empty());
+        let mut client = TestClient::new(&app).with_header("Accept-Encoding", "gzip");
+        let events = client.get("/events");
+        events.assert_status(200).assert_header("Content-Type", "text/event-stream").assert_header("Cache-Control", "no-cache");
+        // The gzip filter leaves it, since a compressor would hold an event back.
+        assert_eq!(events.header("Content-Encoding"), None);
+        assert_eq!(next(&events), "event: welcome\ndata: hello\n\n");
+        listeners.tell(101).unwrap();
+        assert_eq!(next(&events), "id: 101\ndata: second 41\ndata: of its minute\n\n");
+        drop(events);
+        listeners.tell(102).unwrap();
+        assert!(listeners.told.lock().unwrap().senders.is_empty());
+    }
+
+    #[test]
+    fn tells_a_client_that_comes_back_what_it_missed() {
+        let listeners = Listeners::new(100);
+        let app = app(&listeners);
+        let mut back = TestClient::new(&app).with_header("Last-Event-ID", "98");
+        let events = back.get("/events");
+        assert_eq!(
+            next(&events),
+            "event: welcome\ndata: back after 98\n\nid: 99\ndata: second 39\ndata: of its minute\n\nid: 100\ndata: second 40\ndata: of its minute\n\n"
+        );
+        // An id is the client's text: one from the future, one that is none, and one from long ago.
+        for (id, seconds) in [("18446744073709551615", 0), ("-1; DROP", 0), ("0", 61)] {
+            let events = TestClient::new(&app).with_header("Last-Event-ID", id).get("/events");
+            assert_eq!(next(&events).matches("\nid: ").count(), seconds, "{}", id);
+        }
     }
 }

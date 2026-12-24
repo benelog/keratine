@@ -45,6 +45,13 @@ pub trait BodySource: Send {
     fn is_endless(&self) -> bool {
         false
     }
+
+    /// How long the server leaves the source alone after a `NotYet` before it asks again by itself, to within a second or
+    /// so, for a source that says something when nothing has happened for a while. It takes no thread and no worker
+    /// meanwhile. `None`, the default, waits for the waker however long. Asked once, as `is_endless` is.
+    fn longest_quiet(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// Tells the server that a source which said `NotYet` has more. Any thread may wake it, as often as it likes; one body's
@@ -223,7 +230,7 @@ impl BodySender {
         self.end(Err(error));
     }
 
-    fn end(&self, end: Result<(), HttpError>) {
+    pub(crate) fn end(&self, end: Result<(), HttpError>) {
         let waker = {
             let mut queue = self.channel.queue.lock().unwrap();
             if queue.end.is_none() {
@@ -314,12 +321,16 @@ impl BodySource for BodyReceiver {
 
 impl Drop for BodyReceiver {
     fn drop(&mut self) {
-        let mut queue = self.channel.queue.lock().unwrap();
-        queue.is_closed = true;
-        queue.bytes = Vec::new();
-        if queue.waiting > 0 {
-            self.channel.room.notify_all();
-        }
+        // A sender may live on for long, and there is no body left to wake. Dropped once the lock is let go.
+        let _waker = {
+            let mut queue = self.channel.queue.lock().unwrap();
+            queue.is_closed = true;
+            queue.bytes = Vec::new();
+            if queue.waiting > 0 {
+                self.channel.room.notify_all();
+            }
+            queue.waker.take()
+        };
     }
 }
 
@@ -345,7 +356,14 @@ pub(crate) struct Flow {
 
 impl Flow {
     pub(crate) fn new(source: Box<dyn BodySource>, bell: Bell, what: String) -> Flow {
+        let mut bell = bell;
+        bell.quiet = source.longest_quiet();
         let bell = Arc::new(bell);
+        if bell.quiet.is_some() {
+            if let Some(shared) = bell.shared.upgrade() {
+                shared.quiet.add(&bell);
+            }
+        }
         let rung = bell.clone();
         let is_endless = source.is_endless();
         Flow { source, waker: BodyWaker::new(move || rung.ring()), bell, is_endless, what, made: 0 }
@@ -382,17 +400,38 @@ pub(crate) struct Bell {
     /// An HTTP/2 connection, and the body's stream.
     stream: Option<(Weak<H2Conn>, u32)>,
     shared: Weak<Shared>,
+    /// The source's `longest_quiet`.
+    quiet: Option<Duration>,
+    /// When the source was last asked, in milliseconds since `began`; kept only for one with a `longest_quiet`.
+    asked: AtomicU64,
+    began: Instant,
 }
 
 impl Bell {
     pub(crate) fn new(shared: Weak<Shared>, stream: Option<(Weak<H2Conn>, u32)>) -> Bell {
-        Bell { rung: AtomicBool::new(false), token: AtomicU64::new(NOWHERE), stream, shared }
+        let (rung, token, asked) = (AtomicBool::new(false), AtomicU64::new(NOWHERE), AtomicU64::new(0));
+        Bell { rung, token, stream, shared, quiet: None, asked, began: Instant::now() }
     }
 
     /// Before the source is asked: what was sent before now, it sees.
     fn clear(&self) {
+        if self.quiet.is_some() {
+            self.asked.store(self.now(), Ordering::SeqCst);
+        }
         self.token.store(NOWHERE, Ordering::SeqCst);
         self.rung.store(false, Ordering::SeqCst);
+    }
+
+    /// Milliseconds since `began`.
+    fn now(&self) -> u64 {
+        u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Whether the source hasn't been asked for its `longest_quiet`. More than it, since both times are cut to a whole
+    /// millisecond, and a source asked just before its time says nothing until the next.
+    fn is_overdue(&self) -> bool {
+        let unasked = self.now().saturating_sub(self.asked.load(Ordering::SeqCst));
+        self.quiet.is_some_and(|quiet| u128::from(unasked) > quiet.as_millis())
     }
 
     pub(crate) fn is_rung(&self) -> bool {
@@ -426,5 +465,45 @@ impl Bell {
         if token != NOWHERE {
             queue_woken(shared, token);
         }
+    }
+}
+
+/// The bodies whose sources are asked again after a `longest_quiet`, which the poller looks through about once a second.
+///
+/// One list for the server, since a timer or a thread for each would undo what a quiet body saves.
+pub(crate) struct Quiet {
+    bells: Mutex<Vec<Weak<Bell>>>,
+}
+
+impl Quiet {
+    pub(crate) fn new() -> Quiet {
+        Quiet { bells: Mutex::new(Vec::new()) }
+    }
+
+    fn add(&self, bell: &Arc<Bell>) {
+        self.bells.lock().unwrap().push(Arc::downgrade(bell));
+    }
+
+    /// Has a worker ask each source whose time has come, and forgets the bodies that have ended. The caller holds no lock
+    /// of the server's.
+    pub(crate) fn ring_overdue(&self) {
+        let mut overdue = Vec::new();
+        self.bells.lock().unwrap().retain(|bell| match bell.upgrade() {
+            Some(bell) => {
+                if bell.is_overdue() {
+                    overdue.push(bell);
+                }
+                true
+            }
+            None => false,
+        });
+        for bell in overdue {
+            bell.ring();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        self.bells.lock().unwrap().len()
     }
 }

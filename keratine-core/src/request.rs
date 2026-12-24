@@ -141,6 +141,13 @@ impl Request {
         self.headers.get("Content-Type")
     }
 
+    /// The id of the last event that the client got before its stream of events broke, its `Last-Event-ID`; `None` for one
+    /// that comes for the first time, or that got no event with an id. It is the client's text, as any header is, so what
+    /// doesn't read as an id counts as none.
+    pub fn last_event_id(&self) -> Option<&str> {
+        self.header("Last-Event-ID").filter(|id| !id.is_empty())
+    }
+
     /// The peer's address, for a request that came over the network.
     pub fn remote_addr(&self) -> Option<&str> {
         match &self.remote_addr {

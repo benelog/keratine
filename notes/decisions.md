@@ -16,7 +16,7 @@ The limit was 300 lines until 21 December 2026, set when one file of 1,094 lines
 - `decisions/building.md`, building a program: "A release build: `--config=release` (#57)", "Editing without the proof: `--config=unproved` (#167)".
 - `decisions/routes.md`, routes, filters and handlers: "A filter that fails (#155)", "A group, and the filters for its prefix (#114, #156)", "What a check found, for the handler: `guarded` (#157)", "A handler's state: `with` (#168)", "Two routes of the same shape (#153)", "CORS: `keratine-cors` (#183)".
 - `decisions/requests.md`, what a request carries: "What the parser refuses (#136)", "A parameter read as a type (#172)", "A form with files: `kera-multipart` (#182)".
-- `decisions/responses.md`, responses and errors: "A response's body (#159)", "A body made as it is sent (#180)", "A file name in `attachment` (#154)", "Cookies (#151, #166)", "A header that can't be sent (#152)", "An error's headers, code and cause (#158)".
+- `decisions/responses.md`, responses and errors: "A response's body (#159)", "A body made as it is sent (#180)", "Server-sent events (#181)", "A file name in `attachment` (#154)", "Cookies (#151, #166)", "A header that can't be sent (#152)", "An error's headers, code and cause (#158)".
 - `decisions/server.md`, how the server takes connections and answers them: "The server", "Where it listens, in the log and in the error (#169)".
 - `decisions/workers.md`, the server's workers: "Shards of workers, and how many (#59)", "Processors and memory from the control group (#67)".
 - `decisions/stopping.md`, stopping the server: "Stopping on a signal, within a deadline (#56)", "Draining before stopping, for Kubernetes (#62)", "A drain from code, and a readiness route (#75)".

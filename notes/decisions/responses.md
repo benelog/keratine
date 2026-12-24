@@ -95,7 +95,7 @@ Pieces aren't gathered into larger ones: each goes as it comes, since the server
 **A body that is quiet.**
 Over HTTP/1.1 its connection is parked, in its own phase, with an `epoll` event that says only that the peer has gone (`EPOLLRDHUP`), since bytes that come belong to a next request that nobody reads yet, and would report without end.
 A client that closes its own side alone and goes on reading counts as gone; no browser and no common client does that, and telling it from one that left takes a write.
-A client that vanishes with no FIN shows only when something is written to it, so a program whose stream may be quiet for long sends something now and then.
+A client that vanishes with no FIN shows only when something is written to it, so a program whose stream may be quiet for long sends something now and then, or has the server ask it again (`longest_quiet`, #181).
 The waker puts the connection into its shard's queue of work, as an HTTP/2 connection with requests waiting is put there.
 Arming `EPOLLOUT` from the waking thread was rejected, since it races the worker that parks the connection, and needs the table's lock on a thread of the program's.
 A wake that comes between `NotYet` and the parking isn't lost: it sets a flag (`Bell`), which the worker looks at after it has parked the connection.
@@ -135,6 +135,85 @@ The first piece is read before the second is made; a body of 64 MiB whose client
 A bug planted for each failed the test meant for it: the look at `Bell` after parking left out, for each protocol, the bound on the output, the writer not told to come back, `EPOLLRDHUP` not asked for, a stalled body kept, endless bodies not told of the stop, a failure sent as a clean end, for each protocol, chunks to an HTTP/1.0 client, the source asked for a `HEAD`, a reset stream's source kept, and a sender not woken when its client goes.
 Two of these had passed every test at first, the wake over HTTP/2 and the writer not told, and got tests of their own (`a_wake_before_the_source_has_answered_counts`, `a_body_that_waits_for_a_writer_is_not_forgotten`).
 With `example-stream`, `curl -N` showed a row of `/export?rows=3&delay=400` every 400 ms and a line of `/ticks` every second, over HTTP/1.1 and with `--http2-prior-knowledge`, on 25 December 2026; SIGTERM with two of the latter open ended the program in 100 ms with status 0.
+`/ticks` has since become `/events` ("Server-sent events (#181)").
+
+## Server-sent events (#181)
+
+A page that shows something as it happens listens with the browser's `EventSource` (WHATWG HTML, 9.2, "Server-sent events"), whose stream is an ordinary response of the type `text/event-stream` that doesn't end.
+`event_stream()` gives an `EventSender` and the `Response`; `Event` is one event, and `Request::last_event_id` is where a client that comes back left off.
+It is a small layer over `body_channel(..)` and `endless()`, in `keratine-core/src/event.rs`.
+
+**An `Event` is a value that writes itself.**
+Its `Display` is the wire's text, so a program that needs another queue, or a sender that waits, sends `event.to_string()` through a `BodySender`.
+
+- **Any text is data.**
+  A CR, an LF and a CR LF each end a line in the format, so each starts a new `data:` line, and arrives as an LF; that the three can't be told apart on arrival is the format's.
+  A client drops one space after the colon, so one is always written, and data that begins with a space keeps it.
+  Data of no bytes still takes its line, since a client drops an event with none.
+- **A name and an id are refused, not cleaned, if a control character is in them.**
+  A line break would add a field, and a client ignores an id with a NUL.
+  The rest of the control characters go with them, since no name or id needs one, and an id comes back in a header field.
+  An id with a space at an end is refused too, since a header field loses it, and the id that comes back would be another.
+  The error is a 500 for the log, as `Cookie`'s are, and doesn't show the text.
+
+**A listener that falls behind is ended.**
+`EventSender::send` never waits, since the thread that tells many clients must not be held up by the slowest.
+Once 64 KiB wait, it says `SendError::Full`, and the stream ends in good order after what is queued.
+An `EventSource` then comes back by itself with the last id that it got, and a program that sends what came after that id loses nothing; if what it missed is more than 64 KiB, it gets that much more at each return.
+
+- **To skip the event and go on**, which a program that keeps `BodySender`s may do.
+  Rejected as the default: neither the page nor the program would see the gap.
+- **To drop the oldest that wait.**
+  Rejected: it is the same gap, elsewhere.
+- **A setting for the queue's size.**
+  Left out until something needs it; `body_channel` takes one.
+
+**The server asks a quiet stream again, so nobody sends the comment.**
+A quiet stream needs a line now and then: a proxy closes a connection that says nothing for 30 to 60 seconds, and a client that vanished without closing shows only when something is written to it.
+The standard suggests a comment every 15 seconds or so.
+`BodySource::longest_quiet` is how long a source may be left alone after a `NotYet` before the server asks it again, and the source of `event_stream` gives a comment when it is asked and has said nothing for 15 seconds.
+The poller wakes four times a second in any case, and once a second it looks through one list of such bodies and has a worker ask those whose time has come, so a listener costs an entry in the list and, while it is quiet, one short turn of a worker every 15 seconds.
+The comment comes 15 to a little over 16 seconds after the last event.
+A stream with news gets none.
+
+- **A thread or a timer for each listener.**
+  Rejected: it would undo what #180 gained.
+- **One thread of the events' own, started with the first stream.**
+  Rejected: it needs the same list, and is a thread that no one stops and that a program didn't ask for, where the poller is there already and ends with the server.
+- **The program's own thread, through a method that sends a comment.**
+  Rejected: it is forgotten, and nothing shows that until a proxy is in front; and a program whose events come from its handlers has no such thread.
+- **HTTP/2's PING from the server.**
+  Rejected: it does nothing for HTTP/1.1, and a proxy counts what a stream sends.
+
+Over HTTP/2 the comment does a second thing: `kera-h2` ends a connection whose client sends 1,000 PINGs with no DATA between them, and a comment is DATA.
+A vanished client isn't found at the first comment: the write goes into the socket's buffer, and Linux gives up on the peer when its retransmissions run out, about 15 minutes after with its default `net.ipv4.tcp_retries2`, or at once if the peer's machine answers with a reset.
+That time is Linux's documentation's, and wasn't measured here.
+A `TCP_USER_TIMEOUT` on the socket would shorten it, for which std has `setsockopt_user_timeout`; it was left out here, since it would hold for every response and not for events alone.
+
+**No list of listeners in core.**
+The program keeps its senders in a `Vec` behind a `Mutex`, or in a map by user or by job, and tells them with `retain(|listener| listener.send(&event).is_ok())`, which forgets those that have gone.
+A type for it was rejected: what a listener that comes back missed is the program's to know, and it has to be sent under the same lock that puts the listener in the list, or an event falls between the two.
+`references/web.md` of `keratine-web` and `example-stream` show that lock.
+
+**What the response says.**
+`Cache-Control: no-cache` goes with it.
+nginx's `X-Accel-Buffering: no` is left to the program, since it names one proxy's setting.
+`keratine-gzip` passes the stream on, as any body that isn't in memory.
+A stop ends the stream at once and a drain doesn't, as for any endless body.
+
+**Tests.**
+`keratine-core/src/event_tests.rs` reads what `Event` writes with the standard's own steps ("Interpreting an event stream"), and has the comment over HTTP/1.1 and over HTTP/2, the stream that falls behind, and a list that forgets who left.
+`keratine-tls/src/tests_streamed.rs` has six listeners each over HTTP/2 with TLS, HTTP/1.1 with TLS and HTTP/1.1 in cleartext, on a server of four workers, read with `send_streaming`, each event before the next is sent, while `/health` answers.
+A bug planted for each failed the test meant for it: a CR taken for no line break, the space after the colon left out, a name and an id not checked, a full stream that goes on, a source that is never asked again, one asked again only much later, and a comment at every `NotYet`.
+The tests also found that a sender kept its body's waker after the client had gone, and so the server's entry for it, for as long as the program kept the sender; the receiver now lets go of it.
+
+**In a browser.**
+Headless Chrome 159 with a profile of its own opened `example-stream`'s page over HTTP/1.1 on 25 December 2026, read over its DevTools protocol.
+The page showed `welcome: hello` and a second at a time, `second 26\nof its minute` with its line break, up to the id 1798140331.
+SIGTERM then ended the server with status 0, and the page's `onerror` came at once.
+The server was started again 4 seconds later, and 6 seconds after the stream had ended the browser asked by itself with `Last-Event-ID: 1798140331`, got `welcome: back after 1798140331`, the six seconds that it had missed, and then each new one as it came.
+`curl -N` showed the same events over HTTP/1.1 and with `--http2-prior-knowledge`, and `Last-Event-ID: abc` got a first visit's.
+A quiet stream of a program with no thread of its own, the sample of `references/web.md`, said its comment to `curl` 15.4 seconds after its last event.
 
 ## A file name in `attachment` (#154)
 

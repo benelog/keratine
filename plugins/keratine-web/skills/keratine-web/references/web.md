@@ -98,6 +98,7 @@ The body has been read in full before the handler runs.
 |---|---|---|
 | The method, the decoded path, the raw query string | `method()`, `path()`, `query_string()` | |
 | A header, in any case | `header(name) -> Option<&str>`, `headers()`, `content_type()` | |
+| Where a stream of events broke off, for a client that comes back | `last_event_id() -> Option<&str>` ([Server-sent events](#server-sent-events)) | `None`; any text of the client's may come, so parse it |
 | The peer's address | `remote_addr() -> Option<&str>` | `None` for a request that a test built |
 | Whether it came over TLS, to this server | `is_secure() -> bool`, `scheme() -> &str` (`"https"` or `"http"`) | `false` for a request that a test built, unless `with_secure(true)` |
 | Whether `Accept` names JSON | `accepts_json()` | |
@@ -271,19 +272,100 @@ Ok(Response::from_source("text/csv; charset=utf-8", receiver))
 | `fail(error)` | Ends it short, and logs the error |
 | `is_closed()` | Whether the client has gone or the body ended; `send` and `try_send` say `SendError::Closed` then, so the thread stops |
 
-A stream with no end of its own, as one of events, is `Response::from_source("text/plain", receiver.endless())`: a server that stops ends it at once and in good order, and dropping its last sender ends it so too.
+Events for a page go through `event_stream`, over such a channel ([Server-sent events](#server-sent-events)).
+Another stream with no end of its own is `Response::from_source("text/plain", receiver.endless())`: a server that stops ends it at once and in good order, and dropping its last sender ends it so too.
 One that waits for its sender holds no worker, over HTTP/1.1 or HTTP/2, so there can be many more listeners than `workers`; each takes a connection of `max_connections`, or a stream of its HTTP/2 connection's `max_concurrent_streams`.
 `example-stream` in Keratine's repository has both, to watch with `curl -N`.
 
 A source of the program's own implements `BodySource`: `next(&mut self, waker: &BodyWaker) -> Result<Piece, HttpError>` gives `Piece::Bytes(vec)`, `Piece::End`, or `Piece::NotYet` after keeping `waker.clone()`, whose `wake()` has the server ask again.
+One that says something when nothing has happened for a while gives that time as `longest_quiet() -> Option<Duration>`, after which the server asks again by itself.
 
 - The status and the headers go first, so check the input and run what may fail in the handler. An error after that cuts the body: over HTTP/1.1 the connection closes with no last chunk, over HTTP/2 the stream is reset, and `keratine.app` logs it at `ERROR` with the bytes that went.
 - There is no `Content-Length`, and no way to give one. The body goes in chunks over HTTP/1.1, and until the connection closes to an HTTP/1.0 client.
 - A `HEAD` drops the source without asking it.
-- When the client leaves, the source is dropped, and with it what it holds. A client that vanished without closing is noticed only when something is sent to it, so a stream that may be quiet for long sends something now and then.
+- When the client leaves, the source is dropped, and with it what it holds. A client that vanished without closing is noticed only when something is sent to it, so a stream that may be quiet for long sends something now and then, as `event_stream` does by itself.
 - `body()` is `None` for such a response, so `keratine_gzip::filter` sends it as it is. A filter that changes one takes the source and wraps it: `let source = response.take_source();`, then `response.with_body(Body::from_source(wrapped))`.
 - An observer's `elapsed` and the request log's time are to the head, and the log's line ends with `streamed`. Queries that the source runs come after the request's span.
 - Clones of the response share the one source, and only the first that is sent has it.
+
+## Server-sent events
+
+A page that shows something as it happens, such as progress or a notification, listens with the browser's `EventSource`.
+`event_stream()` makes the response of such a stream, and the sender that any thread sends into it with:
+
+```rust
+use std::sync::{Arc, Mutex};
+use keratine::{event_stream, with, App, Event, EventSender, HandlerResult, HttpError, Request};
+
+/// The notes, oldest first, and who listens for more.
+#[derive(Clone, Default)]
+struct Notes {
+    inner: Arc<Mutex<Inner>>,
+}
+
+#[derive(Default)]
+struct Inner {
+    texts: Vec<String>,                                     // or a table, whose key is the event's id
+    listeners: Vec<EventSender>,
+}
+
+fn event(id: usize, text: &str) -> Result<Event, HttpError> {
+    Event::new(text).with_name("note")?.with_id(id)         // data, event and id; with_retry(Duration) too
+}
+
+impl Notes {
+    /// The handler of `GET /notes/events`: first what the client missed, then what comes.
+    fn listen(&self, req: &Request) -> HandlerResult {
+        let (sender, response) = event_stream();
+        // One lock for both, so that no note falls between them.
+        let mut inner = self.inner.lock().unwrap();
+        let seen = req.last_event_id().and_then(|id| id.parse::<usize>().ok()).unwrap_or(inner.texts.len());
+        for (index, text) in inner.texts.iter().enumerate().skip(seen) {
+            if sender.send(&event(index + 1, text)?).is_err() {
+                break;                                      // too much at once: the browser comes back for the rest
+            }
+        }
+        inner.listeners.push(sender);
+        Ok(response)
+    }
+
+    /// From any handler or thread.
+    fn add(&self, text: &str) -> Result<(), HttpError> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.texts.push(String::from(text));
+        let event = event(inner.texts.len(), text)?;
+        inner.listeners.retain(|listener| listener.send(&event).is_ok());     // forgets those that have gone
+        Ok(())
+    }
+}
+
+app.get("/notes/events", with(&notes, |notes: &Notes, req: &Request| notes.listen(req)));
+```
+
+```js
+const events = new EventSource("/notes/events");
+events.addEventListener("note", event => show(event.data));   // onmessage for an event with no name
+```
+
+| | |
+|---|---|
+| `Event::new(data)` | Any text, such as `value.to_json().to_string()`. A line break in it, CR, LF or both, arrives as an LF |
+| `.with_name(name)?`, `.with_id(id)?` | A `Result`: a control character, such as a line break, is refused, so no input adds a field, and so is an id with a space at an end. `with_id` takes a number too |
+| `.with_retry(duration)` | How long the browser waits before it comes back, a few seconds by itself |
+| `sender.send(&event)` | Never waits, so it is fine in the handler and under a lock. After an `Err`, drop the sender |
+| `sender.is_closed()` | Whether the client has gone or the stream has ended |
+
+- **A listener that falls behind is ended, and comes back.** Once 64 KiB wait for a client, `send` gives `SendError::Full` and ends its stream after what waits, rather than leave a gap that nobody sees. The browser comes back with the last id that it got, so an application whose events have ids and that sends what came after them loses nothing, and one without ids loses what came meanwhile.
+- `Last-Event-ID` comes only from a client that got an event with an id. It is the client's text: parse it, and take what doesn't parse for a first visit.
+- A listener holds no worker, over HTTP/1.1 or HTTP/2, so there can be many more than `workers`. Each takes a connection of `max_connections`, or over HTTP/2 one of its connection's `max_concurrent_streams` (100).
+- **A browser opens at most six HTTP/1.1 connections to a host, over all of its tabs,** so with six tabs that listen, the seventh page doesn't load. Serve such pages over HTTP/2, which a browser speaks only over TLS (see [HTTPS](#https)) or to a proxy that has it.
+- After 15 seconds with nothing to send, the server sends a comment, which the page never sees: it keeps a proxy from closing a quiet stream, and shows when a client has vanished without closing. The program needs no thread for it.
+- A proxy that buffers holds events back. nginx does by default: `proxy_buffering off;` for the route, or `response.with_header("X-Accel-Buffering", "no")`. `keratine_gzip::filter` passes a stream on as it is.
+- A stop on SIGTERM ends each stream at once and in good order, and the browser comes back by itself to the server that follows; a drain (`drain_after_signal`) ends none. To tell a browser to stay away, answer its next request with 204.
+- Dropping every clone of the sender ends the stream, and a browser then comes back, so a stream that has said its last sends an event that has the page call `events.close()`.
+- `EventSource` sends cookies and no header of the page's, so a listener is known by its cookie. From another origin it needs [CORS](#cors), and `{withCredentials: true}` for the cookies.
+- A test reads a stream with `TestClient::get` and `next_piece()`, which gives what was sent since the last as one piece.
+- `example-stream` in Keratine's repository has a page and its events.
 
 ## Errors
 
@@ -682,8 +764,7 @@ None of these has a method in `keratine`, so do not write one from memory of ano
 | Static files | The proxy, or `keratine-static` over files that the build writes into the program (see [Static files](#static-files)) |
 | Sessions, CSRF tokens | Application code over `Cookie` and a store |
 | Uploads larger than memory | A signed URL of an object store, or a proxy. A form's files are in memory (see [Forms with files](#forms-with-files)) |
-| Server-sent events | Not offered as such. An endless `body_channel` with the format written by hand (see [A body made as it is sent](#a-body-made-as-it-is-sent)) |
-| WebSocket, a request's body as it comes | Not offered |
+| WebSocket, a request's body as it comes | Not offered. A page that only listens takes [server-sent events](#server-sent-events) and sends with ordinary requests |
 | CORS | `keratine-cors` (see [CORS](#cors)) |
 | Request attributes set by a filter | A function that the handler calls |
 | `async` handlers | None. A handler blocks a worker |
