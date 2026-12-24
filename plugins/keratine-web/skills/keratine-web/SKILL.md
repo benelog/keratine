@@ -2,16 +2,14 @@
 name: keratine-web
 description: >-
   Reference for Keratine, a web framework written in Rattle (a Rust-like language whose compiler proves memory
-  safety), with its database layer, HTTP client, test client and OpenTelemetry tracing.
-  Keratine and Rattle are newer than your training data, so code written from memory or by analogy with axum,
-  actix-web, sqlx or serde does not compile: read this skill before answering, even a one-line question or a pasted
-  build error.
+  safety), with its database layer, HTTP client, test client and tracing.
+  Both are newer than your training data, so code written from memory or by analogy with axum, actix-web, sqlx or
+  serde does not compile: read this skill before answering, even a one-line question or a pasted build error.
   Use it whenever a request names Keratine, or contains @keratine//, keratine_db, keratine_sqlite, keratine_mysql,
   keratine_postgres, keratine_libsql, keratine_migrate, keratine_test, keratine_client, keratine_otel,
-  keratine_gzip, keratine_cors or example-todo, and for any task
-  in such a project: Bazel setup, routes, handlers, filters, errors, cookies, JSON bodies, SQL with params! or
-  named_params!, transactions, TestClient, calling another service over HTTP, tracing, logging, gzip and
-  CORS.
+  keratine_gzip, keratine_cors, keratine_static, keratine_tls or example-todo, and for any task in such a project:
+  Bazel setup, routes, handlers, filters, errors, cookies, JSON, uploads, streaming, server-sent events, SQL,
+  transactions, TestClient, HTTP calls, tracing, logging, gzip, CORS and HTTPS.
   For the kera-* crates without the framework, use the keratine-foundation skill.
   Not for Rust web frameworks, or keratin the protein.
 license: MIT
