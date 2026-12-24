@@ -5,7 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use kera_otlp::{ExporterConfig, Sink};
-use keratine::{App, HttpError, Json, Method, Refused, Request, RequestObserver, Response, Status};
+use keratine::{App, BodyWaker, HttpError, Json, Method, Piece, Refused, Request, RequestObserver, Response, Status};
 use keratine_db::{params, Connect, Connection, Database, DbError, DbTarget, ErrorKind, PoolConfig, Row, Value};
 
 use crate::sql::summarize;
@@ -147,6 +147,35 @@ fn a_request_and_its_statements_share_a_trace() {
         let server_start: u64 = server.str_field("startTimeUnixNano").unwrap().parse().unwrap();
         assert!(start >= server_start);
     }
+}
+
+#[test]
+fn a_body_made_as_it_is_sent_comes_after_its_request_s_span() {
+    let (mut app, otel, keeper) = setup();
+    let db = Database::new(Fake, PoolConfig::default()).observed(otel.clone());
+    app.get("/export", move |_: &Request| {
+        db.query("SELECT id FROM item", params![])?;
+        let (db, mut pages) = (db.clone(), 0);
+        Ok(Response::stream("text/csv", move || {
+            pages += 1;
+            if pages > 2 {
+                return Ok(None);
+            }
+            Ok(Some(format!("{}\n", db.query("SELECT id FROM page", params![])?.len()).into_bytes()))
+        }))
+    });
+    let mut response = app.handle(Request::new(Method::Get, "/export"));
+    let mut source = response.take_source().unwrap();
+    let waker = BodyWaker::new(|| {});
+    while source.next(&waker).unwrap() != Piece::End {}
+    let spans = spans(&otel, &keeper);
+    let names: Vec<String> = spans.iter().map(|span| span.str_field("name").unwrap()).collect();
+    assert_eq!(names, vec!["SELECT item", "GET /export", "SELECT page", "SELECT page"]);
+    // The span is the request's until its head, with the handler's statement in it; the body's have traces of their own.
+    let trace = |at: usize| spans[at].str_field("traceId").unwrap();
+    assert_eq!(trace(0), trace(1));
+    assert!(trace(2) != trace(1) && trace(3) != trace(2));
+    assert!(spans[2].get("parentSpanId").is_none());
 }
 
 #[test]

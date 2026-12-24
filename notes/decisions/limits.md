@@ -131,6 +131,8 @@ Measured first ("Responses that slow clients leave waiting (#122)" in `notes/loa
 What counts is each response that waits, whole, since its memory is let go only when the last of it has gone, and the bytes that an HTTP/2 connection has for a socket that takes no more.
 A response counts from the first time that it can't go as it is written, so one that goes in one write never comes near the count.
 
+A body made as it is sent (#180) counts for the piece that waits, and none is asked for while one does (`responses.md`, "A body made as it is sent (#180)").
+
 **A body that is the program's own bytes counts for what is held of it, which is little or nothing (#159).**
 Such a body, as `keratine-static` sends, takes no memory however many clients wait for it, and cutting one frees none, so counting it whole would cut honest downloads to make room that is there already.
 What is held of it does count: over HTTP/1.1 the up to 64 KiB that were copied behind the head, until they have gone, and over TLS the piece of 64 KiB that was protected last; over HTTP/2 the frames that wait for the socket, which are a copy, but nothing while the stream waits for the client's windows.

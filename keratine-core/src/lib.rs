@@ -40,6 +40,7 @@ mod server;
 mod shutdown;
 mod state;
 mod status;
+mod stream;
 mod unsent;
 mod url;
 /// The bytes of HTTP/1.1 with no IO, framed with proved contracts; `keratine-client` reads responses with it.
@@ -62,6 +63,7 @@ pub use server::{Listen, Server, ServerConfig, Stopped};
 pub use shutdown::Shutdown;
 pub use state::with;
 pub use status::Status;
+pub use stream::{body_channel, BodyReceiver, BodySender, BodySource, BodyWaker, Piece, SendError};
 pub use percent::{percent_decode, percent_encode};
 pub use url::parse_query;
 
@@ -69,3 +71,5 @@ pub use url::parse_query;
 mod tests;
 #[cfg(test)]
 mod h2_tests;
+#[cfg(test)]
+mod stream_tests;

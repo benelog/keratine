@@ -97,6 +97,7 @@ Redirects are not followed: the test asserts the status and the `Location`.
 | `TestResponse` | |
 |---|---|
 | `status() -> u16`, `header(name)`, `text()` | The parts |
+| `next_piece() -> Option<Vec<u8>>` | The next piece of a body made as it is sent, `None` at its end, for one that has no end; `text()` and what is built on it read such a body whole. Both panic if it fails or gives nothing for 5 seconds |
 | `json()` | The body as `Json`; panics with the body if it is not JSON |
 | `assert_status(u16)`, `assert_header(name, value)`, `assert_contains(text)` | Each panics with the body in the message, and returns the response so they chain |
 | `response()` | The `keratine::Response` itself |

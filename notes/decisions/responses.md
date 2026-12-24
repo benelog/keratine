@@ -11,8 +11,8 @@ A body is now a `Body`, made by `From` out of a `Vec<u8>` or a `&'static [u8]`; 
 Only a call whose argument has no type of its own, such as `.collect()`, has to name `Vec<u8>` now.
 
 **What a filter sees: `body() -> Option<&[u8]>`.**
-`None` is for a body that isn't in memory whole, of which there is none yet.
-A filter has to say what it does with such a body before there is one, so the day that there is, it compiles and does that.
+`None` is for a body that isn't in memory whole, of which there was none until #180.
+A filter had to say what it does with such a body before there was one, so the day that there was, it compiled and did that.
 `keratine-gzip` was the filter to try it on: `wants_gzip` is false for `None`, and the response goes on as it came.
 
 - **`body() -> &[u8]` with an `is_whole()` beside it.**
@@ -21,7 +21,7 @@ A filter has to say what it does with such a body before there is one, so the da
   Rejected for now: every filter would take one step more to the same `Option`, and nothing else about a body is of use to one yet.
 
 `body_text()` still gives a `String`.
-It is for looking at, in tests and logs, and never was the body itself, since it replaces what isn't UTF-8; it will be empty for a body that isn't in memory, and its doc sends a filter to `body`.
+It is for looking at, in tests and logs, and never was the body itself, since it replaces what isn't UTF-8; it is empty for a body that isn't in memory, and its doc sends a filter to `body`.
 
 **How the bytes go.**
 Over HTTP/1.1 the head and the first of the body are copied together up to 64 KiB, the piece that a secure layer is given at a time, so a small response still goes in one write and one record, and the rest of a larger one goes from where it is.
@@ -32,19 +32,109 @@ A vectored write of the head and the body would copy nothing in cleartext, and w
 Over HTTP/2 `ServerConnection::respond` takes a `Vec<u8>` or a `&'static [u8]`, as std's `Cow`, since `kera-h2` knows nothing of `keratine-core`; the DATA frames are still written into the connection's output, which is one copy, where there were two.
 What waits for a slow client and is the program's own is not counted as memory; `decisions/limits.md` ("Responses that wait for their clients (#122)") says how.
 
-**How a streamed body would join.**
-What `Body` holds is private, so a third kind breaks no `match`: it needs a constructor of its own, and `body()` is `None` for it.
-How it is produced, by a worker that blocks or by a callback as the socket takes it, is open, and so are these, which it has to settle:
+A body that is made as it is sent is a third kind, which breaks no `match`, since what `Body` holds is private; the next section is about it.
 
-- **Its length.**
-  `response_bytes` and `response_parts` write `Content-Length` from the body; one of unknown length needs chunks over HTTP/1.1, and the end of the connection for an HTTP/1.0 client.
-- **The bytes as they come.**
-  `Outgoing` already sends one run of bytes and then turns to the next, which is where the next piece would be asked for; `kera-h2`'s server takes a whole body, and would need to take one in parts, as its client's `send_data` does.
-- **`Response` is `Clone`.**
-  What makes a stream mostly isn't, so either clones share it, or `Clone` goes; no filter in this repository clones a response.
-- **A filter that changes a stream,** as one that compresses it would, needs a way to take the body out of the response and wrap it, which can be added beside `body()`.
-- **`max_unsent_bytes`** would count what has been produced and not yet sent, as `held` in `Outgoing` does now.
-- **A failure halfway** has no status left to say it with, and has to end short, as a cut response does.
+## A body made as it is sent (#180)
+
+A large export was a `Vec<u8>` made whole before its first byte went, and a response that has no end couldn't be made at all.
+`Response::stream(content_type, next)` calls `next` for each piece as the client takes the last, and `Response::from_source(content_type, source)` takes a `BodySource`, whose `next(&mut self, &BodyWaker) -> Result<Piece, HttpError>` gives `Bytes`, `NotYet` or `End`.
+`body_channel(max_bytes)` makes a `BodySender`, which any thread pushes into, and a `BodyReceiver`, which is such a source.
+
+**A source that the server pulls from, with a sender on top.**
+Decided on 24 December 2026.
+The server asks for the next piece only when the client has taken what came before, so the memory for a body is bounded by the pull itself, and an export needs no thread, no queue and no limit to set.
+A source with nothing to give says `NotYet` and keeps the waker, and the body holds no worker until something wakes it.
+
+- **A pull alone, that waits for its next piece.**
+  Rejected: a stream of events would hold a worker for each client that listens, so as many listeners as workers would stop the server.
+- **A sender alone, which each handler's thread writes into.**
+  Rejected as the base: every export would need a thread and a queue, and a queue's limit is a second bound beside the one that the client's reading gives.
+  It is a source of some 200 lines over the pull, and the server knows nothing of it.
+- **An `io::Read`.**
+  Rejected: it has no way to say "nothing yet" that brings a waker, and a program that has a reader wraps it in a closure of four lines.
+
+**A full queue: the program chooses at each call.**
+`send` waits for room, and `try_send` returns `SendError::Full` at once with nothing queued.
+An export's own thread wants to wait, since there is nothing else for it to do; a thread that tells many clients must not, since the slowest would hold up all of them, and what to do instead, such as to drop the client or to skip a message, is the program's to know.
+A setting of the channel was rejected, since the call is where the reader of the code asks which it is, and one that panics or drops in silence was never in question.
+A piece larger than `max_bytes` goes into an empty queue, so no piece waits for ever.
+`send` in the handler itself, before it returns the response, would wait for a server that hasn't got the source yet, and hold the worker for good; its documentation says to use `try_send` there, as nothing in a type could tell the two apart.
+Both say `SendError::Closed` once the client has gone, which ends a thread's loop; a client that takes nothing is gone after `write_timeout`, so `send` waits no longer than that.
+
+**How a body ends.**
+`End` or `finish` ends it in good order: the last chunk, or END_STREAM.
+A failure has no status left to say it with, so the body ends short, in a way that the client can tell: over HTTP/1.1 the connection closes with no last chunk, over TLS with no close_notify either, and over HTTP/2 the stream is reset with `INTERNAL_ERROR`, and the connection's others go on.
+An HTTP/1.0 client in cleartext can't tell, since the connection's end is its only sign of the body's end.
+The error goes to `keratine.app` at `ERROR` as a 5xx does, with the request's method and path and how many bytes went.
+
+- **A sender dropped without `finish` fails the body.**
+  A thread that returns early with `?` would otherwise make a truncated export look whole.
+  Of an endless body it is the end, since such a body has no whole to fall short of.
+- **An error page when the first piece already fails** was rejected: the server would have to hold the head until the first piece is there, which a quiet stream of events may take an hour to have, and whose client waits for the head to know that it is connected.
+  A handler checks what it can before it returns.
+
+**Its length isn't known.**
+There is no `Content-Length`; over HTTP/1.1 the body goes in chunks, and to an HTTP/1.0 client until the connection's end, with `Connection: close`.
+A `HEAD`, a 204 and a 304 get the head alone, and the source is dropped without a call.
+Letting a program state a length that it knows, as for a download copied from elsewhere, was left out: the server would have to check it against what the source gives, and nothing here needs it yet.
+
+**What bounds the memory.**
+Over HTTP/1.1 the next piece is asked for once the last has gone to the socket whole.
+Over HTTP/2 it is asked for while the stream's own window has room (`data_room`) and the connection has at most 256 KiB for its socket, those in the writer's hands counted.
+So a body holds a piece or two, whatever its length, and the size of a piece is the program's.
+A piece that waits counts under `max_unsent_bytes`, and one whose client takes nothing for `write_timeout` is cut, both as for a whole body (`limits.md`); a quiet body, which has nothing to send, has no deadline.
+It does take a place under `max_connections`, and over HTTP/2 under `max_concurrent_streams`, so 100 quiet streams fill one connection.
+
+**Where the source runs.**
+On a worker, with no lock of the server held, so a source that takes its time holds that worker and nothing else.
+Over HTTP/1.1 the worker that has the connection goes on with its body; over HTTP/2 each pull is a task among the connection's requests, under the same share of the workers.
+A worker lets others have their turn after 20 ms with one body, so a few fast downloads don't take every worker.
+Pieces aren't gathered into larger ones: each goes as it comes, since the server can't know that a small piece isn't the one that a client waits for, so a program that writes rows joins some KiB of them itself.
+`BodyReceiver` gives all that is queued as one piece, which does this for a sender.
+
+**A body that is quiet.**
+Over HTTP/1.1 its connection is parked, in its own phase, with an `epoll` event that says only that the peer has gone (`EPOLLRDHUP`), since bytes that come belong to a next request that nobody reads yet, and would report without end.
+A client that closes its own side alone and goes on reading counts as gone; no browser and no common client does that, and telling it from one that left takes a write.
+A client that vanishes with no FIN shows only when something is written to it, so a program whose stream may be quiet for long sends something now and then.
+The waker puts the connection into its shard's queue of work, as an HTTP/2 connection with requests waiting is put there.
+Arming `EPOLLOUT` from the waking thread was rejected, since it races the worker that parks the connection, and needs the table's lock on a thread of the program's.
+A wake that comes between `NotYet` and the parking isn't lost: it sets a flag (`Bell`), which the worker looks at after it has parked the connection.
+The waker holds the server weakly, so a thread that keeps one keeps no connection alive, and a wake for a body that has ended does nothing.
+
+**The source is dropped by a worker.**
+Its `Drop` is the program's code, and may give a database connection back or take a lock, so where the poller finds a client gone or a deadline past, it hands the source to a worker instead.
+
+**A server that stops.**
+`stop` closes new work and lets what is open finish within `stop_timeout`, which is right for an export and useless for a stream of events, which would take the whole time at every stop and be cut.
+So a source says whether it is endless (`is_endless`, `BodyReceiver::endless`): the server ends such a body in good order at once, and any other goes on until `stop_timeout` and is then cut, and counted.
+Ending every body that is quiet was rejected, since an export that waits for its query is quiet too.
+While the server drains, nothing is ended: clients are told to go elsewhere for their next request, and a stream goes on until the stop.
+
+**`Response` stays `Clone`.**
+Its clones share the one source, which goes with the first that is sent or asked, and the others fail as a body that failed.
+Taking `Clone` away would have broken programs that keep a response of bytes to send again, for the sake of a kind that they don't use.
+
+**What a filter does with it.**
+`body()` is `None`, as #159 had it, so `keratine-gzip` passes it on as it came, with its `Vary`.
+Compressing it was left out: a compressor that holds bytes back until it has a block would hold an event back too, and `kera-gzip` has no flush.
+`take_source()` takes the source out, for a filter that puts its own around it with `with_body(Body::from_source(..))`.
+
+**What an observer and the log say.**
+`finished` comes when the response is final, which is before the first piece, so `elapsed` is the time to the head and the size is unknown; the log's line ends with `streamed` to say so.
+Moving `finished` to the body's end was rejected: it comes on the request's thread with nothing between it and `started` (`observers.md`), and a stream of events would show in the log when it ends, a day later.
+A query that a source runs therefore comes after its request's span has ended, and gets a trace of its own.
+
+**A database export.**
+`query_each` calls back for each row and returns at the last, so it can't be the inside of a pull, which returns after each piece.
+An export pages by key instead, one query a piece, which also gives its connection back to the pool between two, or runs `query_each` on a thread of its own with `send`.
+
+**Tests.**
+`keratine-core/src/stream_tests.rs` has each of these over HTTP/1.1 and over HTTP/2 where both have it.
+The first piece is read before the second is made; a body of 64 MiB whose client doesn't read stops being made after a few pieces, and then comes whole; a client that leaves, by closing or by a reset, has its source dropped while the body is quiet; one that takes nothing is cut after `write_timeout`; forty quiet bodies on two workers leave `/health` answering; and no wake is lost with four threads that push into one body.
+`keratine-tls/src/tests_streamed.rs` sends 50 MB over TLS with both protocols and has a source fail halfway, read by `keratine-client`.
+A bug planted for each failed the test meant for it: the look at `Bell` after parking left out, for each protocol, the bound on the output, the writer not told to come back, `EPOLLRDHUP` not asked for, a stalled body kept, endless bodies not told of the stop, a failure sent as a clean end, for each protocol, chunks to an HTTP/1.0 client, the source asked for a `HEAD`, a reset stream's source kept, and a sender not woken when its client goes.
+Two of these had passed every test at first, the wake over HTTP/2 and the writer not told, and got tests of their own (`a_wake_before_the_source_has_answered_counts`, `a_body_that_waits_for_a_writer_is_not_forgotten`).
+With `example-stream`, `curl -N` showed a row of `/export?rows=3&delay=400` every 400 ms and a line of `/ticks` every second, over HTTP/1.1 and with `--http2-prior-knowledge`, on 25 December 2026; SIGTERM with two of the latter open ended the program in 100 ms with status 0.
 
 ## A file name in `attachment` (#154)
 

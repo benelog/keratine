@@ -117,6 +117,7 @@ So in a server, a library, or anything long-lived:
 - **Don't glob-import library modules.** `use std::vec::*`, `std::io::*`, `std::alloc::*`, `std::os::linux::*`, `core::slice::*` and others bring unchecked functions (`at`, `extend_from_own`) that hide yours, and globs of both `io` and `fs` make `read` and `write` ambiguous. Import names one by one.
 - **In plain Rattle, `Mutex::lock()` and `JoinHandle::join()` return the value, not a `Result`.** In the dialect they work as in Rust, with `.unwrap()`.
 - **Dropping a `JoinHandle` detaches the thread.**
+- **`Arc` has no `new_cyclic`.** A value that holds a `Weak` of its own `Arc` keeps it in a `OnceLock<Weak<T>>`, set right after `Arc::new`, as the server's `Shared` does (#180).
 - **`format!` options work,** but contracts say nothing about what a hole with options prints. That only matters in `.rt` code with contracts.
 - **A loose collection is another type than the lawful one.** Convert between them with `from_native` and `into_native` when dialect code hands a map to `.rt` code.
 
@@ -405,6 +406,7 @@ These came from proving rustls-webpki, rustls-pki-types and untrusted as the dia
   `[says(0), says(1)].concat()`, where `says` returns `[Answer; 2]`, gave `` `[[Answer; 2]; 5]` has no method `concat` in scope `` (#184); `.into_iter().flatten().collect::<Vec<Answer>>()` does the same.
 - **A constant that calls a `const fn`, or holds a range, needs `const_eval = True`.**
   Without it: ``the codegen interfaces don't describe `core::slice::RefSlice`, so one is out of date, or a constant needs it and the crate's rule lacks `const_eval = True` ``.
+  An unproved build takes such a constant, so the refusal comes only once the proof is on (`keratine-test`, #180).
   `const LOOK_AGAIN: Duration = Duration::from_millis(50)` in `keratine-client`, a crate written from scratch, gave the same error for `core::time::Duration`; a constant of milliseconds as a `u64` needs no flag.
   `const LINGER: Duration = Duration::from_secs(1)` in `keratine-core` gave it again, in `rattle contracts`, the first step of a proved build, which an unproved build skips.
   A constant in a test module gives it as well, as `const LIMIT: Duration` in `keratine-db`'s tests did (#184), and there a function that returns the `Duration` does.

@@ -21,13 +21,18 @@
 //! answered 503 at once (#63). A stream's body takes its room in the server's `Budget` through `kera_h2::Room`, and
 //! one that finds none is answered 503 too. A head that the HTTP/1.1 path would refuse is refused as it comes, before
 //! any of that, by `Http1Rules` (#140).
+//!
+//! A response's body that is made as it is sent (`stream.rs`, #180) is a job too: a worker asks its source for pieces while
+//! the client's windows and the bytes that wait for the socket leave room, and then leaves the stream until `due` finds
+//! that there is room again, or its source wakes it. The source is asked without the connection's lock, and dropped
+//! without it. Everything that lets go of the lock after a change does so through `unlock`, which looks at both.
 
 use std::collections::VecDeque;
 use std::net::{Shutdown, SocketAddr};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use kera_h2::{ErrorCode, Event, Field, HeadCheck, RequestHead, ServerConnection};
@@ -37,10 +42,11 @@ use crate::head;
 use crate::pieces::Pieces;
 use crate::poll::Interest;
 use crate::secure::{Arrived, Link};
-use crate::server::{admit, job_done, make_room, park_h2, queue_jobs, rearm as rearm_in, refusal as refusal_of, take_turn, Shared, Tracked, READS_PER_TURN};
+use crate::server::{admit, do_work, job_done, let_go_later, make_room, park_h2, queue_jobs, rearm as rearm_in, refusal as refusal_of, take_turn, Shared, Tracked, READS_PER_TURN};
+use crate::stream::{is_turn_over, Bell, BodySource, Flow, Piece};
 use crate::unsent::{Pace, Place, Unsent, Wait, Waiter};
 use crate::wire;
-use crate::{Body, Method, Refused, Request, Response, ServerConfig, Status};
+use crate::{App, Body, Method, Refused, Request, Response, ServerConfig, Status};
 
 /// How long a connection that has sent its GOAWAY keeps reading, and dropping, what the client still sends, so that
 /// closing it doesn't reset the connection before the client has read the GOAWAY.
@@ -75,11 +81,31 @@ pub(crate) struct H2Conn {
 
 /// A connection's requests that wait for a worker, behind its turn in the server's ring (#60).
 pub(crate) struct Queue {
-    pub(crate) waiting: VecDeque<Event>,
+    pub(crate) waiting: VecDeque<Task>,
     /// Its requests that workers have taken and not yet answered.
     pub(crate) in_hand: usize,
     /// Whether it is in the ring, which it is while a request waits and fewer than its limit are in hand.
     pub(crate) in_ring: bool,
+}
+
+/// What a connection has for a worker.
+pub(crate) enum Task {
+    /// A request to run, or one that the server refuses.
+    Answer(Event),
+    /// The body of this stream has room for more.
+    Pull(u32),
+}
+
+/// A body that is made as it is sent.
+struct Streamed {
+    id: u32,
+    /// `None` while a worker asks it for a piece.
+    flow: Option<Flow>,
+    /// A `Task::Pull` for it waits or is in hand.
+    is_pulled: bool,
+    /// Its source had nothing, and hasn't woken it since.
+    is_quiet: bool,
+    is_endless: bool,
 }
 
 struct State {
@@ -91,6 +117,11 @@ struct State {
     /// Bytes that the socket hasn't taken yet, on the wire's terms, in the order they are to go; while a worker
     /// writes, those it took out are not here, and come back to the front if the socket doesn't take them all.
     unsent: Pieces,
+    /// The bytes that the worker which writes outside the lock took, some of which may have gone; it means nothing while
+    /// none is out.
+    in_writer: usize,
+    /// The bodies that are made as they are sent and haven't ended.
+    bodies: Vec<Streamed>,
     /// Who writes outside the lock, shared with that worker, which looks at it without the lock; while one does, no
     /// one else writes, and what is added to `unsent` is its to send.
     writer: Arc<Writer>,
@@ -121,12 +152,12 @@ struct State {
 /// A request of a connection, for a worker to answer.
 pub(crate) struct Job {
     conn: Arc<H2Conn>,
-    event: Event,
+    task: Task,
 }
 
 impl Job {
-    pub(crate) fn new(conn: Arc<H2Conn>, event: Event) -> Job {
-        Job { conn, event }
+    pub(crate) fn new(conn: Arc<H2Conn>, task: Task) -> Job {
+        Job { conn, task }
     }
 }
 
@@ -233,6 +264,8 @@ impl H2Conn {
             link,
             proto,
             unsent: Pieces::default(),
+            in_writer: 0,
+            bodies: Vec::new(),
             writer: writer.clone(),
             stalled_since: None,
             token: None,
@@ -311,11 +344,102 @@ impl H2Conn {
         !state.unsent.is_empty() && !state.writer.is_out()
     }
 
+    /// Whether a body that finds too many bytes in a writer's hands has it come back to the lock, where it would otherwise
+    /// let go without a word and leave the body to the next sweep.
+    #[cfg(test)]
+    pub(crate) fn has_its_writer_come_back(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        // The worker that wrote last may be about to let go.
+        while !state.writer.claim() {
+            drop(state);
+            std::thread::sleep(Duration::from_millis(1));
+            state = self.state.lock().unwrap();
+        }
+        state.in_writer = HIGH_WATER + 1;
+        let is_told = is_full(&state) && !state.writer.let_go();
+        state.writer.set(IDLE);
+        is_told && !is_full(&state)
+    }
+
     pub(crate) fn close(&self) {
         let mut state = self.state.lock().unwrap();
         close(&mut state);
         self.is_closed.store(true, Ordering::SeqCst);
+        let gone = stopped(&mut state);
+        drop(state);
+        drop(gone);
     }
+}
+
+/// Takes the sources of the bodies that ended before their sources did, as when the client reset the stream or the
+/// connection closed, for the caller to drop without the lock, since their `Drop` is the program's code.
+fn stopped(state: &mut State) -> Vec<Flow> {
+    let mut gone = Vec::new();
+    // One whose source a worker is asking is dropped by that worker, which finds the stream gone.
+    for (id, _) in state.proto.take_stopped() {
+        if let Some(at) = state.bodies.iter().position(|body| body.id == id) {
+            gone.extend(state.bodies.remove(at).flow);
+        }
+    }
+    if state.is_closed {
+        gone.extend(std::mem::take(&mut state.bodies).into_iter().filter_map(|body| body.flow));
+    }
+    gone
+}
+
+/// Chooses the bodies that may be asked for more now, and marks them so, for the caller to queue without the lock: those
+/// whose source isn't known to have nothing, and for which both the client's windows and the output leave room.
+fn due(state: &mut State) -> Vec<Task> {
+    let is_wanting = |body: &Streamed| !body.is_pulled && !body.is_quiet && body.flow.is_some();
+    if state.is_closed || !state.bodies.iter().any(is_wanting) || is_full(state) {
+        return Vec::new();
+    }
+    let State { bodies, proto, .. } = state;
+    let mut tasks = Vec::new();
+    for body in bodies.iter_mut() {
+        if is_wanting(body) && proto.data_room(body.id).is_ok_and(|room| room > 0) {
+            body.is_pulled = true;
+            tasks.push(Task::Pull(body.id));
+        }
+    }
+    tasks
+}
+
+/// Whether the bytes on their way to the socket are too many for a body to add to. Whoever makes them fewer looks again:
+/// the worker that the socket wakes, or the one that writes outside the lock, which is told to come back to it.
+fn is_full(state: &State) -> bool {
+    let in_writer = if state.writer.is_out() { state.in_writer } else { 0 };
+    if state.unsent.left().saturating_add(in_writer) <= HIGH_WATER {
+        return false;
+    }
+    state.writer.tell() || state.unsent.left() > HIGH_WATER
+}
+
+/// Lets go of the lock after a change, and queues the bodies that have room now. It gives the sources of those that ended,
+/// which the caller drops, or on the poller leaves to a worker.
+fn unlock(shared: &Shared, conn: &Arc<H2Conn>, mut state: MutexGuard<'_, State>) -> Vec<Flow> {
+    let gone = stopped(&mut state);
+    let tasks = due(&mut state);
+    drop(state);
+    queue_jobs(shared, conn, tasks);
+    gone
+}
+
+/// `unlock` on the poller, and on a thread of the program's, which mustn't drop a source.
+fn unlock_on_poller(shared: &Shared, conn: &Arc<H2Conn>, state: MutexGuard<'_, State>) {
+    for flow in unlock(shared, conn, state) {
+        let_go_later(shared, flow);
+    }
+}
+
+/// The source of stream `id`'s body has more, says a thread that holds no lock of the server's.
+pub(crate) fn woken(shared: &Shared, conn: &Arc<H2Conn>, id: u32) {
+    let mut state = conn.state.lock().unwrap();
+    if let Some(body) = state.bodies.iter_mut().find(|body| body.id == id) {
+        body.is_quiet = false;
+    }
+    // That thread may hold a lock of the program's, which the `Drop` of another body's source may take.
+    unlock_on_poller(shared, conn, state);
 }
 
 fn interest_of(state: &State) -> Interest {
@@ -509,7 +633,7 @@ fn note_waiting(state: &mut State) {
 /// its stream, or, if it is the bytes that the client leaves in the socket that would, closes the connection. It says
 /// whether it did either: what waited may have gone since the connection was chosen, or a worker may have it in hand to
 /// write, which notes it again if it doesn't all go.
-pub(crate) fn cut_longest(shared: &Shared, conn: &H2Conn, now: Instant) -> bool {
+pub(crate) fn cut_longest(shared: &Shared, conn: &Arc<H2Conn>, now: Instant) -> bool {
     let mut state = conn.state.lock().unwrap();
     if state.is_closed {
         return false;
@@ -529,9 +653,10 @@ pub(crate) fn cut_longest(shared: &Shared, conn: &H2Conn, now: Instant) -> bool 
     }
     if state.is_closed {
         conn.is_closed.store(true, Ordering::SeqCst);
-        return true;
+    } else {
+        rearm(shared, conn, &mut state);
     }
-    rearm(shared, conn, &mut state);
+    drop(unlock(shared, conn, state));
     true
 }
 
@@ -545,13 +670,14 @@ fn take_to_write(state: &mut State) -> Option<Pieces> {
     if is_ending(state) {
         state.writer.set(MORE);
     }
+    state.in_writer = state.unsent.left();
     Some(std::mem::take(&mut state.unsent))
 }
 
 /// Writes `bytes`, taken out of the connection by `take_to_write`, without its lock, and then what others leave for
 /// this worker meanwhile, up to `WRITES_IN_A_ROW` writes; the lock is taken again only when someone left more, when
 /// the socket didn't take it all, or when the connection broke.
-fn write_out(shared: &Shared, conn: &H2Conn, mut bytes: Pieces, now: Instant) {
+fn write_out(shared: &Shared, conn: &Arc<H2Conn>, mut bytes: Pieces, now: Instant) {
     let writer = &conn.writer;
     let mut writes = 0;
     loop {
@@ -575,18 +701,39 @@ fn write_out(shared: &Shared, conn: &H2Conn, mut bytes: Pieces, now: Instant) {
         took(&mut state, sent, broken, now);
         if !state.is_closed && is_whole && !state.unsent.is_empty() && writes < WRITES_IN_A_ROW {
             writer.set(if is_ending(&state) { MORE } else { WRITING });
+            state.in_writer = state.unsent.left();
             bytes = std::mem::take(&mut state.unsent);
-            drop(state);
+            drop(unlock(shared, conn, state));
             continue;
         }
         finish_if_done(&mut state, now);
-        if state.is_closed {
-            conn.is_closed.store(true, Ordering::SeqCst);
-            return;
-        }
-        rearm(shared, conn, &mut state);
+        end_change(shared, conn, state);
         return;
     }
+}
+
+/// Arms a connection for what it waits for after a change, or notes that it closed, and lets go of its lock, on a worker.
+fn end_change(shared: &Shared, conn: &Arc<H2Conn>, mut state: MutexGuard<'_, State>) {
+    if state.is_closed {
+        conn.is_closed.store(true, Ordering::SeqCst);
+    } else {
+        rearm(shared, conn, &mut state);
+    }
+    drop(unlock(shared, conn, state));
+}
+
+/// Gathers what an answer or a piece of one put into the protocol, writes it outside the lock if no other worker is
+/// writing, and lets go of the lock.
+fn send_out(shared: &Shared, conn: &Arc<H2Conn>, mut state: MutexGuard<'_, State>, now: Instant) {
+    gather(&mut state, now);
+    if let Some(bytes) = take_to_write(&mut state) {
+        note_waiting(&mut state);
+        drop(unlock(shared, conn, state));
+        write_out(shared, conn, bytes, now);
+        return;
+    }
+    finish_if_done(&mut state, now);
+    end_change(shared, conn, state);
 }
 
 /// Writes what can be written, and once the protocol has nothing left to do, shuts the server's side and lingers.
@@ -646,6 +793,7 @@ fn level(interest: Interest) -> u8 {
         Interest::OnceBoth => 2,
         Interest::OnceWriting => 3,
         Interest::Paused => 4,
+        Interest::OnceGone => 5,
     }
 }
 
@@ -663,6 +811,7 @@ pub(crate) fn ready(shared: &Shared, conn: Arc<H2Conn>) {
         if state.linger_until.is_some_and(|until| until <= now) {
             close(&mut state);
             conn.is_closed.store(true, Ordering::SeqCst);
+            drop(unlock(shared, &conn, state));
             return;
         }
         flush(&mut state, now);
@@ -711,8 +860,10 @@ pub(crate) fn ready(shared: &Shared, conn: Arc<H2Conn>) {
         if state.is_closed {
             drop_requests(&mut state, &events, now);
             conn.is_closed.store(true, Ordering::SeqCst);
+            drop(unlock(shared, &conn, state));
             return;
         }
+        drop(unlock(shared, &conn, state));
     }
     park_h2(shared, conn.clone());
     take_or_refuse(shared, &conn, events);
@@ -727,14 +878,14 @@ fn take_or_refuse(shared: &Shared, conn: &Arc<H2Conn>, events: Vec<Event>) {
     let (admitted, refused) = admit(shared, events);
     for event in refused {
         if let Event::Request { stream, head, .. } = event {
-            answer(shared, Job::new(conn.clone(), Event::Busy { stream, head }));
+            answer(shared, conn.clone(), Event::Busy { stream, head });
         }
     }
     if admitted.is_empty() {
         return;
     }
-    if let Some(job) = take_turn(shared, conn, admitted) {
-        serve(shared, job);
+    if let Some(work) = take_turn(shared, conn, admitted.into_iter().map(Task::Answer).collect()) {
+        do_work(shared, work);
     }
 }
 
@@ -760,10 +911,13 @@ pub(crate) fn begin(shared: &Shared, conn: Arc<H2Conn>, events: Vec<Event>) {
     take_or_refuse(shared, &conn, events);
 }
 
-/// Answers one stream, and then lets the connection take its turn again if it was at its limit.
+/// Answers one stream, or sends more of its body, and then lets the connection take its turn again if it was at its limit.
 pub(crate) fn serve(shared: &Shared, job: Job) {
-    let conn = job.conn.clone();
-    answer(shared, job);
+    let Job { conn, task } = job;
+    match task {
+        Task::Answer(event) => answer(shared, conn.clone(), event),
+        Task::Pull(id) => pull(shared, &conn, id),
+    }
     // The answer may have joined those that wait for their clients.
     make_room(shared);
     job_done(shared, &conn);
@@ -771,9 +925,8 @@ pub(crate) fn serve(shared: &Shared, job: Job) {
 
 /// Runs the app for a whole request, or answers one that the server refuses, and hands the response to the
 /// connection.
-fn answer(shared: &Shared, job: Job) {
+fn answer(shared: &Shared, conn: Arc<H2Conn>, event: Event) {
     let started = Instant::now();
-    let Job { conn, event } = job;
     // An answer to HEAD has no body, whether a route gives it or the server refuses the request (RFC 9110, 9.3.2).
     let head_only = match &event {
         Event::Request { head, .. }
@@ -813,10 +966,16 @@ fn answer(shared: &Shared, job: Job) {
             (stream, refusal(shared, &conn, Status::SERVICE_UNAVAILABLE, method, target.as_deref(), started))
         }
     };
-    let (status, fields, body, left_out) = response_parts(response, head_only);
-    if let Some(request) = served {
-        shared.app.warn_left_out(&request, &left_out);
+    let Parts { status, fields, body, source, left_out } = response_parts(response, head_only);
+    if let Some(request) = &served {
+        shared.app.warn_left_out(request, &left_out);
     }
+    // Made and, if the stream has gone, dropped without the lock, since both run the program's code.
+    let mut flow = source.map(|source| {
+        let bell = Bell::new(shared.weak(), Some((Arc::downgrade(&conn), id)));
+        Flow::new(source, bell, served.as_ref().map(App::named).unwrap_or_default())
+    });
+    drop(served);
     let now = Instant::now();
     let mut state = conn.state.lock().unwrap();
     if state.is_closed || state.has_layer_failed {
@@ -830,7 +989,13 @@ fn answer(shared: &Shared, job: Job) {
     }
     // The program's own bytes too, since the frames that they go in are memory.
     state.largest = state.largest.max(body.len());
-    let _ = state.proto.respond(id, status, &fields, body.into_bytes(), now);
+    if flow.is_none() {
+        let _ = state.proto.respond(id, status, &fields, body.into_bytes(), now);
+    } else if state.proto.start_response(id, status, &fields, now).is_ok() {
+        // `unlock` finds that it has room, and queues its first piece behind its head.
+        let is_endless = flow.as_ref().is_some_and(|flow| flow.is_endless);
+        state.bodies.push(Streamed { id, flow: flow.take(), is_pulled: false, is_quiet: false, is_endless });
+    }
     if shared.stopping.load(Ordering::SeqCst) {
         state.proto.go_away(ErrorCode::NO_ERROR);
     } else if shared.draining.load(Ordering::SeqCst) {
@@ -838,19 +1003,76 @@ fn answer(shared: &Shared, job: Job) {
         // `Connection: close`, so that its client has had one request served before it goes elsewhere (#62).
         state.proto.go_away_soon();
     }
-    gather(&mut state, now);
-    if let Some(bytes) = take_to_write(&mut state) {
-        note_waiting(&mut state);
-        drop(state);
-        write_out(shared, &conn, bytes, now);
-        return;
+    send_out(shared, &conn, state, now);
+}
+
+/// Asks the source of stream `id`'s body for pieces, and sends each as it comes, until the windows or the output leave no
+/// room, the source has nothing more for now, or the turn is over.
+fn pull(shared: &Shared, conn: &Arc<H2Conn>, id: u32) {
+    let began = Instant::now();
+    loop {
+        let mut flow = {
+            let mut state = conn.state.lock().unwrap();
+            let has_room = !is_full(&state) && state.proto.data_room(id).is_ok_and(|room| room > 0);
+            // One that isn't there has stopped, and its source went with it.
+            let Some(body) = state.bodies.iter_mut().find(|body| body.id == id) else { return };
+            if !has_room || is_turn_over(began) {
+                // Queued again by `unlock` at once if there is room, behind what else waits.
+                body.is_pulled = false;
+                drop(unlock(shared, conn, state));
+                return;
+            }
+            let Some(flow) = body.flow.take() else { return };
+            flow
+        };
+        let is_stopping = shared.stopping.load(Ordering::SeqCst);
+        let piece = flow.pull(is_stopping);
+        if let Err(error) = &piece {
+            shared.app.report_body_failed(&flow.what, flow.made, error);
+        }
+        // Dropped without the lock, once the function has let go of it, if the body goes no further.
+        let mut flow = Some(flow);
+        let now = Instant::now();
+        let mut state = conn.state.lock().unwrap();
+        let Some(at) = state.bodies.iter().position(|body| body.id == id) else {
+            drop(state);
+            return;
+        };
+        let has_more = matches!(piece, Ok(Piece::Bytes(_)));
+        let is_sent = match piece {
+            Ok(Piece::Bytes(bytes)) => {
+                state.largest = state.largest.max(bytes.len());
+                state.proto.send_data(id, bytes, false, now).is_ok()
+            }
+            Ok(Piece::NotYet) => {
+                let is_rung = flow.as_ref().is_some_and(|flow| flow.bell.is_rung());
+                if let Some(body) = state.bodies.get_mut(at) {
+                    // Woken since it was asked, or by a stop that found it in this worker's hands: asked again.
+                    body.is_quiet = !(is_rung || (body.is_endless && shared.stopping.load(Ordering::SeqCst)));
+                    body.is_pulled = false;
+                }
+                true
+            }
+            Ok(Piece::End) => {
+                let _ = state.proto.send_data(id, Vec::new(), true, now);
+                false
+            }
+            // END_STREAM would say that the body is whole.
+            Err(_) => {
+                state.proto.reset(id, ErrorCode::INTERNAL_ERROR, now);
+                false
+            }
+        };
+        if !is_sent {
+            state.bodies.remove(at);
+        } else if let Some(body) = state.bodies.get_mut(at) {
+            body.flow = flow.take();
+        }
+        send_out(shared, conn, state, now);
+        if !has_more || !is_sent {
+            return;
+        }
     }
-    finish_if_done(&mut state, now);
-    if state.is_closed {
-        conn.is_closed.store(true, Ordering::SeqCst);
-        return;
-    }
-    rearm(shared, &conn, &mut state);
 }
 
 /// Tells the observers of a request that the server refused, and gives the response that says so.
@@ -945,11 +1167,24 @@ fn is_ours(lower: &str) -> bool {
     matches!(lower, "content-length" | "date" | "te") || kera_h2::is_connection_specific(lower.as_bytes())
 }
 
+/// A response as it goes on a stream.
+struct Parts {
+    status: u16,
+    fields: Vec<Field>,
+    /// Empty if there is to be none, as in an answer to HEAD, or if `source` makes it.
+    body: Body,
+    source: Option<Box<dyn BodySource>>,
+    /// The names of the fields that can't be sent and were left out, for `App::warn_left_out`.
+    left_out: Vec<String>,
+}
+
 /// A response's status, its fields for HTTP/2, and its body: `date` and `content-length` as the HTTP/1.1 path writes
-/// them, the names in lower case, and no name that isn't a token nor value with a CR, an LF or a NUL, as there. With
-/// them come the names of the fields left out for that, for `App::warn_left_out`.
-fn response_parts(mut response: Response, head_only: bool) -> (u16, Vec<Field>, Body, Vec<String>) {
+/// them, the names in lower case, and no name that isn't a token nor value with a CR, an LF or a NUL, as there. A
+/// body that is made as it is sent has no `content-length`, and is dropped here, before anything of it is made, if it
+/// isn't to be sent.
+fn response_parts(mut response: Response, head_only: bool) -> Parts {
     let status = response.status();
+    let source = response.take_source();
     let body = response.take_body();
     let mut left_out = Vec::new();
     let mut fields = Vec::with_capacity(response.headers().iter().count() + 2);
@@ -966,11 +1201,11 @@ fn response_parts(mut response: Response, head_only: bool) -> (u16, Vec<Field>, 
         fields.push(Field::new(&lower, value));
     }
     fields.push(Field::new("date", &http_date_now()));
-    if status.forbids_body() {
-        return (status.code(), fields, Body::default(), left_out);
+    if source.is_none() && !status.forbids_body() {
+        fields.push(Field::new("content-length", &body.len().to_string()));
     }
-    fields.push(Field::new("content-length", &body.len().to_string()));
-    (status.code(), fields, if head_only { Body::default() } else { body }, left_out)
+    let has_body = !head_only && !status.forbids_body();
+    Parts { status: status.code(), fields, body: if has_body { body } else { Body::default() }, source: source.filter(|_| has_body), left_out }
 }
 
 /// The poller's look at every HTTP/2 connection: the protocol's timeouts, a lingering connection whose time is up,
@@ -996,6 +1231,7 @@ pub(crate) fn sweep(shared: &Shared, conns: &[Arc<H2Conn>], now: Instant) {
         if lingered || stalled {
             close(&mut state);
             conn.is_closed.store(true, Ordering::SeqCst);
+            unlock_on_poller(shared, conn, state);
             continue;
         }
         if state.linger_until.is_none() {
@@ -1006,11 +1242,12 @@ pub(crate) fn sweep(shared: &Shared, conns: &[Arc<H2Conn>], now: Instant) {
             }
             settle(&mut state, now);
             rearm(shared, conn, &mut state);
+            unlock_on_poller(shared, conn, state);
         }
     }
     // Outside each connection's lock, which is never held while the ring's is taken.
     for (conn, events) in timed_out {
-        queue_jobs(shared, &conn, events);
+        queue_jobs(shared, &conn, events.into_iter().map(Task::Answer).collect());
     }
 }
 
@@ -1025,12 +1262,17 @@ pub(crate) fn go_away_all(shared: &Shared, conns: &[Arc<H2Conn>]) {
             continue;
         }
         state.proto.go_away(ErrorCode::NO_ERROR);
+        // A worker ends the bodies that have no end of their own, as `Flow::pull` says once the server stops.
+        for body in state.bodies.iter_mut().filter(|body| body.is_endless) {
+            body.is_quiet = false;
+        }
         settle(&mut state, now);
         if state.is_closed {
             conn.is_closed.store(true, Ordering::SeqCst);
-            continue;
+        } else {
+            rearm(shared, conn, &mut state);
         }
-        rearm(shared, conn, &mut state);
+        unlock_on_poller(shared, conn, state);
     }
 }
 
@@ -1048,9 +1290,10 @@ pub(crate) fn go_away_soon_all(shared: &Shared, conns: &[Arc<H2Conn>]) {
         settle(&mut state, now);
         if state.is_closed {
             conn.is_closed.store(true, Ordering::SeqCst);
-            continue;
+        } else {
+            rearm(shared, conn, &mut state);
         }
-        rearm(shared, conn, &mut state);
+        unlock_on_poller(shared, conn, state);
     }
 }
 
@@ -1059,7 +1302,17 @@ pub(crate) fn go_away_soon_all(shared: &Shared, conns: &[Arc<H2Conn>]) {
 pub(crate) fn finish(conns: &[Arc<H2Conn>]) {
     let now = Instant::now();
     for conn in conns {
-        let waiting: Vec<Event> = conn.queue.lock().unwrap().waiting.drain(..).collect();
+        let waiting: Vec<Event> = conn
+            .queue
+            .lock()
+            .unwrap()
+            .waiting
+            .drain(..)
+            .filter_map(|task| match task {
+                Task::Answer(event) => Some(event),
+                Task::Pull(_) => None,
+            })
+            .collect();
         if waiting.is_empty() {
             continue;
         }

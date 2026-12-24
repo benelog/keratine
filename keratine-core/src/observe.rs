@@ -12,7 +12,10 @@ pub struct Outcome<'a> {
     pub route: Option<&'a str>,
     /// The error that a `before` filter, the router or a handler gave, if the response is its error page.
     pub error: Option<&'a HttpError>,
-    /// The time from `started` to the response being final, before it is written.
+    /// The time from `started` to the response being final, before it is written. For a body that is made as it is sent,
+    /// for which `response.body()` is `None`, it is the time to the head: nothing of the body has been made, so no
+    /// observer learns its size or how long it takes, and what its source does, such as a query, comes after `finished`
+    /// and on any thread.
     pub elapsed: Duration,
 }
 

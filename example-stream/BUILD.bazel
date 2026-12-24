@@ -1,0 +1,29 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+# Bodies made as they are sent, to watch with `curl -N`: `/export`, whose rows the server asks for as the client takes
+# them, and `/ticks`, which a thread sends to every client that listens.
+rattle_binary(
+    name = "stream",
+    srcs = ["src/main.rs"],
+    root = "src/main.rs",
+    o3 = select({
+        "//:release_build": True,
+        "//conditions:default": False,
+    }),
+    proved = select({
+        "//:unproved_build": False,
+        "//conditions:default": True,
+    }),
+    test_deps = ["//keratine-test:keratine_test"],
+    deps = [
+        "//keratine-core:keratine",
+        "//keratine-gzip:keratine_gzip",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "stream_test",
+    size = "small",
+    crate = ":stream",
+)

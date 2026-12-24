@@ -14,34 +14,34 @@ use kera_hpack::{Decoder, Encoder};
 use crate::*;
 
 /// A client that speaks HTTP/2 frame by frame over one connection.
-struct H2Client {
-    stream: TcpStream,
+pub(crate) struct H2Client {
+    pub(crate) stream: TcpStream,
     buffer: Vec<u8>,
     encoder: Encoder,
-    decoder: Decoder,
+    pub(crate) decoder: Decoder,
 }
 
 /// What came back on one stream.
 #[derive(Default, Debug)]
-struct Answer {
-    status: String,
+pub(crate) struct Answer {
+    pub(crate) status: String,
     /// The interim statuses that came before it.
     interim: Vec<String>,
     fields: Vec<Field>,
-    body: Vec<u8>,
-    ended: bool,
-    reset: Option<u32>,
+    pub(crate) body: Vec<u8>,
+    pub(crate) ended: bool,
+    pub(crate) reset: Option<u32>,
 }
 
 impl Answer {
-    fn field(&self, name: &str) -> Option<String> {
+    pub(crate) fn field(&self, name: &str) -> Option<String> {
         self.fields.iter().find(|field| field.name == name.as_bytes()).map(|field| String::from_utf8_lossy(&field.value).to_string())
     }
 }
 
 impl H2Client {
     /// Connects, and sends the preface and SETTINGS with `entries`.
-    fn connect(port: u16, entries: &[(u16, u32)]) -> H2Client {
+    pub(crate) fn connect(port: u16, entries: &[(u16, u32)]) -> H2Client {
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut client = H2Client { stream, buffer: Vec::new(), encoder: Encoder::new(), decoder: Decoder::new() };
@@ -51,16 +51,16 @@ impl H2Client {
         client
     }
 
-    fn send(&mut self, bytes: &[u8]) {
+    pub(crate) fn send(&mut self, bytes: &[u8]) {
         self.stream.write_all(bytes).unwrap();
     }
 
-    fn headers(&mut self, id: u32, fields: &[(&str, &str)], end_stream: bool) {
+    pub(crate) fn headers(&mut self, id: u32, fields: &[(&str, &str)], end_stream: bool) {
         let fields: Vec<Field> = fields.iter().map(|(name, value)| Field::new(name, value)).collect();
         self.head(id, &fields, end_stream);
     }
 
-    fn head(&mut self, id: u32, fields: &[Field], end_stream: bool) {
+    pub(crate) fn head(&mut self, id: u32, fields: &[Field], end_stream: bool) {
         let mut block = Vec::new();
         self.encoder.encode(fields, &mut block);
         let mut out = Vec::new();
@@ -68,18 +68,18 @@ impl H2Client {
         self.send(&out);
     }
 
-    fn get(&mut self, id: u32, path: &str) {
+    pub(crate) fn get(&mut self, id: u32, path: &str) {
         self.headers(id, &[(":method", "GET"), (":scheme", "http"), (":authority", "localhost"), (":path", path)], true);
     }
 
-    fn data(&mut self, id: u32, bytes: &[u8], end_stream: bool) {
+    pub(crate) fn data(&mut self, id: u32, bytes: &[u8], end_stream: bool) {
         let mut out = Vec::new();
         write::data(&mut out, id, bytes, end_stream);
         self.send(&out);
     }
 
     /// The next frame, or `None` once the server has closed.
-    fn frame(&mut self) -> Option<(FrameHeader, Vec<u8>)> {
+    pub(crate) fn frame(&mut self) -> Option<(FrameHeader, Vec<u8>)> {
         loop {
             if let Ok(Some(found)) = frame::split_frame(&self.buffer, 1 << 24) {
                 let found = (found.header, found.payload.to_vec());
@@ -96,7 +96,7 @@ impl H2Client {
 
     /// Reads frames until at least `bytes` of the response on `id` have come, or it has ended, or the server closes:
     /// how many came, and whether it ended.
-    fn body(&mut self, id: u32, bytes: usize) -> (usize, bool) {
+    pub(crate) fn body(&mut self, id: u32, bytes: usize) -> (usize, bool) {
         let (mut came, mut ended) = (0, false);
         while came < bytes && !ended {
             let Some((header, payload)) = self.frame() else { break };
@@ -110,7 +110,7 @@ impl H2Client {
 
     /// Reads frames until each of `ids` has ended or been reset, acknowledging SETTINGS and giving the windows back,
     /// and gives what came on each, with the GOAWAY's code if one came; it stops early only if the server closes.
-    fn answers(&mut self, ids: &[u32]) -> (Vec<Answer>, Option<u32>) {
+    pub(crate) fn answers(&mut self, ids: &[u32]) -> (Vec<Answer>, Option<u32>) {
         let mut answers: Vec<Answer> = ids.iter().map(|_| Answer::default()).collect();
         let mut goaway = None;
         while answers.iter().any(|answer| !answer.ended && answer.reset.is_none()) {
@@ -166,7 +166,7 @@ impl H2Client {
     }
 
     /// Reads until the server closes, and gives the code of its GOAWAY, if one came.
-    fn goaway(&mut self) -> Option<u32> {
+    pub(crate) fn goaway(&mut self) -> Option<u32> {
         let mut code = None;
         while let Some((header, payload)) = self.frame() {
             if header.kind == frame::GOAWAY {

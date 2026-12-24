@@ -58,6 +58,10 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   `keratine-otel` turns each request and each SQL statement into OpenTelemetry spans and sends them over OTLP/HTTP, so any collector, or [Spider Sense](https://spider-sense.benelog.net) on a developer's machine, shows what was slow and which request ran which queries.
 * **Compressed where no proxy does.**
   `app.after(keratine_gzip::filter)` sends text, JSON, JavaScript and SVG as gzip to a client that takes it, for a server that faces its clients with nothing in front that compresses, as on Cloud Run.
+* **Bodies made as they are sent.**
+  `Response::stream("text/csv", next)` calls `next` for each piece once the client has taken the last, so an export of any size holds a piece or two in memory and its first rows go before its last are read.
+  `body_channel` gives a sender that any thread pushes into, for progress or events, and a client that listens to a quiet one holds no worker, over HTTP/1.1 and HTTP/2, so a server has many more listeners than threads.
+  A body that fails halfway ends so that its client can tell, and one whose client leaves frees what made it.
 * **CORS in one call.**
   `Cors::origins(&["https://app.example.com"]).methods(&[Method::Put]).headers(&["Content-Type"]).add_to(&mut app)`, from `keratine-cors`, lets a page on that origin call the application, or one group of it: it answers the browser's preflight, also where a login check runs first, and puts the headers on error pages too, so that the page reads a 404 or a 500 as one.
   A list that no browser would match, and any origin together with credentials, stop the program as it starts.
@@ -110,6 +114,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `kera-template` | `kera_template` | HTML and text templates, compiled at build time into typed Rust functions |
 | `kera-embed` | `kera_embed` | Files built into a program at build time, in place of `include_bytes!`, each with its SHA-256 and, if asked, a gzip copy |
 | `example-todo` | | A todo list with a JSON API and a page from a template, on SQLite, MySQL, PostgreSQL or a libSQL server by a URL |
+| `example-stream` | | An export and a stream of ticks whose bodies are made as they are sent, for `curl -N` |
 
 ## Requirements
 
@@ -288,6 +293,7 @@ fn main() {
 
 The server closes its ports and the connections that wait for a request at once, so an idle server exits within milliseconds, and a request whose head has come is served whole with `Connection: close`; over HTTP/2 a connection says GOAWAY and answers the streams it has.
 What is still open after `ServerConfig::stop_timeout` is cut, and `stopped.cut` counts it.
+A stream of events, whose body says that it is endless, is ended in good order as the stop begins.
 `ServerConfig::drain_after_signal`, zero by default, puts the stop off for that long after the signal, while the server goes on accepting and tells each client to go elsewhere, for Kubernetes, which sends new connections for some seconds after its SIGTERM.
 `server.stop_after(drain)` does the same drain and stop with no signal, for a program that stops for a reason of its own, such as a deploy hook.
 `app.draining()`, taken before the app starts, gives a `Draining` that a readiness route holds and reads with `is_on()`, true from the drain's start, or the stop's, so that the route answers 503 meanwhile:
@@ -686,7 +692,7 @@ No module is left out of a proof with `unproved`.
 
 | What | Verdict |
 |---|---|
-| `kera-json`, `kera-multipart`, `kera-log`, `kera-time`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-webpki-algs`, `kera-tls`, `kera-wipe`, `kera-cgroup`, `kera-gzip`, `kera-otlp`, `kera-hpack`, `kera-h2`, `kera-template` and its compiler, `kera-embed` and its tool, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-libsql`, `keratine-migrate`, `keratine-sqlite` and its `sql`, `keratine-otel`, `keratine-gzip`, `keratine-cors`, `keratine-static`, `keratine-tls`, `keratine-test` | Proved memory safe, every module, with their tests |
+| `kera-json`, `kera-multipart`, `kera-log`, `kera-time`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-webpki-algs`, `kera-tls`, `kera-wipe`, `kera-cgroup`, `kera-gzip`, `kera-otlp`, `kera-hpack`, `kera-h2`, `kera-template` and its compiler, `kera-embed` and its tool, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-libsql`, `keratine-migrate`, `keratine-sqlite` and its `sql`, `keratine-otel`, `keratine-gzip`, `keratine-cors`, `keratine-static`, `keratine-tls`, `keratine-test`, `example-stream` | Proved memory safe, every module, with their tests |
 | `third_party/rustcrypto-sha2` and `third_party/cfg-if`, RustCrypto's SHA-2 compression ported to weigh against `kera-sha` (#24), which nothing else uses | Proved memory safe, with their tests |
 | `third_party/rustls-webpki` 0.104.0-alpha.9 (#34), `third_party/rustls-pki-types` 1.16.0 and `third_party/untrusted` 0.9.0, ported for `kera-tls` (#25), and the shims `third_party/zeroize` and `third_party/base64` | Proved memory safe, with their tests; pki-types' one unsafe call, whose `requires` its `proofs/` proves |
 | `keratine-mysql`'s, `keratine-postgres`'s, `keratine-libsql`'s, `keratine-migrate`'s, `kera-tls`'s and `keratine-client`'s `live_check`, and `kera-tls`'s `live_server` | Executables with an unconditional verdict |
@@ -757,6 +763,7 @@ The crypto crates' constant time, and that their secrets are wiped, are not prov
 - **Stopping on SIGTERM:**
   - `docker stop` of a container running `example-todo` ends it with exit code 0 in about a quarter of a second, under runc, where it is PID 1, and under gVisor's runsc, where before it was killed with 137 and 143.
   - A request in flight at the signal gets its whole response, and an idle HTTPS connection gets close_notify; "Stopping on a signal, within a deadline (#56)" in `notes/decisions/stopping.md` lists the runs.
+  - `curl -N` shows each row of `example-stream`'s `/export` and each line of its `/ticks` as it is made, over HTTP/1.1 and with `--http2-prior-knowledge`.
   - With `--drain 3`, `example-todo` answers `curl` with `Connection: close`, and over HTTP/2, for the 3 seconds after SIGTERM, then refuses a connection and exits 0; "Draining before stopping, for Kubernetes (#62)" in `notes/decisions/stopping.md` lists the runs.
   - On a kind cluster under load from outside, a rollout of three pods of `example-todo` failed 42 to 68 requests with no drain, each refused or closed before its answer, and none with `--drain 3` or `--drain 15`; the same section lists the runs, and `tools/rollout/run.sh` repeats them.
 - **A container's CPU quota:**

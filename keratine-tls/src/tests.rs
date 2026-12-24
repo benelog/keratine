@@ -101,7 +101,7 @@ pub(crate) fn tls_port(server: &Server) -> u16 {
     server.addresses()[1].port()
 }
 
-fn client(http2: bool) -> Client {
+pub(crate) fn client(http2: bool) -> Client {
     let config = ClientConfig {
         head_timeout: Duration::from_secs(5),
         body_timeout: Duration::from_secs(5),

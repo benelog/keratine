@@ -210,7 +210,7 @@ Response::json(&todo)
 Also `with_content_type`, `with_body(bytes)`, which takes what `Response::bytes` does, `without_header(name)` and `expire_cookie(name)`, which returns a `Result` ("Cookies and a login" below).
 Both take a `keratine::Body`, which is made by `From`, so `collect()` and `into()` in their argument need a type: `.collect::<Vec<u8>>()`.
 A filter or a test reads a response with `status()`, `header(name)`, `headers()`, `body() -> Option<&[u8]>` and `body_text() -> String`.
-`body()` is `None` for a body that isn't in memory whole, which no response has yet; a filter that reads bodies passes such a response on as it came.
+`body()` is `None` for a body made as it is sent (below); a filter that reads bodies passes such a response on as it came.
 `body_text()` is for tests and logs: it replaces what isn't UTF-8, so a filter that changes a body starts from `body()`.
 
 `Status` is a `u16` in a struct with constants: `Status::OK`, `CREATED`, `ACCEPTED`, `NO_CONTENT`, `MOVED_PERMANENTLY`, `FOUND`, `SEE_OTHER`, `NOT_MODIFIED`, `TEMPORARY_REDIRECT`, `PERMANENT_REDIRECT`, `BAD_REQUEST`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `METHOD_NOT_ALLOWED`, `NOT_ACCEPTABLE`, `REQUEST_TIMEOUT`, `CONFLICT`, `GONE`, `LENGTH_REQUIRED`, `PAYLOAD_TOO_LARGE`, `UNSUPPORTED_MEDIA_TYPE`, `UNPROCESSABLE_ENTITY`, `TOO_MANY_REQUESTS`, `REQUEST_HEADER_FIELDS_TOO_LARGE`, `INTERNAL_SERVER_ERROR`, `NOT_IMPLEMENTED`, `BAD_GATEWAY`, `SERVICE_UNAVAILABLE`, `HTTP_VERSION_NOT_SUPPORTED`.
@@ -219,11 +219,71 @@ It has `code()`, `reason()`, `is_success()`, `is_client_error()` and `is_server_
 
 What the server does with a response:
 
-- It writes `Content-Length`, `Date` and `Connection` itself, and drops those and `Transfer-Encoding` if a handler set them.
+- It writes `Content-Length` (or chunks, for a body made as it is sent), `Date` and `Connection` itself, and drops those and `Transfer-Encoding` if a handler set them.
 - It leaves out a header whose name is not a token or whose line holds a CR, an LF or a NUL. No value taken from input can add a header to a response; the build proves it.
   Each response that loses one logs a line at `WARN` to `keratine.app` with the method, the path and the header's name, never its value: `keratine: GET /go was answered without Location: a header's name has to be a token, and its value can't have a CR, an LF or a NUL`.
   The server's own four get no line. `TestClient` and `App::handle` have no server, so there the header is still in the response, and nothing is logged.
 - A status that forbids a body (1xx, 204, 304) is sent without one.
+
+## A body made as it is sent
+
+For an export too large for memory, or whose first rows should show before the last are read, `Response::stream` takes a closure that gives the next piece, and `None` at the end:
+
+```rust
+app.get("/export", with(&todos, |todos: &TodoRepository, _: &Request| {
+    let (todos, mut last) = (todos.clone(), 0);
+    let response = Response::stream("text/csv; charset=utf-8", move || {
+        let page = todos.after(last, 500)?;             // WHERE id > ? ORDER BY id LIMIT ?
+        let Some(end) = page.last() else { return Ok(None) };
+        last = end.id;
+        Ok(Some(page.iter().map(csv_line).collect::<String>().into_bytes()))
+    });
+    Ok(response.attachment("todos.csv"))
+}));
+```
+
+A worker calls it when the client has taken most of what came before, so a body of any length holds a piece or two in memory and needs no thread; while it runs, it holds that worker.
+Give some KiB at a time: each piece goes as it is, never joined with the next.
+
+What other threads push goes through `body_channel(max_bytes)`, which makes a `BodySender` and the source that gives what was sent:
+
+```rust
+use keratine::{body_channel, BodySender, Response, SendError};
+
+let (sender, receiver) = body_channel(64 * 1024);
+std::thread::spawn(move || {
+    let result = database.query_each("SELECT id, title FROM todo", params![], |row| {
+        sender.send(csv_line(row)?).map_err(|gone| DbError::usage(&gone.to_string()))
+    });
+    match result {
+        Ok(_) => sender.finish(),
+        Err(error) => sender.fail(error.into()),        // the client sees a body cut short; the log has the error
+    }
+});
+Ok(Response::from_source("text/csv; charset=utf-8", receiver))
+```
+
+| `BodySender` | |
+|---|---|
+| `send(bytes)` | Waits for room while the queue is full: for a thread of the body's own. Never in the handler before it returns the response, where nothing takes from the queue yet and the worker would wait for ever |
+| `try_send(bytes)` | `Err(SendError::Full)` at once instead, with nothing queued: for a thread that tells many clients, which then skips the message or drops the sender, and for a handler |
+| `finish()` | Ends the body in good order. A sender (and its clones) dropped without it cuts the body short, so an early return never makes a part look whole |
+| `fail(error)` | Ends it short, and logs the error |
+| `is_closed()` | Whether the client has gone or the body ended; `send` and `try_send` say `SendError::Closed` then, so the thread stops |
+
+A stream with no end of its own, as one of events, is `Response::from_source("text/plain", receiver.endless())`: a server that stops ends it at once and in good order, and dropping its last sender ends it so too.
+One that waits for its sender holds no worker, over HTTP/1.1 or HTTP/2, so there can be many more listeners than `workers`; each takes a connection of `max_connections`, or a stream of its HTTP/2 connection's `max_concurrent_streams`.
+`example-stream` in Keratine's repository has both, to watch with `curl -N`.
+
+A source of the program's own implements `BodySource`: `next(&mut self, waker: &BodyWaker) -> Result<Piece, HttpError>` gives `Piece::Bytes(vec)`, `Piece::End`, or `Piece::NotYet` after keeping `waker.clone()`, whose `wake()` has the server ask again.
+
+- The status and the headers go first, so check the input and run what may fail in the handler. An error after that cuts the body: over HTTP/1.1 the connection closes with no last chunk, over HTTP/2 the stream is reset, and `keratine.app` logs it at `ERROR` with the bytes that went.
+- There is no `Content-Length`, and no way to give one. The body goes in chunks over HTTP/1.1, and until the connection closes to an HTTP/1.0 client.
+- A `HEAD` drops the source without asking it.
+- When the client leaves, the source is dropped, and with it what it holds. A client that vanished without closing is noticed only when something is sent to it, so a stream that may be quiet for long sends something now and then.
+- `body()` is `None` for such a response, so `keratine_gzip::filter` sends it as it is. A filter that changes one takes the source and wraps it: `let source = response.take_source();`, then `response.with_body(Body::from_source(wrapped))`.
+- An observer's `elapsed` and the request log's time are to the head, and the log's line ends with `streamed`. Queries that the source runs come after the request's span.
+- Clones of the response share the one source, and only the first that is sent has it.
 
 ## Errors
 
@@ -443,7 +503,7 @@ server.join();                            // waits for it; server.stop() ends it
 | `max_body_bytes` | 10 MiB | The body; 413 beyond |
 | `head_timeout` | 10 s | The whole head; 408 when it runs out |
 | `body_timeout` | 60 s | The whole body; 408 |
-| `write_timeout` | 30 s | How long a response waits with its client taking none of it, before the connection is cut; it starts again each time the client takes some, so a slow download goes on. Over HTTP/2 it holds for each stream, which is reset with `CANCEL`; streams that wait for the connection's window alone share it in turns, and any of them that sends starts it again for all. A response that waits holds no worker, but stays in memory until its client has read it, within `max_unsent_bytes` |
+| `write_timeout` | 30 s | How long a response waits with its client taking none of it, before the connection is cut; it starts again each time the client takes some, so a slow download goes on. Over HTTP/2 it holds for each stream, which is reset with `CANCEL`; streams that wait for the connection's window alone share it in turns, and any of them that sends starts it again for all. A response that waits holds no worker, but stays in memory until its client has read it, within `max_unsent_bytes`. A body made as it is sent is held to the same while a piece of it waits, and to nothing while it has none |
 | `idle_timeout` | 10 s | A kept-alive connection waiting for its next request: one that hasn't begun it `head_timeout` after that is closed, without a response. A request that begins, however late, has `head_timeout` for its head from its first byte |
 | `http2` | `false` | Also serve HTTP/2 with prior knowledge on a cleartext port (a client that opens with the preface), as a proxy or a gRPC client without TLS speaks. A TLS port offers HTTP/2 by ALPN whatever this says |
 | `max_concurrent_streams` | 100 | Streams open at once on one HTTP/2 connection, counting those being handled. Of these, one connection's handlers take at most `workers_per_connection` workers at once, and connections with requests waiting take turns for the workers, one request a turn |
@@ -485,7 +545,7 @@ let stopped = server.stop_on(shutdown);   // waits for SIGTERM or SIGINT, then s
 - `stop_on(shutdown)` waits for one, logs `keratine: SIGTERM came; stopping within 5000 ms` to `keratine.server`, and stops as `stop()` does. A second signal while it stops ends the process at once with status 128 + the signal's number (143 for SIGTERM), skipping the flush.
 - With `drain_after_signal`, `stop_on` first drains for that long, and logs `keratine: SIGTERM came; draining for 15000 ms, then stopping within 5000 ms`. While it drains, the port stays open and every connection is served, new ones included, but each HTTP/1.1 response says `Connection: close`, and each HTTP/2 connection gets a GOAWAY that names stream 2^31 - 1 (at once, or after its first answer if it opened during the drain), so clients go elsewhere without a failed request. Then it stops as above, with `stop_timeout` counted from the drain's end, and `stopped.took` from the signal. A second signal while it drains ends the drain and stops at once; a third ends the process.
 - Stopping closes the ports at once, so a new connection is refused, and closes the connections that wait for a request or are halfway through a head. A request whose head has come, its body still arriving included, is served, with `Connection: close`. An HTTP/2 connection sends GOAWAY naming the last stream it answers, and answers its streams, a response that waits for the client's flow-control windows included; a request that no worker began is refused with `REFUSED_STREAM`, which the client may send again.
-- What is still open when `stop_timeout` (5 s) runs out is cut, both ways, with no close_notify over TLS, so its client sees a response end short or not at all; `stopped.cut` counts those. A handler still running then is left to the process's end, which follows when `main` returns.
+- What is still open when `stop_timeout` (5 s) runs out is cut, both ways, with no close_notify over TLS, so its client sees a response end short or not at all; `stopped.cut` counts those. A body made as it is sent goes on until then, but one that says it is endless is ended in good order as the stop begins. A handler still running then is left to the process's end, which follows when `main` returns.
 - An idle server stops within milliseconds. The 5 s leave room, under Cloud Run's 10 s, for the traces and logs that `main` flushes after: stop the server, then `otel.flush(Duration::from_secs(1))` for the spans and metrics, which no logger holds, then the logs with `root.flush(Duration::from_secs(1))`, which writes what `kera_log::Async` still holds and sends what the `Otel` appender still holds, then return. A program that leaves out `otel.flush` loses the last spans, but no log record.
 - A program that stops for a reason of its own, such as a deploy hook, drains with `server.stop_after(Duration::from_secs(15))`: the same drain and stop as `stop_on`'s after its signal, with `stop_timeout` counted from the drain's end, and no signal watched, so it runs its whole length. It takes the server, so there is no second call, and with a drain of 0 it is `stop()`. `stop_on` and `stop_after` each wait on one thing, so a program that stops on a signal and also from a handler builds the second itself, as a channel that `main` reads, and can't wait on both at once.
 - A readiness route reads whether the server drains with `app.draining()`, taken before the app starts and held by the route as a repository is, never looked up: `is_on()` is false until the drain begins, or the stop for `stop()` and `stop_on` with no drain, and true from then on. Answer 503 while it is on, so that Kubernetes takes the pod out of its Service's endpoints sooner, while the drain still serves what comes:
@@ -547,7 +607,7 @@ impl RequestObserver for Slow {
 app.observe(Slow);
 ```
 
-`Outcome` has `response`, `route` (the pattern that ran, such as `/api/todos/{id}`, or `None`), `error` and `elapsed`.
+`Outcome` has `response`, `route` (the pattern that ran, such as `/api/todos/{id}`, or `None`), `error` and `elapsed`, which for a body made as it is sent is the time to its head.
 `started(&self, &Request)` and `refused(&self, &Refused)` have empty defaults; `refused` is called for a request that the server answered before it was whole.
 `Refused` has `status`, `method` and `target` (`None` if the head couldn't be read), `peer`, `is_secure`, with `scheme()` over it as `Request` has, and `elapsed`.
 `started` and `finished` come on the thread that runs the request, with nothing else on it in between.
@@ -569,6 +629,7 @@ app.after(keratine_gzip::filter);                 // last, after the filters tha
 - A response with `Content-Encoding` is sent as it is, so a handler that compressed ahead sets `Content-Encoding: gzip` itself, checking `keratine_gzip::accepts_gzip(req)` and `keratine_gzip::compressible(content_type)` first. Static files need no such handler: `embedded_files(..., gzip = True)` makes their copies at build time (see [Static files](#static-files)).
 - A HEAD is compressed as its GET, so its `Content-Length` is the compressed one. A strong `ETag` goes out weak (`W/"x"`) on a compressed response; a handler that answers `If-None-Match` compares weakly.
 - There are no settings and no level. A page of 4 KB takes about 0.25 ms of CPU time, and one of 156 KB about 2.3 ms.
+- A body made as it is sent (`Response::stream`) is never compressed, and gets the `Vary` alone.
 - Responses that the server writes before a request is whole (400, 408, 413, 431, 501) pass no filter, so they are never compressed.
 
 ## Static files
@@ -621,7 +682,8 @@ None of these has a method in `keratine`, so do not write one from memory of ano
 | Static files | The proxy, or `keratine-static` over files that the build writes into the program (see [Static files](#static-files)) |
 | Sessions, CSRF tokens | Application code over `Cookie` and a store |
 | Uploads larger than memory | A signed URL of an object store, or a proxy. A form's files are in memory (see [Forms with files](#forms-with-files)) |
-| Streaming responses, SSE, WebSocket | Not offered: a response's body is in memory |
+| Server-sent events | Not offered as such. An endless `body_channel` with the format written by hand (see [A body made as it is sent](#a-body-made-as-it-is-sent)) |
+| WebSocket, a request's body as it comes | Not offered |
 | CORS | `keratine-cors` (see [CORS](#cors)) |
 | Request attributes set by a filter | A function that the handler calls |
 | `async` handlers | None. A handler blocks a worker |

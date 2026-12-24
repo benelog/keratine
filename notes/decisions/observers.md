@@ -23,6 +23,7 @@ Each offers an observer trait instead, `RequestObserver` with `App::observe` and
   The server serves a request on one thread from its first byte to its last, so the request's span is in a thread-local from `started` to `finished`, and a statement's observer reads it there for its parent.
   Passing it through `Request` was rejected, since `Database` is called from code that holds no request, as a repository is.
   `RequestObserver`'s documentation states the thread rule, since a server that one day serves requests on readiness I/O would break it.
+  A body made as it is sent (#180) is made after `finished`, on any worker, so its source's statements get traces of their own.
 - **Statements are observed in the pool.**
   `PooledConnection` times every call that reaches the driver, in one method, so a transaction's `BEGIN`, `COMMIT` and savepoints are spans too, of `StatementKind::Transaction`.
   Wrapping a driver's `Connection` was rejected, as it would need every driver's options type to name the wrapper; a driver now only says what it connects to, in `Connect::target`.

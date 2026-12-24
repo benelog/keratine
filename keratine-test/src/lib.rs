@@ -9,7 +9,14 @@
 //!
 //! The assertions panic with the response's body in the message, which is what a test wants.
 
-use keratine::{App, Form, Json, Method, Request, Response, Status};
+use std::cell::RefCell;
+use std::sync::mpsc::{channel, Receiver};
+use std::time::Duration;
+
+use keratine::{App, BodySource, BodyWaker, Form, Json, Method, Piece, Request, Response, Status};
+
+/// How long a body made as it is sent may have nothing to give before the test fails.
+const QUIET_SECONDS: u64 = 5;
 
 /// A client for one app, which keeps the cookies that its responses set.
 pub struct TestClient<'a> {
@@ -51,7 +58,7 @@ impl<'a> TestClient<'a> {
         for set in response.headers().get_all("Set-Cookie") {
             self.keep_cookie(set);
         }
-        TestResponse { response }
+        TestResponse::new(response)
     }
 
     fn keep_cookie(&mut self, set_cookie: &str) {
@@ -134,11 +141,64 @@ fn is_expired(set_cookie: &str) -> bool {
 }
 
 /// A response, with assertions that show the body when they fail.
+///
+/// A body that is made as it is sent is made as the test reads it, on the test's thread: whole by `text` and what is built
+/// on it, or a piece at a time by `next_piece`, for one that has no end.
 pub struct TestResponse {
     response: Response,
+    streamed: Option<RefCell<Streamed>>,
+}
+
+/// A body that is made as it is sent.
+struct Streamed {
+    /// `None` once it has ended.
+    source: Option<Box<dyn BodySource>>,
+    waker: BodyWaker,
+    woken: Receiver<()>,
+    /// What it has given.
+    read: Vec<u8>,
+}
+
+impl Streamed {
+    fn next(&mut self) -> Option<Vec<u8>> {
+        loop {
+            match self.source.as_mut()?.next(&self.waker) {
+                Ok(Piece::Bytes(bytes)) if bytes.is_empty() => {}
+                Ok(Piece::Bytes(bytes)) => {
+                    self.read.extend_from_slice(&bytes);
+                    return Some(bytes);
+                }
+                Ok(Piece::NotYet) => {
+                    if self.woken.recv_timeout(Duration::from_secs(QUIET_SECONDS)).is_err() {
+                        panic!("the body gave nothing for {} seconds, after: {}", QUIET_SECONDS, String::from_utf8_lossy(&self.read));
+                    }
+                }
+                Ok(Piece::End) => self.source = None,
+                Err(error) => panic!("the body failed ({}), after: {}", error.message(), String::from_utf8_lossy(&self.read)),
+            }
+        }
+    }
 }
 
 impl TestResponse {
+    fn new(response: Response) -> TestResponse {
+        // Out of a clone, so that `response` still says that its body isn't in memory.
+        let streamed = response.clone().take_source().map(|source| {
+            let (wake, woken) = channel();
+            let waker = BodyWaker::new(move || {
+                let _ = wake.send(());
+            });
+            RefCell::new(Streamed { source: Some(source), waker, woken, read: Vec::new() })
+        });
+        TestResponse { response, streamed }
+    }
+
+    /// The next piece of a body that is made as it is sent, or `None` at its end. It waits for one, and panics if the body
+    /// fails, or gives nothing for 5 seconds. A body in memory has no pieces.
+    pub fn next_piece(&self) -> Option<Vec<u8>> {
+        self.streamed.as_ref()?.borrow_mut().next()
+    }
+
     pub fn response(&self) -> &Response {
         &self.response
     }
@@ -151,8 +211,12 @@ impl TestResponse {
         self.response.header(name)
     }
 
+    /// The whole body; one that is made as it is sent is read to its end, as `next_piece` reads it.
     pub fn text(&self) -> String {
-        self.response.body_text()
+        let Some(streamed) = &self.streamed else { return self.response.body_text() };
+        let mut streamed = streamed.borrow_mut();
+        while streamed.next().is_some() {}
+        String::from_utf8_lossy(&streamed.read).into_owned()
     }
 
     /// The body as JSON; panics if it isn't.
@@ -188,7 +252,7 @@ impl TestResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use keratine::{Cookie, HttpError};
+    use keratine::{body_channel, Cookie, HttpError};
 
     fn app() -> App {
         let mut app = App::new();
@@ -263,6 +327,41 @@ mod tests {
         client.post_multipart("/photos", &form).assert_status(400).assert_contains("no photo");
         let form = form.with_file("photo", "cat.png", "image/png", vec![1, 2, 3]);
         client.post_multipart("/photos", &form).assert_status(200).assert_contains("a cat: 3 bytes");
+    }
+
+    #[test]
+    fn reads_a_body_that_is_made_as_it_is_sent() {
+        let mut app = App::new();
+        app.get("/export", |_: &Request| {
+            let mut left = 3;
+            Ok(Response::stream("text/csv", move || {
+                left -= 1;
+                Ok(if left >= 0 { Some(format!("{}\n", left).into_bytes()) } else { None })
+            }))
+        });
+        app.get("/events", |_: &Request| {
+            let (sender, receiver) = body_channel(64);
+            std::thread::spawn(move || {
+                for text in ["one", "two"] {
+                    std::thread::sleep(Duration::from_millis(20));
+                    let _ = sender.send(text);
+                }
+                // Never ends, as long as someone listens.
+                while !sender.is_closed() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            Ok(Response::from_source("text/plain", receiver.endless()))
+        });
+        let mut client = TestClient::new(&app);
+        let export = client.get("/export");
+        assert!(export.response().body().is_none());
+        assert_eq!(export.next_piece(), Some(b"2\n".to_vec()));
+        export.assert_status(200).assert_contains("2\n1\n0\n");
+        assert_eq!((export.text(), export.next_piece()), ("2\n1\n0\n".to_string(), None));
+        let events = client.get("/events");
+        assert_eq!(events.next_piece(), Some(b"one".to_vec()));
+        assert_eq!(events.next_piece(), Some(b"two".to_vec()));
     }
 
     /// This crate takes `keratine` and not `kera_json`, as most applications do, so the macro that `keratine` passes on

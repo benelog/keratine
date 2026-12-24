@@ -12,6 +12,8 @@ use std::time::Duration;
 const EPOLL_CLOEXEC: u32 = 0x80000;
 const EPOLLIN: u32 = 0x1;
 const EPOLLOUT: u32 = 0x4;
+/// The peer has shut its side of the connection.
+const EPOLLRDHUP: u32 = 0x2000;
 /// After one event, the descriptor reports nothing until it is armed again.
 const EPOLLONESHOT: u32 = 1 << 30;
 /// Linux's `EINTR`, negated, as a system call answers it.
@@ -34,6 +36,9 @@ pub(crate) enum Interest {
     OnceBoth,
     /// The first time it can be written, and then nothing until it is armed again.
     OnceWriting,
+    /// The first time its peer ends its side or it breaks, and then nothing until it is armed again; what comes to be read
+    /// stays unread.
+    OnceGone,
     /// Nothing, while it stays in the set.
     Paused,
 }
@@ -45,6 +50,7 @@ impl Interest {
             Interest::Once => EPOLLIN | EPOLLONESHOT,
             Interest::OnceBoth => EPOLLIN | EPOLLOUT | EPOLLONESHOT,
             Interest::OnceWriting => EPOLLOUT | EPOLLONESHOT,
+            Interest::OnceGone => EPOLLRDHUP | EPOLLONESHOT,
             Interest::Paused => 0,
         }
     }

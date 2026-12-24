@@ -141,8 +141,8 @@ Left out:
 - The `Upgrade: h2c` of RFC 7540, which RFC 9113 removed.
 - Server push: the server never sends PUSH_PROMISE.
 - gRPC's own framing and response trailers, extended CONNECT for WebSockets (RFC 8441), and priorities (RFC 9218).
-- Streaming bodies either way in `keratine-core`: a request is given to its handler whole and a response is written from memory, as over HTTP/1.1.
-  `kera-h2` takes a response's body in parts since #179 ("A response's body in parts (#179)" below).
+- A request's body as it comes: a request is given to its handler whole, as over HTTP/1.1.
+  A response's body can be made as it is sent since #180 (`responses.md`, "A body made as it is sent (#180)"), over `kera-h2`'s body in parts ("A response's body in parts (#179)" below).
 - HTTP/3, which needs QUIC.
 
 Rejected:

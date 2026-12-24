@@ -96,7 +96,7 @@ Cloud Run's front end terminates TLS and doesn't compress what a container answe
 - **What is compressed is til's rule, with one more test.**
   The request's `Accept-Encoding` takes gzip, the response has no `Content-Encoding`, its status allows a body (not 1xx, 204 or 304) and is not 206, its body has at least 512 bytes, and its type is text, JSON, JavaScript, XML, a web manifest, XHTML or SVG.
   Added here: the gzip has to be smaller than the body, or the body goes as it is, so a body that doesn't shrink costs one compression and no bytes.
-  A body that isn't in memory whole, for which `Response::body` gives `None`, goes as it is too; there is none yet (`responses.md`, "A response's body (#159)").
+  A body that isn't in memory whole, for which `Response::body` gives `None`, goes as it is too, with its `Vary` (`responses.md`, "A body made as it is sent (#180)").
 - **`Accept-Encoding` is read as RFC 9110 (12.5.3) writes it.**
   Every field of the name is one list, a weight of 0 with up to three zeros after the point refuses gzip, `x-gzip` counts as `gzip` (8.4.1.3), and `*` covers gzip when gzip isn't named.
   til read only the first field and knew neither `x-gzip` nor `*`; a weight that isn't a number counts as accepting, as it did in til.

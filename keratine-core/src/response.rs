@@ -1,7 +1,8 @@
 use kera_json::{Json, ToJson};
 
 use crate::head::is_token;
-use crate::{Body, Headers, HttpError, Status};
+use crate::stream::Pulled;
+use crate::{Body, BodySource, Headers, HttpError, Status};
 
 /// An HTTP response: a status, header fields and a body.
 ///
@@ -51,6 +52,29 @@ impl Response {
         let mut headers = Headers::new();
         headers.set("Content-Type", content_type);
         Response { status: Status::OK, headers, body: body.into() }
+    }
+
+    /// A response whose body is made as it is sent, for an export too large for memory, or one whose first rows should
+    /// show before the last are read.
+    ///
+    /// `next` gives the next piece, some KiB at best, and `None` at the end. A worker calls it once the client has taken
+    /// most of what came before, so it needs no thread, and no more than a piece or two is in memory; while it runs, as for
+    /// a query, it holds that worker. An error ends the body short and goes to the log, since the status has gone. A
+    /// source that has nothing for a while, or that other threads push into, goes through `from_source`.
+    ///
+    /// The body has no `Content-Length`: it goes in chunks over HTTP/1.1, and until the connection's end to an HTTP/1.0
+    /// client. The handler checks what it can before it returns, since only then can it still answer an error.
+    pub fn stream<F>(content_type: &str, next: F) -> Response
+    where
+        F: FnMut() -> Result<Option<Vec<u8>>, HttpError> + Send + 'static,
+    {
+        Response::from_source(content_type, Pulled { next })
+    }
+
+    /// A response whose body `source` makes as it is sent, such as the receiver of `body_channel`, which other threads push
+    /// into.
+    pub fn from_source<S: BodySource + 'static>(content_type: &str, source: S) -> Response {
+        Response::bytes(content_type, Body::from_source(source))
     }
 
     /// A 302 to `location`.
@@ -138,7 +162,8 @@ impl Response {
 
     /// The body's bytes, or `None` for one that isn't in memory whole, which a filter passes on as it came.
     ///
-    /// Every body is in memory now; `None` is for one made as it is sent, which Keratine doesn't have yet.
+    /// `None` is for one made as it is sent (`stream`, `from_source`); a filter that changes such a body starts from
+    /// `take_source`.
     pub fn body(&self) -> Option<&[u8]> {
         self.body.whole()
     }
@@ -147,6 +172,15 @@ impl Response {
     /// is `None`. A filter that changes a body starts from `body`.
     pub fn body_text(&self) -> String {
         String::from_utf8_lossy(self.body().unwrap_or_default()).to_string()
+    }
+
+    /// Takes what makes the body as it is sent, and leaves the response an empty body; `None` for a body in memory.
+    /// A filter that changes such a body puts a source of its own around it: `response.with_body(Body::from_source(..))`.
+    ///
+    /// The clones of a response share one source, which goes with the first that is sent or asked; what the others get
+    /// fails when it is asked for a piece.
+    pub fn take_source(&mut self) -> Option<Box<dyn BodySource>> {
+        self.body.take_source()
     }
 
     pub(crate) fn take_body(&mut self) -> Body {

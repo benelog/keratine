@@ -209,3 +209,23 @@ fn vary_is_said_once() {
     varied.assert_header("Content-Encoding", "gzip");
     assert_eq!(varies(varied.response()), vec!["accept-encoding".to_string()]);
 }
+
+#[test]
+fn a_body_that_is_made_as_it_is_sent_goes_as_it_is() {
+    let mut app = App::new();
+    app.get("/export", |_: &Request| {
+        let mut rows = 0;
+        Ok(Response::stream("text/csv", move || {
+            rows += 1;
+            Ok(if rows <= 200 { Some(b"a row like every other\n".to_vec()) } else { None })
+        }))
+    });
+    app.after(filter);
+    let mut client = TestClient::new(&app).with_header("Accept-Encoding", "gzip");
+    let export = client.get("/export");
+    // Not compressed, and not made to look; a later version may compress it, so caches are told what it varies by.
+    assert!(export.response().body().is_none());
+    assert_eq!((export.header("Content-Encoding"), export.header("Vary")), (None, Some("Accept-Encoding")));
+    assert_eq!(export.next_piece().unwrap(), b"a row like every other\n");
+    assert_eq!(export.text(), "a row like every other\n".repeat(200));
+}

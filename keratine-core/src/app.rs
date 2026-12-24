@@ -217,7 +217,8 @@ impl App {
     }
 
     /// Logs each request's method, path, status and time, at `INFO` to `keratine.requests`. The path is decoded, but
-    /// for its control characters, which stay percent-encoded, so that a request is one line.
+    /// for its control characters, which stay percent-encoded, so that a request is one line. The time is until the
+    /// response is ready to send; for a body made as it is sent that is its head alone, and the line says `streamed`.
     pub fn log_requests(&mut self) -> &mut App {
         self.log_requests = true;
         self
@@ -269,7 +270,8 @@ impl App {
         // Before the observers end the request, so a logger's context still sees it, as OpenTelemetry's trace id.
         if self.log_requests {
             let micros = elapsed.as_micros();
-            info!(self.logs.requests, "{} {} {} {}.{:03}ms", request.method(), for_log(request.path(), false), response.status().code(), micros / 1000, micros % 1000);
+            let streamed = if response.body().is_none() { " streamed" } else { "" };
+            info!(self.logs.requests, "{} {} {} {}.{:03}ms{}", request.method(), for_log(request.path(), false), response.status().code(), micros / 1000, micros % 1000, streamed);
         }
         if !self.observers.is_empty() {
             let outcome = Outcome { response: &response, route, error: error.as_ref(), elapsed };
@@ -296,6 +298,18 @@ impl App {
             for_log(request.path(), false),
             for_log(&names, false)
         );
+    }
+
+    /// A request as the log names it.
+    pub(crate) fn named(request: &Request) -> String {
+        format!("{} {}", request.method(), for_log(request.path(), false))
+    }
+
+    /// Logs that the body of the response to `what` failed after `made` bytes, as a 5xx is logged; its status has gone.
+    pub(crate) fn report_body_failed(&self, what: &str, made: u64, error: &HttpError) {
+        let message = format!("keratine: {}: its body failed after {} bytes, and was cut: {}", what, made, for_log(error.message(), true));
+        let kind = error.cause_type().unwrap_or("HttpError");
+        self.logs.app.log_with(Level::Error, &message, &[("exception.type", kind), ("exception.message", error.message())]);
     }
 
     /// Tells the observers of a request that the server refused before it reached `handle`.
