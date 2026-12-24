@@ -332,12 +332,16 @@ app.post("/logout", |_: &Request| Response::redirect_with("/", Status::SEE_OTHER
 
 A `Cookie` starts as `Path=/; HttpOnly; SameSite=Lax`, and `path`, `domain`, `max_age`, `http_only`, `secure` and `same_site(Option<SameSite>)` change it.
 `SameSite::None` adds `Secure` by itself, since a browser drops the cookie otherwise.
+A name that starts with `__Host-` or `__Secure-`, in any case, adds `Secure` by itself too, in `expire_cookie` as well, for the same reason; `secure(false)` doesn't take it off, so such a cookie works over HTTPS alone.
+With `__Host-`, `path` fails for anything but `/`, and `domain` always, since a browser ignores the cookie with either.
+No other name gets `Secure` unasked, and `__Http-`, which browsers hold to rules too, is one of those: set and expire such a cookie with `with_cookie` and `secure(true)`.
 Core has no session store and no CSRF token: a session is a random token in a cookie and a row or a map on the server, which the application writes.
 A cookie's text is checked, so a value from input cannot add an attribute such as `; Domain=example.com`: `Cookie::new`, `path`, `domain` and `expire_cookie` return a `Result`, whose error is a 500 that names the cookie in the log and not its value.
 A name is a token, and a value is ASCII with no control character, space, `"`, `,`, `;` or `\`, or such text in double quotes, as RFC 6265 has it; base64url and hex pass as they are, and anything else is encoded first, as with `percent_encode`, and decoded after `req.cookie`, which gives the value as it came, quotes included.
 A path or a domain has no control character and no `;`.
 
 `expire_cookie(name)` drops the cookie with `Path=/` and no domain alone, since a browser tells cookies apart by name, domain and path.
+It sends `Secure` for the two prefixes alone, since a browser ignores a `Secure` cookie over cleartext HTTP; a cookie of another name that was set with `Secure` is dropped without it over HTTPS.
 For another, expire it with the path and the domain that it was set with:
 
 ```rust

@@ -103,6 +103,9 @@ impl Response {
     ///
     /// A browser tells cookies apart by name, domain and path, so one with another path or a domain is dropped with
     /// both as it was set: `with_cookie(&Cookie::new(name, "")?.path("/admin")?.max_age(0))`.
+    ///
+    /// A name with the prefix `__Host-` or `__Secure-` gets `Secure`, as every such `Cookie` does. Any other goes
+    /// without, even for a cookie that was set with it, since a browser ignores a `Secure` cookie over cleartext HTTP.
     pub fn expire_cookie(self, name: &str) -> Result<Response, HttpError> {
         Ok(self.with_cookie(&Cookie::new(name, "")?.max_age(0)))
     }
@@ -177,6 +180,10 @@ pub enum SameSite {
 ///
 /// What takes text checks it, so that text from input can't add an attribute: a bad one is a 500 whose message, for the
 /// log, names the cookie and not its value.
+///
+/// A name that starts with `__Host-` or `__Secure-`, in any case, gets what a browser asks of it
+/// (draft-ietf-httpbis-rfc6265bis, 4.1.3 and 5.4), since the browser ignores the cookie otherwise: both get `Secure`,
+/// whatever `secure` says, and `path` and `domain` refuse what `__Host-` rules out.
 #[derive(Clone, Debug)]
 pub struct Cookie {
     name: String,
@@ -211,19 +218,25 @@ impl Cookie {
         })
     }
 
-    /// Fails if `path` has a control character or a `;`.
+    /// Fails if `path` has a control character or a `;`, or if it isn't `/` and the name starts with `__Host-`.
     pub fn path(mut self, path: &str) -> Result<Cookie, HttpError> {
         if !is_attribute_value(path) {
             return Err(HttpError::internal(format!("the path of cookie '{}' has a control character or a semicolon", self.name)));
+        }
+        if self.is_host_only() && path != "/" {
+            return Err(HttpError::internal(format!("cookie '{}' needs the path '/', or browsers ignore it", self.name)));
         }
         self.path = Some(String::from(path));
         Ok(self)
     }
 
-    /// Fails if `domain` has a control character or a `;`.
+    /// Fails if `domain` has a control character or a `;`, or if the name starts with `__Host-`.
     pub fn domain(mut self, domain: &str) -> Result<Cookie, HttpError> {
         if !is_attribute_value(domain) {
             return Err(HttpError::internal(format!("the domain of cookie '{}' has a control character or a semicolon", self.name)));
+        }
+        if self.is_host_only() {
+            return Err(HttpError::internal(format!("cookie '{}' can't have a domain, or browsers ignore it", self.name)));
         }
         self.domain = Some(String::from(domain));
         Ok(self)
@@ -239,6 +252,8 @@ impl Cookie {
         self
     }
 
+    /// `false` counts for nothing where a browser asks for `Secure`: with `SameSite::None`, and with a name that starts
+    /// with `__Host-` or `__Secure-`.
     pub fn secure(mut self, is_on: bool) -> Cookie {
         self.secure = is_on;
         self
@@ -265,8 +280,8 @@ impl Cookie {
         if self.http_only {
             text.push_str("; HttpOnly");
         }
-        // A browser drops SameSite=None without Secure.
-        if self.secure || self.same_site == Some(SameSite::None) {
+        // A browser ignores SameSite=None without Secure, and either prefix without it.
+        if self.secure || self.same_site == Some(SameSite::None) || self.is_host_only() || starts_with(&self.name, b"__Secure-") {
             text.push_str("; Secure");
         }
         match self.same_site {
@@ -277,6 +292,16 @@ impl Cookie {
         }
         text
     }
+
+    /// Whether the name says that the cookie is for one host alone, with `Path=/` and no domain.
+    fn is_host_only(&self) -> bool {
+        starts_with(&self.name, b"__Host-")
+    }
+}
+
+/// Whether `name` starts with `prefix` in any case, as a browser compares a cookie's prefix.
+fn starts_with(name: &str, prefix: &[u8]) -> bool {
+    name.as_bytes().get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix))
 }
 
 /// RFC 6265's `cookie-value` (4.1.1): `cookie-octet`s, which may stand in double quotes.

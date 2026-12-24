@@ -64,9 +64,8 @@ impl<'a> TestClient<'a> {
             None => return,
         };
         let (name, value) = (pair[..at].to_string(), pair[at + 1..].to_string());
-        let expired = set_cookie.to_ascii_lowercase().contains("max-age=0");
         self.cookies.retain(|(kept, _)| *kept != name);
-        if !expired {
+        if !is_expired(set_cookie) {
             self.cookies.push((name, value));
         }
     }
@@ -103,6 +102,30 @@ impl<'a> TestClient<'a> {
     pub fn post_form(&mut self, target: &str, fields: &[(&str, &str)]) -> TestResponse {
         self.send(Request::new(Method::Post, target).with_form(fields))
     }
+}
+
+/// Whether a `Set-Cookie` field's `Max-Age` tells the client to drop the cookie, read as RFC 6265 (5.2.2) has a browser
+/// read it: the last one counts, one that isn't a number is ignored, and zero or less drops.
+fn is_expired(set_cookie: &str) -> bool {
+    let mut expired = false;
+    for attribute in set_cookie.split(';').skip(1) {
+        let (name, value) = match attribute.split_once('=') {
+            Some((name, value)) => (name.trim(), value.trim()),
+            None => continue,
+        };
+        if !name.eq_ignore_ascii_case("max-age") {
+            continue;
+        }
+        let (is_negative, digits) = match value.strip_prefix('-') {
+            Some(digits) => (true, digits),
+            None => (false, value),
+        };
+        // The digits are not parsed, since any number of them may come.
+        if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            expired = is_negative || digits.bytes().all(|byte| byte == b'0');
+        }
+    }
+    expired
 }
 
 /// A response, with assertions that show the body when they fail.
@@ -186,5 +209,35 @@ mod tests {
         client.get("/me").assert_status(200).assert_contains("hello kera");
         client.post_form("/logout", &[]).assert_status(204);
         client.get("/me").assert_status(401);
+    }
+
+    #[test]
+    fn drops_a_cookie_by_its_max_age_alone() {
+        let mut app = App::new();
+        app.post("/set", |req: &Request| Ok(Response::no_content().add_header("Set-Cookie", &req.require_param("cookie")?)));
+        for (set, kept) in [
+            ("a=max-age=0", Some("max-age=0")),
+            ("a=max-age=0; Path=/; Max-Age=60", Some("max-age=0")),
+            ("a=1; Path=/max-age=0", Some("1")),
+            ("a=1; X-Max-Age=0", Some("1")),
+            ("a=1; Max-Age=05", Some("1")),
+            ("a=1; Max-Age=99999999999999999999999", Some("1")),
+            ("a=1; Max-Age=0; Max-Age=60", Some("1")),
+            // RFC 6265, 5.2.2: a value that isn't a number is ignored.
+            ("a=1; Max-Age=0x", Some("1")),
+            ("a=1; Max-Age=+0", Some("1")),
+            ("a=1; Max-Age=-", Some("1")),
+            ("a=1; Max-Age=", Some("1")),
+            ("a=1; Max-Age", Some("1")),
+            ("a=1; Max-Age=0", None),
+            ("a=1;max-age = 00 ", None),
+            ("a=1; Max-Age=-1", None),
+            ("a=1; Max-Age=60; Max-Age=0", None),
+        ] {
+            let mut client = TestClient::new(&app);
+            client.post_form("/set", &[("cookie", "a=old")]).assert_status(204);
+            client.post_form("/set", &[("cookie", set)]).assert_status(204);
+            assert_eq!(client.cookie("a"), kept, "{:?}", set);
+        }
     }
 }

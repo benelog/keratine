@@ -137,6 +137,32 @@ The error is a 500 whose message names the cookie and not its value, since the v
 - **`expire_cookie` that returns a `Response`, unchanged for a name that isn't a token.**
   Rejected for the same silence: browsers keep such a cookie when a script sets it, so a logout would leave it in place and say nothing.
 
+A `Cookie` whose name starts with `__Host-` or `__Secure-` gets what browsers ask of that prefix (#166).
+The draft that revises RFC 6265 (`draft-ietf-httpbis-rfc6265bis`, 4.1.3 and 5.4) has a browser ignore one with no `Secure`, and a `__Host-` one with a domain or a path other than `/`, comparing the prefix without case.
+`expire_cookie("__Host-session")` sent no `Secure`, so a logout answered as if it had worked and left the session's cookie in the browser.
+Both prefixes set `Secure` now, whatever `secure` was given, as `SameSite::None` already did, and so `expire_cookie` does too; `path` and `domain` fail for a `__Host-` name, with a 500 whose message names the cookie.
+So no `Cookie` can be made that a browser would ignore for breaking these rules, and `with_cookie` still returns a `Response`.
+
+Headless Chrome 159.0.8154.112 and Firefox 162.0, each with a new profile, were tried on 24 December 2026 against a `keratine-tls` server on the loopback, called `kera.test`, and did the same in every case.
+Over HTTPS, `expire_cookie` left `__Host-session` and `__Secure-session` in the browser before the change, in capitals or not, and dropped them after it; it dropped `session` both times, whether that was set with `Secure` or without.
+Both browsers ignored a new `__Host-` cookie with no `Secure`, with `Path=/admin` or with `Domain=kera.test`, and a new `__Secure-` one with no `Secure` alone.
+Over cleartext HTTP, both ignored `session` with `Secure`, and kept and dropped it without.
+Both hold `__Http-` to rules too, which revision 22 of the draft doesn't name: `expire_cookie("__Http-session")` still leaves its cookie, and `secure(true)` with `max_age(0)` is the way to drop it.
+
+- **`Secure` on every cookie that `expire_cookie` drops.**
+  Rejected: over cleartext HTTP a browser ignores it, so a program that serves plain HTTP would stop dropping its cookies.
+- **An error for a prefix with no `Secure`.**
+  Rejected: `secure` returns a `Cookie` and could not say so, so the error would come from `with_cookie`, which every handler that sets a cookie would then have to unwrap, for a mistake with one possible remedy.
+- **A panic when such a cookie is added.**
+  Rejected: a cookie is made in a handler, so the panic would end the server and every request in flight at the first login, not at startup.
+- **Sending `Path=/` and no domain for a `__Host-` name, whatever was given.**
+  Rejected: the caller asked for a cookie of another reach, and only the caller knows whether the name or the path is the mistake.
+- **Letting `domain("")` through for `__Host-`, which both browsers kept.**
+  Rejected: the draft asks a server for no `Domain` attribute at all, and an empty one says nothing that leaving it out doesn't.
+
+`TestClient` reads `Max-Age` as a browser does (RFC 6265, 5.2.2), where it looked for `max-age=0` anywhere in the field, and so dropped a cookie whose value had that text or whose `Max-Age` was `05` (#166).
+The last `Max-Age` counts, one that isn't a number is ignored, and zero or less drops the cookie.
+
 A `before` filter returns `Result<Option<Response>, HttpError>`, named `BeforeResult` (#155).
 `Ok(None)` goes on, `Ok(Some(response))` answers, and `Err(error)` is answered as a handler's error is: by `on_error` or the default page, with a 5xx logged and its message hidden, then through the `after` filters, and in an observer's `Outcome::error`, with no route.
 It returned an `Option<Response>` until then, so a filter that refused a request wrote the refusal by hand, in a form of its own beside `on_error`'s, no observer saw an error, and a `DbError` had to become a response in the filter, with nothing in the log.

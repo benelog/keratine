@@ -760,6 +760,34 @@ fn cookie_text_is_checked() {
 }
 
 #[test]
+fn a_cookie_with_a_prefix_gets_what_a_browser_asks_of_it() {
+    // draft-ietf-httpbis-rfc6265bis, 4.1.3 and 5.4: both prefixes ask for Secure, in any case, and __Host- for Path=/ and no domain.
+    for name in ["__Host-session", "__Secure-session", "__HOST-session", "__secure-session", "__Host-"] {
+        let expired = Response::text("").expire_cookie(name).unwrap();
+        assert_eq!(expired.header("Set-Cookie"), Some(format!("{}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax", name).as_str()));
+        let cookie = Cookie::new(name, "1").unwrap().secure(false);
+        assert_eq!(cookie.to_header_value(), format!("{}=1; Path=/; HttpOnly; Secure; SameSite=Lax", name));
+    }
+    for name in ["session", "__Host", "__Secure", "_Host-session", "x__Host-session", "Secure-session"] {
+        let expired = Response::text("").expire_cookie(name).unwrap();
+        assert_eq!(expired.header("Set-Cookie"), Some(format!("{}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax", name).as_str()));
+    }
+    for name in ["__Host-session", "__hOST-session"] {
+        let cookie = Cookie::new(name, "s3cret").unwrap();
+        assert!(cookie.clone().path("/").is_ok());
+        for path in ["/admin", "", " /"] {
+            let error = cookie.clone().path(path).unwrap_err();
+            assert_eq!(error.status(), Status::INTERNAL_SERVER_ERROR);
+            assert_eq!(error.message(), format!("cookie '{}' needs the path '/', or browsers ignore it", name));
+        }
+        let error = cookie.domain("example.com").unwrap_err();
+        assert_eq!(error.message(), format!("cookie '{}' can't have a domain, or browsers ignore it", name));
+    }
+    let shared = Cookie::new("__Secure-session", "1").unwrap().path("/admin").unwrap().domain("example.com").unwrap();
+    assert_eq!(shared.to_header_value(), "__Secure-session=1; Path=/admin; Domain=example.com; HttpOnly; Secure; SameSite=Lax");
+}
+
+#[test]
 fn attachments() {
     for (name, expected) in [
         ("report 1.pdf", "attachment; filename=\"report 1.pdf\""),

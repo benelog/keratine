@@ -82,7 +82,7 @@ fn creates_lists_and_deletes() {
 | `send(request)` | Any `keratine::Request`, for another method, a raw body or one request's headers |
 | `cookie(name)` | A cookie that the client holds |
 
-The client keeps the cookies that responses set and sends them back, and drops one that a response expires.
+The client keeps the cookies that responses set and sends them back, and drops one that a response expires with a `Max-Age` of zero or less.
 So a login flow is three calls:
 
 ```rust
