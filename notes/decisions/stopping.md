@@ -63,6 +63,14 @@ A logger in their place was rejected: the messages say that the logger or the co
 `example-todo:full_disk_test` starts the program with standard error and `--log` on `/dev/full`, whose every write fails with ENOSPC as a full disk's does, sends three requests, which are answered while each log line fails, and checks that SIGTERM ends it with 0; before the change it failed with `exit status 132 on SIGTERM`.
 A full file system of its own, a small `tmpfs`, would need root or a user namespace, which the machine refused (`unshare: write failed /proc/self/uid_map: Operation not permitted`), and `ulimit -f` is a different failure, SIGXFSZ, whose default action ends the process.
 
+**A start that fails exits 2 or 1, and a test reads both (#175).**
+`example-todo` exits 2 when `prepare` fails, for settings that it can't run with, with the message on standard error alone, and 1 when `serve` fails, for a start that failed, with the message in the log, which `main` flushes before `exit`, since `exit` runs no destructor and the log's threads would end with their queues.
+`example-todo:exit_status_test` starts it with an option, a port, a collector's URL and a log level that it can't read, for 2, and with a database and a certificate that aren't there and a port that a first copy, started with `--port 0`, holds, for 1.
+It fails with `exit status 1, not 2` when the two statuses are exchanged in `main`, and with `not in the log file` when the flush is taken out, 20 runs of 20 at a load average of 41, because the log's writer gathers records for 10 ms before it writes.
+The files that can't be read are missing ones, not ones without permission, which root could read.
+Its cases compare how a message starts, so what the system or the database says after that may change.
+The three shell tests of `example-todo` share `running.sh`, which finds the port, sends a request, and stops the program; a third copy of those functions was rejected.
+
 **Tests.**
 `keratine-core/src/tests.rs` and `h2_tests.rs` call `stop` in the test's process: a request in hand gets its whole response with `Connection: close` while a new connection is refused and an idle one is closed; a handler past `stop_timeout` is cut, with `cut` at 1; an idle server with a silent client and a half head stops at once; and an HTTP/2 response of 200,000 bytes against the client's first window of 65,535 finishes after GOAWAY once the client gives windows back, and is cut at the deadline if it never does.
 SIGTERM can't go to the test's own process without ending the runner, and Rattle's library can't start a process, so `keratine-core/stop:stop_test` is a shell test that starts `keratine-core/stop:serve` and talks to it over bash's `/dev/tcp`.

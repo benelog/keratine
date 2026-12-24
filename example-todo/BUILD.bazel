@@ -84,7 +84,10 @@ sh_test(
     size = "small",
     srcs = ["full_disk_test.sh"],
     args = ["$(rootpath :todo)"],
-    data = [":todo"],
+    data = [
+        "running.sh",
+        ":todo",
+    ],
 )
 
 # Under `ulimit -f`, with the log file near the limit (#77): the records that would pass it are dropped, and it answers,
@@ -94,7 +97,23 @@ sh_test(
     size = "small",
     srcs = ["file_size_limit_test.sh"],
     args = ["$(rootpath :todo)"],
-    data = [":todo"],
+    data = [
+        "running.sh",
+        ":todo",
+    ],
+)
+
+# Settings that it can't run with, and starts that fail (#175): 2 with the message on standard error alone, and 1 with it
+# in the log file.
+sh_test(
+    name = "exit_status_test",
+    size = "small",
+    srcs = ["exit_status_test.sh"],
+    args = ["$(rootpath :todo)"],
+    data = [
+        "running.sh",
+        ":todo",
+    ],
 )
 
 rattle_test(
