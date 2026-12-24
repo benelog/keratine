@@ -1806,7 +1806,10 @@ fn a_refused_connection_is_let_go_when_its_client_is_silent_and_when_it_goes_on_
     let shared = server.shared();
     let started = Instant::now();
     let silent = refused_halfway(server.port());
-    assert_eq!((shared.connections(), shared.budget.held()), (1, 0));
+    // The client may see the server's end before the worker that shut the socket lets the body's room go (#165). A
+    // connection that closes stops counting before its room goes back, so this holds only if it lingers without any.
+    wait_until(|| shared.budget.held() == 0);
+    assert_eq!(shared.connections(), 1);
     wait_until(|| shared.connections() == 0);
     assert!(started.elapsed() >= Duration::from_millis(900), "took {:?}", started.elapsed());
     drop(silent);

@@ -578,7 +578,9 @@ fn a_client_that_never_reads_is_let_go() {
 
 #[test]
 fn an_idle_connection_and_a_stopping_server_say_goaway() {
-    let config = ServerConfig { idle_timeout: Duration::from_millis(100), head_timeout: Duration::from_millis(100), ..quick() };
+    // An idle connection goes away after `idle_timeout` and `head_timeout`. The first request has as long to come, so
+    // `head_timeout` leaves a client that isn't scheduled for a while the time to send it (#165).
+    let config = ServerConfig { idle_timeout: Duration::from_millis(100), head_timeout: Duration::from_secs(1), ..quick() };
     let server = h2_app(config);
     let mut client = H2Client::connect(server.port(), &[]);
     client.get(1, "/hello/a");
@@ -586,19 +588,28 @@ fn an_idle_connection_and_a_stopping_server_say_goaway() {
     assert_eq!(answers[0].status, "200");
     let started = Instant::now();
     assert_eq!(client.goaway(), Some(ErrorCode::NO_ERROR.0));
-    assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
     server.stop();
 
-    // A request in hand when the server stops is answered, and GOAWAY comes.
-    let server = h2_app(quick());
+    // GOAWAY comes while a request is in hand when the server stops, and the request is answered after it.
+    let gate = Gate::new();
+    let server = gate.app(quick());
     let mut client = H2Client::connect(server.port(), &[]);
-    client.get(1, "/slow");
-    thread::sleep(Duration::from_millis(100));
+    client.get(1, "/held/a");
+    gate.wait_for(1);
     let stopping = thread::spawn(move || server.stop());
-    let (answers, goaway) = client.answers(&[1]);
-    stopping.join().unwrap();
+    let goaway = loop {
+        match client.frame() {
+            Some((header, payload)) if header.kind == frame::GOAWAY => break Some(frame::goaway(&payload).unwrap().code),
+            Some(_) => {}
+            None => break None,
+        }
+    };
     assert_eq!(goaway, Some(ErrorCode::NO_ERROR.0));
-    assert_eq!((answers[0].status.as_str(), answers[0].body.as_slice()), ("200", &b"slow"[..]));
+    gate.open();
+    let (answers, _) = client.answers(&[1]);
+    stopping.join().unwrap();
+    assert_eq!((answers[0].status.as_str(), answers[0].body.as_slice()), ("200", &b"held"[..]));
 }
 
 /// Reads frames until stream `id` has ended or been reset, and gives its answer with the last stream of each GOAWAY
