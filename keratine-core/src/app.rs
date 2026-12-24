@@ -392,6 +392,8 @@ impl App {
     }
 
     /// Serves the app on every interface at `port`; port 0 picks a free one, which `Server::port` tells.
+    /// The server logs the address of each listener at `INFO`, and the error for one that can't be opened names it and
+    /// keeps its kind, such as `AddrInUse`.
     pub fn start(self, port: u16) -> io::Result<Server> {
         server::start(self, vec![Listen::plain(&format!("0.0.0.0:{}", port))])
     }

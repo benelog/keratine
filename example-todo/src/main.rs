@@ -242,14 +242,10 @@ fn main() {
     let server = match app.serve(listens) {
         Ok(server) => server,
         Err(error) => {
-            error!(log, "cannot listen on port {}: {}", settings.port, error);
+            error!(log, "cannot start: {}", error);
             exit_logged(&root, 1);
         }
     };
-    info!(log, "Todo: http://localhost:{}", server.port());
-    if let Some(secure) = server.addresses().get(1) {
-        info!(log, "Todo: https://localhost:{}", secure.port());
-    }
     // Serves until SIGTERM or SIGINT, then for `--drain` more, then stops within `stop_timeout`.
     let stopped = server.stop_on(shutdown);
     info!(log, "Todo stopped in {} ms", stopped.took.as_millis());

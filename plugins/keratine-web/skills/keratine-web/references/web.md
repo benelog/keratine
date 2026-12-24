@@ -355,9 +355,7 @@ use std::time::Duration;
 use keratine::ServerConfig;
 
 app.config(ServerConfig { workers: 8, max_body_bytes: 1 << 20, ..ServerConfig::default() });
-let server = app.start(8080)?;            // every interface; start_at("127.0.0.1:8080") for one
-// Not println!, which panics when standard output can't be written, as on a full disk, and a panic ends the server.
-let _ = writeln!(std::io::stdout(), "http://localhost:{}", server.port());
+let server = app.start(8080)?;            // every interface; start_at("127.0.0.1:8080") for one; it logs the address
 server.join();                            // waits for it; server.stop() ends it instead, stop_after(drain) after a drain, and stop_on on a signal
 ```
 
@@ -381,16 +379,17 @@ server.join();                            // waits for it; server.stop() ends it
 | `max_unsent_bytes` | A quarter of the memory, as `max_buffered_bytes`; 1 GiB if unknown | Responses held at once for clients that read slowly, over every connection, HTTP/1.1 and HTTP/2, besides the largest of them, so that a single one of any size always goes. Past it, the one that would wait longest at the rate its client has taken it is cut: its connection over HTTP/1.1, its stream over HTTP/2, with `CANCEL`. A response that goes as it is written doesn't count. A `&'static [u8]` body, as a static file's, counts only for what is copied of it to be sent: up to 64 KiB, and over HTTP/2 the frames that wait for the socket. Raise it for large downloads to many slow clients; `usize::MAX` for no limit |
 
 - A timeout of `Duration::MAX` is no timeout: what it bounds may then take for ever, and hold its connection as long.
-- Port 0 picks a free port, which `server.port()` tells; a test that needs a real socket uses it.
+- Port 0 picks a free port, which `server.port()` tells and the log shows; a test that needs a real socket uses it.
 - `stop` stops the server within `stop_timeout`; see [Stopping](#stopping).
 - With `http2` on, a connection that opens with HTTP/2's preface (`curl --http2-prior-knowledge`) is served over HTTP/2, and others over HTTP/1.1 as before. Handlers, filters and observers see the same `Request`: `:authority` arrives as `Host`, split `cookie` fields as one. A malformed HTTP/2 head is reset with `PROTOCOL_ERROR`; what HTTP/1.1 answers with 400, 408, 413 or 501 is answered alike, and a client that waits with `Expect: 100-continue` gets the interim `100` over both, or, if its head is refused (400, 413, 501, 503), that answer alone, before it sends its body.
 - HTTPS comes from `keratine-tls` (`@keratine//keratine-tls:keratine_tls`), a crate beside core, with a P-256 certificate and its chain in PEM; see [HTTPS](#https).
 - A handler blocks its worker, so `workers` is also the most handlers running at once. A handler that waits on a slow service holds one for that long.
 - A 503 for `max_buffered_bytes` or `max_queued_requests` is refused before any filter or handler runs, and observers hear of it as `Refused`, as of a 413; over HTTP/1.1 the connection closes after it.
 - Over HTTP/1.1, a client that sends its whole body before it reads still sees a refusal (400, 408, 413, 431, 503): the server answers, ends its side, and drops what still comes until the client closes, sends nothing for a second, or `body_timeout` is up. Such a connection counts against `max_connections`, holds no worker and no `max_buffered_bytes`, and `stop` doesn't wait for it. Nor does an HTTP/2 connection that broke the protocol hold any, but for the bodies that handlers have in hand.
+- An address that can't be opened comes back from `start`, `start_at` and `serve` as an `io::Error` that names it, as `cannot listen on 0.0.0.0:8080: Address already in use (os error 98)`. Its `kind()` is the cause's, such as `AddrInUse` or `PermissionDenied`, and its `raw_os_error()` is `None`.
 - The parser refuses what two HTTP implementations could read two ways: `Content-Length` with `Transfer-Encoding`, conflicting lengths, whitespace before a header's colon, folded lines, two `Host` fields (over HTTP/2 too), HTTP/1.1 without one, and an absolute-form target (`GET http://a/x`) whose authority has no host or has user information. Those get a 400 before any filter runs.
 - `req.header("Host")` is the host that was asked for: with an absolute-form target it is the target's authority, over HTTP/1.1 and 1.0, and the `Host` that came is ignored, as RFC 9112 (3.2.2) has it. `None` only from an HTTP/1.0 request that names no host.
-- `start` and `serve` log what the server chose at `INFO` to `keratine.server`, as `keratine: 32 workers in 8 shards` (`keratine: 8 workers in 1 shard` under `docker run --cpus 1`), so the workers that the defaults gave show in every program's log, and then the bytes of request bodies that it holds at most, as `keratine: request bodies held to 67108864 bytes (64 MiB) at once` under `docker run --memory 256m`, and the same of the responses that wait for slow clients. Responses that were cut for `max_unsent_bytes` show as a `WARN` with their count, a line a second at most; an HTTP/2 connection that was closed with all of its responses counts as one.
+- `start` and `serve` log what the server chose at `INFO` to `keratine.server`, as `keratine: 32 workers in 8 shards` (`keratine: 8 workers in 1 shard` under `docker run --cpus 1`), so the workers that the defaults gave show in every program's log, and then the bytes of request bodies that it holds at most, as `keratine: request bodies held to 67108864 bytes (64 MiB) at once` under `docker run --memory 256m`, the same of the responses that wait for slow clients, and last a line for each listener with the address it is bound to, as `keratine: listening on http://0.0.0.0:8080`, or `https://` over TLS, so a program needn't print it. Responses that were cut for `max_unsent_bytes` show as a `WARN` with their count, a line a second at most; an HTTP/2 connection that was closed with all of its responses counts as one.
 - `app.log_requests()` logs each request's method, decoded path, status and time at `INFO` to `keratine.requests`, with the path's control characters percent-encoded so that a request is one line, and `app.logger(logger)` says where Keratine's own messages go; see [observability-and-pages.md](observability-and-pages.md).
 
 ## Stopping
@@ -437,7 +436,6 @@ use keratine_tls::Tls;
 
 let tls = Tls::from_pem_files("fullchain.pem", "privkey.pem")?;   // TlsSetupError for a wrong file, chain or key
 let server = app.serve(vec![Listen::plain("0.0.0.0:8080"), Listen::tls("0.0.0.0:8443", tls)])?;
-let _ = writeln!(std::io::stdout(), "https://localhost:{}", server.addresses()[1].port());   // not println!, as above
 server.join();
 ```
 

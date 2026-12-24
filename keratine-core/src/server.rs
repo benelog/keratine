@@ -912,6 +912,16 @@ pub(crate) fn unsent_note(limit: usize) -> String {
     format!("keratine: responses that wait for slow clients held to {} bytes ({} MiB) at once", limit, limit >> 20)
 }
 
+/// What `start` logs of each listener, once it is bound, so that port 0's real port shows in every program's log (#169).
+fn listening_note(address: SocketAddr, is_secure: bool) -> String {
+    format!("keratine: listening on {}://{}", if is_secure { "https" } else { "http" }, address)
+}
+
+/// Binds `address`; the error names it, which std's doesn't, and keeps its kind, such as `AddrInUse` (#169).
+fn bind(address: &str) -> io::Result<TcpListener> {
+    TcpListener::bind(address).map_err(|error| io::Error::new(error.kind(), format!("cannot listen on {}: {}", address, error)))
+}
+
 /// The bytes that `/proc/meminfo`'s `MemTotal` line gives, in kB there.
 pub(crate) fn mem_total(meminfo: &str) -> Option<u64> {
     let line = meminfo.lines().find(|line| line.starts_with("MemTotal:"))?;
@@ -956,9 +966,12 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
     // The poller owns the listeners, and drops them, which closes the ports, as soon as the server begins to stop.
     let mut listeners = Vec::with_capacity(listens.len());
     let mut addresses = Vec::with_capacity(listens.len());
+    let mut notes = Vec::with_capacity(listens.len());
     for (index, listen) in listens.into_iter().enumerate() {
-        let listener = TcpListener::bind(listen.address.as_str())?;
-        addresses.push(listener.local_addr()?);
+        let listener = bind(&listen.address)?;
+        let address = listener.local_addr()?;
+        addresses.push(address);
+        notes.push(listening_note(address, listen.secure.is_some()));
         listener.set_nonblocking(true)?;
         accepting.add(listener.as_raw_fd(), Interest::Always, listener_token(index))?;
         listeners.push(Listening { listener, secure: listen.secure });
@@ -1019,6 +1032,10 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
         if let Some(note) = soft_limit_note(soft, hard, server.shared.app.server_config().max_connections) {
             warn!(server.shared.app.logs().server, "{}", note);
         }
+    }
+    // Last of the startup lines, where a person looks for them, and before the poller, so that no request is logged first.
+    for note in &notes {
+        info!(server.shared.app.logs().server, "{}", note);
     }
     // Named, so that a log's `%thread` tells the poller from the workers.
     let poller = server.shared.clone();

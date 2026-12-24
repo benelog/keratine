@@ -1710,6 +1710,57 @@ fn the_byte_limit_is_a_quarter_of_the_memory_and_is_logged_at_startup() {
     assert_eq!(buffered_note(64 << 20), "keratine: request bodies held to 67108864 bytes (64 MiB) at once");
 }
 
+/// An app that logs to `memory` alone.
+fn logging_to(memory: &Captured) -> App {
+    let mut app = App::new();
+    app.logger(kera_log::Logger::builder().appender(memory.clone()).build());
+    app
+}
+
+/// The lines of `memory` that say where the server listens.
+fn listening_lines(memory: &Captured) -> Vec<String> {
+    memory.lines().into_iter().filter(|line| line.contains("listening on")).collect()
+}
+
+#[test]
+fn each_listener_is_logged_with_the_address_that_it_is_bound_to() {
+    // Port 0, by the port that it became (#169).
+    let memory = Captured::new("%level %logger %msg");
+    let server = logging_to(&memory).start(0).unwrap();
+    assert_ne!(server.port(), 0);
+    assert_eq!(listening_lines(&memory), vec![format!("INFO keratine.server keratine: listening on http://0.0.0.0:{}", server.port())]);
+    server.stop();
+    // Two, in cleartext and under a secure layer, in the order that they were given.
+    let memory = Captured::new("%msg");
+    let server = logging_to(&memory).serve(vec![Listen::plain("127.0.0.1:0"), Listen::tls("127.0.0.1:0", Through)]).unwrap();
+    let ports: Vec<u16> = server.addresses().iter().map(|address| address.port()).collect();
+    let expected = vec![
+        format!("keratine: listening on http://127.0.0.1:{}", ports[0]),
+        format!("keratine: listening on https://127.0.0.1:{}", ports[1]),
+    ];
+    assert_eq!(listening_lines(&memory), expected);
+    server.stop();
+}
+
+#[test]
+fn an_address_that_cannot_be_listened_on_is_named_in_the_error() {
+    use std::io::ErrorKind;
+    let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = holder.local_addr().unwrap().to_string();
+    // The second of two listeners: the error says which, and a caller can still test for the kind (#169).
+    let memory = Captured::new("%msg");
+    let error = logging_to(&memory).serve(vec![Listen::plain("127.0.0.1:0"), Listen::plain(&taken)]).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::AddrInUse);
+    assert_eq!(error.to_string(), format!("cannot listen on {}: Address already in use (os error 98)", taken));
+    // What `unwrap` prints.
+    assert!(format!("{:?}", error).contains(&taken), "{:?}", error);
+    assert!(listening_lines(&memory).is_empty());
+    // One that is no address; a name that doesn't resolve goes the same way, but would ask a name server here.
+    let error = App::new().start_at("localhost:http").err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(error.to_string().starts_with("cannot listen on localhost:http: "), "{}", error);
+}
+
 #[test]
 fn a_soft_descriptor_limit_below_the_hard_one_is_noted_at_startup() {
     use crate::server::{connections_under, descriptor_limits, soft_limit_note};

@@ -14,7 +14,7 @@ There is no global logger and no `log::info!` that finds one.
 ```rust
 use std::time::Duration;
 
-use kera_log::{error, info, Async, Console, Logger, Pattern, RollingFile};
+use kera_log::{error, Async, Console, Logger, Pattern, RollingFile};
 
 fn build_logger() -> Result<Logger, String> {
     let levels = std::env::var("APP_LOG").unwrap_or_else(|_| "info".to_string());   // the application picks the variable
@@ -44,12 +44,9 @@ fn main() {
     app.logger(root.clone());                // Keratine's own messages, under keratine.*
     app.log_requests();                      // one INFO line a request, to keratine.requests
     match app.start(8080) {
-        Ok(server) => {
-            info!(log, "http://localhost:{}", server.port());
-            server.join();
-        }
+        Ok(server) => server.join(),         // it has logged `keratine: listening on http://0.0.0.0:8080`
         Err(cause) => {
-            error!(log, "cannot listen: {}", cause);
+            error!(log, "cannot start: {}", cause);  // cannot listen on 0.0.0.0:8080: Address already in use (os error 98)
             root.flush(Duration::from_secs(1));  // Async's queue, before exit runs no destructor
             std::process::exit(1);
         }
@@ -59,7 +56,7 @@ fn main() {
 
 - The logger is the first argument of every macro: `info!(log, "added {}", id)`. A record whose level is off formats nothing.
 - `root.named("app.repository")` makes a logger of that name; names are absolute, and a logger is cheap to clone into a closure.
-- Keratine's own loggers are `keratine.app` (a 5xx's message, at `ERROR`, and the name of a response's header that can't be sent, at `WARN`), `keratine.requests` (each request, with `log_requests`) and `keratine.server` (the startup lines `keratine: 32 workers in 8 shards` and `keratine: request bodies held to 8141677568 bytes (7764 MiB) at once` at `INFO`, a signal and the stop that follows it, and an `accept` or `epoll` failure). `keratine=warn` in the spec quiets all three, the startup lines included.
+- Keratine's own loggers are `keratine.app` (a 5xx's message, at `ERROR`, and the name of a response's header that can't be sent, at `WARN`), `keratine.requests` (each request, with `log_requests`) and `keratine.server` (the startup lines `keratine: 32 workers in 8 shards`, `keratine: request bodies held to 8141677568 bytes (7764 MiB) at once` and, for each listener, `keratine: listening on http://0.0.0.0:8080` at `INFO`, a signal and the stop that follows it, and an `accept` or `epoll` failure). `keratine=warn` in the spec quiets all three, the startup lines included.
 - Without `App::logger`, those messages go to standard error at `INFO` as plain lines.
 - Levels are fixed when the logger is built. `.spec(...)` and `Pattern::parse(...)` return `Result<_, String>`, so a typo shows at startup.
 - A failing appender, such as a file on a full disk, never panics: it says so once on standard error and drops records until it works again.

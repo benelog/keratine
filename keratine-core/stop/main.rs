@@ -35,7 +35,7 @@ fn main() {
     let server = match app.start_at("127.0.0.1:0") {
         Ok(server) => server,
         Err(error) => {
-            let _ = writeln!(std::io::stderr(), "cannot listen: {}", error);
+            let _ = writeln!(std::io::stderr(), "{}", error);
             std::process::exit(1);
         }
     };

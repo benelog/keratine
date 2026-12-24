@@ -417,6 +417,24 @@ The memory is the revision's, a quarter of it as #80 takes; the two shards are s
 That costs little, since the workers are 8 either way, and a program that wants the shards of 1 deploys with `--no-cpu-boost`, which wasn't tried here.
 On the first generation the reading wasn't reached: til looks up its database by name before it starts the server, which fails there ("Names on Cloud Run's first generation (#49)" in `decisions/client.md`).
 
+## Where it listens, in the log and in the error (#169)
+
+`start` logged its workers and its limits and not its address, so a program that only called `app.start(8080)` never said where it was, and nobody learned what port 0 had become.
+It now logs `keratine: listening on http://0.0.0.0:8080` for each listener, at `INFO` to `keratine.server`, from `local_addr` and so with the port that was bound.
+
+- **A URL, for cleartext or TLS.**
+  The scheme says which in one word that a terminal turns into a link, where `(TLS)` behind an address would be one more thing to read.
+  The host is the one bound, `0.0.0.0` included: `localhost` there would hide whether other machines can reach it.
+- **Last of the startup lines, and before the poller starts.**
+  The last line is where a person looks, and no request can be logged above it.
+  If Linux then refuses a thread, the line has been written and `start` returns the error all the same.
+- **`example-todo` lost its own two lines,** `Todo: http://localhost:8080` and the one for HTTPS, which said the same.
+
+A port that was taken gave `Address already in use (os error 98)`, which named no address, let alone which of several.
+The error is now `cannot listen on 0.0.0.0:8080: Address already in use (os error 98)`, for whatever `TcpListener::bind` refuses, a name that doesn't resolve included, and its `kind()` is the cause's.
+Its `raw_os_error()` is `None`, since an `io::Error` holds a number or a text; an error type of Keratine's own would have kept both, and was rejected, since it would change the signature of `start`, `start_at` and `serve` for a number that the kind and the text already tell.
+`start` doesn't log the error, as it returns it and the program says it; `example-todo` logs `cannot start: ` and the error, where it named the cleartext port even when HTTPS's was the one taken.
+
 ## A response's body (#159)
 
 A body was a `Vec<u8>`, in `Response` and in what a filter read.
