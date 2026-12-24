@@ -16,7 +16,7 @@ pub enum Kept {
     Unknown,
 }
 
-/// Why `Migrations::run` stopped. Nothing after the script that it names has run.
+/// Why `Migrations::run` stopped, or `Migrations::pending` has no answer. Nothing after the script that it names has run.
 #[derive(Clone, Debug)]
 pub enum MigrateError {
     /// The program's list can't be run, whatever the database has: its versions don't go up, or a name doesn't fit.
@@ -27,7 +27,8 @@ pub enum MigrateError {
     Missing { version: i64, name: String },
     /// The script hasn't run, and the later one `after` has.
     OutOfOrder { version: i64, name: String, after: i64 },
-    /// The script began in an earlier run, which failed or died before it finished, and kept a part of it.
+    /// The script began in an earlier run, which failed or died before it finished, and kept a part of it. From
+    /// `pending`, which takes no lock, it may also be a script that another program is running now.
     Unfinished { version: i64, name: String },
     /// The script failed, with `error`.
     Failed { version: i64, name: String, kept: Kept, error: DbError },
@@ -63,7 +64,7 @@ impl fmt::Display for MigrateError {
                 write!(f, "migration {} ({}) hasn't run, and the later {} has; give it a version after that", version, name, after)
             }
             MigrateError::Unfinished { version, name } => {
-                write!(f, "migration {} ({}) began earlier and didn't finish, so a part of it may be in the database; {}", version, name, TO_REPAIR)
+                write!(f, "migration {} ({}) began earlier and hasn't finished; unless another program is running it now, a part of it may be in the database: {}", version, name, TO_REPAIR)
             }
             MigrateError::Failed { version, name, kept, error } => {
                 write!(f, "migration {} ({}) failed", version, name)?;

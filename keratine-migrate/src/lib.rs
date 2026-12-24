@@ -23,6 +23,9 @@
 //! what ran before the failure stays, and so does the script's row, with no `finished_at`: nothing more runs then until a
 //! person has looked.
 //!
+//! `migrations.pending(&db)?` gives the versions that haven't run and changes nothing, for a program whose migrations are
+//! run by another, and which refuses to start before they are.
+//!
 //! `notes/decisions/migrations.md` says why it is built this way.
 
 mod error;
@@ -136,10 +139,23 @@ impl Migrations {
         }
     }
 
+    /// The versions of the scripts that haven't run on `db`, in order, which `run` would run now; none if the schema is up
+    /// to date. A list that doesn't fit what ran gives the errors that `run` gives.
+    ///
+    /// It changes nothing, and takes a role that may read `keratine_migration` and no more. Where that table isn't there,
+    /// everything is pending. It takes no lock and waits for nobody, so a script that another program is running now is
+    /// pending still, or, where its first statement has committed, as on MySQL, `Unfinished`.
+    pub fn pending(&self, db: &Database) -> Result<Vec<i64>, MigrateError> {
+        history::check_list(&self.steps)?;
+        let ran = history::look(&mut db.connection()?)?;
+        let waiting = history::pending(&self.steps, &db.target().system, &ran)?;
+        Ok(waiting.iter().map(|step| step.version).collect())
+    }
+
     /// Runs the first script that hasn't run, if there is one, which it puts into `running`.
     fn run_next<'a>(&'a self, connection: &mut PooledConnection, system: &str, running: &mut Option<&'a Migration>) -> Result<(), MigrateError> {
         let history = history::read(connection)?;
-        if let Some(step) = history::pending(&self.steps, system, &history)? {
+        if let Some(step) = history::pending(&self.steps, system, &history)?.first().copied() {
             *running = Some(step);
             run_step(connection, step, step.script(system))?;
         }

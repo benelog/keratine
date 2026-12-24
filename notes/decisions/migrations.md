@@ -66,3 +66,21 @@ Later migrations go without `IF NOT EXISTS`, so that a table that shouldn't be t
 
 `Migrations::run(&db)` is a call, and where it stands is the application's choice; `keratine-web`'s `references/database.md` ("Migrations") says what each means during a rollout, when the old version still runs beside the new schema.
 `example-todo` runs it at startup, since it is one program with one table.
+
+### Asking what is pending (#190)
+
+A program that a command migrates can be deployed without that command having run, and `run` was the only call, which its role may not be allowed to make.
+`Migrations::pending(&db)` gives the versions that `run` would run now, and `run`'s errors for a list that doesn't fit the history, by the same walk over the rows, so the two can't disagree.
+
+- **It returns the versions and no verdict.**
+  A call that fails when something is pending, as Flyway's `validate` does, was rejected: whether that stops the program, or is only logged, is the application's to say, and one `if` says it.
+- **It makes no table**, so it has to tell a table that isn't there from one that it can't read, or a role without `SELECT` would be told that everything is pending.
+  It queries the table and reads the failure: PostgreSQL's SQLSTATE `42P01` and MySQL's `42S02` say that there is no such table, and nothing else does.
+  SQLite and libSQL give no SQLSTATE, and one code for every mistake in a statement, so after a failure without one `sqlite_master` is asked, and only its answer that the table isn't there counts.
+  Asking a catalog first was rejected: `information_schema.tables` leaves out what the role has no right to, which is the very case to tell apart, and each system would have to be known by its name.
+  A new database costs an observer one failed statement at the start.
+- **On PostgreSQL a role without `USAGE` on the schema is told that everything is pending**, since the server says to it that there is no such table.
+  The program doesn't start either way.
+- **It takes no lock.**
+  A lock is a write transaction on SQLite, and waiting for a migration that is running would turn a question into a wait.
+  So on MySQL, where a script's row is committed with its first schema change, a script that another program is running now looks like one that died halfway, and `Unfinished` says so in its message before it tells a person to delete a row.

@@ -507,7 +507,36 @@ let ran: Vec<i64> = migrations().run(&db)?;      // Result<_, MigrateError>: the
 | How | `migrations().run(&db)?` in `main` | The same line behind an argument, such as `todo migrate`, in a Kubernetes or Cloud Run job |
 | Suits | A small application, whose scripts take seconds | Scripts that take long, many instances, or a program whose own role may not change tables |
 | When it fails | The new instance exits, and the old ones go on serving | The rollout doesn't start |
-| Mind | Instances wait for the one that migrates, so a startup probe that gives up sooner kills them, on MySQL perhaps halfway through a script; a program that starts with no database reachable doesn't start | Deploying without the command leaves the new version on the old schema, which its first statement finds out |
+| Mind | Instances wait for the one that migrates, so a startup probe that gives up sooner kills them, on MySQL perhaps halfway through a script; a program that starts with no database reachable doesn't start | Deploying without the command leaves the new version on the old schema, which its first statement finds out, unless the program asks `pending` at its start |
+
+**A program that a command migrates asks at its start whether that has run**, and doesn't serve if it hasn't:
+
+```rust
+use std::error::Error;
+use std::io::Write;
+
+fn main() {
+    if let Err(cause) = serve() {
+        let _ = writeln!(std::io::stderr(), "cannot start: {}", cause);
+        std::process::exit(1);
+    }
+}
+
+fn serve() -> Result<(), Box<dyn Error>> {
+    let db = open(&std::env::var("DATABASE_URL")?)?;
+    let pending: Vec<i64> = migrations().pending(&db)?;      // Result<_, MigrateError>
+    if !pending.is_empty() {
+        return Err(format!("migrations {:?} haven't run on this database; run `todo migrate` first", pending).into());
+    }
+    // build the App over db, and start it
+    Ok(())
+}
+```
+
+- `pending` gives the versions that `run` would run now, and `run`'s errors for a list that doesn't fit what ran: `List`, `Changed`, `Missing`, `OutOfOrder` and `Unfinished`. Versions above the list's last are ignored, so the version before still starts.
+- It changes nothing, makes no table and takes no lock. The role in the URL needs `SELECT` on `keratine_migration` alone, where `run` needs the right to create tables even if nothing is left to run. Grant it once the first migration has made the table.
+- In a rollout, a new version that starts before its migration has run exits with status 1 and never listens. Its startup probe never passes, so Kubernetes starts it again, with a growing pause, and Cloud Run fails the new revision, while the old version goes on serving. Once the command has run, the next start passes.
+- While the command is running, `pending` still names the script, or says `Unfinished` where the script has committed on the way, as on MySQL; the program exits then too, and a later start passes.
 
 - `read_timeout` in the URL holds a script too, which the server may go on running after the caller has given up: give long scripts a URL without it.
 - On libSQL run them from one place: a script of more than five seconds is undone if another instance waits.

@@ -6,9 +6,13 @@ Runs a list of numbered SQL scripts against a `keratine_db::Database`, each once
 It has no driver among its dependencies.
 Its tests run on SQLite, in memory and in files, and have six pools of the same file migrate at once.
 
+`Migrations::run` runs what hasn't run, and `Migrations::pending` says what that is and changes nothing.
+
 ## Checking it against a live server
 
-`live_check` runs a list from nothing, again, with a step added, and with a script that was changed, which is refused.
+`live_check` asks what is pending on a database with nothing, with a script missing and up to date; on PostgreSQL it asks as a role that may only read too, and as one that may not, which is an error and not taken for a new database.
+It makes the roles `migrate_reader` and `migrate_nobody` there and drops them, so its own role has to be allowed to.
+Then it runs a list from nothing, again, with a step added, and with a script that was changed, which is refused.
 A script then fails halfway: on MySQL what ran before the failure stays, the next run is refused, and it goes on once the part is undone by hand; on PostgreSQL and libSQL nothing stays.
 Four pools, as four programs, run the same six scripts at once, and each script runs once between them.
 Then it checks the lock alone: a second connection that waits no longer than it was told, a lock that is free once its connection is back in the pool, and one that is free once its session was killed; on libSQL, the server gives the lock to the one that waits after five seconds, and the first holder is told and has lost its rows.

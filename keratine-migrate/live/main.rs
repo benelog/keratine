@@ -1,4 +1,4 @@
-//! Runs migrations against a live server, given as a URL: from nothing, again, with a step added, changed and failing,
+//! Runs migrations against a live server, given as a URL, and asks what is pending: from nothing, again, with a step added, changed and failing,
 //! halfway on a server that commits at each schema change, by several programs at once, and with a holder that dies.
 
 use std::error::Error;
@@ -39,6 +39,55 @@ fn count(db: &Database, sql: &str) -> Result<i64, DbError> {
 
 fn expect(holds: bool, what: &str) -> Result<(), String> {
     if holds { Ok(()) } else { Err(format!("not so: {}", what)) }
+}
+
+/// `url` for another role, with its password.
+fn as_role(url: &str, role: &str) -> Result<String, String> {
+    let (scheme, rest) = url.split_once("://").ok_or("the URL has no ://")?;
+    let (_, server) = rest.split_once('@').ok_or("the URL has no role")?;
+    Ok(format!("{}://{}:{}@{}", scheme, role, role, server))
+}
+
+/// What is pending, on a database that has nothing, then on one that lacks the last script, and on one that lacks none.
+fn check_pending(db: &Database, url: &str) -> Result<(), Box<dyn Error>> {
+    let both = Migrations::new(vec![first(), second()]);
+    let is_postgres = db.target().system == "postgresql";
+    if is_postgres {
+        drop_roles(db)?;
+        db.execute_batch("CREATE ROLE migrate_reader LOGIN PASSWORD 'migrate_reader'; CREATE ROLE migrate_nobody LOGIN PASSWORD 'migrate_nobody'")?;
+    }
+    expect(both.pending(db)? == vec![1, 2], "everything is pending on a new database")?;
+    expect(db.query("SELECT version FROM keratine_migration", params![]).is_err(), "asking made no table")?;
+    if is_postgres {
+        expect(both.pending(&open(&as_role(url, "migrate_reader")?)?)? == vec![1, 2], "so it is for a role that may only read")?;
+    }
+    Migrations::new(vec![first()]).run(db)?;
+    expect(both.pending(db)? == vec![2], "the last is pending")?;
+    if is_postgres {
+        db.execute_batch("GRANT SELECT ON keratine_migration TO migrate_reader")?;
+        let reader = open(&as_role(url, "migrate_reader")?)?;
+        expect(both.pending(&reader)? == vec![2], "a role that may only read is told the same")?;
+        println!("a role that may only read is told what is pending, and its run is refused: {}", both.run(&reader).err().ok_or("it ran")?);
+        match both.pending(&open(&as_role(url, "migrate_nobody")?)?) {
+            Err(MigrateError::Database(error)) if error.sql_state() == Some("42501") => println!("a role that may not read is told so: {}", error),
+            other => return Err(format!("a role that may not read got {:?}", other).into()),
+        }
+    }
+    expect(count(db, "SELECT count(*) FROM keratine_migration")? == 1, "asking ran nothing")?;
+    both.run(db)?;
+    expect(both.pending(db)?.is_empty(), "nothing is pending")?;
+    expect(Migrations::new(vec![first()]).pending(db)?.is_empty(), "nor for the version before")?;
+    println!("pending on a new database, with a step added, and up to date: 1 and 2, 2, nothing");
+    drop_tables(db)?;
+    if is_postgres {
+        drop_roles(db)?;
+    }
+    Ok(())
+}
+
+/// The roles own nothing, and what they were granted went with its table.
+fn drop_roles(db: &Database) -> Result<(), DbError> {
+    db.execute_batch("DROP ROLE IF EXISTS migrate_reader; DROP ROLE IF EXISTS migrate_nobody")
 }
 
 fn check_list(db: &Database) -> Result<(), Box<dyn Error>> {
@@ -161,6 +210,7 @@ fn check(url: &str) -> Result<(), Box<dyn Error>> {
     let db = open(url)?;
     println!("target {:?}", db.target());
     drop_tables(&db)?;
+    check_pending(&db, url)?;
     check_list(&db)?;
     check_failure(&db)?;
     check_at_once(&db, url)?;

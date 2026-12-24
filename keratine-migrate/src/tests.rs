@@ -72,6 +72,79 @@ fn a_list_that_does_not_fit_what_ran_runs_nothing() {
     assert_eq!(Migrations::new(vec![Migration::new(1, "make note", NOTE)]).run(&db).unwrap(), Vec::<i64>::new());
 }
 
+/// All that `db` has: its schema, and the rows that say what ran.
+fn everything(db: &Database) -> (Vec<String>, Vec<String>) {
+    let schema = db.query_map("SELECT name || ' ' || coalesce(sql, '') FROM sqlite_master ORDER BY name", params![], |row| row.get_at(0)).unwrap();
+    let ran = if schema.iter().any(|line: &String| line.starts_with("keratine_migration ")) {
+        let sql = "SELECT version || name || digest || started_at || coalesce(finished_at, '?') FROM keratine_migration ORDER BY version";
+        db.query_map(sql, params![], |row| row.get_at(0)).unwrap()
+    } else {
+        Vec::new()
+    };
+    (schema, ran)
+}
+
+/// What `pending` says of `steps`, once it has been seen to leave `db` as it was.
+fn pending(db: &Database, steps: Vec<Migration>) -> Result<Vec<i64>, MigrateError> {
+    let before = everything(db);
+    let answer = Migrations::new(steps).pending(db);
+    assert_eq!(everything(db), before);
+    answer
+}
+
+#[test]
+fn what_is_pending_is_said_and_nothing_is_changed() {
+    let db = memory();
+    let third = Migration::new(3, "create tag", "CREATE TABLE tag (id INTEGER)");
+    let all = vec![first(), second(), third.clone()];
+    // A new database, which has no table of versions and gets none.
+    assert_eq!(pending(&db, all.clone()).unwrap(), vec![1, 2, 3]);
+    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_master"), 0);
+    assert_eq!(pending(&db, Vec::new()).unwrap(), Vec::<i64>::new());
+    // One that lacks the last two, and the last.
+    Migrations::new(vec![first()]).run(&db).unwrap();
+    assert_eq!(pending(&db, all.clone()).unwrap(), vec![2, 3]);
+    Migrations::new(vec![first(), second()]).run(&db).unwrap();
+    assert_eq!(pending(&db, all.clone()).unwrap(), vec![3]);
+    // Up to date, and one that a newer program has migrated.
+    Migrations::new(all.clone()).run(&db).unwrap();
+    assert_eq!(pending(&db, all).unwrap(), Vec::<i64>::new());
+    assert_eq!(pending(&db, vec![first(), second()]).unwrap(), Vec::<i64>::new());
+}
+
+#[test]
+fn what_is_pending_has_the_errors_of_a_run() {
+    let db = memory();
+    assert!(matches!(pending(&db, vec![second(), first()]), Err(MigrateError::List(_))));
+    let third = Migration::new(3, "create tag", "CREATE TABLE tag (id INTEGER)");
+    Migrations::new(vec![first(), third.clone()]).run(&db).unwrap();
+    let changed = pending(&db, vec![Migration::new(1, "create note", "CREATE TABLE note (id INTEGER)"), third.clone()]);
+    assert!(matches!(&changed, Err(MigrateError::Changed { version: 1, .. })), "{:?}", changed);
+    let missing = pending(&db, vec![first(), Migration::new(4, "create more", "CREATE TABLE more (id INTEGER)")]);
+    assert!(matches!(&missing, Err(MigrateError::Missing { version: 3, .. })), "{:?}", missing);
+    let out_of_order = pending(&db, vec![first(), second(), third.clone()]);
+    assert!(matches!(&out_of_order, Err(MigrateError::OutOfOrder { version: 2, after: 3, .. })), "{:?}", out_of_order);
+    db.execute("UPDATE keratine_migration SET finished_at = NULL WHERE version = 3", params![]).unwrap();
+    let unfinished = pending(&db, vec![first(), third]);
+    assert!(matches!(&unfinished, Err(MigrateError::Unfinished { version: 3, .. })), "{:?}", unfinished);
+}
+
+#[test]
+fn a_table_that_cannot_be_read_is_not_taken_for_one_that_is_not_there() {
+    let db = memory();
+    db.execute_batch("CREATE TABLE keratine_migration (version BIGINT)").unwrap();
+    let unreadable = pending_error(&db);
+    assert!(matches!(&unreadable, MigrateError::Database(error) if error.message().contains("name")), "{}", unreadable);
+    // Nor is a database that can't be opened.
+    let nowhere = SqliteOptions::file("/nonexistent/keratine.db").pool(1);
+    let unreachable = pending_error(&nowhere);
+    assert!(matches!(&unreachable, MigrateError::Database(error) if error.kind() == ErrorKind::Connection), "{}", unreachable);
+}
+
+fn pending_error(db: &Database) -> MigrateError {
+    Migrations::new(vec![first()]).pending(db).unwrap_err()
+}
+
 #[test]
 fn a_list_with_versions_out_of_order_or_a_name_too_long_is_refused() {
     let db = memory();
@@ -221,7 +294,7 @@ fn where_a_schema_change_commits_a_script_that_fails_halfway_waits_for_a_person(
     let corrected = Migrations::new(vec![first(), Migration::new(2, "create tags", "CREATE TABLE tag (id INTEGER)")]);
     let refused = corrected.run(&db).unwrap_err();
     assert!(matches!(&refused, MigrateError::Unfinished { version: 2, .. }), "{}", refused);
-    assert!(refused.to_string().contains("began earlier and didn't finish") && refused.to_string().contains("finished_at"), "{}", refused);
+    assert!(refused.to_string().contains("began earlier and hasn't finished") && refused.to_string().contains("finished_at"), "{}", refused);
     // A person undoes the part, and says so.
     db.execute_batch("DROP TABLE tag; DELETE FROM keratine_migration WHERE version = 2").unwrap();
     assert_eq!(corrected.run(&db).unwrap(), vec![2]);

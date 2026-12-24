@@ -245,6 +245,7 @@ For Oracle, also: `CREATE TABLE IF NOT EXISTS` only from 23ai, `FETCH FIRST n RO
   `keratine-postgres/live/main.rs` and `keratine-mysql/live/main.rs` are the models; record each run that passed, with the commands that start the server, in the crate's `README.md`, as `keratine-mysql/README.md` does.
   For Oracle, `docker run -d -p 127.0.0.1:1521:1521 -e ORACLE_PASSWORD=… gvenzl/oracle-free` starts a server.
 - **Migrations on it:** the driver goes into `keratine-migrate/live/main.rs`, whose check has four programs migrate at once, a script fail halfway, and a session die with the lock.
+  `Migrations::pending` tells a table that isn't there by its SQLSTATE, `42P01` or `42S02`, or by SQLite's catalog, so a database that says it another way, as Oracle's ORA-00942 does, which is also what a role without the right to read gets, needs a way of its own in `keratine-migrate/src/history.rs`.
 - **The example on the new database:** `bazel run //example-todo:todo -- --db oracle://…`, after adding the table's definition for it.
 - **`bazel test //...`** passes, which also proves the new crate memory safe.
   For a fast loop before that, `rattle build --unproved` compiles a program in seconds (`skills/rattle-coding/SKILL.md`, "The build loop").

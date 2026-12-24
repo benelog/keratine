@@ -50,7 +50,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
   `keratine-mysql/README.md` has the runs that cover each authentication path.
 - `bazel run //keratine-postgres:live_check -- postgres://kera:kerapw@127.0.0.1:5433/keratine` checks the PostgreSQL driver against a live server, such as `docker run -e POSTGRES_USER=kera -e POSTGRES_PASSWORD=kerapw -e POSTGRES_DB=keratine -p 127.0.0.1:5433:5432 postgres:17`.
 - `bazel run //keratine-libsql:live_check -- http://127.0.0.1:8099` checks the libSQL driver against a live server, such as `sqld` from `skills/live-check/scripts/servers.sh up libsql`; a token can follow the URL.
-- `bazel run //keratine-migrate:live_check -- URL` runs schema migrations against a live MySQL, PostgreSQL or libSQL server, by the same URLs; it drops `keratine_migration`, so point it at a scratch database.
+- `bazel run //keratine-migrate:live_check -- URL` runs schema migrations against a live MySQL, PostgreSQL or libSQL server, by the same URLs; it drops `keratine_migration`, and on PostgreSQL makes and drops two roles, so point it at a scratch database.
 - `bazel run //kera-tls:live_check -- www.google.com 443` fetches a page over TLS 1.3 with the system's CA bundle.
   It prints how long each part of the handshake took, and `--connections N` repeats it; `notes/load.md` has the numbers.
 - `bazel run //kera-tls:live_server -- CHAIN_PEM KEY_PEM [PORT] [CONNECTIONS] [ALPN]` serves a page over TLS 1.3 on the loopback for `curl --tlsv1.3` and `openssl s_client -tls1_3`; `kera-tls/README.md` has the commands that make a certificate and fetch the page.

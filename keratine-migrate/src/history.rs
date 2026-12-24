@@ -57,6 +57,35 @@ pub(crate) fn check_list(steps: &[Migration]) -> Result<(), MigrateError> {
 /// The rows of the table, which it makes if it isn't there.
 pub(crate) fn read(connection: &mut PooledConnection) -> Result<Vec<Ran>, DbError> {
     connection.execute_batch(CREATE_TABLE)?;
+    rows(connection)
+}
+
+/// The rows of the table, or none if it isn't there; it changes nothing.
+pub(crate) fn look(connection: &mut PooledConnection) -> Result<Vec<Ran>, DbError> {
+    match rows(connection) {
+        Err(error) if is_table_missing(connection, &error) => Ok(Vec::new()),
+        outcome => outcome,
+    }
+}
+
+/// Whether `error`, of a query of the table, says that there is no such table, and not that the role may not read it,
+/// that the file is locked, or the like.
+///
+/// Servers say it by an SQLSTATE. SQLite has none, and one code for this and for every other mistake in a statement, so
+/// there its catalog is asked.
+fn is_table_missing(connection: &mut PooledConnection, error: &DbError) -> bool {
+    match error.sql_state() {
+        // PostgreSQL's undefined_table, and MySQL's ER_NO_SUCH_TABLE.
+        Some(state) => state == "42P01" || state == "42S02",
+        None => {
+            let sql = "SELECT count(*) FROM sqlite_master WHERE name = 'keratine_migration'";
+            let count = connection.query_one(sql, params![]).ok().flatten().and_then(|row| row.get_at::<i64>(0).ok());
+            count == Some(0)
+        }
+    }
+}
+
+fn rows(connection: &mut PooledConnection) -> Result<Vec<Ran>, DbError> {
     connection.query_map("SELECT version, name, digest, finished_at FROM keratine_migration ORDER BY version", params![], |row| {
         Ok(Ran {
             version: row.get("version")?,
@@ -67,14 +96,14 @@ pub(crate) fn read(connection: &mut PooledConnection) -> Result<Vec<Ran>, DbErro
     })
 }
 
-/// The first of `steps` that hasn't run, by the table's rows, which are in order; an error if they don't belong together.
-pub(crate) fn pending<'a>(steps: &'a [Migration], system: &str, history: &[Ran]) -> Result<Option<&'a Migration>, MigrateError> {
+/// Those of `steps` that haven't run, by the table's rows, which are in order; an error if they don't belong together.
+pub(crate) fn pending<'a>(steps: &'a [Migration], system: &str, history: &[Ran]) -> Result<Vec<&'a Migration>, MigrateError> {
     if let Some(ran) = history.iter().find(|ran| !ran.is_finished) {
         return Err(MigrateError::Unfinished { version: ran.version, name: ran.name.clone() });
     }
     let last = match steps.last() {
         Some(step) => step.version,
-        None => return Ok(None),
+        None => return Ok(Vec::new()),
     };
     for ran in history {
         match steps.iter().find(|step| step.version == ran.version) {
@@ -85,13 +114,13 @@ pub(crate) fn pending<'a>(steps: &'a [Migration], system: &str, history: &[Ran])
             _ => {}
         }
     }
-    let next = steps.iter().find(|step| !history.iter().any(|ran| ran.version == step.version));
-    if let (Some(step), Some(newest)) = (next, history.last()) {
+    let waiting: Vec<&Migration> = steps.iter().filter(|step| !history.iter().any(|ran| ran.version == step.version)).collect();
+    if let (Some(step), Some(newest)) = (waiting.first(), history.last()) {
         if step.version < newest.version {
             return Err(MigrateError::OutOfOrder { version: step.version, name: step.name.clone(), after: newest.version });
         }
     }
-    Ok(next)
+    Ok(waiting)
 }
 
 /// Writes down that `step` begins.
