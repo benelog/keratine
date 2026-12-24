@@ -98,7 +98,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `kera-tls` | `kera_tls` | A TLS 1.3 client over any `Read + Write`, whose server certificates rustls-webpki 0.104.0-alpha.9 checks against the trust anchors of a PEM bundle, KeyUsage included, and a TLS 1.3 server with ALPN and a P-256 certificate, as a state machine fed bytes (`ServerConnection`) or over a stream (`accept`) |
 | `kera-otlp` | `kera_otlp` | OpenTelemetry spans, W3C trace context, and an exporter over OTLP/HTTP in JSON |
 | `kera-hpack` | `kera_hpack` | HPACK, HTTP/2's header compression: a decoder with a proved reader of what a peer sends, and an encoder |
-| `kera-h2` | `kera_h2` | HTTP/2 for a client and a server, without I/O: a proved frame parser, proved stream states and flow-control windows both ways, proved rules for what a client sends a server, and limits against floods |
+| `kera-h2` | `kera_h2` | HTTP/2 for a client and a server, without I/O: a proved frame parser, proved stream states and flow-control windows both ways, proved rules for what a client sends a server, a response's body whole or in parts, and limits against floods |
 | `kera-wipe` | `kera_wipe` | Overwrites secrets with zeros, in calls that the optimizer keeps |
 | `kera-cgroup` | `kera_cgroup` | The processors and the memory that a process may use, with a control group's CPU quota and memory limit read from cgroup v2 or v1, as Rust's std and the JVM read them |
 | `kera-gzip` | `kera_gzip` | gzip compression: `gzip`, `deflate` (raw RFC 1951) and `crc32`; it only compresses |

@@ -141,7 +141,8 @@ Left out:
 - The `Upgrade: h2c` of RFC 7540, which RFC 9113 removed.
 - Server push: the server never sends PUSH_PROMISE.
 - gRPC's own framing and response trailers, extended CONNECT for WebSockets (RFC 8441), and priorities (RFC 9218).
-- Streaming bodies either way: a request is given to its handler whole and a response is written from memory, as over HTTP/1.1.
+- Streaming bodies either way in `keratine-core`: a request is given to its handler whole and a response is written from memory, as over HTTP/1.1.
+  `kera-h2` takes a response's body in parts since #179 ("A response's body in parts (#179)" below).
 - HTTP/3, which needs QUIC.
 
 Rejected:
@@ -313,3 +314,34 @@ Rejected:
 
 - Priorities (RFC 9218), which would let a client say what it wants first: a scheme to parse and keep, where equal turns already end the starvation.
 - Resetting the time of every stream that waits when the connection sends: it walks them all for each frame, where one time for the connection says the same.
+
+### A response's body in parts (#179)
+
+`respond` takes a whole body, so a body whose end isn't known yet, an export or a stream of events, couldn't be sent.
+`start_response` sends the head alone, `send_data` gives the body a piece at a time and ends it, and `reset` ends one that failed halfway with RST_STREAM, since END_STREAM would call it whole.
+The calls are made for a caller that pulls each piece from a source when there is room, and leaves a stream open for hours when the source has nothing (#180).
+
+- **A piece is taken whole, and `data_room` says when to make the next.**
+  It is `max_waiting_data` (64 KiB) less what waits on the stream for the client's windows, so fewer bytes than that and one piece wait on a stream, for a caller that asks first.
+  Small pieces join in one buffer, and what has gone of it is dropped, as a piece joins, once it is half of the buffer.
+  Some may wait although the windows are closed, so that a WINDOW_UPDATE finds bytes to send without a round through the source.
+  What the windows let go is in the output, which the caller bounds, as it does for whole bodies.
+- **A stream with nothing to send isn't waiting.**
+  Nothing of it is in `waiting`, no timeout runs, it takes no turn, and `write_timeout` runs from the piece that found a window closed, not from the last one sent.
+- **`take_stopped` names the bodies that ended before the caller ended them,** each once and with why: the client's reset, this side's for a timeout or `cancel`, or the connection's end.
+  A quiet stream makes no call that could fail, so its caller has no other way to hear of it.
+  Until it is told, the stream counts against `max_concurrent_streams`, as a request in hand does after its client resets it, so Rapid Reset can't have more sources open than streams.
+- **A client that leaves a body of which nothing waits doesn't count against `max_resets`.**
+  A reset is the only way to leave a stream of events, so a proxy's connection would otherwise end after a hundred of its clients had left; the handler has run and the client has taken all there was, as with a whole response that ended.
+- What waits goes on taking turns (#130), and a piece given while the connection's window is closed waits for its turn as `respond`'s body does.
+
+The states and the windows ask `rules.rt` what they asked before, so no contract changed: a body in parts is a stream whose `send_end` comes later.
+The PINGs of a client count while a stream is quiet, as they do on an idle connection, so 1,000 with no DATA between them end the connection; a stream of events sends something now and then for its proxies anyway.
+
+Rejected:
+
+- `send_data` taking what the windows allow and giving the count, as the client's side does: the caller would have to keep the rest of each piece, and a server's caller is asked again by whichever thread reads the WINDOW_UPDATE.
+- An `Event` for a body that stopped: every event is a request to answer, which `keratine-core` queues for a worker, and this is neither.
+- Trailers: a second field block to hold until the last DATA has gone, for which nothing in Keratine has a use yet.
+
+Tests in `kera-h2/src/server_tests.rs`, under "Bodies in parts".

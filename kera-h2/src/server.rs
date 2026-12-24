@@ -1,6 +1,10 @@
 //! A server's side of one HTTP/2 connection, without I/O: what came is given to `receive`, whole requests are taken
 //! by `take_events`, a response goes in by `respond`, and what to send is taken from `take_output`.
 //!
+//! A response whose body isn't whole yet goes in by `start_response`, and its body by `send_data` a piece at a time.
+//! What the client's windows don't take waits on its stream, and `data_room` says how much more is worth making; one
+//! with nothing to send stays open and costs nothing. `take_stopped` names those that ended before their bodies did.
+//!
 //! The streams are the client's, odd and rising (5.1.1). Each is open from its HEADERS until the client ends it,
 //! and closed once the response has ended too, or either side has reset it (5.1); `rules.rt` decides which frames a
 //! stream's state takes, and `request.rt` reads its head, both with contracts that the build proves. A stream whose
@@ -57,6 +61,9 @@ pub struct ServerConfig {
     /// How many streams the client may reset before their responses end, or have refused for opening too many,
     /// beyond the number of responses that ended; more end the connection with `ENHANCE_YOUR_CALM`.
     pub max_resets: u32,
+    /// How much of a body given by `send_data` may wait on its stream for the client's windows before `data_room` asks
+    /// for no more; at least 1.
+    pub max_waiting_data: usize,
     /// How long a field block may take to come whole, from its HEADERS to its last CONTINUATION.
     pub head_timeout: Duration,
     /// How long a request's body may take to come whole, from its head.
@@ -79,6 +86,7 @@ impl Default for ServerConfig {
             max_body_bytes: 10 * 1024 * 1024,
             max_idle_frames: 1000,
             max_resets: 100,
+            max_waiting_data: 64 * 1024,
             head_timeout: Duration::from_secs(10),
             body_timeout: Duration::from_secs(60),
             write_timeout: Duration::from_secs(30),
@@ -147,11 +155,11 @@ pub trait Room: Send + Sync {
 pub struct WaitingResponse {
     pub stream: u32,
     /// The bytes of the whole body, which stays in memory until the last of it has gone to the output; 0 for one that is
-    /// `'static`, which takes none.
+    /// `'static`, which takes none. Of a body in parts, the pieces that wait and what is in memory with them.
     pub held: usize,
     /// The bytes that have yet to go.
     pub left: usize,
-    /// The bytes that have gone since it began to wait, as `respond` ended.
+    /// The bytes that have gone since it began to wait, as `respond` or `send_data` ended.
     pub moved: usize,
     pub since: Instant,
 }
@@ -188,15 +196,18 @@ struct Stream {
     in_hand: bool,
     /// The request was given out before its end, as too large or too late, and what more comes of it is dropped.
     refusing: bool,
-    /// Either side has reset it; the server, if `by_server`.
+    /// Either side has reset it, with this code; the server, if `by_server`.
     reset: bool,
     by_server: bool,
-    /// The response's body that has yet to go out, from `sent`.
+    reset_code: ErrorCode,
+    /// The response has begun by `start_response`, and the caller has yet to end its body.
+    in_parts: bool,
+    /// The response's body that has yet to go out, from `sent`; of one in parts, what was given of it.
     out: Cow<'static, [u8]>,
     sent: usize,
-    /// When the response began to wait for the client's windows, and how much of it had gone by then.
+    /// When the response began to wait for the client's windows, and how much of it has gone since.
     waits_since: Instant,
-    waits_from: usize,
+    moved: usize,
     /// What it took of the connection's `Room` for its body, until it is answered, refused or reset.
     room: usize,
 }
@@ -213,6 +224,37 @@ impl Stream {
 
     fn is_done(&self) -> bool {
         !self.in_hand && !self.is_sending() && (self.reset || self.state == StreamState::Ended)
+    }
+
+    /// Why the response stopped, once the stream has been reset.
+    fn why_stopped(&self) -> H2Error {
+        if self.by_server {
+            H2Error::ResetHere(self.reset_code, UNFINISHED)
+        } else {
+            H2Error::Reset(self.reset_code)
+        }
+    }
+
+    /// Puts a piece of the body behind what waits. What has gone is dropped once it is half of what is held, so that
+    /// many small pieces cost a copy each and no more.
+    fn append(&mut self, data: Cow<'static, [u8]>) {
+        if !self.is_sending() {
+            self.out = data;
+            self.sent = 0;
+            return;
+        }
+        let left = self.out.len() - self.sent;
+        if let Cow::Owned(bytes) = &mut self.out {
+            if self.sent < left {
+                bytes.extend_from_slice(&data);
+                return;
+            }
+        }
+        let mut joined = Vec::with_capacity(left.saturating_add(data.len()));
+        joined.extend_from_slice(&self.out[self.sent..]);
+        joined.extend_from_slice(&data);
+        self.out = Cow::Owned(joined);
+        self.sent = 0;
     }
 }
 
@@ -302,7 +344,13 @@ pub struct ServerConnection {
     head_check: Option<Arc<dyn HeadCheck>>,
     /// What the streams took of `room` and the connection hasn't given back yet.
     reserved: usize,
+    /// The responses in parts that ended before the caller ended them, and why, until `take_stopped` gives them. They
+    /// count against `max_concurrent_streams`, which bounds them.
+    stopped: Vec<(u32, H2Error)>,
 }
+
+/// Why a response in parts whose stream this side reset has stopped.
+const UNFINISHED: &str = "its response had not ended";
 
 impl Drop for ServerConnection {
     /// Gives back what its streams held of its `Room`.
@@ -369,6 +417,7 @@ impl ServerConnection {
             room: None,
             head_check: None,
             reserved: 0,
+            stopped: Vec::new(),
         }
     }
 
@@ -551,22 +600,110 @@ impl ServerConnection {
         if ends {
             self.response_ended(at);
         } else {
-            let stream = &mut self.streams[at];
-            stream.out = body;
-            stream.sent = 0;
-            stream.since = now;
-            // While the connection's window is open no other response waits for it, so this one passes none.
-            let whole = self.sendable(at);
-            self.reserve_data(whole, 1);
-            while self.send_frame(at, now) {}
-            let stream = &mut self.streams[at];
-            stream.waits_since = now;
-            stream.waits_from = stream.sent;
-            self.may_wait |= stream.is_sending();
+            self.streams[at].out = body;
+            self.streams[at].sent = 0;
+            self.send_now(at, now);
         }
         self.tidy(now);
         self.settle_room();
         Ok(())
+    }
+
+    /// Answers a stream that `take_events` gave out with a head alone, as `respond` does, for a body that `send_data`
+    /// gives a piece at a time and ends. Until then the stream is open, for as long as the caller likes: with nothing
+    /// to send it waits for no window, so no timeout of the server's ends it and it holds no other stream back.
+    ///
+    /// An error says that no body is wanted, and the caller makes none: the client reset the stream meanwhile, or the
+    /// connection failed. The request's body has gone from memory either way, as for `respond`.
+    pub fn start_response(&mut self, id: u32, status: u16, fields: &[Field], now: Instant) -> Result<(), H2Error> {
+        if let Some(failure) = &self.failure {
+            let failure = failure.clone();
+            self.let_go(id);
+            return Err(failure);
+        }
+        let Some(at) = self.streams.iter().position(|stream| stream.id == id && stream.in_hand) else {
+            return Err(H2Error::UnknownStream);
+        };
+        let stream = &mut self.streams[at];
+        stream.in_hand = false;
+        stream.room = 0;
+        let result = if stream.reset {
+            Err(stream.why_stopped())
+        } else {
+            stream.in_parts = true;
+            self.send_head(id, status, fields, false);
+            Ok(())
+        };
+        self.tidy(now);
+        self.settle_room();
+        result
+    }
+
+    /// Gives the next piece of a body that `start_response` began, and ends the body with it if `end_stream`; an empty
+    /// piece may end it too, and does nothing otherwise. The piece is taken whole, whatever its length: what the
+    /// client's windows allow goes to the output, and the rest waits on the stream, behind what waits there already.
+    ///
+    /// Gives how much more is worth making now, as `data_room` does, or 0 once the body has ended. An error says that
+    /// the stream is gone and the piece with it, and that the caller makes no more.
+    pub fn send_data<B: Into<Cow<'static, [u8]>>>(
+        &mut self,
+        id: u32,
+        data: B,
+        end_stream: bool,
+        now: Instant,
+    ) -> Result<usize, H2Error> {
+        let at = self.find_in_parts(id)?;
+        let data: Cow<'static, [u8]> = data.into();
+        let stream = &mut self.streams[at];
+        stream.in_parts = !end_stream;
+        // One that waits already waits for a window that is closed, and goes on in its turn when it opens.
+        let has_waited = stream.is_sending();
+        if !data.is_empty() {
+            stream.append(data);
+            if !has_waited {
+                self.send_now(at, now);
+            }
+        } else if end_stream && !has_waited {
+            // An empty DATA frame takes nothing of a window, so it goes whatever they are (6.9.1).
+            write::data(&mut self.output, id, &[], true);
+            self.response_ended(at);
+        }
+        let room = if end_stream { 0 } else { self.room_on(at) };
+        self.tidy(now);
+        Ok(room)
+    }
+
+    /// How much more of a body in parts is worth making now: `max_waiting_data` less what waits on the stream for the
+    /// client's windows, and 0 once as much waits. It falls only by `send_data`, and it rises from 0 only in `receive`,
+    /// so a caller that found none asks again after each. What `take_output` gave is the caller's to bound: it makes no
+    /// more while the socket doesn't take that.
+    ///
+    /// An error says that the stream is gone, or that its body has ended.
+    pub fn data_room(&self, id: u32) -> Result<usize, H2Error> {
+        self.find_in_parts(id).map(|at| self.room_on(at))
+    }
+
+    /// Ends a body in parts that can't be finished, as when what makes it failed: RST_STREAM with `code`, since the
+    /// status has gone and END_STREAM would say that the body is whole. What waited on the stream is dropped. A stream
+    /// whose body isn't in parts, or has ended, is left as it is; `take_stopped` doesn't give one that the caller reset.
+    pub fn reset(&mut self, id: u32, code: ErrorCode, now: Instant) {
+        if let Ok(at) = self.find_in_parts(id) {
+            self.streams[at].in_parts = false;
+            self.reset_stream(at, code);
+            self.tidy(now);
+        }
+    }
+
+    /// The bodies in parts that stopped since the last call, before the caller ended them, and why, each once: the
+    /// client reset the stream (`Reset`), this side did (`ResetHere`), as for `write_timeout`, a window's overflow or
+    /// `cancel`, or the connection failed or was abandoned. The caller makes no more of them and lets go of what makes
+    /// them.
+    ///
+    /// Any of `receive`, `expire`, `cancel` and `abandon` may stop one, and nothing else says so of one that has nothing
+    /// to send, so the caller asks after each. Until it does, each counts against `max_concurrent_streams`, so that a
+    /// client that opens and resets streams can't have more bodies being made than that.
+    pub fn take_stopped(&mut self) -> Vec<(u32, H2Error)> {
+        std::mem::take(&mut self.stopped)
     }
 
     /// The responses whose bodies wait for the client's windows, for a caller that bounds what they hold.
@@ -584,7 +721,7 @@ impl ServerConnection {
                     Cow::Owned(bytes) => bytes.len(),
                 },
                 left: stream.out.len() - stream.sent,
-                moved: stream.sent.saturating_sub(stream.waits_from),
+                moved: stream.moved,
                 since: stream.waits_since,
             });
         }
@@ -593,7 +730,8 @@ impl ServerConnection {
     }
 
     /// Resets a stream whose response waits for the client's windows with `CANCEL`, as `expire` does after
-    /// `write_timeout`, and lets go of what it held; any other stream is left as it is.
+    /// `write_timeout`, and lets go of what it held; any other stream is left as it is. `take_stopped` gives it if its
+    /// body was in parts and hadn't ended, since what cuts a response needn't be what makes it.
     pub fn cancel(&mut self, id: u32, now: Instant) {
         if let Some(at) = self.streams.iter().position(|stream| stream.id == id && stream.is_sending()) {
             self.reset_stream(at, ErrorCode::CANCEL);
@@ -695,6 +833,10 @@ impl ServerConnection {
     /// Once the connection has failed: lets go of every stream that isn't in the caller's hands, with its body, its
     /// response and its room, and of a field block that hasn't come whole.
     fn let_streams_go(&mut self) {
+        let why = self.failure.clone().unwrap_or(H2Error::Closed);
+        for stream in self.streams.iter().filter(|stream| stream.in_parts) {
+            self.stopped.push((stream.id, why.clone()));
+        }
         self.streams.retain(|stream| stream.in_hand);
         self.may_wait = false;
         // A body in hand was given out with its request, so none is left here.
@@ -734,10 +876,15 @@ impl ServerConnection {
             write::rst_stream(&mut self.output, stream.id, code.0);
             stream.reset = true;
             stream.by_server = true;
+            stream.reset_code = code;
         }
         stream.state = StreamState::Ended;
         stream.out = Cow::default();
         stream.sent = 0;
+        if stream.in_parts {
+            stream.in_parts = false;
+            self.stopped.push((stream.id, stream.why_stopped()));
+        }
         // A body in the caller's hands keeps its room until it is answered.
         if !stream.in_hand {
             stream.room = 0;
@@ -909,7 +1056,7 @@ impl ServerConnection {
         if header.stream == 0 {
             return Err((ErrorCode::PROTOCOL_ERROR, "RST_STREAM on stream 0"));
         }
-        frame::rst_stream(payload).map_err(frame_fault)?;
+        let code = frame::rst_stream(payload).map_err(frame_fault)?;
         self.idle()?;
         let at = match self.find(header.stream) {
             Lookup::Idle => return Err((ErrorCode::PROTOCOL_ERROR, "RST_STREAM on an idle stream")),
@@ -920,11 +1067,18 @@ impl ServerConnection {
         if stream.reset {
             return Ok(());
         }
+        // A body in parts of which nothing waits doesn't count: its client has taken all that there was, and a reset is
+        // how it leaves one that has no end.
         let unanswered = stream.in_hand || stream.is_sending() || !rules::remote_ended(stream.state) || stream.refusing;
         stream.reset = true;
+        stream.reset_code = ErrorCode(code);
         stream.state = StreamState::Ended;
         stream.out = Cow::default();
         stream.sent = 0;
+        if stream.in_parts {
+            stream.in_parts = false;
+            self.stopped.push((stream.id, stream.why_stopped()));
+        }
         // A body in the caller's hands keeps its room until it is answered.
         if !stream.in_hand {
             stream.room = 0;
@@ -1050,7 +1204,7 @@ impl ServerConnection {
             self.reset_new(id, ErrorCode::PROTOCOL_ERROR);
             return self.idle();
         }
-        if self.streams.len() >= self.config.max_concurrent_streams as usize {
+        if self.streams.len() + self.stopped.len() >= self.config.max_concurrent_streams as usize {
             self.reset_new(id, ErrorCode::REFUSED_STREAM);
             return self.count_reset();
         }
@@ -1084,10 +1238,12 @@ impl ServerConnection {
             refusing: false,
             reset: false,
             by_server: false,
+            reset_code: ErrorCode::NO_ERROR,
+            in_parts: false,
             out: Cow::default(),
-            waits_since: now,
-            waits_from: 0,
             sent: 0,
+            waits_since: now,
+            moved: 0,
             room: 0,
         });
         let at = self.streams.len() - 1;
@@ -1330,6 +1486,36 @@ impl ServerConnection {
         usize::try_from(stream.send_window).unwrap_or(0).min(stream.out.len() - stream.sent)
     }
 
+    /// The stream whose body the caller gives in parts and has yet to end, or why there is none.
+    fn find_in_parts(&self, id: u32) -> Result<usize, H2Error> {
+        if let Some(at) = self.streams.iter().position(|stream| stream.id == id && stream.in_parts) {
+            return Ok(at);
+        }
+        if let Some((_, why)) = self.stopped.iter().find(|(stopped, _)| *stopped == id) {
+            return Err(why.clone());
+        }
+        Err(self.failure.clone().unwrap_or(H2Error::UnknownStream))
+    }
+
+    /// How much more may wait on the stream at `at` before the caller is to make no more.
+    fn room_on(&self, at: usize) -> usize {
+        let stream = &self.streams[at];
+        self.config.max_waiting_data.max(1).saturating_sub(stream.out.len() - stream.sent)
+    }
+
+    /// Sends at once what the windows allow of a body of which nothing waited, and notes since when the rest waits.
+    /// While the connection's window is open no other response waits for it, so this one passes none.
+    fn send_now(&mut self, at: usize, now: Instant) {
+        self.streams[at].since = now;
+        let whole = self.sendable(at);
+        self.reserve_data(whole, 1);
+        while self.send_frame(at, now) {}
+        let stream = &mut self.streams[at];
+        stream.waits_since = now;
+        stream.moved = 0;
+        self.may_wait |= stream.is_sending();
+    }
+
     /// Sends what the windows allow of the responses that wait, which take turns, a DATA frame each. The first turn is
     /// of the stream after the one that sent last, so that a client that opens the connection's window by less than a
     /// frame at a time still feeds each of them.
@@ -1360,7 +1546,7 @@ impl ServerConnection {
     }
 
     /// Sends a stream's next DATA frame, as long as the windows and the client's frame size allow, if they allow any;
-    /// the last ends the stream. Gives whether they allow another.
+    /// the last ends the stream, unless more of its body is to come. Gives whether they allow another.
     fn send_frame(&mut self, at: usize, now: Instant) -> bool {
         let count = self.sendable(at).min(usize::try_from(self.send_window).unwrap_or(0)).min(self.peer_max_frame_size as usize);
         if count == 0 {
@@ -1368,20 +1554,24 @@ impl ServerConnection {
         }
         let stream = &mut self.streams[at];
         let end = stream.sent + count;
-        let ends = end == stream.out.len();
+        let is_last = end == stream.out.len();
+        let ends = is_last && !stream.in_parts;
         write::data(&mut self.output, stream.id, &stream.out[stream.sent..end], ends);
         self.send_window -= count as i64;
         stream.send_window -= count as i64;
         stream.sent = end;
+        stream.moved = stream.moved.saturating_add(count);
         stream.since = now;
         self.data_last = stream.id;
         self.data_since = now;
         // A client that takes a response isn't flooding; DATA that is empty or waits doesn't come here.
         self.idle_frames = 0;
-        if ends {
+        if is_last {
             stream.out = Cow::default();
             stream.sent = 0;
-            self.response_ended(at);
+            if ends {
+                self.response_ended(at);
+            }
             return false;
         }
         self.send_window > 0 && self.sendable(at) > 0

@@ -585,6 +585,346 @@ fn a_response_whose_own_window_settings_close_keeps_the_time_it_had() {
     assert_eq!(server.open_streams(), 0);
 }
 
+// ---- Bodies in parts
+
+/// Opens `id` and answers it with a head whose body is to come in parts.
+fn begin(server: &mut ServerConnection, client: &mut Client, id: u32, now: Instant) {
+    server.receive(&client.get(id, "/parts"), now).unwrap();
+    assert_eq!(requests(server).len(), 1);
+    server.start_response(id, 200, &[Field::new("content-type", "text/csv")], now).unwrap();
+}
+
+#[test]
+fn a_body_in_parts_goes_through_a_smaller_window_beside_another_stream() {
+    const PIECE: usize = 10_000;
+    const PIECES: usize = 40;
+    let config = ServerConfig { max_waiting_data: 15_000, ..ServerConfig::default() };
+    let (mut server, mut client, now) = start(config);
+    begin(&mut server, &mut client, 1, now);
+    let out = server.take_output();
+    assert_eq!(client.heads(&out), [(1, vec![Field::new(":status", "200"), Field::new("content-type", "text/csv")])]);
+    assert_eq!(frames(&out)[0].0.flags, frame::END_HEADERS);
+
+    let whole: Vec<u8> = (0..PIECE * PIECES).map(|at| (at / 7) as u8).collect();
+    let mut made = 0;
+    let mut got = Vec::new();
+    let mut other = Vec::new();
+    let mut first_came_at = None;
+    let mut ended = false;
+    let mut rounds = 0;
+    while !ended {
+        // Pieces are made only while the stream has room, so no more waits than the limit and what is left of a piece.
+        while made < PIECES && server.data_room(1).unwrap() > 0 {
+            let piece = whole[made * PIECE..(made + 1) * PIECE].to_vec();
+            made += 1;
+            let room = server.send_data(1, piece, made == PIECES, now).unwrap();
+            if made < PIECES {
+                assert_eq!(server.data_room(1).unwrap(), room);
+            }
+            let waits = server.waiting().iter().find(|waiting| waiting.stream == 1).map_or(0, |waiting| waiting.left);
+            assert!(waits < 15_000 + PIECE);
+        }
+        let out = server.take_output();
+        let (bytes, end) = data_of(&out, 1);
+        if !bytes.is_empty() && first_came_at.is_none() {
+            first_came_at = Some(made);
+        }
+        got.extend_from_slice(&bytes);
+        ended = end;
+        other.extend_from_slice(&data_of(&out, 3).0);
+        rounds += 1;
+        if rounds == 3 {
+            // A second stream is answered whole meanwhile, and takes its turns at the connection's window.
+            server.receive(&client.get(3, "/whole"), now).unwrap();
+            requests(&mut server);
+            server.respond(3, 200, &[], vec![3u8; 20_000], now).unwrap();
+        }
+        let mut bytes = window_update(0, 9000);
+        if !ended {
+            bytes.extend_from_slice(&window_update(1, 9000));
+        }
+        server.receive(&bytes, now).unwrap();
+        if rounds == 12 {
+            // Long before the first body has ended, the second has.
+            assert_eq!((other.len(), ended), (20_000, false));
+        }
+        assert!(rounds < 100);
+    }
+    // The first bytes went out with 9 of the 40 pieces made: 7 filled the windows, and 2 waited.
+    assert_eq!(first_came_at, Some(9));
+    assert!(got == whole);
+    assert_eq!((server.open_streams(), server.take_stopped()), (0, Vec::new()));
+    // The body has ended, so the caller has nothing more to give it.
+    assert_eq!(server.data_room(1), Err(H2Error::UnknownStream));
+    assert_eq!(server.send_data(1, b"more".to_vec(), false, now), Err(H2Error::UnknownStream));
+}
+
+#[test]
+fn a_body_in_parts_ends_with_its_last_piece_or_with_an_empty_one() {
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    let ended = |server: &mut ServerConnection| -> Vec<(u32, bool)> {
+        let sent = frames(&server.take_output());
+        let data = sent.iter().filter(|(header, _)| header.kind == frame::DATA);
+        data.map(|(header, _)| (header.length, header.flags & frame::END_STREAM != 0)).collect()
+    };
+    begin(&mut server, &mut client, 1, now);
+    assert_eq!(server.send_data(1, b"one,", false, now), Ok(64 * 1024));
+    // An empty piece that doesn't end the body sends nothing.
+    assert_eq!(server.send_data(1, Vec::new(), false, now), Ok(64 * 1024));
+    assert_eq!(server.send_data(1, b"two".to_vec(), true, now), Ok(0));
+    assert_eq!(ended(&mut server), [(4, false), (3, true)]);
+    assert_eq!(server.open_streams(), 0);
+
+    // With the windows used up, the end of a body whose bytes have all gone still goes.
+    begin(&mut server, &mut client, 3, now);
+    server.send_data(3, vec![3u8; 65_535 - 7], false, now).unwrap();
+    server.take_output();
+    server.send_data(3, Vec::new(), true, now).unwrap();
+    assert_eq!(ended(&mut server), [(0, true)]);
+
+    // One whose bytes wait ends with the last of them.
+    begin(&mut server, &mut client, 5, now);
+    assert_eq!(server.send_data(5, vec![5u8; 100], false, now), Ok(64 * 1024 - 100));
+    assert_eq!(server.send_data(5, Vec::new(), true, now), Ok(0));
+    assert_eq!(ended(&mut server), []);
+    server.receive(&window_update(0, 1000), now).unwrap();
+    assert_eq!(ended(&mut server), [(100, true)]);
+    assert_eq!((server.open_streams(), server.take_stopped()), (0, Vec::new()));
+}
+
+#[test]
+fn small_pieces_that_wait_go_together_and_in_order() {
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    begin(&mut server, &mut client, 1, now);
+    server.send_data(1, vec![0u8; 65_535], false, now).unwrap();
+    server.take_output();
+    let piece: &'static [u8] = b"from the program";
+    let mut whole = Vec::new();
+    let mut got = Vec::new();
+    for step in 0..200u32 {
+        whole.extend_from_slice(piece);
+        server.send_data(1, piece, false, now).unwrap();
+        let made = format!(" and made at {}\n", step).into_bytes();
+        whole.extend_from_slice(&made);
+        server.send_data(1, made, false, now).unwrap();
+        if step % 5 == 4 {
+            let mut bytes = window_update(0, 100);
+            bytes.extend_from_slice(&window_update(1, 100));
+            server.receive(&bytes, now).unwrap();
+            assert_eq!(server.waiting()[0].moved, got.len() + 100);
+            got.extend_from_slice(&data_of(&server.take_output(), 1).0);
+        }
+    }
+    // What has gone doesn't stay in memory with what waits, beyond as much again.
+    let waiting = server.waiting()[0];
+    assert_eq!(waiting.left, whole.len() - got.len());
+    assert!(waiting.held <= 2 * waiting.left + 100);
+    let mut bytes = window_update(0, 1 << 20);
+    bytes.extend_from_slice(&window_update(1, 1 << 20));
+    server.receive(&bytes, now).unwrap();
+    assert_eq!(turns(&mut server), [(1, (whole.len() - got.len()) as u32)]);
+}
+
+#[test]
+fn a_body_that_fails_halfway_ends_with_rst_stream() {
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    begin(&mut server, &mut client, 1, now);
+    server.send_data(1, vec![1u8; 100_000], false, now).unwrap();
+    server.take_output();
+    server.reset(1, ErrorCode::INTERNAL_ERROR, now);
+    let out = server.take_output();
+    assert_eq!(rst_code(&out, 1), Some(ErrorCode::INTERNAL_ERROR.0));
+    assert_eq!(data_of(&out, 1), (Vec::new(), false));
+    // What waited has gone, and the caller, who knows, isn't told.
+    assert!(server.waiting().is_empty());
+    assert_eq!((server.open_streams(), server.take_stopped()), (0, Vec::new()));
+    assert_eq!(server.data_room(1), Err(H2Error::UnknownStream));
+    // A stream that has ended, or is in hand, isn't the caller's to reset so.
+    server.receive(&client.get(3, "/"), now).unwrap();
+    server.reset(1, ErrorCode::INTERNAL_ERROR, now);
+    server.reset(3, ErrorCode::INTERNAL_ERROR, now);
+    assert!(!server.has_output());
+    assert_eq!(server.in_hand(), 1);
+}
+
+#[test]
+fn a_body_in_parts_that_the_client_resets_is_told_once() {
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    for id in [1, 3, 5] {
+        begin(&mut server, &mut client, id, now);
+    }
+    server.send_data(3, vec![3u8; 100_000], false, now).unwrap();
+    // One that is quiet, and one that waits for the windows.
+    let mut bytes = rst(1, ErrorCode::CANCEL);
+    bytes.extend_from_slice(&rst(3, ErrorCode::NO_ERROR));
+    server.receive(&bytes, now).unwrap();
+    // Whoever makes the body hears of it as it gives the next piece, too.
+    let gone = Err(H2Error::Reset(ErrorCode::CANCEL));
+    assert_eq!(server.data_room(1), gone);
+    assert_eq!(server.send_data(1, b"late".to_vec(), true, now), gone);
+    assert_eq!(server.take_stopped(), [(1, H2Error::Reset(ErrorCode::CANCEL)), (3, H2Error::Reset(ErrorCode::NO_ERROR))]);
+    assert_eq!(server.take_stopped(), []);
+    assert_eq!(server.send_data(1, b"later".to_vec(), true, now), Err(H2Error::UnknownStream));
+    assert!(server.waiting().is_empty());
+    server.take_output();
+    // The third goes on, once the window that the second used up opens.
+    server.receive(&window_update(0, 2), now).unwrap();
+    server.send_data(5, b"on".to_vec(), true, now).unwrap();
+    assert_eq!(server.open_streams(), 0);
+
+    // One that was reset before its head was ready has no body to make.
+    server.receive(&client.get(7, "/"), now).unwrap();
+    server.receive(&rst(7, ErrorCode::CANCEL), now).unwrap();
+    server.take_output();
+    assert_eq!(server.start_response(7, 200, &[], now), Err(H2Error::Reset(ErrorCode::CANCEL)));
+    assert_eq!((server.in_hand(), server.open_streams(), server.has_output()), (0, 0, false));
+    assert_eq!(server.take_stopped(), []);
+}
+
+#[test]
+fn a_body_in_parts_that_this_side_stops_is_told() {
+    let config = ServerConfig { write_timeout: Duration::from_secs(5), ..ServerConfig::default() };
+    let (mut server, mut client, now) = start(config);
+    let at = |seconds: u64| now + Duration::from_secs(seconds);
+    for id in [1, 3, 5] {
+        begin(&mut server, &mut client, id, now);
+    }
+    // The first two wait for the windows: one is cancelled, as past a limit on what waits, and one takes too long.
+    server.send_data(1, vec![1u8; 100_000], false, now).unwrap();
+    server.send_data(3, vec![3u8; 10], false, now).unwrap();
+    server.cancel(1, now);
+    server.expire(at(5));
+    let stopped = server.take_stopped();
+    assert_eq!(stopped.iter().map(|(id, _)| *id).collect::<Vec<u32>>(), [1, 3]);
+    assert!(stopped.iter().all(|(_, why)| matches!(why, H2Error::ResetHere(ErrorCode::CANCEL, _))));
+    // The end of the connection stops the rest, but for one whose body the caller has ended.
+    begin(&mut server, &mut client, 7, at(5));
+    server.send_data(7, vec![7u8; 10], true, at(5)).unwrap();
+    server.take_output();
+    let code = connection_error(&mut server, &raw(frame::PUSH_PROMISE, 0, 1, &[0; 4]), at(5));
+    assert_eq!(code, ErrorCode::PROTOCOL_ERROR);
+    assert!(matches!(server.data_room(5), Err(H2Error::Connection(ErrorCode::PROTOCOL_ERROR, _))));
+    let stopped = server.take_stopped();
+    assert_eq!((stopped.len(), stopped[0].0), (1, 5));
+    assert!(matches!(server.send_data(5, b"x".to_vec(), false, at(5)), Err(H2Error::Connection(..))));
+
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    begin(&mut server, &mut client, 1, now);
+    server.receive(&client.get(3, "/"), now).unwrap();
+    requests(&mut server);
+    server.abandon();
+    assert_eq!(server.take_stopped(), [(1, H2Error::Closed)]);
+    // One in hand is answered into nothing, as by `respond`.
+    assert_eq!(server.start_response(3, 200, &[], now), Err(H2Error::Closed));
+    assert_eq!((server.in_hand(), server.take_stopped()), (0, Vec::new()));
+}
+
+#[test]
+fn a_body_with_nothing_to_send_is_quiet_and_holds_nothing_back() {
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    let at = |seconds: u64| now + Duration::from_secs(seconds);
+    begin(&mut server, &mut client, 1, now);
+    server.send_data(1, b"data: first\n\n", false, now).unwrap();
+    server.take_output();
+    // An hour with no event: nothing to send, nothing that waits, no timeout and no GOAWAY.
+    for minute in 1..=60 {
+        server.expire(at(60 * minute));
+        assert!(!server.has_output() && server.waiting().is_empty() && server.take_stopped().is_empty());
+    }
+    assert_eq!((server.open_streams(), server.in_hand(), server.is_finished()), (1, 0, false));
+    // Another stream has the connection's window to itself, and waits only for it.
+    server.receive(&client.get(3, "/whole"), at(3600)).unwrap();
+    requests(&mut server);
+    server.respond(3, 200, &[], vec![3u8; 80_000], at(3600)).unwrap();
+    assert_eq!(data_of(&server.take_output(), 3).0.len(), 65_535 - 13);
+    // The next event waits its turn, and its time runs from now and not from the last event.
+    server.send_data(1, b"data: second\n\n", false, at(3601)).unwrap();
+    server.expire(at(3602));
+    assert_eq!(server.waiting().iter().map(|waiting| waiting.stream).collect::<Vec<u32>>(), [1, 3]);
+    server.receive(&window_update(0, 14), at(3602)).unwrap();
+    assert_eq!(turns(&mut server), [(1, 14)]);
+    assert_eq!(server.data_room(1), Ok(64 * 1024));
+    // While the server goes away, the stream is the caller's to end.
+    server.go_away(ErrorCode::NO_ERROR);
+    server.cancel(3, at(3602));
+    assert!(!server.is_finished());
+    server.send_data(1, Vec::new(), true, at(3602)).unwrap();
+    assert!(server.is_finished());
+}
+
+#[test]
+fn a_piece_after_a_quiet_time_has_write_timeout_from_then() {
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    let at = |seconds: u64| now + Duration::from_secs(seconds);
+    server.receive(&settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 10)]), now).unwrap();
+    begin(&mut server, &mut client, 1, now);
+    server.send_data(1, vec![1u8; 10], false, now).unwrap();
+    // The stream's own window is used up, which its client may leave so while nothing is to be sent.
+    server.expire(at(3600));
+    server.send_data(1, vec![1u8; 10], false, at(3600)).unwrap();
+    server.expire(at(3629));
+    assert_eq!(server.open_streams(), 1);
+    server.expire(at(3630));
+    assert_eq!(server.take_stopped().len(), 1);
+}
+
+#[test]
+fn an_endless_body_leaves_the_others_their_turns() {
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    begin(&mut server, &mut client, 1, now);
+    server.receive(&window_update(1, 1 << 30), now).unwrap();
+    let feed = |server: &mut ServerConnection| {
+        while server.data_room(1).unwrap() > 0 {
+            server.send_data(1, vec![1u8; 16_384], false, now).unwrap();
+        }
+    };
+    // It takes the connection's window before the other comes, and has more waiting at every turn.
+    feed(&mut server);
+    server.take_output();
+    server.receive(&client.get(3, "/whole"), now).unwrap();
+    requests(&mut server);
+    server.respond(3, 200, &[], vec![3u8; 50_000], now).unwrap();
+    let mut got = [0, 0];
+    for _ in 0..7 {
+        server.receive(&window_update(0, 16_384), now).unwrap();
+        for (id, length) in turns(&mut server) {
+            got[(id / 2) as usize] += length;
+        }
+        feed(&mut server);
+    }
+    // A frame of one and then of the other, until the second ends and leaves the first the rest of the seventh.
+    assert_eq!(got, [3 * 16_384 + 15_536, 50_000]);
+}
+
+#[test]
+fn streams_that_leave_a_body_in_parts_are_bounded_and_not_a_flood() {
+    let config = ServerConfig { max_concurrent_streams: 2, max_resets: 3, ..ServerConfig::default() };
+    let (mut server, mut client, now) = start(config);
+    // Clients that leave a stream of events, one after another, end no connection, though none is ever ended.
+    let mut id = 1;
+    for _ in 0..50 {
+        begin(&mut server, &mut client, id, now);
+        server.send_data(id, b"data: hello\n\n", false, now).unwrap();
+        server.receive(&rst(id, ErrorCode::CANCEL), now).unwrap();
+        assert_eq!(server.take_stopped().len(), 1);
+        id += 2;
+    }
+    server.take_output();
+    // Until the caller has heard that a body stopped, it counts as open, so that no more than that are being made.
+    for _ in 0..2 {
+        begin(&mut server, &mut client, id, now);
+        server.receive(&rst(id, ErrorCode::CANCEL), now).unwrap();
+        id += 2;
+    }
+    server.take_output();
+    server.receive(&client.get(id, "/"), now).unwrap();
+    assert!(requests(&mut server).is_empty());
+    assert_eq!(rst_code(&server.take_output(), id), Some(ErrorCode::REFUSED_STREAM.0));
+    assert_eq!(server.take_stopped().len(), 2);
+    server.receive(&client.get(id + 2, "/"), now).unwrap();
+    assert_eq!(requests(&mut server).len(), 1);
+}
+
 #[test]
 fn a_window_pushed_past_its_limit_is_refused() {
     let (mut server, _, now) = start(ServerConfig::default());
