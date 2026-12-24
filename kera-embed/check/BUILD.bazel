@@ -16,11 +16,39 @@ embedded_files(
     strip_prefix = "files/",
 )
 
+# The longest file that a proved crate takes, 65,536 bytes, and one a byte longer, which takes `proved = False`.
+genrule(
+    name = "limit_files",
+    outs = [
+        "limit/longest.txt",
+        "limit/longer.txt",
+    ],
+    cmd = "head -c 65536 <(seq 20000) > $(execpath limit/longest.txt) && " +
+          "head -c 65537 <(seq 20000) > $(execpath limit/longer.txt)",
+)
+
+embedded_files(
+    name = "kera_embed_check_longest",
+    srcs = ["limit/longest.txt"],
+    gzip = True,
+    strip_prefix = "limit/",
+)
+
+# No test reads it, since a proved test takes no unproved crate: that it builds says that the tool let the file through.
+embedded_files(
+    name = "kera_embed_check_longer",
+    srcs = ["limit/longer.txt"],
+    gzip = True,
+    proved = False,
+    strip_prefix = "limit/",
+)
+
 rattle_library(
     name = "kera_embed_check",
     test_deps = [
         ":kera_embed_check_data",
         ":kera_embed_check_gzip",
+        ":kera_embed_check_longest",
         "//kera-gzip:kera_gzip",
         "//kera-sha:kera_sha",
     ],

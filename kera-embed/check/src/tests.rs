@@ -50,3 +50,14 @@ fn holds_a_gzip_copy_of_each_file_that_shrinks() {
     assert_eq!(gzip.bytes(), &kera_gzip::gzip(lines.bytes())[..]);
     assert_eq!(gzip.sha256(), kera_sha::to_hex(&kera_sha::sha256(gzip.bytes())));
 }
+
+#[test]
+fn holds_a_file_of_the_longest_size_that_is_proved() {
+    let files = kera_embed_check_longest::files();
+    let longest = files.find("longest.txt").unwrap();
+    assert_eq!(longest.bytes().len(), 65_536);
+    // As `seq 20000 | head -c 65536 | sha256sum` prints it.
+    assert_eq!(longest.sha256(), "0136344a2c720245d024fd969cb1051e9a577c5b64d91b881c4d9c658cf489b7");
+    assert_eq!(longest.sha256(), kera_sha::to_hex(&kera_sha::sha256(longest.bytes())));
+    assert_eq!(longest.gzip().unwrap().bytes(), &kera_gzip::gzip(longest.bytes())[..]);
+}

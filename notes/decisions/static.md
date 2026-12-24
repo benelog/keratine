@@ -127,3 +127,38 @@ RFC 9110 (14) defines `Range`, `206 Partial Content`, `Content-Range`, `If-Range
   When the filter compresses a whole 200 of such a file, the response still says `Accept-Ranges: bytes`, and its tag is weak; an `If-Range` with that tag never holds, so a client that resumes with it gets the whole response again, and one that sends `Range` alone gets a 206 of the file's bytes, which says that it is not gzip.
 
 How it is checked: `keratine-static`'s tests answer a range, an open-ended and a suffix range, several, ranges past the end with a 416, fields that don't follow the grammar, `If-Range` with the tag and with every other validator, `If-None-Match` before `Range`, a HEAD, a range of the copy and of the file with the copy's and the file's tags, and a 206 through `keratine-gzip`'s filter; `byte_range` is read over the examples of RFC 9110 (14.1.2) and at the edges, an empty representation and positions too long for a `u64`.
+
+## Files over 65,536 bytes (#164)
+
+Rattle refuses to prove a string, a constant or a static with an array of over 65,536 scalars, or of over 10,000 other elements (`compiler/proving/proof-terms/README.md`, "Constants and statics").
+A larger file stopped the build of the crate that `embedded_files` writes with `error: no proof can be generated yet for so long a string, constant or static`, under megabytes of output, and nothing in it named the file.
+
+- **The tool stops on such a file, and names each one with its size.**
+  It reads every byte already, so it knows the size, which a Bazel macro can't, and it stops before the compiler starts, in under a second.
+  All the files over the limit are listed at once, so that one build shows them all.
+- **Only the files' own sizes are compared, not their gzip copies'.**
+  A copy is a byte string of its own, but it is kept only where it is shorter than its file, so a copy over the limit has a file over it.
+  A file over the limit whose copy is under it is refused too, since the program holds the file for clients that don't take gzip.
+- **`proved = False` lifts the limit.**
+  The macro passes `--unproved` to the tool when that is among the arguments for its `rattle_library`, since an unproved build has no such limit.
+  A `select()` for `proved` is taken as proved: a macro can't see what it gives, and the message is better than the compiler's error if it gives `True`.
+
+Whether a larger file can be embedded at all was looked at, with files of random bytes, on 8 cores, `--local_resources=cpu=2` and other builds beside them.
+It can, in either of two ways, and `Embedded::bytes()` and `Response` need no change for them, since both give one `&'static [u8]`.
+The limit is on each array, not on the bytes that a static holds (`is_too_long` in `compiler/proving/goals/src/mentions.rt`).
+
+- **A static of pieces, read flat.**
+  `static F: [[u8; 65536]; 17] = [*b"...", ...]`, with zeros after the file's end, and `F.as_flattened().get(..1060921)` give the whole file as it lies in the executable, with no copy.
+  A file of 1,060,921 bytes proved this way with no answer, and so did a program above it that printed the file's SHA-256, which was the one that `sha256sum` gave; the executable had 1.3 MB.
+  The crate's theorem took 5.2 GB of memory at its peak and the build 47 seconds, or 158 when the machine was busier.
+  With 4,194,305 bytes the theorem had passed 11 GB after 98 seconds, and was stopped, since the machine had no more memory to give.
+- **Constants of 65,536 bytes, joined when they are first asked for.**
+  A `OnceLock` holds a `Vec` that is filled from the pieces and `leak`ed.
+  1 MiB in 16 constants proved with no answer, in 22 to 68 seconds with 2.3 GB at the peak, but the program was not run; it would hold the file twice, once in the executable and once on the heap.
+- **For comparison, a file of 65,536 bytes** through `embedded_files` took 0.8 GB and about 20 seconds.
+
+Neither is built in yet, so `embedded_files` still refuses such a file.
+The proof takes about 5 GB for each MiB in the first way, so a limit would stay, only higher, and where to put it depends on the machines that build: Bazel doesn't know what a theorem will take, and starts several at once.
+The first way is the one to take up, since it copies nothing, with a limit of about 1 MiB.
+
+How it is checked: `kera-embed/check` embeds a file of 65,536 bytes in a proved crate, with its copy, and compares its digest with `sha256sum`'s, and builds one of 65,537 with `proved = False`; `kera-embed/tool`'s tests find the message for a file of 65,537 bytes, with and without `--gzip`, and no message with `--unproved`.

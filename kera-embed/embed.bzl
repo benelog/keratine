@@ -32,6 +32,9 @@ def embedded_files(name, srcs, strip_prefix = "", gzip = False, **kwargs):
     request names it as it is. With `gzip = True`, each file that shrinks also gets a gzip copy, made by `kera-gzip`
     at build time, for a server to send to a client that takes gzip. Other arguments, such as `visibility`, go to the
     crate's `rattle_library`.
+
+    A file of over 65,536 bytes stops the build, since Rattle has no proof of so long a byte string. With
+    `proved = False` it doesn't, but then nothing above the crate can be proved either.
     """
     if not srcs:
         fail("%s has no files" % name)
@@ -49,6 +52,12 @@ def embedded_files(name, srcs, strip_prefix = "", gzip = False, **kwargs):
         _check_path(name, src, path)
         pairs.append("%s=$(execpath %s)" % (path, src))
 
+    flags = "--gzip " if gzip else ""
+
+    # Only a plain False lifts the limit on a file's size: what a select() gives isn't known here.
+    if kwargs.get("proved", True) == False:
+        flags += "--unproved "
+
     root = name + "/lib.rs"
 
     # The tool is a source, not a tool, so it is built in the target's configuration: Rattle builds only for x86-64
@@ -57,7 +66,7 @@ def embedded_files(name, srcs, strip_prefix = "", gzip = False, **kwargs):
         name = name + "_root",
         srcs = srcs + [_TOOL],
         outs = [root],
-        cmd = "$(execpath %s) %s$@ %s" % (str(_TOOL), "--gzip " if gzip else "", " ".join(pairs)),
+        cmd = "$(execpath %s) %s$@ %s" % (str(_TOOL), flags, " ".join(pairs)),
         message = "Embedding the files of %s" % name,
     )
 

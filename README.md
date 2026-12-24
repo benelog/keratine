@@ -422,6 +422,7 @@ A file is found in a table by its path, so `/static/../anything` and every other
 Its `Content-Type` comes from its extension, `application/octet-stream` when the table doesn't know it, and its `ETag` is the SHA-256 that the build computed, so a request whose `If-None-Match` names it gets a 304 with no body.
 With `gzip = True`, a client that takes gzip gets the build's copy, with `Content-Encoding: gzip`, `Vary: Accept-Encoding` and the copy's own `ETag`, and nothing is compressed at run time.
 A GET with one byte range in `Range` gets those bytes in a 206, of the copy when the copy is sent, and a range past the end a 416; several ranges get the whole file, and so does an `If-Range` that isn't the `ETag` of what is sent.
+A file has at most 65,536 bytes, since Rattle has no proof of a longer byte string, and the build stops on a larger one and names it.
 `example-todo` serves its stylesheet this way, and `notes/decisions/static.md` says why.
 
 ## HTTPS

@@ -33,7 +33,8 @@ for file in files.iter() {          // sorted by path
 - `strip_prefix` is taken off the front of each path, `"static/"` with its slash. A file that doesn't start with it stops the build.
 - Each path has only letters, digits and `- . _ ~ /`, no empty segment and no `.` or `..` segment, so that a URL names it as it is; the build stops on any other.
 - `gzip = True` compresses each file with `kera_gzip::gzip` at build time and keeps the copy where it is shorter than the file; the default, `False`, makes none.
-- Other arguments, such as `visibility`, go to the crate's `rattle_library`.
+- A file has at most 65,536 bytes, since Rattle has no proof of a longer byte string. The build stops on a larger one and names it with its size: serve it from elsewhere, or make it smaller. The file's own size counts, with `gzip = True` too, however small its copy is.
+- Other arguments, such as `visibility`, go to the crate's `rattle_library`. `proved = False` among them lifts the limit on a file's size, but a proved crate can't depend on one that isn't, so every crate above it, up to the program, needs `proved = False` too. A `select()` for `proved` doesn't lift it.
 
 ## What the crate holds
 

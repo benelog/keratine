@@ -1,4 +1,8 @@
-use crate::{check_path, generate, gzip_copy, literal};
+use crate::{check_path, check_sizes, generate, gzip_copy, literal, run, Source};
+
+fn source(path: &str, bytes: &[u8]) -> Source {
+    Source { path: String::from(path), file: format!("static/{}", path), bytes: bytes.to_vec() }
+}
 
 #[test]
 fn keeps_printable_ascii_and_escapes_the_rest() {
@@ -25,7 +29,7 @@ fn refuses_other_paths() {
 
 #[test]
 fn writes_a_constant_and_an_entry_a_file() {
-    let files = vec![("a.txt".to_string(), b"abc".to_vec()), ("b/c.bin".to_string(), vec![0, 255])];
+    let files = [source("a.txt", b"abc"), source("b/c.bin", &[0, 255])];
     let source = generate(&files, false);
     assert!(source.contains("const FILE_0: &[u8] = b\"abc\";\n"));
     assert!(source.contains("const FILE_1: &[u8] = b\"\\x00\\xff\";\n"));
@@ -49,7 +53,7 @@ fn writes_a_gzip_copy_of_a_file_that_shrinks() {
     let text = "body { color: black; }\n".repeat(40).into_bytes();
     let packed = kera_gzip::gzip(&text);
     assert!(packed.len() < text.len());
-    let files = vec![("a.txt".to_string(), b"abc".to_vec()), ("site.css".to_string(), text.clone())];
+    let files = [source("a.txt", b"abc"), source("site.css", &text)];
     let source = generate(&files, true);
     // "abc" grows to 23 bytes as gzip, so it has no copy.
     assert!(!source.contains("GZIP_0"));
@@ -67,4 +71,35 @@ fn keeps_a_copy_only_if_it_is_shorter() {
     let copy = gzip_copy(&[b'a'; 1000]).unwrap();
     assert!(copy.len() < 1000);
     assert_eq!(copy, kera_gzip::gzip(&[b'a'; 1000]));
+}
+
+#[test]
+fn names_each_file_that_is_too_large_to_prove() {
+    // 65,536 is the limit of rattle/compiler/proving/proof-terms/README.md, "Constants and statics".
+    let (largest, larger) = (vec![b'a'; 65_536], vec![b'a'; 65_537]);
+    assert!(check_sizes(&[source("a.txt", b""), source("b.bin", &largest)]).is_ok());
+    let error = check_sizes(&[source("b.bin", &largest), source("c.js", &larger), source("d.png", &[0; 100_000])]).unwrap_err();
+    assert_eq!(
+        error,
+        "embedded_files can't put a file of over 65536 bytes into a proved program, so serve it from elsewhere or make \
+         it smaller:\n  \
+         static/c.js has 65537 bytes\n  static/d.png has 100000 bytes"
+    );
+}
+
+#[test]
+fn takes_a_larger_file_into_an_unproved_crate() {
+    let dir = std::env::var("TEST_TMPDIR").unwrap_or_else(|_| String::from("/tmp"));
+    let (file, out) = (format!("{}/larger.bin", dir), format!("{}/lib.rs", dir));
+    std::fs::write(&file, vec![b'a'; 65_537]).unwrap();
+    let pair = format!("larger.bin={}", file);
+    let args = |words: &[&str]| -> Vec<String> { words.iter().map(|word| String::from(*word)).collect() };
+    for flags in [&[][..], &["--gzip"][..]] {
+        let mut words = flags.to_vec();
+        words.extend_from_slice(&[&out, &pair]);
+        assert!(run(&args(&words)).unwrap_err().contains("larger.bin has 65537 bytes"));
+        assert!(!std::path::Path::new(&out).exists());
+    }
+    run(&args(&["--gzip", "--unproved", &out, &pair])).unwrap();
+    assert!(std::fs::read_to_string(&out).unwrap().contains("const GZIP_0: "));
 }
