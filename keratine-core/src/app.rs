@@ -225,7 +225,8 @@ impl App {
     }
 
     /// Writes the response for an `HttpError`, in place of the default: JSON for a client that accepts it, and text
-    /// otherwise. A 5xx's message is logged either way.
+    /// otherwise. A 5xx's message is logged either way, and the error's headers go on the page either way, but for those
+    /// that the page sets itself.
     pub fn on_error<F>(&mut self, page: F) -> &mut App
     where
         F: Fn(&Request, &HttpError) -> Response + Send + Sync + 'static,
@@ -387,14 +388,26 @@ impl App {
         }
     }
 
+    /// The error's page, with the error's headers on it, which are checked with the response's as it is written.
     fn error_response(&self, request: &Request, error: &HttpError) -> Response {
+        let mut response = self.error_page(request, error);
+        for (name, value) in error.headers().iter() {
+            if response.header(name).is_none() {
+                response = response.with_header(name, value);
+            }
+        }
+        response
+    }
+
+    fn error_page(&self, request: &Request, error: &HttpError) -> Response {
         let status = error.status();
         if status.is_server_error() && self.logs.app.enabled(Level::Error) {
             // The error's type and message go with the record, as an appender such as OpenTelemetry's sends them; there
             // the message is a value of its own, which starts no line, so it goes as it is.
             let path = for_log(request.path(), false);
             let message = format!("keratine: {} {} failed with {}: {}", request.method(), path, status.code(), for_log(error.message(), true));
-            self.logs.app.log_with(Level::Error, &message, &[("exception.type", "HttpError"), ("exception.message", error.message())]);
+            let kind = error.cause_type().unwrap_or("HttpError");
+            self.logs.app.log_with(Level::Error, &message, &[("exception.type", kind), ("exception.message", error.message())]);
         }
         if let Some(page) = &self.error_page {
             return page(request, error);
@@ -402,7 +415,11 @@ impl App {
         // A 5xx's message is for the log, and may hold details that the client shouldn't see.
         let shown = if status.is_server_error() { String::from(status.reason()) } else { String::from(error.message()) };
         let response = if request.accepts_json() {
-            Response::json_value(&Json::object().with("status", status.code() as i64).with("error", shown))
+            let json = Json::object().with("status", status.code() as i64).with("error", shown);
+            Response::json_value(&match error.code() {
+                Some(code) => json.with("code", code),
+                None => json,
+            })
         } else {
             Response::text(shown)
         };

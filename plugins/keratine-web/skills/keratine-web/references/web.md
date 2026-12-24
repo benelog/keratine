@@ -174,7 +174,7 @@ What the server does with a response:
 
 ## Errors
 
-`HttpError` is a status and a message, and a handler returns one to answer with an error.
+`HttpError` is a status and a message, with the header fields and the code that the failure needs, and a handler returns one to answer with an error.
 
 ```rust
 HttpError::bad_request("done is true or false")       // 400
@@ -184,14 +184,27 @@ HttpError::not_found(&format!("no todo {}", id))      // 404
 HttpError::conflict("that name is taken")             // 409
 HttpError::new(Status::UNPROCESSABLE_ENTITY, "the title is empty")
 HttpError::internal(cause)                            // 500, from anything that is Display
+
+HttpError::unauthorized("log in first").with_header("WWW-Authenticate", "Bearer")
+HttpError::new(Status::TOO_MANY_REQUESTS, "slow down").with_header("Retry-After", "30")
+HttpError::conflict("that name is taken").with_code("name_taken")
 ```
 
 - **Any `std::error::Error` converts with `?`,** as a 500. That covers `DbError`, `JsonError` and `std::io::Error`.
   `HttpError` itself is not a `std::error::Error`, which is what lets that conversion exist.
 - **What is not such an error needs `map_err`:** a `String`, a `&str`, `keratine_client::ClientError`.
   `.map_err(HttpError::internal)?` makes a 500 of anything that prints.
+- **An error whose type has a parameter needs it too,** such as `SendError<Job>` or a `Box<io::Error>`, and so does one that borrows.
+  The conversion keeps the type's name, and Rattle can't prove that for a type with parameters: the build says `no proof can be generated yet for `Any``.
+  A `Mutex`'s `lock()` is `.lock().unwrap()`, which can't fail, since a panic ends the process before it poisons a lock.
 - **A 4xx's message is shown to the client.** Say what was wrong with the request, and nothing about the server.
 - **A 5xx's message is logged and hidden.** It goes to the logger `keratine.app` at `ERROR`, with the method and the path, and the client sees the reason phrase.
+- **A 401 has to have `WWW-Authenticate`** (RFC 9110, 15.5.2), and only the application knows its scheme, so the handler sets it.
+  `with_header` replaces a field of the same name, as `Response`'s does, and its fields go on the default page and on `on_error`'s, unless the page has one of that name itself.
+- **`with_code` is a name for the failure that a client can test,** where the message is for people.
+  The default page puts it in its JSON, as `{"status":409,"error":"that name is taken","code":"name_taken"}`, a 5xx's too, and `code()` gives it to an `on_error` page.
+- **An error that `?` converted keeps its type's name,** such as `keratine_db::error::DbError`, which goes to the log record's `exception.type` and to the request's span.
+  `cause_type()` gives it, and is `None` for an error that a constructor made, `internal` too; don't show it to the client.
 - **An error that the client caused is the handler's to name.** A unique violation on insert is a 409, not a 500:
 
   ```rust

@@ -163,6 +163,35 @@ Both give the names back to the caller, which has the request again from `App::r
 A check in `App::handle` was rejected: it would show the warning to a test that has no server, and put the request's trace id on it, which has ended by the time the response is written, but it would read every header twice, and could come to disagree with what the server leaves out.
 A 500 in place of the response was rejected too, since a client could then turn a page that works but for one header into an error.
 
+An `HttpError` carries its response's headers, a code and its cause's type (#158).
+A 401 has to have `WWW-Authenticate` (RFC 9110, 15.5.2) and a 429 or a 503 usually has `Retry-After`, and a handler that needed one gave up the error for a response of its own, which passed by `on_error`.
+`with_header` keeps the fields on the error, and `error_response` puts them on the page, the default one or the application's; a field that the page has already stays, since the page knows its own body, such as its `Content-Type`.
+They are checked where every response's are, as it is written, so one that can't be sent is left out and logged by its name, with no second check.
+`unauthorized` sets no `WWW-Authenticate` by itself, since only the application knows its scheme, and a made-up one would open a browser's password dialog or name a scheme that isn't there.
+`with_code` is the application's name for the failure, which the default JSON has as `code`, after the two fields it had, and only if there is one.
+A 5xx's code is shown too, unlike its message: the application wrote it for its clients, where a message may be a database's own text.
+RFC 9457's `application/problem+json` as the default page was rejected: it would change every client's `error` field, and an application that wants it writes it in `on_error`, from `code()`.
+
+`exception.type` names the type that `?` converted, such as `kera_json::error::JsonError`, where it was `HttpError` for every 5xx.
+`std::any::type_name` asks for `T: Any`, which in Rattle neither `E: std::error::Error` nor `E: 'static` gives, so the blanket `From` asks for `Error + Any`, which `DbError`, `JsonError`, `std::io::Error` and any other struct or enum with no parameters meets.
+Three kinds of error no longer convert with `?`, and `.map_err(HttpError::internal)?` takes each of them, with no type's name:
+
+- One that borrows, as the `PoisonError` of `count.lock()?` in a handler, which holds the guard: `a lifetime may not live long enough`.
+- One of a type parameter with no `Any` bound, in an application's own generic function: `` `HttpError` doesn't implement `From<E>`, since `E` doesn't implement `Spelled` ``.
+- One whose type has a parameter, as `jobs.send(7)?` with its `SendError<u32>`, or a `Box<io::Error>`.
+  It compiles, and a proved build refuses it at the `?` with ``no proof can be generated yet for `Any` for a type that its `TypeId` doesn't determine in the logic``.
+
+That was judged a fair price for the name of the errors that handlers meet most, a database's, a parser's and a file's: each is refused as the program is built and never at run time, the remedy is the one that a `String` already needs, and no crate or example here used `?` on such an error.
+A panic ends the process before it can poison a lock, so `.lock().unwrap()` can't fail.
+`HttpError::internal` still takes any `Display`, a `&str` too, and names no type, so its errors are `HttpError` in the log, as are those that the application makes with a status.
+The name is found as the error is converted, which costs a lock and a lookup in std's table of names for each 5xx, and is a `&'static str`, so a clone of the error copies a pointer; std builds each type's name once and keeps it.
+It goes to the log and to the request's span alone: it says how the server is built, which is no client's business, so no default page shows it.
+
+- **The type's name from the text of `Debug`.**
+  Rejected: a derived `Debug` starts with the type's name or its variant's, and one that is written by hand with anything.
+- **Keeping the cause itself, as a `Box<dyn Error>`.**
+  Rejected: `HttpError` is `Clone`, which a boxed error isn't, and an `on_error` page that could downcast the cause would tie a page to a driver's types.
+
 ## Shards of workers, and how many (#59)
 
 `workers` was 32 on any machine, every worker waited on one `epoll` set, and every park and unpark took one `Mutex` over the one table of parked connections.

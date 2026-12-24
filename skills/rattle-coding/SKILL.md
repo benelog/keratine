@@ -258,6 +258,11 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 
 ### Dialect code
 
+- **`std::any::type_name` needs `T: Any`, which `T: 'static` doesn't give.**
+  In the blanket `From` of `HttpError` (#158), `type_name::<E>()` with `E: std::error::Error + 'static` was refused with ``error: `E` doesn't implement `Any`, since `E` doesn't implement `Spelled` ``; `E: std::error::Error + Any` ended it, and that function proved with no answer.
+  The bound then reaches the callers: a `?` on a `PoisonError` that holds a `MutexGuard` got `a lifetime may not live long enough`, and a generic function's `E` has to say `+ Any` itself.
+  At a type with a parameter, such as `SendError<u32>` or `Box<io::Error>`, the call compiles and runs unproved, and the proved build refuses it with ``no proof can be generated yet for `Any` for a type that its `TypeId` doesn't determine in the logic``; the logic has the bound for a struct or an enum with no parameters, as the top of `core/src/any.rt` says.
+  The name has the path that defines the type, private modules in it, as `kera_json::error::JsonError` and `std::io::error::Error`.
 - **Elided lifetimes follow Rust's rules, not a guess.**
   `fn body_of(message: &[u8], expected: u8, name: &'static str) -> Result<&[u8], TlsError>` was refused with `error: a lifetime has to be written here`, since two inputs are references; `fn body_of<'m>(message: &'m [u8], …) -> Result<&'m [u8], TlsError>` fixed it.
 - **Large dialect crates proved unchanged.**

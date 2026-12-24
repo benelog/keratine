@@ -185,6 +185,22 @@ fn failures_mark_the_spans() {
 }
 
 #[test]
+fn a_span_names_the_type_of_the_error_that_was_converted() {
+    let (mut app, otel, keeper) = setup();
+    app.get("/parse", |_: &Request| Ok(Response::json_value(&Json::parse("{oops")?)));
+    app.handle(Request::new(Method::Post, "/orders"));
+    app.handle(Request::new(Method::Get, "/parse"));
+    app.handle(Request::new(Method::Get, "/boom"));
+    let spans = spans(&otel, &keeper);
+    // The first is the statement's, which fails with the database's code.
+    let kinds: Vec<String> = spans.iter().skip(1).map(|span| text(span.get("events").unwrap().at(0).unwrap(), "exception.type")).collect();
+    // An error that the handler made itself has no other type.
+    assert_eq!(kinds, vec!["keratine_db::error::DbError", "kera_json::error::JsonError", "HttpError"]);
+    // The status is still what tells failures apart, as the conventions have it.
+    assert_eq!(text(&spans[1], "error.type"), "500");
+}
+
+#[test]
 fn joins_the_callers_trace() {
     let (app, otel, keeper) = setup();
     let parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";

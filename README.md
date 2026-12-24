@@ -38,7 +38,8 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 * **Plain functions.**
   A handler is `Fn(&Request) -> Result<Response, HttpError>`, registered as a closure or a function name, and what runs is what the code registers.
 * **Failures are values.**
-  A panic in Rattle aborts the process, so every method that reads request input returns a `Result`, and `?` turns any error into an error response.
+  A panic in Rattle aborts the process, so every method that reads request input returns a `Result`, and `?` turns an error into an error response.
+  An `HttpError` carries the headers that its response needs, such as a 401's `WWW-Authenticate`, and a code that a client can test, onto the default page and the application's own.
 * **A database layer of its own.**
   SQLite comes linked from source, and the MySQL and PostgreSQL drivers speak their databases' protocols in Rattle, with no C client library, over TLS 1.3 if asked.
   A libSQL server, such as Turso's, is reached by Hrana over HTTP, through the HTTP client.
@@ -477,7 +478,7 @@ let log = Logger::builder()
     .build();
 ```
 
-A 5xx's record carries `exception.type` and `exception.message`; `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` moves the records elsewhere, and `OTEL_LOGS_EXPORTER=none` keeps them home.
+A 5xx's record carries `exception.type`, which names the type of the error that `?` converted, such as `keratine_db::error::DbError`, and `exception.message`; `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` moves the records elsewhere, and `OTEL_LOGS_EXPORTER=none` keeps them home.
 `log.flush(timeout)` sends the records that wait for the collector, as it writes those for the console and the file, and `otel.flush(timeout)` is still what sends the spans and the metrics.
 
 ### Trying it on a developer's machine

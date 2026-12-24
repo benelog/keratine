@@ -349,11 +349,11 @@ impl RequestObserver for Otel {
         if status.is_server_error() {
             let code = status.code().to_string();
             span.set("error.type", code.as_str());
-            let message = match outcome.error {
-                Some(error) => String::from(error.message()),
-                None => String::from(status.reason()),
+            let (kind, message) = match outcome.error {
+                Some(error) => (error.cause_type().unwrap_or("HttpError"), error.message()),
+                None => ("HttpError", status.reason()),
             };
-            span.fail("HttpError", &message);
+            span.fail(kind, message);
         }
         self.export(span);
     }

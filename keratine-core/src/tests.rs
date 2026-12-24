@@ -178,6 +178,68 @@ fn server_errors_hide_their_message() {
     assert_eq!(json.body_text(), r#"{"status":404,"error":"no route for /nothing"}"#);
 }
 
+/// `/me` fails with a header that is set twice and the page's own type, `/name` with a code, `/full` with a code and a
+/// `Retry-After` in a 503, and `/nul` with a header that can't be sent.
+fn failing_app() -> App {
+    let mut app = App::new();
+    app.get("/me", |_: &Request| {
+        let error = HttpError::unauthorized("log in first").with_header("WWW-Authenticate", "Basic");
+        Err(error.with_header("www-authenticate", "Bearer realm=\"todos\"").with_header("Content-Type", "text/csv"))
+    });
+    app.get("/name", |_: &Request| Err(HttpError::conflict("that name is taken").with_code("name_taken")));
+    app.get("/full", |_: &Request| {
+        Err(HttpError::new(Status::SERVICE_UNAVAILABLE, "secret detail").with_code("try_later").with_header("Retry-After", "5"))
+    });
+    app.get("/nul", |_: &Request| Err(HttpError::bad_request("no").with_header("X-Nul", "secret\0").with_header("X-Fine", "yes")));
+    app
+}
+
+fn get_json(app: &App, target: &str) -> Response {
+    app.handle(Request::new(Method::Get, target).with_header("Accept", "application/json"))
+}
+
+#[test]
+fn an_errors_headers_go_on_the_default_page() {
+    let app = failing_app();
+    let text = get(&app, "/me");
+    assert_eq!((text.status(), text.body_text().as_str()), (Status::UNAUTHORIZED, "log in first"));
+    let json = get_json(&app, "/me");
+    assert_eq!(json.body_text(), r#"{"status":401,"error":"log in first"}"#);
+    for (response, content_type) in [(text, "text/plain; charset=utf-8"), (json, "application/json")] {
+        // RFC 9110, 15.5.2: a 401 has to have one.
+        assert_eq!(response.headers().get_all("WWW-Authenticate"), vec!["Bearer realm=\"todos\""]);
+        // The page's own field stays.
+        assert_eq!(response.headers().get_all("Content-Type"), vec![content_type]);
+    }
+    assert_eq!(get(&app, "/full").header("Retry-After"), Some("5"));
+}
+
+#[test]
+fn an_errors_headers_go_on_the_applications_page() {
+    let mut app = failing_app();
+    app.on_error(|_: &Request, error: &HttpError| {
+        let page = Response::html(format!("<p>{}", error.code().unwrap_or("-"))).with_status(error.status());
+        if error.status() == Status::SERVICE_UNAVAILABLE { page.with_header("retry-after", "60") } else { page }
+    });
+    let me = get(&app, "/me");
+    assert_eq!((me.status(), me.body_text().as_str()), (Status::UNAUTHORIZED, "<p>-"));
+    assert_eq!(me.header("WWW-Authenticate"), Some("Bearer realm=\"todos\""));
+    assert_eq!(me.headers().get_all("Content-Type"), vec!["text/html; charset=utf-8"]);
+    assert_eq!(get(&app, "/name").body_text(), "<p>name_taken");
+    // One that the page set, whatever the case of its name, isn't set again.
+    let full = get(&app, "/full");
+    assert_eq!((full.body_text().as_str(), full.headers().get_all("Retry-After")), ("<p>try_later", vec!["60"]));
+}
+
+#[test]
+fn an_errors_code_is_in_the_default_json() {
+    let app = failing_app();
+    assert_eq!(get_json(&app, "/name").body_text(), r#"{"status":409,"error":"that name is taken","code":"name_taken"}"#);
+    // A 5xx's code is for the client too, and its message still isn't.
+    assert_eq!(get_json(&app, "/full").body_text(), r#"{"status":503,"error":"Service Unavailable","code":"try_later"}"#);
+    assert_eq!(get(&app, "/name").body_text(), "that name is taken");
+}
+
 #[test]
 fn filters_run_around_handlers() {
     let mut app = hello_app();
@@ -649,6 +711,23 @@ fn a_header_that_cannot_be_sent_is_logged_by_its_name() {
     assert!(two.contains("\r\nX-Fine: yes\r\n") && two.ends_with("two") && !two.contains("secret") && !two.contains("Forged"), "{}", two);
     server.stop();
     assert_eq!(memory.lines(), LEFT_OUT_LINES);
+}
+
+#[test]
+fn an_errors_header_that_cannot_be_sent_is_logged_by_its_name() {
+    let memory = Captured::new("%level %logger %msg");
+    let mut app = failing_app();
+    app.logger(kera_log::Logger::builder().spec("info,keratine.server=warn").unwrap().appender(memory.clone()).build());
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let ask = |path: &str| exchange(server.port(), &format!("GET {} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", path));
+    let me = ask("/me");
+    assert!(me.starts_with("HTTP/1.1 401 ") && me.contains("\r\nwww-authenticate: Bearer realm=\"todos\"\r\n"), "{}", me);
+    let nul = ask("/nul");
+    assert!(nul.starts_with("HTTP/1.1 400 ") && nul.contains("\r\nX-Fine: yes\r\n") && !nul.contains("secret"), "{}", nul);
+    server.stop();
+    let lines = memory.lines();
+    assert_eq!(lines.len(), 1, "{:?}", lines);
+    assert!(lines[0].starts_with("WARN keratine.app keratine: GET /nul was answered without X-Nul: "), "{}", lines[0]);
 }
 
 #[test]
@@ -2063,6 +2142,67 @@ fn keratine_logs_through_the_application_logger() {
     assert_eq!(lines.len(), 2, "{:?}", lines);
     assert_eq!(lines[0], "ERROR keratine.app keratine: GET /boom failed with 500: secret detail");
     assert!(lines[1].starts_with("INFO  keratine.requests GET /boom 500 "), "{}", lines[1]);
+}
+
+/// Keeps the message of each record, and what `log_with` added to it.
+#[derive(Clone)]
+struct Attributes {
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl kera_log::Appender for Attributes {
+    fn name(&self) -> String {
+        "attributes".to_string()
+    }
+
+    fn append(&self, record: &kera_log::Record<'_>) -> Result<(), String> {
+        let mut line = String::from(record.message);
+        for (key, value) in record.attributes {
+            line.push_str(&format!(" | {}={}", key, value));
+        }
+        self.seen.lock().unwrap().push(line);
+        Ok(())
+    }
+}
+
+/// An error of the application's own.
+#[derive(Debug)]
+struct Broken;
+
+impl std::fmt::Display for Broken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("broken")
+    }
+}
+
+impl std::error::Error for Broken {}
+
+#[test]
+fn a_5xx_is_logged_with_the_type_that_was_converted() {
+    let kept = Attributes { seen: Arc::new(Mutex::new(Vec::new())) };
+    let mut app = App::new();
+    app.get("/json", |_: &Request| Ok(Response::json_value(&Json::parse("{oops")?)));
+    app.get("/io", |_: &Request| Err(std::io::Error::new(std::io::ErrorKind::Other, "no disk").into()));
+    app.get("/own", |_: &Request| Err(Broken.into()));
+    app.get("/made", |_: &Request| Err(HttpError::internal("made")));
+    app.get("/kept", |_: &Request| {
+        let error = HttpError::from(Broken).with_code("broken").with_header("Retry-After", "5");
+        Err(error.clone())
+    });
+    app.logger(kera_log::Logger::builder().appender(kept.clone()).build());
+    for target in ["/json", "/io", "/own", "/made", "/kept"] {
+        let response = get_json(&app, target);
+        assert_eq!(response.status(), Status::INTERNAL_SERVER_ERROR);
+        // The type is for the log, not for the client.
+        assert!(!response.body_text().contains("::"), "{}", response.body_text());
+    }
+    let seen = kept.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 5, "{:?}", seen);
+    assert!(seen[0].contains(" | exception.type=kera_json::error::JsonError | exception.message="), "{}", seen[0]);
+    assert_eq!(seen[1], "keratine: GET /io failed with 500: no disk | exception.type=std::io::error::Error | exception.message=no disk");
+    assert_eq!(seen[2], "keratine: GET /own failed with 500: broken | exception.type=keratine::tests::Broken | exception.message=broken");
+    assert_eq!(seen[3], "keratine: GET /made failed with 500: made | exception.type=HttpError | exception.message=made");
+    assert_eq!(seen[4], "keratine: GET /kept failed with 500: broken | exception.type=keratine::tests::Broken | exception.message=broken");
 }
 
 #[test]
