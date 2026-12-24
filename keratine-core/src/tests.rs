@@ -465,6 +465,90 @@ fn two_guards_give_a_tuple() {
     assert_eq!(users.lookups(), 4);
 }
 
+/// State that handlers share and change, as a repository is.
+#[derive(Clone)]
+struct Names(Arc<Mutex<Vec<String>>>);
+
+fn count_names(names: &Names, _: &Request) -> HandlerResult {
+    Ok(Response::text(format!("{}", names.0.lock().unwrap().len())))
+}
+
+/// A handler with its state and what a guard found.
+fn add_name(names: &Names, req: &Request, user: User) -> HandlerResult {
+    let name = req.path_param("name")?;
+    names.0.lock().unwrap().push(String::from(name));
+    Ok(Response::text(format!("{} adds {}", user.name, name)))
+}
+
+/// A guard whose store is its state.
+fn session_user(users: &Users, req: &Request) -> Result<User, HttpError> {
+    let token = req.cookie("session").ok_or_else(|| HttpError::unauthorized("log in first"))?;
+    users.by_session(&token)?.ok_or_else(|| HttpError::unauthorized("log in again"))
+}
+
+#[test]
+fn a_handler_gets_its_state_as_a_function_and_as_a_closure() {
+    let names = Names(Arc::new(Mutex::new(vec![String::from("ann")])));
+    let mut app = App::new();
+    app.path("/names", |api| {
+        api.get("/", with(&names, count_names));
+        api.get("/{at}", with(&names, |names: &Names, req: &Request| {
+            let at = req.path_param_i64("at")?;
+            let names = names.0.lock().unwrap();
+            let name = usize::try_from(at).ok().and_then(|at| names.get(at)).ok_or_else(|| HttpError::not_found("no such name"))?;
+            Ok(Response::text(name.clone()))
+        }));
+    });
+    // Two pieces of state are a tuple.
+    app.get("/greeting", with(&(names.clone(), String::from("hello")), |(names, word): &(Names, String), _: &Request| {
+        Ok(Response::text(format!("{} {}", word, names.0.lock().unwrap().join(" "))))
+    }));
+
+    assert_eq!(get(&app, "/names").body_text(), "1");
+    names.0.lock().unwrap().push(String::from("bob"));
+    assert_eq!(get(&app, "/names").body_text(), "2");
+    assert_eq!(get(&app, "/names/1").body_text(), "bob");
+    assert_eq!(get(&app, "/names/2").status(), Status::NOT_FOUND);
+    assert_eq!(get(&app, "/names/x").status(), Status::NOT_FOUND);
+    assert_eq!(get(&app, "/greeting").body_text(), "hello ann bob");
+}
+
+#[test]
+fn state_goes_with_a_guard() {
+    let users = Users::new();
+    let names = Names(Arc::new(Mutex::new(Vec::new())));
+    let mut app = App::new();
+    app.post("/names/{name}", guarded(with(&users, session_user), with(&names, add_name)));
+    app.get("/names", guarded(current_user(&users), with(&names, |names: &Names, _: &Request, user: User| {
+        Ok(Response::text(format!("{} of {}", names.0.lock().unwrap().len(), user.name)))
+    })));
+
+    let added = app.handle(Request::new(Method::Post, "/names/cho").with_header("Cookie", "session=a1"));
+    assert_eq!(added.body_text(), "ann adds cho");
+    assert_eq!(get_as(&app, "/names", "b2").body_text(), "1 of bob");
+    // Refused by the guard, so the handler didn't touch its state.
+    assert_eq!(app.handle(Request::new(Method::Post, "/names/dan")).status(), Status::UNAUTHORIZED);
+    assert_eq!(names.0.lock().unwrap().len(), 1);
+    assert_eq!(users.lookups(), 2);
+}
+
+#[test]
+fn filters_take_state_too() {
+    let names = Names(Arc::new(Mutex::new(Vec::new())));
+    let mut app = App::new();
+    app.before(with(&names, |names: &Names, req: &Request| {
+        names.0.lock().unwrap().push(String::from(req.path()));
+        Ok(None)
+    }));
+    app.after(with(&names, |names: &Names, _: &Request, response: Response| {
+        response.with_header("X-Seen", &format!("{}", names.0.lock().unwrap().len()))
+    }));
+    app.get("/", |_: &Request| Ok(Response::text("ok")));
+
+    assert_eq!(get(&app, "/").header("X-Seen"), Some("1"));
+    assert_eq!(get(&app, "/nowhere").header("X-Seen"), Some("2"));
+}
+
 /// An error of a crate below the application, as `DbError` is.
 #[derive(Debug)]
 struct StoreError;

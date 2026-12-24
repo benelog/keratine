@@ -8,6 +8,9 @@ use crate::{HandlerResult, HttpError, Request};
 ///
 /// It runs as part of its route, so it can read the path's parameters, and it guards no other path; a `before` filter
 /// guards every path under a prefix. For two guards, `guard` is a closure that calls both and returns a tuple.
+///
+/// A guard or a handler that needs the application's state takes it from `with`:
+/// `guarded(with(&users, current_user), with(&todos, rename))`.
 pub fn guarded<T, G, H>(guard: G, handler: H) -> impl Fn(&Request) -> HandlerResult + Send + Sync + 'static
 where
     G: Fn(&Request) -> Result<T, HttpError> + Send + Sync + 'static,

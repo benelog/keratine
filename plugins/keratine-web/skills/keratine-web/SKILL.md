@@ -139,27 +139,27 @@ Without it, `docker stop` waits its 10 seconds and kills the program, as Cloud R
 ## The core API at a glance
 
 ```rust
-use keratine::{guarded, App, Cookie, HttpError, Json, Request, Response, ServerConfig, Status};
+use keratine::{guarded, with, App, Cookie, HandlerResult, HttpError, Json, Request, Response, ServerConfig, Status};
 
 let mut app = App::new();
 
 // A path parameter as an integer: a value that is not one answers 404.
-let find = todos.clone();                      // a clone for each closure that needs it
-app.get("/todos/{id}", move |req: &Request| {
+fn find(todos: &TodoRepository, req: &Request) -> HandlerResult {
     let id = req.path_param_i64("id")?;
-    match find.find(id)? {                     // a DbError becomes a 500 with `?`
+    match todos.find(id)? {                    // a DbError becomes a 500 with `?`
         Some(todo) => Ok(Response::json(&todo)),        // through the type's own ToJson
         None => Err(HttpError::not_found(&format!("no todo {}", id))),
     }
-});
+}
+app.get("/todos/{id}", with(&todos, find));    // `with` hands a handler its state, so no route clones it by hand
 
 // A JSON body read through the type's own FromJson: a body that does not fit answers 400.
-let add = todos.clone();
-app.post("/todos", move |req: &Request| {
+// A closure under `with` writes the types of all its parameters.
+app.post("/todos", with(&todos, |todos: &TodoRepository, req: &Request| {
     let input: TodoInput = req.body_as()?;
-    let todo = add.add(&input.title)?;
+    let todo = todos.add(&input.title)?;
     Ok(Response::json(&todo).with_status(Status::CREATED).with_header("Location", &format!("/todos/{}", todo.id)))
-});
+}));
 
 // Query and form parameters: Option for one that may be missing, a 400 for one that must be there.
 app.get("/search", |req: &Request| {
@@ -186,8 +186,10 @@ app.path("/admin", |admin| {
 });
 app.after(|_: &Request, response: Response| response.with_header("X-Content-Type-Options", "nosniff"));
 
-// A handler that needs what a check found: current_user(&users) is a Fn(&Request) -> Result<User, HttpError>.
-app.get("/me", guarded(current_user(&users), |_: &Request, user: User| Ok(Response::json(&user))));
+// A handler that needs what a check found: fn current_user(users: &Users, req: &Request) -> Result<User, HttpError>.
+app.get("/me", guarded(with(&users, current_user), |_: &Request, user: User| Ok(Response::json(&user))));
+// Its state too: fn rename(todos: &TodoRepository, req: &Request, user: User) -> HandlerResult.
+app.post("/todos/{id}/title", guarded(with(&users, current_user), with(&todos, rename)));
 
 // One shape for every error response, in place of the default.
 app.on_error(|_: &Request, error: &HttpError| {
@@ -200,7 +202,7 @@ app.log_requests();
 app.start(8080)?.join();
 ```
 
-The crate of `keratine-core` is `keratine`: `App`, `Routes`, `Request`, `Response`, `HttpError`, `Status`, `Method`, `Headers`, `Cookie`, `SameSite`, `Server`, `ServerConfig`, `Listen`, `Shutdown`, `Stopped`, `HandlerResult`, `BeforeResult`, `guarded`, `RequestObserver`, and `Json`, `ToJson`, `FromJson`, `JsonError` passed on from `kera_json`.
+The crate of `keratine-core` is `keratine`: `App`, `Routes`, `Request`, `Response`, `HttpError`, `Status`, `Method`, `Headers`, `Cookie`, `SameSite`, `Server`, `ServerConfig`, `Listen`, `Shutdown`, `Stopped`, `HandlerResult`, `BeforeResult`, `guarded`, `with`, `RequestObserver`, and `Json`, `ToJson`, `FromJson`, `JsonError` passed on from `kera_json`.
 [references/web.md](references/web.md) has every method.
 
 JSON is code that the type writes:
@@ -258,7 +260,7 @@ The keratine-foundation skill has the rest of `kera_json`.
 - Static files are built into the program by `embedded_files` (`@keratine//kera-embed:embed.bzl`) and served by `keratine_static::StaticFiles`, not read with `std::fs`, which finds nothing under `bazel run`; see references/web.md, "Static files".
 - Statuses are `Status` constants (`Status::CREATED`), or `Status(418)` for one without a constant.
 - Register everything before `start`: it takes the `App` by value, and nothing changes after.
-- A handler has to be `Send + Sync + 'static`, so it owns what it uses: `move` a clone of the `Database` or the repository into each closure.
+- A handler has to be `Send + Sync + 'static`, so it owns what it uses. `with(&todos, find)` gives it a clone of the `Database` or the repository, made at registration, as its first argument, `&TodoRepository`. Two pieces of state are a tuple, `with(&(todos.clone(), log.clone()), add)`, and `guarded(guard, with(&todos, rename))` hands a handler its state, the request and the guard's value, in that order. There is no state on `App`.
 
 ## A database
 

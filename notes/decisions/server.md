@@ -223,6 +223,28 @@ It is a function that returns `impl Fn(&Request) -> HandlerResult`, in `guard.rs
 - **A guard for a whole group, whose value every handler of the group gets.**
   Left out: `Routes` would need the value's type as a parameter, and each route names its guard in a few words as it is.
 
+A handler gets its state from `with(&state, handler)` (#168).
+`handler` is `Fn(&S, &Request) -> HandlerResult`, a function by its name or a closure, and `with` clones the state once, as the route is registered.
+A handler owns what it uses, so `example-todo` cloned its repository into a name of its own before each of six closures, and a handler written as a function needed a closure around it.
+With a guard, the two nest: `guarded(current_user, with(&todos, rename))`, where `rename` takes the state, the request and what the guard found.
+For that, `with` returns a struct, `With`, in `state.rs`, that implements `Fn` twice, for `(&Request,)` and for `(&Request, T)`, where `guarded` returns an `impl Fn`; Rattle lets a program implement `Fn` for a type of its own, and proves it with no answer.
+Which of the two a `With` is follows from the function in it, so a handler that takes a `User` still can't be registered without a guard, and the error names what the function lacks: `` `With<Todos, {closure}>` doesn't implement `Fn<(&Request,), …>`, since `{closure}` doesn't implement `Fn<(&Todos, &Request), …>` ``.
+Its result is any type, so a guard and a filter take their state the same way, as `guarded(with(&users, current_user), …)` does.
+The price is that a closure under `with` writes the types of its parameters, since `with` has no bound that says how many there are; the handlers' closures already wrote theirs.
+
+- **A third function, `guarded_with(&todos, guard, handler)`, beside a `with` that returns an `impl Fn(&Request)`.**
+  It compiled, and closures needed no types under it, but a guard with state and a filter with state would each want one more, where one `with` covers all.
+- **`with(&todos, guarded(guard, rename))`, the state outside.**
+  `guarded` would have to return a function of the state too, and a guard that needs another store than the handler does would have no place for it.
+- **The state as one of the guard's values, in a tuple.**
+  It needs no new function, but each request would clone the state, and each guard would be written for the state of the handlers behind it.
+- **State on `App`, found by its type, as axum's `Extension` and actix-web's `web::Data` are.**
+  Rejected: a lookup at run time, which the design principles leave out, and a handler whose state was never registered would compile and fail on a request.
+- **State as a type parameter of `App` and `Routes`, as axum's `State` is.**
+  Rejected: every function that takes a `Routes` would name the type, and all routes would share one state, or need a way to take a part of it.
+- **A method on `Routes` for each, such as `get_with`.**
+  Rejected: it doubles the methods, and doesn't reach `guarded`.
+
 Two routes of one method with the same shape panic as the second is registered (#153).
 The same shape is the same literals, parameters and `*` in the same places, whatever the parameters are called, as `/todos/{id}` and `/todos/{name}` have, and one path that two modules register.
 The first registered ran and the other never did, with nothing to say so; it is a bug in the application that is there at startup, so `Router::add` asserts it, as `PathPattern::parse` asserts a malformed pattern, and names both patterns.

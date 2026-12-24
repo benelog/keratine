@@ -371,6 +371,9 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **A function that takes two closures and returns `impl Fn(&Request) -> …` proved with no answer, and its closures' types are inferred.**
   `guarded` in `keratine-core` (#157) returns `impl Fn(&Request) -> HandlerResult + Send + Sync + 'static` over a guard's `Fn(&Request) -> Result<T, HttpError>` and a handler's `Fn(&Request, T) -> HandlerResult`, and went into a `Box<dyn Fn>` as any closure does, so no boxed struct was needed.
   A handler with one argument too many is refused where it is registered, with ``error: `{closure}` doesn't implement `Fn<(&Request,), Output = Result<Response, HttpError>>` ``.
+- **A type can implement `Fn` for two argument lists, and it goes wherever either is asked for.**
+  `keratine-core`'s `With<S, H>` (#168) has `impl<'a, S, R, H: Fn(&S, &Request) -> R> Fn<(&'a Request,)>` and one for `(&'a Request, T)`, each with `type Output = R` and `fn call(&self, (req,): (&'a Request,)) -> R`, and no `FnMut` or `FnOnce` beside them; it went into a `Box<dyn Fn>` and proved with no answer.
+  The function that takes the closure has no `Fn` bound then, so nothing gives the closure's parameters their types: `with(&todos, |todos, req| …)` was refused with `error: this needs a type annotation`, and `|todos: &Todos, req: &Request|` ended it.
 - **An `Arc<dyn T>` of another crate's trait, with `Send + Sync` as supertraits, proved with no answer, and so did a `Drop` on a struct that holds one.**
   `kera-h2`'s `trait Room: Send + Sync` (#63), held as `Option<Arc<dyn Room>>` in `ServerConnection`, which sits in a `Mutex` shared by threads and now has a `Drop` that gives its room back, took `keratine-core`'s `Budget` as `let room: Arc<dyn kera_h2::Room> = shared.budget.clone();`, and the build proved both crates as written.
 

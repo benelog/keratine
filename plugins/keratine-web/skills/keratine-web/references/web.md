@@ -58,26 +58,33 @@ Its `before` and `after` are for the paths under the prefix alone ([Filters](#fi
 ## Handlers and state
 
 A handler is `Fn(&Request) -> Result<Response, HttpError> + Send + Sync + 'static`, and `HandlerResult` names that result.
-It owns what it uses, so each closure takes its own clone:
+It owns what it uses, and `with(&state, handler)` makes one from the state and a function that takes it as its first argument:
 
 ```rust
+use keratine::{with, App, HandlerResult, HttpError, Request, Response};
+
+fn find(todos: &TodoRepository, req: &Request) -> HandlerResult {
+    let id = req.path_param_i64("id")?;
+    match todos.find(id)? {
+        Some(todo) => Ok(Response::json(&todo)),
+        None => Err(HttpError::not_found(&format!("no todo {}", id))),
+    }
+}
+
 pub fn build(todos: TodoRepository) -> App {
     let mut app = App::new();
-
-    let list = todos.clone();
-    app.get("/todos", move |_: &Request| Ok(Response::json(&list.list()?)));
-
-    let find = todos.clone();
-    app.get("/todos/{id}", move |req: &Request| {
-        let id = req.path_param_i64("id")?;
-        match find.find(id)? {
-            Some(todo) => Ok(Response::json(&todo)),
-            None => Err(HttpError::not_found(&format!("no todo {}", id))),
-        }
-    });
+    app.get("/todos/{id}", with(&todos, find));
+    app.get("/todos", with(&todos, |todos: &TodoRepository, _: &Request| Ok(Response::json(&todos.list()?))));
     app
 }
 ```
+
+- `with` clones the state once, as the route is registered, so the state is `Clone + Send + Sync + 'static`, and no request clones it.
+- A closure writes the types of all its parameters; without them the build stops with `this needs a type annotation`.
+- Two pieces of state are a tuple, `with(&(todos.clone(), log.clone()), add)` for `fn add((todos, log): &(TodoRepository, Logger), req: &Request) -> HandlerResult`, or a struct of the application's own that derives `Clone`.
+- With a guard, the handler takes the state, the request and what the guard found: `guarded(guard, with(&todos, rename))` for `fn rename(todos: &TodoRepository, req: &Request, user: User) -> HandlerResult` ([Filters](#filters)).
+- A guard and a filter take their state the same way: `with(&users, current_user)`, and `app.before(with(&keys, check))`.
+- A closure that owns a clone, `move |req: &Request| ...`, is a handler as well; `with` is only the shorter way to write it.
 
 A `Database` is a pool behind a cheap clone, and a repository that holds one derives `Clone`.
 State that handlers change, such as a counter, is an `Arc<Mutex<...>>` or an atomic, as in any threaded program.
@@ -281,19 +288,17 @@ app.after(|_: &Request, response: Response| {
 `guarded(guard, handler)` makes a handler from two functions: the guard is `Fn(&Request) -> Result<T, HttpError>`, and the handler `Fn(&Request, T) -> HandlerResult`.
 
 ```rust
-use keratine::{guarded, App, HttpError, Request, Response};
+use keratine::{guarded, with, App, HttpError, Request, Response};
 
-// The guard owns the store it asks, as a handler does, and each route takes one of its own.
-fn current_user(users: &Users) -> impl Fn(&Request) -> Result<User, HttpError> + Send + Sync + 'static {
-    let users = users.clone();
-    move |req: &Request| {
-        let token = req.cookie("session").ok_or_else(|| HttpError::unauthorized("log in first"))?;
-        users.by_session(&token)?.ok_or_else(|| HttpError::unauthorized("log in again"))
-    }
+// The guard takes the store it asks from `with`, as a handler takes its state.
+fn current_user(users: &Users, req: &Request) -> Result<User, HttpError> {
+    let token = req.cookie("session").ok_or_else(|| HttpError::unauthorized("log in first"))?;
+    users.by_session(&token)?.ok_or_else(|| HttpError::unauthorized("log in again"))
 }
 
-app.get("/me", guarded(current_user(&users), |_: &Request, user: User| Ok(Response::json(&user))));
-app.post("/items/{id}", guarded(current_user(&users), rename));     // fn rename(req: &Request, user: User) -> HandlerResult
+app.get("/me", guarded(with(&users, current_user), |_: &Request, user: User| Ok(Response::json(&user))));
+// A handler with state of its own: fn rename(items: &Items, req: &Request, user: User) -> HandlerResult
+app.post("/items/{id}", guarded(with(&users, current_user), with(&items, rename)));
 ```
 
 - The session is looked up once for each request, and the handler can't be registered without a guard that gives its `User`.
@@ -301,18 +306,17 @@ app.post("/items/{id}", guarded(current_user(&users), rename));     // fn rename
 - The guard is part of its route: it can read path parameters, an observer sees the route's pattern with its error, and it guards no other path. A path with no route is a 404 without it.
   To refuse every path under a prefix, use a group's `before`; with both on one route, the session is looked up twice, so give a group whose routes are all guarded no such filter.
 - `T` is owned: it can't borrow from the request.
-- Two guards for one route are one closure that calls both and returns a tuple, where the second can use what the first found, and the handler takes the tuple apart:
+- Two guards for one route are one function that calls both and returns a tuple, where the second can use what the first found, and the handler takes the tuple apart:
 
   ```rust
-  let user = current_user(&users);
-  let admin_and_item = move |req: &Request| {
-      let user = user(req)?;
+  fn admin_and_item(users: &Users, req: &Request) -> Result<(User, i64), HttpError> {
+      let user = current_user(users, req)?;
       if !user.is_admin {
           return Err(HttpError::forbidden("for administrators"));
       }
       Ok((user, req.path_param_i64("id")?))
-  };
-  app.delete("/items/{id}", guarded(admin_and_item, |_: &Request, (user, item): (User, i64)| remove(&user, item)));
+  }
+  app.delete("/items/{id}", guarded(with(&users, admin_and_item), |_: &Request, (user, item): (User, i64)| remove(&user, item)));
   ```
 
 CORS is a `before` that answers the preflight and an `after` that adds the headers; core has no helper for it.
