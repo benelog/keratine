@@ -1750,6 +1750,128 @@ fn a_response_larger_than_the_limit_goes_alone_and_beside_small_ones() {
     server.stop();
 }
 
+/// `hello_app` on `config`, in cleartext and then through a secure layer that protects nothing, with
+/// `large_body` as the program's own bytes in `/static/large`, and a part of it in `/{kind}/{length}`, as those or a copy.
+fn static_app(config: ServerConfig) -> Server {
+    let large: &'static [u8] = large_body().leak();
+    let mut app = hello_app();
+    app.get("/static/large", move |_: &Request| Ok(Response::bytes("application/octet-stream", large)));
+    app.get("/{kind}/{length}", move |req: &Request| {
+        let part = &large[..req.path_param_i64("length")? as usize];
+        let body = if req.path_param("kind")? == "static" { Body::from(part) } else { Body::from(part.to_vec()) };
+        Ok(Response::empty(Status::OK).with_body(body))
+    });
+    app.config(config);
+    app.serve(vec![Listen::plain("127.0.0.1:0"), Listen::tls("127.0.0.1:0", Through)]).unwrap()
+}
+
+/// Asks for `path`, with `/hello/next` behind it, and reads only the answer's first byte. What the client's socket takes
+/// is held, so that a client that stops reading shows no rate as the kernel takes more for it.
+fn begin(port: u16, path: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    hold_receive_buffer(&stream);
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.write_all(format!("GET {} HTTP/1.1\r\nHost: x\r\n\r\nGET /hello/next HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", path).as_bytes()).unwrap();
+    stream.read_exact(&mut [0u8; 1]).unwrap();
+    stream
+}
+
+#[test]
+fn a_body_goes_whole_at_every_size_around_what_is_copied_behind_the_head() {
+    let server = static_app(ServerConfig { workers: 2, ..ServerConfig::default() });
+    let large = large_body();
+    for port in [server.port(), server.addresses()[1].port()] {
+        for kind in ["static", "owned"] {
+            let mut head = 0;
+            // The head and 64 KiB less it are copied together (#159), and what is past that goes from where it is.
+            for (about, less) in [(0, 0), (1, 0), (10_000, 0), (65_536, 1), (65_537, 1), (65_535, 1), (65_536, 0), (300_000, 0)] {
+                let length = about - less * head;
+                let mut stream = begin(port, &format!("/{}/{}", kind, length));
+                let mut out = Vec::new();
+                stream.read_to_end(&mut out).unwrap();
+                head = out.windows(4).position(|window| window == b"\r\n\r\n").unwrap() + 5;
+                assert!(out[head - 1..].starts_with(&large[..length]), "{} bytes, {}", length, kind);
+                let next = String::from_utf8_lossy(&out[head - 1 + length..]).to_string();
+                assert!(next.starts_with("HTTP/1.1 200 OK") && next.ends_with("Hello, next"), "{} bytes, {}, then {}", length, kind, next);
+            }
+        }
+    }
+    let head = exchange(server.port(), "HEAD /static/300000 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    assert!(head.contains("\r\nContent-Length: 300000\r\n") && head.ends_with("\r\n\r\n"), "{}", head);
+    server.stop();
+}
+
+#[test]
+fn a_response_holds_what_was_copied_of_it_and_not_the_program_s_own_bytes() {
+    use crate::secure::{Link, Outgoing};
+    let large: &'static [u8] = large_body().leak();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    for (is_secure, is_static) in [(false, true), (true, true), (false, false), (true, false)] {
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _peer = listener.accept().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let mut link = Link::new(socket, if is_secure { Some(Through.open().unwrap()) } else { None });
+        let body = if is_static { Body::from(large) } else { Body::from(large.to_vec()) };
+        let mut out = Outgoing::new(b"head".to_vec(), body);
+        let own = if is_static { 0 } else { large.len() };
+        assert_eq!((out.held(), out.left()), (65_536 + own, large.len() + 4));
+        let pushed = link.push(&mut out, usize::MAX).unwrap();
+        // The socket is full, and the copy behind the head has gone from it and from memory; under a secure layer, the
+        // piece that was protected last hasn't.
+        assert!(!pushed.is_done && pushed.moved > 65_536);
+        assert_eq!(out.left(), large.len() + 4 - pushed.moved);
+        assert_eq!(out.held(), own + if is_secure { 65_536 } else { 0 });
+    }
+}
+
+#[test]
+fn slow_clients_of_the_program_s_own_bytes_hold_nothing_and_are_not_cut() {
+    // Room for one byte, and eight that leave 32 MiB each, which take no memory (#159).
+    let server = static_app(ServerConfig { workers: 2, max_unsent_bytes: 1, ..ServerConfig::default() });
+    let shared = server.shared();
+    shared.window.is_say_cut_off.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut slow: Vec<TcpStream> = (0..8).map(|_| begin(server.port(), "/static/large")).collect();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!((shared.unsent.held(), shared.unsent.take_cut(), shared.connections()), (0, 0, 8));
+    let whole = large_body();
+    for stream in &mut slow {
+        let (body, rest) = large_and_rest(stream);
+        assert!(body == whole && rest.ends_with("Hello, next"), "{} bytes, then {}", body.len(), rest);
+    }
+    server.stop();
+    assert_eq!(shared.unsent.take_cut(), 0);
+}
+
+#[test]
+fn a_response_that_holds_little_is_not_cut_before_those_that_hold_much() {
+    const HALF: usize = 16 * 1024 * 1024;
+    let server = static_app(ServerConfig { workers: 2, max_unsent_bytes: HALF + HALF / 2, ..ServerConfig::default() });
+    let shared = server.shared();
+    shared.window.is_say_cut_off.store(true, std::sync::atomic::Ordering::SeqCst);
+    let port = server.addresses()[1].port();
+    // Under a secure layer the program's own bytes hold the piece that was protected last. This one has twice as much to go
+    // as the rest and has waited longer than they have.
+    let mut little = begin(port, "/static/large");
+    wait_until(|| shared.unsent.held() > 0);
+    assert!(shared.unsent.held() <= 65_536, "{} held", shared.unsent.held());
+    // It counts as a response of the size that it holds, whatever its client took while the sockets' buffers grew.
+    let pace = shared.unsent.pace(0).unwrap();
+    assert!(pace.left <= 65_536, "{} left", pace.left);
+    std::thread::sleep(Duration::from_millis(300));
+    // Three that hold theirs whole are one more than fits beside the largest.
+    let mut much: Vec<TcpStream> = Vec::new();
+    for count in 1..=3 {
+        much.push(begin(port, &format!("/owned/{}", HALF)));
+        let waiting = count.min(2);
+        wait_until(|| shared.connections() == 1 + waiting && shared.unsent.held() > waiting * HALF);
+    }
+    let (body, rest) = large_and_rest(&mut little);
+    assert!(body == large_body() && rest.ends_with("Hello, next"), "{} bytes, then {}", body.len(), rest);
+    drop(much);
+    server.stop();
+    assert_eq!(shared.unsent.take_cut(), 1);
+}
+
 #[test]
 fn the_response_that_would_wait_longest_is_the_one_cut() {
     use crate::server::unsent_note;
@@ -1890,6 +2012,19 @@ impl Secure for LongFlight {
 
     fn open(&self) -> std::io::Result<Box<dyn SecureConnection>> {
         Ok(Box::new(LongFlightConnection { steps: 0, output: Vec::new(), came: Vec::new() }))
+    }
+}
+
+/// A secure layer that protects nothing and has no handshake.
+struct Through;
+
+impl Secure for Through {
+    fn start(&mut self, _: &[&[u8]]) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn open(&self) -> std::io::Result<Box<dyn SecureConnection>> {
+        Ok(Box::new(LongFlightConnection { steps: 2, output: Vec::new(), came: Vec::new() }))
     }
 }
 

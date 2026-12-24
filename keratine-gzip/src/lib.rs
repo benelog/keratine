@@ -79,14 +79,15 @@ fn weighs_zero(params: &str) -> bool {
     false
 }
 
-/// Whether `response` is one to compress: large enough, of a type that shrinks, with a whole body, and not encoded yet.
+/// Whether `response` is one to compress: large enough, of a type that shrinks, with a whole body in memory, and not
+/// encoded yet.
 pub fn wants_gzip(response: &Response) -> bool {
     let status = response.status();
     !response.headers().contains("Content-Encoding")
         && !response.headers().contains("Content-Range")
         && !status.forbids_body()
         && status != PARTIAL_CONTENT
-        && response.body().len() >= MIN_SIZE
+        && response.body().is_some_and(|body| body.len() >= MIN_SIZE)
         && compressible(response.header("Content-Type").unwrap_or(""))
 }
 
@@ -101,8 +102,9 @@ pub fn filter(req: &Request, response: Response) -> Response {
     if !accepts_gzip(req) || !wants_gzip(&response) {
         return response;
     }
-    let packed = kera_gzip::gzip(response.body());
-    if packed.len() >= response.body().len() {
+    let Some(body) = response.body() else { return response };
+    let packed = kera_gzip::gzip(body);
+    if packed.len() >= body.len() {
         return response;
     }
     weaken_etag(response).with_body(packed).with_header("Content-Encoding", "gzip")

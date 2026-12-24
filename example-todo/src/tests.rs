@@ -107,7 +107,7 @@ fn serves_the_stylesheet_from_static_with_its_tag() {
     let packed = TestClient::new(&app).with_header("Accept-Encoding", "gzip").get("/static/style.css");
     packed.assert_status(200).assert_header("Content-Encoding", "gzip").assert_header("Vary", "Accept-Encoding");
     packed.assert_header("ETag", &keratine_static::gzip_etag(&file).unwrap());
-    assert_eq!(packed.response().body(), file.gzip().unwrap().bytes());
+    assert_eq!(packed.response().body().unwrap(), file.gzip().unwrap().bytes());
     TestClient::new(&app).get("/static/../templates/index.html").assert_status(404);
     TestClient::new(&app).get("/static/missing.css").assert_status(404);
 }

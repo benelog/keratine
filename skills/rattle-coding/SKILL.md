@@ -348,6 +348,11 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   `zone sqlite3_step` and `zone ksq_*` in a list for `example-todo` got `note: no function is left for sqlite3_step` and `note: no function is left for ksq_*` (#88), though `nm` lists `sqlite3_step` at `0xbdf60` in `.text`, so SQLite's time is seen only from the Rattle functions that call it, such as `keratine_sqlite`'s `query`.
 - **A tracer list with many small functions changes what it measures.**
   `zone keratine::*`, `kera_h2::*`, `kera_hpack::*` and `kera_log::*` on the O3 server gave 191 events a request, 64.5 million in 6 s, traced HTTP/2 on `/health` at 51,832/s against about 170,000/s untraced, and charged 17 s of lock waits to the run (#88); a list of the server's and HTTP/2's functions and a dozen others ran at 165,000/s.
+- **A byte string of over 65,536 bytes has no proof, so a proved program can't embed a larger file.**
+  With a file of 1 MiB in `example-todo/static/` (#159), the theorem of the crate that `embedded_files` wrote stopped with `error: no proof can be generated yet for so long a string, constant or static`, at the literal, and with 6 MB of it on standard error, which Bazel leaves out as `exceeds maximum size of --experimental_ui_max_stdouterr_bytes`; the text is under `bazel info execution_root`, in `bazel-out/_tmp/actions/stderr-N`.
+  The limit is Rattle's, for a string or a table of scalars (`compiler/proving/proof-terms/tests/unsupported/data/src/statics.rs`); a measuring program with `proved = False` read its files at the start and `leak`ed them to `&'static [u8]`.
+- **`Cow<'static, [u8]>` works in the dialect, and proved with no answer.**
+  `Response`'s body and `kera-h2`'s are one (#159), and `respond<B: Into<Cow<'static, [u8]>>>` took every call that passed a `Vec`, `Vec::new()` included, with no change.
 - **`#[repr(align(64))]` and a `thread_local!` of a `Cell<usize>` proved in the dialect as written.**
   `kera-log`'s queue for each thread (#82), a struct aligned to a cache line around a `Mutex<Vec<…>>`, held in a `Vec`, and picked by a `thread_local!` index that a `static AtomicUsize` hands out, built and proved with no answer, with `const_eval = True` on the crate's rule for the thread-local.
 - **`eprintln!` panics when standard error can't be written, as in Rust.**

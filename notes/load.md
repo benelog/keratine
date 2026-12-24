@@ -1362,3 +1362,39 @@ Before is the driver that took the last insert id for both, and after asks SQLit
 
 So a plain INSERT costs what it did, and is 0.2 to 0.3 µs over `execute`, as #110 left it.
 One into a `WITHOUT ROWID` table costs 5 to 8 µs more, since SQLite is asked, and refuses, each time, before the INSERT that returns the key runs.
+
+## Static files with no copy in the response (#159)
+
+Measured on 24 December 2026 from 09:01 to 09:03 on the same 8-core machine, before #159 (`7a95972`) and after it.
+Another session was building and proving all the while, with two of the prover's processes taking about three processors between them at the start, and the load average was 27 to 38, which counts the runs' own threads.
+The server was a scratch program over `keratine-static`, built at O3 without proofs, with `http2` on and the other settings at their defaults, which read its files at the start and served them as `StaticFiles` serves what a build embeds: `example-todo`'s `style.css`, 1,497 bytes, and 60,000 and 1,048,576 random bytes.
+A proved program can't embed the last, since Rattle has no proof of a byte string of over 65,536 bytes, which is why there is one in between.
+The client was the release build of `keratine-core/bench:load`, on processors 4 to 7 with the server on 0 to 3, a second over HTTP/1.1 and a second over HTTP/2: 50 connections of 10 streams for the stylesheet, 16 of 4 for the 60,000 bytes and 8 of 4 for the MiB.
+Each of six rounds started a new server for each file and each build, in turn, in the other order every second round, and a copy of the "before" program under another name ran beside the two, to show the noise.
+The processor time is the server's, the sum of `/proc/PID/task/*/schedstat` over the requests; every request got a 200, and `curl` got the same bytes from both.
+
+| Processor time a request, median of six (lowest to highest) | Before | Before, again | After |
+|---|---|---|---|
+| 1,497 bytes, HTTP/1.1 | 15.9 µs (14.8 to 16.8) | 15.8 µs (15.5 to 16.9) | 15.9 µs (15.7 to 16.9) |
+| 1,497 bytes, HTTP/2 | 16.1 µs (15.5 to 16.8) | 16.2 µs (15.7 to 16.5) | 16.2 µs (15.6 to 16.7) |
+| 60,000 bytes, HTTP/1.1 | 38.2 µs (36.0 to 39.3) | 37.9 µs (36.6 to 41.7) | 34.5 µs (32.7 to 36.9) |
+| 60,000 bytes, HTTP/2 | 40.7 µs (38.7 to 42.5) | 40.2 µs (36.8 to 41.6) | 37.4 µs (35.9 to 39.7) |
+| 1 MiB, HTTP/1.1 | 597 µs (570 to 614) | 598 µs (572 to 618) | 340 µs (328 to 354) |
+| 1 MiB, HTTP/2 | 747 µs (727 to 767) | 741 µs (735 to 765) | 522 µs (500 to 559) |
+
+So the MiB costs the server 43% less over HTTP/1.1, where both copies are gone, and 30% less over HTTP/2, where the one into the frames is left, and no run of one build came near the other's.
+The 60,000 bytes cost about 9% and 8% less, which is more than the copy of "before" differed, though single runs overlap.
+The stylesheet shows no difference: copying 1.5 KB is nothing beside the rest of a request.
+
+The rates can't tell the builds apart on so busy a machine: only the MiB's medians are higher after, and their runs overlap:
+
+| Requests per second, median of six (lowest to highest) | Before | Before, again | After |
+|---|---|---|---|
+| 1,497 bytes, HTTP/1.1 | 118,290 (110,026 to 162,467) | 129,706 (100,164 to 144,689) | 122,118 (108,363 to 137,846) |
+| 1,497 bytes, HTTP/2 | 117,344 (106,027 to 129,590) | 113,789 (85,353 to 127,995) | 118,192 (90,169 to 157,744) |
+| 60,000 bytes, HTTP/1.1 | 44,436 (29,359 to 60,145) | 42,692 (31,965 to 44,320) | 40,744 (29,627 to 44,068) |
+| 60,000 bytes, HTTP/2 | 48,622 (34,300 to 61,737) | 41,414 (31,464 to 45,337) | 46,136 (34,883 to 57,170) |
+| 1 MiB, HTTP/1.1 | 2,775 (1,799 to 4,563) | 2,358 (2,088 to 3,837) | 3,206 (2,573 to 5,642) |
+| 1 MiB, HTTP/2 | 2,670 (2,000 to 3,705) | 2,444 (2,038 to 3,140) | 3,652 (2,444 to 4,391) |
+
+How much of the body is copied behind the head over HTTP/1.1, up to 64 KiB with it, was tried at 16 KiB too, at 08:22 at a load average of 28 to 35: in five rounds of 2 seconds with the 60,000 bytes, whose rest then takes a second write, the server took 44.9 µs a request (38.7 to 46.4), against 41.3 µs (37.8 to 42.1) with 64 KiB, so 64 KiB stayed.

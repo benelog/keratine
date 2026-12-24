@@ -435,6 +435,26 @@ fn responses_that_wait_tell_what_they_hold_and_can_be_cancelled() {
     assert_eq!((waiting.len(), waiting[0].0, waiting[0].1), (1, 7, 400_000));
 }
 
+#[test]
+fn a_static_body_waits_for_the_windows_and_holds_nothing() {
+    static BODY: [u8; 70_000] = [7; 70_000];
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    server.receive(&client.get(1, "/large"), now).unwrap();
+    requests(&mut server);
+    let body: &'static [u8] = &BODY;
+    server.respond(1, 200, &[], body, now).unwrap();
+    let (sent, ended) = data_of(&server.take_output(), 1);
+    assert_eq!((sent.len(), ended), (65_535, false));
+    let waiting = server.waiting();
+    assert_eq!((waiting.len(), waiting[0].held, waiting[0].left), (1, 0, 4465));
+    let mut bytes = window_update(0, 50_000);
+    bytes.extend_from_slice(&window_update(1, 50_000));
+    server.receive(&bytes, now).unwrap();
+    let (rest, ended) = data_of(&server.take_output(), 1);
+    assert!(ended && [sent, rest].concat() == body);
+    assert!(server.waiting().is_empty());
+}
+
 /// Answers each of `streams` with a body of `length` bytes, once their stream windows are opened to 2^20 bytes more.
 fn answer_large(server: &mut ServerConnection, client: &mut Client, streams: &[u32], length: usize, now: Instant) {
     for &id in streams {

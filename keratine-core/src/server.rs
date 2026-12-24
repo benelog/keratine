@@ -65,7 +65,7 @@ use crate::shutdown::{self, Shutdown};
 use crate::unsent::{Pace, Place, Unsent, Wait, Waiter};
 use crate::wire::{self, Chunk, Inbox};
 use kera_h2::rules::Preface;
-use crate::{App, Method, Refused, Request, Response, Status};
+use crate::{App, Body, Method, Refused, Request, Response, Status};
 
 /// Limits and sizes for the server.
 ///
@@ -1573,8 +1573,14 @@ fn park_or_refuse(shared: &Shared, mut waiting: Waiting) -> Option<Waiting> {
         Waiting::Http1(conn) => {
             conn.is_watched = true;
             if let Phase::Answer(out, _, slow) = &mut conn.phase {
-                let pace = Pace { left: out.left(), moved: slow.moved, since: slow.since };
-                slow.waiter.note(Wait { held: out.held(), largest: out.held(), pace, place: Place::Http1(token, conn.link.stream.clone()) });
+                let held = out.held();
+                if held > 0 {
+                    let pace = Pace { left: out.left().min(held), moved: slow.moved, since: slow.since };
+                    slow.waiter.note(Wait { held, largest: held, pace, place: Place::Http1(token, conn.link.stream.clone()) });
+                } else {
+                    // What is left is the program's own bytes, of which a cut would free none (#159).
+                    slow.waiter.clear();
+                }
             }
             Some(conn.deadline)
         }
@@ -2092,10 +2098,10 @@ fn answer(shared: &Shared, mut conn: Conn, head: Head, body: Vec<u8>) -> Option<
     let (response, request) = shared.app.run(request);
     // Read after the handler, so that a server that began to drain or to stop meanwhile says so in this response.
     let keep_alive = head.keep_alive && !shared.draining.load(Ordering::SeqCst) && !shared.stopping.load(Ordering::SeqCst);
-    let (out, left_out) = response_bytes(response, conn.is_head, keep_alive, head.is_http10);
+    let (bytes, body, left_out) = response_bytes(response, conn.is_head, keep_alive, head.is_http10);
     shared.app.warn_left_out(&request, &left_out);
     drop(request);
-    send_on(shared, conn, Outgoing::new(out), keep_alive, None)
+    send_on(shared, conn, Outgoing::new(bytes, body), keep_alive, None)
 }
 
 /// Sends what the socket takes of a response: once it has all gone, what follows it, as `after_answer` says; until then
@@ -2333,7 +2339,9 @@ fn refuse(shared: &Shared, mut conn: Conn, failure: Failure, asked: Option<Asked
             is_secure: conn.link.is_secure(),
             elapsed: conn.started.elapsed(),
         });
-        if conn.link.send(&response_bytes(refusal(status), conn.is_head, false, false).0).is_ok() {
+        let (mut bytes, body, _) = response_bytes(refusal(status), conn.is_head, false, false);
+        bytes.extend_from_slice(body.as_slice());
+        if conn.link.send(&bytes).is_ok() {
             return linger(shared, conn);
         }
     }
@@ -2428,9 +2436,10 @@ fn parse_head(raw: &[u8]) -> Result<Head, Failure> {
 
 // ---- Responses
 
-/// A response's bytes on an HTTP/1.1 connection: its head, and its body unless the request's method was HEAD. With them
-/// come the names of the headers that can't be sent and were left out, for `App::warn_left_out`.
-fn response_bytes(mut response: Response, head_only: bool, keep_alive: bool, is_http10: bool) -> (Vec<u8>, Vec<String>) {
+/// A response as it goes on an HTTP/1.1 connection: its head's bytes, and its body, empty if none is to follow, as after a
+/// request whose method was HEAD. With them come the names of the headers that can't be sent and were left out, for
+/// `App::warn_left_out`.
+fn response_bytes(mut response: Response, head_only: bool, keep_alive: bool, is_http10: bool) -> (Vec<u8>, Body, Vec<String>) {
     let status = response.status();
     let body = response.take_body();
     let mut left_out = Vec::new();
@@ -2464,7 +2473,7 @@ fn response_bytes(mut response: Response, head_only: bool, keep_alive: bool, is_
         lines.push(b"Connection: keep-alive".to_vec());
     }
     // A line with a CR, an LF or a NUL in it is left out, so no value can add a header of its own.
-    let mut out = wire::head_bytes(&lines);
+    let out = wire::head_bytes(&lines);
     // `head_bytes` has looked at every byte, and its length tells whether it left a line out, so a response with nothing
     // wrong isn't looked at again.
     if out.len() < lines.iter().map(|line| line.len() + 2).sum::<usize>() + 2 {
@@ -2473,8 +2482,5 @@ fn response_bytes(mut response: Response, head_only: bool, keep_alive: bool, is_
             left_out.push(String::from_utf8_lossy(name).into_owned());
         }
     }
-    if !head_only && !status.forbids_body() {
-        out.extend_from_slice(&body);
-    }
-    (out, left_out)
+    (out, if head_only || status.forbids_body() { Body::default() } else { body }, left_out)
 }

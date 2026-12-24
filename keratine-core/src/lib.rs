@@ -18,6 +18,7 @@
 #![targets("x86_64-linux")]
 
 mod app;
+mod body;
 mod date;
 mod error;
 mod h2;
@@ -42,6 +43,7 @@ mod url;
 pub mod wire;
 
 pub use app::{App, Draining, HandlerResult};
+pub use body::Body;
 pub use error::HttpError;
 pub use headers::Headers;
 pub use kera_json::{FromJson, Json, JsonError, ToJson};

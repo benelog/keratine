@@ -130,6 +130,15 @@ Measured first ("Responses that slow clients leave waiting (#122)" in `notes/loa
 **`max_unsent_bytes`: a quarter of the memory by default, over every connection and both protocols.**
 What counts is each response that waits, whole, since its memory is let go only when the last of it has gone, and the bytes that an HTTP/2 connection has for a socket that takes no more.
 A response counts from the first time that it can't go as it is written, so one that goes in one write never comes near the count.
+
+**A body that is the program's own bytes counts for what is held of it, which is little or nothing (#159).**
+Such a body, as `keratine-static` sends, takes no memory however many clients wait for it, and cutting one frees none, so counting it whole would cut honest downloads to make room that is there already.
+What is held of it does count: over HTTP/1.1 the up to 64 KiB that were copied behind the head, until they have gone, and over TLS the piece of 64 KiB that was protected last; over HTTP/2 the frames that wait for the socket, which are a copy, but nothing while the stream waits for the client's windows.
+A response that holds nothing isn't in the table, so it can't be chosen.
+One that holds a little is taken to have no more than that left to go, as if it were a response of that size: by all that it has left, a long download over TLS would be cut before the responses that hold the memory, and give back 64 KiB.
+Not counting such responses at all was rejected, since 2,048 slow clients over TLS hold 128 MiB in those pieces, and a client with wide windows holds a whole file in frames.
+The largest response of an HTTP/2 connection, which doesn't count against the limit, is still told by its size, whoever the bytes belong to, since all of it may come to wait in frames.
+
 Past the limit, the server cuts the response that would wait longest, and frees its memory, before the worker goes on; over HTTP/1.1 that ends its connection, short of its `Content-Length` and over TLS with no close_notify, and over HTTP/2 it resets its stream with `CANCEL`, as `write_timeout` does, and the connection's other streams go on.
 An HTTP/2 client that opens its windows wide and then doesn't read its socket has many responses in one queue of bytes, of which none can be taken out, so its connection is closed.
 
@@ -137,7 +146,7 @@ An HTTP/2 client that opens its windows wide and then doesn't read its socket ha
 A program may have a response larger than the limit, and a slow download of it has to end whole when nothing else waits, or only small ones do.
 What a worker makes and hasn't tried to send isn't counted, as before; the workers bound it.
 Over HTTP/2 this held only for responses that wait for the client's windows until #143: a connection forgot which of its responses was the largest while a worker had its bytes in hand to write, so a response of 32 MiB whose client had opened its windows wide was cut under a limit of 1 MiB with nothing else waiting.
-In a container of 512 MiB, whose limit is 128 MiB, the clients above left the server at 141 MB of resident memory, and its peak was 254 MB, as eight workers made 10 MiB answers at once, each of which is copied behind its head.
+In a container of 512 MiB, whose limit is 128 MiB, the clients above left the server at 141 MB of resident memory, and its peak was 254 MB, as eight workers made 10 MiB answers at once, each of which was copied behind its head until #159.
 A quarter was taken for the reason that `max_buffered_bytes` takes one: a fixed number protects nothing in a small container and cuts honest clients on a large machine; the two together leave half of the memory for the rest.
 `start` logs it after the bodies' limit, as `keratine: responses that wait for slow clients held to 134217728 bytes (128 MiB) at once`, and the poller logs a warning, a line a second at most, with how many cuts were made, since the request log and the observers heard of each of them as answered.
 A cut counts where it is made: a stream that was reset, an HTTP/1.1 connection whose socket was shut, or an HTTP/2 connection that was closed, which is one however many responses it had, since its queue of bytes doesn't say, so the line speaks of `3 responses or HTTP/2 connections`.
@@ -187,6 +196,9 @@ Each of these three failed with the code before #146, #147 and #148, and the tes
 With the limit never enforced, or with the response that would wait shortest cut in place of the longest, each of these failed but the two that send one response larger than the limit, which passed.
 With the largest forgotten while a worker writes, `a_response_larger_than_the_limit_goes_alone_from_the_socket` failed, and with a connection counted again after its cut, `a_connection_cut_while_a_worker_has_it_in_hand_is_not_counted_again`.
 With 16 busy loops on 8 cores and four tests at a time, these tests, 11 with the one for #94, passed in all of 268 runs.
+
+`slow_clients_of_the_program_s_own_bytes_hold_nothing_and_are_not_cut` has eight clients leave 32 MiB each under a limit of one byte, and `streams_of_the_program_s_own_bytes_wait_for_windows_and_hold_nothing` twenty streams of 1 MiB under a limit of one (#159); both failed with such bodies counted whole.
+`a_response_that_holds_little_is_not_cut_before_those_that_hold_much` failed with all that a download has left in its pace, and `a_response_of_the_program_s_own_bytes_larger_than_the_limit_goes_alone_once_its_windows_open` with the largest forgotten while its stream waits and holds nothing.
 
 **What the first and the fourth of these tests got wrong (#143).**
 With 24 busy loops on 8 cores and four copies of a test at a time, the first failed in 56 runs of 60 and the fourth in 17 of 60, and as they are now neither did in 60.

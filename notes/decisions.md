@@ -11,7 +11,7 @@ The limit was 300 lines until 21 December 2026, set when one file of 1,094 lines
 - `decisions/drivers.md`, the database drivers: "SQLite through C, MySQL in Rattle", "SQLite's statements, kept per connection (#71)", "SQLite's writers take turns (#72)", "`mmap_size` and a lighter turn, measured (#90)", "SQLite's SQL, read by both of its drivers (#109, #110)", "MySQL details", "One URL picks the database", "Large results and batches", "PostgreSQL in Rattle", "libSQL over HTTP", "Named parameters", "Times in `example-todo`".
 - `decisions/keratine-db.md`, `keratine-db`: "keratine-db as a whole (#27)", "The pool's size, and its handoff (#66)", "Past 16 processors, and a handoff to the woken (#78)", "A connection's state between statements (#96, #100, #107, #108)".
 - `decisions/building.md`, building a program: "A release build: `--config=release` (#57)".
-- `decisions/server.md`, the server: "The server", "Shards of workers, and how many (#59)", "Processors and memory from the control group (#67)".
+- `decisions/server.md`, the server: "The server", "Shards of workers, and how many (#59)", "Processors and memory from the control group (#67)", "A response's body (#159)".
 - `decisions/stopping.md`, stopping the server: "Stopping on a signal, within a deadline (#56)", "Draining before stopping, for Kubernetes (#62)", "A drain from code, and a readiness route (#75)".
 - `decisions/limits.md`, the server's limits: "Limits on connections, bodies and waiting requests (#63)", "The soft limit on descriptors (#79)", "The byte limit in a container (#80)", "Responses that wait for their clients (#122)".
 - `decisions/https.md`, HTTPS in the server: "HTTPS: TLS from a crate beside the server (#39)".

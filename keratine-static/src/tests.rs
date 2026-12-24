@@ -101,7 +101,7 @@ fn the_same_tag_gets_a_304_with_no_body() {
     ] {
         let response = TestClient::new(&app).with_header("If-None-Match", &value).get("/static/abc.txt");
         response.assert_status(304).assert_header("ETag", ABC_TAG);
-        assert!(response.response().body().is_empty(), "{}", value);
+        assert!(response.response().body().unwrap().is_empty(), "{}", value);
     }
 }
 
@@ -144,7 +144,7 @@ fn a_file_compressed_by_keratine_gzip_still_gets_a_304() {
     assert!(weak.starts_with("W/\""));
     let again = TestClient::new(&app).with_header("Accept-Encoding", "gzip").with_header("If-None-Match", &weak).get("/static/style.css");
     again.assert_status(304);
-    assert!(again.response().body().is_empty());
+    assert!(again.response().body().unwrap().is_empty());
 }
 
 fn gzip_app() -> App {
@@ -173,6 +173,20 @@ fn the_build_keeps_a_gzip_copy_of_a_file_that_shrinks() {
 }
 
 #[test]
+fn a_response_points_to_the_program_s_bytes() {
+    let served = StaticFiles::new(keratine_static_testdata_gzip::files());
+    let files = served.files().clone();
+    let file = files.find("style.css").unwrap();
+    let app = app(served);
+    let of = |field: (&str, &str)| TestClient::new(&app).with_header(field.0, field.1).get("/static/style.css");
+    // The file, its gzip copy and a range are where the build put them, not copies of them (#159).
+    let place = |response: &TestResponse| response.response().body().unwrap().as_ptr() as usize;
+    assert_eq!(place(&of(("Accept", "*/*"))), file.bytes().as_ptr() as usize);
+    assert_eq!(place(&of(("Accept-Encoding", "gzip"))), file.gzip().unwrap().bytes().as_ptr() as usize);
+    assert_eq!(place(&of(("Range", "bytes=100-199"))), file.bytes()[100..].as_ptr() as usize);
+}
+
+#[test]
 fn a_client_that_takes_gzip_gets_the_build_s_copy() {
     let app = gzip_app();
     let (copy, gzip_tag, _) = copy_of("style.css");
@@ -184,7 +198,7 @@ fn a_client_that_takes_gzip_gets_the_build_s_copy() {
             .assert_header("Content-Type", "text/css; charset=utf-8")
             .assert_header("ETag", &gzip_tag)
             .assert_header("Vary", "Accept-Encoding");
-        assert_eq!(response.response().body(), &copy[..], "{}", accept);
+        assert_eq!(response.response().body().unwrap(), &copy[..], "{}", accept);
     }
 }
 
@@ -201,7 +215,7 @@ fn a_client_that_doesn_t_take_gzip_gets_the_file() {
         let response = client.get("/static/style.css");
         response.assert_status(200).assert_header("ETag", &tag).assert_header("Vary", "Accept-Encoding");
         assert!(response.header("Content-Encoding").is_none(), "{:?}", accept);
-        assert_eq!(response.response().body(), plain, "{:?}", accept);
+        assert_eq!(response.response().body().unwrap(), plain, "{:?}", accept);
     }
 }
 
@@ -233,7 +247,7 @@ fn each_copy_is_revalidated_by_its_own_tag() {
         let expected = if accept == "gzip" { &gzip_tag } else { &tag };
         response.assert_header("ETag", expected);
         if status == 304 {
-            assert!(response.response().body().is_empty());
+            assert!(response.response().body().unwrap().is_empty());
             assert!(response.header("Content-Encoding").is_none());
         }
     }
@@ -246,7 +260,7 @@ fn a_head_gets_the_copy_s_fields() {
     let request = Request::new(Method::Head, "/static/style.css").with_header("Accept-Encoding", "gzip");
     let response = TestClient::new(&app).send(request);
     response.assert_status(200).assert_header("Content-Encoding", "gzip").assert_header("ETag", &gzip_tag);
-    assert_eq!(response.response().body().len(), copy.len());
+    assert_eq!(response.response().body().unwrap().len(), copy.len());
 }
 
 #[test]
@@ -257,7 +271,7 @@ fn keratine_gzip_passes_the_copy_on_as_it_is() {
     let response = TestClient::new(&app).with_header("Accept-Encoding", "gzip").get("/static/style.css");
     // The filter compressed nothing: the body is the build's copy, and its tag is still strong.
     response.assert_status(200).assert_header("Content-Encoding", "gzip").assert_header("ETag", &gzip_tag);
-    assert_eq!(response.response().body(), &copy[..]);
+    assert_eq!(response.response().body().unwrap(), &copy[..]);
     assert_eq!(response.response().headers().get_all("Vary"), vec!["Accept-Encoding"]);
     let plain = TestClient::new(&app).get("/static/style.css");
     plain.assert_status(200).assert_header("ETag", &tag);
@@ -329,7 +343,7 @@ fn a_range_past_the_end_gets_a_416() {
         let response = get_with(&app, "/static/abc.txt", &[("Range", range)]);
         // A 416 says the representation's length (RFC 9110, 14.4).
         response.assert_status(416).assert_header("Content-Range", "bytes */3").assert_header("ETag", ABC_TAG);
-        assert!(response.response().body().is_empty(), "{}", range);
+        assert!(response.response().body().unwrap().is_empty(), "{}", range);
         assert!(response.header("Accept-Ranges").is_none());
     }
 }
@@ -416,7 +430,7 @@ fn if_none_match_is_read_before_range() {
     let app = app(files());
     let response = get_with(&app, "/static/abc.txt", &[("Range", "bytes=1-"), ("If-None-Match", ABC_TAG)]);
     response.assert_status(304);
-    assert!(response.response().body().is_empty());
+    assert!(response.response().body().unwrap().is_empty());
     assert!(response.header("Content-Range").is_none());
 }
 
@@ -442,18 +456,18 @@ fn a_range_is_of_the_gzip_copy_when_the_copy_is_sent() {
         .assert_header("Content-Range", &format!("bytes 0-9/{}", copy.len()))
         .assert_header("ETag", &gzip_tag)
         .assert_header("Vary", "Accept-Encoding");
-    assert_eq!(head.response().body(), &copy[..10]);
-    assert_eq!(&head.response().body()[..2], &[0x1f_u8, 0x8b_u8][..]);
+    assert_eq!(head.response().body().unwrap(), &copy[..10]);
+    assert_eq!(&head.response().body().unwrap()[..2], &[0x1f_u8, 0x8b_u8][..]);
     let tail = get_with(&app, "/static/style.css", &[("Accept-Encoding", "gzip"), ("Range", "bytes=-8"), ("If-Range", &gzip_tag)]);
     tail.assert_status(206).assert_header("Content-Range", &format!("bytes {}-{}/{}", copy.len() - 8, copy.len() - 1, copy.len()));
-    assert_eq!(tail.response().body(), &copy[copy.len() - 8..]);
+    assert_eq!(tail.response().body().unwrap(), &copy[copy.len() - 8..]);
     // ISIZE, the trailer's last four bytes, is the file's length, least significant byte first.
-    assert_eq!(&tail.response().body()[4..], &(plain.len() as u32).to_le_bytes()[..]);
+    assert_eq!(&tail.response().body().unwrap()[4..], &(plain.len() as u32).to_le_bytes()[..]);
 
     // The file's own tag names the other representation, so a client that takes gzip gets the whole copy.
     let other = get_with(&app, "/static/style.css", &[("Accept-Encoding", "gzip"), ("Range", "bytes=0-9"), ("If-Range", &tag)]);
     other.assert_status(200).assert_header("Content-Encoding", "gzip").assert_header("ETag", &gzip_tag);
-    assert_eq!(other.response().body(), &copy[..]);
+    assert_eq!(other.response().body().unwrap(), &copy[..]);
 
     // A range past the copy's end is a 416 with the copy's length, and no Content-Encoding, since it has no body.
     let past = get_with(&app, "/static/style.css", &[("Accept-Encoding", "gzip"), ("Range", &format!("bytes={}-", copy.len()))]);
@@ -467,7 +481,7 @@ fn a_range_is_of_the_gzip_copy_when_the_copy_is_sent() {
         .assert_header("ETag", &tag)
         .assert_header("Vary", "Accept-Encoding");
     assert!(file.header("Content-Encoding").is_none());
-    assert_eq!(file.response().body(), &plain[..10]);
+    assert_eq!(file.response().body().unwrap(), &plain[..10]);
 }
 
 #[test]
@@ -479,7 +493,7 @@ fn keratine_gzip_passes_a_206_on_as_it_is() {
     let response = get_with(&app, "/static/style.css", &[("Accept-Encoding", "gzip"), ("Range", "bytes=0-599")]);
     response.assert_status(206).assert_header("Content-Range", &format!("bytes 0-599/{}", plain.len()));
     assert!(response.header("Content-Encoding").is_none());
-    assert_eq!(response.response().body(), &plain[..600]);
+    assert_eq!(response.response().body().unwrap(), &plain[..600]);
 }
 
 /// The examples of RFC 9110, 14.1.2, over its representation of 10000 bytes.

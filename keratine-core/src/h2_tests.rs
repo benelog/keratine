@@ -1291,6 +1291,73 @@ fn streams_that_wait_for_windows_are_held_to_the_limit_and_the_rest_go_on() {
     server.stop();
 }
 
+/// `/big` answers 1 MiB and `/huge` 32 MiB of bytes that are the program's own, on two workers.
+fn static_app(max_unsent_bytes: usize) -> Server {
+    let huge: &'static [u8] = (0..32u32 << 20).map(|i| (i % 251) as u8).collect::<Vec<u8>>().leak();
+    let mut app = App::new();
+    app.get("/big", move |_: &Request| Ok(Response::bytes("application/octet-stream", &huge[..1 << 20])));
+    app.get("/huge", move |_: &Request| Ok(Response::bytes("application/octet-stream", huge)));
+    app.config(ServerConfig { workers: 2, http2: true, max_unsent_bytes, ..ServerConfig::default() });
+    app.start_at("127.0.0.1:0").unwrap()
+}
+
+#[test]
+fn streams_of_the_program_s_own_bytes_wait_for_windows_and_hold_nothing() {
+    let server = static_app(1 << 20);
+    let shared = server.shared();
+    // Twenty that wait, of 1 MiB each, against room for one and the largest: they take no memory, so none is cut (#159).
+    let mut client = H2Client::connect(server.port(), &[(kera_h2::SETTINGS_INITIAL_WINDOW_SIZE, 1000)]);
+    let ids: Vec<u32> = (0..20).map(|i| 2 * i + 1).collect();
+    for &id in &ids {
+        client.get(id, "/big");
+    }
+    let mut answered = 0;
+    while answered < ids.len() {
+        let (header, _) = client.frame().unwrap();
+        assert!(header.kind != frame::RST_STREAM, "stream {} was reset", header.stream);
+        answered += usize::from(header.kind == frame::DATA);
+    }
+    assert!(ping(&mut client).is_empty());
+    assert_eq!(shared.unsent.held(), 0);
+    // Each goes on to its end once its client gives it a window; the connection's opens as the client reads.
+    let mut out = Vec::new();
+    for &id in &ids {
+        write::window_update(&mut out, id, 2 << 20);
+    }
+    client.send(&out);
+    let (answers, _) = client.answers(&ids);
+    let expected: Vec<u8> = (1000..1u32 << 20).map(|i| (i % 251) as u8).collect();
+    assert!(answers.iter().all(|answer| answer.ended && answer.body == expected));
+    server.stop();
+    assert_eq!(shared.unsent.take_cut(), 0);
+}
+
+#[test]
+fn a_response_of_the_program_s_own_bytes_larger_than_the_limit_goes_alone_once_its_windows_open() {
+    let server = static_app(1 << 20);
+    let shared = server.shared();
+    let mut lone = H2Client::connect(server.port(), &[(kera_h2::SETTINGS_INITIAL_WINDOW_SIZE, 1000)]);
+    lone.get(1, "/huge");
+    let (begun, _) = lone.body(1, 1000);
+    // The connection is parked again while the stream waits and holds nothing.
+    assert!(ping(&mut lone).is_empty());
+    assert_eq!((begun, shared.unsent.held()), (1000, 0));
+    // Then all of it is framed for a socket that is full, which is memory: 32 MiB under a limit of one, alone.
+    let mut out = Vec::new();
+    write::window_update(&mut out, 1, 64 << 20);
+    write::window_update(&mut out, 0, 64 << 20);
+    lone.send(&out);
+    crate::tests::wait_until(|| shared.unsent.held() >= 16 << 20);
+    // The worker that answers another connection looks for room.
+    let mut other = H2Client::connect(server.port(), &[]);
+    other.get(1, "/none");
+    assert_eq!(other.answers(&[1]).0[0].status, "404");
+    let (rest, ended) = lone.body(1, usize::MAX);
+    assert_eq!((begun + rest, ended), (32 << 20, true));
+    server.stop();
+    assert_eq!(shared.unsent.take_cut(), 0);
+}
+
 /// A connection with windows as wide as they go, so that nothing but the socket holds its responses back.
 fn wide_client(port: u16) -> H2Client {
     let mut client = H2Client::connect(port, &[(kera_h2::SETTINGS_INITIAL_WINDOW_SIZE, 0x7fff_ffff)]);

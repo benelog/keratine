@@ -40,7 +40,7 @@ use crate::secure::{Arrived, Link};
 use crate::server::{admit, job_done, make_room, park_h2, queue_jobs, rearm as rearm_in, refusal as refusal_of, take_turn, Shared, Tracked, READS_PER_TURN};
 use crate::unsent::{Pace, Place, Unsent, Wait, Waiter};
 use crate::wire;
-use crate::{Method, Refused, Request, Response, ServerConfig, Status};
+use crate::{Body, Method, Refused, Request, Response, ServerConfig, Status};
 
 /// How long a connection that has sent its GOAWAY keeps reading, and dropping, what the client still sends, so that
 /// closing it doesn't reset the connection before the client has read the GOAWAY.
@@ -450,7 +450,9 @@ fn flush(state: &mut State, now: Instant) {
 /// a stream's, or with `None` that of the bytes on their way to the socket, which nothing but the connection's end lets go.
 /// While a worker writes outside the lock, those bytes are its to see to, and it looks here when they don't all go.
 fn waiting(state: &mut State) -> Option<(usize, Pace, Option<u32>)> {
-    let responses = state.proto.waiting();
+    // One whose body is the program's own bytes holds nothing until they are framed, so a cut would free nothing (#159).
+    let mut responses = state.proto.waiting();
+    responses.retain(|response| response.held > 0);
     let has_unsent = !state.unsent.is_empty() && !state.writer.is_out();
     // The clock is read only for a connection that a client keeps waiting.
     if !has_unsent && responses.is_empty() {
@@ -493,8 +495,9 @@ fn note_waiting(state: &mut State) {
             state.waiter.note(Wait { held, largest, pace, place: Place::Http2 });
         }
         None => {
-            // What a worker has in hand to write may come back to wait, and is the largest then as it was before.
-            if !state.writer.is_out() {
+            // What a worker has in hand to write may come back to wait, and is the largest then as it was before, and what
+            // waits for windows and holds nothing yet takes memory once it is framed for a socket that is full.
+            if !state.writer.is_out() && state.proto.waiting().is_empty() {
                 state.largest = 0;
             }
             state.waiter.clear();
@@ -818,15 +821,16 @@ fn answer(shared: &Shared, job: Job) {
     let mut state = conn.state.lock().unwrap();
     if state.is_closed || state.has_layer_failed {
         // Nothing goes to the client; the request's body has gone from memory, so its room goes back.
-        let _ = state.proto.respond(id, status, &fields, body, now);
+        let _ = state.proto.respond(id, status, &fields, body.into_bytes(), now);
         return;
     }
     // A writer whose bytes all went lets go without a word, so what it wrote is forgotten here.
     if state.unsent.is_empty() && !state.writer.is_out() && state.proto.waiting().is_empty() {
         state.largest = 0;
     }
+    // The program's own bytes too, since the frames that they go in are memory.
     state.largest = state.largest.max(body.len());
-    let _ = state.proto.respond(id, status, &fields, body, now);
+    let _ = state.proto.respond(id, status, &fields, body.into_bytes(), now);
     if shared.stopping.load(Ordering::SeqCst) {
         state.proto.go_away(ErrorCode::NO_ERROR);
     } else if shared.draining.load(Ordering::SeqCst) {
@@ -944,7 +948,7 @@ fn is_ours(lower: &str) -> bool {
 /// A response's status, its fields for HTTP/2, and its body: `date` and `content-length` as the HTTP/1.1 path writes
 /// them, the names in lower case, and no name that isn't a token nor value with a CR, an LF or a NUL, as there. With
 /// them come the names of the fields left out for that, for `App::warn_left_out`.
-fn response_parts(mut response: Response, head_only: bool) -> (u16, Vec<Field>, Vec<u8>, Vec<String>) {
+fn response_parts(mut response: Response, head_only: bool) -> (u16, Vec<Field>, Body, Vec<String>) {
     let status = response.status();
     let body = response.take_body();
     let mut left_out = Vec::new();
@@ -963,10 +967,10 @@ fn response_parts(mut response: Response, head_only: bool) -> (u16, Vec<Field>, 
     }
     fields.push(Field::new("date", &http_date_now()));
     if status.forbids_body() {
-        return (status.code(), fields, Vec::new(), left_out);
+        return (status.code(), fields, Body::default(), left_out);
     }
     fields.push(Field::new("content-length", &body.len().to_string()));
-    (status.code(), fields, if head_only { Vec::new() } else { body }, left_out)
+    (status.code(), fields, if head_only { Body::default() } else { body }, left_out)
 }
 
 /// The poller's look at every HTTP/2 connection: the protocol's timeouts, a lingering connection whose time is up,

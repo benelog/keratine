@@ -23,6 +23,7 @@ Keratine takes that step, settled on the points below.
   So a file is reached by the URL that shows its name, the generated source needs no escaping in its string literals, and no table entry looks like a path that climbs.
 - **The constants are private, and a function hands out the table.**
   `skills/rattle-coding/SKILL.md` records that another crate's static with a pointer can't be read in a proof, so each file is a private `const FILE_n: &[u8]`, and `files()` builds a `Files` over them at each call; it copies no bytes.
+  Since #159 a response copies none either: it points to the file, its gzip copy or the range of either that it sends (`server.md`, "A response's body (#159)").
   `Files` sorts its entries by path and finds one by binary search, and a path that the build didn't write, `..` and all, finds nothing: there is no file system underneath to climb.
 - **A byte string, as til wrote it.**
   Printable ASCII stays as it is and every other byte is `\xNN`, as `third_party/write-out-bytes.py` writes them, so a stylesheet stays readable in the generated source; til measured a crate of 130 KB of literals, the largest file 51 KB, compiling and proving in seconds.

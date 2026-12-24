@@ -152,11 +152,11 @@ impl StaticFiles {
             // It has no body, so it has no `Content-Encoding`, as a 304 has none.
             Response::empty(RANGE_NOT_SATISFIABLE).with_header("Content-Range", &format!("bytes */{}", bytes.len()))
         } else {
-            let whole = || Response::bytes(self.content_type(path), bytes.to_vec());
+            let whole = || Response::bytes(self.content_type(path), bytes);
             let response = match ranged {
                 // `byte_range` keeps `start < end <= bytes.len()`; were it wrong, the whole file would go.
                 Ranged::Part { start, end } => match bytes.get(start..end) {
-                    Some(part) if !part.is_empty() => Response::bytes(self.content_type(path), part.to_vec())
+                    Some(part) if !part.is_empty() => Response::bytes(self.content_type(path), part)
                         .with_status(PARTIAL_CONTENT)
                         .with_header("Content-Range", &format!("bytes {}-{}/{}", start, end - 1, bytes.len())),
                     _ => whole(),

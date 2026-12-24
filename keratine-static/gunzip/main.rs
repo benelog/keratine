@@ -13,7 +13,8 @@ fn run(path: &str) -> Result<Vec<u8>, String> {
     if response.header("Content-Encoding") != Some("gzip") {
         return Err(format!("{} didn't go as gzip", path));
     }
-    Ok(response.body().to_vec())
+    let body = response.body().ok_or_else(|| format!("{} has no body in memory", path))?;
+    Ok(body.to_vec())
 }
 
 fn main() {

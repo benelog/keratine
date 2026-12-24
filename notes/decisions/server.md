@@ -334,3 +334,46 @@ On Cloud Run, on 21 December 2026, [til](https://github.com/benelog/til) at Kera
 The memory is the revision's, a quarter of it as #80 takes; the two shards are startup CPU boost's, which Cloud Run turns on by default and which gives a revision of 1 vCPU 2 while its instance starts and for 10 seconds after, so the quota that the server reads at its start is 2, and its shards stay 2 for the time of one processor after.
 That costs little, since the workers are 8 either way, and a program that wants the shards of 1 deploys with `--no-cpu-boost`, which wasn't tried here.
 On the first generation the reading wasn't reached: til looks up its database by name before it starts the server, which fails there ("Names on Cloud Run's first generation (#49)" in `decisions/client.md`).
+
+## A response's body (#159)
+
+A body was a `Vec<u8>`, in `Response` and in what a filter read.
+`keratine-static` copied a file that lives in the program into one for each request, and HTTP/1.1 copied it again behind the head.
+A body is now a `Body`, made by `From` out of a `Vec<u8>` or a `&'static [u8]`; `Response::bytes` and `with_body` take either, so a call with a `Vec` reads as before.
+Only a call whose argument has no type of its own, such as `.collect()`, has to name `Vec<u8>` now.
+
+**What a filter sees: `body() -> Option<&[u8]>`.**
+`None` is for a body that isn't in memory whole, of which there is none yet.
+A filter has to say what it does with such a body before there is one, so the day that there is, it compiles and does that.
+`keratine-gzip` was the filter to try it on: `wants_gzip` is false for `None`, and the response goes on as it came.
+
+- **`body() -> &[u8]` with an `is_whole()` beside it.**
+  Rejected: a filter that doesn't ask compiles, takes a stream for an empty body, and sends that in its place.
+- **`body() -> &Body`, with the methods on that.**
+  Rejected for now: every filter would take one step more to the same `Option`, and nothing else about a body is of use to one yet.
+
+`body_text()` still gives a `String`.
+It is for looking at, in tests and logs, and never was the body itself, since it replaces what isn't UTF-8; it will be empty for a body that isn't in memory, and its doc sends a filter to `body`.
+
+**How the bytes go.**
+Over HTTP/1.1 the head and the first of the body are copied together up to 64 KiB, the piece that a secure layer is given at a time, so a small response still goes in one write and one record, and the rest of a larger one goes from where it is.
+That holds for a `Vec` too, so a large answer that a handler made is no longer in memory twice while it is copied, and the 64 KiB are let go once they have gone.
+A static file of up to 64 KiB is therefore copied once a request where it was copied twice, and a larger one not at all but for its beginning.
+With 16 KiB in place of 64, a file of 60,000 bytes took a second write and cost the server no less (`notes/load.md`, "Static files with no copy in the response (#159)").
+A vectored write of the head and the body would copy nothing in cleartext, and was left out: it is a second way through `Link::push` for the sake of at most 64 KiB.
+Over HTTP/2 `ServerConnection::respond` takes a `Vec<u8>` or a `&'static [u8]`, as std's `Cow`, since `kera-h2` knows nothing of `keratine-core`; the DATA frames are still written into the connection's output, which is one copy, where there were two.
+What waits for a slow client and is the program's own is not counted as memory; `decisions/limits.md` ("Responses that wait for their clients (#122)") says how.
+
+**How a streamed body would join.**
+What `Body` holds is private, so a third kind breaks no `match`: it needs a constructor of its own, and `body()` is `None` for it.
+How it is produced, by a worker that blocks or by a callback as the socket takes it, is open, and so are these, which it has to settle:
+
+- **Its length.**
+  `response_bytes` and `response_parts` write `Content-Length` from the body; one of unknown length needs chunks over HTTP/1.1, and the end of the connection for an HTTP/1.0 client.
+- **The bytes as they come.**
+  `Outgoing` already sends one run of bytes and then turns to the next, which is where the next piece would be asked for; `kera-h2`'s server takes a whole body, and would need to take one in parts, as its client's `send_data` does.
+- **`Response` is `Clone`.**
+  What makes a stream mostly isn't, so either clones share it, or `Clone` goes; no filter in this repository clones a response.
+- **A filter that changes a stream,** as one that compresses it would, needs a way to take the body out of the response and wrap it, which can be added beside `body()`.
+- **`max_unsent_bytes`** would count what has been produced and not yet sent, as `held` in `Outgoing` does now.
+- **A failure halfway** has no status left to say it with, and has to end short, as a cut response does.

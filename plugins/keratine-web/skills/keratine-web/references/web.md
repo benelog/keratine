@@ -139,7 +139,7 @@ Response::html(page)                                  // text/html; charset=utf-
 Response::json(&todo)                                 // through ToJson
 Response::json_value(&Json::object().with("ok", true))
 Response::raw_json(text)                              // JSON that is already text
-Response::bytes("image/png", bytes)
+Response::bytes("image/png", bytes)                   // a Vec<u8>, or a &'static [u8], which isn't copied
 Response::no_content()                                // 204
 Response::empty(Status::ACCEPTED)
 Response::redirect("/login")                          // 302
@@ -157,8 +157,11 @@ Response::json(&todo)
 
 `attachment` takes any name, such as `"한글 문서.pdf"`: one outside ASCII is written in `filename*` as RFC 6266 says, after a `filename` with `_` in place of each character that ASCII lacks, and quotes, backslashes and control characters are dropped.
 
-Also `with_content_type`, `with_body(Vec<u8>)`, `without_header(name)` and `expire_cookie(name)`, which returns a `Result` ("Cookies and a login" below).
-A filter or a test reads a response with `status()`, `header(name)`, `headers()`, `body()` and `body_text()`.
+Also `with_content_type`, `with_body(bytes)`, which takes what `Response::bytes` does, `without_header(name)` and `expire_cookie(name)`, which returns a `Result` ("Cookies and a login" below).
+Both take a `keratine::Body`, which is made by `From`, so `collect()` and `into()` in their argument need a type: `.collect::<Vec<u8>>()`.
+A filter or a test reads a response with `status()`, `header(name)`, `headers()`, `body() -> Option<&[u8]>` and `body_text() -> String`.
+`body()` is `None` for a body that isn't in memory whole, which no response has yet; a filter that reads bodies passes such a response on as it came.
+`body_text()` is for tests and logs: it replaces what isn't UTF-8, so a filter that changes a body starts from `body()`.
 
 `Status` is a `u16` in a struct with constants: `Status::OK`, `CREATED`, `ACCEPTED`, `NO_CONTENT`, `MOVED_PERMANENTLY`, `FOUND`, `SEE_OTHER`, `NOT_MODIFIED`, `TEMPORARY_REDIRECT`, `PERMANENT_REDIRECT`, `BAD_REQUEST`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `METHOD_NOT_ALLOWED`, `NOT_ACCEPTABLE`, `REQUEST_TIMEOUT`, `CONFLICT`, `GONE`, `LENGTH_REQUIRED`, `PAYLOAD_TOO_LARGE`, `UNSUPPORTED_MEDIA_TYPE`, `UNPROCESSABLE_ENTITY`, `TOO_MANY_REQUESTS`, `REQUEST_HEADER_FIELDS_TOO_LARGE`, `INTERNAL_SERVER_ERROR`, `NOT_IMPLEMENTED`, `BAD_GATEWAY`, `SERVICE_UNAVAILABLE`, `HTTP_VERSION_NOT_SUPPORTED`.
 Another code is `Status(418)`.
@@ -327,7 +330,7 @@ server.join();                            // waits for it; server.stop() ends it
 | `max_connections` | `ulimit -n` less a quarter, at most 1,024 less | Connections open at once over every listener. At the limit the server stops accepting, and new connections wait in the kernel's backlog until one closes, one that was refused or sent away with GOAWAY included, which may stay open for a second or more to drop what its client still sends; the descriptors left over are the program's, for files and database connections. `usize::MAX` for none but the descriptors. It follows the soft limit, which the server can't raise to the hard one, so when the soft one is lower (1,024 under systemd's default) the server logs at startup a warning that names the `ulimit -n` or `LimitNOFILE=` that raises it |
 | `max_buffered_bytes` | A quarter of the memory (the control group's limit, `memory.max` or v1's `memory.limit_in_bytes`, or the machine's), 1 GiB if unknown; at least `max_body_bytes` | Request bodies held at once over every connection, HTTP/1.1 and HTTP/2: each counts from its head, at its `Content-Length` or as it comes, until its response is written. One that doesn't fit gets 503 with `Retry-After: 1`, before it is sent if the client waits for `100 Continue`. Raise it with `max_body_bytes` for large uploads from many clients |
 | `max_queued_requests` | 4,096 | HTTP/2 requests that have come whole and wait for a worker, over every connection; 503 with `Retry-After: 1` past it. An HTTP/1.1 request waits in its socket, unread, which costs nothing, so `workers` bounds HTTP/1.1 alone |
-| `max_unsent_bytes` | A quarter of the memory, as `max_buffered_bytes`; 1 GiB if unknown | Responses held at once for clients that read slowly, over every connection, HTTP/1.1 and HTTP/2, besides the largest of them, so that a single one of any size always goes. Past it, the one that would wait longest at the rate its client has taken it is cut: its connection over HTTP/1.1, its stream over HTTP/2, with `CANCEL`. A response that goes as it is written doesn't count. Raise it for large downloads to many slow clients; `usize::MAX` for no limit |
+| `max_unsent_bytes` | A quarter of the memory, as `max_buffered_bytes`; 1 GiB if unknown | Responses held at once for clients that read slowly, over every connection, HTTP/1.1 and HTTP/2, besides the largest of them, so that a single one of any size always goes. Past it, the one that would wait longest at the rate its client has taken it is cut: its connection over HTTP/1.1, its stream over HTTP/2, with `CANCEL`. A response that goes as it is written doesn't count. A `&'static [u8]` body, as a static file's, counts only for what is copied of it to be sent: up to 64 KiB, and over HTTP/2 the frames that wait for the socket. Raise it for large downloads to many slow clients; `usize::MAX` for no limit |
 
 - A timeout of `Duration::MAX` is no timeout: what it bounds may then take for ever, and hold its connection as long.
 - Port 0 picks a free port, which `server.port()` tells; a test that needs a real socket uses it.

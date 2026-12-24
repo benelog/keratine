@@ -18,6 +18,7 @@
 //!
 //! There is no clock here: `receive`, `respond` and `expire` take the time, and `expire` enforces the timeouts.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -145,7 +146,8 @@ pub trait Room: Send + Sync {
 #[derive(Clone, Copy, Debug)]
 pub struct WaitingResponse {
     pub stream: u32,
-    /// The bytes of the whole body, which stays in memory until the last of it has gone to the output.
+    /// The bytes of the whole body, which stays in memory until the last of it has gone to the output; 0 for one that is
+    /// `'static`, which takes none.
     pub held: usize,
     /// The bytes that have yet to go.
     pub left: usize,
@@ -190,7 +192,7 @@ struct Stream {
     reset: bool,
     by_server: bool,
     /// The response's body that has yet to go out, from `sent`.
-    out: Vec<u8>,
+    out: Cow<'static, [u8]>,
     sent: usize,
     /// When the response began to wait for the client's windows, and how much of it had gone by then.
     waits_since: Instant,
@@ -516,10 +518,18 @@ impl ServerConnection {
 
     /// Answers a stream that `take_events` gave out: HEADERS with `:status` and `fields`, which are lower case and
     /// allowed in HTTP/2, then `body` as DATA as the client's windows allow; an empty body ends the stream with the
-    /// HEADERS. A stream that the client reset meanwhile is forgotten, and gives no error. On a connection that failed
-    /// or was abandoned nothing is sent, but the call still says that the request's body is no longer in memory, and
-    /// gives its `Room` back.
-    pub fn respond(&mut self, id: u32, status: u16, fields: &[Field], body: Vec<u8>, now: Instant) -> Result<(), H2Error> {
+    /// HEADERS. The body is a `Vec<u8>` or a `&'static [u8]`, which is read where it is as its frames are written. A
+    /// stream that the client reset meanwhile is forgotten, and gives no error. On a connection that failed or was
+    /// abandoned nothing is sent, but the call still says that the request's body is no longer in memory, and gives its
+    /// `Room` back.
+    pub fn respond<B: Into<Cow<'static, [u8]>>>(
+        &mut self,
+        id: u32,
+        status: u16,
+        fields: &[Field],
+        body: B,
+        now: Instant,
+    ) -> Result<(), H2Error> {
         if let Some(failure) = &self.failure {
             let failure = failure.clone();
             self.let_go(id);
@@ -535,6 +545,7 @@ impl ServerConnection {
             self.settle_room();
             return Ok(());
         }
+        let body: Cow<'static, [u8]> = body.into();
         let ends = body.is_empty();
         self.send_head(id, status, fields, ends);
         if ends {
@@ -568,7 +579,10 @@ impl ServerConnection {
         for stream in self.streams.iter().filter(|stream| stream.is_sending()) {
             waiting.push(WaitingResponse {
                 stream: stream.id,
-                held: stream.out.len(),
+                held: match &stream.out {
+                    Cow::Borrowed(_) => 0,
+                    Cow::Owned(bytes) => bytes.len(),
+                },
                 left: stream.out.len() - stream.sent,
                 moved: stream.sent.saturating_sub(stream.waits_from),
                 since: stream.waits_since,
@@ -722,7 +736,7 @@ impl ServerConnection {
             stream.by_server = true;
         }
         stream.state = StreamState::Ended;
-        stream.out = Vec::new();
+        stream.out = Cow::default();
         stream.sent = 0;
         // A body in the caller's hands keeps its room until it is answered.
         if !stream.in_hand {
@@ -909,7 +923,7 @@ impl ServerConnection {
         let unanswered = stream.in_hand || stream.is_sending() || !rules::remote_ended(stream.state) || stream.refusing;
         stream.reset = true;
         stream.state = StreamState::Ended;
-        stream.out = Vec::new();
+        stream.out = Cow::default();
         stream.sent = 0;
         // A body in the caller's hands keeps its room until it is answered.
         if !stream.in_hand {
@@ -1070,7 +1084,7 @@ impl ServerConnection {
             refusing: false,
             reset: false,
             by_server: false,
-            out: Vec::new(),
+            out: Cow::default(),
             waits_since: now,
             waits_from: 0,
             sent: 0,
@@ -1365,7 +1379,7 @@ impl ServerConnection {
         // A client that takes a response isn't flooding; DATA that is empty or waits doesn't come here.
         self.idle_frames = 0;
         if ends {
-            stream.out = Vec::new();
+            stream.out = Cow::default();
             stream.sent = 0;
             self.response_ended(at);
             return false;

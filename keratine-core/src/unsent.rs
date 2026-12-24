@@ -24,7 +24,8 @@ const HEAD_START_MILLIS: u128 = 5000;
 /// How fast a client takes a response, to tell which response would wait longest.
 #[derive(Clone, Copy)]
 pub(crate) struct Pace {
-    /// The bytes still to go.
+    /// The bytes still to go, or those that are held for them if that is fewer, as of a body that is the program's own
+    /// bytes: a long download that holds little isn't cut before a shorter one that holds much (#159).
     pub(crate) left: usize,
     /// The bytes that have gone since it began to wait.
     pub(crate) moved: usize,
@@ -48,7 +49,7 @@ pub(crate) enum Place {
     Http2,
 }
 
-/// What one connection's responses hold while they wait.
+/// What one connection's responses hold while they wait. One that holds nothing isn't noted.
 pub(crate) struct Wait {
     pub(crate) held: usize,
     /// The largest of its responses, which is `held` over HTTP/1.1.

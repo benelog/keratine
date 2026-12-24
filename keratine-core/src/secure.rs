@@ -11,6 +11,8 @@ use std::mem;
 use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
 
+use crate::Body;
+
 /// A secure layer for a listener's connections, such as `keratine_tls::Tls`.
 pub trait Secure: Send + Sync {
     /// Called once as the server starts, before its ports are open, with the application protocols that it speaks,
@@ -62,26 +64,39 @@ pub(crate) struct Link {
 /// A response on its way to the client, which may take it over many turns of the workers (#101).
 pub(crate) struct Outgoing {
     /// The application's bytes, and how many of them have gone: to the socket, or into `sealed` under a secure layer.
-    data: Vec<u8>,
+    data: Body,
     at: usize,
+    /// The body whose beginning ended `data`, and how much of it was there. It becomes `data` once those bytes have gone,
+    /// and their memory with them.
+    rest: Option<(Body, usize)>,
     /// The piece that the secure layer has protected last, and how much of it the socket has taken.
     sealed: Vec<u8>,
     sealed_at: usize,
 }
 
 impl Outgoing {
-    pub(crate) fn new(data: Vec<u8>) -> Outgoing {
-        Outgoing { data, at: 0, sealed: Vec::new(), sealed_at: 0 }
+    /// A response's head and its body. The beginning of the body is copied behind the head, up to `PIECE` with it, so that
+    /// a small response goes in one write, and one record under a secure layer; the rest of a larger one goes from where it
+    /// is (#159).
+    pub(crate) fn new(mut head: Vec<u8>, body: Body) -> Outgoing {
+        let bytes = body.as_slice();
+        let joined = PIECE.saturating_sub(head.len()).min(bytes.len());
+        head.extend_from_slice(bytes.get(..joined).unwrap_or_default());
+        let rest = if joined < bytes.len() { Some((body, joined)) } else { None };
+        Outgoing { data: Body::from(head), at: 0, rest, sealed: Vec::new(), sealed_at: 0 }
     }
 
-    /// The bytes of memory that it takes until it has gone whole.
+    /// The bytes of memory that it takes now, which are none of a body that is the program's own.
     pub(crate) fn held(&self) -> usize {
-        self.data.len().saturating_add(self.sealed.len())
+        let rest = self.rest.as_ref().map_or(0, |(body, _)| body.held());
+        self.data.held().saturating_add(rest).saturating_add(self.sealed.len())
     }
 
     /// The bytes that have yet to go.
     pub(crate) fn left(&self) -> usize {
-        (self.data.len() - self.at.min(self.data.len())).saturating_add(self.sealed.len() - self.sealed_at.min(self.sealed.len()))
+        let rest = self.rest.as_ref().map_or(0, |(body, from)| body.len().saturating_sub(*from));
+        let sealed = self.sealed.len().saturating_sub(self.sealed_at);
+        self.data.len().saturating_sub(self.at).saturating_add(rest).saturating_add(sealed)
     }
 }
 
@@ -232,6 +247,12 @@ impl Link {
     pub(crate) fn push(&mut self, out: &mut Outgoing, limit: usize) -> io::Result<Pushed> {
         let mut moved = 0;
         loop {
+            if out.at >= out.data.len() {
+                if let Some((body, from)) = out.rest.take() {
+                    out.data = body;
+                    out.at = from;
+                }
+            }
             let is_sealed = out.sealed_at < out.sealed.len();
             if !is_sealed && out.at >= out.data.len() {
                 return Ok(Pushed { is_done: true, moved });
@@ -242,7 +263,7 @@ impl Link {
             if !is_sealed {
                 if let Some(secure) = self.secure.as_mut() {
                     let end = out.at.saturating_add(PIECE).min(out.data.len());
-                    if let Some(piece) = out.data.get(out.at..end) {
+                    if let Some(piece) = out.data.as_slice().get(out.at..end) {
                         secure.write(piece)?;
                     }
                     out.at = end;
@@ -254,7 +275,7 @@ impl Link {
             let rest = if is_sealed {
                 out.sealed.get(out.sealed_at..)
             } else {
-                out.data.get(out.at..out.at.saturating_add(limit).min(out.data.len()))
+                out.data.as_slice().get(out.at..out.at.saturating_add(limit).min(out.data.len()))
             };
             let Some(taken) = write_once(&self.stream, rest.unwrap_or_default())? else {
                 return Ok(Pushed { is_done: false, moved });

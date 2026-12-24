@@ -1,9 +1,9 @@
 use kera_json::{Json, ToJson};
 
 use crate::head::is_token;
-use crate::{Headers, HttpError, Status};
+use crate::{Body, Headers, HttpError, Status};
 
-/// An HTTP response: a status, header fields and a body held in memory.
+/// An HTTP response: a status, header fields and a body.
 ///
 /// The constructors set the content type, and the `with_` methods return the changed response, so a handler writes
 /// `Response::json(&todo).with_status(Status::CREATED)`.
@@ -11,13 +11,13 @@ use crate::{Headers, HttpError, Status};
 pub struct Response {
     status: Status,
     headers: Headers,
-    body: Vec<u8>,
+    body: Body,
 }
 
 impl Response {
     /// An empty response with `status`.
     pub fn empty(status: Status) -> Response {
-        Response { status, headers: Headers::new(), body: Vec::new() }
+        Response { status, headers: Headers::new(), body: Body::default() }
     }
 
     pub fn no_content() -> Response {
@@ -46,10 +46,11 @@ impl Response {
         Response::bytes("application/json", text.into().into_bytes())
     }
 
-    pub fn bytes(content_type: &str, body: Vec<u8>) -> Response {
+    /// `body` is a `Vec<u8>`, or a `&'static [u8]`, which isn't copied.
+    pub fn bytes<B: Into<Body>>(content_type: &str, body: B) -> Response {
         let mut headers = Headers::new();
         headers.set("Content-Type", content_type);
-        Response { status: Status::OK, headers, body }
+        Response { status: Status::OK, headers, body: body.into() }
     }
 
     /// A 302 to `location`.
@@ -88,8 +89,8 @@ impl Response {
         self.with_header("Content-Type", content_type)
     }
 
-    pub fn with_body(mut self, body: Vec<u8>) -> Response {
-        self.body = body;
+    pub fn with_body<B: Into<Body>>(mut self, body: B) -> Response {
+        self.body = body.into();
         self
     }
 
@@ -132,16 +133,20 @@ impl Response {
         &self.headers
     }
 
-    pub fn body(&self) -> &[u8] {
-        &self.body
+    /// The body's bytes, or `None` for one that isn't in memory whole, which a filter passes on as it came.
+    ///
+    /// Every body is in memory now; `None` is for one made as it is sent, which Keratine doesn't have yet.
+    pub fn body(&self) -> Option<&[u8]> {
+        self.body.whole()
     }
 
-    /// The body as text, with any bytes that aren't UTF-8 replaced.
+    /// The body as text to look at, in a test or a log, with any bytes that aren't UTF-8 replaced, and empty where `body`
+    /// is `None`. A filter that changes a body starts from `body`.
     pub fn body_text(&self) -> String {
-        String::from_utf8_lossy(&self.body).to_string()
+        String::from_utf8_lossy(self.body().unwrap_or_default()).to_string()
     }
 
-    pub(crate) fn take_body(&mut self) -> Vec<u8> {
+    pub(crate) fn take_body(&mut self) -> Body {
         std::mem::take(&mut self.body)
     }
 }

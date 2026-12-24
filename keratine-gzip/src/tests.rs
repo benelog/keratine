@@ -81,12 +81,12 @@ fn a_large_text_response_is_compressed() {
     let plain = client.get("/style.css");
     plain.assert_header("Vary", "Accept-Encoding");
     assert!(plain.header("Content-Encoding").is_none());
-    assert_eq!(plain.response().body(), &style()[..]);
+    assert_eq!(plain.response().body().unwrap(), &style()[..]);
 
     let packed = client.send(gzip_request(Method::Get, "/style.css"));
     packed.assert_status(200).assert_header("Content-Encoding", "gzip").assert_header("Content-Type", "text/css; charset=utf-8");
-    let body = packed.response().body();
-    assert!(body.len() < plain.response().body().len() / 2, "{} bytes", body.len());
+    let body = packed.response().body().unwrap();
+    assert!(body.len() < plain.response().body().unwrap().len() / 2, "{} bytes", body.len());
     assert_eq!(&body[..3], &[0x1f, 0x8b, 8]);
     // kera-gzip gives the same bytes for the same input, and its own tests unpack what it writes, against zlib's
     // streams too, so a body equal to its gzip of the original unpacks to the original.
@@ -107,7 +107,7 @@ fn small_and_packed_responses_are_left_alone() {
     assert!(client.send(gzip_request(Method::Get, "/icon.png")).header("Content-Encoding").is_none());
     let refused = client.send(Request::new(Method::Get, "/style.css").with_header("Accept-Encoding", "br, gzip;q=0"));
     assert!(refused.header("Content-Encoding").is_none());
-    assert_eq!(refused.response().body(), &style()[..]);
+    assert_eq!(refused.response().body().unwrap(), &style()[..]);
 }
 
 #[test]
@@ -116,7 +116,7 @@ fn an_encoded_response_is_not_encoded_again() {
     let mut client = TestClient::new(&app);
     let packed = client.send(gzip_request(Method::Get, "/packed"));
     packed.assert_header("Content-Encoding", "gzip").assert_header("Vary", "Accept-Encoding");
-    assert_eq!(packed.response().body(), &kera_gzip::gzip(&style())[..]);
+    assert_eq!(packed.response().body().unwrap(), &kera_gzip::gzip(&style())[..]);
 }
 
 #[test]
@@ -126,7 +126,7 @@ fn the_status_is_kept() {
     // An error page goes through the filter too, and keeps its status.
     let missing = client.send(gzip_request(Method::Get, "/nowhere"));
     missing.assert_status(404).assert_header("Content-Encoding", "gzip");
-    assert_eq!(missing.response().body(), &kera_gzip::gzip(page().as_bytes())[..]);
+    assert_eq!(missing.response().body().unwrap(), &kera_gzip::gzip(page().as_bytes())[..]);
     client.send(gzip_request(Method::Get, "/teapot")).assert_status(418).assert_header("Content-Encoding", "gzip");
 }
 
@@ -168,7 +168,7 @@ fn a_head_gets_the_header_fields_of_its_get() {
     let get = client.send(gzip_request(Method::Get, "/style.css"));
     let head = client.send(gzip_request(Method::Head, "/style.css"));
     head.assert_status(200).assert_header("Content-Encoding", "gzip").assert_header("Vary", "Accept-Encoding");
-    assert_eq!(head.response().body(), get.response().body());
+    assert_eq!(head.response().body().unwrap(), get.response().body().unwrap());
 }
 
 #[test]
@@ -178,7 +178,7 @@ fn a_partial_response_is_left_alone() {
     let part = client.send(gzip_request(Method::Get, "/part"));
     part.assert_status(206).assert_header("Content-Range", "bytes 0-999/2400");
     assert!(part.header("Content-Encoding").is_none());
-    assert_eq!(part.response().body().len(), 1000);
+    assert_eq!(part.response().body().unwrap().len(), 1000);
 }
 
 #[test]
@@ -197,7 +197,7 @@ fn a_body_that_does_not_shrink_is_sent_as_it_is() {
     let mut client = TestClient::new(&app);
     let noise = client.send(gzip_request(Method::Get, "/noise"));
     assert!(noise.header("Content-Encoding").is_none());
-    assert_eq!(noise.response().body().len(), 2000);
+    assert_eq!(noise.response().body().unwrap().len(), 2000);
     noise.assert_header("Vary", "Accept-Encoding");
 }
 
