@@ -12,11 +12,11 @@ blocks=64
 limit=$((blocks * 1024))
 log="$tmp/logs/todo.log"
 
-# A log that an earlier run left 300 bytes short of the limit, in lines as long as a request's.
+# A log that an earlier run left 300 bytes short of the limit, in lines as long as a request's. They are written in one
+# go, since a process for each line took up to 25 s of a busy machine (#191).
 mkdir -p "$tmp/logs"
 line="2026-12-21 00:00:00,000 INFO  [keratine-worker-0] keratine.request - GET /health 200 0 ms, from an earlier run"
-: >"$log"
-while [ $(($(stat -c %s "$log") + ${#line} + 1)) -le $((limit - 300)) ]; do echo "$line" >>"$log"; done
+yes "$line" | head -n $(((limit - 300) / (${#line} + 1))) >"$log"
 before=$(stat -c %s "$log")
 
 (ulimit -f "$blocks" && exec "$todo" --port 0 --workers 2 --db "$tmp/todo.db" --log "$log") >"$tmp/stdout" 2>"$tmp/stderr" &

@@ -26,7 +26,7 @@ fail() {
 # entries (state 0A), or nothing yet.
 port_of() {
     local inodes hex
-    inodes=" $(for fd in /proc/"$1"/fd/*; do readlink "$fd"; done 2>/dev/null | sed -n 's/^socket:\[\([0-9]*\)\]$/\1/p' | tr '\n' ' ')"
+    inodes=" $(readlink /proc/"$1"/fd/* 2>/dev/null | sed -n 's/^socket:\[\([0-9]*\)\]$/\1/p' | tr '\n' ' ')"
     hex=$(awk -v inodes="$inodes" '$4 == "0A" && index(inodes, " " $10 " ") { split($2, local, ":"); print local[2]; exit }' /proc/net/tcp)
     if [ -n "$hex" ]; then printf '%d\n' "0x$hex"; fi
 }
