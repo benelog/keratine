@@ -202,9 +202,9 @@ HttpError::new(Status::TOO_MANY_REQUESTS, "slow down").with_header("Retry-After"
 HttpError::conflict("that name is taken").with_code("name_taken")
 ```
 
-- **Any `std::error::Error` converts with `?`,** as a 500. That covers `DbError`, `JsonError` and `std::io::Error`.
+- **Any `std::error::Error` converts with `?`,** as a 500. That covers `DbError`, `JsonError`, `keratine_client::ClientError` and `std::io::Error`.
   `HttpError` itself is not a `std::error::Error`, which is what lets that conversion exist.
-- **What is not such an error needs `map_err`:** a `String`, a `&str`, `keratine_client::ClientError`.
+- **What is not such an error needs `map_err`:** a `String` or a `&str`.
   `.map_err(HttpError::internal)?` makes a 500 of anything that prints.
 - **An error whose type has a parameter needs it too,** such as `SendError<Job>` or a `Box<io::Error>`, and so does one that borrows.
   The conversion keeps the type's name, and Rattle can't prove that for a type with parameters: the build says `no proof can be generated yet for `Any``.

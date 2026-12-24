@@ -358,6 +358,26 @@ fn connecting_to_a_closed_port_fails() {
     assert!(matches!(quick().get(&url(port, "/")), Err(ClientError::Connect(_))));
 }
 
+#[test]
+fn a_question_mark_makes_a_client_error_a_500_that_names_it() {
+    fn handler() -> Result<Vec<u8>, keratine::HttpError> {
+        Ok(Client::new().get("https://127.0.0.1/")?.into_body())
+    }
+    let error = handler().unwrap_err();
+    assert_eq!(error.status(), keratine::Status::INTERNAL_SERVER_ERROR);
+    assert_eq!(error.message(), ClientError::NoTrustAnchors.to_string());
+    assert_eq!(error.cause_type(), Some("keratine_client::error::ClientError"));
+}
+
+#[test]
+fn a_question_mark_puts_a_client_error_in_a_box() {
+    fn fetch() -> Result<(), Box<dyn std::error::Error>> {
+        Client::new().get("ftp://127.0.0.1/")?;
+        Ok(())
+    }
+    assert!(fetch().unwrap_err().to_string().starts_with("bad URL: "));
+}
+
 // ---- Requests
 
 #[test]

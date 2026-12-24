@@ -122,7 +122,8 @@ let eur = rates.f64_field("EUR").map_err(|e| e.to_string())?;
 ## In a handler
 
 One `Client` serves every thread, so the application builds one in `main` and shares it in an `Arc`.
-`ClientError` is not a `std::error::Error`, so `?` does not turn it into an `HttpError`: say what the failure means to this service's own client, which is usually a 502.
+`?` alone turns a `ClientError` into an `HttpError` that is a 500, as it does any `std::error::Error`.
+Where an upstream failed, say so to this service's own client instead, which is usually a 502:
 
 ```rust
 use std::sync::Arc;
@@ -198,7 +199,7 @@ Over HTTP/2, the request's `Host` becomes `:authority`, names go in lower case, 
 
 ## Errors
 
-`ClientError` is an enum, and it prints a message with `{}`.
+`ClientError` is an enum and a `std::error::Error`, and it prints a message with `{}`.
 
 | Variant | Meaning |
 |---|---|

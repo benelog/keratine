@@ -83,3 +83,5 @@ impl fmt::Display for ClientError {
         }
     }
 }
+
+impl std::error::Error for ClientError {}

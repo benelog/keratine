@@ -60,6 +60,19 @@ Thirteen heads are refused, among them `Content-Length` with `Transfer-Encoding`
 `bazel run //keratine-client:live_check` fetched `http://example.com/` (200, a chunked body of 577 bytes) and `https://www.google.com/` (200, a chunked body of 91,064 bytes) on 20 December 2026, and `http://www.google.com/robots.txt`, `https://www.google.com/robots.txt`, `http://neverssl.com/` and `https://www.google.com/favicon.ico`, each framed by `Content-Length`.
 Once `kera-ecc` had P-384, it fetched `https://github.com/` and `https://example.com/` too, both chunked.
 
+### `ClientError` as a `std::error::Error` (#170)
+
+`ClientError` implements `std::error::Error`, as `DbError`, `JsonError` and `TlsError` do, so `?` takes it into a `Box<dyn Error>` and, in a handler, into an `HttpError`, whose `cause_type` is `keratine_client::error::ClientError`.
+It lacked the impl until #170 for no reason that these notes gave, and the plugin's guide told each caller to write `map_err` for it.
+In a handler that makes it a 500, since the blanket `From` of `HttpError` knows no error by its type; the guide goes on advising a 502 where an upstream failed, which only the handler can tell from its own mistake, such as a URL that it built wrong.
+The impl leaves `source` out, as `DbError`'s does: `Tls` and `Http2` print the error that they hold as their own message, so a report that walks the sources would print it twice.
+
+`example-todo` passes its errors on the same way, as `Box<dyn Error>`, and `main` alone reports them.
+Its two exit statuses are two functions: an error from `prepare`, which takes the signals and reads the settings, exits 2, and one from `serve`, which starts the server, exits 1.
+The line between them is also where the logger comes to be, so the first kind goes to standard error alone and the second to the log, which is flushed before the exit.
+An error type of the program's own, with a variant for each status, was rejected: both functions meet a `String`, so `?` would need a `From` that chose one variant for it, and every step would name its own.
+Each step still puts what it was doing before the error, as `cannot open the database: `, with a `map_err` to a `String`, since `?` adds no context.
+
 ### Trailers (#43)
 
 `Response::trailers()` gives the fields that come after the body, as pairs of strings like `headers()`, and `trailer(name)` the first of a name; gRPC sends its status there (`grpc-status`, `grpc-message`).

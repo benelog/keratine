@@ -36,12 +36,13 @@ mod routes;
 mod templates;
 mod todo;
 
+use std::error::Error;
 use std::time::Duration;
 
 use kera_log::{error, info, Async, Console, Logger, Pattern, RollingFile};
 use kera_otlp::Endpoint;
 use keratine::{Listen, ServerConfig, Shutdown};
-use keratine_db::{scheme_of, Database, DbError, Drivers, PoolConfig};
+use keratine_db::{scheme_of, DbError, Drivers, PoolConfig};
 use keratine_libsql::LibsqlDriver;
 use keratine_mysql::MySqlDriver;
 use keratine_otel::{Otel, OtelConfig};
@@ -112,17 +113,21 @@ fn read_settings() -> Result<Settings, String> {
     Ok(settings)
 }
 
-/// The pool over the database that the URL names; a bare path is an SQLite file.
+/// The todos in the database that the URL names; a bare path is an SQLite file.
 ///
-/// It has a connection for each worker, so that no handler waits for one, whatever `--workers` says (#66).
-fn open_database(settings: &Settings) -> Result<Database, DbError> {
+/// The pool has a connection for each worker, so that no handler waits for one, whatever `--workers` says (#66).
+fn open_repository(settings: &Settings, otel: Option<&Otel>) -> Result<TodoRepository, DbError> {
     let drivers = Drivers::new().with(SqliteDriver).with(MySqlDriver).with(PostgresDriver).with(LibsqlDriver);
     let url = match scheme_of(&settings.db_url) {
         Some(_) => settings.db_url.clone(),
         None => format!("sqlite:{}", settings.db_url),
     };
     let workers = settings.workers.unwrap_or(ServerConfig::default().workers);
-    drivers.open(&url, PoolConfig { max_connections: workers, ..PoolConfig::default() })
+    let mut db = drivers.open(&url, PoolConfig { max_connections: workers, ..PoolConfig::default() })?;
+    if let Some(otel) = otel {
+        db = db.observed(otel.clone());
+    }
+    TodoRepository::create(db)
 }
 
 /// Where to listen: HTTP on `--port`, and HTTPS on `--https-port` with `--cert` and `--key`, whose mistakes are
@@ -168,87 +173,59 @@ fn build_logger(settings: &Settings, otel: Option<&Otel>) -> Result<Logger, Stri
     Ok(builder.build())
 }
 
-/// Ends the program after the logger has written what it holds, such as the error that ends it, since
-/// `std::process::exit` runs no destructor.
-fn exit_logged(root: &Logger, code: i32) -> ! {
-    root.flush(Duration::from_millis(FLUSH_MILLIS));
-    std::process::exit(code)
+/// What has to hold before the server can start: the signals, the settings, tracing and the logger. An error here has no
+/// logger to go to.
+fn prepare() -> Result<(Shutdown, Settings, Option<Otel>, Logger), Box<dyn Error>> {
+    // First, before anything starts a thread: from here on SIGTERM and SIGINT wait for `stop_on`, in `serve`.
+    let shutdown = Shutdown::subscribe().map_err(|error| format!("cannot take signals: {}", error))?;
+    let settings = read_settings()?;
+    // Tracing starts before the logger, which sends to it.
+    let otel = start_tracing(&settings).map_err(|error| format!("cannot trace: {}", error))?;
+    let root = build_logger(&settings, otel.as_ref()).map_err(|error| format!("cannot log: {}", error))?;
+    Ok((shutdown, settings, otel, root))
 }
 
-// Its own messages go to standard error with `writeln!`, whose failure is ignored, never with `eprintln!`, which panics
-// when standard error can't be written, as on a full disk, and a panic ends the process with SIGILL (#74).
-fn main() {
-    // First, before anything starts a thread: from here on SIGTERM and SIGINT wait for `stop_on`, below.
-    let shutdown = match Shutdown::subscribe() {
-        Ok(shutdown) => shutdown,
-        Err(error) => {
-            let _ = writeln!(std::io::stderr(), "cannot take signals: {}", error);
-            std::process::exit(2);
-        }
-    };
-    let settings = match read_settings() {
-        Ok(settings) => settings,
-        Err(message) => {
-            let _ = writeln!(std::io::stderr(), "{}", message);
-            std::process::exit(2);
-        }
-    };
-    // Tracing starts first, since the logger sends to it; there is no logger yet to say that it can't.
-    let otel = match start_tracing(&settings) {
-        Ok(otel) => otel,
-        Err(message) => {
-            let _ = writeln!(std::io::stderr(), "cannot trace: {}", message);
-            std::process::exit(2);
-        }
-    };
-    let root = match build_logger(&settings, otel.as_ref()) {
-        Ok(root) => root,
-        Err(message) => {
-            let _ = writeln!(std::io::stderr(), "cannot log: {}", message);
-            std::process::exit(2);
-        }
-    };
-    let log = root.named("todo");
-    let opened = open_database(&settings).map(|db| match &otel {
-        Some(otel) => db.observed(otel.clone()),
-        None => db,
-    });
-    let repository = match opened.and_then(TodoRepository::create) {
-        Ok(repository) => repository,
-        Err(error) => {
-            error!(log, "cannot open the database: {}", error);
-            exit_logged(&root, 1);
-        }
-    };
+/// Serves until SIGTERM or SIGINT, then for `--drain` more, then stops within `stop_timeout`.
+fn serve(shutdown: Shutdown, settings: &Settings, otel: Option<&Otel>, root: &Logger) -> Result<(), Box<dyn Error>> {
+    let repository = open_repository(settings, otel).map_err(|error| format!("cannot open the database: {}", error))?;
     let mut app = routes::build(repository);
     // Nothing in front of it compresses when it runs alone, as on a developer's machine or on Cloud Run.
     app.after(keratine_gzip::filter);
     app.logger(root.clone());
     app.log_requests();
-    if let Some(otel) = &otel {
+    if let Some(otel) = otel {
         app.observe(otel.clone());
     }
     // HTTP/2 beside HTTP/1.1: by ALPN over TLS, for a browser, and with prior knowledge in cleartext, for a proxy in
     // front or `curl --http2-prior-knowledge`.
     let defaults = ServerConfig { http2: true, ..ServerConfig::default() };
     app.config(ServerConfig { workers: settings.workers.unwrap_or(defaults.workers), drain_after_signal: settings.drain, ..defaults });
-    let listens = match listens(&settings) {
-        Ok(listens) => listens,
-        Err(message) => {
-            error!(log, "cannot serve HTTPS: {}", message);
-            exit_logged(&root, 1);
-        }
-    };
-    let server = match app.serve(listens) {
-        Ok(server) => server,
-        Err(error) => {
-            error!(log, "cannot start: {}", error);
-            exit_logged(&root, 1);
-        }
-    };
-    // Serves until SIGTERM or SIGINT, then for `--drain` more, then stops within `stop_timeout`.
+    let listens = listens(settings).map_err(|error| format!("cannot serve HTTPS: {}", error))?;
+    let server = app.serve(listens).map_err(|error| format!("cannot start: {}", error))?;
     let stopped = server.stop_on(shutdown);
-    info!(log, "Todo stopped in {} ms", stopped.took.as_millis());
+    info!(root.named("todo"), "Todo stopped in {} ms", stopped.took.as_millis());
+    Ok(())
+}
+
+/// Reports what `prepare` and `serve` pass on: 2 is the exit status for settings that it can't run with, on standard
+/// error alone, and 1 for a start that failed, in the log.
+///
+/// Its own messages go to standard error with `writeln!`, whose failure is ignored, never with `eprintln!`, which panics
+/// when standard error can't be written, as on a full disk, and a panic ends the process with SIGILL (#74).
+fn main() {
+    let (shutdown, settings, otel, root) = match prepare() {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "{}", error);
+            std::process::exit(2);
+        }
+    };
+    if let Err(error) = serve(shutdown, &settings, otel.as_ref(), &root) {
+        error!(root.named("todo"), "{}", error);
+        // Before the exit, which runs no destructor, the logger writes what it holds, this error too.
+        root.flush(Duration::from_millis(FLUSH_MILLIS));
+        std::process::exit(1);
+    }
     // Then what waits to be sent. The traces and metrics are no logger's, so `Otel::flush` sends them, with the log
     // records queued so far.
     if let Some(otel) = &otel {

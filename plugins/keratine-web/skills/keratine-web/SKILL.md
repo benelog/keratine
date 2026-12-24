@@ -235,7 +235,7 @@ The keratine-foundation skill has the rest of `kera_json`.
 ## Contracts that hold everywhere
 
 - Write the parameter's type on a handler or filter closure, `|req: &Request|`, as every example does.
-- `HttpError` converts from any `std::error::Error` with `?`, as a 500. `DbError`, `JsonError` and `std::io::Error` are such errors. A `String`, a `&str` and `keratine_client::ClientError` are not, and `?` doesn't take an error whose type borrows or has a parameter, as `SendError<T>` has: write `.map_err(HttpError::internal)?`.
+- `HttpError` converts from any `std::error::Error` with `?`, as a 500. `DbError`, `JsonError`, `keratine_client::ClientError` and `std::io::Error` are such errors. A `String` and a `&str` are not, and `?` doesn't take an error whose type borrows or has a parameter, as `SendError<T>` has: write `.map_err(HttpError::internal)?`.
 - `HttpError::with_header` puts a field on the error's response, `on_error`'s page too, as a 401's `WWW-Authenticate` or a 429's `Retry-After`, and `with_code` names the failure for the client.
 - A 4xx's message is sent to the client, so it says what was wrong with the request. A 5xx's message goes to the log (`keratine.app`), and the client sees only the reason phrase, `Internal Server Error`.
 - The default error body is `{"status":404,"error":"..."}` for a client whose `Accept` contains `application/json`, and plain text otherwise, with `"code"` in the JSON if the error has one. `on_error` replaces both.
@@ -343,7 +343,7 @@ Rattle's Rust dialect differs from Rust in places that matter; [references/setup
 | A crate of Keratine is not found by `use` | Its label is missing from `deps`. The crate of `keratine-core` is `keratine`, and the others are their directory's name with underscores |
 | The link fails, or analysis says the program adds foreign code, once `keratine-sqlite` is a dependency | The binary needs `cc_deps = ["@keratine//keratine-sqlite:sqlite_shim"]` and `axioms = ["keratine_sqlite"]`, and the root module the `rules_rust` block. See [references/setup.md](references/setup.md) |
 | A `rattle_test` over a binary that links SQLite fails analysis naming `axioms` | The test's harness is a crate of its own: `axioms = ["keratine_sqlite", "<the binary's crate>"]`, with the same `cc_deps` |
-| `?` does not compile on a `Result<_, String>` or a `ClientError` in a handler | They are not `std::error::Error`. `.map_err(HttpError::internal)?` |
+| `?` does not compile on a `Result<_, String>` in a handler | A `String` is not a `std::error::Error`. `.map_err(HttpError::internal)?` |
 | ``no proof can be generated yet for `Any` ``, or `a lifetime may not live long enough`, at a `?` in a handler | The error's type has a parameter, as `SendError<T>` has, or borrows, as `lock()`'s does. `.map_err(HttpError::internal)?`, or `.lock().unwrap()` |
 | The server process dies with `SIGILL` under a request | A panic: an `unwrap()`, a failed `assert!`, an overflow or a bad index in the dialect. Return a `Result` instead |
 | A panic at startup naming a path pattern | The pattern does not start with `/`, has `*` before its end, a `{name}` that does not fill its segment, or one name twice; or two routes of one method match the same paths, and the message names both |
