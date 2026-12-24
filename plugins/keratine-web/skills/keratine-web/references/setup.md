@@ -97,6 +97,7 @@ A crate is used in code by the name after the colon.
 | An HTTP client, for `http` and `https` | `@keratine//keratine-client:keratine_client` |
 | Tracing with OpenTelemetry | `@keratine//keratine-otel:keratine_otel`, `@keratine//kera-otlp:kera_otlp` |
 | Responses sent as gzip, where no proxy compresses | `@keratine//keratine-gzip:keratine_gzip` |
+| Calls from a page on another origin (CORS) | `@keratine//keratine-cors:keratine_cors` |
 | HTTPS on the server, with HTTP/2 by ALPN | `@keratine//keratine-tls:keratine_tls` |
 | JSON types named directly (`kera_json::Json`) | `@keratine//kera-json:kera_json`; `keratine` passes `Json`, `ToJson`, `FromJson` and `JsonError` on, so a handler needs no more |
 | Logging | `@keratine//kera-log:kera_log` |

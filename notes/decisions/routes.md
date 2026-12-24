@@ -103,3 +103,48 @@ Patterns that overlap without that, as `/{a}/new` and `/todos/{id}` do on `/todo
 A HEAD route beside a GET one stays too, since HEAD falls back to GET and a route of its own overrides that.
 A name that comes twice in one pattern panics as well, as `/a/{id}/b/{id}`, where `path_param("id")` gave the first and nothing gave the second.
 A warning in the log was rejected: a route that never runs has no use to anyone, so the program shouldn't start with it.
+
+## CORS: `keratine-cors` (#183)
+
+`Cors::origins(&[…]).methods(&[…]).headers(&[…]).add_to(&mut app)` lets a page on another origin call the application, and `add_to(api)` a group of it (#183).
+The Fetch standard ("CORS protocol") is the browser's side of it; until this crate each application wrote its own from a `before` and an `after`, where the usual mistakes are quiet.
+
+- **A crate of its own, over the public `before` and `after`.**
+  Decided on 24 December 2026, as for `keratine-gzip` (`gzip.md`, "Compression where no proxy compresses: `keratine-gzip` (#53)"): an application whose pages come from its own origin builds and proves none of it, and core took no change.
+- **One call that adds both filters, `add_to`.**
+  `keratine-gzip` rejected a function that adds its filter, since it would hide the filter's place among the others; here there are two, one without the other is broken, and their place doesn't change the answer, by the next point.
+  `add_to` takes an `App` or a `Routes` through a trait, `Filtered`, whose `App` side is `app.path("/", …)`: the prefix `/` adds nothing, so that group's filters are the application's.
+  A pair of filters for the application to register, `app.before(cors.preflight())` and `app.after(cors.headers())`, was rejected, since one is easily forgotten, and an extension trait, `app.cors(…)`, since it would look like a method of core's and need its trait imported.
+- **The `after` answers a preflight that another filter answered first.**
+  A browser sends a preflight without cookies and without `Authorization`, so a login check refuses it, and the page can never call the API.
+  `App`'s filters run before a group's whatever the order of the code ("A group, and the filters for its prefix (#114, #156)"), so a `before` alone can't come ahead of the application's login check from inside a group, nor of one registered above it.
+  But every `after` runs over a response that a `before` made, so the `after` makes a new 204 of any answer to a preflight that isn't one, and a refusal, a redirect and its cookies are dropped.
+  That loses nothing: the answer to a preflight says what the `Cors` allows and nothing about the path, and the request that follows meets the login check, whose 401 the page can then read.
+  The `before` is still there, so that a preflight runs no handler, no guard of an inner group and none of the filters after it.
+  A place for filters that go ahead of all others was the other way, and would have been a change to core for this one use.
+- **`*` with credentials is refused as the application starts.**
+  Browsers refuse it, and echoing any origin in its place gives every site the user's session.
+  It is an `assert!`, as a malformed route pattern is, and so is `*` among the headers with credentials, which a browser takes for a header called `*`.
+  Two types, so that `any()` has no `credentials`, would refuse it earlier, but an application that reads its origins from its configuration would then hold one or the other.
+- **An origin that no browser sends is refused as well.**
+  Origins are compared whole, so `https://app.example.com/`, `https://app.example.com:443`, `https://App.example.com` and `https://*.example.com` would be entries that never match, with nothing to say so.
+  `null` is refused by the same check: every sandboxed frame sends it, of whatever site.
+  A pattern for subdomains was left out, since it trusts whatever is ever served under the domain; an application that wants it lists them.
+- **`Vary: Origin` goes on every response under a list,** also for a refused origin and for a request with none, since a cache would hand the copy without the headers to the page that needs them.
+  With `any()`, the headers are the same for every request, one without `Origin` included, so nothing varies.
+- **A refused origin gets the response without the headers,** and not a 403: the browser does the refusing, and a request from the application's own pages has an `Origin` too, which need not be on the list.
+- **What isn't listed isn't allowed.**
+  The answer to a preflight has the lists as they are, whatever it asked for, so that the browser's console names what is missing.
+  A default list of every method was rejected, as was reflecting the headers that a preflight asks for: what a page may do then stands in no code.
+- **The innermost decides.**
+  A response that names an allowed origin, or says `Vary: Origin`, has been decided, and `Cors` leaves it as it is.
+  So a handler can be more open than the application, and a group's refusal isn't undone by an outer `any()`, which would else put `*` on it, since `after` filters run from the inside out.
+  The price is a handler that passes on another server's `Vary: Origin` without its `Access-Control-Allow-Origin`: the page gets a refusal, which is the safer mistake.
+- **What passes no filter has no headers.**
+  The server answers a 400, a 408, a 413, a 431 and a 501 before `App::handle`, so a page that sends too large a body sees a network failure and not a 413.
+
+How it is checked: the tests run an allowed and refused origins, preflights with a route, without one, and with a login check at each of four places, credentials, a 404, a 405 and a 500, `Vary`, a group, two that nest, and what panics.
+On 25 December 2026 headless Chrome 159.0.8154.112 loaded a page from `http://127.0.0.1:18392`, whose script called a scratch application on port 18391 that had a login check on the `App` and `Cors` with credentials on `/api`.
+A `PUT` with a JSON body and `Authorization` sent its preflight, then read the 200, its JSON and an exposed header, with `credentials: "include"` and without; a 401, a 404 and a 500 were read as such.
+A `PATCH`, which wasn't listed, failed with "Method PATCH is not allowed by Access-Control-Allow-Methods in preflight response", and a path outside the group with "No 'Access-Control-Allow-Origin' header is present".
+The same page from port 18393, which wasn't on the list, was refused all of `/api`, where the server saw preflights alone, and read the group that had `any()`.

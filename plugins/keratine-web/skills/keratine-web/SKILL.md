@@ -7,10 +7,11 @@ description: >-
   actix-web, sqlx or serde does not compile: read this skill before answering, even a one-line question or a pasted
   build error.
   Use it whenever a request names Keratine, or contains @keratine//, keratine_db, keratine_sqlite, keratine_mysql,
-  keratine_postgres, keratine_libsql, keratine_test, keratine_client, keratine_otel, keratine_gzip or example-todo,
-  and for any task
+  keratine_postgres, keratine_libsql, keratine_test, keratine_client, keratine_otel, keratine_gzip,
+  keratine_cors or example-todo, and for any task
   in such a project: Bazel setup, routes, handlers, filters, errors, cookies, JSON bodies, SQL with params! or
-  named_params!, transactions, TestClient, calling another service over HTTP, tracing, logging and gzip.
+  named_params!, transactions, TestClient, calling another service over HTTP, tracing, logging, gzip and
+  CORS.
   For the kera-* crates without the framework, use the keratine-foundation skill.
   Not for Rust web frameworks, or keratin the protein.
 license: MIT
@@ -259,7 +260,8 @@ The keratine-foundation skill has the rest of `kera_json`.
 - A `Cookie` starts as `Path=/; HttpOnly; SameSite=Lax`. `Cookie::new(name, value)`, `path` and `domain` check their text and return a `Result`, so a handler writes `.with_cookie(&Cookie::new("session", &token)?.max_age(3600))`. `expire_cookie(name)` returns a `Result` too, and tells the client to drop the cookie with `Path=/` and no domain. A name that starts with `__Host-` or `__Secure-` gets `Secure` by itself in both, and with `__Host-`, `domain` and any `path` but `/` fail.
 - A request's body is read whole before the handler runs, up to `ServerConfig::max_body_bytes` (10 MiB by default, 413 beyond), and a response's body is held in memory. There is no streaming either way.
 - The server speaks HTTP/1.1, and HTTPS with `@keratine//keratine-tls:keratine_tls`: `app.serve(vec![Listen::plain("0.0.0.0:8080"), Listen::tls("0.0.0.0:8443", Tls::from_pem_files("fullchain.pem", "privkey.pem")?)])`, with a P-256 certificate. The TLS port offers HTTP/2 by ALPN by default (`Tls::http2(false)` turns it off); in cleartext, HTTP/2 with prior knowledge is off by default (`ServerConfig { http2: true, .. }` for a proxy or a gRPC client in front). Certificate reloading, several certificates, ACME and large uploads from many clients belong to a proxy in front. Compression does too, or, where nothing in front compresses (Cloud Run, a server facing its clients), `app.after(keratine_gzip::filter)` from `@keratine//keratine-gzip:keratine_gzip`.
-- Core has no sessions, multipart forms, CORS or WebSocket. Each is application code over `Request` and `Response`, or a proxy's job; do not invent a method for one.
+- Core has no sessions, multipart forms or WebSocket. Each is application code over `Request` and `Response`, or a proxy's job; do not invent a method for one.
+- CORS is `keratine_cors::Cors`, in a crate of its own: `Cors::origins(&["https://app.example.com"]).methods(&[Method::Put]).headers(&["Content-Type"]).add_to(&mut app)`; see references/web.md, "CORS".
 - Static files are built into the program by `embedded_files` (`@keratine//kera-embed:embed.bzl`) and served by `keratine_static::StaticFiles`, not read with `std::fs`, which finds nothing under `bazel run`; see references/web.md, "Static files".
 - Statuses are `Status` constants (`Status::CREATED`), or `Status(418)` for one without a constant.
 - Register everything before `start`: it takes the `App` by value, and nothing changes after.
@@ -364,7 +366,7 @@ Rattle's Rust dialect differs from Rust in places that matter; [references/setup
 | Task | Read |
 |---|---|
 | Labels for every crate, SQLite's extra steps, running and shipping the binary, Rust habits that break in Rattle | [references/setup.md](references/setup.md) |
-| Routing, `Request`, `Response`, errors, filters, cookies, the server's limits and timeouts, observers, gzip with `keratine_gzip`, static files with `keratine_static` | [references/web.md](references/web.md) |
+| Routing, `Request`, `Response`, errors, filters, cookies, the server's limits and timeouts, observers, gzip with `keratine_gzip`, CORS with `keratine_cors`, static files with `keratine_static` | [references/web.md](references/web.md) |
 | Drivers and URLs, parameters, rows, transactions, large results, batches, pools, errors | [references/database.md](references/database.md) |
 | `TestClient`, a handler alone, a database in tests, the test's `BUILD.bazel` | [references/testing.md](references/testing.md) |
 | Calling another service: `keratine_client` over HTTP and HTTPS | [references/client.md](references/client.md) |

@@ -2,7 +2,7 @@
 
 Everything here is in the crate `keratine`, whose label is `@keratine//keratine-core:keratine`.
 
-Contents: [Routing](#routing), [Handlers and state](#handlers-and-state), [Request](#request), [Response](#response), [Errors](#errors), [Filters](#filters), [Cookies and a login](#cookies-and-a-login), [The server](#the-server), [Observers](#observers), [Compression](#compression), [Static files](#static-files), [What core leaves out](#what-core-leaves-out).
+Contents: [Routing](#routing), [Handlers and state](#handlers-and-state), [Request](#request), [Response](#response), [Errors](#errors), [Filters](#filters), [CORS](#cors), [Cookies and a login](#cookies-and-a-login), [The server](#the-server), [Observers](#observers), [Compression](#compression), [Static files](#static-files), [What core leaves out](#what-core-leaves-out).
 
 ## Routing
 
@@ -335,7 +335,39 @@ app.post("/items/{id}", guarded(with(&users, current_user), with(&items, rename)
   app.delete("/items/{id}", guarded(with(&users, admin_and_item), |_: &Request, (user, item): (User, i64)| remove(&user, item)));
   ```
 
-CORS is a `before` that answers the preflight and an `after` that adds the headers; core has no helper for it.
+## CORS
+
+A page on another origin calls the application through `keratine-cors`, which adds a `before` and an `after` in one call:
+
+```rust
+// BUILD.bazel: deps += "@keratine//keratine-cors:keratine_cors"
+use keratine::Method;
+use keratine_cors::Cors;
+
+Cors::origins(&["https://app.example.com", "http://localhost:5173"])   // or a &Vec<String> from the configuration
+    .methods(&[Method::Put, Method::Delete])        // besides GET, HEAD and POST, which need no leave
+    .headers(&["Content-Type", "Authorization"])    // Content-Type is needed for a JSON body
+    .expose(&["X-Total"])                           // response headers that the page's code reads
+    .credentials()                                  // the page's fetch says credentials: "include"
+    .max_age(600)                                   // seconds that a browser keeps a preflight's answer
+    .add_to(&mut app);
+
+app.path("/open", |open| {
+    Cors::any().add_to(open);                       // a group: any origin, without credentials
+});
+```
+
+- Only the origins are required. Methods, headers and exposed headers that aren't listed are refused by the browser, whose console names the one that is missing.
+- An origin is written as a browser sends it: scheme, host and a port that isn't the scheme's own, in lowercase, with no slash at the end and no `*` in it.
+  `https://app.example.com/`, `https://app.example.com:443`, `https://*.example.com` and `null` panic at startup, and so do `any()` with `credentials()`, and `*` among the headers with `credentials()`.
+- A preflight (an `OPTIONS` with `Origin` and `Access-Control-Request-Method`) gets a 204 under every path that the call covers, a path with no route included, and also where a login check of the application or of a group runs first.
+  Call `add_to` before the other `before` filters to spare them the preflights.
+  Any other `OPTIONS` still gets its `Allow`.
+- Every response has the headers, a 401, a 404 and a 500 included, but for those that the server sends before a request is whole, such as a 413, which pass no filter and look like a network failure to the page.
+- With a list, every response says `Vary: Origin`; with `any()`, `Access-Control-Allow-Origin` is `*` for every request and nothing varies.
+- An origin that isn't listed gets the response without the headers, and its handler has run: CORS is no access control, and a check of who may do what stays the application's.
+- An inner group's `Cors` decides in place of an outer one, and a handler that sets `Access-Control-Allow-Origin` or `Vary: Origin` itself decides in place of both.
+- A `Cookie` is `SameSite=Lax` unless it says otherwise, so a browser sends it with a `fetch` from another origin of the same site, such as `app.example.com` to `api.example.com`, and with one from another site only if it has `SameSite::None`.
 
 ## Cookies and a login
 
@@ -565,7 +597,7 @@ None of these has a method in `keratine`, so do not write one from memory of ano
 | Sessions, CSRF tokens | Application code over `Cookie` and a store |
 | Multipart forms, file uploads | Not parsed. Take the file as the request's body (`req.body()`), up to `max_body_bytes` |
 | Streaming responses, SSE, WebSocket | Not offered: a response's body is in memory |
-| CORS | A `before` filter and an `after` filter |
+| CORS | `keratine-cors` (see [CORS](#cors)) |
 | Request attributes set by a filter | A function that the handler calls |
 | `async` handlers | None. A handler blocks a worker |
 | Dates and time zones | `kera_time` (`@keratine//kera-time:kera_time`), a `kera-*` crate that the keratine-foundation skill covers: `Instant::parse_rfc3339` and `to_rfc3339`, dates and weekdays, and zones as fixed offsets such as `+09:00`, with no zone database, so `Asia/Seoul` is refused. `example-todo` keeps times as milliseconds since the Unix epoch, an `i64` that every database stores alike |

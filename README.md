@@ -52,6 +52,9 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   `keratine-otel` turns each request and each SQL statement into OpenTelemetry spans and sends them over OTLP/HTTP, so any collector, or [Spider Sense](https://spider-sense.benelog.net) on a developer's machine, shows what was slow and which request ran which queries.
 * **Compressed where no proxy does.**
   `app.after(keratine_gzip::filter)` sends text, JSON, JavaScript and SVG as gzip to a client that takes it, for a server that faces its clients with nothing in front that compresses, as on Cloud Run.
+* **CORS in one call.**
+  `Cors::origins(&["https://app.example.com"]).methods(&[Method::Put]).headers(&["Content-Type"]).add_to(&mut app)`, from `keratine-cors`, lets a page on that origin call the application, or one group of it: it answers the browser's preflight, also where a login check runs first, and puts the headers on error pages too, so that the page reads a 404 or a 500 as one.
+  A list that no browser would match, and any origin together with credentials, stop the program as it starts.
 * **Stops gracefully on SIGTERM.**
   `server.stop_on(shutdown)` closes the ports when `docker stop`, Cloud Run, Kubernetes or systemd sends SIGTERM, lets the requests in hand finish within `stop_timeout` (5 seconds), and returns, so `main` can send what its tracer and its logger hold and exit 0; a second signal ends it at once.
   Under Kubernetes, which goes on sending new connections for some seconds after the signal, `drain_after_signal` keeps serving them first, with `Connection: close` and HTTP/2's GOAWAY telling each client to go elsewhere, so that a rollout sends none of them to a closed port.
@@ -78,6 +81,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `keratine-client` | `keratine_client` | An HTTP/1.1 client over TCP and over TLS 1.3, with a proved response parser, and HTTP/2 over TLS when the server chooses it |
 | `keratine-otel` | `keratine_otel` | OpenTelemetry traces of requests and their SQL statements |
 | `keratine-gzip` | `keratine_gzip` | A filter that sends responses as gzip, where no proxy in front compresses them |
+| `keratine-cors` | `keratine_cors` | CORS for an application or a group: preflights, the headers on every response, and `Vary` |
 | `keratine-tls` | `keratine_tls` | HTTPS for the server: TLS 1.3 from `kera-tls` under a listener, with `h2` and `http/1.1` by ALPN |
 | `keratine-static` | `keratine_static` | Static files built into the program, served with a type by extension, an `ETag`, 304s and byte ranges |
 | `kera-json` | `kera_json` | JSON values, parsing and writing |
@@ -221,6 +225,7 @@ build:release --@keratine//:release
 | Dates, zones as fixed offsets, RFC 3339 | `@keratine//kera-time:kera_time` |
 | The processors and the memory that a container allows | `@keratine//kera-cgroup:kera_cgroup` |
 | Responses sent as gzip, with no proxy in front | `@keratine//keratine-gzip:keratine_gzip` |
+| Calls from a page on another origin (CORS) | `@keratine//keratine-cors:keratine_cors` |
 | HTTPS for the server, with HTTP/2 by ALPN | `@keratine//keratine-tls:keratine_tls`, and see "HTTPS" below |
 | Static files inside the executable | `@keratine//keratine-static:keratine_static`, `@keratine//kera-embed:kera_embed`, and see "Static files" below |
 
@@ -649,7 +654,7 @@ No module is left out of a proof with `unproved`.
 
 | What | Verdict |
 |---|---|
-| `kera-json`, `kera-log`, `kera-time`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-webpki-algs`, `kera-tls`, `kera-wipe`, `kera-cgroup`, `kera-gzip`, `kera-otlp`, `kera-hpack`, `kera-h2`, `kera-template` and its compiler, `kera-embed` and its tool, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-libsql`, `keratine-sqlite` and its `sql`, `keratine-otel`, `keratine-gzip`, `keratine-static`, `keratine-tls`, `keratine-test` | Proved memory safe, every module, with their tests |
+| `kera-json`, `kera-log`, `kera-time`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-webpki-algs`, `kera-tls`, `kera-wipe`, `kera-cgroup`, `kera-gzip`, `kera-otlp`, `kera-hpack`, `kera-h2`, `kera-template` and its compiler, `kera-embed` and its tool, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-libsql`, `keratine-sqlite` and its `sql`, `keratine-otel`, `keratine-gzip`, `keratine-cors`, `keratine-static`, `keratine-tls`, `keratine-test` | Proved memory safe, every module, with their tests |
 | `third_party/rustcrypto-sha2` and `third_party/cfg-if`, RustCrypto's SHA-2 compression ported to weigh against `kera-sha` (#24), which nothing else uses | Proved memory safe, with their tests |
 | `third_party/rustls-webpki` 0.104.0-alpha.9 (#34), `third_party/rustls-pki-types` 1.16.0 and `third_party/untrusted` 0.9.0, ported for `kera-tls` (#25), and the shims `third_party/zeroize` and `third_party/base64` | Proved memory safe, with their tests; pki-types' one unsafe call, whose `requires` its `proofs/` proves |
 | `keratine-mysql`'s, `keratine-postgres`'s, `keratine-libsql`'s, `kera-tls`'s and `keratine-client`'s `live_check`, and `kera-tls`'s `live_server` | Executables with an unconditional verdict |

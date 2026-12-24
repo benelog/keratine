@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# CORS for a Keratine application whose API a page on another origin calls: `Cors::origins(&[..]).add_to(&mut app)`, or
+# to one group. It works through keratine-core's public `before` and `after`, so an application that needs no CORS
+# neither builds nor proves it.
+rattle_library(
+    name = "keratine_cors",
+    test_deps = ["//keratine-test:keratine_test"],
+    deps = [
+        "//keratine-core:keratine",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "keratine_cors_test",
+    size = "small",
+    crate = ":keratine_cors",
+)
