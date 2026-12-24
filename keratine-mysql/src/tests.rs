@@ -1,4 +1,5 @@
 use std::net::{TcpListener, TcpStream};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use keratine_db::{params, Connection, Database, DbError, Drivers, ErrorKind, PoolConfig, Value};
@@ -581,11 +582,11 @@ const IDLE: u16 = 0x2;
 const OPEN: u16 = 0x3;
 
 /// A pool of one over a server that gives `answers`, command by command.
-fn pool_over(answers: Vec<Answer>) -> (Database, std::thread::JoinHandle<Vec<String>>) {
+fn pool_over(answers: Vec<Answer>) -> (Database, JoinHandle<Vec<String>>) {
     pool_with(answers, |options| options)
 }
 
-fn pool_with(answers: Vec<Answer>, options: impl FnOnce(MySqlOptions) -> MySqlOptions) -> (Database, std::thread::JoinHandle<Vec<String>>) {
+fn pool_with(answers: Vec<Answer>, options: impl FnOnce(MySqlOptions) -> MySqlOptions) -> (Database, JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = fake::converse(listener, answers);
@@ -643,7 +644,9 @@ fn a_late_reply_is_not_read_as_the_next_statements() {
     let (db, server) = pool_with(answers, |options| options.read_timeout(Duration::from_millis(100)));
     let mut second = None;
     let outcome: Result<(), DbError> = db.transaction(|tx| {
-        assert_eq!(tx.execute("UPDATE a", params![]).unwrap_err().kind(), ErrorKind::Connection);
+        let late = tx.execute("UPDATE a", params![]).unwrap_err();
+        assert_eq!(late.kind(), ErrorKind::Connection);
+        assert!(late.message().contains("for 100 ms (read_timeout)"), "{}", late);
         // By now the reply to the first UPDATE has come, and is all that there is to read.
         std::thread::sleep(Duration::from_millis(500));
         second = Some(tx.execute("UPDATE b", params![]));
@@ -703,7 +706,13 @@ fn a_silent_server_holds_a_caller_no_longer_than_acquire_timeout() {
     for (timeout, kind) in [(300, ErrorKind::PoolTimeout), (1500, ErrorKind::Connection)] {
         let (db, _listener) = pool_that_goes_silent(Duration::from_millis(timeout));
         let started = Instant::now();
-        assert_eq!(db.connection().err().map(|error| error.kind()), Some(kind));
+        let failed = db.connection().err().unwrap();
+        assert_eq!(failed.kind(), kind);
+        assert!(!failed.message().contains("os error"), "{}", failed);
+        if kind == ErrorKind::Connection {
+            // Not `connect_timeout`, which is longer than the caller had left.
+            assert!(failed.message().ends_with(" ms (what was left of acquire_timeout)"), "{}", failed);
+        }
         let took = started.elapsed();
         assert!(took >= Duration::from_millis(timeout - 50) && took < Duration::from_millis(timeout + 1000), "{:?}", took);
     }
@@ -736,6 +745,7 @@ fn connecting_ends_within_its_timeout_to_the_last_answer() {
     let started = Instant::now();
     let failed = MySqlOptions::new("127.0.0.1", port, "app", "").connect_timeout(Duration::from_millis(200)).open().err().unwrap();
     assert_eq!(failed.kind(), ErrorKind::Connection);
+    assert_eq!(failed.message(), "the MySQL server sent nothing for 200 ms (connect_timeout)");
     assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
 }
 
@@ -769,7 +779,9 @@ fn a_read_timeout_in_the_url_ends_the_wait_for_a_silent_server() {
     let url = format!("mysql://app@127.0.0.1:{}/todo?statement_cache=0&read_timeout=1", port);
     let db = Drivers::new().with(MySqlDriver).open(&url, PoolConfig::default()).unwrap();
     let started = Instant::now();
-    assert_eq!(db.execute("DELETE FROM t", params![]).unwrap_err().kind(), ErrorKind::Connection);
+    let silent = db.execute("DELETE FROM t", params![]).unwrap_err();
+    assert_eq!(silent.kind(), ErrorKind::Connection);
+    assert_eq!(silent.message(), "the MySQL server sent nothing for 1 s (read_timeout), and may still finish the statement");
     let took = started.elapsed();
     assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(5), "{:?}", took);
     // The connection is closed and not kept, which ends the server's side.
@@ -783,7 +795,49 @@ fn a_connect_timeout_in_the_url_ends_the_wait_for_a_greeting() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("mysql://app@127.0.0.1:{}/todo?connect_timeout=1", listener.local_addr().unwrap().port());
     let started = Instant::now();
-    assert_eq!(MySqlOptions::from_url(&url).unwrap().open().err().unwrap().kind(), ErrorKind::Connection);
+    let silent = MySqlOptions::from_url(&url).unwrap().open().err().unwrap();
+    assert_eq!(silent.kind(), ErrorKind::Connection);
+    assert_eq!(silent.message(), "the MySQL server sent nothing for 1 s (connect_timeout)");
     let took = started.elapsed();
     assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(5), "{:?}", took);
+}
+
+/// A pool of one over `fake::deaf`, over TLS or not, whose statements have half a second for each wait.
+fn pool_that_goes_deaf(over_tls: bool) -> (Database, JoinHandle<usize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = fake::deaf(listener, over_tls);
+    let mut options = MySqlOptions::new("127.0.0.1", port, "app", "").statement_cache(0).read_timeout(Duration::from_millis(500));
+    if over_tls {
+        options = with_the_fakes_ca(options);
+    }
+    (Database::new(options, PoolConfig { max_connections: 1, ..PoolConfig::default() }), server)
+}
+
+fn with_the_fakes_ca(options: MySqlOptions) -> MySqlOptions {
+    let base = std::env::var("TEST_TMPDIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
+    let path = format!("{}/keratine-ca-{}.pem", base, std::process::id());
+    std::fs::write(&path, fake::CA_PEM).unwrap();
+    options.tls(TlsMode::Required).tls_ca_file(&path)
+}
+
+#[test]
+fn a_silent_server_is_named_with_the_limit_over_tls_too() {
+    let (db, server) = pool_that_goes_deaf(true);
+    let silent = db.execute("DELETE FROM t", params![]).unwrap_err();
+    assert_eq!(silent.kind(), ErrorKind::Connection);
+    assert_eq!(silent.message(), "the MySQL server sent nothing for 500 ms (read_timeout), and may still finish the statement");
+    db.execute("DELETE FROM t", params![]).unwrap();
+    drop(db);
+    assert_eq!(server.join().unwrap(), 1);
+
+    // Silent in the TLS handshake, which `connect_timeout` bounds.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let options = MySqlOptions::new("127.0.0.1", listener.local_addr().unwrap().port(), "app", "").connect_timeout(Duration::from_millis(200));
+    let server = fake::silent_before_tls(listener);
+    let silent = with_the_fakes_ca(options).open().err().unwrap();
+    assert_eq!(silent.kind(), ErrorKind::Connection);
+    assert!(silent.message().contains("the MySQL server sent nothing for 200 ms (connect_timeout)"), "{}", silent);
+    assert!(!silent.message().contains("os error"), "{}", silent);
+    server.join().unwrap();
 }

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use keratine_db::{Connect, Connection, Database, DbError, DbTarget, DbUrl, Driver, PoolConfig};
+use keratine_db::{Connect, Connection, Database, DbError, DbTarget, DbUrl, Driver, Limit, PoolConfig};
 
 use crate::PostgresConnection;
 
@@ -218,10 +218,14 @@ impl PostgresOptions {
     }
 
     pub fn open(&self) -> Result<PostgresConnection, DbError> {
+        self.open_within(Limit::ConnectTimeout(self.connect_timeout))
+    }
+
+    fn open_within(&self, limit: Limit) -> Result<PostgresConnection, DbError> {
         if self.ssl_root_cert.is_some() && self.ssl_mode == SslMode::Disable {
             return Err(DbError::usage("ssl_root_cert needs an ssl_mode that uses TLS, such as SslMode::VerifyFull"));
         }
-        PostgresConnection::open(self)
+        PostgresConnection::open(self, limit)
     }
 
     pub fn pool(self, max_connections: usize) -> Database {
@@ -235,8 +239,9 @@ impl Connect for PostgresOptions {
     }
 
     fn connect_within(&self, limit: Duration) -> Result<Box<dyn Connection>, DbError> {
-        let timeout = self.connect_timeout.min(limit);
-        Ok(Box::new(self.clone().connect_timeout(timeout).open()?))
+        // The error of one that runs out names the shorter of the two, which was in force.
+        let limit = if limit < self.connect_timeout { Limit::AcquireTimeout(limit) } else { Limit::ConnectTimeout(self.connect_timeout) };
+        Ok(Box::new(self.open_within(limit)?))
     }
 
     fn target(&self) -> DbTarget {

@@ -29,4 +29,5 @@ It passed again against PostgreSQL 17.12 on 20 December 2026, after the pool's d
 It passed again against PostgreSQL 17.12 on 21 December 2026, after the driver came to copy its text with `String::from` in place of `to_string()` (#83).
 It passed again against PostgreSQL 17.12 on 24 December 2026, after unknown options in the URL came to be refused (#149).
 It passed once more that day, after a URL's secrets came to be kept out of errors (#160) and `sslrootcert` with no `sslmode` to be refused (#161).
+It passed again that day, after a wait that runs out came to name its limit (#162): the two UPDATEs get `the PostgreSQL server sent nothing for 1 s (read_timeout), and may still finish the statement`.
 TLS (`sslmode`) has not been checked against a live server yet.

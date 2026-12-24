@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use keratine_db::{split_options, Connect, Connection, Database, DbError, DbTarget, Driver, PoolConfig};
+use keratine_db::{split_options, Connect, Connection, Database, DbError, DbTarget, Driver, Limit, PoolConfig};
 
 use crate::MySqlConnection;
 
@@ -244,10 +244,14 @@ impl MySqlOptions {
     }
 
     pub fn open(&self) -> Result<MySqlConnection, DbError> {
+        self.open_within(Limit::ConnectTimeout(self.connect_timeout))
+    }
+
+    fn open_within(&self, limit: Limit) -> Result<MySqlConnection, DbError> {
         if self.tls_ca.is_some() && self.tls == TlsMode::Off {
             return Err(DbError::usage("tls_ca_file needs TLS, as tls(TlsMode::Required)"));
         }
-        MySqlConnection::open(self)
+        MySqlConnection::open(self, limit)
     }
 
     pub fn pool(self, max_connections: usize) -> Database {
@@ -261,8 +265,9 @@ impl Connect for MySqlOptions {
     }
 
     fn connect_within(&self, limit: Duration) -> Result<Box<dyn Connection>, DbError> {
-        let timeout = self.connect_timeout.min(limit);
-        Ok(Box::new(self.clone().connect_timeout(timeout).open()?))
+        // The error of one that runs out names the shorter of the two, which was in force.
+        let limit = if limit < self.connect_timeout { Limit::AcquireTimeout(limit) } else { Limit::ConnectTimeout(self.connect_timeout) };
+        Ok(Box::new(self.open_within(limit)?))
     }
 
     fn target(&self) -> DbTarget {

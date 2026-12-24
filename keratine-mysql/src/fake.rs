@@ -3,8 +3,11 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+use kera_tls::{ServerConfig, ServerStream};
 
 use crate::fields::{put_lenenc, put_lenenc_bytes};
 use crate::frame::{self, Inbox};
@@ -26,13 +29,13 @@ pub(crate) struct Script {
     pub(crate) forgets: bool,
 }
 
-struct Peer {
-    stream: TcpStream,
+struct Peer<S> {
+    stream: S,
     inbox: Inbox,
     sequence: u8,
 }
 
-impl Peer {
+impl<S: Read + Write> Peer<S> {
     fn read(&mut self) -> Option<Vec<u8>> {
         let mut chunk = [0u8; 4096];
         loop {
@@ -50,7 +53,9 @@ impl Peer {
         let bytes = frame::frame(payload, &mut self.sequence);
         self.stream.write_all(&bytes).unwrap();
     }
+}
 
+impl Peer<TcpStream> {
     fn play(&mut self, steps: Vec<Step>) -> Vec<Vec<u8>> {
         let mut read = Vec::new();
         for step in steps {
@@ -83,11 +88,12 @@ fn column(name: &str, kind: u8) -> Vec<u8> {
 
 pub(crate) const OK: [u8; 7] = [0x00, 0, 0, 0x02, 0x00, 0, 0];
 
-/// The greeting, whose scramble is `abcdefghijklmnopqrst`, of a server that offers `plugin`.
-fn greeting(plugin: &str) -> Vec<u8> {
+/// The greeting, whose scramble is `abcdefghijklmnopqrst`, of a server that offers `plugin`,
+/// and has the capabilities `more` beside the usual ones.
+fn greeting(plugin: &str, more: u32) -> Vec<u8> {
     // protocol 41, secure connection, plugin auth and its length-encoded data, transactions, multi-results and
     // deprecated EOF, which is what the driver asks for.
-    let capabilities: u32 = 0x1 | 0x4 | 0x200 | 0x2000 | 0x8000 | 0x2_0000 | 0x4_0000 | 0x8_0000 | 0x20_0000 | 0x100_0000;
+    let capabilities: u32 = 0x1 | 0x4 | 0x200 | 0x2000 | 0x8000 | 0x2_0000 | 0x4_0000 | 0x8_0000 | 0x20_0000 | 0x100_0000 | more;
     let mut greeting = vec![10u8];
     greeting.extend_from_slice(b"8.4.0-fake\0");
     greeting.extend_from_slice(&7u32.to_le_bytes());
@@ -117,7 +123,7 @@ pub(crate) fn log_in(listener: TcpListener, steps: Vec<Step>) -> JoinHandle<Vec<
     std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         let mut peer = Peer { stream, inbox: Inbox::new(), sequence: 0 };
-        peer.send(&greeting("caching_sha2_password"));
+        peer.send(&greeting("caching_sha2_password", 0));
         peer.read().unwrap();
         peer.play(steps)
     })
@@ -136,7 +142,7 @@ pub(crate) fn serve(listener: TcpListener, script: Script) -> JoinHandle<Seen> {
     std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         let mut peer = Peer { stream, inbox: Inbox::new(), sequence: 0 };
-        peer.send(&greeting("mysql_native_password"));
+        peer.send(&greeting("mysql_native_password", 0));
         peer.read().unwrap(); // the handshake response
         peer.send(&OK);
 
@@ -237,7 +243,7 @@ pub(crate) fn converse(listener: TcpListener, answers: Vec<Answer>) -> JoinHandl
     std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         let mut peer = Peer { stream, inbox: Inbox::new(), sequence: 0 };
-        peer.send(&greeting("mysql_native_password"));
+        peer.send(&greeting("mysql_native_password", 0));
         peer.read().unwrap();
         peer.send(&OK);
         let mut answers = answers.into_iter();
@@ -264,5 +270,110 @@ pub(crate) fn converse(listener: TcpListener, answers: Vec<Answer>) -> JoinHandl
             }
         }
         commands
+    })
+}
+
+/// The CA, the certificate for localhost and its key of `kera-tls/src/tests_server.rs`, which says how OpenSSL made
+/// them; they are valid from 20 December 2026 for ten years.
+pub(crate) const CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBmzCCAUGgAwIBAgIUUZDoZEith25Q+mLuHlzT/yv2+qQwCgYIKoZIzj0EAwIw
+GzEZMBcGA1UEAwwQS2VyYXRpbmUgVGVzdCBDQTAeFw0yNjEyMjAwNTIwNDZaFw0z
+NjEyMTcwNTIwNDZaMBsxGTAXBgNVBAMMEEtlcmF0aW5lIFRlc3QgQ0EwWTATBgcq
+hkjOPQIBBggqhkjOPQMBBwNCAARv4n3Ovbj3PXmuvTkkKDlprgOsyAqp1xQhXdW+
+uTgowzUZQTsKRgFhVoDXNZi4EKS4GEqV0IYDwpWP8X28Wdp3o2MwYTAdBgNVHQ4E
+FgQUmPysjABA78DXGxprHckrcegcIQswHwYDVR0jBBgwFoAUmPysjABA78DXGxpr
+HckrcegcIQswDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI
+zj0EAwIDSAAwRQIgTQEAtUE6bJAqa7NFVNnwH2fHk7q2VOTuKVosgwjFReYCIQDL
+7+3JAdYN9scQQ/pLKP3F9Md/h0lj2PjfX4/GBAEMGQ==
+-----END CERTIFICATE-----
+";
+
+const LEAF_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBxDCCAWqgAwIBAgIUMXM9C0JnvuUxV9hXHciu7ecljUgwCgYIKoZIzj0EAwIw
+GzEZMBcGA1UEAwwQS2VyYXRpbmUgVGVzdCBDQTAeFw0yNjEyMjAwNTIwNDZaFw0z
+NjEyMTcwNTIwNDZaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEG
+CCqGSM49AwEHA0IABH8tnFPIp/D1hBh/AOlCy0ojl+j/Xq6suER7PwPsl7LtG3wE
+dPa6PODz3/0GvOPW+x0mcv1USInCxVcIJj2ZKtOjgZIwgY8wDAYDVR0TAQH/BAIw
+ADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwGgYDVR0RBBMw
+EYIJbG9jYWxob3N0hwR/AAABMB0GA1UdDgQWBBQsCHx/SZD9mkE8vI0RDzc6BFnX
+qjAfBgNVHSMEGDAWgBSY/KyMAEDvwNcbGmsdyStx6BwhCzAKBggqhkjOPQQDAgNI
+ADBFAiEApu+mKDrh/soRRYkoRE5EmKIYeXkCfdK8AS+36lin7ZQCIGd9xNZMjZZm
+TyoDRLJOA9HvXsMxtxdmUkMfkrsLTgBw
+-----END CERTIFICATE-----
+";
+
+const LEAF_KEY_PEM: &str = "\
+-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEINYnv9F/H/YkZIsQ4FMwdctx3NnTB0Rt3djDy1BpvaFJoAoGCCqGSM49
+AwEHoUQDQgAEfy2cU8in8PWEGH8A6ULLSiOX6P9erqy4RHs/A+yXsu0bfAR09ro8
+4PPf/Qa849b7HSZy/VRIicLFVwgmPZkq0w==
+-----END EC PRIVATE KEY-----
+";
+
+/// `stream` once a client's TLS handshake over it has passed.
+fn secured(stream: TcpStream) -> ServerStream<TcpStream> {
+    let config = Arc::new(ServerConfig::from_pem(LEAF_PEM.as_bytes(), LEAF_KEY_PEM.as_bytes()).unwrap());
+    kera_tls::accept(stream, &config).unwrap()
+}
+
+/// CLIENT_SSL.
+const OFFERS_TLS: u32 = 0x800;
+
+/// Greets one client and logs it in, once it has come through `secure`.
+fn let_in<S: Read + Write>(listener: &TcpListener, more: u32, secure: impl Fn(Peer<TcpStream>) -> Peer<S>) -> Peer<S> {
+    let (stream, _) = listener.accept().unwrap();
+    let mut peer = Peer { stream, inbox: Inbox::new(), sequence: 0 };
+    peer.send(&greeting("mysql_native_password", more));
+    let mut peer = secure(peer);
+    peer.read().unwrap(); // the handshake response
+    peer.send(&OK);
+    peer
+}
+
+/// Lets two clients in. It reads one command of the first, answers it only if it prepares a statement, and then reads
+/// nothing more and says nothing until the second has gone, whose every command it answers with an OK. Returns how many
+/// the second sent.
+pub(crate) fn deaf(listener: TcpListener, over_tls: bool) -> JoinHandle<usize> {
+    std::thread::spawn(move || {
+        if !over_tls {
+            return deaf_to_the_first(&listener, 0, |peer| peer);
+        }
+        deaf_to_the_first(&listener, OFFERS_TLS, |mut peer: Peer<TcpStream>| {
+            // SSLRequest, a packet of 32 bytes, and no more: the ClientHello comes right behind it.
+            peer.stream.read_exact(&mut [0u8; 36]).unwrap();
+            Peer { stream: secured(peer.stream), inbox: Inbox::new(), sequence: peer.sequence + 1 }
+        })
+    })
+}
+
+fn deaf_to_the_first<S: Read + Write>(listener: &TcpListener, more: u32, secure: impl Fn(Peer<TcpStream>) -> Peer<S>) -> usize {
+    let mut first = let_in(listener, more, &secure);
+    first.sequence = 0;
+    if first.read().unwrap()[0] == 0x16 {
+        // Statement 1, with no columns and one parameter.
+        first.send(&[0x00, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+        first.send(&column("?", 253));
+    }
+    let mut second = let_in(listener, more, &secure);
+    let mut commands = 0;
+    while let Some(command) = { second.sequence = 0; second.read() } {
+        if command[0] == 0x01 {
+            break;
+        }
+        commands += 1;
+        second.send(&OK);
+    }
+    commands
+}
+
+/// Greets one client, takes its SSLRequest, and says nothing to its ClientHello, until it goes.
+pub(crate) fn silent_before_tls(listener: TcpListener) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut peer = Peer { stream, inbox: Inbox::new(), sequence: 0 };
+        peer.send(&greeting("mysql_native_password", OFFERS_TLS));
+        let _ = std::io::copy(&mut peer.stream, &mut std::io::sink());
     })
 }

@@ -128,7 +128,8 @@ The default stays unset, since a batch job's statement may run for an hour; give
 
 When it runs out:
 
-- The caller gets an error of kind `Connection`, whose message ends in `(os error 11)`, and the pool closes that connection and opens another for the next caller.
+- The caller gets an error of kind `Connection`, such as `the PostgreSQL server sent nothing for 30 s (read_timeout), and may still finish the statement`, and the pool closes that connection and opens another for the next caller.
+  A server that goes silent while a connection is made gives the same with `(connect_timeout)`, or with `(what was left of acquire_timeout)` where the pool was replacing a dead connection.
 - The server may not notice, and may run the statement to its end.
   Outside a transaction what it changed then stays, so a write that timed out may have happened: look before running it again, or write it so that a second run does no harm.
 - A transaction that was open is rolled back, once the server sees that the connection is gone, and it holds its locks until then; only when the lost statement was the `COMMIT` itself may it have been committed.

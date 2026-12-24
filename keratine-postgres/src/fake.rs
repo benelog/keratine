@@ -3,8 +3,11 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+use kera_tls::{ServerConfig, ServerStream};
 
 /// What the server says to one round, which a Query or a Sync ends: these bytes, after a wait.
 pub(crate) struct Answer {
@@ -41,7 +44,7 @@ pub(crate) fn error(state: &str) -> Vec<u8> {
 }
 
 /// The next message, or `None` when the client has gone; a StartupMessage has no type, and comes as type 0.
-fn read(stream: &mut TcpStream, has_type: bool) -> Option<(u8, Vec<u8>)> {
+fn read(stream: &mut impl Read, has_type: bool) -> Option<(u8, Vec<u8>)> {
     let mut kind = [0u8; 1];
     if has_type {
         stream.read_exact(&mut kind).ok()?;
@@ -134,5 +137,96 @@ pub(crate) fn converse(listener: TcpListener, answers: Vec<Answer>) -> JoinHandl
             }
         }
         rounds
+    })
+}
+
+/// The CA, the certificate for localhost and its key of `kera-tls/src/tests_server.rs`, which says how OpenSSL made
+/// them; they are valid from 20 December 2026 for ten years.
+pub(crate) const CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBmzCCAUGgAwIBAgIUUZDoZEith25Q+mLuHlzT/yv2+qQwCgYIKoZIzj0EAwIw
+GzEZMBcGA1UEAwwQS2VyYXRpbmUgVGVzdCBDQTAeFw0yNjEyMjAwNTIwNDZaFw0z
+NjEyMTcwNTIwNDZaMBsxGTAXBgNVBAMMEEtlcmF0aW5lIFRlc3QgQ0EwWTATBgcq
+hkjOPQIBBggqhkjOPQMBBwNCAARv4n3Ovbj3PXmuvTkkKDlprgOsyAqp1xQhXdW+
+uTgowzUZQTsKRgFhVoDXNZi4EKS4GEqV0IYDwpWP8X28Wdp3o2MwYTAdBgNVHQ4E
+FgQUmPysjABA78DXGxprHckrcegcIQswHwYDVR0jBBgwFoAUmPysjABA78DXGxpr
+HckrcegcIQswDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI
+zj0EAwIDSAAwRQIgTQEAtUE6bJAqa7NFVNnwH2fHk7q2VOTuKVosgwjFReYCIQDL
+7+3JAdYN9scQQ/pLKP3F9Md/h0lj2PjfX4/GBAEMGQ==
+-----END CERTIFICATE-----
+";
+
+const LEAF_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBxDCCAWqgAwIBAgIUMXM9C0JnvuUxV9hXHciu7ecljUgwCgYIKoZIzj0EAwIw
+GzEZMBcGA1UEAwwQS2VyYXRpbmUgVGVzdCBDQTAeFw0yNjEyMjAwNTIwNDZaFw0z
+NjEyMTcwNTIwNDZaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEG
+CCqGSM49AwEHA0IABH8tnFPIp/D1hBh/AOlCy0ojl+j/Xq6suER7PwPsl7LtG3wE
+dPa6PODz3/0GvOPW+x0mcv1USInCxVcIJj2ZKtOjgZIwgY8wDAYDVR0TAQH/BAIw
+ADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwGgYDVR0RBBMw
+EYIJbG9jYWxob3N0hwR/AAABMB0GA1UdDgQWBBQsCHx/SZD9mkE8vI0RDzc6BFnX
+qjAfBgNVHSMEGDAWgBSY/KyMAEDvwNcbGmsdyStx6BwhCzAKBggqhkjOPQQDAgNI
+ADBFAiEApu+mKDrh/soRRYkoRE5EmKIYeXkCfdK8AS+36lin7ZQCIGd9xNZMjZZm
+TyoDRLJOA9HvXsMxtxdmUkMfkrsLTgBw
+-----END CERTIFICATE-----
+";
+
+const LEAF_KEY_PEM: &str = "\
+-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEINYnv9F/H/YkZIsQ4FMwdctx3NnTB0Rt3djDy1BpvaFJoAoGCCqGSM49
+AwEHoUQDQgAEfy2cU8in8PWEGH8A6ULLSiOX6P9erqy4RHs/A+yXsu0bfAR09ro8
+4PPf/Qa849b7HSZy/VRIicLFVwgmPZkq0w==
+-----END EC PRIVATE KEY-----
+";
+
+/// `stream` once a client's TLS handshake over it has passed.
+fn secured(stream: TcpStream) -> ServerStream<TcpStream> {
+    let config = Arc::new(ServerConfig::from_pem(LEAF_PEM.as_bytes(), LEAF_KEY_PEM.as_bytes()).unwrap());
+    kera_tls::accept(stream, &config).unwrap()
+}
+
+/// Takes one client's SSLRequest and agrees to it.
+fn agree_to_tls(listener: &TcpListener) -> TcpStream {
+    let (mut stream, _) = listener.accept().unwrap();
+    read(&mut stream, false).unwrap();
+    stream.write_all(b"S").unwrap();
+    stream
+}
+
+/// Lets two clients in. From the first it reads nothing more, and it says nothing, until the second has gone, whose every
+/// round it answers with `DELETE 0`. Returns how many the second sent.
+pub(crate) fn deaf(listener: TcpListener, over_tls: bool) -> JoinHandle<usize> {
+    std::thread::spawn(move || {
+        if over_tls { deaf_to_the_first(|| secured(agree_to_tls(&listener))) } else { deaf_to_the_first(|| listener.accept().unwrap().0) }
+    })
+}
+
+fn deaf_to_the_first<S: Read + Write>(accept: impl Fn() -> S) -> usize {
+    let let_in = || {
+        let mut stream = accept();
+        read(&mut stream, false).unwrap();
+        stream.write_all(&[message(b'R', &[0, 0, 0, 0]), ready(b'I')].concat()).unwrap();
+        stream
+    };
+    let _first = let_in();
+    let mut second = let_in();
+    let mut rounds = 0;
+    while let Some((kind, _)) = read(&mut second, true) {
+        match kind {
+            b'X' => break,
+            b'S' => {
+                rounds += 1;
+                second.write_all(&[message(b'1', &[]), message(b'2', &[]), complete("DELETE 0"), ready(b'I')].concat()).unwrap();
+            }
+            _ => {}
+        }
+    }
+    rounds
+}
+
+/// Agrees to one client's SSLRequest, and says nothing to its ClientHello, until it goes.
+pub(crate) fn silent_before_tls(listener: TcpListener) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut agree_to_tls(&listener), &mut std::io::sink());
     })
 }

@@ -34,6 +34,7 @@ It gives up two UPDATEs with `read_timeout=1` in the URL, each waiting for a row
 The one on its own is run by the server all the same once the row is free, and the one in a transaction is rolled back with what its transaction wrote before (#150).
 Every check passed with it against MySQL 8.4.11 and MariaDB 11.8.10 on 24 December 2026, after unknown options in the URL came to be refused (#149); the paths over TLS were not run again.
 Every check passed again against the same two that day, and against MySQL over TLS 1.3 with `tls=required` and with `tls=preferred`, after a URL's secrets came to be kept out of errors (#160) and a TLS option with no TLS to be refused (#161), as `?tls_ca=…` alone was before connecting.
+Every check passed again against the same two on 24 December 2026, and every run over TLS below but those with `require_secure_transport=ON` gave the same results against MySQL 8.4.11, after a wait that runs out came to name its limit (#162): the two UPDATEs get `the MySQL server sent nothing for 1 s (read_timeout), and may still finish the statement`, over TLS too.
 
 Then it checks the options for large volumes on a table of 100,001 rows: `execute_many` a row at a time and with `rewrite_batched_statements`, which has to take 5 executions for 98,000 rows of three parameters, an upsert, and `query_each` streamed and from a cursor, counting the session's `Com_stmt_execute` and `Com_stmt_fetch`, and a callback that stops early.
 These passed against MySQL 8.4 and MariaDB 11 on 20 December 2026.

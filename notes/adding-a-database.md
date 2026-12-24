@@ -185,6 +185,7 @@ Say in the docs whether a batch that fails part way keeps the rows before the er
 - `is_alive` is the cheapest round trip that runs nothing: MySQL's COM_PING, PostgreSQL's Sync alone, Oracle's ping (OCI's `OCIPing`, or the TTC ping).
   The pool calls it only for a connection that has rested longer than `PoolConfig::validation_interval`, and gives it a limit, which the driver sets on its reads for the check alone.
 - `Connect::connect_within` is `connect` with no more time than a limit, for a caller that has just found a connection dead; a driver that waits for a server lowers its own timeout to it.
+- A driver that speaks its protocol over TCP puts a `keratine_db::Socket` under it, under TLS too, and tells it with `set_limit` which limit is in force: `connect_timeout`, what was left of `acquire_timeout`, the check's, or `read_timeout`; `Socket::failure` then turns a failed read into the error that names the limit (#162).
 - `Connect::target` names the database as OpenTelemetry's semantic conventions do, with `system` as their `db.system.name` (`oracle.db` for Oracle), `namespace` as the database or service name, and the host and port; never the password.
   `keratine-otel` needs no change for a new database.
 - `Connect::connection_limit` caps the pool when more connections make no sense, as SQLite's in-memory database caps it at one; a server database leaves it `None`.

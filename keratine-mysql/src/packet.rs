@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 
 use kera_tls::{TlsConfig, TlsStream};
-use keratine_db::DbError;
+use keratine_db::{DbError, Limit, Socket};
 
 use crate::fields::Malformed;
 use crate::frame::{self, Inbox};
@@ -24,14 +24,21 @@ impl From<Malformed> for DbError {
 
 /// What packets travel on: the socket, or TLS over it.
 enum Transport {
-    Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
+    Plain(Socket),
+    Tls(Box<TlsStream<Socket>>),
     /// Only while the socket moves from plain to TLS, or after that failed.
     Gone,
 }
 
-fn lost(error: std::io::Error) -> DbError {
-    broken(&format!("lost the MySQL connection: {}", error))
+impl Transport {
+    /// The error for a read or a write that failed with `error`, which names the limit if one ran out.
+    fn lost(&self, error: &std::io::Error) -> DbError {
+        match self {
+            Transport::Plain(socket) => socket.failure(error),
+            Transport::Tls(tls) => tls.get_ref().failure(error),
+            Transport::Gone => broken("the MySQL connection failed during the TLS handshake"),
+        }
+    }
 }
 
 /// One connection's transport, the bytes read from it that no packet has taken, and the sequence number that both
@@ -46,7 +53,7 @@ pub(crate) struct Channel {
 
 impl Channel {
     pub(crate) fn new(stream: TcpStream) -> Result<Channel, DbError> {
-        Ok(Channel { transport: Transport::Plain(stream), inbox: Inbox::new(), scratch: vec![0u8; 16384], sequence: 0 })
+        Ok(Channel { transport: Transport::Plain(Socket::new(stream, "MySQL")), inbox: Inbox::new(), scratch: vec![0u8; 16384], sequence: 0 })
     }
 
     /// Starts a new command, whose first packet has sequence 0.
@@ -65,23 +72,18 @@ impl Channel {
             match read {
                 Ok(count) => return Ok(count),
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(lost(error)),
+                Err(error) => return Err(self.transport.lost(&error)),
             }
         }
     }
 
     fn write_all(&mut self, bytes: &[u8]) -> Result<(), DbError> {
-        match &mut self.transport {
-            Transport::Plain(socket) => {
-                socket.write_all(bytes).map_err(lost)?;
-                socket.flush().map_err(lost)
-            }
-            Transport::Tls(tls) => {
-                tls.write_all(bytes).map_err(lost)?;
-                tls.flush().map_err(lost)
-            }
-            Transport::Gone => Err(broken("the MySQL connection failed during the TLS handshake")),
-        }
+        let written = match &mut self.transport {
+            Transport::Plain(socket) => socket.write_all(bytes).and_then(|_| socket.flush()),
+            Transport::Tls(tls) => tls.write_all(bytes).and_then(|_| tls.flush()),
+            Transport::Gone => return Err(broken("the MySQL connection failed during the TLS handshake")),
+        };
+        written.map_err(|error| self.transport.lost(&error))
     }
 
     pub(crate) fn read_packet(&mut self) -> Result<Vec<u8>, DbError> {
@@ -141,11 +143,12 @@ impl Channel {
         }
     }
 
-    pub(crate) fn set_read_timeout(&self, timeout: Option<std::time::Duration>) {
-        let _ = match &self.transport {
-            Transport::Plain(socket) => socket.set_read_timeout(timeout),
-            Transport::Tls(tls) => tls.get_ref().set_read_timeout(timeout),
-            Transport::Gone => Ok(()),
-        };
+    /// Holds each wait for the server from now on to `limit`, or to none.
+    pub(crate) fn set_limit(&mut self, limit: Option<Limit>) {
+        match &mut self.transport {
+            Transport::Plain(socket) => socket.set_limit(limit),
+            Transport::Tls(tls) => tls.get_mut().set_limit(limit),
+            Transport::Gone => {}
+        }
     }
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kera_tls::{TlsConfig, TrustAnchors};
-use keratine_db::{Connection, DbError, ErrorKind, Fetch, Row, TransactionOptions, Value};
+use keratine_db::{Connection, DbError, ErrorKind, Fetch, Limit, Row, TransactionOptions, Value};
 
 use crate::auth::{self, CACHING_SHA2};
 use crate::batch;
@@ -30,8 +30,8 @@ pub struct MySqlConnection {
     rewrites_batches: bool,
     /// The server's max_allowed_packet, read the first time a batch is rewritten.
     max_packet: Option<usize>,
-    /// How long a statement waits for each read of its reply, which a check of the connection sets aside.
-    read_timeout: Option<Duration>,
+    /// `read_timeout`, which each read of a statement's reply is held to, and which a check of the connection sets aside.
+    limit: Option<Limit>,
 }
 
 /// ER_UNKNOWN_STMT_HANDLER: the server no longer has a statement that the cache holds.
@@ -170,13 +170,13 @@ fn parse_handshake(payload: &[u8]) -> Result<Handshake, DbError> {
     Ok(Handshake { capabilities, scramble, plugin, server_version: String::from_utf8_lossy(&server_version).to_string() })
 }
 
-fn connect_socket(options: &MySqlOptions) -> Result<TcpStream, DbError> {
+fn connect_socket(options: &MySqlOptions, limit: Duration) -> Result<TcpStream, DbError> {
     let addresses = (options.host.as_str(), options.port)
         .to_socket_addrs()
         .map_err(|e| DbError::connection(&format!("cannot resolve {}: {}", options.host, e)))?;
     let mut last = format!("no address for {}", options.host);
     for address in addresses {
-        match TcpStream::connect_timeout(&address, options.connect_timeout) {
+        match TcpStream::connect_timeout(&address, limit) {
             Ok(stream) => return Ok(stream),
             Err(error) => last = format!("cannot connect to {}: {}", address, error),
         }
@@ -185,11 +185,12 @@ fn connect_socket(options: &MySqlOptions) -> Result<TcpStream, DbError> {
 }
 
 impl MySqlConnection {
-    pub(crate) fn open(options: &MySqlOptions) -> Result<MySqlConnection, DbError> {
-        let stream = connect_socket(options)?;
+    /// Connects and logs in, holding each wait on the way to `limit`.
+    pub(crate) fn open(options: &MySqlOptions, limit: Limit) -> Result<MySqlConnection, DbError> {
+        let stream = connect_socket(options, limit.length())?;
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(options.connect_timeout));
         let mut channel = Channel::new(stream)?;
+        channel.set_limit(Some(limit));
 
         let handshake = parse_handshake(&channel.read_packet()?)?;
         let mut wanted = CLIENT_LONG_PASSWORD
@@ -262,15 +263,15 @@ impl MySqlConnection {
             },
             rewrites_batches: options.rewrite_batched_statements,
             max_packet: None,
-            read_timeout: options.read_timeout,
+            limit: options.read_timeout.map(Limit::ReadTimeout),
         };
         if options.statement_cache > 0 {
             // The server holds at most max_prepared_stmt_count statements for all its connections.
             let most = connection.max_prepared_statements()?;
             connection.statements = Statements::new(options.statement_cache.min(most));
         }
-        // Until here every answer had `connect_timeout` to come.
-        connection.channel.set_read_timeout(options.read_timeout);
+        // Until here every answer had `limit` to come.
+        connection.channel.set_limit(connection.limit);
         Ok(connection)
     }
 
@@ -1019,9 +1020,9 @@ impl Connection for MySqlConnection {
 
     /// COM_PING, whose answer is waited for as long as `limit` for each read.
     fn is_alive(&mut self, limit: Duration) -> bool {
-        self.channel.set_read_timeout(Some(limit));
+        self.channel.set_limit(Some(Limit::LivenessCheck(limit)));
         let is_alive = self.ping().is_ok();
-        self.channel.set_read_timeout(self.read_timeout);
+        self.channel.set_limit(self.limit);
         is_alive
     }
 }

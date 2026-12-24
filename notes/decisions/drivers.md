@@ -280,6 +280,21 @@ That is the application's to write, by `db.target().system`, as `example-todo` d
   Sending PostgreSQL's CancelRequest or MySQL's `KILL QUERY` over a second connection was left out: it needs a server that answers, which is what is missing, and it would add another connect to the wait.
 - **The limit is for each read,** as in both JDBC drivers, so a result that keeps coming may take longer, and a write to a server that takes nothing is not bounded.
 
+### The message says which limit ran out (#162)
+
+Linux reports a socket's timeout as `Resource temporarily unavailable (os error 11)`, and both drivers passed that on, so a log said neither that a limit had run out nor which setting to change.
+The message is now `the PostgreSQL server sent nothing for 30 s (read_timeout), and may still finish the statement`, and the kind is still `Connection`, by which the pool closes the connection.
+
+- **One socket has four limits in turn, so it carries the one in force.**
+  `connect_timeout` holds until the login is over, `read_timeout` from then on, and the pool's check of a resting connection sets its own for one round trip.
+  The fourth is what was left of `acquire_timeout`, where the pool opens a connection in place of a dead one: naming `connect_timeout` there would give a length that nobody had set.
+  `keratine_db::Limit` has the four, and a driver sets one where it used to set a bare duration.
+- **`keratine_db::Socket` does it for both drivers,** since the rule was the same text in each, and a third driver would have to find it out again; it takes the server's name for its messages and knows no database.
+- **It keeps the message beside giving it as the read's error,** because `kera-tls` puts an error of its own in the socket's place, `no whole TLS record has come yet`; the driver asks the socket after a failure, as `keratine-client` does.
+  In the TLS handshake the socket is gone with the failure, and there `kera-tls` quotes the socket's error, so the message comes through behind `the TLS handshake with the MySQL server failed`.
+- **That the server may still finish the statement is in the message,** and only in `read_timeout`'s, since it is what someone who reads the log has to know before running the statement again, and the documentation is a step further away.
+- **`cannot connect to …: connection timed out`** is left as it was: it comes from connecting, says what happened, and names no error number.
+
 ## Large results and batches
 
 Batch jobs read results larger than memory and write rows by the hundred thousand, and Connector/J has options for both: `setFetchSize(Integer.MIN_VALUE)` to stream, `useCursorFetch` with a fetch size to read from a server-side cursor, and `rewriteBatchedStatements` to send an INSERT batch as one statement of many rows.

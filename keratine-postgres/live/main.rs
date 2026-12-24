@@ -426,6 +426,7 @@ fn read_timeouts(db: &Database, hasty: &Database) -> Result<(), DbError> {
             let took = started.elapsed();
             println!("read_timeout=1: {:?} after {:?}: {}", lost.kind(), took, lost);
             assert_eq!(lost.kind(), ErrorKind::Connection);
+            assert!(lost.message().contains("sent nothing for 1 s (read_timeout)"));
             assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(5));
             Ok(())
         })?;

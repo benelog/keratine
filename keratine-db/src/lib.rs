@@ -51,6 +51,7 @@ mod params;
 mod pool;
 mod pooled;
 mod row;
+mod socket;
 mod transaction;
 mod value;
 
@@ -64,6 +65,7 @@ pub use params::{BatchParams, Params};
 pub use pool::{PoolConfig, PoolState, PoolView};
 pub use pooled::PooledConnection;
 pub use row::Row;
+pub use socket::{Limit, Socket};
 pub use transaction::{Isolation, Transaction, TransactionOptions};
 pub use value::{FromValue, Value};
 

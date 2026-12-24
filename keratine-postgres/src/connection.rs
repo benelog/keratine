@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kera_tls::{TlsConfig, TrustAnchors};
-use keratine_db::{Connection, DbError, ErrorKind, Fetch, Row, TransactionOptions, Value};
+use keratine_db::{Connection, DbError, ErrorKind, Fetch, Limit, Row, TransactionOptions, Value};
 
 use crate::channel::Channel;
 use crate::message::{broken, Fields, Message, Writer};
@@ -33,8 +33,8 @@ pub struct PostgresConnection {
     fetch: Fetch,
     /// Whether `execute_many` sends an INSERT's rows as statements of many rows.
     rewrites_inserts: bool,
-    /// How long a statement waits for each read of its reply, which a check of the connection sets aside.
-    read_timeout: Option<Duration>,
+    /// `read_timeout`, which each read of a statement's reply is held to, and which a check of the connection sets aside.
+    limit: Option<Limit>,
 }
 
 /// The statements that a connection keeps parsed, by their SQL text, under names of their own, so that a statement
@@ -254,13 +254,13 @@ pub(crate) fn data_row(body: &[u8], types: &[u32]) -> Result<Vec<Value>, DbError
     Ok(values)
 }
 
-fn connect_socket(options: &PostgresOptions) -> Result<TcpStream, DbError> {
+fn connect_socket(options: &PostgresOptions, limit: Duration) -> Result<TcpStream, DbError> {
     let addresses = (options.host.as_str(), options.port)
         .to_socket_addrs()
         .map_err(|e| DbError::connection(&format!("cannot resolve {}: {}", options.host, e)))?;
     let mut last = format!("no address for {}", options.host);
     for address in addresses {
-        match TcpStream::connect_timeout(&address, options.connect_timeout) {
+        match TcpStream::connect_timeout(&address, limit) {
             Ok(stream) => return Ok(stream),
             Err(error) => last = format!("cannot connect to {}: {}", address, error),
         }
@@ -369,11 +369,12 @@ fn authenticate(channel: &mut Channel, options: &PostgresOptions) -> Result<(), 
 }
 
 impl PostgresConnection {
-    pub(crate) fn open(options: &PostgresOptions) -> Result<PostgresConnection, DbError> {
-        let stream = connect_socket(options)?;
+    /// Connects and logs in, holding each wait on the way to `limit`.
+    pub(crate) fn open(options: &PostgresOptions, limit: Limit) -> Result<PostgresConnection, DbError> {
+        let stream = connect_socket(options, limit.length())?;
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(options.connect_timeout));
         let mut channel = Channel::new(stream);
+        channel.set_limit(Some(limit));
         negotiate_tls(&mut channel, options)?;
 
         let mut parameters = vec![("user", options.user.as_str()), ("client_encoding", "UTF8")];
@@ -395,14 +396,14 @@ impl PostgresConnection {
                 _ => Fetch::Stream,
             },
             rewrites_inserts: options.rewrite_batched_inserts,
-            read_timeout: options.read_timeout,
+            limit: options.read_timeout.map(Limit::ReadTimeout),
         };
         // ParameterStatus and BackendKeyData, then ReadyForQuery.
         let outcome = connection.read_round(&mut Sink::Discard)?;
         if let Some(error) = outcome.error {
             return Err(error);
         }
-        connection.channel.set_read_timeout(options.read_timeout);
+        connection.channel.set_limit(connection.limit);
         Ok(connection)
     }
 
@@ -923,9 +924,9 @@ impl Connection for PostgresConnection {
         if send(&mut self.channel, |out| out.sync()).is_err() {
             return false;
         }
-        self.channel.set_read_timeout(Some(limit));
+        self.channel.set_limit(Some(Limit::LivenessCheck(limit)));
         let answered = self.read_round(&mut Sink::Discard);
-        self.channel.set_read_timeout(self.read_timeout);
+        self.channel.set_limit(self.limit);
         matches!(answered, Ok(outcome) if outcome.error.is_none())
     }
 }
