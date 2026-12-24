@@ -1,0 +1,31 @@
+"""An application on Keratine."""
+
+# Fill in these two, and nothing else, before the first build.
+
+# The commit of https://github.com/benelog/keratine to build with, in full. In the checkout that this
+# directory was copied from, `git rev-parse HEAD` prints it.
+KERATINE_COMMIT = ""
+
+# The absolute path of the directory `rattle` in a checkout of Rattle, whose compiler is built: /home/me/rattle/rattle.
+# On a machine that has it elsewhere, user.bazelrc, which git ignores, wins with
+# `common --override_module=rattle=/another/path/rattle/rattle`.
+RATTLE = ""
+
+module(name = "app")
+
+KERATINE_COMMIT or fail("KERATINE_COMMIT is empty: fill it in at the top of MODULE.bazel")
+
+RATTLE or fail("RATTLE is empty: fill it in at the top of MODULE.bazel")
+
+bazel_dep(name = "keratine")
+git_override(
+    module_name = "keratine",
+    commit = KERATINE_COMMIT,
+    remote = "https://github.com/benelog/keratine.git",
+)
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = RATTLE,
+)

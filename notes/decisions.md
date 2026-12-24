@@ -13,7 +13,7 @@ The limit was 300 lines until 21 December 2026, set when one file of 1,094 lines
 - `decisions/network-drivers.md`, the drivers over the network: "A server that goes silent (#150)", "MySQL details", "PostgreSQL in Rattle", "libSQL over HTTP".
 - `decisions/keratine-db.md`, `keratine-db`: "keratine-db as a whole (#27)", "The pool's size, and its handoff (#66)", "Past 16 processors, and a handoff to the woken (#78)", "A connection's state between statements (#96, #100, #107, #108)".
 - `decisions/migrations.md`, schema migrations: "Schema migrations: `keratine-migrate` (#184)".
-- `decisions/building.md`, building a program: "A release build: `--config=release` (#57)", "Editing without the proof: `--config=unproved` (#167)".
+- `decisions/building.md`, building a program: "A release build: `--config=release` (#57)", "Editing without the proof: `--config=unproved` (#167)", "Modules to copy: `starter/` (#185)".
 - `decisions/routes.md`, routes, filters and handlers: "A filter that fails (#155)", "A group, and the filters for its prefix (#114, #156)", "What a check found, for the handler: `guarded` (#157)", "A handler's state: `with` (#168)", "Two routes of the same shape (#153)", "CORS: `keratine-cors` (#183)".
 - `decisions/requests.md`, what a request carries: "What the parser refuses (#136)", "A parameter read as a type (#172)", "A form with files: `kera-multipart` (#182)".
 - `decisions/responses.md`, responses and errors: "A response's body (#159)", "A body made as it is sent (#180)", "Server-sent events (#181)", "A file name in `attachment` (#154)", "Cookies (#151, #166)", "A header that can't be sent (#152)", "An error's headers, code and cause (#158)".

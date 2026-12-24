@@ -21,6 +21,26 @@ The last section lists the Rust habits that break in Rattle.
 - **Bazel**, in the version that Keratine's `.bazelversion` names.
   `bazelisk` reads that file.
 
+## A new project: copy a starter
+
+Keratine's checkout has two whole applications to start from, each a Bazel module of its own that its maintainers build against `main`:
+
+- `starter/web`: one `POST` route with JSON both ways, a test, a logger, a stop on SIGTERM, and `--config=release` and `--config=unproved`.
+- `starter/sqlite`: the same with a table in SQLite made by `keratine_migrate`, the toolchain block, and `//:app_unproved` in place of `--config=unproved`.
+
+```sh
+git clone --depth 1 https://github.com/benelog/keratine.git
+cp -r keratine/starter/web myapp          # with its dot files
+git -C keratine rev-parse HEAD            # the value of KERATINE_COMMIT
+```
+
+Two values at the top of `myapp/MODULE.bazel` are empty and have to be filled in: `KERATINE_COMMIT`, in full, and `RATTLE`, the absolute path of `rattle/rattle` with its built compiler.
+Until they are, a build stops with `KERATINE_COMMIT is empty: fill it in at the top of MODULE.bazel`, or the same of `RATTLE`.
+On another machine, `common --override_module=rattle=/its/path` in `user.bazelrc`, which git ignores, wins over `RATTLE`.
+To move `starter/sqlite` to a newer Keratine, change the commit and compare the end of `MODULE.bazel`, from `rules_rust` on, with Keratine's.
+
+Prefer a copy over writing the files below from memory; they are explained here for a project that exists already, or that needs more than the starter has.
+
 ## The project's files
 
 ```
@@ -61,6 +81,7 @@ common --override_module=rattle=/path/to/rattle/rattle
 
 Only the root module may say where Rattle is, so this line is the project's own even though Keratine has the same one.
 A team keeps the path out of git by writing `try-import %workspace%/user.bazelrc` in `.bazelrc` and the line above in `user.bazelrc`, which `.gitignore` names.
+The starters name the path in `MODULE.bazel` instead, with `local_path_override(module_name = "rattle", path = RATTLE)`.
 
 `BUILD.bazel`:
 

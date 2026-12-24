@@ -61,6 +61,9 @@ Rattle runs on x86-64 Linux with AVX2 only (WSL2 on Windows, a Linux virtual mac
 It has no releases and no package registry: the compiler is built from a checkout (`cd rattle/rattle && ./bootstrap.sh`, several hours), and a program is a Bazel module that takes Keratine as another Bazel module.
 Check for `rattle/rattle/build/rattle` before starting a bootstrap, and ask the user where their Rattle checkout is rather than cloning another.
 
+**Start a new project from a copy** of `starter/web` in Keratine's checkout, or of `starter/sqlite` for SQLite, and fill in `KERATINE_COMMIT` and `RATTLE` at the top of its `MODULE.bazel` ([references/setup.md](references/setup.md)).
+What follows is the least that a project has, for reading one that exists.
+
 `MODULE.bazel`:
 
 ```starlark
@@ -381,7 +384,7 @@ Rattle's Rust dialect differs from Rust in places that matter; [references/setup
 
 | Task | Read |
 |---|---|
-| Labels for every crate, SQLite's extra steps, running and shipping the binary, Rust habits that break in Rattle | [references/setup.md](references/setup.md) |
+| Starting from a copy of `starter/`, labels for every crate, SQLite's extra steps, running and shipping the binary, Rust habits that break in Rattle | [references/setup.md](references/setup.md) |
 | Routing, `Request`, `Response`, errors, filters, cookies, the server's limits and timeouts, observers, gzip with `keratine_gzip`, CORS with `keratine_cors`, static files with `keratine_static` | [references/web.md](references/web.md) |
 | Drivers and URLs, parameters, rows, transactions, large results, batches, pools, errors, locks, migrations with `keratine_migrate` | [references/database.md](references/database.md) |
 | `TestClient`, a handler alone, a database in tests, the test's `BUILD.bazel` | [references/testing.md](references/testing.md) |

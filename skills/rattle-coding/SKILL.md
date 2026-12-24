@@ -203,6 +203,11 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   A scratch module with `bazel_dep(name = "keratine")` and `local_path_override` built `@keratine//keratine-core:keratine` proved, and ran; its root `.bazelrc` still had to point at Rattle with `--override_module`, since only the root module may.
   One that used `keratine-sqlite` also needed the `rules_rust` block in its own `MODULE.bazel`, `build --@rules_rust//rust/toolchain/channel=nightly`, and `cc_deps` and `axioms` on its binary.
   Its first build proved std again, in its own output base, and took 16 minutes on 8 cores.
+- **`MODULE.bazel` can name Rattle's path too, and refuse an empty one.**
+  `local_path_override(module_name = "rattle", path = RATTLE)` in the root module does what `--override_module=rattle=` does (#185), and the flag wins if both are there.
+  There is no `if` in the file, but `RATTLE or fail("RATTLE is empty: …")` as a line of its own stops the build with `Error in fail: RATTLE is empty: …`.
+- **Bazelisk doesn't pass SIGTERM on to what `bazel run` started.**
+  Bazel becomes the program that it runs, but where `bazel` is Bazelisk, that stays as the parent and ignores the signal, so a script that sent SIGTERM to `$!` waited for ever (#185); `pgrep -P` finds the program, and Bazelisk then exits with its status.
 - **Keep `.claude/` and other checkouts out of `//...`.**
   With git worktrees under `.claude/worktrees/`, `bazel test //...` stopped with `error loading package '.claude/worktrees/.../external/rules_shell+/tests/runfiles'`.
   A `.bazelignore` with the line `.claude` fixes it.

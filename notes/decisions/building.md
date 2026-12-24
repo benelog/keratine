@@ -139,3 +139,33 @@ Rejected:
 - **`bazel run //:app.dev`**, Rattle's own fast loop: it rechecks the proof of what changed and doesn't run the program, and a program that isn't being proved has no use for it.
 - **An `alias` that selects between the two targets of `example-todo`.**
   It would let `--config=unproved` reach a program that links C, but the proved program would have to give its name to the alias, and with it `bazel-bin/example-todo/todo`, which the documents and `tools/rollout/run.sh` are given, and the crate's name in the test's `axioms`.
+
+## Modules to copy: `starter/` (#185)
+
+A new application was put together from the pieces in `README.md`, and nothing built those pieces, so a renamed label or flag could break them unseen.
+`example-todo` isn't a thing to copy, since its labels start with `//` and it shows every crate at once.
+
+`starter/web` and `starter/sqlite` are Bazel modules of their own that build once two values are filled in, and `tools/starter.sh` copies each out of the checkout and builds, proves, tests and serves it.
+
+- **Two directories, not one with a part to delete.**
+  SQLite reaches into four files: the toolchain in `MODULE.bazel`, a flag in `.bazelrc`, `cc_deps`, `axioms` and a second target in `BUILD.bazel`, and the code.
+  A part to delete in each is the same chance to get it wrong that the starter is there to end, and what is left after deleting would need a test of its own, with a script that deletes.
+  The cost is about 80 lines of `main.rs` and the head of `MODULE.bazel` twice.
+- **Both values are at the top of `MODULE.bazel`, and an empty one stops the build by its name.**
+  A `MODULE.bazel` has no `if`, but it takes a constant and an `or`, so `RATTLE or fail("RATTLE is empty: fill it in at the top of MODULE.bazel")` prints just that, before anything is fetched.
+  A commit can stand only in `MODULE.bazel`, and Rattle's path can too, by `local_path_override`, which the root module may write as it may pass `--override_module`; the flag wins over it, so `user.bazelrc` still serves a machine that has Rattle elsewhere.
+  A value that isn't empty but wrong is left to Bazel, whose `local_path_override` says `The repository's path is "…" … but it does not exist or is not a directory`.
+- **It is copied with `cp -r` out of a checkout.**
+  The checkout gives the commit to fill in as well, so the copy and the Keratine it names are of one time.
+  A template repository on GitHub was rejected: it is a second place to keep up to date, which no test here would build.
+- **The route takes and gives JSON, and the rest is what every program needs**: `json_fields!`, `with`, a logger written from a thread of its own, a stop on SIGTERM, and the exit statuses 1 and 2 of `example-todo`.
+  There is no `/health`, HTTP/2, TLS or tracing, which `README.md` shows how to add; what is in a starter gets copied by people who don't need it.
+- **`starter/sqlite` opens its database by URL, through `Drivers`,** so that another database is another driver and no other call.
+  It has no `unproved` config, since the program couldn't select on it ("A program that links C takes a second target" above), and Bazel says so if one is asked for: `Config value 'unproved' is not defined in any .rc file`.
+
+`.bazelignore` names `starter`, so `bazel test //...` doesn't descend into it, and the check is a script rather than a test:
+
+- It runs Bazel, in an output base of its own, which a test under Bazel's sandbox can't do well, and it may fetch modules from Bazel's registry, which Keratine's own tests don't.
+- It takes Keratine from the working tree by `--override_module`, so uncommitted changes are tested; `git_override` and the commit are written but not fetched, and were checked by hand.
+- It compares `.bazelversion` and the toolchain block with Keratine's first, since a copy that lags behind might still build here.
+- It shares the checkout's disk cache, but a crate of Keratine is `external/keratine+/…` there and has other actions than in Keratine's own build, so the first run after a change to a crate proves that crate a second time.

@@ -1,3 +1,5 @@
 .claude
+# Modules of their own, to be copied out, which tools/starter.sh builds.
+starter
 # A convenience symlink left by Bazel under the checkout's old name, which //... would otherwise load.
 bazel-rattle-web

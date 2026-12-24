@@ -54,3 +54,15 @@ cp -L bazel-bin/example-todo/todo /tmp/todo
 tools/rollout/run.sh /tmp/todo 0 15
 kind delete cluster --name keratine-rollout
 ```
+
+## The starters
+
+`tools/starter.sh [web] [sqlite]` does with `starter/web` and `starter/sqlite` what `README.md` ("Using Keratine in your project") tells a user to do, against the working tree, and prints `all starters passed` or what failed.
+For each it copies the directory to a new one under `$TMPDIR`, sees a build name each value that is missing, fills both in, runs `bazel test //...`, and serves the unproved, the proved and the release build on a free port, each until it has answered a request and exited with 0 on SIGTERM.
+It takes Rattle's path and the disk cache from `user.bazelrc`, needs `curl` and `pgrep`, and may fetch modules from Bazel's registry.
+What it started is gone when it ends, the copy's Bazel server and output base included.
+
+On 25 December 2026, with 3 of 8 cores and other sessions building beside it, `starter/web` took 8 and a half minutes the first time, nearly all of it in proving Keratine's crates under their labels in another module, and about half a minute again from the disk cache; `starter/sqlite` took 5 minutes after it.
+Without a `--disk_cache` in `user.bazelrc` every run proves everything again, the standard library too.
+
+`notes/decisions/building.md` ("Modules to copy: `starter/` (#185)") says why it is a script and not a test.

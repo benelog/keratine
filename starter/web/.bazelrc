@@ -1,0 +1,10 @@
+# The build to deploy, proved and at O3: bazel build --config=release //:app
+build:release --@keratine//:release
+
+# No proof, for the loop of editing and running: bazel run --config=unproved //:app
+build:unproved --@keratine//:unproved
+
+test --test_output=errors
+
+# What only this machine needs, such as another path of Rattle or a --disk_cache. Git ignores it.
+try-import %workspace%/user.bazelrc

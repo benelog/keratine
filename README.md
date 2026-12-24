@@ -119,6 +119,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `kera-embed` | `kera_embed` | Files built into a program at build time, in place of `include_bytes!`, each with its SHA-256 and, if asked, a gzip copy |
 | `example-todo` | | A todo list with a JSON API and a page from a template, on SQLite, MySQL, PostgreSQL or a libSQL server by a URL |
 | `example-stream` | | An export and server-sent events whose bodies are made as they are sent, for `curl -N`, and a page that shows the events |
+| `starter/web`, `starter/sqlite` | | Two applications to copy as the start of a new one, each a Bazel module of its own |
 
 ## Requirements
 
@@ -139,6 +140,29 @@ A server that calls nothing by name runs on either; `notes/decisions/client.md` 
 ## Using Keratine in your project
 
 Rattle has no package registry: a program is a Bazel module, and it takes Keratine as another Bazel module.
+
+`starter/web` is such a module, whole and short: one route that takes and gives JSON, a test, a logger, a stop on SIGTERM, and the release and unproved builds.
+`starter/sqlite` is the same with a table in SQLite, whose steps are the ones most easily got wrong.
+Copy the one you want out of a checkout, and fill in the two values at the top of its `MODULE.bazel`: the commit of Keratine, and the path of Rattle.
+
+```sh
+git clone --depth 1 https://github.com/benelog/keratine.git
+cp -r keratine/starter/web myapp
+git -C keratine rev-parse HEAD      # KERATINE_COMMIT in myapp/MODULE.bazel, with RATTLE beside it
+cd myapp
+bazel test //...                    # proves it and tests it
+bazel run --config=unproved //:app  # serves on http://localhost:8080 with no proof; //:app_unproved with SQLite
+```
+
+```sh
+$ curl -d '{"name": "Keratine"}' localhost:8080/greetings
+{"message":"Hello, Keratine"}
+```
+
+A build before that stops with the name of the value that is missing.
+`tools/starter.sh` builds and serves both copies against Keratine's own working tree, so they follow its labels and flags.
+
+The rest of this section says what each piece is, for a program that puts them together itself or adds to them.
 
 `MODULE.bazel` in your project names both, and says where Keratine is:
 
@@ -162,6 +186,8 @@ git_override(
 ```
 common --override_module=rattle=/path/to/rattle/rattle
 ```
+
+The starter names that path in `MODULE.bazel` instead, with `local_path_override(module_name = "rattle", path = ...)`, so that both values are in one file; the line above wins over it, on a machine that has Rattle elsewhere.
 
 `BUILD.bazel` lists the crates that a program uses, each by its label in Keratine, with `@rattle//library/std` always among them:
 
@@ -683,6 +709,7 @@ bazel run //example-todo:todo_unproved    # the same with no proof, for trying a
 bazel run --config=release //example-todo:todo   # the same, built at O3, as it would be deployed
 bazel run //example-todo:todo -- --db postgres://user:password@127.0.0.1:5432/todo   # the same, on PostgreSQL
 bazel run //example-todo:todo -- --db http://127.0.0.1:8099                          # the same, on a libSQL server
+tools/starter.sh                          # build, prove and serve the modules of starter/, which //... leaves out
 ```
 
 The first build also proves Rattle's standard library, which took 10 minutes on 8 cores.
