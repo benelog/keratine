@@ -2,7 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kera_json::{FromJson, Json, JsonError, ToJson};
+use kera_json::json_fields;
 
 /// The current time in milliseconds since the Unix epoch, which is how a todo keeps its creation time.
 ///
@@ -24,11 +24,7 @@ pub struct Todo {
     pub created_at: i64,
 }
 
-impl ToJson for Todo {
-    fn to_json(&self) -> Json {
-        Json::object().with("id", self.id).with("title", &self.title).with("done", self.done).with("createdAt", self.created_at)
-    }
-}
+json_fields!(ToJson for Todo { id: "id", title: "title", done: "done", created_at: "createdAt" });
 
 /// What a client may send to create or change a todo: each field is optional, and a create needs a title.
 #[derive(Debug, Default)]
@@ -37,11 +33,4 @@ pub struct TodoInput {
     pub done: Option<bool>,
 }
 
-impl FromJson for TodoInput {
-    fn from_json(json: &Json) -> Result<TodoInput, JsonError> {
-        if json.as_object().is_none() {
-            return Err(JsonError::new("expected an object"));
-        }
-        Ok(TodoInput { title: json.opt_str_field("title")?, done: json.opt_bool_field("done")? })
-    }
-}
+json_fields!(FromJson for TodoInput { title: "title", done: "done" });

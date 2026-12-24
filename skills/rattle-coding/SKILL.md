@@ -387,6 +387,11 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   The function that takes the closure has no `Fn` bound then, so nothing gives the closure's parameters their types: `with(&todos, |todos, req| …)` was refused with `error: this needs a type annotation`, and `|todos: &Todos, req: &Request|` ended it.
 - **A method generic over `FromStr` that prints `T::Err` proved with no answer.**
   `keratine-core`'s `param_as<T>` with `where T: FromStr, T::Err: Display` (#172) was read at `bool`, `u32`, `f64` and an enum whose `Err` is a `String`; `ParseBoolError` prints ``provided string was not `true` or `false` `` and `ParseIntError` as Rust's does.
+- **A `#[macro_export]` macro that writes impls works from another crate and through a re-export, and proved with no answer.**
+  `kera-json`'s `json_fields!` (#178), passed on by `keratine` with `pub use kera_json::json_fields`, ran in `keratine-test`, which doesn't list `kera_json`, since every path in it starts with `$crate` or `::std`.
+  A list is made complete by a pattern with no `..`, `let Self { $($field: _),* } = self;`, whose error is ``some fields are missing: `y` `` at the macro's call, and a rule that starts with a word, as `(ToJson for $name:ty { … })`, goes before the one that starts with `$name:ty`.
+- **A `macro_rules!` can be a derive.**
+  There are no procedural macros, but `#[macro_derive(attributes(json))]` on a macro with `derive() (…struct…) => {…}` rules makes `#[derive(NAME)]` run it, with `#[json("key")]` on the fields for it to read (Rattle's `docs/MACROS.md`, "A derive's helper attributes"); one that wrote a `ToJson` compiled unproved in a scratch crate (#178).
 - **An `Arc<dyn T>` of another crate's trait, with `Send + Sync` as supertraits, proved with no answer, and so did a `Drop` on a struct that holds one.**
   `kera-h2`'s `trait Room: Send + Sync` (#63), held as `Option<Arc<dyn Room>>` in `ServerConnection`, which sits in a `Mutex` shared by threads and now has a `Drop` that gives its room back, took `keratine-core`'s `Budget` as `let room: Arc<dyn kera_h2::Room> = shared.budget.clone();`, and the build proved both crates as written.
 

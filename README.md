@@ -44,6 +44,9 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   A panic in Rattle aborts the process, so every method that reads request input returns a `Result`, and `?` turns an error into an error response.
   `req.param_as::<bool>("done")?` reads a parameter as any type with a `FromStr`, an application's own enum too, and answers 400 for one that doesn't parse.
   An `HttpError` carries the headers that its response needs, such as a 401's `WWW-Authenticate`, and a code that a client can test, onto the default page and the application's own.
+* **JSON from one list of fields.**
+  `json_fields!(Todo { id: "id", created_at: "createdAt" })` writes the code that turns a struct into JSON and reads it back, or one of the two alone, and a field of the struct that the list forgets is a compile error.
+  A body that doesn't fit answers 400 with the path to what is wrong, as `field '[2].title' is not a string`.
 * **A database layer of its own.**
   SQLite comes linked from source, and the MySQL and PostgreSQL drivers speak their databases' protocols in Rattle, with no C client library, over TLS 1.3 if asked.
   A libSQL server, such as Turso's, is reached by Hrana over HTTP, through the HTTP client.
@@ -84,7 +87,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `keratine-cors` | `keratine_cors` | CORS for an application or a group: preflights, the headers on every response, and `Vary` |
 | `keratine-tls` | `keratine_tls` | HTTPS for the server: TLS 1.3 from `kera-tls` under a listener, with `h2` and `http/1.1` by ALPN |
 | `keratine-static` | `keratine_static` | Static files built into the program, served with a type by extension, an `ETag`, 304s and byte ranges |
-| `kera-json` | `kera_json` | JSON values, parsing and writing |
+| `kera-json` | `kera_json` | JSON values, parsing and writing, and a macro that converts a struct both ways from one list of its fields |
 | `kera-log` | `kera_log` | Logging: levels, named loggers, appenders, rolling files and patterns, with a logger passed as a value, and appenders written from a thread of their own |
 | `kera-time` | `kera_time` | Instants, the Gregorian calendar from 0000 to 9999, zones as fixed offsets, and RFC 3339 read with any offset and written in UTC |
 | `kera-sha` | `kera_sha` | SHA-1, SHA-256, SHA-384 and SHA-512, HMAC-SHA-256 and HMAC-SHA-384, HKDF, and PBKDF2-HMAC-SHA-256 |

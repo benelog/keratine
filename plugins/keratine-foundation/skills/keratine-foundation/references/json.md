@@ -1,7 +1,7 @@
 # JSON: `kera-json`
 
 `kera-json` is a JSON value, a parser and a writer, over Rattle's std alone.
-A Keratine app gets it through `keratine` (`keratine::{Json, ToJson, FromJson, JsonError}` are the same types), and any other Rattle program takes it by itself.
+A Keratine app gets it through `keratine` (`keratine::{json_fields, Json, ToJson, FromJson, JsonError}` are the same items), and any other Rattle program takes it by itself.
 
 ```starlark
 deps = [
@@ -11,11 +11,11 @@ deps = [
 ```
 
 ```rust
-use kera_json::{FromJson, Json, JsonError, ToJson};
+use kera_json::{json_fields, FromJson, Json, JsonError, ToJson};
 ```
 
-The whole public API is `Json`, `JsonError`, `ToJson` and `FromJson`.
-There is no derive, no `json!` macro, no `Serialize`/`Deserialize`, no `serde_json::Value`, no `Map` type and no streaming reader: nothing reflects over a type, and a type converts by code that it writes.
+The whole public API is `Json`, `JsonError`, `ToJson`, `FromJson` and the macro `json_fields!`.
+There is no derive, no `json!` macro, no `Serialize`/`Deserialize`, no `serde_json::Value`, no `Map` type and no streaming reader: nothing reflects over a type, and a type converts by code that it writes or that `json_fields!` writes for it.
 
 ## The value
 
@@ -101,7 +101,41 @@ for (key, member) in value.as_object().ok_or_else(|| JsonError::new("expected an
 `as_i64` is `None` for a `Float`, so `1.0` and `1e2` are not integers to `i64_field`; `as_f64` takes both.
 A field helper on a value that is not an object reports the field as missing.
 
+## A struct converts by a list of its fields
+
+```rust
+use kera_json::json_fields;      // or keratine::json_fields; nothing else has to be imported
+
+pub struct Todo { pub id: i64, pub title: String, pub created_at: i64 }
+json_fields!(Todo { id: "id", title: "title", created_at: "createdAt" });       // ToJson and FromJson
+
+pub struct Summary { pub count: usize, pub tags: Vec<String> }
+json_fields!(ToJson for Summary { count: "count", tags: "tags" });              // out alone
+
+pub struct TodoInput { pub title: Option<String>, pub done: Option<bool> }
+json_fields!(FromJson for TodoInput { title: "title", done: "done" });          // in alone
+```
+
+Each entry is a field of the struct and its key as a string literal.
+The macro writes the impls at compile time, and refuses to compile a list that leaves out a field of the struct, names one twice or names one that isn't there, or a field whose type isn't `ToJson` or `FromJson`.
+It doesn't notice two fields with the same key, the second of which replaces the first on the way out.
+
+| What comes in | What `from_json` gives |
+|---|---|
+| Not an object | `expected an object`, also where every field is an `Option` |
+| A field that is missing | `missing field 'id'`, or `None` for an `Option` |
+| A field that is `null` | `None` for an `Option`, and an error for any other type but `Json` |
+| A field of another kind | `field 'title' is not a string`, as `str_field` and its neighbours say it |
+| An error inside a nested type or a list | Its path, as `missing field 'lines[1].sku'` |
+| A key that isn't in the list | Nothing: it is left alone |
+
+What goes out has every field in the list's order, with a `None` as `null`.
+The macro takes structs with named fields, one of a generic type at a time, as `json_fields!(Page<Todo> { … })`.
+There is no renaming by a rule, no default and no enum: write the impls by hand for those, and for a type that checks what it reads or leaves a field out.
+
 ## A type converts itself
+
+An impl by hand is the way for everything that the macro doesn't do.
 
 ```rust
 pub struct Todo { pub id: i64, pub title: String, pub done: bool }
@@ -133,6 +167,19 @@ An integer that doesn't fit the type is refused, as `the integer 300 does not fi
 A `u64` or a `usize` above `i64::MAX` goes out as a `Float`, which loses its low digits, and doesn't read back: send such an id as a string.
 A `Vec<u8>` goes out as an array of numbers.
 `Option<T>` reads `null` as `None`; a missing field is the `opt_*_field` readers' business, since `from_json` only sees a value that is there.
+
+`FromJson` also has `from_field(object, key)`, which `json_fields!` calls for each field.
+Its default is `field_as`, and `Option` gives `None` for a missing field.
+An impl leaves it alone, unless a missing field stands for something, as an empty list:
+
+```rust
+impl FromJson for Tags {
+    fn from_json(json: &Json) -> Result<Tags, JsonError> { Ok(Tags(Vec::from_json(json)?)) }
+    fn from_field(object: &Json, key: &str) -> Result<Tags, JsonError> {
+        Ok(object.opt_field_as(key)?.unwrap_or_default())         // Tags: Default
+    }
+}
+```
 
 A type with another inside reads it with `field_as`, and a list the same way:
 
@@ -198,14 +245,14 @@ Two `JsonError`s are equal if their messages and offsets are.
 - it accepts exactly what a twin of RFC 8259's grammar accepts;
 - parsing what the writer wrote gives the value back, for every value of at most 128 levels without floats.
 
-The accessors, `ToJson` and `FromJson` are dialect code, proved memory safe with no functional contract.
+The accessors, `ToJson`, `FromJson` and what `json_fields!` writes are dialect code, proved memory safe with no functional contract.
 `notes/decisions/proofs.md` ("What is proved about JSON") in Keratine's repository lists each claim.
 
 ## What goes wrong by habit
 
 | Habit | Here |
 |---|---|
-| `#[derive(Serialize, Deserialize)]` | Write `impl ToJson` and `impl FromJson` by hand |
+| `#[derive(Serialize, Deserialize)]` | `json_fields!(Todo { id: "id", title: "title" })`, or `impl ToJson` and `impl FromJson` by hand |
 | `json!({ "a": 1 })` | `Json::object().with("a", 1)` |
 | `value["a"]["b"]` | `value.get("a").and_then(|a| a.get("b"))`, or `value.field("a")?.field("b")?`, whose error names only the last key |
 | `serde_json::from_str::<T>(text)` | `T::from_json_text(text)` |

@@ -104,13 +104,14 @@ None of these crates links C, so a program needs no `cc_deps` and no `axioms` fo
 ## Each crate at a glance
 
 ```rust
-// kera_json: a value, a parser and a writer. No derive and no json! macro.
-use kera_json::{FromJson, Json, JsonError, ToJson};
+// kera_json: a value, a parser and a writer. No derive and no json! macro, but json_fields! for a struct.
+use kera_json::{json_fields, FromJson, Json, JsonError, ToJson};
 let value = Json::object().with("id", 7).with("tags", Json::array().with_item("a"));
 let parsed = Json::parse(text)?;                       // Result<Json, JsonError>
 let title: String = parsed.str_field("title")?;        // opt_str_field for missing or null
 let tags: Vec<String> = parsed.field_as("tags")?;      // any FromJson type; an error says "tags[1]: expected a string"
 let text: String = value.to_string();                  // compact; to_pretty() indents
+json_fields!(Point { x: "x", y: "y" });                // at the top level: ToJson and FromJson for a struct
 
 // kera_log: a logger is a value, and the first argument of every macro.
 use kera_log::{info, Async, Console, Logger, RollingFile};
@@ -200,7 +201,7 @@ It needs `template_sources` in `BUILD.bazel` and two changed attributes on the b
   There are no traits to be generic over a hash or a cipher.
   When a name from another ecosystem comes to mind, look it up in the reference before writing it.
 - **Nothing is derived or reflected.**
-  Rattle has no procedural macros, so there is no `#[derive(Serialize)]` and no template macro: a type converts to JSON by a `ToJson` it writes, and a template is compiled by a Bazel rule.
+  Rattle has no procedural macros, so there is no `#[derive(Serialize)]` and no template macro: a type converts to JSON by a `ToJson` it writes, or that `json_fields!` writes from a list of its fields, and a template is compiled by a Bazel rule.
 - **Nothing is global.**
   A logger, an exporter and a TLS configuration are values that `main` builds and passes on.
   No crate reads an environment variable for its configuration; the program reads its own and calls constructors.
@@ -241,7 +242,7 @@ It needs `template_sources` in `BUILD.bazel` and two changed attributes on the b
 | Task | Read |
 |---|---|
 | The Rattle checkout, the first build, tests, Rust habits that break in Rattle | [references/setup.md](references/setup.md) |
-| `Json`, readers, `ToJson` and `FromJson`, what the parser accepts and what is proved | [references/json.md](references/json.md) |
+| `Json`, readers, `ToJson`, `FromJson` and `json_fields!`, what the parser accepts and what is proved | [references/json.md](references/json.md) |
 | `Logger`, specs, appenders, rolling, patterns, an appender of one's own | [references/log.md](references/log.md) |
 | Instants, RFC 3339, dates, weekdays, zones, and why there is no zone database | [references/time.md](references/time.md) |
 | Template syntax, `template_sources`, escaping, the compiler's errors | [references/template.md](references/template.md) |

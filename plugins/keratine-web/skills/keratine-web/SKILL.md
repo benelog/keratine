@@ -42,6 +42,7 @@ Before relying on a method that this skill does not show, find it there with `gr
    There are no attribute macros, no extractors as parameters, and no scanning: what runs is what `app.get(...)` and its neighbours registered.
 3. **No reflection and no derive for data.**
    A type becomes JSON by a `ToJson` it writes, is read from JSON by a `FromJson` it writes, and is read from a row by a function it writes.
+   For a struct whose fields are its JSON's, `json_fields!` writes the first two from a list of the fields and their keys.
    There is no serde, and Rattle has no procedural macros to add one.
 4. **No DI container and no global state.**
    `main` builds the object graph by calling constructors, and handlers are closures over clones of what they need (a `Database`, a repository, a `Logger`).
@@ -204,10 +205,23 @@ app.log_requests();
 app.start(8080)?.join();
 ```
 
-The crate of `keratine-core` is `keratine`: `App`, `Routes`, `Request`, `Response`, `HttpError`, `Status`, `Method`, `Headers`, `Cookie`, `SameSite`, `Server`, `ServerConfig`, `Listen`, `Shutdown`, `Stopped`, `HandlerResult`, `BeforeResult`, `guarded`, `with`, `RequestObserver`, and `Json`, `ToJson`, `FromJson`, `JsonError` passed on from `kera_json`.
+The crate of `keratine-core` is `keratine`: `App`, `Routes`, `Request`, `Response`, `HttpError`, `Status`, `Method`, `Headers`, `Cookie`, `SameSite`, `Server`, `ServerConfig`, `Listen`, `Shutdown`, `Stopped`, `HandlerResult`, `BeforeResult`, `guarded`, `with`, `RequestObserver`, and `Json`, `ToJson`, `FromJson`, `JsonError` and `json_fields!` passed on from `kera_json`.
 [references/web.md](references/web.md) has every method.
 
-JSON is code that the type writes:
+A struct's JSON is a list of its fields and their keys:
+
+```rust
+use keratine::json_fields;
+
+json_fields!(Todo { id: "id", title: "title", created_at: "createdAt" });      // ToJson and FromJson
+json_fields!(ToJson for Summary { count: "count" });                           // out alone
+json_fields!(FromJson for TodoInput { title: "title", done: "done" });         // in alone
+```
+
+A field that the list forgets doesn't compile.
+An `Option` field may be missing or null, and goes out as `null`; any other field that is missing is an error, as is a body that isn't an object.
+
+A type that does more, such as a check, a default or an enum, writes the impl itself:
 
 ```rust
 use keratine::{FromJson, Json, JsonError, ToJson};

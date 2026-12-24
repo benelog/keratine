@@ -240,4 +240,26 @@ mod tests {
             assert_eq!(client.cookie("a"), kept, "{:?}", set);
         }
     }
+
+    /// This crate takes `keratine` and not `kera_json`, as most applications do, so the macro that `keratine` passes on
+    /// has to find its names by itself.
+    struct Note {
+        id: i64,
+        text: Option<String>,
+    }
+
+    keratine::json_fields!(Note { id: "id", text: "text" });
+
+    #[test]
+    fn json_fields_works_through_keratine_alone() {
+        let mut app = App::new();
+        app.post("/notes", |req: &Request| Ok(Response::json(&req.body_as::<Vec<Note>>()?)));
+        let mut client = TestClient::new(&app).with_header("Accept", "application/json");
+        let kept = client.post_json("/notes", &Json::parse(r#"[{"id":1,"text":"a"},{"id":2}]"#).unwrap());
+        kept.assert_status(200);
+        assert_eq!(kept.json().to_string(), r#"[{"id":1,"text":"a"},{"id":2,"text":null}]"#);
+        let refused = client.post_json("/notes", &Json::parse(r#"[{"id":1},{"text":"b"}]"#).unwrap());
+        refused.assert_status(400);
+        assert_eq!(refused.json().str_field("error").unwrap(), "missing field '[1].id'");
+    }
 }

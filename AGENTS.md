@@ -30,6 +30,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
   `keratine-sqlite`, `keratine-mysql`, `keratine-postgres` and `keratine-libsql` implement `keratine_db::Connection` and `keratine_db::Driver`; the core of keratine-db knows no database.
 - **No reflection and no lookup by name at run time.**
   A handler is a closure or a function registered in code, and a type converts to JSON or from a row by code that it writes.
+  `json_fields!` writes a struct's JSON code from a list of its fields and their keys, which counts as code that the type writes: it runs at compile time, in the application's own source, and names nothing that the list doesn't.
 - **Foreign code is the exception, and it is named.**
   Only `keratine-sqlite` calls C, through `c/keratine_sqlite.c`, which passes handles as integers and text as slices, so the Rattle side holds no raw pointer.
   A new dependency on C needs a reason in `notes/decisions/drivers.md`, or in the file of what it is for.

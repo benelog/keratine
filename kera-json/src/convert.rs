@@ -1,13 +1,22 @@
 use crate::{Json, JsonError};
 
-/// A type that becomes JSON by code that it writes itself.
+/// A type that becomes JSON by code that it writes itself, or that `json_fields!` writes in its place.
 pub trait ToJson {
     fn to_json(&self) -> Json;
 }
 
-/// A type that is read from JSON by code that it writes itself.
+/// A type that is read from JSON by code that it writes itself, or that `json_fields!` writes in its place.
 pub trait FromJson: Sized {
     fn from_json(json: &Json) -> Result<Self, JsonError>;
+
+    /// The field `key` of `object`, as `json_fields!` reads each of its fields.
+    ///
+    /// A missing field is an error, as in `field_as`, unless the type says what it stands for, as `Option` does with
+    /// `None`. A type with a default of its own does it with
+    /// `Ok(object.opt_field_as(key)?.unwrap_or_default())`.
+    fn from_field(object: &Json, key: &str) -> Result<Self, JsonError> {
+        object.field_as(key)
+    }
 
     /// Parses `text` and reads the value from it.
     fn from_json_text(text: &str) -> Result<Self, JsonError> {
@@ -102,11 +111,19 @@ impl FromJson for bool {
     fn from_json(json: &Json) -> Result<bool, JsonError> {
         json.as_bool().ok_or_else(|| JsonError::new("expected a boolean"))
     }
+
+    fn from_field(object: &Json, key: &str) -> Result<bool, JsonError> {
+        object.bool_field(key)
+    }
 }
 
 impl FromJson for i64 {
     fn from_json(json: &Json) -> Result<i64, JsonError> {
         json.as_i64().ok_or_else(|| JsonError::new("expected an integer"))
+    }
+
+    fn from_field(object: &Json, key: &str) -> Result<i64, JsonError> {
+        object.i64_field(key)
     }
 }
 
@@ -123,6 +140,15 @@ macro_rules! int_from_json {
                         Err(_) => Err(JsonError::new(&format!("the integer {} does not fit {}", number, stringify!($small)))),
                     }
                 }
+
+                fn from_field(object: &Json, key: &str) -> Result<$small, JsonError> {
+                    // The field's own error if it isn't an integer, and `from_json`'s if it doesn't fit.
+                    let number = object.i64_field(key)?;
+                    match <$small>::try_from(number) {
+                        Ok(fitting) => Ok(fitting),
+                        Err(_) => object.field_as(key),
+                    }
+                }
             }
         )+
     };
@@ -134,6 +160,10 @@ impl FromJson for f64 {
     fn from_json(json: &Json) -> Result<f64, JsonError> {
         json.as_f64().ok_or_else(|| JsonError::new("expected a number"))
     }
+
+    fn from_field(object: &Json, key: &str) -> Result<f64, JsonError> {
+        object.f64_field(key)
+    }
 }
 
 impl FromJson for String {
@@ -142,6 +172,10 @@ impl FromJson for String {
             Some(text) => Ok(String::from(text)),
             None => Err(JsonError::new("expected a string")),
         }
+    }
+
+    fn from_field(object: &Json, key: &str) -> Result<String, JsonError> {
+        object.str_field(key)
     }
 }
 
@@ -166,5 +200,13 @@ impl<T: FromJson> FromJson for Vec<T> {
 impl<T: FromJson> FromJson for Option<T> {
     fn from_json(json: &Json) -> Result<Option<T>, JsonError> {
         if json.is_null() { Ok(None) } else { Ok(Some(T::from_json(json)?)) }
+    }
+
+    /// `None` if the field is missing or null, and otherwise what `T` reads, with `T`'s error.
+    fn from_field(object: &Json, key: &str) -> Result<Option<T>, JsonError> {
+        match object.get(key) {
+            None | Some(Json::Null) => Ok(None),
+            Some(_) => Ok(Some(T::from_field(object, key)?)),
+        }
     }
 }
