@@ -186,6 +186,88 @@ fn a_body_read_as_a_type_says_where_it_is_wrong() {
     assert_eq!(Json::parse(&body).unwrap().str_field("error").unwrap(), "field 'title' is not a string");
 }
 
+/// An application's own type of parameter, whose error says what it takes.
+#[derive(Debug, PartialEq)]
+enum Sort {
+    Name,
+    Date,
+}
+
+impl std::str::FromStr for Sort {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Sort, String> {
+        match text {
+            "name" => Ok(Sort::Name),
+            "date" => Ok(Sort::Date),
+            _ => Err(String::from("it is name or date")),
+        }
+    }
+}
+
+/// The status and the message of the error in `result`.
+fn refused<T>(result: Result<T, HttpError>) -> (Status, String) {
+    match result {
+        Ok(_) => panic!("it was read"),
+        Err(error) => (error.status(), error.message().to_string()),
+    }
+}
+
+fn bad(message: &str) -> (Status, String) {
+    (Status::BAD_REQUEST, String::from(message))
+}
+
+#[test]
+fn a_typed_parameter_is_present_missing_or_wrong() {
+    let query = Request::new(Method::Get, "/?done=true&page=+7+&sort=date&ratio=0.5&low=-1&high=4294967296&none=&bad=maybe");
+    let form = Request::new(Method::Post, "/").with_form(&[
+        ("done", "true"),
+        ("page", " 7 "),
+        ("sort", "date"),
+        ("ratio", "0.5"),
+        ("low", "-1"),
+        ("high", "4294967296"),
+        ("none", ""),
+        ("bad", "maybe"),
+    ]);
+    for req in [query, form] {
+        assert_eq!(req.param_as::<bool>("done").unwrap(), Some(true));
+        assert_eq!(req.param_as::<u32>("page").unwrap(), Some(7));
+        assert_eq!(req.param_as::<Sort>("sort").unwrap(), Some(Sort::Date));
+        assert_eq!(req.param_as::<f64>("ratio").unwrap(), Some(0.5));
+        assert_eq!(req.param_as::<bool>("missing").unwrap(), None);
+        assert_eq!(refused(req.param_as::<bool>("bad")), bad("parameter 'bad' is not valid: provided string was not `true` or `false`"));
+        assert_eq!(refused(req.param_as::<u32>("bad")), bad("parameter 'bad' is not valid: invalid digit found in string"));
+        assert_eq!(refused(req.param_as::<u32>("low")), bad("parameter 'low' is not valid: invalid digit found in string"));
+        assert_eq!(refused(req.param_as::<u32>("high")), bad("parameter 'high' is not valid: number too large to fit in target type"));
+        assert_eq!(refused(req.param_as::<u32>("none")), bad("parameter 'none' is not valid: cannot parse integer from empty string"));
+        assert_eq!(refused(req.param_as::<Sort>("bad")), bad("parameter 'bad' is not valid: it is name or date"));
+
+        assert_eq!(req.require_param_as::<bool>("done").unwrap(), true);
+        assert_eq!(req.require_param_as::<u32>("page").unwrap(), 7);
+        assert_eq!(refused(req.require_param_as::<bool>("missing")), bad("missing parameter 'missing'"));
+        assert_eq!(refused(req.require_param_as::<Sort>("bad")), bad("parameter 'bad' is not valid: it is name or date"));
+    }
+}
+
+#[test]
+fn a_typed_path_parameter_is_present_missing_or_wrong() {
+    let mut app = App::new();
+    app.get("/pages/{page}", |req: &Request| Ok(Response::text(format!("{}", req.path_param_as::<u32>("page")?))));
+    app.get("/by/{sort}", |req: &Request| {
+        let sort: Sort = req.path_param_as("sort")?;
+        Ok(Response::text(format!("{:?}", sort)))
+    });
+    app.get("/bug/{page}", |req: &Request| Ok(Response::text(format!("{}", req.path_param_as::<u32>("pages")?))));
+    assert_eq!(get(&app, "/pages/7").body_text(), "7");
+    assert_eq!(get(&app, "/by/name").body_text(), "Name");
+    for wrong in ["/pages/x", "/pages/-1", "/pages/4294967296", "/pages/%207", "/by/size"] {
+        assert_eq!(get(&app, wrong).status(), Status::NOT_FOUND, "{}", wrong);
+    }
+    assert!(get(&app, "/pages/x").body_text().contains("'x' is not a valid page"));
+    assert_eq!(get(&app, "/bug/7").status(), Status::INTERNAL_SERVER_ERROR);
+}
+
 #[test]
 fn parameters_from_query_and_form() {
     let app = hello_app();

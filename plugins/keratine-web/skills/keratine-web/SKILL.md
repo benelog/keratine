@@ -165,7 +165,8 @@ app.post("/todos", with(&todos, |todos: &TodoRepository, req: &Request| {
 app.get("/search", |req: &Request| {
     let q = req.require_param("q")?;                   // 400 "missing parameter 'q'"
     let page = req.param_i64("page")?.unwrap_or(1);    // None if missing, 400 if not a number
-    Ok(Response::json_value(&Json::object().with("q", q).with("page", page)))
+    let done: Option<bool> = req.param_as("done")?;    // any FromStr type: None if missing, 400 if it doesn't parse
+    Ok(Response::json_value(&Json::object().with("q", q).with("page", page).with("done", done)))
 });
 
 // Routes under a prefix: the closure gets a Routes, which adds routes and filters and sets nothing else.
@@ -227,8 +228,8 @@ impl FromJson for TodoInput {
 ```
 
 `Vec<T>` and `Option<T>` are `ToJson` and `FromJson` when `T` is, so `Response::json(&todos)` writes an array.
-The readers are `str_field`, `i64_field`, `f64_field`, `bool_field` for a field that must be there, and `opt_str_field`, `opt_i64_field`, `opt_bool_field` for one that may be missing or null.
-`field_as::<T>(key)` and `opt_field_as::<T>(key)` read a field of any `FromJson` type, such as a nested object or a list.
+The readers are `str_field`, `i64_field`, `f64_field`, `bool_field` for a field that must be there, and `opt_str_field`, `opt_i64_field`, `opt_f64_field`, `opt_bool_field` for one that may be missing or null.
+`field_as::<T>(key)` and `opt_field_as::<T>(key)` read a field of any `FromJson` type, such as a nested object, a list or a `u32`.
 An error has the path to it, so `body_as::<Vec<TodoInput>>()` answers 400 with `field '[2].title' is not a string`.
 The keratine-foundation skill has the rest of `kera_json`.
 
@@ -240,7 +241,7 @@ The keratine-foundation skill has the rest of `kera_json`.
 - A 4xx's message is sent to the client, so it says what was wrong with the request. A 5xx's message goes to the log (`keratine.app`), and the client sees only the reason phrase, `Internal Server Error`.
 - The default error body is `{"status":404,"error":"..."}` for a client whose `Accept` contains `application/json`, and plain text otherwise, with `"code"` in the JSON if the error has one. `on_error` replaces both.
 - `Json::parse(text)?` in a handler is a 500, since a `JsonError` is an error like any other. For a request's body use `req.body_json()?` or `req.body_as::<T>()?`, which answer 400.
-- `path_param_i64` answers 404 for a value that is not an integer (it names no resource), and `param_i64` answers 400. `path_param` for a name the route's pattern lacks is a bug, so it answers 500.
+- `path_param_i64` and `path_param_as::<T>` answer 404 for a value that does not parse (it names no resource), and `param_i64`, `param_as::<T>` and `require_param_as::<T>` answer 400. `path_param` for a name the route's pattern lacks is a bug, so it answers 500.
 - `query_param`, `form_param`, `param` and `cookie` return `Option<String>`, owned. `param` reads the query string first and then a form body.
 - A pattern's segment is a literal, `{name}`, or a final `*`, the pattern starts with `/`, and no name comes twice. Anything else panics at registration, which is startup. The rest of a `*` route is `req.path_param("*")`.
 - The most specific route wins, segment by segment: a literal beats `{name}`, which beats `*`. Order never matters: a second route with the same method and shape, as `/todos/{name}` after `/todos/{id}`, panics at registration.

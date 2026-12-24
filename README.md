@@ -42,6 +42,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   `with(&todos, find)` hands a function its state, such as a repository, as its first argument, so no route clones it into a closure of its own, and the two go together as `guarded(current_user, with(&todos, rename))`.
 * **Failures are values.**
   A panic in Rattle aborts the process, so every method that reads request input returns a `Result`, and `?` turns an error into an error response.
+  `req.param_as::<bool>("done")?` reads a parameter as any type with a `FromStr`, an application's own enum too, and answers 400 for one that doesn't parse.
   An `HttpError` carries the headers that its response needs, such as a 401's `WWW-Authenticate`, and a code that a client can test, onto the default page and the application's own.
 * **A database layer of its own.**
   SQLite comes linked from source, and the MySQL and PostgreSQL drivers speak their databases' protocols in Rattle, with no C client library, over TLS 1.3 if asked.

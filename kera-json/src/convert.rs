@@ -33,6 +33,34 @@ impl ToJson for i64 {
     }
 }
 
+macro_rules! int_to_json {
+    ($($small:ty),+) => {
+        $(
+            impl ToJson for $small {
+                fn to_json(&self) -> Json {
+                    Json::Int(*self as i64)
+                }
+            }
+        )+
+    };
+}
+
+int_to_json!(i8, i16, i32, u8, u16, u32);
+
+/// One above `i64::MAX` becomes a `Float`, as `From<u64>` has it, which `u64`'s `from_json` then refuses.
+impl ToJson for u64 {
+    fn to_json(&self) -> Json {
+        Json::from(*self)
+    }
+}
+
+/// As `u64`'s.
+impl ToJson for usize {
+    fn to_json(&self) -> Json {
+        Json::from(*self)
+    }
+}
+
 impl ToJson for f64 {
     fn to_json(&self) -> Json {
         Json::Float(*self)
@@ -81,6 +109,26 @@ impl FromJson for i64 {
         json.as_i64().ok_or_else(|| JsonError::new("expected an integer"))
     }
 }
+
+/// An integer reads as any integer type that it fits, and is refused by its value and the type when it doesn't, as a
+/// database's column is.
+macro_rules! int_from_json {
+    ($($small:ty),+) => {
+        $(
+            impl FromJson for $small {
+                fn from_json(json: &Json) -> Result<$small, JsonError> {
+                    let number = i64::from_json(json)?;
+                    match <$small>::try_from(number) {
+                        Ok(fitting) => Ok(fitting),
+                        Err(_) => Err(JsonError::new(&format!("the integer {} does not fit {}", number, stringify!($small)))),
+                    }
+                }
+            }
+        )+
+    };
+}
+
+int_from_json!(i8, i16, i32, u8, u16, u32, u64, usize);
 
 impl FromJson for f64 {
     fn from_json(json: &Json) -> Result<f64, JsonError> {

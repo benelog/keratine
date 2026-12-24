@@ -190,6 +190,17 @@ impl Json {
         }
     }
 
+    /// A number field, an integer included, that may be missing or null.
+    pub fn opt_f64_field(&self, key: &str) -> Result<Option<f64>, JsonError> {
+        match self.get(key) {
+            None | Some(Json::Null) => Ok(None),
+            Some(value) => match value.as_f64() {
+                Some(number) => Ok(Some(number)),
+                None => Err(JsonError::field_is_not(key, "a number")),
+            },
+        }
+    }
+
     /// A boolean field that may be missing or null.
     pub fn opt_bool_field(&self, key: &str) -> Result<Option<bool>, JsonError> {
         match self.get(key) {

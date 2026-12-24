@@ -1,3 +1,6 @@
+use std::fmt::Display;
+use std::str::FromStr;
+
 use kera_json::{FromJson, Json};
 
 use crate::{percent, url, Headers, HttpError, Method, Status};
@@ -168,13 +171,18 @@ impl Request {
         Err(HttpError::new(Status::INTERNAL_SERVER_ERROR, &format!("the route has no path parameter '{}'", name)))
     }
 
-    /// `{name}` as an integer. A value that isn't one names no resource, so it gives a 404.
-    pub fn path_param_i64(&self, name: &str) -> Result<i64, HttpError> {
+    /// `{name}` read as a `T` through its `FromStr`. A value that isn't one names no resource, so it gives a 404.
+    pub fn path_param_as<T: FromStr>(&self, name: &str) -> Result<T, HttpError> {
         let value = self.path_param(name)?;
-        match value.parse::<i64>() {
-            Ok(number) => Ok(number),
+        match value.parse::<T>() {
+            Ok(read) => Ok(read),
             Err(_) => Err(HttpError::not_found(&format!("'{}' is not a valid {}", value, name))),
         }
+    }
+
+    /// `{name}` as an integer. A value that isn't one names no resource, so it gives a 404.
+    pub fn path_param_i64(&self, name: &str) -> Result<i64, HttpError> {
+        self.path_param_as(name)
     }
 
     // Query and form parameters
@@ -227,6 +235,28 @@ impl Request {
             Some(value) => Ok(value),
             None => Err(HttpError::bad_request(&format!("missing parameter '{}'", name))),
         }
+    }
+
+    /// `param(name)` read as a `T` through its `FromStr`, without the space around it: `None` if it is missing, and a
+    /// 400 that names it and says what the `FromStr` said if it doesn't read. An empty value is there, so it is read.
+    pub fn param_as<T>(&self, name: &str) -> Result<Option<T>, HttpError>
+    where
+        T: FromStr,
+        T::Err: Display,
+    {
+        match self.param(name) {
+            None => Ok(None),
+            Some(value) => Ok(Some(read_param(name, &value)?)),
+        }
+    }
+
+    /// `param_as(name)`, or a 400 that names it if it is missing.
+    pub fn require_param_as<T>(&self, name: &str) -> Result<T, HttpError>
+    where
+        T: FromStr,
+        T::Err: Display,
+    {
+        read_param(name, &self.require_param(name)?)
     }
 
     /// `param(name)` as an integer: `None` if it is missing, and a 400 if it isn't a number.
@@ -283,6 +313,17 @@ impl Request {
             Ok(value) => Ok(value),
             Err(error) => Err(HttpError::bad_request(&error.to_string())),
         }
+    }
+}
+
+fn read_param<T>(name: &str, value: &str) -> Result<T, HttpError>
+where
+    T: FromStr,
+    T::Err: Display,
+{
+    match value.trim().parse::<T>() {
+        Ok(read) => Ok(read),
+        Err(error) => Err(HttpError::bad_request(&format!("parameter '{}' is not valid: {}", name, error))),
     }
 }
 

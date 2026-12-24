@@ -27,13 +27,7 @@ fn index(todos: &TodoRepository, _: &Request) -> HandlerResult {
 }
 
 fn list(todos: &TodoRepository, req: &Request) -> HandlerResult {
-    let done = match req.query_param("done").as_deref() {
-        None => None,
-        Some("true") => Some(true),
-        Some("false") => Some(false),
-        Some(_) => return Err(HttpError::bad_request("done is true or false")),
-    };
-    Ok(Response::json(&todos.list(done)?))
+    Ok(Response::json(&todos.list(req.param_as("done")?)?))
 }
 
 fn add(todos: &TodoRepository, req: &Request) -> HandlerResult {

@@ -103,26 +103,42 @@ The body has been read in full before the handler runs.
 | Whether `Accept` names JSON | `accepts_json()` | |
 | `{name}` of the route | `path_param(name) -> Result<&str, HttpError>` | 500 if the pattern has no such name |
 | `{name}` as an integer | `path_param_i64(name) -> Result<i64, HttpError>` | 404 |
+| `{name}` as a type | `path_param_as::<T>(name) -> Result<T, HttpError>`, for `T: FromStr` | 404 |
 | A query parameter | `query_param(name) -> Option<String>`, `query_params(name) -> Vec<String>` | |
 | A form field (`application/x-www-form-urlencoded`) | `form_param(name)`, `form_params(name)` | |
 | Either, the query string first | `param(name) -> Option<String>` | |
 | One that has to be there | `require_param(name) -> Result<String, HttpError>` | 400 naming it |
 | One as an integer | `param_i64(name) -> Result<Option<i64>, HttpError>` | `None` if missing, 400 if not a number |
+| One as a type | `param_as::<T>(name) -> Result<Option<T>, HttpError>`, for `T: FromStr` whose `Err` is `Display` | `None` if missing, 400 naming it if it doesn't parse |
+| One as a type that has to be there | `require_param_as::<T>(name) -> Result<T, HttpError>`, for the same `T` | 400 naming it, if missing or if it doesn't parse |
 | A cookie | `cookie(name) -> Option<String>` | |
 | The body | `body() -> &[u8]`, `body_text() -> Result<&str, HttpError>` | 400 if not UTF-8 |
 | The body as JSON | `body_json() -> Result<Json, HttpError>` | 400 saying why |
 | The body as a type | `body_as::<T>() -> Result<T, HttpError>`, for `T: FromJson` | 400 with the `JsonError`'s message, which has the path, as `field '[2].title' is not a string` |
 
-A parameter of another type is parsed by the handler, with the failure turned into a 400:
+The `_as` methods for parameters read any type with a `FromStr`: the integers, `f64`, `bool`, and an application's own.
 
 ```rust
-let done = match req.query_param("done").as_deref() {
-    None => None,
-    Some("true") => Some(true),
-    Some("false") => Some(false),
-    Some(_) => return Err(HttpError::bad_request("done is true or false")),
-};
+let done: Option<bool> = req.param_as("done")?;           // ?done=maybe: 400 "parameter 'done' is not valid: provided string was not `true` or `false`"
+let size = req.param_as::<u32>("size")?.unwrap_or(20);    // ?size=-1 and ?size= answer 400
+let sort: Sort = req.require_param_as("sort")?;           // missing: 400 "missing parameter 'sort'"
+
+impl std::str::FromStr for Sort {
+    type Err = String;                                    // sent to the client after "parameter 'sort' is not valid: "
+
+    fn from_str(text: &str) -> Result<Sort, String> {
+        match text {
+            "name" => Ok(Sort::Name),
+            "date" => Ok(Sort::Date),
+            _ => Err(String::from("it is name or date")),
+        }
+    }
+}
 ```
+
+`param_as`, `require_param_as` and `param_i64` drop the space around the value, and the path's methods don't.
+`bool` is `true` or `false` alone, so a checkbox, which sends `on`, is `req.param("agree").is_some()`.
+`f64` takes `nan` and `inf` too, as Rust's does, so check `is_finite()` where that matters.
 
 Validation is ordinary code that returns an `HttpError`, and 422 is `HttpError::new(Status::UNPROCESSABLE_ENTITY, "the title is empty")`.
 

@@ -69,6 +69,65 @@ fn field_helpers_name_the_field() {
     assert!(value.i64_field("title").is_err());
 }
 
+#[test]
+fn an_optional_number_is_missing_null_or_a_number() {
+    let value = Json::parse(r#"{"half":0.5,"three":3,"none":null,"text":"0.5"}"#).unwrap();
+    assert_eq!(value.opt_f64_field("half"), Ok(Some(0.5)));
+    assert_eq!(value.opt_f64_field("three"), Ok(Some(3.0)));
+    assert_eq!(value.opt_f64_field("none"), Ok(None));
+    assert_eq!(value.opt_f64_field("missing"), Ok(None));
+    assert_eq!(value.opt_f64_field("text").unwrap_err().message(), "field 'text' is not a number");
+}
+
+/// Writes each value as JSON text and reads it back as the same type.
+fn round_trip<T: ToJson + FromJson + PartialEq + std::fmt::Debug>(values: Vec<T>, text: &str) {
+    assert_eq!(values.to_json().to_string(), text);
+    assert_eq!(Vec::<T>::from_json_text(text).unwrap(), values);
+}
+
+#[test]
+fn every_integer_type_round_trips() {
+    round_trip(vec![i8::MIN, 0, i8::MAX], "[-128,0,127]");
+    round_trip(vec![i16::MIN, 0, i16::MAX], "[-32768,0,32767]");
+    round_trip(vec![i32::MIN, 0, i32::MAX], "[-2147483648,0,2147483647]");
+    round_trip(vec![i64::MIN, 0, i64::MAX], "[-9223372036854775808,0,9223372036854775807]");
+    round_trip(vec![0, u8::MAX], "[0,255]");
+    round_trip(vec![0, u16::MAX], "[0,65535]");
+    round_trip(vec![0, u32::MAX], "[0,4294967295]");
+    round_trip(vec![0, i64::MAX as u64], "[0,9223372036854775807]");
+    round_trip(vec![0, i64::MAX as usize], "[0,9223372036854775807]");
+}
+
+#[test]
+fn an_integer_that_does_not_fit_names_itself_and_the_type() {
+    assert_eq!(refusal::<i8>("128"), "the integer 128 does not fit i8");
+    assert_eq!(refusal::<i8>("-129"), "the integer -129 does not fit i8");
+    assert_eq!(refusal::<i16>("32768"), "the integer 32768 does not fit i16");
+    assert_eq!(refusal::<i32>("-2147483649"), "the integer -2147483649 does not fit i32");
+    assert_eq!(refusal::<u8>("256"), "the integer 256 does not fit u8");
+    assert_eq!(refusal::<u8>("-1"), "the integer -1 does not fit u8");
+    assert_eq!(refusal::<u16>("65536"), "the integer 65536 does not fit u16");
+    assert_eq!(refusal::<u32>("4294967296"), "the integer 4294967296 does not fit u32");
+    assert_eq!(refusal::<u64>("-1"), "the integer -1 does not fit u64");
+    assert_eq!(refusal::<usize>("-1"), "the integer -1 does not fit usize");
+    assert_eq!(refusal::<Vec<u8>>("[1,300]"), "[1]: the integer 300 does not fit u8");
+    let value = Json::parse(r#"{"age":300}"#).unwrap();
+    assert_eq!(value.field_as::<u8>("age").unwrap_err().message(), "age: the integer 300 does not fit u8");
+    for wrong in ["1.0", "\"1\"", "true", "null"] {
+        assert_eq!(refusal::<u32>(wrong), "expected an integer");
+    }
+}
+
+#[test]
+fn a_u64_above_i64_max_goes_out_as_a_float_and_does_not_come_back() {
+    let large = i64::MAX as u64 + 1;
+    assert_eq!(large.to_json(), Json::from(large));
+    assert_eq!((large as usize).to_json(), Json::from(large));
+    assert!(matches!(large.to_json(), Json::Float(_)));
+    assert_eq!(refusal::<u64>(&large.to_json().to_string()), "expected an integer");
+    assert_eq!(refusal::<u64>("9223372036854775808"), "expected an integer");
+}
+
 struct Point {
     x: i64,
     y: i64,

@@ -57,7 +57,7 @@ let todo = Json::object()
 
 A value is anything that is `Into<Json>`: `bool`, `i64`, `i32`, `u32`, `u64`, `usize`, `f64`, `&str`, `String`, `&String`, `Vec<Json>`, `Json` itself, and `Option<T>` of any of them, where `None` becomes `null`.
 A `u64` above `i64::MAX` becomes a `Float`.
-There is no `From` for `i8`, `i16`, `u8`, `u16`, `f32` or `Vec<String>`: cast the number, and build the array with `with_item` or through `ToJson`.
+There is no `From` for `i8`, `i16`, `u8`, `u16`, `f32` or `Vec<String>`: write `n.to_json()` for the integers, cast an `f32`, and build the array with `with_item` or through `ToJson`.
 
 ## Parsing and reading
 
@@ -83,11 +83,12 @@ value.get("title");               // Option<&Json>
 | `as_object()` | `Option<&Vec<(String, Json)>>` |
 | `field(key)` | `Result<&Json, JsonError>` |
 | `str_field`, `i64_field`, `f64_field`, `bool_field` | `Result<T, JsonError>`, with `str_field` giving a `String` |
-| `opt_str_field`, `opt_i64_field`, `opt_bool_field` | `Result<Option<T>, JsonError>` |
+| `opt_str_field`, `opt_i64_field`, `opt_f64_field`, `opt_bool_field` | `Result<Option<T>, JsonError>` |
 | `field_as::<T>(key)`, for `T: FromJson` | `Result<T, JsonError>`; a `null` goes to `T`, so `field_as::<Option<T>>` is a field that must be there and may be null |
 | `opt_field_as::<T>(key)`, for `T: FromJson` | `Result<Option<T>, JsonError>`; `None` if the field is missing or null |
 
-There is no `value["key"]` indexing and no `opt_f64_field`.
+There is no `value["key"]` indexing.
+An integer of another size is read with `field_as::<u32>(key)` or `opt_field_as::<u32>(key)`.
 A nested object or list is read with `field_as`, whose errors say where they are; an object whose keys are data goes through `as_object`.
 
 ```rust
@@ -126,8 +127,11 @@ impl FromJson for TodoInput {
 
 `FromJson` also gives `T::from_json_text(text)`, which parses and reads in one call: `Vec::<Point>::from_json_text(&text)?`.
 
-Both traits are implemented for `Json`, `bool`, `i64`, `f64`, `String`, `Vec<T>` and `Option<T>`, and for nothing else.
-So `Vec<Todo>` and `Option<Todo>` convert once `Todo` does, and a `Vec<i32>` or a `HashMap` does not.
+Both traits are implemented for `Json`, `bool`, `i8` to `i64`, `u8` to `u64`, `usize`, `f64`, `String`, `Vec<T>` and `Option<T>`, and for nothing else.
+So `Vec<Todo>` and `Option<Todo>` convert once `Todo` does, a `Vec<u32>` from a query converts as it is, and a `HashMap` or an `f32` does not.
+An integer that doesn't fit the type is refused, as `the integer 300 does not fit u8`.
+A `u64` or a `usize` above `i64::MAX` goes out as a `Float`, which loses its low digits, and doesn't read back: send such an id as a string.
+A `Vec<u8>` goes out as an array of numbers.
 `Option<T>` reads `null` as `None`; a missing field is the `opt_*_field` readers' business, since `from_json` only sees a value that is there.
 
 A type with another inside reads it with `field_as`, and a list the same way:
@@ -172,7 +176,7 @@ The message has the path to what was wrong, from the value that was read: `field
 | A field of the value itself | `field 'title' is not a string`, `missing field 'title'` |
 | A field of an item, or of a nested object | `field '[2].title' is not a string`, `missing field 'address.city'` |
 | Deeper | `field '[1].orders[0].count' is not an integer` |
-| An item or a field as a whole, and an error made with `JsonError::new` | `[1]: expected an integer`, `address: expected an object` |
+| An item or a field as a whole, and an error made with `JsonError::new` | `[1]: expected an integer`, `age: the integer 300 does not fit u8`, `address: expected an object` |
 
 `T::from_json(value.field("address")?)` and `value.field("a")?.str_field("b")` lose the key of the outer field, so write `value.field_as("address")?`.
 Two `JsonError`s are equal if their messages and offsets are.
