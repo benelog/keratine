@@ -430,6 +430,7 @@ let ran = migrations.run(&db)?;   // the versions that ran now: [1, 2] on a new 
 - A script that was edited after it ran is refused; a change is a new script at the end.
 - A script that fails leaves nothing on SQLite, PostgreSQL and libSQL.
   MySQL commits at each schema change, so what ran before the failure stays, and nothing more runs until a person has looked, which the error says how to do.
+- `.outside_transaction()` after a script runs it outside one, for PostgreSQL's `CREATE INDEX CONCURRENTLY`; if it fails, its part stays as on MySQL, and SQLite and libSQL refuse it.
 - It runs at startup, as in `example-todo`, or from a command of its own before a rollout; during one the version before runs on the new schema, so a column is added first and dropped a release later.
 - `migrations.pending(&db)?` gives the versions that haven't run and changes nothing, for a program that refuses to start until that command has run.
 
@@ -780,7 +781,7 @@ The crypto crates' constant time, and that their secrets are wiped, are not prov
   - The PostgreSQL driver passes its live check against PostgreSQL 17, with SCRAM-SHA-256, streamed and fetched results, and batches pipelined and rewritten; `keratine-postgres/README.md` lists the runs.
   - Both live checks also run nested transactions, isolation levels and read-only transactions against their servers, and `keratine-sqlite`'s tests do on SQLite.
   - The libSQL driver passes its live check against `sqld` 0.24.33, with a transaction that the server ended, one that `INSERT OR ROLLBACK` ended, and batches that stop at their first error; `keratine-libsql/README.md` lists the run and what was left out.
-  - `keratine-migrate` passes its live check on MySQL 8.4, MariaDB 11, PostgreSQL 17 and `sqld` 0.24.33, with four programs that migrate at once and a script that fails halfway; `keratine-migrate/README.md` lists the runs.
+  - `keratine-migrate` passes its live check on MySQL 8.4, MariaDB 11, PostgreSQL 17 and `sqld` 0.24.33, with four programs that migrate at once, a script that fails halfway, and an index made with `CREATE INDEX CONCURRENTLY`; `keratine-migrate/README.md` lists the runs.
   - The example serves its API on SQLite, on MySQL, on PostgreSQL and on `sqld`, with only its URL changed.
 - **TLS 1.3, `kera-tls`:**
   - Its client replays RFC 8448's 1-RTT and HelloRetryRequest traces byte for byte.

@@ -9,8 +9,8 @@ use crate::Migration;
 pub enum Kept {
     /// Nothing: its transaction was rolled back, so a corrected script runs from its start.
     Nothing,
-    /// What ran before the failure, since the script committed on the way, as MySQL does at each schema change. Its row
-    /// is in the table, unfinished, so nothing more runs until a person has looked.
+    /// What it did before the failure, since the script committed on the way, as MySQL does at each schema change, or ran
+    /// outside a transaction. Its row is in the table, unfinished, so nothing more runs until a person has looked.
     Part,
     /// It couldn't be learnt, as when the connection was lost or the script ended its transaction by itself.
     Unknown,
@@ -19,7 +19,8 @@ pub enum Kept {
 /// Why `Migrations::run` stopped, or `Migrations::pending` has no answer. Nothing after the script that it names has run.
 #[derive(Clone, Debug)]
 pub enum MigrateError {
-    /// The program's list can't be run, whatever the database has: its versions don't go up, or a name doesn't fit.
+    /// The program's list can't be run: its versions don't go up, a name doesn't fit, or a script is to run outside a
+    /// transaction on SQLite or libSQL, which can't.
     List(String),
     /// The script has another text than when it ran.
     Changed { version: i64, name: String },
@@ -37,8 +38,9 @@ pub enum MigrateError {
 }
 
 /// What a person does about a script of which a part is in the database.
-const TO_REPAIR: &str = "compare the schema with the script; then delete its row from keratine_migration, to have it run again from its start, \
-                         or set the row's finished_at, to go on after it";
+const TO_REPAIR: &str = "compare the schema with the script; then undo what is there of it, such as the invalid index of a CREATE INDEX \
+                         CONCURRENTLY, and delete its row from keratine_migration, to have it run again from its start, or finish it by \
+                         hand and set the row's finished_at, to go on after it";
 
 impl MigrateError {
     pub(crate) fn failed(step: &Migration, kept: Kept, error: DbError) -> MigrateError {
@@ -70,7 +72,7 @@ impl fmt::Display for MigrateError {
                 write!(f, "migration {} ({}) failed", version, name)?;
                 match kept {
                     Kept::Nothing => write!(f, ", and nothing of it was kept: {}", error),
-                    Kept::Part => write!(f, ", and what ran before the failure was kept: {}; {}", error, TO_REPAIR),
+                    Kept::Part => write!(f, ", and what it did before the failure was kept: {}; {}", error, TO_REPAIR),
                     Kept::Unknown => write!(f, ", and whether a part of it was kept isn't known: {}", error),
                 }
             }

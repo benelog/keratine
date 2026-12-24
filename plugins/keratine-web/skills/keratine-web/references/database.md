@@ -479,7 +479,7 @@ pub fn migrations() -> Migrations {
 let ran: Vec<i64> = migrations().run(&db)?;      // Result<_, MigrateError>: the versions that ran now
 ```
 
-- A script is one or more statements separated by `;`, as `execute_batch` takes, with no `BEGIN` or `COMMIT` of its own, since each runs in a transaction. `.on(system, sql)` replaces it on one database, by `db.target().system`, and an empty one runs nothing there.
+- A script is one or more statements separated by `;`, as `execute_batch` takes, with no `BEGIN` or `COMMIT` of its own, since each runs in a transaction, unless `outside_transaction()` says otherwise, as below. `.on(system, sql)` replaces it on one database, by `db.target().system`, and an empty one runs nothing there.
 - Versions go up in the list, and any `i64` will do, such as `20261225`. Never edit, remove or insert before a script that has run anywhere: `run` refuses, with `Changed`, `Missing` or `OutOfOrder`. A change of the schema is a new script at the end.
 - Versions above the list's last are ignored, so the program of the version before still starts on a database that a newer one migrated.
 - Instances that start at once run each script once between them, under `with_lock`. One waits for another for up to 60 seconds for each script, or `lock_timeout(limit)`, and then fails with a `Database` error of kind `Concurrency`.
@@ -489,7 +489,22 @@ let ran: Vec<i64> = migrations().run(&db)?;      // Result<_, MigrateError>: the
 
 - On SQLite, PostgreSQL and libSQL nothing of it stays (`Kept::Nothing`): correct it and run again.
 - MySQL and MariaDB commit at each `CREATE`, `ALTER` or `DROP`, so what ran before the failure stays (`Kept::Part`), and every run after that is refused with `Unfinished`, also when the process died in the middle. A person compares the schema with the script, then undoes the part and deletes the script's row from `keratine_migration`, or finishes it by hand and sets the row's `finished_at`. **Write one schema change to a script there**, so that there is no halfway.
+- A script outside a transaction leaves its part on every database, in the same way and with the same repair.
 - `Kept::Unknown` is a lost connection: run again, and the table says.
+
+**A script outside a transaction.** PostgreSQL's `CREATE INDEX CONCURRENTLY`, which lets writes go on while it builds the index, refuses to run in a transaction, and so do `VACUUM` and a few others.
+`outside_transaction()` runs the script given just before it, by `new` or by `on`, outside one:
+
+```rust
+Migration::new(3, "index due", "CREATE INDEX note_due ON note (due)")
+    .on("postgresql", "CREATE INDEX CONCURRENTLY note_due ON note (due)")
+    .outside_transaction(),                  // PostgreSQL's script alone
+```
+
+- Write one statement in it. PostgreSQL runs several that are sent together in a transaction of their own, and refuses `CREATE INDEX CONCURRENTLY` there too.
+- Programs that start at once still run it once between them, and the others wait for it, so give `lock_timeout` longer than the index takes. `CREATE INDEX CONCURRENTLY` also waits for every transaction that began before it, such as one that an application left open.
+- **If it fails, its part stays** (`Kept::Part`), and every later run is refused with `Unfinished`. A failed `CREATE INDEX CONCURRENTLY` leaves an invalid index, which `\d note` in `psql` marks `INVALID`: `DROP INDEX note_due`, then `DELETE FROM keratine_migration WHERE version = 3`, then run again.
+- **SQLite and libSQL refuse it**: their lock is the write transaction, so `run` fails with `MigrateError::List`, before any script of the list runs. Give them a script that runs in a transaction, as above, or an empty one, `.on("sqlite", "")`. `VACUUM` is run by hand there.
 
 **A database that already has tables**, made by hand or with `CREATE TABLE IF NOT EXISTS` at startup: let the first migration be that same `CREATE TABLE IF NOT EXISTS`. It changes nothing there, is written down, and makes the table on a new database, as in `example-todo`. Later scripts go without `IF NOT EXISTS`.
 
@@ -498,7 +513,7 @@ let ran: Vec<i64> = migrations().run(&db)?;      // Result<_, MigrateError>: the
 - Add in one release: a table, or a column that is nullable or has a default, since the old version's `INSERT` doesn't name it. Name the columns in every `INSERT`, and read rows by name.
 - Take away in a later one: drop or rename a column only when no running version uses it. A rename is a new column, code that writes both, a script that copies, and a drop a release later.
 - Taking a release back starts the old program on the new schema, which works for the same scripts and for no others.
-- A script that locks a large table stops the old version's statements too, as PostgreSQL's `CREATE INDEX` stops writes; `CREATE INDEX CONCURRENTLY` runs in no transaction, so run it by hand.
+- A script that locks a large table stops the old version's statements too, as PostgreSQL's `CREATE INDEX` stops writes; make it with `CREATE INDEX CONCURRENTLY` in a script outside a transaction, as above.
 
 **Where to run it:**
 

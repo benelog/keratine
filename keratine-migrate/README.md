@@ -16,6 +16,8 @@ Then it runs a list from nothing, again, with a step added, and with a script th
 A script then fails halfway: on MySQL what ran before the failure stays, the next run is refused, and it goes on once the part is undone by hand; on PostgreSQL and libSQL nothing stays.
 Four pools, as four programs, run the same six scripts at once, and each script runs once between them.
 Then it checks the lock alone: a second connection that waits no longer than it was told, a lock that is free once its connection is back in the pool, and one that is free once its session was killed; on libSQL, the server gives the lock to the one that waits after five seconds, and the first holder is told and has lost its rows.
+Last, a script runs outside a transaction, `CREATE INDEX CONCURRENTLY` on PostgreSQL and a plain one on MySQL: four pools run it at once, while an older transaction holds it up for a second, and it runs once; then a unique one fails over two rows that are alike, the next run is refused, and it runs once the part is undone by hand, which on PostgreSQL is an invalid index.
+On libSQL such a list is refused, and nothing of it runs.
 It prints `all checks passed`, or the error and exits with 1.
 It drops `keratine_migration` and its own `migrate_*` tables, so point it at a scratch database.
 
@@ -29,6 +31,7 @@ bazel run //keratine-migrate:live_check -- http://127.0.0.1:8099
 
 It passed on 25 December 2026 against MySQL 8.4.11, MariaDB 11.8.10, PostgreSQL 17.12 and `sqld` 0.24.33 (ebdb7b6d, 2026-12-16), each over plain TCP or HTTP on the loopback.
 On MySQL, MariaDB and PostgreSQL one of the four pools ran all six scripts and the others none; on `sqld` they shared them, as 1 and 5, 2 and 6, 3, and 4, since the lock is let go after each script and the server gives it to another that waits.
+On PostgreSQL the index was made by one of the four, 1.0 s after they started, and the others, which found nothing left to run, ended within 0.15 s after it.
 On `sqld` the connection that waited got the lock after 5.0 s, and the first holder's error was `Transaction timed out (TRANSACTION_TIMEOUT)`.
 
 `example-todo` started that day over a `todo` table that the version before had made, with a row in it, on SQLite, MySQL and PostgreSQL: it wrote its first migration down, kept the row, and at the second start ran nothing.
@@ -38,5 +41,5 @@ What has not been checked: Turso, a proxy such as PgBouncer or ProxySQL in front
 ## Left out
 
 - **Undoing a migration**, and making one from the difference of two schemas.
-- **A script outside a transaction**, which PostgreSQL's `CREATE INDEX CONCURRENTLY` and SQLite's `VACUUM` need.
+- **A script outside a transaction on SQLite and libSQL**, such as `VACUUM`, since their lock is the write transaction; `run` refuses it.
 - **Another name for the table**, for two applications that share one database.

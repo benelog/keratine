@@ -286,7 +286,7 @@ fn where_a_schema_change_commits_a_script_that_fails_halfway_waits_for_a_person(
     let failing = Migration::new(2, "create tags", "CREATE TABLE tag (id INTEGER); CREATE TABLE note (id INTEGER)");
     let failed = Migrations::new(vec![first(), failing]).run(&db).unwrap_err();
     assert!(matches!(&failed, MigrateError::Failed { version: 2, kept: Kept::Part, .. }), "{}", failed);
-    assert!(failed.to_string().contains("what ran before the failure was kept: ") && failed.to_string().contains("delete its row"), "{}", failed);
+    assert!(failed.to_string().contains("what it did before the failure was kept: ") && failed.to_string().contains("delete its row"), "{}", failed);
     assert!(!lock.load(Ordering::SeqCst));
     assert_eq!(history(&db), vec!["1 create note", "2 create tags?"]);
 
@@ -308,6 +308,61 @@ fn where_a_schema_change_commits_a_script_with_none_leaves_nothing() {
     let failed = Migrations::new(vec![first(), failing]).run(&db).unwrap_err();
     assert!(matches!(&failed, MigrateError::Failed { version: 2, kept: Kept::Nothing, .. }), "{}", failed);
     assert_eq!((history(&db), count(&db, "SELECT count(*) FROM note")), (vec!["1 create note".to_string()], 1));
+}
+
+#[test]
+fn a_script_outside_a_transaction_is_written_down_before_it_runs_and_after() {
+    // VACUUM is a statement that SQLite refuses in a transaction, as PostgreSQL does CREATE INDEX CONCURRENTLY.
+    let (db, lock) = committing();
+    let inside = Migration::new(2, "tidy", "VACUUM");
+    let failed = Migrations::new(vec![first(), inside.clone()]).run(&db).unwrap_err();
+    assert!(matches!(&failed, MigrateError::Failed { version: 2, kept: Kept::Nothing, .. }), "{}", failed);
+    assert_eq!(Migrations::new(vec![first(), inside.outside_transaction(), Migration::new(3, "create tag", "CREATE TABLE tag (id INTEGER)")]).run(&db).unwrap(), vec![2, 3]);
+    assert_eq!(history(&db), vec!["1 create note", "2 tidy", "3 create tag"]);
+    assert!(!lock.load(Ordering::SeqCst));
+}
+
+#[test]
+fn a_script_outside_a_transaction_that_fails_waits_for_a_person() {
+    let (db, lock) = committing();
+    let failing = Migration::new(2, "fill", "INSERT INTO note (text) VALUES ('x'); INSERT INTO missing VALUES (1)").outside_transaction();
+    let failed = Migrations::new(vec![first(), failing.clone()]).run(&db).unwrap_err();
+    assert!(matches!(&failed, MigrateError::Failed { version: 2, kept: Kept::Part, .. }), "{}", failed);
+    assert!(failed.to_string().contains("the invalid index"), "{}", failed);
+    assert!(!lock.load(Ordering::SeqCst));
+    // The first statement stays, where `run_step` would have taken it back.
+    assert_eq!((history(&db), count(&db, "SELECT count(*) FROM note")), (vec!["1 create note".to_string(), "2 fill?".to_string()], 2));
+    let refused = Migrations::new(vec![first(), failing.clone()]).run(&db).unwrap_err();
+    assert!(matches!(&refused, MigrateError::Unfinished { version: 2, .. }), "{}", refused);
+    // A person finishes it by hand, and says so.
+    db.execute("UPDATE keratine_migration SET finished_at = 1 WHERE version = 2", params![]).unwrap();
+    assert_eq!(Migrations::new(vec![first(), failing]).run(&db).unwrap(), Vec::<i64>::new());
+}
+
+#[test]
+fn sqlite_refuses_a_list_with_a_script_outside_a_transaction_and_runs_none_of_it() {
+    let db = memory();
+    let tidy = Migration::new(2, "tidy", "VACUUM").outside_transaction();
+    let refused = Migrations::new(vec![first(), tidy.clone()]).run(&db).unwrap_err();
+    assert!(matches!(&refused, MigrateError::List(_)), "{}", refused);
+    assert!(refused.to_string().contains("migration 2 (tidy) is to run outside a transaction"), "{}", refused);
+    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_master WHERE name = 'note'"), 0);
+    // With nothing to run here, or once it is written down as run by hand, the list runs.
+    assert_eq!(Migrations::new(vec![first(), tidy.clone().on("sqlite", "")]).run(&db).unwrap(), vec![1, 2]);
+    assert_eq!(Migrations::new(vec![first(), tidy.on("sqlite", "").outside_transaction()]).run(&db).unwrap(), Vec::<i64>::new());
+}
+
+#[test]
+fn the_script_given_last_is_the_one_outside_a_transaction() {
+    // PostgreSQL's runs outside one, so SQLite runs its own as any other.
+    let index = Migration::new(2, "index text", "CREATE INDEX note_text ON note (text)")
+        .on("postgresql", "CREATE INDEX CONCURRENTLY note_text ON note (text)")
+        .outside_transaction();
+    let outside = |system: &str| index.script_for(system).runs_outside();
+    assert_eq!((outside("postgresql"), outside("mysql"), outside("sqlite")), (true, false, false));
+    let db = memory();
+    assert_eq!(Migrations::new(vec![first(), index.clone()]).run(&db).unwrap(), vec![1, 2]);
+    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_master WHERE name = 'note_text'"), 1);
 }
 
 /// A file in the temporary directory, removed with its WAL files when dropped.

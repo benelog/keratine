@@ -37,7 +37,7 @@
   One lock over the whole list was rejected: where the lock is the write transaction, as on SQLite and libSQL, a failing `COMMIT` at its end would take back the scripts that ran before, and a libSQL server ends a transaction that others wait for after five seconds.
   So two programs that start at once may each run some of the scripts, which the live check on libSQL showed, and each script still runs once.
 - Each script runs in `transaction`, a savepoint where the lock is a transaction, with its row.
-  So a script has no `BEGIN` or `COMMIT` of its own, and a statement that refuses to run in a transaction, such as PostgreSQL's `CREATE INDEX CONCURRENTLY`, can't be in one; a step outside a transaction is left for when somebody needs it, since it can fail halfway on every database.
+  So a script has no `BEGIN` or `COMMIT` of its own, and a statement that refuses to run in a transaction, such as PostgreSQL's `CREATE INDEX CONCURRENTLY`, takes a script that says so ("A script outside a transaction (#189)" below).
 - A program that waits for the lock for longer than `lock_timeout`, 60 seconds by default, fails and names the lock.
   It isn't endless, so that a stuck migration shows as an instance that doesn't start, with a message, and not as one that hangs.
 
@@ -54,6 +54,31 @@ The row goes in first, with no `finished_at`, in the script's own transaction, a
   A script that MySQL ran whole has lost its transaction by the end, which the pool says, so its `finished_at` is set outside one, where the row is there; if the process dies between the two, the next run says `Unfinished` of a script that did finish, which errs on the side of a person looking.
 - The error says what stayed and what to do, since whoever reads it at a failed deployment has not read this.
 - The advice that follows for MySQL is one schema change to a script.
+
+### A script outside a transaction (#189)
+
+A plain `CREATE INDEX` stops writes to a large table while it runs, and PostgreSQL's `CREATE INDEX CONCURRENTLY`, which doesn't, refuses to run in a transaction.
+`outside_transaction()` runs a script outside one, still under the lock and written down in the table.
+
+- **The row is committed before the script starts, and `finished_at` is set after it**, so an error and the death of the process both leave it unfinished, on every database, as a schema change does on MySQL.
+  The failure is always `Kept::Part`: a statement that was refused before it did anything looks the same from here as one that left an invalid index, and the cost of the guess is that a person looks once for nothing.
+  The message names the invalid index, since the schema looks right at a glance with it there.
+  Dropping it and trying again by itself was rejected, as it takes a reader of SQL to know what the script made.
+- **It is said of one script, the one given just before**, and not of the whole migration.
+  A program that runs on PostgreSQL and SQLite wants `CREATE INDEX CONCURRENTLY` on the one and a plain `CREATE INDEX`, in a transaction, on the other, in one migration.
+- **SQLite and libSQL refuse it**, with `MigrateError::List`.
+  The lock there is the write transaction, so the script would have to run with no lock, and another program that starts meanwhile could tell a script that is running from one whose program died only by guessing.
+  Running it inside the transaction all the same was rejected: `VACUUM` would fail, but `PRAGMA foreign_keys` would do nothing without a word.
+  The refusal comes before anything of the list runs, so that a new database isn't left with half of the schema by a list that can never finish.
+  Nothing asks which database it is: the lock was `HeldByTransaction`, which the connection says by being in one.
+- **A script is one statement, which the server enforces where it matters.**
+  PostgreSQL runs several statements of one simple query in a transaction of their own, where `CREATE INDEX CONCURRENTLY` is refused as in any other (`25001`).
+  Sending each by itself was rejected, since finding where one ends takes a reader of each database's strings and `$$` bodies, and several statements are several migrations, each with its own row to say how far it came.
+  It goes through `execute_batch` as the other scripts do, and not `execute`, which would read a `?` in it as a parameter.
+- **Programs that wait for the lock don't hold it up.**
+  `CREATE INDEX CONCURRENTLY` waits for every transaction older than itself, and the pool asks for the lock with a statement that returns at once, and sleeps with no transaction open.
+  The live check has an open transaction hold the statement up for a second while three other programs ask for the lock, and all four end within 150 ms after it.
+- The digest is of the script's text alone, so taking `outside_transaction()` off a script that ran, or adding it, is no change.
 
 ### A database made before there was a table of versions
 

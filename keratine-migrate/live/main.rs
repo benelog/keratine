@@ -1,5 +1,6 @@
 //! Runs migrations against a live server, given as a URL, and asks what is pending: from nothing, again, with a step added, changed and failing,
-//! halfway on a server that commits at each schema change, by several programs at once, and with a holder that dies.
+//! halfway on a server that commits at each schema change, by several programs at once, with a holder that dies, and outside a
+//! transaction.
 
 use std::error::Error;
 use std::time::{Duration, Instant};
@@ -162,6 +163,96 @@ fn check_at_once(db: &Database, url: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// A script outside a transaction: PostgreSQL's CREATE INDEX CONCURRENTLY, by four programs at once and failing halfway;
+/// a statement that MySQL would commit anyway; and the refusal of libSQL.
+fn check_outside(db: &Database, url: &str) -> Result<(), Box<dyn Error>> {
+    drop_tables(db)?;
+    let sql = if db.target().system == "postgresql" { "CREATE INDEX CONCURRENTLY migrate_note_text ON migrate_note (text)" } else { "CREATE INDEX migrate_note_text ON migrate_note (text)" };
+    let index = Migration::new(2, "index text", sql);
+    if db.target().system == "sqlite" {
+        match Migrations::new(vec![first(), index.outside_transaction()]).run(db) {
+            Err(error @ MigrateError::List(_)) => println!("refused: {}", error),
+            other => return Err(format!("a script outside a transaction gave {:?}", other).into()),
+        }
+        expect(db.query("SELECT id FROM migrate_note", params![]).is_err(), "nothing before it ran either")?;
+        return Ok(());
+    }
+    if db.target().system == "postgresql" {
+        match Migrations::new(vec![first(), index.clone()]).run(db) {
+            Err(MigrateError::Failed { version: 2, kept: Kept::Nothing, error, .. }) if error.sql_state() == Some("25001") => println!("in a transaction: {}", error),
+            other => return Err(format!("CREATE INDEX CONCURRENTLY in a transaction gave {:?}", other).into()),
+        }
+    } else {
+        Migrations::new(vec![first()]).run(db)?;
+    }
+
+    // An older transaction that has written to the table holds the statement up for a second, on MySQL by its metadata
+    // lock, while the other programs ask for the lock.
+    let migrations = Migrations::new(vec![first(), index.outside_transaction()]);
+    let started = Instant::now();
+    let mut threads = Vec::new();
+    db.transaction(|tx| -> Result<(), Box<dyn Error>> {
+        tx.execute("INSERT INTO migrate_note (id, text) VALUES (2, 'second')", params![])?;
+        for _ in 0..4 {
+            let (db, migrations) = (open(url)?, migrations.clone());
+            threads.push(std::thread::spawn(move || migrations.run(&db)));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        Ok(())
+    })?;
+    let mut all = Vec::new();
+    for thread in threads {
+        let ran = thread.join().map_err(|_| "a thread died")??;
+        println!("one of four at once ran {:?}, and was done after {} ms", ran, started.elapsed().as_millis());
+        all.extend(ran);
+    }
+    expect(all == vec![2], "the index was made once")?;
+    expect(started.elapsed() >= Duration::from_secs(1), "it waited for the older transaction")?;
+    if db.target().system == "postgresql" {
+        expect(count(db, IS_VALID)? == 1, "the index is valid")?;
+    }
+    check_outside_failure(db)
+}
+
+/// 1 for an index that PostgreSQL uses, and 0 for one that a failure left.
+const IS_VALID: &str = "SELECT CASE WHEN indisvalid THEN 1 ELSE 0 END FROM pg_index WHERE indexrelid = (SELECT max(indexrelid) FROM pg_index WHERE indrelid = 'migrate_note'::regclass)";
+
+/// A unique index over two notes with the same text.
+fn check_outside_failure(db: &Database) -> Result<(), Box<dyn Error>> {
+    let is_postgres = db.target().system == "postgresql";
+    db.execute("INSERT INTO migrate_note (id, text) VALUES (3, 'second')", params![])?;
+    let (index, unique) = if is_postgres {
+        ("CREATE INDEX CONCURRENTLY migrate_note_text ON migrate_note (text)", "CREATE UNIQUE INDEX CONCURRENTLY migrate_note_one ON migrate_note (text)")
+    } else {
+        ("CREATE INDEX migrate_note_text ON migrate_note (text)", "CREATE UNIQUE INDEX migrate_note_one ON migrate_note (text)")
+    };
+    let migrations = Migrations::new(vec![
+        first(),
+        Migration::new(2, "index text", index).outside_transaction(),
+        Migration::new(3, "one of each text", unique).outside_transaction(),
+    ]);
+    match migrations.run(db) {
+        Err(error @ MigrateError::Failed { version: 3, kept: Kept::Part, .. }) => println!("failed: {}", error),
+        other => return Err(format!("a unique index over two alike gave {:?}", other).into()),
+    }
+    match migrations.run(db) {
+        Err(error @ MigrateError::Unfinished { version: 3, .. }) => println!("refused: {}", error),
+        other => return Err(format!("the run after it gave {:?}", other).into()),
+    }
+    if is_postgres {
+        expect(count(db, IS_VALID)? == 0, "PostgreSQL has left an invalid index")?;
+        println!("the failure left an invalid index");
+        db.execute_batch("DROP INDEX migrate_note_one")?;
+    }
+    db.execute_batch("DELETE FROM migrate_note WHERE id = 3; DELETE FROM keratine_migration WHERE version = 3")?;
+    expect(migrations.run(db)? == vec![3], "it runs once the part is undone")?;
+    if is_postgres {
+        expect(count(db, IS_VALID)? == 1, "the index is valid now")?;
+    }
+    println!("undone by hand, it ran: 3");
+    Ok(())
+}
+
 /// The lock itself, between two pools.
 fn check_lock(db: &Database, url: &str) -> Result<(), Box<dyn Error>> {
     let other = open(url)?;
@@ -215,6 +306,7 @@ fn check(url: &str) -> Result<(), Box<dyn Error>> {
     check_failure(&db)?;
     check_at_once(&db, url)?;
     check_lock(&db, url)?;
+    check_outside(&db, url)?;
     drop_tables(&db)?;
     Ok(())
 }
