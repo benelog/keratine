@@ -168,7 +168,8 @@ pub enum BodyPart {
     /// Nothing more has come yet.
     Waiting,
     /// What has come since the last piece, no longer than `stream_window`, with the rest left for the next; the body is
-    /// whole if `is_last`, and only then may `bytes` be empty.
+    /// whole if `is_last`, and only then may `bytes` be empty. A caller whose `Room` keeps buffers gives it `bytes` when
+    /// it is done with them (`Room::take_back`).
     Piece { bytes: Vec<u8>, is_last: bool },
     /// The body went past the limit that `takes_pieces` gave. What comes of it is dropped, and the caller answers.
     TooLarge,
@@ -194,6 +195,16 @@ pub trait Room: Send + Sync {
     }
     /// Gives back `bytes` that `take` took.
     fn give(&self, bytes: usize);
+    /// An empty buffer for a piece of a body that is given in pieces, with memory for `bytes`. An implementation that keeps
+    /// those that come back spares each thread's heap the memory of the buffers that it allocated and another thread
+    /// freed.
+    fn buffer(&self, bytes: usize) -> Vec<u8> {
+        Vec::with_capacity(bytes)
+    }
+    /// Takes back a buffer that nothing reads any more: one whose piece the caller never took, or one that the caller is
+    /// done with and hands in itself. It may be of any size, since a body that is shorter than a piece gets none from
+    /// `buffer`, and may have bytes in it.
+    fn take_back(&self, _buffer: Vec<u8>) {}
 }
 
 /// A response whose body waits for the client's windows (`ServerConnection::waiting`).
@@ -290,23 +301,32 @@ enum Overrun {
 }
 
 /// The bytes of a body that wait for its caller, in chunks of at most a piece each, so that taking one copies nothing and
-/// lets its memory go.
-#[derive(Default)]
+/// lets its memory go to the next.
 struct Arrived {
     chunks: VecDeque<Vec<u8>>,
     length: usize,
+    /// Where the chunks' memory comes from and goes back to.
+    room: Option<Arc<dyn Room>>,
 }
 
 impl Arrived {
+    fn new(room: Option<Arc<dyn Room>>) -> Arrived {
+        Arrived { chunks: VecDeque::new(), length: 0, room }
+    }
+
     /// Adds `data` behind the rest. No chunk takes memory for more than `most` bytes, so many small frames take no more than
-    /// a few large ones.
-    fn push(&mut self, data: &[u8], most: usize) {
+    /// a few large ones. A chunk of a body that `is_long`, which has at least `most` bytes of room, takes that much at
+    /// once, so that one buffer serves any of them; one of a shorter body grows as it fills.
+    fn push(&mut self, data: &[u8], most: usize, is_long: bool) {
         self.length = self.length.saturating_add(data.len());
         let mut data = data;
         while !data.is_empty() {
             let is_full = self.chunks.back().is_none_or(|last| last.len() >= most);
             if is_full {
-                self.chunks.push_back(Vec::new());
+                self.chunks.push_back(match &self.room {
+                    Some(room) if is_long => room.buffer(most),
+                    _ => Vec::with_capacity(if is_long { most } else { 0 }),
+                });
             }
             let Some(last) = self.chunks.back_mut() else { return };
             let (now, later) = data.split_at(data.len().min(most.saturating_sub(last.len()).max(1)));
@@ -323,6 +343,21 @@ impl Arrived {
         let chunk = self.chunks.pop_front()?;
         self.length = self.length.saturating_sub(chunk.len());
         Some(chunk)
+    }
+
+    fn clear(&mut self) {
+        self.length = 0;
+        for chunk in std::mem::take(&mut self.chunks) {
+            if let Some(room) = &self.room {
+                room.take_back(chunk);
+            }
+        }
+    }
+}
+
+impl Drop for Arrived {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -392,7 +427,7 @@ impl Stream {
     /// where a body in pieces isn't.
     fn drop_body(&mut self) -> usize {
         if let Some(pieces) = &mut self.pieces {
-            pieces.arrived = Arrived::default();
+            pieces.arrived.clear();
         }
         std::mem::take(&mut self.body).len()
     }
@@ -402,7 +437,7 @@ impl Stream {
         self.in_hand = false;
         self.room = 0;
         if let Some(pieces) = &mut self.pieces {
-            pieces.arrived = Arrived::default();
+            pieces.arrived.clear();
             self.refusing |= !rules::remote_ended(self.state);
         }
     }
@@ -1642,7 +1677,9 @@ impl ServerConnection {
         }
         if let Some(pieces) = &mut stream.pieces {
             // Its room was taken with its head and as its window grew, and that window bounds what is held.
-            pieces.arrived.push(data, self.config.stream_window as usize);
+            let most = self.config.stream_window as usize;
+            let is_long = stream.content_length.unwrap_or(stream.max_body) >= most as u64;
+            pieces.arrived.push(data, most, is_long);
             if ends {
                 self.end_of_request(at);
             }
@@ -1690,7 +1727,7 @@ impl ServerConnection {
         let stream = &mut self.streams[at];
         let Some(head) = stream.head.take() else { return };
         stream.pieces = Some(Pieces {
-            arrived: Arrived::default(),
+            arrived: Arrived::new(self.room.clone()),
             window,
             returned: 0,
             returned_since: now,
@@ -1710,7 +1747,7 @@ impl ServerConnection {
         let stream = &mut self.streams[at];
         if let Some(pieces) = &mut stream.pieces {
             pieces.failure = Some(if matches!(why, Early::TimedOut) { Overrun::TimedOut } else { Overrun::TooLarge });
-            pieces.arrived = Arrived::default();
+            pieces.arrived.clear();
             stream.refusing = true;
             return;
         }

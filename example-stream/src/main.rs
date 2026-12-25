@@ -1,7 +1,8 @@
 //! Bodies made as they are sent, to watch with `curl -N` or in a browser, and one taken as it comes.
 //!
-//! `bazel run //example-stream:stream -- [PORT]` serves on the loopback, on 8080 by default, over HTTP/1.1 and over HTTP/2
-//! with prior knowledge; an address with its port, as `0.0.0.0:8080`, serves there instead:
+//! `bazel run //example-stream:stream -- [PORT] [WORKERS]` serves on the loopback, on 8080 by default, over HTTP/1.1 and over
+//! HTTP/2 with prior knowledge; an address with its port, as `0.0.0.0:8080`, serves there instead. WORKERS is the server's
+//! default if it isn't given:
 //!
 //! - `/export?rows=5&delay=500` is a CSV file, one row at a time, each made once the client has taken the last, after a
 //!   delay that stands for a query. The server pulls it, so it needs no thread of its own.
@@ -203,7 +204,8 @@ fn unix_seconds() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
-fn app(listeners: &Listeners) -> App {
+/// With as many workers as `ServerConfig` has by default if `workers` says nothing.
+fn app(listeners: &Listeners, workers: Option<usize>) -> App {
     let mut app = App::new();
     app.get("/export", export);
     app.upload(Method::Put, "/sha256", MOST_HASHED, sha256);
@@ -214,7 +216,9 @@ fn app(listeners: &Listeners) -> App {
     app.get("/", |_: &Request| Ok(Response::html(PAGE)));
     app.after(keratine_gzip::filter);
     app.log_requests();
-    app.config(ServerConfig { http2: true, ..ServerConfig::default() });
+    let config = ServerConfig { http2: true, ..ServerConfig::default() };
+    let workers = workers.unwrap_or(config.workers);
+    app.config(ServerConfig { workers, ..config });
     app
 }
 
@@ -223,7 +227,11 @@ fn run() -> std::io::Result<()> {
     let port = std::env::args().nth(1).unwrap_or_else(|| String::from("8080"));
     let address = if port.contains(':') { port } else { format!("127.0.0.1:{}", port) };
     let listeners = Listeners::new(unix_seconds());
-    let server = app(&listeners).start_at(&address)?;
+    let workers = match std::env::args().nth(2) {
+        Some(count) => Some(count.parse::<usize>().map_err(|error| std::io::Error::other(format!("the workers `{}`: {}", count, error)))?),
+        None => None,
+    };
+    let server = app(&listeners, workers).start_at(&address)?;
     thread::spawn(move || loop {
         thread::sleep(Duration::from_millis(200));
         if let Err(error) = listeners.tell(unix_seconds()) {
@@ -249,7 +257,7 @@ mod tests {
 
     #[test]
     fn exports_every_row() {
-        let app = app(&Listeners::new(0));
+        let app = app(&Listeners::new(0), None);
         let mut client = TestClient::new(&app);
         let export = client.get("/export?rows=3&delay=0");
         export.assert_status(200).assert_header("Content-Type", "text/csv; charset=utf-8");
@@ -258,13 +266,13 @@ mod tests {
 
     #[test]
     fn says_a_line_and_is_quiet() {
-        let app = app(&Listeners::new(0));
+        let app = app(&Listeners::new(0), None);
         assert_eq!(next(&TestClient::new(&app).get("/quiet")), "nothing yet\n");
     }
 
     #[test]
     fn hashes_what_is_sent() {
-        let app = app(&Listeners::new(0));
+        let app = app(&Listeners::new(0), None);
         // FIPS 180-4's examples: https://csrc.nist.gov/projects/cryptographic-standards-and-guidelines/example-values
         for target in ["/sha256", "/whole-sha256"] {
             let hash = app.handle(Request::new(Method::Put, target).with_body("abc")).body_text();
@@ -274,7 +282,7 @@ mod tests {
 
     #[test]
     fn hashes_the_files_of_a_form() {
-        let app = app(&Listeners::new(0));
+        let app = app(&Listeners::new(0), None);
         let form = Form::new().with_text("title", "abc").with_file("file", "abc.txt", "text/plain", "abc").with_file("file", "", "", Vec::new());
         let text = String::from(TestClient::new(&app).post_multipart("/form-sha256", &form).text());
         let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -289,7 +297,7 @@ mod tests {
     #[test]
     fn tells_those_that_listen() {
         let listeners = Listeners::new(100);
-        let app = app(&listeners);
+        let app = app(&listeners, None);
         let mut client = TestClient::new(&app).with_header("Accept-Encoding", "gzip");
         let events = client.get("/events");
         events.assert_status(200).assert_header("Content-Type", "text/event-stream").assert_header("Cache-Control", "no-cache");
@@ -306,7 +314,7 @@ mod tests {
     #[test]
     fn tells_a_client_that_comes_back_what_it_missed() {
         let listeners = Listeners::new(100);
-        let app = app(&listeners);
+        let app = app(&listeners, None);
         let mut back = TestClient::new(&app).with_header("Last-Event-ID", "98");
         let events = back.get("/events");
         assert_eq!(

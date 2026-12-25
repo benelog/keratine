@@ -1471,7 +1471,7 @@ How large the window may grow, and the connection's, with 64 MiB, five runs of e
 | 4 MiB | 22.9 to 25.3 MB/s | 7.9 and 27.4 MB |
 
 HTTP/1.1 beside them had 18 to 20 MB/s in most runs, so 4 MiB is the first that isn't slower.
-The peak rises from one upload to the next because each thread's heap keeps what it once allocated; an earlier build that held more at a time levelled off after four or five uploads and stood at 51 MB after eight.
+The peak rose from one upload to the next because each thread's heap keeps what it once allocated, which #199 confirmed and ended ("Memory over many uploads (#199)" below).
 
 Four uploads of 32 MiB at once, on one HTTP/2 connection, had 5.2 and 5.4 MB/s together with a connection's window of 1 MiB, and 26.4 and 28.1 MB/s with 16 MiB; on four connections over HTTP/1.1 they had 51 to 58 MB/s, since each has a congestion window of its own.
 
@@ -1517,3 +1517,46 @@ How the window opens, 10 MiB over HTTP/2 at 100 ms, from builds that differ in t
 
 In the slow runs of the first, `ss -ti` in the client's container said `rwnd_limited` for up to 96% of the time: the server's kernel advertised a TCP window of 59 to 117 KB for seconds, where in the fast ones it grew to 13 MB and more; `tc -s qdisc` had dropped nothing.
 So HTTP/2's window no longer held the client back, but Linux's receive buffer, which didn't grow; why it does or doesn't wasn't found, and is left to #200, whose slow runs over HTTP/1.1 look the same from outside.
+
+## Memory over many uploads (#199)
+
+Measured on 25 December 2026 on the same laptop, which was in use beside it at a load average of 1 to 20, with `example-stream` at `--config=release`: before, `d91a282` with an argument for the workers added, and after, with the buffers of an upload's pieces kept for the next ("The memory that stays after an upload (#199)" in `decisions/requests.md`).
+`tools/far/memory.sh BINARY default 200 64 100` sent 64 MiB over HTTP/2, two hundred times one after the other, at a round trip of 100 ms, and read the server's `VmRSS` after each; `tools/far/memory.sh BINARY 1 100 64 100` did so a hundred times with one worker.
+Every answer was `sha256sum`'s hash, and `VmHWM` was the same as `VmRSS` in every row.
+
+| After so many uploads | 32 workers, the default, before | After | 1 worker, before | After |
+|---|---|---|---|---|
+| 0 | 1.4 MB | 1.4 MB | 1.2 MB | 1.2 MB |
+| 1 | 6.6 MB | 4.0 MB | 1.8 MB | 1.8 MB |
+| 5 | 25.4 MB | 5.7 MB | 1.9 MB | 1.8 MB |
+| 10 | 41.1 MB | 7.1 MB | 1.9 MB | 1.9 MB |
+| 20 | 59.4 MB | 8.2 MB | 1.9 MB | 1.9 MB |
+| 40 | 73.4 MB | 9.7 MB | 1.9 MB | 2.0 MB |
+| 60 | 81.7 MB | 10.6 MB | 1.9 MB | 2.0 MB |
+| 100 | 89.6 MB | 11.5 MB | 2.0 MB | 2.0 MB |
+| 140 | 93.5 MB | 12.2 MB | | |
+| 200 | 101.0 MB | 13.0 MB | | |
+| 5 s idle | 101.0 MB | 13.0 MB | 2.0 MB | 2.0 MB |
+
+It rose more and more slowly and hadn't quite levelled off after 200, before or after: the last hundred added 11.4 MB before and 1.5 MB after.
+The column for one worker after, and the runs below but for those of sixteen at once in the second table, are from a build that kept at most 64 buffers in place of an eighth of `max_buffered_bytes`; two hundred uploads there came to 14.1 MB.
+With no delay it was 39.0 MB after 100 before, on 32 workers, and 2.1 MB on one.
+Four uploads of 32 MiB at once (`AT_ONCE=4`) took it to 77.7 MB after 20 turns before and 9.4 MB after, and sixteen of 10 MiB to 59.1 and 7.8 MB after 10.
+The rate didn't change: `tools/far/run.sh BINARY 0 512 1`, three times for each in turn, gave 156 to 167 MB/s before and 154 to 169 after.
+
+What is allocated, from scratch builds whose global allocator counts it, with curl on the loopback, no delay and 32 workers; "trimmed" is after each worker had called `std::alloc::release_kept`:
+
+| One at a time, but where it says so | Allocated and not freed, between requests | Resident after 1, 10 and 100 | Trimmed |
+|---|---|---|---|
+| 64 MiB to `/sha256` over HTTP/2, before | 31 KB, after 20 and after 300 | 4.6, 21.7 and 33.7 MB, and 40.0 after 300 | 8.3 MB |
+| The same, after | 0.6 MB, the buffers kept | 3.0, 6.3 and 11.9 MB, and 12.2 after 200 | 7.0 MB |
+| 64 MiB to `/sha256` over HTTP/1.1 | 31 KB | 2.2, 4.3 and 8.3 MB | 4.7 MB |
+| 16 at once of 10 MiB to `/sha256` over HTTP/2, before | 1.1 MB, connections being closed | 46.1 and 85.6 MB, and 101.5 after 50 | 9.0 MB |
+| The same, after | 28 MB, the buffers kept | 31.4, 42.2 and 48.5 MB | 47.5 MB |
+| 10 MiB to `/whole-sha256` over HTTP/2 | 31 KB | 12.6, 25.7 and 35.9 MB | 5.9 MB |
+| 8 at once of 10 MiB to `/whole-sha256` over HTTP/1.1 | 31 KB | 25.6, 48.7 and 49.2 MB, 110.3 at most | 4.8 MB |
+| A response of 10 MiB over HTTP/2 | 40 KB | 22.5, 23.4 and 25.0 MB | 4.9 MB |
+| A response of 10 MiB over HTTP/1.1 | 31 KB | 12.3, 13.2 and 14.1 MB | 4.3 MB |
+| 8 at once of them over HTTP/1.1 | 31 KB | 23.4, 24.8 and 26.3 MB, 87.6 at most | 4.3 MB |
+
+So nothing leaks in any of them: what is allocated comes back to the same, and what stays resident is what the allocator keeps.

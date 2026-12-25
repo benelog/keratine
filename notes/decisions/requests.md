@@ -195,7 +195,7 @@ A client that never acknowledges keeps the first window.
   Each growth takes as much of `max_buffered_bytes` first, through `kera_h2::Room::take_spare`, and gives it back with the rest once the request is answered; where there is none, the window stays and the upload goes on as before.
   A growth is taken only while no more than half of the budget is held with it, so that a few fast uploads don't have the next request refused with a 503 for bytes that only make them faster.
   A window never shrinks, so a sink that keeps up at first and then stops holds up to 4 MiB, all of it counted.
-- **The body waits in chunks of a piece each**, so a sink still gets 64 KiB at most, a chunk's memory goes as it is taken, and none is reserved past a chunk's length.
+- **The body waits in chunks of a piece each**, so a sink still gets 64 KiB at most, and a chunk's memory goes to the next piece as it is taken (#199, below).
 - **A grown window is given back 32 KiB at a time, as the first is, and not by halves.**
   By halves it moved half a window a round trip: what came just short of a half waited for the bytes of the next round trip to bring it over, and 4 MiB gave 16.8 MB/s where it now gives 25.
 - **The connection's window is 16 MiB, for every connection.**
@@ -209,6 +209,42 @@ Rejected:
 - One larger window for every upload, as Go's: at 1 MiB, 128 slow uploads would take the whole budget of a container of 512 MiB, where they take 8 MiB of it, and it still bounds a fast one at 10 MB/s.
 - A setting of the route or of `ServerConfig`: the right number depends on each client's distance, which who writes the route doesn't know, and `max_buffered_bytes` already says how much memory there is.
   `kera_h2::ServerConfig::max_piece_window` is there for a program that takes `kera-h2` alone.
+
+**The memory that stays after an upload (#199).**
+The server's resident memory rose from one upload over HTTP/2 to the next, to 101 MB after 200 of them on the default 32 workers, though no upload held more than its window of 4 MiB.
+It was no leak but Rattle's allocator, which has a heap for each thread (`library/heap/README.md` in its repository):
+
+- A block belongs to the heap of the thread that allocated it, whoever frees it, and that heap sees the free only once it asks for more memory of that size.
+- A heap keeps the last empty page of each size for its next block, and above 8 KiB such a page is 512 KiB, or 2 MiB once the first has filled.
+- Only the heap's own thread gives that back, and only if it asks, with `std::alloc::release_kept`; an idle program keeps it.
+
+An upload's pieces met all three: the worker that read the socket allocated each chunk, in blocks of 16, 32 and 64 KiB as it grew, and whichever worker had the sink freed it, some 3,000 blocks for 64 MiB.
+So each worker's heap came to hold pages of three sizes, up to 7.5 MB, and 32 of them some 240 MB, a bound that only `workers` moves, and far above `max_buffered_bytes` where that is small: 64 MiB in a container of 256 MiB.
+What showed it, in a scratch build of `example-stream` whose global allocator counts what is allocated and not freed: 31,140 bytes in 301 blocks after the 20th upload of 64 MiB and after the 300th, at 26.6 and 40.0 MB of resident memory, and 8.3 MB of it once each worker had called `release_kept`.
+One worker, whose heap both allocates and frees, stays at 2 MB with 100 uploads.
+
+Now the server keeps the buffers of the pieces, in its `Budget`, for the next piece of any upload.
+A chunk takes 64 KiB at once, in place of growing, so that one buffer serves every piece; `kera-h2` asks its `Room` for one (`Room::buffer`) and hands back those that nobody took (`Room::take_back`), and the worker hands back each that the sink has read.
+An upload of 64 MiB allocates two or three where it allocated 3,000, and the server stands at 13 MB after 200 ("Memory over many uploads (#199)" in `load.md`).
+
+- **What bounds it now:** the buffers in use, whose bytes `max_buffered_bytes` counts, one more for each worker whose sink reads a piece, and those that wait for the next, no more than were in use at one time and no more than an eighth of `max_buffered_bytes` or 64 MiB.
+  They are kept while the server is idle, as the heaps' pages were, and `max_buffered_bytes` doesn't count them.
+  A body shorter than a piece counts for less than a buffer, so it takes none and grows as before.
+  Those past the eighth go back to the heaps, so where the budget is small and full of uploads, the workers' heaps still come to hold pages of 64 KiB blocks, one size in place of three, some 2.5 MB each.
+  With at most 64 kept, sixteen uploads at once, which needed some 400, took the server to 91 MB after 50 turns, nearly as before; now it stands at 48 MB after 100, 28 of them in buffers.
+- **HTTP/1.1 needed nothing:** the worker that reads a piece gives it to the sink and frees it, so its heap uses the same block again.
+- **A body that is taken whole, and a large response,** still go through the heaps, and blocks over 256 KiB through a store that all threads share, which keeps freed blocks of up to 64 MiB, at most 880 MiB of them by its own README.
+  They level off: with bodies of 10 MiB one at a time the server stood at 36 MB after 100, with eight at once at 49 MB, and with responses of 10 MiB at 25 and 26 MB, all between uses.
+  How much the shared store keeps depends on the sizes and not on `max_buffered_bytes`: of blocks from 8 to 64 MiB it keeps two of each doubling or fewer, and of each doubling below that sixteen, so many bodies of a few megabytes at once can leave it over 200 MB.
+  That was read from its source, not measured, and is left as it is.
+
+Rejected:
+
+- `release_kept` on a worker that has nothing to do: it gives back the blocks that all threads share too, looks at every page of its heap, and does nothing while the uploads go on, when the memory is needed.
+- A buffer for each connection: every connection's would be allocated and freed by whichever workers it met, as before, only less often, and a thousand quiet connections would hold one each.
+- One thread that allocates, or frees, for all: a hand-over between threads for each piece.
+
+Tests: `the_buffers_of_an_uploads_pieces_serve_the_next_ones`, which fails with none kept if the worker drops the piece, and with 64 kept if each piece takes a new one, and `the_budget_keeps_no_more_buffers_than_it_says`, in `keratine-core/src/upload_tests.rs`; `a_rooms_buffers_come_back_from_a_body_in_pieces_however_it_ends` in `kera-h2/src/server_tests.rs`.
 
 **A whole body's window (#198).**
 A body that is taken whole before its handler runs had the first window alone too, and 10 MiB took 23 seconds at a round trip of 100 ms; four at once on one connection didn't all come within `body_timeout` ("A body taken whole from far away (#198)" in `load.md`).

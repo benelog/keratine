@@ -2266,3 +2266,66 @@ fn small_frames_of_a_body_in_pieces_wait_in_no_more_memory_than_their_window() {
     // `take_all` holds each piece's memory to a window's.
     assert_eq!(take_all(&mut server, now), 65_534);
 }
+
+/// A `Room` with no limit that counts the buffers that it gave out and that came back.
+#[derive(Default)]
+struct CountedBuffers {
+    out: std::sync::atomic::AtomicUsize,
+    back: std::sync::atomic::AtomicUsize,
+}
+
+impl Room for CountedBuffers {
+    fn take(&self, _: usize) -> bool {
+        true
+    }
+
+    fn give(&self, _: usize) {}
+
+    fn buffer(&self, bytes: usize) -> Vec<u8> {
+        self.out.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // More than was asked for, as one that was kept may have.
+        Vec::with_capacity(bytes + 1)
+    }
+
+    fn take_back(&self, _: Vec<u8>) {
+        self.back.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_rooms_buffers_come_back_from_a_body_in_pieces_however_it_ends() {
+    let room = std::sync::Arc::new(CountedBuffers::default());
+    let counts = || (room.out.load(std::sync::atomic::Ordering::SeqCst), room.back.load(std::sync::atomic::Ordering::SeqCst));
+    let (mut server, mut client, now) = start_in_pieces(ServerConfig::default());
+    server.set_room(room.clone());
+    let mut begin = |server: &mut ServerConnection, id: u32, length: usize| {
+        server.receive(&client.post(id, length), now).unwrap();
+        server.accept_body(id, now).unwrap();
+        server.take_output();
+    };
+    // The caller has the one that it took, and hands it in itself.
+    begin(&mut server, 1, 100_000);
+    server.receive(&data(1, &[1u8; 10_000], false), now).unwrap();
+    server.receive(&data(1, &[1u8; 10_000], false), now).unwrap();
+    assert_eq!(counts(), (1, 0));
+    assert_eq!(server.take_body(1, now), piece(&[1u8; 20_000], false));
+    assert_eq!(counts(), (1, 0));
+    // One that nobody took, because of an answer, a reset, or the connection's end.
+    server.receive(&data(1, &[1u8; 10], false), now).unwrap();
+    server.respond(1, 200, &[], Vec::new(), now).unwrap();
+    assert_eq!(counts(), (2, 1));
+    begin(&mut server, 3, 100_000);
+    server.receive(&data(3, &[1u8; 10], false), now).unwrap();
+    server.receive(&rst(3, ErrorCode::CANCEL), now).unwrap();
+    server.refuse(3, now);
+    assert_eq!(counts(), (3, 2));
+    // A body that is shorter than a piece has less room than a buffer takes, and gets none.
+    begin(&mut server, 5, 1000);
+    server.receive(&data(5, &[1u8; 1000], true), now).unwrap();
+    assert_eq!(server.take_body(5, now), piece(&[1u8; 1000], true));
+    assert_eq!(counts(), (3, 2));
+    begin(&mut server, 7, 100_000);
+    server.receive(&data(7, &[1u8; 10], false), now).unwrap();
+    drop(server);
+    assert_eq!(counts(), (4, 3));
+}

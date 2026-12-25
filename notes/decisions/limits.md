@@ -116,6 +116,7 @@ The rest is what the limit doesn't count:
 - **Responses.**
   One that the socket doesn't take whole waits in memory until its client has read it, so the clients and not the workers bound how many wait; since #122 `max_unsent_bytes` holds them together under a limit of their own ("Responses that wait for their clients (#122)" below).
   Such a response gives its request's body back to the budget once a worker has first tried to send it.
+- **What stays with the process after a body is gone** (#199): the buffers that wait for the next upload's pieces, an eighth of the limit at most, and what Rattle's allocator keeps in each thread's heap and in a store that all share ("The memory that stays after an upload (#199)" in `requests.md`).
 
 **Whether any of it should count.**
 Heads, buffers and handlers' values are bounded already, by `max_head_bytes` and `max_connections`, and by the workers, and the quarter that the default takes leaves the other three quarters for them: the 256 MiB container peaked at 107 MiB with the limit full.

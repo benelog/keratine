@@ -79,9 +79,14 @@ The server and the client are two containers on a network that it makes, and `tc
 `TARGET=/whole-sha256` sends to a route that takes its body whole, of 10 MiB at most ("A body taken whole from far away (#198)" in the same file).
 `AT_ONCE=4` sends four at once, on one connection over HTTP/2, and `RATE=100mbit` bounds the line.
 
+`tools/far/memory.sh STREAM_BINARY [WORKERS] [UPLOADS] [MIB] [ROUND_TRIP_MS]` makes the same containers and sends one upload after another, a hundred by default, and prints the server's resident memory and its peak on the way, to see whether it levels off ("Memory over many uploads (#199)" in the same file).
+A hundred of 64 MiB at a round trip of 100 ms take five minutes, and at 0 one.
+`TARGET=/whole-sha256` with 10 MiB, `PROTOCOL=http1.1` and `AT_ONCE=4` do what they say, and `TARGET='/export?rows=1000&delay=0'` fetches in place of sending.
+
 ```sh
 bazel build --config=release //example-stream:stream
 tools/far/run.sh bazel-bin/example-stream/stream 100 32 3
+tools/far/memory.sh bazel-bin/example-stream/stream default 100 64 100
 ```
 
 ## The starters

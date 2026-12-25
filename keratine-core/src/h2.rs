@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use kera_h2::{BodyPart, ErrorCode, Event, Field, HeadCheck, RequestHead, ServerConnection};
+use kera_h2::{BodyPart, ErrorCode, Event, Field, HeadCheck, RequestHead, Room, ServerConnection};
 
 use crate::app::Begun;
 use crate::date::http_date_now;
@@ -1132,20 +1132,24 @@ fn feed(shared: &Shared, conn: &Arc<H2Conn>, id: u32) {
             (part, taking)
         };
         let (response, request) = match part {
-            Ok(BodyPart::Piece { bytes, is_last }) => match taking.give(&shared.app, &bytes) {
-                Given::More if is_last => taking.finish(&shared.app),
-                Given::More => {
-                    if !put_back(shared, conn, id, taking, false, false) {
+            Ok(BodyPart::Piece { bytes, is_last }) => {
+                let given = taking.give(&shared.app, &bytes);
+                shared.budget.take_back(bytes);
+                match given {
+                    Given::More if is_last => taking.finish(&shared.app),
+                    Given::More => {
+                        if !put_back(shared, conn, id, taking, false, false) {
+                            return;
+                        }
+                        continue;
+                    }
+                    Given::Held => {
+                        put_back(shared, conn, id, taking, true, is_last);
                         return;
                     }
-                    continue;
+                    Given::Answered(response) => (response, taking.into_request()),
                 }
-                Given::Held => {
-                    put_back(shared, conn, id, taking, true, is_last);
-                    return;
-                }
-                Given::Answered(response) => (response, taking.into_request()),
-            },
+            }
             // Its sink had the last piece before it was held.
             Ok(BodyPart::Waiting) => taking.finish(&shared.app),
             Ok(BodyPart::TooLarge) => taking.refuse(&shared.app, Status::PAYLOAD_TOO_LARGE),

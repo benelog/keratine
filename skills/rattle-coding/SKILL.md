@@ -384,6 +384,9 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   `Response`'s body and `kera-h2`'s are one (#159), and `respond<B: Into<Cow<'static, [u8]>>>` took every call that passed a `Vec`, `Vec::new()` included, with no change.
 - **`#[repr(align(64))]` and a `thread_local!` of a `Cell<usize>` proved in the dialect as written.**
   `kera-log`'s queue for each thread (#82), a struct aligned to a cache line around a `Mutex<Vec<…>>`, held in a `Vec`, and picked by a `thread_local!` index that a `static AtomicUsize` hands out, built and proved with no answer, with `const_eval = True` on the crate's rule for the thread-local.
+- **A block that one thread allocates and another frees stays with the first one's heap.**
+  Rattle's allocator has a heap for each thread, and each keeps an empty page of every size that it has used, 512 KiB or 2 MiB of it for blocks over 8 KiB, so buffers of 16 to 64 KiB that crossed 32 workers took a server that held 31 KB to 101 MB (#199); one pool of buffers of one size ended it.
+  A `#[global_allocator]` in a `.rt` module that wraps `std::alloc::Heap` and counts tells a leak from this, in a scratch binary with `proved = False` and `const_eval = True`, and `std::alloc::release_kept()` gives back what the calling thread's heap holds unused.
 - **`eprintln!` panics when standard error can't be written, as in Rust.**
   With `2>/dev/full`, `example-todo` stopped cleanly and then died with `SIGILL`, exit status 132, from an `eprintln!` after the server had stopped (#74); a message that may meet a full disk goes through `writeln!(std::io::stderr(), …)` with its error ignored.
   `example-todo:full_disk_test` runs it with standard error and `--log` on `/dev/full`, where every write fails with `ENOSPC`, and reads the port that it can't print from the inodes in `/proc/PID/fd` and the listening entries of `/proc/net/tcp`.

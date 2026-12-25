@@ -593,14 +593,28 @@ impl Listen {
 /// The bytes of request bodies that the server holds, from each one's head until its response has been written, against
 /// `max_buffered_bytes` (#63). HTTP/1.1 connections hold theirs in a `Held`, and HTTP/2 connections through `kera_h2`'s
 /// `Room`, which this is.
+///
+/// It keeps the buffers of HTTP/2 uploads' pieces for the next piece too, whichever connection or worker that is for. Each
+/// was allocated by the worker that read it and freed by the one whose sink took it before, and Rattle's heaps, one a
+/// thread, keep what another thread has freed until their own thread asks for that size again, so every worker's heap came
+/// to hold pages for a window of its own (#199).
 pub(crate) struct Budget {
     held: AtomicUsize,
     limit: usize,
+    buffers: Mutex<Vec<Vec<u8>>>,
 }
+
+/// What a buffer that the `Budget` keeps has memory for, which is a piece of an upload's body.
+const BUFFER_BYTES: usize = 64 * 1024;
+
+/// The most buffers that the `Budget` keeps while nothing uses them: this share of its limit, and no more than 64 MiB. It
+/// comes to hold as many only once so many were in use at one time.
+const BUFFERS_SHARE: usize = 8;
+const MAX_BUFFERS: usize = 1024;
 
 impl Budget {
     fn new(limit: usize) -> Budget {
-        Budget { held: AtomicUsize::new(0), limit }
+        Budget { held: AtomicUsize::new(0), limit, buffers: Mutex::new(Vec::new()) }
     }
 
     /// Takes `bytes` more if they fit under the limit; `false`, and nothing taken, if they don't.
@@ -631,6 +645,12 @@ impl Budget {
         }
     }
 
+    /// How many buffers wait for the next piece.
+    #[cfg(test)]
+    pub(crate) fn kept_buffers(&self) -> usize {
+        self.buffers.lock().unwrap().len()
+    }
+
     /// The bytes held now.
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
@@ -651,6 +671,28 @@ impl kera_h2::Room for Budget {
 
     fn give(&self, bytes: usize) {
         self.release(bytes);
+    }
+
+    fn buffer(&self, bytes: usize) -> Vec<u8> {
+        if bytes > BUFFER_BYTES {
+            return Vec::with_capacity(bytes);
+        }
+        let kept = self.buffers.lock().unwrap().pop();
+        kept.unwrap_or_else(|| Vec::with_capacity(BUFFER_BYTES))
+    }
+
+    fn take_back(&self, mut buffer: Vec<u8>) {
+        if buffer.capacity() != BUFFER_BYTES {
+            return;
+        }
+        buffer.clear();
+        let mut buffers = self.buffers.lock().unwrap();
+        if buffers.len() < (self.limit / BUFFERS_SHARE / BUFFER_BYTES).min(MAX_BUFFERS) {
+            buffers.push(buffer);
+            return;
+        }
+        // Freed without the lock.
+        drop(buffers);
     }
 }
 

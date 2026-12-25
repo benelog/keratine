@@ -1140,3 +1140,43 @@ fn what_is_no_form_is_a_400_that_says_why_as_it_comes() {
     let bad = Form::new().with_file("a", "bad", "", bytes(200_000));
     assert_eq!(answer(Request::new(Method::Post, "/form").with_multipart(&bad)), (Status::FORBIDDEN, String::from("not that file")));
 }
+
+#[test]
+fn the_buffers_of_an_uploads_pieces_serve_the_next_ones() {
+    // An eighth of this is 128 buffers, and a window grows to 64 pieces at most.
+    let (app, _) = app(ServerConfig { max_buffered_bytes: 64 << 20, ..config() });
+    let server = start(app);
+    let shared = server.shared();
+    let body = bytes(3 << 20);
+    for _ in 0..3 {
+        let mut client = H2Client::connect(server.port(), &[]);
+        h2_put(&mut client, 1, "/up/a", &[]);
+        assert!(h2_send(&mut client, 1, &body));
+        assert_eq!(client.answers(&[1]).0[0].body, answer_to(&body).as_bytes());
+        // The three have 144 pieces and more, and each no more buffers than its window and the pieces in hand need.
+        let kept = shared.budget.kept_buffers();
+        assert!((1..=100).contains(&kept), "{} are kept", kept);
+    }
+    server.stop();
+}
+
+#[test]
+fn the_budget_keeps_no_more_buffers_than_it_says() {
+    use kera_h2::Room;
+    let (app, _) = app(ServerConfig { max_buffered_bytes: 32 << 20, ..config() });
+    let server = start(app);
+    let budget = &server.shared().budget;
+    let buffers: Vec<Vec<u8>> = (0..70).map(|_| budget.buffer(65_535)).collect();
+    assert!(buffers.iter().all(|buffer| buffer.is_empty() && buffer.capacity() == 65_536));
+    for mut buffer in buffers {
+        buffer.push(1);
+        budget.take_back(buffer);
+    }
+    assert_eq!(budget.kept_buffers(), 64);
+    // One that comes again is empty, and one of another size isn't kept.
+    assert!(budget.buffer(65_535).is_empty());
+    budget.take_back(Vec::with_capacity(100));
+    assert_eq!((budget.kept_buffers(), budget.buffer(70_000).capacity()), (63, 70_000));
+    assert_eq!(budget.kept_buffers(), 63);
+    server.stop();
+}
