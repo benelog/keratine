@@ -15,3 +15,15 @@ rattle_binary(
     root = "src/one_name.rs",
     deps = ["@rattle//library/std"],
 )
+
+# What the compiler refuses, each with its error in the file; built by hand, one at a time.
+rattle_binary(
+    name = "async_refused",
+    srcs = ["src/refused.rs"],
+    root = "src/refused.rs",
+    tags = ["manual"],
+    deps = [
+        "//keratine-core:keratine",
+        "@rattle//library/std",
+    ],
+)
