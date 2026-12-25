@@ -4,6 +4,7 @@ use std::any::Any;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -102,6 +103,33 @@ fn one_worker_has_many_waiting() {
     read_to(&mut clients[0], "one 0");
     read_to(&mut clients[0], "two 0");
     assert!(read_to(&mut send(server.port(), &get("/wait?word=fail")), "asked to fail").starts_with("HTTP/1.1 400"));
+    server.stop();
+}
+
+/// Isn't ready the first three times, and is woken before it says so, so its server parks what has been woken already.
+async fn yields(_: &Request) -> HandlerResult {
+    let mut left = 3;
+    std::future::poll_fn(move |context: &mut Context<'_>| {
+        if left == 0 {
+            return Poll::Ready(());
+        }
+        left -= 1;
+        context.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
+    Ok(Response::text("done"))
+}
+
+#[test]
+fn a_wake_before_the_parking_is_seen() {
+    let (mut app, _state) = app(config());
+    app.get_async("/yields", |req: &Request| Box::pin(yields(req)));
+    let server = start(app);
+    assert!(read_to(&mut send(server.port(), &get("/yields")), "done").starts_with("HTTP/1.1 200"));
+    let mut client = H2Client::connect(server.port(), &[]);
+    client.get(1, "/yields");
+    assert_eq!(client.body(1, 4), (4, true));
     server.stop();
 }
 
