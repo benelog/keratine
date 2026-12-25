@@ -1635,3 +1635,20 @@ The TLS tool waits 10 seconds for an answer, so with 1,000 connections to that s
 | TLS tool: HTTP/1.1, TLS 1.3, a handshake each | 3,399 (3,350 to 3,550) | 3,360 (3,331 to 3,382) |
 
 The medians are within 2% of each other, and the ranges overlap in every row.
+
+## `/health` beside async handlers (#205)
+
+Measured on 26 December 2026 on the 8-core laptop of #193, on mains power with its `low-power` profile, before and after the routes took `async fn` handlers.
+Each run started a new `example-todo`, built with `--config=release`, with `TODO_LOG=warn` and its other defaults, on processors 0 to 3, and `bench:load` ran on 4 to 7 with 50 connections, and 10 streams on each over HTTP/2.
+Before, `8544e52`, and after took turns, the order turned round each round.
+None of the 33.8 million requests failed.
+
+| | Before | After | After against before, by round |
+|---|---|---|---|
+| HTTP/1.1 alone, 12 rounds of 4 s: processor time a request | 17.9 µs (16.8 to 20.3) | 17.7 µs (16.3 to 20.4) | -1.8%, standard error 1.1% |
+| The same, requests per second | 146,469 (106,728 to 168,250) | 143,517 (83,309 to 167,438) | -2.9%, standard error 2.1% |
+| HTTP/1.1 and then HTTP/2, 18 rounds of 3 s each: processor time a request of both | 17.2 µs (16.0 to 20.4) | 17.6 µs (16.1 to 19.3) | +1.2%, standard error 1.0% |
+
+- **No cost was seen**, and one over about 3% of the processor time is ruled out, where #193 couldn't rule out a tenth.
+- **The rates say less.**
+  A browser of another session's took one to five processors meanwhile, and in the last ten rounds over both protocols all rates fell to about a third, before and after alike, which the processor time a request hardly shows.

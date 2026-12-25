@@ -91,6 +91,86 @@ A `Database` is a pool behind a cheap clone, and a repository that holds one der
 State that handlers change, such as a counter, is an `Arc<Mutex<...>>` or an atomic, as in any threaded program.
 Building the app in a function of its dependencies, as above, lets a test build the same routes over a database of its own.
 
+## An async handler
+
+A handler that waits for another service, a timer or another request can be an `async fn`, and it holds no worker while it waits:
+
+```rust
+// BUILD.bazel: deps = ["@keratine//keratine-core:keratine", "@keratine//kera-async:kera_async", "@rattle//library/std"]
+
+use std::io;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use kera_async::{Limit, Reactor, TcpStream};
+use keratine::{with_async, App, HandlerResult, HttpError, Request, Response, Shutdown, Status};
+
+#[derive(Clone)]
+struct Rates {
+    reactor: Reactor,
+    service: SocketAddr,
+}
+
+impl Rates {
+    async fn ask(&self, code: &str) -> io::Result<Vec<u8>> {
+        let limit = Some(Limit::new("read_timeout", Duration::from_secs(5)));     // each wait for the service
+        let stream = TcpStream::connect(&self.reactor, self.service, limit).await?;
+        stream.write_all(format!("{}\n", code).as_bytes(), limit).await?;
+        let (mut answer, mut buffer) = (Vec::new(), [0u8; 1024]);
+        loop {
+            let count = stream.read(&mut buffer, limit).await?;
+            if count == 0 {
+                return Ok(answer);
+            }
+            answer.extend_from_slice(&buffer[..count]);
+        }
+    }
+}
+
+async fn rate(rates: &Rates, req: &Request) -> HandlerResult {
+    let whole = Limit::new("rate_timeout", Duration::from_secs(2));               // all of it together
+    match rates.reactor.timeout(whole, rates.ask(req.path_param("code")?)).await {
+        Ok(answer) => Ok(Response::text(String::from_utf8_lossy(&answer?).into_owned())),
+        Err(_) => Err(HttpError::new(Status(504), "the rate service took too long")),
+    }
+}
+
+fn build(rates: Rates) -> App {
+    let mut app = App::new();
+    app.get_async("/rates/{code}", with_async(&rates, |rates, req| Box::pin(rate(rates, req))));
+    app
+}
+
+fn main() {
+    let shutdown = Shutdown::subscribe().expect("before any thread");             // the reactor starts one
+    let rates = Rates { reactor: Reactor::start().expect("a thread"), service: SocketAddr::from(([127, 0, 0, 1], 7000)) };
+    let mut app = build(rates);
+    app.start(8080).expect("a free port").stop_on(shutdown);
+}
+```
+
+- `get_async`, `post_async`, `put_async`, `patch_async`, `delete_async` and `route_async(method, path, handler)` are on `App` and on a group, beside the plain ones, and an application mixes both.
+- **The closure boxes the future**, `|rates, req| Box::pin(rate(rates, req))`, since the future borrows the request. The bare name, `with_async(&rates, rate)`, doesn't compile. A handler with no state is `app.get_async("/quote", |req: &Request| Box::pin(quote(req)))`.
+- `with_async(&state, handler)` is `with` for these, and needs no types on the closure's parameters. The state is cloned once, and the future borrows that clone.
+- `guarded_async(&state, guard, handler)` is `guarded` and `with` in one, and both functions get the state first:
+
+  ```rust
+  // async fn current_user(app: &State, req: &Request) -> Result<User, HttpError>
+  // async fn me(app: &State, req: &Request, user: User) -> HandlerResult
+  app.get_async("/me", guarded_async(&state, |app, req| Box::pin(current_user(app, req)), |app, req, user: User| Box::pin(me(app, req, user))));
+  ```
+
+  A guard that waits for nothing is `|app, req| Box::pin(std::future::ready(check(app, req)))`. One for many routes is a function: `fn signed_in<'a>(app: &'a State, req: &'a Request) -> Answering<'a, User>`.
+- **What it can wait for is `kera_async`'s**: timers, `timeout`, TCP sockets and names, which the keratine-foundation skill describes. The server polls futures and wakes none. Another thread may wake one by its `Waker`.
+- **A call that blocks holds the worker, as in a plain handler**: `keratine_client`, a `Database` of any driver, `std::thread::sleep`, a file. They have no async twin yet, so a handler that only does those stays a plain one, with `workers` as many as wait at once.
+- **Any `.await` may be the last.** The future is dropped where it waits when its client leaves, resets the stream, or `stop_timeout` runs out, so what has to happen after a wait belongs in a `Drop`, such as a counter taken down or a file removed, and not on the line after it. Over HTTP/1.1 a client that ends only its sending side counts as gone.
+- The future is `Send`, and each poll may be on another worker. A `MutexGuard` or a `Rc` held over an `.await` doesn't compile; let go of the guard first.
+- **The server puts no limit on a wait**, neither `head_timeout` nor any other, so set one: `reactor.timeout(limit, future)`.
+- How many wait at once is bounded by `max_connections` over HTTP/1.1, one on each, and over HTTP/2 by `max_concurrent_streams` on each connection besides. Each keeps its request in memory, whose body counts against `max_buffered_bytes` until the answer.
+- `before` filters run first, and `after` filters, the request log and observers once the future is ready, so the log's time has the wait in it. Filters themselves have no async form.
+- Start the `Reactor` after `Shutdown::subscribe()`, which refuses once any thread has started, and hand out clones by constructors.
+- `app.handle` and `keratine_test` run it without a server, on the caller's thread, which sleeps while the future waits.
+
 ## Request
 
 The body has been read in full before the handler runs, but on a route of `app.upload` ([A body taken as it comes](#a-body-taken-as-it-comes)), where `body()` is empty.
@@ -209,6 +289,7 @@ app.upload(Method::Put, "/files/{name}", 8 << 30, with(&files, |files: &Files, r
 - A piece is what has come: at most some 64 KiB, never empty, cut anywhere (in the middle of a line or of a UTF-8 character), and borrowed for the call alone.
 - A worker is held only while a piece is handled, so uploads don't use up `workers`. The next piece is read when the last has been taken, so a slow handler holds its client back.
 - The state is dropped without the end when the client leaves halfway, stops sending for `body_timeout` (408), passes the limit, or a piece fails. Undo there, in the state's `Drop`, what only a whole body should leave, as `Draft` above removes its file unless `keep` was called; the drop runs on a worker, or, once `stop_timeout` has run out, before `stop` returns, which waits up to 250 ms for one that a worker has in hand.
+- An end that waits, as one that tells another service what came, is `Upload::fold_async(state, piece, end)`, whose `end` gives a boxed future, `move |(file, hash)| Box::pin(async move { … })`; it owns what it uses, and holds no worker while it waits ([An async handler](#an-async-handler)). `Upload::form_async` is the same for a form. The handler on the head and the pieces have no async form.
 - `Upload::answer(response)` answers without the body, as for a file that is there already. The rest of the body is dropped, and an HTTP/1.1 connection closes.
 - A handler that needs more than two closures implements `BodySink` and returns `Upload::to(sink)`:
 
@@ -697,7 +778,7 @@ server.join();                            // waits for it; server.stop() ends it
 - `stop` stops the server within `stop_timeout`; see [Stopping](#stopping).
 - With `http2` on, a connection that opens with HTTP/2's preface (`curl --http2-prior-knowledge`) is served over HTTP/2, and others over HTTP/1.1 as before. Handlers, filters and observers see the same `Request`: `:authority` arrives as `Host`, split `cookie` fields as one. A malformed HTTP/2 head is reset with `PROTOCOL_ERROR`; what HTTP/1.1 answers with 400, 408, 413 or 501 is answered alike, and a client that waits with `Expect: 100-continue` gets the interim `100` over both, or, if its head is refused (400, 413, 501, 503), that answer alone, before it sends its body.
 - HTTPS comes from `keratine-tls` (`@keratine//keratine-tls:keratine_tls`), a crate beside core, with a P-256 certificate and its chain in PEM; see [HTTPS](#https).
-- A handler blocks its worker, so `workers` is also the most handlers running at once. A handler that waits on a slow service holds one for that long.
+- A plain handler blocks its worker, so `workers` is also the most of them running at once, and one that waits on a slow service holds one for that long. An [async handler](#an-async-handler) holds one only while it runs, and not while it waits.
 - When every worker is held, what a client sends waits unread, and its response comes late, once a worker is free. If its time (`head_timeout`, `body_timeout`, or `idle_timeout` and `head_timeout` on a kept-alive connection) runs out meanwhile, it waits up to `body_timeout` more, 70 s in all for a new connection by default, and then gets 503 with `Retry-After: 1`, over HTTP/1.1 and HTTP/2, with no handler run; observers hear of that one as `Refused`. Only a client whose TLS handshake no worker got to is closed without a response. A client that sent nothing, or stopped halfway, is closed or answered 408 on time as ever. The log has a `WARN` with their counts to `keratine.server`, a line a second at most, as `keratine: no worker read what clients had sent before their time ran out: …`: raise `workers`, or bound what the handlers wait for. For a 503 sooner, lower `body_timeout`.
 - A 503 for `max_buffered_bytes`, `max_queued_requests` or a wait for a worker is refused before any filter or handler runs, and observers hear of it as `Refused`, as of a 413; over HTTP/1.1 the connection closes after it.
 - Over HTTP/1.1, a client that sends its whole body before it reads still sees a refusal (400, 408, 413, 431, 503): the server answers, ends its side, and drops what still comes until the client closes, sends nothing for a second, or `body_timeout` is up. Such a connection counts against `max_connections`, holds no worker and no `max_buffered_bytes`, and `stop` doesn't wait for it. Nor does an HTTP/2 connection that broke the protocol hold any, but for the bodies that handlers have in hand.
@@ -723,7 +804,7 @@ let stopped = server.stop_on(shutdown);   // waits for SIGTERM or SIGINT, then s
 - `stop_on(shutdown)` waits for one, logs `keratine: SIGTERM came; stopping within 5000 ms` to `keratine.server`, and stops as `stop()` does. A second signal while it stops ends the process at once with status 128 + the signal's number (143 for SIGTERM), skipping the flush.
 - With `drain_after_signal`, `stop_on` first drains for that long, and logs `keratine: SIGTERM came; draining for 15000 ms, then stopping within 5000 ms`. While it drains, the port stays open and every connection is served, new ones included, but each HTTP/1.1 response says `Connection: close`, and each HTTP/2 connection gets a GOAWAY that names stream 2^31 - 1 (at once, or after its first answer if it opened during the drain), so clients go elsewhere without a failed request. Then it stops as above, with `stop_timeout` counted from the drain's end, and `stopped.took` from the signal. A second signal while it drains ends the drain and stops at once; a third ends the process.
 - Stopping closes the ports at once, so a new connection is refused, and closes the connections that wait for a request or are halfway through a head. A request whose head has come, its body still arriving included, is served, with `Connection: close`. An HTTP/2 connection sends GOAWAY naming the last stream it answers, and answers its streams, a response that waits for the client's flow-control windows included; a request that no worker began is refused with `REFUSED_STREAM`, which the client may send again.
-- What is still open when `stop_timeout` (5 s) runs out is cut, both ways, with no close_notify over TLS, so its client sees a response end short or not at all; `stopped.cut` counts those. A body made as it is sent goes on until then, but one that says it is endless is ended in good order as the stop begins. A handler still running then is left to the process's end, which follows when `main` returns.
+- What is still open when `stop_timeout` (5 s) runs out is cut, both ways, with no close_notify over TLS, so its client sees a response end short or not at all; `stopped.cut` counts those. A body made as it is sent goes on until then, but one that says it is endless is ended in good order as the stop begins. A plain handler still running then is left to the process's end, which follows when `main` returns; an async one that waits is dropped, and `stop` waits up to 250 ms for one that a worker is dropping.
 - An idle server stops within milliseconds. The 5 s leave room, under Cloud Run's 10 s, for the traces and logs that `main` flushes after: stop the server, then `otel.flush(Duration::from_secs(1))` for the spans and metrics, which no logger holds, then the logs with `root.flush(Duration::from_secs(1))`, which writes what `kera_log::Async` still holds and sends what the `Otel` appender still holds, then return. A program that leaves out `otel.flush` loses the last spans, but no log record.
 - A program that stops for a reason of its own, such as a deploy hook, drains with `server.stop_after(Duration::from_secs(15))`: the same drain and stop as `stop_on`'s after its signal, with `stop_timeout` counted from the drain's end, and no signal watched, so it runs its whole length. It takes the server, so there is no second call, and with a drain of 0 it is `stop()`. `stop_on` and `stop_after` each wait on one thing, so a program that stops on a signal and also from a handler builds the second itself, as a channel that `main` reads, and can't wait on both at once.
 - A readiness route reads whether the server drains with `app.draining()`, taken before the app starts and held by the route as a repository is, never looked up: `is_on()` is false until the drain begins, or the stop for `stop()` and `stop_on` with no drain, and true from then on. Answer 503 while it is on, so that Kubernetes takes the pod out of its Service's endpoints sooner, while the drain still serves what comes:
@@ -788,9 +869,9 @@ app.observe(Slow);
 `Outcome` has `response`, `route` (the pattern that ran, such as `/api/todos/{id}`, or `None`), `error` and `elapsed`, which for a body made as it is sent is the time to its head.
 `started(&self, &Request)` and `refused(&self, &Refused)` have empty defaults; `refused` is called for a request that the server answered before it was whole.
 `Refused` has `status`, `method` and `target` (`None` if the head couldn't be read), `peer`, `is_secure`, with `scheme()` over it as `Request` has, and `elapsed`.
-`started` and `finished` come on the thread that runs the request, with nothing else on it in between, but on a route of `app.upload`, whose pieces go to whichever worker is free.
+`started` and `finished` come on the thread that runs the request, with nothing else on it in between, but on a route of `app.upload`, whose pieces go to whichever worker is free, and on one of an async handler, whose future any worker polls.
 There the server calls `set_aside(&self) -> Option<Box<dyn Any + Send>>` as it lets go of the request on a thread, and `take_up(&self, kept)` with what it gave on the next, so an observer that keeps something in a thread-local moves it with them; both do nothing by default.
-An upload whose client left halfway has no `finished`.
+An upload whose client left halfway, or an async handler whose client left while it waited, has no `finished`.
 An observer must not panic.
 
 ## Compression
@@ -865,5 +946,5 @@ None of these has a method in `keratine`, so do not write one from memory of ano
 | WebSocket, a request's body as it comes | Not offered. A page that only listens takes [server-sent events](#server-sent-events) and sends with ordinary requests |
 | CORS | `keratine-cors` (see [CORS](#cors)) |
 | Request attributes set by a filter | `guarded`, whose guard hands the handler what it found (see [Filters](#filters)) |
-| `async` handlers | None. A handler blocks a worker |
+| `async` handlers | `app.get_async` and its like ([An async handler](#an-async-handler)); the HTTP client and the database drivers still block. An `async` filter, or an `async` handler on the head of `app.upload`: not offered |
 | Dates and time zones | `kera_time` (`@keratine//kera-time:kera_time`), a `kera-*` crate that the keratine-foundation skill covers: `Instant::parse_rfc3339` and `to_rfc3339`, dates and weekdays, and zones as fixed offsets such as `+09:00`, with no zone database, so `Asia/Seoul` is refused. `example-todo` keeps times as milliseconds since the Unix epoch, an `i64` that every database stores alike |

@@ -3,6 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 # Test support: calls an App without a network, and keeps cookies between calls.
 rattle_library(
     name = "keratine_test",
+    test_deps = ["//kera-async:kera_async"],
     deps = [
         "//keratine-core:keratine",
         "@rattle//library/std",

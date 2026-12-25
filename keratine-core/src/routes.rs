@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use crate::app::{BeforeResult, HandlerResult};
+use crate::later::Answering;
 use crate::router::{Handler, Lookup, PathPattern, PathSegments, Router};
 use crate::upload::Upload;
 use crate::{HttpError, Method, Request, Response};
@@ -67,6 +70,16 @@ impl Routes {
         self
     }
 
+    /// `App::route_async`, under the group's prefix.
+    pub fn route_async<F>(&mut self, method: Method, path: &str, handler: F) -> &mut Routes
+    where
+        F: for<'a> Fn(&'a Request) -> Answering<'a> + Send + Sync + 'static,
+    {
+        let full = self.full_path(path);
+        self.router.add(method, &full, Handler::Later(Arc::new(handler)));
+        self
+    }
+
     /// `App::upload`, under the group's prefix.
     pub fn upload<F>(&mut self, method: Method, path: &str, max_bytes: u64, handler: F) -> &mut Routes
     where
@@ -110,6 +123,41 @@ impl Routes {
         F: Fn(&Request) -> HandlerResult + Send + Sync + 'static,
     {
         self.route(Method::Delete, path, handler)
+    }
+
+    pub fn get_async<F>(&mut self, path: &str, handler: F) -> &mut Routes
+    where
+        F: for<'a> Fn(&'a Request) -> Answering<'a> + Send + Sync + 'static,
+    {
+        self.route_async(Method::Get, path, handler)
+    }
+
+    pub fn post_async<F>(&mut self, path: &str, handler: F) -> &mut Routes
+    where
+        F: for<'a> Fn(&'a Request) -> Answering<'a> + Send + Sync + 'static,
+    {
+        self.route_async(Method::Post, path, handler)
+    }
+
+    pub fn put_async<F>(&mut self, path: &str, handler: F) -> &mut Routes
+    where
+        F: for<'a> Fn(&'a Request) -> Answering<'a> + Send + Sync + 'static,
+    {
+        self.route_async(Method::Put, path, handler)
+    }
+
+    pub fn patch_async<F>(&mut self, path: &str, handler: F) -> &mut Routes
+    where
+        F: for<'a> Fn(&'a Request) -> Answering<'a> + Send + Sync + 'static,
+    {
+        self.route_async(Method::Patch, path, handler)
+    }
+
+    pub fn delete_async<F>(&mut self, path: &str, handler: F) -> &mut Routes
+    where
+        F: for<'a> Fn(&'a Request) -> Answering<'a> + Send + Sync + 'static,
+    {
+        self.route_async(Method::Delete, path, handler)
     }
 
     /// A group inside this one, whose prefix is the two joined.

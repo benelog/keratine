@@ -2,6 +2,7 @@
 
 `keratine_test` (`@keratine//keratine-test:keratine_test`, in `test_deps`) calls an `App` the way a client would, without opening a socket.
 It runs the same `App::handle` that the server calls, so filters, routing, error pages and `after` filters are all in the test.
+An async handler runs too: the test's thread sleeps while its future waits, for as long as that takes.
 
 ## The build
 

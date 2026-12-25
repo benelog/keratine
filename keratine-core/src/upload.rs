@@ -11,7 +11,8 @@ use std::time::Instant;
 
 use kera_multipart::{FormPiece, FormReader};
 
-use crate::app::HandlerResult;
+use crate::app::{Begun, HandlerResult};
+use crate::later::{Answering, AsyncHandler, Later};
 use crate::request::not_a_form;
 use crate::stream::{Bell, BodyWaker};
 use crate::{App, HttpError, Request, Response, Status};
@@ -47,8 +48,44 @@ pub trait BodySink: Send {
     /// answered as a handler's is, and what is left of the body is dropped.
     fn take(&mut self, piece: &[u8], waker: &BodyWaker) -> Result<Taken, HttpError>;
 
-    /// Gives the answer once the body has come whole, a body of no bytes included.
+    /// Gives the answer once the body has come whole, a body of no bytes included. `Upload::fold_async` and `form_async` have an
+    /// end that waits.
     fn finish(self: Box<Self>) -> HandlerResult;
+}
+
+/// A sink as the server sees it: a `BodySink`, or one whose answer is a future.
+pub(crate) trait Takes: Send {
+    fn give(&mut self, piece: &[u8], waker: &BodyWaker) -> Result<Taken, HttpError>;
+
+    fn end(self: Box<Self>) -> End;
+}
+
+/// What the end of a body gives.
+pub(crate) enum End {
+    Answer(HandlerResult),
+    Later(Answering<'static>),
+}
+
+impl From<HandlerResult> for End {
+    fn from(answer: HandlerResult) -> End {
+        End::Answer(answer)
+    }
+}
+
+impl From<Answering<'static>> for End {
+    fn from(answer: Answering<'static>) -> End {
+        End::Later(answer)
+    }
+}
+
+impl<S: BodySink> Takes for S {
+    fn give(&mut self, piece: &[u8], waker: &BodyWaker) -> Result<Taken, HttpError> {
+        self.take(piece, waker)
+    }
+
+    fn end(self: Box<Self>) -> End {
+        End::Answer(self.finish())
+    }
 }
 
 /// What a handler of `App::upload` decides from a request's head: where its body goes, or the answer without it.
@@ -57,7 +94,9 @@ pub struct Upload {
 }
 
 pub(crate) enum Destination {
-    Sink(Box<dyn BodySink>),
+    Sink(Box<dyn Takes>),
+    /// No upload: an async handler's future is to make the response (#205).
+    Later(AsyncHandler),
     Answer(Response),
 }
 
@@ -80,7 +119,19 @@ impl Upload {
         P: FnMut(&mut S, &[u8]) -> Result<(), HttpError> + Send + 'static,
         E: FnOnce(S) -> HandlerResult + Send + 'static,
     {
-        Upload::to(Folded { state, piece, end })
+        Upload { to: Destination::Sink(Box::new(Folded { state, piece, end })) }
+    }
+
+    /// `fold` with an `end` that waits, as one that puts what it counted into a database does: it gives a boxed future, as an
+    /// async handler does, which holds no worker while it waits. The future owns what it needs, `state` among it, and is dropped
+    /// where it waits if the client leaves.
+    pub fn fold_async<S, P, E>(state: S, piece: P, end: E) -> Upload
+    where
+        S: Send + 'static,
+        P: FnMut(&mut S, &[u8]) -> Result<(), HttpError> + Send + 'static,
+        E: FnOnce(S) -> Answering<'static> + Send + 'static,
+    {
+        Upload { to: Destination::Sink(Box::new(Folded { state, piece, end })) }
     }
 
     /// Has the server read the body as a form with files (`multipart/form-data`) as it comes, for files that may not fit
@@ -98,38 +149,52 @@ impl Upload {
         P: FnMut(&mut S, FormPiece<'_>) -> Result<(), HttpError> + Send + 'static,
         E: FnOnce(S) -> HandlerResult + Send + 'static,
     {
-        match FormReader::new(req.content_type().unwrap_or("")) {
-            Ok(form) => Ok(Upload::to(FormSink { form, state, found, end })),
-            Err(error) => Err(not_a_form(&error)),
-        }
+        let form = form_of(req)?;
+        Ok(Upload { to: Destination::Sink(Box::new(FormSink { form, state, found, end })) })
+    }
+
+    /// `form` with an `end` that waits, as `fold_async`'s does.
+    pub fn form_async<S, P, E>(req: &Request, state: S, found: P, end: E) -> Result<Upload, HttpError>
+    where
+        S: Send + 'static,
+        P: FnMut(&mut S, FormPiece<'_>) -> Result<(), HttpError> + Send + 'static,
+        E: FnOnce(S) -> Answering<'static> + Send + 'static,
+    {
+        let form = form_of(req)?;
+        Ok(Upload { to: Destination::Sink(Box::new(FormSink { form, state, found, end })) })
     }
 }
 
-/// The sink that `Upload::fold` makes.
+fn form_of(req: &Request) -> Result<FormReader, HttpError> {
+    FormReader::new(req.content_type().unwrap_or("")).map_err(|error| not_a_form(&error))
+}
+
+/// The sink that `Upload::fold` and `fold_async` make.
 struct Folded<S, P, E> {
     state: S,
     piece: P,
     end: E,
 }
 
-impl<S, P, E> BodySink for Folded<S, P, E>
+impl<S, P, E, O> Takes for Folded<S, P, E>
 where
     S: Send,
     P: FnMut(&mut S, &[u8]) -> Result<(), HttpError> + Send,
-    E: FnOnce(S) -> HandlerResult + Send,
+    E: FnOnce(S) -> O + Send,
+    O: Into<End>,
 {
-    fn take(&mut self, piece: &[u8], _: &BodyWaker) -> Result<Taken, HttpError> {
+    fn give(&mut self, piece: &[u8], _: &BodyWaker) -> Result<Taken, HttpError> {
         (self.piece)(&mut self.state, piece)?;
         Ok(Taken::More)
     }
 
-    fn finish(self: Box<Self>) -> HandlerResult {
+    fn end(self: Box<Self>) -> End {
         let Folded { state, end, .. } = *self;
-        end(state)
+        end(state).into()
     }
 }
 
-/// The sink that `Upload::form` makes.
+/// The sink that `Upload::form` and `form_async` make.
 struct FormSink<S, P, E> {
     form: FormReader,
     state: S,
@@ -137,13 +202,14 @@ struct FormSink<S, P, E> {
     end: E,
 }
 
-impl<S, P, E> BodySink for FormSink<S, P, E>
+impl<S, P, E, O> Takes for FormSink<S, P, E>
 where
     S: Send,
     P: FnMut(&mut S, FormPiece<'_>) -> Result<(), HttpError> + Send,
-    E: FnOnce(S) -> HandlerResult + Send,
+    E: FnOnce(S) -> O + Send,
+    O: Into<End>,
 {
-    fn take(&mut self, piece: &[u8], _: &BodyWaker) -> Result<Taken, HttpError> {
+    fn give(&mut self, piece: &[u8], _: &BodyWaker) -> Result<Taken, HttpError> {
         self.form.push(piece);
         loop {
             match self.form.next() {
@@ -154,11 +220,11 @@ where
         }
     }
 
-    fn finish(self: Box<Self>) -> HandlerResult {
+    fn end(self: Box<Self>) -> End {
         let FormSink { form, state, end, .. } = *self;
         match form.finish() {
-            Ok(()) => end(state),
-            Err(error) => Err(not_a_form(&error)),
+            Ok(()) => end(state).into(),
+            Err(error) => End::Answer(Err(not_a_form(&error))),
         }
     }
 }
@@ -166,7 +232,7 @@ where
 /// A request whose body goes to a sink, from its handler's return to its answer.
 pub(crate) struct Taking {
     /// `None` once it has answered.
-    sink: Option<Box<dyn BodySink>>,
+    sink: Option<Box<dyn Takes>>,
     waker: BodyWaker,
     bell: Option<Arc<Bell>>,
     /// Its head, for the error's page, the `after` filters and the observers.
@@ -177,24 +243,25 @@ pub(crate) struct Taking {
     /// What each of the app's observers keeps for the request while it is on no thread.
     kept: Vec<Option<Box<dyn Any + Send>>>,
     /// Last, so that it goes once the sink has.
-    _counted: Counted,
+    counted: Counted,
 }
 
-/// Counts a sink among those that the app's requests have, until it is dropped, for `stop` to wait for.
-struct Counted {
-    sinks: Arc<AtomicUsize>,
+/// Counts a sink, or an async handler's future, among those that the app's requests have, until it is dropped, for `stop` to
+/// wait for.
+pub(crate) struct Counted {
+    unfinished: Arc<AtomicUsize>,
 }
 
 impl Counted {
-    fn new(sinks: Arc<AtomicUsize>) -> Counted {
-        sinks.fetch_add(1, Ordering::SeqCst);
-        Counted { sinks }
+    pub(crate) fn new(unfinished: &Arc<AtomicUsize>) -> Counted {
+        unfinished.fetch_add(1, Ordering::SeqCst);
+        Counted { unfinished: unfinished.clone() }
     }
 }
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        self.sinks.fetch_sub(1, Ordering::SeqCst);
+        self.unfinished.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -208,14 +275,14 @@ pub(crate) enum Given {
 
 impl Taking {
     pub(crate) fn new(
-        sink: Box<dyn BodySink>,
+        sink: Box<dyn Takes>,
         request: Request,
         route: Option<String>,
         started: Instant,
         kept: Vec<Option<Box<dyn Any + Send>>>,
-        sinks: Arc<AtomicUsize>,
+        counted: Counted,
     ) -> Taking {
-        Taking { sink: Some(sink), waker: BodyWaker::new(|| {}), bell: None, request, route, started, kept, _counted: Counted::new(sinks) }
+        Taking { sink: Some(sink), waker: BodyWaker::new(|| {}), bell: None, request, route, started, kept, counted }
     }
 
     /// Has the sink's waker ring `bell`, which finds the request's connection.
@@ -244,7 +311,7 @@ impl Taking {
         }
         self.take_up(app);
         let taken = match self.sink.as_mut() {
-            Some(sink) => sink.take(piece, &self.waker),
+            Some(sink) => sink.give(piece, &self.waker),
             None => Err(HttpError::internal("its sink has answered already")),
         };
         let answer = match taken {
@@ -263,15 +330,24 @@ impl Taking {
         Given::Answered(self.end(app, answer))
     }
 
-    /// The body has come whole.
-    pub(crate) fn finish(mut self: Box<Self>, app: &App) -> (Response, Request) {
+    /// The body has come whole: gives the answer, or the future that makes it, which hasn't been polled.
+    pub(crate) fn finish(mut self: Box<Self>, app: &App) -> Begun {
         self.take_up(app);
-        let answer = match self.sink.take() {
-            Some(sink) => sink.finish(),
-            None => Err(HttpError::internal("its sink has answered already")),
+        let end = match self.sink.take() {
+            Some(sink) => sink.end(),
+            None => End::Answer(Err(HttpError::internal("its sink has answered already"))),
         };
-        let response = self.end(app, answer);
-        (response, self.request)
+        match end {
+            End::Answer(answer) => {
+                let response = self.end(app, answer);
+                Begun::Answered(response, self.request)
+            }
+            End::Later(answer) => {
+                let kept = app.set_aside();
+                let Taking { request, route, started, counted, .. } = *self;
+                Begun::Later(Box::new(Later::ending(answer, request, route, started, kept, counted)))
+            }
+        }
     }
 
     /// The server ends the upload with `status`, for a body past its limit or one that stopped coming: the request has
@@ -289,7 +365,7 @@ impl Taking {
 
     /// Gives the sink a body that is in memory whole, and waits on this thread while it isn't ready, as `App::handle`
     /// does, where there is no connection to leave it with.
-    pub(crate) fn run(mut self: Box<Self>, app: &App, body: &[u8]) -> (Response, Request) {
+    pub(crate) fn run(mut self: Box<Self>, app: &App, body: &[u8]) -> Begun {
         let woken = Arc::new((Mutex::new(false), Condvar::new()));
         let wakes = woken.clone();
         self.waker = BodyWaker::new(move || {
@@ -306,7 +382,7 @@ impl Taking {
                         is_woken = woken.1.wait(is_woken).unwrap();
                     }
                 }
-                Given::Answered(response) => return (response, self.into_request()),
+                Given::Answered(response) => return Begun::Answered(response, self.into_request()),
             }
         }
         self.finish(app)
@@ -317,10 +393,6 @@ impl Taking {
     }
 
     fn end(&self, app: &App, answer: HandlerResult) -> Response {
-        let (response, error) = match answer {
-            Ok(response) => (response, None),
-            Err(error) => (app.error_response(&self.request, &error), Some(error)),
-        };
-        app.end(&self.request, response, self.route.as_deref(), error.as_ref(), self.started)
+        app.conclude(&self.request, answer, self.route.as_deref(), self.started)
     }
 }

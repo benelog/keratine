@@ -7,6 +7,7 @@ rattle_library(
     name = "keratine_otel",
     # The current request's span lives in a thread-local.
     const_eval = True,
+    test_deps = ["//kera-async:kera_async"],
     deps = [
         "//kera-log:kera_log",
         "//kera-otlp:kera_otlp",

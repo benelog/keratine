@@ -89,4 +89,4 @@ Start it after `std::signal::Signals::new` or Keratine's `Shutdown::subscribe`, 
 - **A `Waker` of one's own runs on the reactor's thread**: it hands the task on, and neither blocks nor polls there, since every other wait is held up meanwhile. So never call `block_on` in one.
 - Every future here is `Send`. A `MutexGuard` held over an `.await` makes a future that isn't, and the compiler says so where it has to be.
 - The proof covers memory safety, and not that a future is ever woken, which the crate's tests look for.
-- Keratine's own handlers, HTTP client and database drivers are blocking, and don't use it yet.
+- In a Keratine application, `app.get_async` runs futures that wait for these, on the server's workers, so there is no `block_on` there; `keratine-web` describes it. Keratine's HTTP client and database drivers are blocking, and don't use it yet.

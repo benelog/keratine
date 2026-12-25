@@ -8,11 +8,12 @@ use std::time::Instant;
 use kera_json::Json;
 use kera_log::{info, warn, Level, Logger};
 
+use crate::later::{Answering, Later};
 use crate::observe::{Outcome, Refused, RequestObserver};
 use crate::router::{Handler, Lookup};
 use crate::routes::Routes;
 use crate::server::{self, Listen, Server, ServerConfig};
-use crate::upload::{Destination, Taking, Upload};
+use crate::upload::{Counted, Destination, Taking, Upload};
 use crate::{HttpError, Method, Request, Response, Status};
 
 /// What a handler returns.
@@ -48,6 +49,8 @@ pub(crate) enum Begun {
     Answered(Response, Request),
     /// Its body goes to a sink, which makes the response.
     Taking(Box<Taking>),
+    /// Its handler's future makes the response; it hasn't been polled yet.
+    Later(Box<Later>),
 }
 
 /// The application: routes, filters and settings, built before it starts and fixed after.
@@ -62,8 +65,8 @@ pub struct App {
     log_requests: bool,
     logs: Logs,
     draining: Draining,
-    /// `App::sinks`.
-    sinks: Arc<AtomicUsize>,
+    /// `App::unfinished`.
+    unfinished: Arc<AtomicUsize>,
 }
 
 /// Whether the server that an `App` starts has begun to drain or to stop, for a readiness route that answers 503
@@ -139,7 +142,7 @@ impl App {
             log_requests: false,
             logs: Logs::of(&Logger::console(Level::Info)),
             draining: Draining { flag: Arc::new(AtomicBool::new(false)) },
-            sinks: Arc::new(AtomicUsize::new(0)),
+            unfinished: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -168,6 +171,15 @@ impl App {
         F: Fn(&Request) -> Result<Upload, HttpError> + Send + Sync + 'static,
     {
         self.routes.upload(method, path, max_bytes, handler);
+        self
+    }
+
+    /// Registers a handler that is an `async fn`, whose worker is free while its future waits, as `get_async` does.
+    pub fn route_async<F>(&mut self, method: Method, path: &str, handler: F) -> &mut App
+    where
+        F: for<'a> Fn(&'a Request) -> Answering<'a> + Send + Sync + 'static,
+    {
+        self.routes.route_async(method, path, handler);
         self
     }
 
@@ -204,6 +216,53 @@ impl App {
         F: Fn(&Request) -> HandlerResult + Send + Sync + 'static,
     {
         self.route(Method::Delete, path, handler)
+    }
+
+    /// Registers a handler that is an `async fn`, which boxes its future itself, since that borrows the request:
+    /// `app.get_async("/quote", |req: &Request| Box::pin(quote(req)))`, with
+    /// `async fn quote(req: &Request) -> HandlerResult`. One that needs the application's state takes it from `with_async`.
+    ///
+    /// A worker polls the future, and one that isn't ready holds none until its waker asks for one, so as many requests may
+    /// wait at once as there are connections, and over HTTP/2 streams on each. What it waits for wakes it: the server
+    /// brings nothing to wait for, and `kera_async::Reactor` has timers, sockets and names. **A call that blocks holds the
+    /// worker, as in a plain handler.**
+    ///
+    /// The future is dropped where it waits if its client leaves first, which over HTTP/1.1 is once that has ended its side,
+    /// or if the server's `stop_timeout` runs out; so what has to happen after a wait belongs in a `Drop`. The `before`
+    /// filters run first, and the `after` filters, the request log and the observers once it is ready.
+    pub fn get_async<F>(&mut self, path: &str, handler: F) -> &mut App
+    where
+        F: for<'a> Fn(&'a Request) -> Answering<'a> + Send + Sync + 'static,
+    {
+        self.route_async(Method::Get, path, handler)
+    }
+
+    pub fn post_async<F>(&mut self, path: &str, handler: F) -> &mut App
+    where
+        F: for<'a> Fn(&'a Request) -> Answering<'a> + Send + Sync + 'static,
+    {
+        self.route_async(Method::Post, path, handler)
+    }
+
+    pub fn put_async<F>(&mut self, path: &str, handler: F) -> &mut App
+    where
+        F: for<'a> Fn(&'a Request) -> Answering<'a> + Send + Sync + 'static,
+    {
+        self.route_async(Method::Put, path, handler)
+    }
+
+    pub fn patch_async<F>(&mut self, path: &str, handler: F) -> &mut App
+    where
+        F: for<'a> Fn(&'a Request) -> Answering<'a> + Send + Sync + 'static,
+    {
+        self.route_async(Method::Patch, path, handler)
+    }
+
+    pub fn delete_async<F>(&mut self, path: &str, handler: F) -> &mut App
+    where
+        F: for<'a> Fn(&'a Request) -> Answering<'a> + Send + Sync + 'static,
+    {
+        self.route_async(Method::Delete, path, handler)
     }
 
     /// A group: the routes and filters that `routes` adds under `prefix`, as in
@@ -288,7 +347,8 @@ impl App {
     }
 
     /// Runs one request through the filters and the router. The body of one for a route of `App::upload` is given to its
-    /// sink in pieces, and this waits while the sink says `NotYet`; the route's limit is the server's to hold.
+    /// sink in pieces, and this waits while the sink says `NotYet`; the route's limit is the server's to hold. For an async
+    /// handler, this waits on its thread until the future is ready, however long that takes.
     pub fn handle(&self, request: Request) -> Response {
         self.run(request).0
     }
@@ -296,20 +356,31 @@ impl App {
     /// `handle`, with the request given back for `warn_left_out`, without its body, whose memory goes as the handler is
     /// done.
     pub(crate) fn run(&self, request: Request) -> (Response, Request) {
+        match self.begin_whole(request) {
+            Begun::Answered(response, request) => (response, request),
+            Begun::Later(later) => later.run(self),
+            // `begin_whole` has given the body to its sink.
+            Begun::Taking(taking) => taking.refuse(self, Status::INTERNAL_SERVER_ERROR),
+        }
+    }
+
+    /// Runs a request that has come whole, up to its answer or, for an async handler, its future.
+    pub(crate) fn begin_whole(&self, request: Request) -> Begun {
         let mut request = request;
         let body = match self.pieces_limit(request.method(), request.raw_path()) {
             Some(_) => request.take_body(),
             None => Vec::new(),
         };
         match self.begin(request) {
-            Begun::Answered(response, request) => (response, request),
             Begun::Taking(taking) => taking.run(self, &body),
+            begun => begun,
         }
     }
 
-    /// How many requests' bodies go to sinks that haven't been let go of.
-    pub(crate) fn sinks(&self) -> usize {
-        self.sinks.load(Ordering::SeqCst)
+    /// How many requests have a sink, or an async handler's future, that hasn't been let go of: each may undo something as
+    /// it is dropped.
+    pub(crate) fn unfinished(&self) -> usize {
+        self.unfinished.load(Ordering::SeqCst)
     }
 
     /// Whether any route takes its body in pieces.
@@ -339,7 +410,12 @@ impl App {
             Destination::Sink(sink) => {
                 let route = route.map(String::from);
                 let kept = self.set_aside();
-                Begun::Taking(Box::new(Taking::new(sink, request, route, started, kept, self.sinks.clone())))
+                Begun::Taking(Box::new(Taking::new(sink, request, route, started, kept, Counted::new(&self.unfinished))))
+            }
+            Destination::Later(handler) => {
+                let route = route.map(String::from);
+                let kept = self.set_aside();
+                Begun::Later(Box::new(Later::new(handler, request, route, started, kept, Counted::new(&self.unfinished))))
             }
         }
     }
@@ -356,6 +432,15 @@ impl App {
                 observer.take_up(kept);
             }
         }
+    }
+
+    /// The response to `request`, of whose handler or sink `answer` came after it had left its thread; `end` follows it.
+    pub(crate) fn conclude(&self, request: &Request, answer: HandlerResult, route: Option<&str>, started: Instant) -> Response {
+        let (response, error) = match answer {
+            Ok(response) => (response, None),
+            Err(error) => (self.error_response(request, &error), Some(error)),
+        };
+        self.end(request, response, route, error.as_ref(), started)
     }
 
     /// What follows a request's handler, or the sink of its body: the `after` filters, the request log and the observers.
@@ -447,6 +532,7 @@ impl App {
                 request.set_path_params(params);
                 let to = match handler {
                     Handler::Whole(handler) => handler(request).map(Destination::Answer),
+                    Handler::Later(handler) => Ok(Destination::Later(handler.clone())),
                     Handler::Pieces(_, handler) => handler(request).map(|upload: Upload| upload.to),
                 };
                 match to {

@@ -418,6 +418,12 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   A trait with `type Made: Future + Send + 'a`, implemented for every `F: Fn(&'a Request) -> Made`, compiled and ran unproved, and the proof said ``no proof can be generated yet for a `dyn` that hides a generic associated type with a lifetime`` at the `Box::pin`; with `&'a self` in place of `&self` it said `no proof can be generated yet for a call that needs a bound between lifetimes which the function's trait doesn't have; write the bound in the trait`.
   So try such a trait with the proof on before building on it.
   A closure whose result is written `-> Pending<'_>`, passed where a trait and not an `Fn` bound is asked for, gave `this has to work for every lifetime, and doesn't`.
+- **A closure that returns a future which borrows what the closure owns has to be a struct with an `Fn` impl.**
+  `with_async` in `keratine-core` (#205), as a function that returned `impl for<'a> Fn(&'a Request) -> Pin<Box<dyn Future<Output = R> + Send + 'a>>` over an `Arc` of the state and the handler, was refused with `a lifetime may not live long enough`.
+  `struct WithAsync<S, H> { kept: Arc<(S, H)> }` with `impl<'a, S, H> Fn<(&'a Request,)>`, whose `call` clones the `Arc` into an `async move` block, compiled and proved with no answer.
+  Its constructor carries the bound `H: for<'a> Fn(&'a S, &'a Request) -> Answering<'a>`, without which a closure's parameters get no types.
+- **A blanket impl of a crate's own trait over a public one proved with no answer, beside impls for structs with closures.**
+  `impl<S: BodySink> Takes for S` stands beside `impl<S, P, E, O> Takes for Folded<S, P, E> where E: FnOnce(S) -> O, O: Into<End>` (#205), whose `O` only the closure's bound names, and both went into a `Box<dyn Takes>`.
 - **A lost wake is not a proof's concern.**
   A `Waker`'s methods promise nothing, so a program that never polls a future again is proved all the same; test a future that wakes its waker before it returns `Pending`, which is the wake that a server loses first.
 - **A whole reactor proved with no answer but the default tactic's.**

@@ -7,6 +7,7 @@ rattle_library(
     name = "keratine_tls",
     test_deps = [
         "//kera-aead:kera_aead",
+        "//kera-async:kera_async",
         "//kera-ecc:kera_ecc",
         "//kera-otlp:kera_otlp",
         "//kera-sha:kera_sha",

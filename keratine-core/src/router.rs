@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use crate::later::AsyncHandler;
 use crate::upload::Upload;
 use crate::{percent, HandlerResult, HttpError, Method, Request};
 
@@ -7,6 +8,8 @@ use crate::{percent, HandlerResult, HttpError, Method, Request};
 pub(crate) enum Handler {
     /// A handler of the whole request.
     Whole(Box<dyn Fn(&Request) -> HandlerResult + Send + Sync>),
+    /// An async handler of the whole request (#205).
+    Later(AsyncHandler),
     /// One of its head, which says where the body goes, and the most bytes that the body may have.
     Pieces(u64, Box<dyn Fn(&Request) -> Result<Upload, HttpError> + Send + Sync>),
 }

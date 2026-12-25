@@ -12,7 +12,11 @@ rattle_library(
         "//kera-time:kera_time",
         "@rattle//library/std",
     ],
-    test_deps = ["//kera-hpack:kera_hpack"],
+    # What its tests' async handlers wait for: the crate itself polls futures and brings nothing that wakes them (#205).
+    test_deps = [
+        "//kera-async:kera_async",
+        "//kera-hpack:kera_hpack",
+    ],
 )
 
 rattle_test(

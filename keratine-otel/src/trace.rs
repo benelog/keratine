@@ -360,8 +360,8 @@ impl RequestObserver for Otel {
         self.export(span);
     }
 
-    /// The span of a request whose body comes in pieces goes from thread to thread with it, so that the statements that a
-    /// piece runs are the request's.
+    /// The span of a request whose body comes in pieces, or whose handler is async, goes from thread to thread with it, so that
+    /// the statements that a piece runs, or the future between two waits, are the request's.
     fn set_aside(&self) -> Option<Box<dyn Any + Send>> {
         let current = CURRENT.with(|slot: &Cell<Option<Current>>| slot.take())?;
         Some(Box::new(current))

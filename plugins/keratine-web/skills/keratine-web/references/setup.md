@@ -122,6 +122,7 @@ A crate is used in code by the name after the colon.
 | Calls from a page on another origin (CORS) | `@keratine//keratine-cors:keratine_cors` |
 | HTTPS on the server, with HTTP/2 by ALPN | `@keratine//keratine-tls:keratine_tls` |
 | JSON types named directly (`kera_json::Json`) | `@keratine//kera-json:kera_json`; `keratine` passes `Json`, `ToJson`, `FromJson`, `JsonError` and `json_fields!` on, so a handler needs no more |
+| What an async handler waits for: timers, TCP sockets, names | `@keratine//kera-async:kera_async` |
 | Logging | `@keratine//kera-log:kera_log` |
 | Templates | `@keratine//kera-template:kera_template`, and `template_sources` (see [observability-and-pages.md](observability-and-pages.md)) |
 
@@ -257,7 +258,7 @@ In a server:
 **What does not exist.**
 
 - No procedural macros, so no derive beyond the built-in ones (`Clone`, `Debug`, `PartialEq`, `Default` and their kind), no serde, no `#[tokio::main]`.
-- No `async`, no crates.io, no build scripts, no `include_bytes!`.
+- No tokio and nothing in std that wakes a future: an `async fn` is a handler by `app.get_async`, and waits for what `kera_async` has. No crates.io, no build scripts, no `include_bytes!`.
 - No `static mut`, `union`, `asm!` or `core::arch`.
 - The library cannot start a process, and has only some system calls.
 - `env!` and `option_env!` read only the rule's `crate_env`, never the build's environment.

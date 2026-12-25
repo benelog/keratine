@@ -12,6 +12,9 @@
 //! A program that runs under a container's runtime, Kubernetes or systemd stops on SIGTERM instead of `join`ing:
 //! `Shutdown::subscribe()` first in `main`, then `server.stop_on(shutdown)`.
 //!
+//! A handler that waits for another service can be an `async fn`, which `App::get_async` registers and which holds no thread
+//! while it waits.
+//!
 //! A panic in Rattle aborts the whole process, since nothing unwinds. So every method that can fail on a request's
 //! input returns a `Result` instead of panicking, and a handler passes failures on with `?`.
 
@@ -27,6 +30,7 @@ mod h2;
 /// A request's head, parsed with proved contracts; `keratine-client` reuses its field parsing for responses.
 pub mod head;
 mod headers;
+mod later;
 mod method;
 mod observe;
 mod percent;
@@ -56,6 +60,7 @@ pub use guard::guarded;
 pub use headers::Headers;
 pub use kera_json::{json_fields, FromJson, Json, JsonError, ToJson};
 pub use kera_multipart::{FileHead, Form, FormPiece, FormReader, Part};
+pub use later::{guarded_async, with_async, Answering, GuardedAsync, WithAsync};
 pub use method::Method;
 pub use observe::{Outcome, Refused, RequestObserver};
 pub use request::Request;
@@ -79,6 +84,8 @@ mod event_tests;
 mod h2_tests;
 #[cfg(test)]
 mod late_tests;
+#[cfg(test)]
+mod later_tests;
 #[cfg(test)]
 mod stream_tests;
 #[cfg(test)]

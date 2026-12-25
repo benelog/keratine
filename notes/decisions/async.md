@@ -6,8 +6,8 @@ One part of the decisions; `notes/decisions.md` lists the others.
 
 A handler is a plain function on a worker, so one that waits 100 ms for another service holds its worker for 100 ms.
 #193 tried `async fn` handlers beside the plain ones, to see whether Rattle can run them, what they cost to build and what they gain.
-Nothing of it is on `main`: the code is on the branch `async-handlers-experiment`, at `88b4ab2`, whose server is as it was measured at `3625664`, with more tests since.
-It recommended to wait, and on 25 December 2026 it was decided to go on all the same: "What a future waits for: `kera-async` (#204)" below is the first part, and #193 lists the others.
+The code of this section is on the branch `async-handlers-experiment`, at `88b4ab2`, whose server is as it was measured at `3625664`, with more tests since.
+It recommended to wait, and on 25 December 2026 it was decided to go on all the same: "What a future waits for: `kera-async` (#204)" below is the first part, "`async fn` handlers beside the plain ones (#205)" has the handlers as they are on `main`, and #193 lists the others.
 
 **In short.**
 
@@ -215,12 +215,12 @@ In this order, since each needs the one before:
 
 A database's handlers gain least: the pool's connections, about as many as the workers by default, bound them next, so a handler that no longer waits for a worker waits for a connection.
 
-Not tried on the branch: an async handler over TLS, one with `keratine-otel`, one that takes its body as it comes (`App::upload`), and async filters.
+Not tried on the branch: an async handler over TLS, one with `keratine-otel`, one that takes its body as it comes (`App::upload`), and async filters; #205 below has the first three, and says why the last is left out.
 
 ## What a future waits for: `kera-async` (#204)
 
 On 25 December 2026 it was decided to go on with #193, database drivers included, and this is its first part: a crate over std alone with timers, a TCP socket, name lookups and `block_on`.
-Nothing here uses it yet; #205 and #207 to #211 will.
+`keratine-core` doesn't depend on it, but its async handlers wait for it (#205), and #207 to #211 will use it.
 
 **How it is built.**
 A `Reactor` is one thread, which sleeps in `epoll_wait` until a socket is ready, the first timer's time comes, or an `eventfd` says that something changed.
@@ -307,3 +307,70 @@ None of them asks that something be quick: a wake that is lost is a test that wa
 - What a wait costs in processor time, one `epoll_ctl` to arm it and one to give it up, against edge-triggered events.
 - Whether the one lock is contended with as many workers as processors, all waiting on sockets.
 - Whether a timer for each wait with a limit costs more than one for each socket.
+
+## `async fn` handlers beside the plain ones (#205)
+
+`App::get_async` and its like, on `App` and on a group, register a handler whose future holds no worker while it waits, over HTTP/1.1, HTTP/2 and TLS.
+It is the experiment's design ("`async fn` handlers beside the plain ones, tried and measured (#193)" above) written again for `main`, with what the experiment didn't try.
+
+**How it is built.**
+`later.rs` has a `Later`: the future, which owns its request, a `Bell` that its waker rings, and what the observers keep for the request while it is on no thread.
+The worker that ran the filters polls it once, at once, so a handler that is ready costs no parking.
+One that isn't is kept with its connection over HTTP/1.1 (`Phase::Later`), and by its stream over HTTP/2 (`State::deferred`), and its waker has any worker poll it again, as a quiet body's does.
+
+- **The server polls, and brings nothing to wait for.**
+  `keratine-core` takes `kera-async` for its tests alone: a waker is all that the two have in common, so a program with no `Reactor` still runs handlers that a thread of its own wakes, and one that has no async handler builds no reactor.
+- **The application starts the reactor, after `Shutdown::subscribe`**, which refuses once a thread has started, and passes clones by `with_async`'s state and by constructors.
+  An `App` that started one by itself would do so before or without the program's `subscribe`, and a global would be a lookup.
+- **`with_async` and `guarded_async` are structs that implement `Fn`.**
+  Their futures borrow the state, which outlives the call only if the future holds it, so each future has a clone of an `Arc`.
+  A function that returns `impl for<'a> Fn(&'a Request) -> Answering<'a>` over that `Arc` was refused with `a lifetime may not live long enough`.
+  Since their constructors carry the `Fn` bounds, a closure's parameters need no types, unlike `with`'s.
+- **`guarded_async` has the state of both in one**, where the plain ones nest as `guarded(guard, with(&state, handler))`: a guard's future and a handler's are two boxes that borrow one state, and a nesting would clone it twice for each request.
+- **`Upload::fold_async` and `form_async` have an end that waits.**
+  What ends an upload is where a program tells a database or a store what came; the pieces have a way to wait already, `Taken::NotYet`.
+  `BodySink::finish` stays plain, and the server's own trait, `Takes`, has both ends, by a blanket impl over `BodySink`.
+
+**A wait has no deadline, and is never late.**
+The server's limits are for clients, and here the client is the one that waits, so neither `head_timeout` nor #201's 503 concerns it, and nothing cuts a handler that waits for ever.
+A handler sets its own limit, with `Reactor::timeout`.
+What the client sends meanwhile stays in its socket until the answer, and doesn't make it late either.
+
+**How many may wait** is bounded by one future for each HTTP/1.1 connection and one for each open HTTP/2 stream: `max_connections`, and `max_concurrent_streams` on each.
+`max_queued_requests` doesn't count them, since it is for requests that no worker has begun.
+A body that came whole counts against `max_buffered_bytes` until the answer, as a plain handler's does, so many waits don't add up to more bodies than that.
+
+**A client that leaves drops the future**, on a worker, and never on the poller or the reactor's thread, since a `Drop` is the program's code and may take its time.
+Over HTTP/1.1 the server sees the end of what the client sends, which a client that closes its sending side alone gives too; it is taken to have gone, as Go's `net/http` takes it, since a client that has truly gone looks the same until something is written.
+`stop` drops those that still wait at `stop_timeout` on the thread that called it, and waits up to 250 ms for one that a worker is dropping, as for an upload's sink.
+
+**Left out.**
+
+- *`async` `before` and `after` filters*: one would turn every request under its prefix into a future, plain handlers' too, and with them the path that `/health` takes. `guarded_async` has the case that asks for one, a session looked up over the network.
+- *An `async` handler on an upload's head*: the client waits for `100 Continue` meanwhile, and the sink that it returns can say `NotYet` until it knows.
+- *An `async` `BodySink::take`*: `NotYet` with a waker is that already.
+- *A limit on waits of its own*: the bounds above hold, and a second number would have to be explained beside them.
+
+**What the proof says.**
+All of it in `keratine-core`, and the tests there and in `keratine-tls`, `keratine-otel` and `keratine-test`, is proved memory safe with no contract, no answer by hand, no `unproved` and no `axioms`; it passed on the first proved build.
+As above, it doesn't say that a future is polled again, so bugs were planted, one at a time with the crate unproved, and a test failed for each:
+
+| Bug | Refused by |
+|---|---|
+| The observers' context isn't taken up again before a poll | `an_observer_follows_a_request_over_its_waits` |
+| The context set aside as an upload's body ends is lost | the same |
+| The client's end isn't watched over HTTP/1.1 | `a_client_that_leaves_drops_the_future` and two more |
+| A reset HTTP/2 stream keeps its future | `an_h2_client_that_resets_drops_the_future`, `an_upload_s_end_may_wait` |
+| A closed HTTP/2 connection keeps its futures | the same two |
+| A wake before the connection is parked is lost, over HTTP/1.1 | `a_wake_before_the_parking_is_seen` |
+| A wake before the future is listed is lost, over HTTP/2 | the same |
+
+Not setting the observers' context aside as an upload's body ends makes no bug: the same worker polls the future at once, and finds it where it was.
+
+Each of the 21 new tests ran 40 times without a failure, ten at once on 8 processors.
+
+**What it costs a plain handler.**
+A look at whether the route's handler is a future, and over HTTP/2 a look at an empty list; no lock, no allocation and no system call.
+`/health` took -1.8% of processor time a request over HTTP/1.1, and +1.2% over both protocols, each with a standard error of about 1%, so none was seen (`notes/load.md`, "`/health` beside async handlers (#205)").
+
+What an async handler gains with a database is for #213 to measure.

@@ -53,6 +53,9 @@
 //! worker gives what it made each piece as it is read, and then parks the connection for more (`feed`). While the sink
 //! says that it isn't ready, nothing is read, so the client is held back by its own socket.
 //!
+//! A handler may be a future (`later.rs`, #205): the worker that ran the filters polls it, and one that isn't ready is parked
+//! with its connection, with no deadline, until its waker has a worker poll it again, as a quiet body is.
+//!
 //! `stop` closes the listeners and the connections that wait for a request, lets the requests in hand finish within
 //! `stop_timeout`, and then cuts what is left; `stop_on` does it when SIGTERM or SIGINT comes (`shutdown.rs`), after
 //! `drain_after_signal`, during which the server goes on accepting and serving and tells each client to go elsewhere,
@@ -76,6 +79,7 @@ use crate::date::http_date_now;
 use crate::h2::{self, H2Conn, Job, Task};
 use kera_h2::Event;
 use crate::head::{self, Refusal};
+use crate::later::Later;
 use crate::poll::{has_unread, Interest, Poll, Signal};
 use crate::secure::{Arrived, Link, Outgoing, Secure};
 use crate::shutdown::{self, Shutdown};
@@ -244,7 +248,7 @@ const SENT_PER_TURN: usize = 1024 * 1024;
 const ACCEPT_PAUSE_MILLIS: u64 = 50;
 /// How often, at most, `stop` looks whether the requests in hand are done.
 const STOP_LOOK_MILLIS: u64 = 10;
-/// How long past `stop_timeout`, at most, `stop` waits for the workers to let go of the sinks of the uploads that it cut.
+/// How long past `stop_timeout`, at most, `stop` waits for the workers to let go of the sinks and the futures of the requests that it cut.
 const LET_GO_MILLIS: u64 = 250;
 /// The longest the poller sleeps without looking at the clock. A worker that parks a connection doesn't wake the
 /// poller, so a deadline earlier than the poller knew of is kept late by up to this.
@@ -481,10 +485,11 @@ enum Turn {
     Late(Box<Conn>, Status),
 }
 
-/// What makes or takes a body, once its connection has ended.
+/// What makes or takes a body, or answers a request, once its connection has ended.
 pub(crate) enum Leftover {
     Source(Flow),
     Sink(Box<Taking>),
+    Later(Box<Later>),
 }
 
 /// What a worker does with a turn.
@@ -926,7 +931,8 @@ impl Conn {
         let is_reading = match &self.phase {
             Phase::Head | Phase::Body(..) | Phase::Lingering(_) => true,
             Phase::Upload(upload) => !upload.is_held,
-            Phase::Answer(..) | Phase::Quiet(_) => false,
+            // The wait is the handler's own, and what the client has sent after the request waits for its answer.
+            Phase::Answer(..) | Phase::Quiet(_) | Phase::Later(_) => false,
         };
         is_reading && !self.link.owes() && has_unread(self.link.stream.as_raw_fd())
     }
@@ -944,9 +950,19 @@ enum Phase {
     /// Everything that the response's source has given has gone, and it has nothing for now; whether the connection is kept
     /// after it. Nothing is read, and a client that ends its side is taken to have gone.
     Quiet(bool),
+    /// The request in hand has an async handler, whose future isn't ready (#205). Nothing is read, and a client that ends its
+    /// side is taken to have gone, as Go's `net/http` takes it.
+    Later(Box<Deferred>),
     /// The request, or what came for the secure layer, was refused, and the server's side is shut: what still comes is
     /// read and dropped, until the client closes, says nothing for `LINGER_MILLIS`, or this comes.
     Lingering(Instant),
+}
+
+/// A request whose async handler's future isn't ready.
+struct Deferred {
+    later: Box<Later>,
+    keep_alive: bool,
+    is_http10: bool,
 }
 
 /// A request whose body goes to a sink (`App::upload`).
@@ -1517,10 +1533,10 @@ impl Server {
         }
         let conns = mem::take(&mut *shared.h2s.lock().unwrap());
         h2::finish(&conns);
-        // A sink undoes a part of a body as it is dropped, which the process's end would cut short: a worker that had one
-        // in hand when its connection was cut gets a moment to be done with it.
+        // A sink undoes a part of a body as it is dropped, and a handler's future what it had begun, which the process's end
+        // would cut short: a worker that had one in hand when its connection was cut gets a moment to be done with it.
         let until = time_after(Instant::now(), Duration::from_millis(LET_GO_MILLIS));
-        while shared.app.sinks() > 0 && Instant::now() < until {
+        while shared.app.unfinished() > 0 && Instant::now() < until {
             rest(watch, until);
         }
         Stopped { took: began.elapsed(), cut, signal: None }
@@ -1914,7 +1930,7 @@ fn park_waiting(shared: &Shared, waiting: Waiting) {
     if let Some(refused) = park_or_refuse(shared, waiting) {
         match refused {
             // Nothing may follow a part of a response, nor say that it is whole.
-            Waiting::Http1(mut conn) if matches!(conn.phase, Phase::Answer(..) | Phase::Quiet(_)) => conn.link.cut(),
+            Waiting::Http1(mut conn) if matches!(conn.phase, Phase::Answer(..) | Phase::Quiet(_) | Phase::Later(_)) => conn.link.cut(),
             Waiting::Http1(mut conn) => conn.link.close(),
             Waiting::Http2(conn) => conn.close(),
         }
@@ -1942,7 +1958,7 @@ fn park_or_refuse(shared: &Shared, mut waiting: Waiting) -> Option<Waiting> {
     let (fd, interest, is_watched) = match &waiting {
         Waiting::Http1(conn) => {
             let interest = match conn.phase {
-                Phase::Quiet(_) => Interest::OnceGone,
+                Phase::Quiet(_) | Phase::Later(_) => Interest::OnceGone,
                 Phase::Upload(ref upload) if upload.is_held => Interest::OnceBroken,
                 Phase::Answer(..) => Interest::OnceWriting,
                 _ if conn.link.owes() => Interest::OnceWriting,
@@ -1983,6 +1999,11 @@ fn park_or_refuse(shared: &Shared, mut waiting: Waiting) -> Option<Waiting> {
             conn.is_watched = true;
             if let (Phase::Quiet(_), Some(flow)) = (&conn.phase, &conn.flow) {
                 flow.bell.parked(token);
+            }
+            if let Phase::Later(deferred) = &conn.phase {
+                if let Some(bell) = deferred.later.bell() {
+                    bell.parked(token);
+                }
             }
             if let Phase::Upload(upload) = &conn.phase {
                 if let Some(bell) = upload.taking.bell().filter(|_| upload.is_held) {
@@ -2315,7 +2336,7 @@ fn expire(shared: &Shared, shard: &Shard, now: Instant) {
                 continue;
             }
             // Its deadline is a century off.
-            Phase::Quiet(_) => {
+            Phase::Quiet(_) | Phase::Later(_) => {
                 cut_on_poller(shared, conn);
                 continue;
             }
@@ -2402,6 +2423,9 @@ fn cut_on_poller(shared: &Shared, mut conn: Conn) {
     if let Some(flow) = conn.flow.take() {
         let_go_later(shared, Leftover::Source(flow));
     }
+    if let Phase::Later(deferred) = mem::replace(&mut conn.phase, Phase::Head) {
+        let_go_later(shared, Leftover::Later(deferred.later));
+    }
     conn.link.cut();
 }
 
@@ -2422,7 +2446,7 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
             return conn.link.cut();
         }
     }
-    if let Phase::Quiet(_) = conn.phase {
+    if let Phase::Quiet(_) | Phase::Later(_) = conn.phase {
         // The client has gone, or has ended its side, which is as good: what makes the body goes with the connection.
         return conn.link.cut();
     }
@@ -2619,6 +2643,7 @@ pub(crate) fn do_work(shared: &Shared, work: Work) {
                         conn.phase = Phase::Upload(upload);
                         feed(shared, conn, false)
                     }
+                    Phase::Later(deferred) => poll_later(shared, conn, deferred),
                     _ => None,
                 };
                 if let Some(due) = due {
@@ -2716,6 +2741,8 @@ fn begin_upload(shared: &Shared, mut conn: Conn, head: Head, limit: u64) -> Opti
     let mut framing = if head.is_chunked { Framing::Line } else { Framing::Length(head.content_length.unwrap_or(0) as u64) };
     let bell = Bell::new(shared.weak(), None);
     match shared.app.begin(request_of(&conn, &head, Vec::new())) {
+        // A route of `App::upload` has no async handler.
+        Begun::Later(_) => None,
         Begun::Answered(response, request) => {
             // A body that has come whole with its head is dropped here, and the connection goes on; the rest of a longer one
             // isn't waited for.
@@ -2772,8 +2799,7 @@ fn feed(shared: &Shared, mut conn: Conn, has_ended: bool) -> Option<Due> {
             },
             Part::End => {
                 let Receiving { taking, keep_alive, is_http10, .. } = *upload;
-                let (response, request) = taking.finish(&shared.app);
-                return reply(shared, conn, response, request, keep_alive, is_http10, false);
+                return go_on(shared, conn, taking.finish(&shared.app), keep_alive, is_http10);
             }
             Part::Nothing => {
                 if has_ended {
@@ -2802,8 +2828,37 @@ fn refuse_upload(shared: &Shared, conn: Conn, upload: Box<Receiving>, status: St
 fn answer(shared: &Shared, mut conn: Conn, head: Head, body: Vec<u8>) -> Option<Due> {
     // Past the first request, the preface is an HTTP/1.1 request like any other.
     conn.opening = None;
-    let (response, request) = shared.app.run(request_of(&conn, &head, body));
-    reply(shared, conn, response, request, head.keep_alive, head.is_http10, false)
+    let begun = shared.app.begin_whole(request_of(&conn, &head, body));
+    go_on(shared, conn, begun, head.keep_alive, head.is_http10)
+}
+
+/// Sends the answer to a request that has come whole, or polls the future that makes it.
+fn go_on(shared: &Shared, conn: Conn, begun: Begun, keep_alive: bool, is_http10: bool) -> Option<Due> {
+    match begun {
+        Begun::Answered(response, request) => reply(shared, conn, response, request, keep_alive, is_http10, false),
+        Begun::Later(mut later) => {
+            later.listen(Bell::new(shared.weak(), None));
+            poll_later(shared, conn, Box::new(Deferred { later, keep_alive, is_http10 }))
+        }
+        // The body of a request that has come whole has been given to its sink.
+        Begun::Taking(_) => None,
+    }
+}
+
+/// Polls the future of an async handler: sends its answer, or parks the connection until it is woken, with no deadline.
+fn poll_later(shared: &Shared, mut conn: Conn, mut deferred: Box<Deferred>) -> Option<Due> {
+    if let Some((response, request)) = deferred.later.poll(&shared.app) {
+        return reply(shared, conn, response, request, deferred.keep_alive, deferred.is_http10, false);
+    }
+    let bell = deferred.later.bell().cloned();
+    conn.deadline = time_after(Instant::now(), Duration::MAX);
+    conn.phase = Phase::Later(deferred);
+    park(shared, conn);
+    // Looked at once it is parked: a wake before then found no connection to tell.
+    if let Some(bell) = bell.filter(|bell| bell.is_rung()) {
+        bell.tell(shared);
+    }
+    None
 }
 
 /// Sends the response to a request, and gives the connection back with its next request as `answer` does; `is_unread` if

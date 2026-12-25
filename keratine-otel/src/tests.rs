@@ -5,7 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use kera_otlp::{ExporterConfig, Sink};
-use keratine::{App, BodyWaker, HttpError, Json, Method, Piece, Refused, Request, RequestObserver, Response, ServerConfig, Status, Upload};
+use keratine::{with_async, App, BodyWaker, HttpError, Json, Method, Piece, Refused, Request, RequestObserver, Response, ServerConfig, Status, Upload};
 use keratine_db::{params, Connect, Connection, Database, DbError, DbTarget, ErrorKind, PoolConfig, Row, Value};
 
 use crate::sql::summarize;
@@ -228,6 +228,56 @@ fn a_body_taken_as_it_comes_is_in_its_request_s_span() {
             }
         }
         assert_eq!(names, ["INSERT line", "INSERT line", "INSERT line", "SELECT line"]);
+    }
+}
+
+/// A statement before a wait and one after it, and what the trace was at each.
+async fn waits(db: &Database, reactor: &kera_async::Reactor, req: &Request) -> Result<Response, HttpError> {
+    let before = Otel::traceparent();
+    db.execute("INSERT INTO line (id) VALUES (1)", params![])?;
+    for _ in 0..3 {
+        reactor.sleep(Duration::from_millis(20)).await;
+    }
+    db.query("SELECT id FROM line", params![])?;
+    assert!(before.is_some() && before == Otel::traceparent());
+    Ok(Response::text(req.path()))
+}
+
+#[test]
+fn an_async_handler_s_statements_are_in_its_request_s_span() {
+    let (mut app, otel, keeper) = setup();
+    let db = Database::new(Fake, PoolConfig::default()).observed(otel.clone());
+    let reactor = kera_async::Reactor::start().unwrap();
+    app.get_async("/waits/{name}", with_async(&(db, reactor), |state, req| Box::pin(waits(&state.0, &state.1, req))));
+    app.config(ServerConfig { workers: 2, ..ServerConfig::default() });
+    let server = app.start(0).unwrap();
+    // More at once than workers, so that each worker has others' requests between two polls of one.
+    let mut streams: Vec<TcpStream> = Vec::new();
+    for name in 0..10 {
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        stream.write_all(format!("GET /waits/{} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", name).as_bytes()).unwrap();
+        streams.push(stream);
+    }
+    for (name, stream) in streams.iter_mut().enumerate() {
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 ") && answer.ends_with(&format!("/waits/{}", name)), "{}", answer);
+    }
+    server.stop();
+    let spans = spans(&otel, &keeper);
+    assert_eq!(spans.len(), 30);
+    let requests: Vec<&Json> = spans.iter().filter(|span| span.str_field("name").unwrap() == "GET /waits/{name}").collect();
+    assert_eq!(requests.len(), 10);
+    for request in requests {
+        let id = request.str_field("spanId").unwrap();
+        let mut names = Vec::new();
+        for span in &spans {
+            if span.get("parentSpanId").and_then(|parent| parent.as_str()) == Some(id.as_str()) {
+                assert_eq!(span.str_field("traceId").unwrap(), request.str_field("traceId").unwrap());
+                names.push(span.str_field("name").unwrap());
+            }
+        }
+        assert_eq!(names, ["INSERT line", "SELECT line"]);
     }
 }
 

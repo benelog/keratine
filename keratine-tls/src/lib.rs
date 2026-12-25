@@ -158,6 +158,8 @@ impl SecureConnection for Connection {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_async;
+#[cfg(test)]
 mod tests_cut;
 #[cfg(test)]
 mod tests_key_update;

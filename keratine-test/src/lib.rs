@@ -7,6 +7,8 @@
 //! assert_eq!(created.json().str_field("title").unwrap(), "write tests");
 //! ```
 //!
+//! An async handler runs on the test's own thread, which sleeps while its future waits.
+//!
 //! The assertions panic with the response's body in the message, which is what a test wants.
 
 use std::cell::RefCell;
@@ -278,6 +280,21 @@ mod tests {
         client.get("/me").assert_status(200).assert_contains("hello kera");
         client.post_form("/logout", &[]).assert_status(204);
         client.get("/me").assert_status(401);
+    }
+
+    #[test]
+    fn an_async_handler_runs_without_a_server() {
+        async fn slow(reactor: &kera_async::Reactor, req: &Request) -> keratine::HandlerResult {
+            reactor.sleep(Duration::from_millis(20)).await;
+            Ok(Response::text(format!("slowly, {}", req.require_param("name")?)))
+        }
+        let reactor = kera_async::Reactor::start().unwrap();
+        let mut app = App::new();
+        app.get_async("/slow", keratine::with_async(&reactor, |reactor, req| Box::pin(slow(reactor, req))));
+        let mut client = TestClient::new(&app);
+        client.get("/slow?name=kera").assert_status(200).assert_contains("slowly, kera");
+        client.get("/slow").assert_status(400);
+        assert_eq!(reactor.waits().timers, 0);
     }
 
     #[test]

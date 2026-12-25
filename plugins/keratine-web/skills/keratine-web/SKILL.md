@@ -44,8 +44,10 @@ Before relying on a method that this skill does not show, find it there with `gr
    There is no serde, and Rattle has no procedural macros to add one.
 4. **No DI container and no global state.**
    `main` builds the object graph by calling constructors, and `with(&state, handler)` hands a handler what it needs (a repository, a `Logger`, a tuple of both) as its first argument.
-5. **No `async`.**
-   A handler is ordinary blocking code that runs on one of the server's worker threads from the request's first byte to its last.
+5. **A handler blocks its worker, unless it is registered as `async`.**
+   A plain handler is ordinary blocking code that runs on one of the server's worker threads until it returns, and it is what to write by default.
+   One that waits for another service over a socket, or for a time, can be an `async fn` under `app.get_async`, which holds no worker while it waits ([references/web.md](references/web.md#an-async-handler)).
+   The database drivers and the HTTP client block in both.
 6. **The web tier and the database tier are separate crates.**
    `keratine` (the crate of `keratine-core`) knows no database, and `keratine_db` knows no HTTP.
    The application joins them: a `DbError` returned with `?` from a handler becomes a 500.

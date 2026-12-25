@@ -42,6 +42,10 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   `app.path("/admin", |admin| …)` groups routes, and a filter in the group guards the prefix and every path under it, also one with no route.
   `guarded(current_user, handler)` hands a handler what its check found, such as the user behind a session, so the handler can't be registered without the check.
   `with(&todos, find)` hands a function its state, such as a repository, as its first argument, so no route clones it into a closure of its own, and the two go together as `guarded(current_user, with(&todos, rename))`.
+* **`async fn` handlers beside the plain ones.**
+  `app.get_async("/rates/{code}", with_async(&rates, |rates, req| Box::pin(rate(rates, req))))` registers a handler that holds no worker while it waits, over HTTP/1.1, HTTP/2 and TLS, so one worker can have a hundred requests waiting and still answer the next.
+  It waits for what `kera-async` has, timers, TCP sockets and names; the database drivers and the HTTP client still block.
+  One whose client leaves is dropped where it waits, and `keratine-otel` keeps its statements in the request's span across the waits.
 * **Failures are values.**
   A panic in Rattle aborts the process, so every method that reads request input returns a `Result`, and `?` turns an error into an error response.
   `req.param_as::<bool>("done")?` reads a parameter as any type with a `FromStr`, an application's own enum too, and answers 400 for one that doesn't parse.
@@ -122,7 +126,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `kera-h2` | `kera_h2` | HTTP/2 for a client and a server, without I/O: a proved frame parser, proved stream states and flow-control windows both ways, proved rules for what a client sends a server, a response's body whole or in parts, and limits against floods |
 | `kera-wipe` | `kera_wipe` | Overwrites secrets with zeros, in calls that the optimizer keeps |
 | `kera-cgroup` | `kera_cgroup` | The processors and the memory that a process may use, with a control group's CPU quota and memory limit read from cgroup v2 or v1, as Rust's std and the JVM read them |
-| `kera-async` | `kera_async` | What an `async fn` waits for: timers, timeouts, TCP connect, read and write with named time limits, and name lookups, woken by one thread over `epoll`, and `block_on`; the web framework doesn't use it yet |
+| `kera-async` | `kera_async` | What an `async fn` waits for: timers, timeouts, TCP connect, read and write with named time limits, and name lookups, woken by one thread over `epoll`, and `block_on`; an async handler of `keratine-core` waits for these |
 | `kera-gzip` | `kera_gzip` | gzip compression: `gzip`, `deflate` (raw RFC 1951) and `crc32`; it only compresses |
 | `kera-template` | `kera_template` | HTML and text templates, compiled at build time into typed Rust functions |
 | `kera-embed` | `kera_embed` | Files built into a program at build time, in place of `include_bytes!`, each with its SHA-256 and, if asked, a gzip copy |
