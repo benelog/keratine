@@ -149,7 +149,7 @@ pub fn build(client: Arc<Client>) -> App {
 ```
 
 A 5xx's message goes to the log and not to the caller, so the upstream's error text is safe there.
-The call blocks the worker that runs the handler until the response is whole or a timeout runs out, so set the timeouts to what the handler can afford.
+The call blocks the worker that runs the handler until the response is whole or a timeout runs out, so set the timeouts to what the handler can afford, or make it a future, below.
 With tracing on, `keratine_otel::Otel::traceparent()` gives the `traceparent` header for the call, so the other service's spans join this request's trace:
 
 ```rust
@@ -158,6 +158,50 @@ if let Some(traceparent) = keratine_otel::Otel::traceparent() {
     request = request.header("traceparent", &traceparent);
 }
 ```
+
+## In an async handler
+
+`get_async`, `send_async` and `send_streaming_async` are the same calls as futures, which hold no thread while they wait.
+They take a `kera_async::Reactor` first, which `main` starts after `Shutdown::subscribe`, and share the client's configuration and its connections with the plain calls:
+
+```rust
+// BUILD.bazel: deps = [..., "@keratine//keratine-client:keratine_client", "@keratine//kera-async:kera_async"]
+use std::sync::Arc;
+use kera_async::Reactor;
+use keratine::{with_async, App, HandlerResult, Request, Response};
+use keratine_client::Client;
+
+#[derive(Clone)]
+struct Upstream {
+    reactor: Reactor,
+    client: Arc<Client>,
+}
+
+async fn rates(upstream: &Upstream, _: &Request) -> HandlerResult {
+    // `failed` makes a 502 of a `ClientError`, as `upstream` does above.
+    let response = upstream.client.get_async(&upstream.reactor, "https://api.example.com/rates").await.map_err(failed)?;
+    Ok(Response::raw_json(response.text().map_err(failed)?))
+}
+
+pub fn build(upstream: Upstream) -> App {
+    let mut app = App::new();
+    app.get_async("/rates", with_async(&upstream, |upstream, req| Box::pin(rates(upstream, req))));
+    app
+}
+```
+
+| Future | Of |
+|---|---|
+| `client.get_async(&reactor, url).await` | `Result<Response, ClientError>` |
+| `client.send_async(&reactor, &request).await` | The same |
+| `client.send_streaming_async(&reactor, &request).await` | `Result<StreamingResponse, ClientError>`, once the head has come |
+| `response.read_body_async(&reactor, &mut buffer).await` | `Result<usize, ClientError>`, on a `StreamingResponse` from either call; `read_body` works on both too, and waits with its thread |
+
+- **The limits, the errors and what is sent again are those of the plain calls**, and `connect_timeout` bounds the lookup of the host's name too.
+- **A request that is dropped is given up**, as when the handler's client leaves or `reactor.timeout(limit, future)` runs out: over HTTP/1.1 its connection is closed, and over HTTP/2 its stream is reset with `CANCEL` and the others on the connection go on. The server may have acted on it.
+- **A `read_body_async` that is dropped has read nothing**, and the response can be read on; dropping the response gives it up.
+- Several at once on one thread need a future that polls them all, such as one by `poll_fn`; `kera_async` has no `join`.
+- The client keeps connections that its reactor watches, so the reactor's thread ends once the client has gone too.
 
 ## Timeouts, limits and kept connections
 
@@ -174,7 +218,7 @@ let client = Client::with_system_anchors()?.with_config(ClientConfig {
 
 | Field | Default | Bounds |
 |---|---|---|
-| `connect_timeout` | 10 s | Connecting and the TLS handshake. Looking up the host's name has no timeout |
+| `connect_timeout` | 10 s | Connecting and the TLS handshake. Looking up the host's name has no timeout, but in the `async` calls, where this bounds it |
 | `write_timeout` | 30 s | Each write of the request; over HTTP/2, each wait for the server to take more of its body |
 | `head_timeout` | 30 s | The whole response head, from the end of the request |
 | `body_timeout` | 60 s | The whole body, from the end of its head, or of the request if that is later; for `send_streaming`, each wait for more of it |
@@ -190,7 +234,7 @@ A connection whose response leaves it open goes back to a pool, and the next req
 If the server closed a kept connection before it answered, an idempotent request (GET, HEAD, PUT, DELETE, OPTIONS, TRACE) is sent again over a new connection; a POST fails, since the server may have acted on it.
 `client.close_idle()` closes the pool's connections, and `client.idle_connections()` counts them.
 
-A server that chooses HTTP/2 gets one connection for its origin, and every request to it, from any thread, takes a stream of that connection; `client.http2_connections()` counts them.
+A server that chooses HTTP/2 gets one connection for its origin, and every request to it, from any thread or future, takes a stream of that connection; `client.http2_connections()` counts them.
 Threads that start at once on an origin with no connection wait, within `connect_timeout`, for the one that opens it, rather than each opening their own; if the server chooses HTTP/1.1, they open their own, and later requests to that origin don't wait.
 A stream that the server refused, by `REFUSED_STREAM` or a GOAWAY below it, is sent again on a new connection whatever its method, since the server did not act on it.
 A request waits within `head_timeout` for a free stream if the server's `SETTINGS_MAX_CONCURRENT_STREAMS` are all in use.

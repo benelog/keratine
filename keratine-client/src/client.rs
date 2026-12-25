@@ -3,18 +3,26 @@
 //! server that chooses `h2` by ALPN gets HTTP/2 instead, by `h2.rs`, over one connection that every request to the
 //! origin shares.
 //!
+//! What a response's bytes mean is settled by functions that read nothing: `take_message_head` and `BodyReader` take
+//! what has come and say when more is needed. The thread that waits for more (`send`) and the future that does
+//! (`send_async`) call the same ones.
+//!
 //! This is dialect code that moves bytes between the socket and the proved functions; what it does with them is
 //! checked by its tests, not proved.
 
-use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use kera_tls::{TlsConfig, TlsError, TlsStream, TrustAnchors};
+use kera_async::{Reactor, Sleep};
+use kera_tls::TrustAnchors;
 use keratine::head::{is_token, lists_token, Field};
 use keratine::wire::{head_bytes, is_clean, Chunk, Inbox};
 
+use crate::connection::{connect, connect_async, read_more, Connection, Target};
+pub(crate) use crate::connection::{ReadFailure, Source};
 use crate::h2::{self, H2Connection};
 use crate::streaming::StreamingResponse;
 use crate::response_head::{framing, parse_response_head, parse_trailers, Framing, HeadError, ResponseHead};
@@ -25,7 +33,8 @@ use crate::{ClientError, Phase};
 /// read by `send_streaming`, whose `body_timeout` bounds each wait for more of it.
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
-    /// For connecting and the TLS handshake. Looking up the host's name has no timeout of its own.
+    /// For connecting and the TLS handshake. Looking up the host's name has no timeout of its own, but for the futures of
+    /// `send_async` and its like, for which this bounds it too.
     pub connect_timeout: Duration,
     /// For each write of the request, and over HTTP/2 for each wait for the server to take more of its body.
     pub write_timeout: Duration,
@@ -388,6 +397,8 @@ impl Response {
 /// Sends requests, and keeps each connection whose response leaves it open for the next request to the same origin.
 ///
 /// A `Client` can be shared between threads; each request takes a connection of its own from the pool, or opens one.
+/// `send`, `get` and `send_streaming` hold their thread until they are done; `send_async`, `get_async` and
+/// `send_streaming_async` are futures, over the same connections.
 pub struct Client {
     config: ClientConfig,
     anchors: Option<Arc<TrustAnchors>>,
@@ -414,6 +425,9 @@ const HTTP1_ORIGINS: usize = 64;
 pub(crate) struct Openings {
     opening: Vec<Origin>,
     http1: Vec<Origin>,
+    /// The futures that wait for an opening to end, by a number of their own.
+    waiting: Vec<(u64, Waker)>,
+    last: u64,
 }
 
 /// What a request does when it finds no connection to its origin.
@@ -476,10 +490,70 @@ struct Opening<'a> {
 
 impl Drop for Opening<'_> {
     fn drop(&mut self) {
+        let mut waiting = Vec::new();
         if let Ok(mut openings) = self.client.openings.lock() {
             openings.end(&self.origin, self.speaks_h2);
+            waiting = std::mem::take(&mut openings.waiting);
         }
         self.client.opened.notify_all();
+        for (_, waker) in waiting {
+            waker.wake();
+        }
+    }
+}
+
+/// A future's wait for its turn to open a connection, as `Client::begin_opening` waits with a thread.
+struct Turn<'a> {
+    client: &'a Client,
+    origin: &'a Origin,
+    until: Instant,
+    /// Ends the wait at `until`.
+    sleep: Sleep,
+    /// Its number among those that wait, once it does.
+    key: Option<u64>,
+}
+
+impl Turn<'_> {
+    /// Takes its waker back, to be dropped with no lock held.
+    fn leave(&mut self) -> Option<Waker> {
+        let key = self.key.take()?;
+        let mut openings = self.client.openings.lock().ok()?;
+        let at = openings.waiting.iter().position(|(other, _)| *other == key)?;
+        Some(openings.waiting.swap_remove(at).1)
+    }
+}
+
+impl Future for Turn<'_> {
+    type Output = Begin;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Begin> {
+        let had_waited = self.key.is_some();
+        drop(self.leave());
+        let waker = context.waker().clone();
+        {
+            let client = self.client;
+            let Ok(mut openings) = client.openings.lock() else { return Poll::Ready(Begin::Alone) };
+            if let Some(begin) = client.look(&mut openings, self.origin, self.until, had_waited) {
+                return Poll::Ready(begin);
+            }
+            if Instant::now() < self.until {
+                openings.last = openings.last.wrapping_add(1);
+                let key = openings.last;
+                openings.waiting.push((key, waker));
+                self.key = Some(key);
+            }
+        }
+        if self.key.is_none() || Pin::new(&mut self.sleep).poll(context).is_ready() {
+            drop(self.leave());
+            return Poll::Ready(Begin::Alone);
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        drop(self.leave());
     }
 }
 
@@ -549,13 +623,7 @@ impl Answer for Response {
 
 impl Answer for StreamingResponse {
     fn over_http1(client: &Client, connection: Connection, request: &Request, head: &[u8], keeps_alive: bool) -> Result<StreamingResponse, Failure> {
-        let opened = client.exchange_head(connection, request, head, keeps_alive)?;
-        let pool = Pool {
-            idle: Arc::downgrade(&client.idle),
-            max_idle_per_origin: client.config.max_idle_per_origin,
-            idle_timeout: client.config.idle_timeout,
-        };
-        Ok(StreamingResponse::over_http1(opened, pool, &client.config))
+        Ok(client.streaming(client.exchange_head(connection, request, head, keeps_alive)?))
     }
 
     fn over_http2(shared: &Arc<H2Connection>, request: &Request, config: &ClientConfig) -> Result<StreamingResponse, Failure> {
@@ -564,6 +632,28 @@ impl Answer for StreamingResponse {
 
     fn set_reused(&mut self) {
         self.set_reused_connection();
+    }
+}
+
+/// What `dispatch_async` gives: `Streaming` only if it was asked to stream.
+pub(crate) enum Answered {
+    Whole(Response),
+    Streaming(StreamingResponse),
+}
+
+impl Answered {
+    /// Says that it came over a connection that an earlier request had opened.
+    fn reused(self) -> Answered {
+        match self {
+            Answered::Whole(mut response) => {
+                response.reused = true;
+                Answered::Whole(response)
+            }
+            Answered::Streaming(mut response) => {
+                response.set_reused_connection();
+                Answered::Streaming(response)
+            }
+        }
     }
 }
 
@@ -730,11 +820,37 @@ impl Client {
                 Begin::Alone => break,
             }
         }
-        let mut connection = connect(&request.url, origin, &self.config, self.anchors.as_ref(), offers_h2)?;
+        let mut connection = connect(self.target(request, origin, offers_h2))?;
+        self.has_connected(request, &mut connection, &mut opening, may_share);
+        if connection.is_h2 {
+            let shared = H2Connection::start(connection, &self.config)?;
+            if keeps_alive {
+                self.put_h2(shared.clone());
+            }
+            // The connection is in the pool, so those that waited for it find it.
+            drop(opening);
+            let result = A::over_http2(&shared, request, &self.config);
+            // A streamed body that holds its stream holds the connection too, and closes it once the stream ends.
+            if !keeps_alive && Arc::strong_count(&shared) == 1 {
+                shared.close();
+            }
+            return result.map_err(Failure::into_error);
+        }
+        // HTTP/1.1 takes a connection each, so those that waited open their own.
+        drop(opening);
+        A::over_http1(self, connection, request, &head, keeps_alive).map_err(Failure::into_error)
+    }
+
+    fn target<'a>(&'a self, request: &'a Request, origin: Origin, offers_h2: bool) -> Target<'a> {
+        Target { url: &request.url, origin, config: &self.config, anchors: self.anchors.as_ref(), offers_h2 }
+    }
+
+    /// Notes which protocol a connection that has just been opened for `request` speaks.
+    fn has_connected(&self, request: &Request, connection: &mut Connection, opening: &mut Option<Opening<'_>>, may_share: bool) {
         if self.prior_knowledge && !request.url.is_https {
             connection.is_h2 = true;
         }
-        match &mut opening {
+        match opening {
             Some(opening) => opening.speaks_h2 = Some(connection.is_h2),
             // An origin that chose HTTP/1.1 before and HTTP/2 now has its next requests wait again.
             None if may_share && connection.is_h2 => {
@@ -744,37 +860,167 @@ impl Client {
             }
             None => {}
         }
+    }
+
+    /// `get`, as a future.
+    pub async fn get_async(&self, reactor: &Reactor, url: &str) -> Result<Response, ClientError> {
+        let request = Request::get(url)?;
+        self.send_async(reactor, &request).await
+    }
+
+    /// `send`, as a future that waits on `reactor` and holds no thread meanwhile. It shares the client's configuration
+    /// and its connections with the plain calls, and may share one HTTP/2 connection with them at the same time.
+    ///
+    /// The limits are those of `send`, with looking up the host's name held to `connect_timeout` too.
+    ///
+    /// **Dropped halfway**, it closes its connection over HTTP/1.1, and over HTTP/2 it resets its stream with `CANCEL`
+    /// while the connection and its other streams go on. Whether the server acts on such a request can't be known.
+    pub async fn send_async(&self, reactor: &Reactor, request: &Request) -> Result<Response, ClientError> {
+        match self.dispatch_async(reactor, request, false).await? {
+            Answered::Whole(response) => Ok(response),
+            // Not reached: only a streamed request gives its head alone.
+            Answered::Streaming(_) => Err(ClientError::Io(String::from("the response wasn't read whole"))),
+        }
+    }
+
+    /// `send_streaming`, as a future, which is ready once the response's head has come. `StreamingResponse::read_body_async`
+    /// then reads the body, or `read_body` on a thread that may wait.
+    pub async fn send_streaming_async(&self, reactor: &Reactor, request: &Request) -> Result<StreamingResponse, ClientError> {
+        match self.dispatch_async(reactor, request, true).await? {
+            Answered::Streaming(response) => Ok(response),
+            Answered::Whole(response) => Ok(StreamingResponse::whole(response)),
+        }
+    }
+
+    /// `dispatch`, as a future.
+    async fn dispatch_async(&self, reactor: &Reactor, request: &Request, streaming: bool) -> Result<Answered, ClientError> {
+        let keeps_alive = self.config.max_idle_per_origin > 0;
+        let head = request.head_bytes(&self.config.user_agent, keeps_alive)?;
+        let origin = Origin::of(&request.url);
+        let offers_h2 = self.config.http2 || self.prior_knowledge;
+        let may_share = keeps_alive && if request.url.is_https { offers_h2 } else { self.prior_knowledge };
+        let mut wait_until = None;
+        let mut opening = None;
+        let mut refused = false;
+        loop {
+            if let Some(shared) = self.take_h2(&origin) {
+                match H2Connection::send_async(&shared, reactor, request, &self.config, streaming).await {
+                    Ok(answered) => return Ok(answered.reused()),
+                    Err(Failure::Refused(_)) => refused = true,
+                    Err(Failure::Unanswered(_)) if request.is_idempotent() => refused = true,
+                    Err(Failure::Unanswered(error)) | Err(Failure::Other(error)) => return Err(error),
+                }
+            }
+            if let Some(connection) = self.take_idle(&origin) {
+                match self.exchange_async(reactor, connection, request, &head, keeps_alive, streaming).await {
+                    Ok(answered) => return Ok(answered.reused()),
+                    Err(Failure::Unanswered(_)) if request.is_idempotent() => {}
+                    Err(Failure::Unanswered(error)) | Err(Failure::Refused(error)) | Err(Failure::Other(error)) => return Err(error),
+                }
+            }
+            if !may_share || refused {
+                break;
+            }
+            let until = *wait_until.get_or_insert_with(|| Instant::now() + self.config.connect_timeout);
+            let turn = Turn { client: self, origin: &origin, until, sleep: reactor.sleep_until(until), key: None };
+            match turn.await {
+                Begin::Open => {
+                    // Dropped with this future, it passes the turn on.
+                    opening = Some(Opening { client: self, origin: origin.clone(), speaks_h2: None });
+                    break;
+                }
+                Begin::Waited => continue,
+                Begin::Alone => break,
+            }
+        }
+        let mut connection = connect_async(reactor, self.target(request, origin, offers_h2)).await?;
+        self.has_connected(request, &mut connection, &mut opening, may_share);
         if connection.is_h2 {
             let shared = H2Connection::start(connection, &self.config)?;
             if keeps_alive {
                 self.put_h2(shared.clone());
             }
-            // The connection is in the pool, so the threads that waited for it find it.
             drop(opening);
-            let result = A::over_http2(&shared, request, &self.config);
-            // A streamed body that holds its stream holds the connection too, and closes it once the stream ends.
+            let result = H2Connection::send_async(&shared, reactor, request, &self.config, streaming).await;
             if !keeps_alive && Arc::strong_count(&shared) == 1 {
                 shared.close();
             }
-            return match result {
-                Ok(response) => Ok(response),
-                Err(Failure::Unanswered(error)) | Err(Failure::Refused(error)) | Err(Failure::Other(error)) => Err(error),
-            };
+            return result.map_err(Failure::into_error);
         }
-        // HTTP/1.1 takes a connection each, so the threads that waited open their own.
         drop(opening);
-        A::over_http1(self, connection, request, &head, keeps_alive).map_err(Failure::into_error)
+        self.exchange_async(reactor, connection, request, &head, keeps_alive, streaming).await.map_err(Failure::into_error)
+    }
+
+    /// Sends the request over `connection`, and reads its response whole, or with `streaming` its head. Dropped, it closes
+    /// the connection, since what it hasn't read would be taken for the next response.
+    async fn exchange_async(
+        &self,
+        reactor: &Reactor,
+        mut connection: Connection,
+        request: &Request,
+        head: &[u8],
+        keeps_alive: bool,
+        streaming: bool,
+    ) -> Result<Answered, Failure> {
+        let answers_head = request.method == "HEAD";
+        let mut inbox = Inbox::new();
+        let sent = connection.write_request_async(reactor, head, &request.body, self.config.write_timeout).await;
+        let result = match sent {
+            // An answer that came before the whole request had gone is read all the same, as in `exchange_head`.
+            Ok(()) | Err(ClientError::Io(_)) => {
+                let read = read_message_head_async(reactor, &mut connection, &mut inbox, answers_head, &self.config).await;
+                match (sent, read) {
+                    (Ok(()), read) => read,
+                    (Err(_), Ok(message)) => Ok(MessageHead { stays_open: false, ..message }),
+                    (Err(error), Err(_)) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let mut opened = opened(connection, inbox, result, keeps_alive)?;
+        if streaming {
+            return Ok(Answered::Streaming(self.streaming(opened)));
+        }
+        opened.connection.set_deadline(Instant::now() + self.config.body_timeout);
+        let mut body = BodyReader::new(opened.framing, self.config.max_body_bytes, opened.max_trailers);
+        let read = loop {
+            match body.take(&mut opened.inbox) {
+                Ok(Some(whole)) => break Ok(whole),
+                Ok(None) => {}
+                Err(error) => break Err(error),
+            }
+            let read = opened.connection.read_more_async(reactor, &mut opened.inbox).await;
+            if let Err(error) = body.came(read, &opened.inbox) {
+                break Err(error);
+            }
+        };
+        self.finish(opened, read).map(Answered::Whole)
+    }
+
+    fn streaming(&self, opened: Opened) -> StreamingResponse {
+        let pool = Pool {
+            idle: Arc::downgrade(&self.idle),
+            max_idle_per_origin: self.config.max_idle_per_origin,
+            idle_timeout: self.config.idle_timeout,
+        };
+        StreamingResponse::over_http1(opened, pool, &self.config)
+    }
+
+    /// What a request to `origin` does now, or `None` if it has to wait for another's opening. `had_waited` says that it
+    /// has waited for one.
+    fn look(&self, openings: &mut Openings, origin: &Origin, until: Instant, had_waited: bool) -> Option<Begin> {
+        // An opening's connection is put in the pool before the opening ends, so one that ended since this request
+        // looked in the pool has left a connection there; look again rather than open a second.
+        if !openings.is_opening(origin) && Instant::now() < until && (had_waited || self.has_h2(origin)) {
+            return Some(Begin::Waited);
+        }
+        openings.begin(origin)
     }
 
     /// Takes the turn to open a connection to `origin`, or waits, until `until` at most, for the thread that has it.
     fn begin_opening(&self, origin: &Origin, until: Instant) -> Begin {
         let Ok(mut openings) = self.openings.lock() else { return Begin::Alone };
-        // A thread puts its connection in the pool before it ends its opening, so one that ended since this request
-        // looked in the pool has left a connection there; look again rather than open a second.
-        if !openings.is_opening(origin) && Instant::now() < until && self.has_h2(origin) {
-            return Begin::Waited;
-        }
-        if let Some(begin) = openings.begin(origin) {
+        if let Some(begin) = self.look(&mut openings, origin, until, false) {
             return begin;
         }
         loop {
@@ -864,10 +1110,15 @@ impl Client {
         let mut opened = self.exchange_head(connection, request, head, keeps_alive)?;
         opened.connection.set_deadline(Instant::now() + self.config.body_timeout);
         let read = read_body(&mut opened.connection, &mut opened.inbox, opened.framing, self.config.max_body_bytes, opened.max_trailers);
+        self.finish(opened, read)
+    }
+
+    /// The response of an exchange whose body was read, or wasn't, as `read` says; its connection is kept or closed.
+    fn finish(&self, opened: Opened, read: Result<(Vec<u8>, Vec<Field>), ClientError>) -> Result<Response, Failure> {
         let Opened { mut connection, inbox, head, framing, keeps, .. } = opened;
         match read {
             Ok((body, trailers)) => {
-                if keeps && inbox.len() == 0 && connection.buffered() == 0 {
+                if keeps && inbox.len() == 0 && connection.is_at_rest() {
                     self.put_idle(connection);
                 } else {
                     connection.close();
@@ -883,7 +1134,7 @@ impl Client {
 
     /// Sends the request over `connection` and reads its response's head, leaving the body in the connection.
     pub(crate) fn exchange_head(&self, mut connection: Connection, request: &Request, head: &[u8], keeps_alive: bool) -> Result<Opened, Failure> {
-        let sent = write_request(&mut connection, head, &request.body);
+        let sent = connection.write_request(head, &request.body);
         let answers_head = request.method == "HEAD";
         let mut inbox = Inbox::new();
         let result = match sent {
@@ -896,20 +1147,7 @@ impl Client {
             },
             Err(error) => Err(error),
         };
-        match result {
-            Ok(MessageHead { head, framing, stays_open, max_trailers }) => {
-                Ok(Opened { connection, inbox, head, framing, keeps: keeps_alive && stays_open, max_trailers })
-            }
-            Err(error) => {
-                connection.close();
-                // A timeout is no sign of a closed connection: the server may be acting on the request.
-                if !connection.answered && matches!(error, ClientError::Io(_)) {
-                    Err(Failure::Unanswered(error))
-                } else {
-                    Err(Failure::Other(error))
-                }
-            }
-        }
+        opened(connection, inbox, result, keeps_alive)
     }
 
     /// The idle connection to `origin` that was used last, if one is still open; those that expired or that the
@@ -964,6 +1202,12 @@ impl Client {
         }
     }
 
+    /// How many futures wait for an opening or for a change on an HTTP/2 connection.
+    #[cfg(test)]
+    pub(crate) fn sleepers(&self) -> usize {
+        self.openings.lock().unwrap().waiting.len() + self.h2.lock().unwrap().iter().map(|shared| shared.sleepers()).sum::<usize>()
+    }
+
     /// Closes every idle connection, sending close_notify over TLS, and GOAWAY first over HTTP/2.
     pub fn close_idle(&self) {
         let dropped: Vec<Idle> = match self.idle.lock() {
@@ -986,6 +1230,24 @@ impl Client {
         }
         for shared in idle_h2 {
             shared.close();
+        }
+    }
+}
+
+/// The connection of a request whose response's head was read, or wasn't, as `result` says.
+fn opened(mut connection: Connection, inbox: Inbox, result: Result<MessageHead, ClientError>, keeps_alive: bool) -> Result<Opened, Failure> {
+    match result {
+        Ok(MessageHead { head, framing, stays_open, max_trailers }) => {
+            Ok(Opened { connection, inbox, head, framing, keeps: keeps_alive && stays_open, max_trailers })
+        }
+        Err(error) => {
+            connection.close();
+            // A timeout is no sign of a closed connection: the server may be acting on the request.
+            if !connection.answered && matches!(error, ClientError::Io(_)) {
+                Err(Failure::Unanswered(error))
+            } else {
+                Err(Failure::Other(error))
+            }
         }
     }
 }
@@ -1031,322 +1293,6 @@ impl Default for Client {
     }
 }
 
-/// Why a read gave no bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ReadFailure {
-    /// The part's deadline passed.
-    TimedOut,
-    /// The stream ended where it shouldn't have: over TLS, without close_notify.
-    Cut,
-    Failed(String),
-}
-
-/// Where a response's bytes come from. `read_some` gives 0 when the stream ended as it should: TCP's end, or TLS's
-/// close_notify.
-pub(crate) trait Source {
-    fn read_some(&mut self, buffer: &mut [u8]) -> Result<usize, ReadFailure>;
-    fn set_deadline(&mut self, deadline: Instant);
-}
-
-/// A TCP stream that waits no later than a deadline, and remembers why it stopped: TLS reports both a timeout and an
-/// end without close_notify as an error of kind `UnexpectedEof`, and the client tells them apart by asking this.
-pub(crate) struct Socket {
-    pub(crate) tcp: TcpStream,
-    deadline: Option<Instant>,
-    pub(crate) timed_out: bool,
-    ended: bool,
-    /// The TCP stream is non-blocking, so a read gives `WouldBlock` at once when nothing has come.
-    nonblocking: bool,
-}
-
-impl Read for Socket {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if self.nonblocking {
-            loop {
-                return match self.tcp.read(buffer) {
-                    Ok(0) if !buffer.is_empty() => {
-                        self.ended = true;
-                        Ok(0)
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    other => other,
-                };
-            }
-        }
-        loop {
-            if let Some(deadline) = self.deadline {
-                let now = Instant::now();
-                if now >= deadline {
-                    self.timed_out = true;
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "the deadline passed".to_string()));
-                }
-                // A zero timeout would mean no timeout at all.
-                self.tcp.set_read_timeout(Some((deadline - now).max(Duration::from_millis(1))))?;
-            }
-            match self.tcp.read(buffer) {
-                Ok(0) if !buffer.is_empty() => {
-                    self.ended = true;
-                    return Ok(0);
-                }
-                Ok(count) => return Ok(count),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock || error.kind() == io::ErrorKind::TimedOut => {
-                    if self.deadline.is_none() {
-                        self.timed_out = true;
-                        return Err(error);
-                    }
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-}
-
-impl Write for Socket {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        match self.tcp.write(data) {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock || error.kind() == io::ErrorKind::TimedOut => {
-                self.timed_out = true;
-                Err(error)
-            }
-            other => other,
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.tcp.flush()
-    }
-}
-
-enum Stream {
-    Plain(Socket),
-    Tls(Box<TlsStream<Socket>>),
-}
-
-/// A connection to an origin, over TCP or TLS.
-pub(crate) struct Connection {
-    stream: Stream,
-    pub(crate) origin: Origin,
-    /// Whether any byte of a response has come over it since it was taken for the current request.
-    answered: bool,
-    /// Whether the server chose HTTP/2 by ALPN.
-    pub(crate) is_h2: bool,
-}
-
-impl Connection {
-    pub(crate) fn socket(&self) -> &Socket {
-        match &self.stream {
-            Stream::Plain(socket) => socket,
-            Stream::Tls(tls) => tls.get_ref(),
-        }
-    }
-
-    fn socket_mut(&mut self) -> &mut Socket {
-        match &mut self.stream {
-            Stream::Plain(socket) => socket,
-            Stream::Tls(tls) => tls.get_mut(),
-        }
-    }
-
-    pub(crate) fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
-        match &mut self.stream {
-            Stream::Plain(socket) => socket.write_all(data),
-            Stream::Tls(tls) => tls.write_all(data),
-        }
-    }
-
-    /// Bytes that TLS has decrypted and the client hasn't read; after a whole response, any is more than it held.
-    pub(crate) fn buffered(&self) -> usize {
-        match &self.stream {
-            Stream::Plain(_) => 0,
-            Stream::Tls(tls) => tls.buffered(),
-        }
-    }
-
-    /// Whether an idle connection is still open and the server has sent nothing on it. A server that closed it has
-    /// sent its end, or close_notify and its end over TLS; one that sent anything else, such as a 408 before it
-    /// closes, has nothing that belongs to the next request, so the connection is not used again either way.
-    fn is_quiet(&self) -> bool {
-        let tcp = &self.socket().tcp;
-        if tcp.set_nonblocking(true).is_err() {
-            return false;
-        }
-        let mut byte = [0u8; 1];
-        let quiet = match tcp.peek(&mut byte) {
-            Err(error) => error.kind() == io::ErrorKind::WouldBlock,
-            Ok(_) => false,
-        };
-        tcp.set_nonblocking(false).is_ok() && quiet
-    }
-
-    /// Makes reads give `WouldBlock` at once when nothing has come, or wait again.
-    pub(crate) fn set_nonblocking(&mut self, nonblocking: bool) -> io::Result<()> {
-        let socket = self.socket_mut();
-        socket.tcp.set_nonblocking(nonblocking)?;
-        socket.nonblocking = nonblocking;
-        Ok(())
-    }
-
-    /// Reads what has come, on a non-blocking connection: `Ok(None)` once nothing more has, which over TLS includes
-    /// part of a record, kept until the rest comes.
-    pub(crate) fn read_ready(&mut self, buffer: &mut [u8]) -> Result<Option<usize>, ReadFailure> {
-        let result = match &mut self.stream {
-            Stream::Plain(socket) => socket.read(buffer),
-            Stream::Tls(tls) => tls.read(buffer),
-        };
-        match result {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock && self.socket().nonblocking => Ok(None),
-            other => self.read_result(other).map(Some),
-        }
-    }
-
-    /// Whether part of a TLS record has come and the rest hasn't.
-    pub(crate) fn is_mid_record(&self) -> bool {
-        match &self.stream {
-            Stream::Plain(_) => false,
-            Stream::Tls(tls) => tls.is_mid_record(),
-        }
-    }
-
-    /// What a read's result means: bytes, or why none came.
-    fn read_result(&mut self, result: io::Result<usize>) -> Result<usize, ReadFailure> {
-        match result {
-            Ok(count) => {
-                if count > 0 {
-                    self.answered = true;
-                }
-                Ok(count)
-            }
-            Err(error) => {
-                let socket = self.socket();
-                if socket.timed_out {
-                    Err(ReadFailure::TimedOut)
-                } else if socket.ended {
-                    Err(ReadFailure::Cut)
-                } else {
-                    Err(ReadFailure::Failed(format!("{}", error)))
-                }
-            }
-        }
-    }
-
-    /// Clears what the last exchange left in the socket's state.
-    pub(crate) fn prepare_for_reuse(&mut self) {
-        self.answered = false;
-        let socket = self.socket_mut();
-        socket.deadline = None;
-        socket.timed_out = false;
-        socket.ended = false;
-    }
-
-    /// Sends close_notify over TLS, and ends the TCP stream. A failure here changes nothing for the response.
-    pub(crate) fn close(&mut self) {
-        if let Stream::Tls(tls) = &mut self.stream {
-            let _ = tls.close();
-        }
-        let _ = self.socket().tcp.shutdown(Shutdown::Both);
-    }
-}
-
-impl Source for Connection {
-    fn read_some(&mut self, buffer: &mut [u8]) -> Result<usize, ReadFailure> {
-        let result = match &mut self.stream {
-            Stream::Plain(socket) => socket.read(buffer),
-            Stream::Tls(tls) => tls.read(buffer),
-        };
-        self.read_result(result)
-    }
-
-    fn set_deadline(&mut self, deadline: Instant) {
-        self.socket_mut().deadline = Some(deadline);
-    }
-}
-
-/// Connects to the URL's host, trying each of its addresses in turn, and runs the TLS handshake for `https`, all
-/// within `connect_timeout`. With `offers_h2`, ALPN offers `h2` before `http/1.1`.
-fn connect(url: &Url, origin: Origin, config: &ClientConfig, anchors: Option<&Arc<TrustAnchors>>, offers_h2: bool) -> Result<Connection, ClientError> {
-    if url.is_https && anchors.is_none() {
-        return Err(ClientError::NoTrustAnchors);
-    }
-    let deadline = Instant::now() + config.connect_timeout;
-    let host = url.host_name();
-    let addresses: Vec<SocketAddr> = match (host, url.port).to_socket_addrs() {
-        Ok(addresses) => addresses.collect(),
-        Err(error) => return Err(ClientError::Connect(format!("cannot resolve {}: {}", host, error))),
-    };
-    if addresses.is_empty() {
-        return Err(ClientError::Connect(format!("no address for {}", host)));
-    }
-    let mut failures: Vec<String> = Vec::new();
-    let mut timed_out = false;
-    let mut tcp = None;
-    for address in &addresses {
-        let now = Instant::now();
-        if now >= deadline {
-            timed_out = true;
-            break;
-        }
-        match TcpStream::connect_timeout(address, deadline - now) {
-            Ok(stream) => {
-                tcp = Some(stream);
-                break;
-            }
-            Err(error) if error.kind() == io::ErrorKind::TimedOut || error.kind() == io::ErrorKind::WouldBlock => {
-                timed_out = true;
-                failures.push(format!("{}: timed out", address));
-            }
-            Err(error) => failures.push(format!("{}: {}", address, error)),
-        }
-    }
-    let Some(tcp) = tcp else {
-        if timed_out && Instant::now() >= deadline {
-            return Err(ClientError::TimedOut(Phase::Connect));
-        }
-        return Err(ClientError::Connect(failures.join(", ")));
-    };
-    if let Err(error) = tcp.set_write_timeout(Some(config.write_timeout)) {
-        return Err(ClientError::Connect(format!("cannot set a timeout: {}", error)));
-    }
-    let socket = Socket { tcp, deadline: Some(deadline), timed_out: false, ended: false, nonblocking: false };
-    if !url.is_https {
-        return Ok(Connection { stream: Stream::Plain(socket), origin, answered: false, is_h2: false });
-    }
-    let Some(anchors) = anchors else { return Err(ClientError::NoTrustAnchors) };
-    // ALPN names what this client speaks; a server that chose anything else would be refused by kera-tls, since it
-    // wasn't offered, and one that chose nothing gets HTTP/1.1 (RFC 9113, 3.2).
-    let protocols: &[&[u8]] = if offers_h2 { &[kera_h2::ALPN, b"http/1.1"] } else { &[b"http/1.1"] };
-    let tls_config = TlsConfig::new(host, anchors.clone()).alpn_protocols(protocols);
-    match kera_tls::connect(socket, &tls_config) {
-        Ok(tls) => {
-            let is_h2 = tls.alpn_protocol() == Some(kera_h2::ALPN);
-            Ok(Connection { stream: Stream::Tls(Box::new(tls)), origin, answered: false, is_h2 })
-        }
-        Err(TlsError::Io(_)) if Instant::now() >= deadline => Err(ClientError::TimedOut(Phase::Connect)),
-        Err(error) => Err(ClientError::Tls(error)),
-    }
-}
-
-fn write_request(connection: &mut Connection, head: &[u8], body: &[u8]) -> Result<(), ClientError> {
-    // One write for a small request, so that it goes in as few packets and TLS records as it can.
-    let result = if body.len() <= 16 * 1024 {
-        let mut whole = Vec::with_capacity(head.len() + body.len());
-        whole.extend_from_slice(head);
-        whole.extend_from_slice(body);
-        connection.write_all(&whole)
-    } else {
-        let mut result = connection.write_all(head);
-        if result.is_ok() {
-            result = connection.write_all(body);
-        }
-        result
-    };
-    match result {
-        Ok(()) => Ok(()),
-        Err(_) if connection.socket().timed_out => Err(ClientError::TimedOut(Phase::Write)),
-        Err(error) => Err(ClientError::Io(format!("cannot send the request: {}", error))),
-    }
-}
-
 /// Reads a response: interim 1xx heads are skipped, then the head and the body that its framing gives.
 pub(crate) fn read_response<S: Source>(source: &mut S, answers_head: bool, config: &ClientConfig) -> Result<Response, ClientError> {
     let mut inbox = Inbox::new();
@@ -1376,9 +1322,36 @@ struct MessageHead {
 /// Reads a response's head as `read_message` does, skipping interim ones, and leaves its body in `source` and `inbox`.
 fn read_message_head<S: Source>(source: &mut S, inbox: &mut Inbox, answers_head: bool, config: &ClientConfig) -> Result<MessageHead, ClientError> {
     source.set_deadline(Instant::now() + config.head_timeout);
+    loop {
+        if let Some(message) = take_message_head(inbox, answers_head, config)? {
+            return Ok(message);
+        }
+        head_came(read_more(source, inbox), inbox)?;
+    }
+}
+
+/// `read_message_head`, as a future.
+async fn read_message_head_async(
+    reactor: &Reactor,
+    connection: &mut Connection,
+    inbox: &mut Inbox,
+    answers_head: bool,
+    config: &ClientConfig,
+) -> Result<MessageHead, ClientError> {
+    connection.set_deadline(Instant::now() + config.head_timeout);
+    loop {
+        if let Some(message) = take_message_head(inbox, answers_head, config)? {
+            return Ok(message);
+        }
+        head_came(connection.read_more_async(reactor, inbox).await, inbox)?;
+    }
+}
+
+/// Takes the final head from what has come, and the interim ones before it; `None` if it isn't whole yet.
+fn take_message_head(inbox: &mut Inbox, answers_head: bool, config: &ClientConfig) -> Result<Option<MessageHead>, ClientError> {
     let mut head_length = 0;
     let head = loop {
-        let raw = read_head(source, inbox, config.max_head_bytes)?;
+        let Some(raw) = take_head(inbox, config.max_head_bytes)? else { return Ok(None) };
         head_length = raw.len();
         let head = match parse_response_head(&raw) {
             Ok(head) => head,
@@ -1397,113 +1370,123 @@ fn read_message_head<S: Source>(source: &mut S, inbox: &mut Inbox, answers_head:
     let stays_open = !head.is_http10 && !lists_token(&head.fields, b"connection", b"close") && framing != Framing::UntilClose;
     // The trailers count against the same limit as the head, so that the two together stay within it.
     let max_trailers = config.max_head_bytes.saturating_sub(head_length);
-    Ok(MessageHead { head, framing, stays_open, max_trailers })
+    Ok(Some(MessageHead { head, framing, stays_open, max_trailers }))
 }
 
-pub(crate) fn read_more<S: Source>(source: &mut S, inbox: &mut Inbox) -> Result<usize, ReadFailure> {
-    let mut buffer = [0u8; 16384];
-    let count = source.read_some(&mut buffer)?.min(buffer.len());
-    inbox.extend(&buffer[..count]);
-    Ok(count)
-}
-
-/// The status line and the header fields, through the empty line.
-fn read_head<S: Source>(source: &mut S, inbox: &mut Inbox, limit: usize) -> Result<Vec<u8>, ClientError> {
-    loop {
-        if let Some(head) = inbox.take_head() {
-            if head.len() > limit {
-                return Err(ClientError::TooLarge("head"));
-            }
-            return Ok(head);
-        }
-        if inbox.len() > limit {
+/// The status line and the header fields, through the empty line, once they have come.
+fn take_head(inbox: &mut Inbox, limit: usize) -> Result<Option<Vec<u8>>, ClientError> {
+    if let Some(head) = inbox.take_head() {
+        if head.len() > limit {
             return Err(ClientError::TooLarge("head"));
         }
-        let ended = match read_more(source, inbox) {
-            Ok(0) => "",
-            Ok(_) => continue,
-            Err(ReadFailure::Cut) => " without close_notify",
-            Err(ReadFailure::TimedOut) => return Err(ClientError::TimedOut(Phase::Head)),
-            Err(ReadFailure::Failed(reason)) => return Err(ClientError::Io(reason)),
-        };
-        return Err(ClientError::Io(if inbox.len() == 0 {
-            format!("the server closed the connection{} before it answered", ended)
-        } else {
-            format!("the server closed the connection{} inside the response's head", ended)
-        }));
+        return Ok(Some(head));
     }
+    if inbox.len() > limit {
+        return Err(ClientError::TooLarge("head"));
+    }
+    Ok(None)
+}
+
+/// What a read for a head means: more of it, or why there will be none.
+fn head_came(read: Result<usize, ReadFailure>, inbox: &Inbox) -> Result<(), ClientError> {
+    let ended = match read {
+        Ok(0) => "",
+        Ok(_) => return Ok(()),
+        Err(ReadFailure::Cut) => " without close_notify",
+        Err(ReadFailure::TimedOut) => return Err(ClientError::TimedOut(Phase::Head)),
+        Err(ReadFailure::Failed(reason)) => return Err(ClientError::Io(reason)),
+    };
+    Err(ClientError::Io(if inbox.len() == 0 {
+        format!("the server closed the connection{} before it answered", ended)
+    } else {
+        format!("the server closed the connection{} inside the response's head", ended)
+    }))
 }
 
 /// The body, framed as `framing` says, and the trailers of a chunked one, whose field lines may take at most
 /// `max_trailers` bytes.
 fn read_body<S: Source>(source: &mut S, inbox: &mut Inbox, framing: Framing, limit: usize, max_trailers: usize) -> Result<(Vec<u8>, Vec<Field>), ClientError> {
-    match framing {
-        Framing::Empty => Ok((Vec::new(), Vec::new())),
-        Framing::Length(count) => {
-            if count > limit {
-                return Err(ClientError::TooLarge("body"));
-            }
-            loop {
-                if let Some(body) = inbox.take(count) {
-                    return Ok((body, Vec::new()));
-                }
-                match read_more(source, inbox) {
-                    Ok(0) | Err(ReadFailure::Cut) => {
-                        return Err(ClientError::BodyCut { received: inbox.len(), expected: Some(count) });
-                    }
-                    Ok(_) => {}
-                    Err(ReadFailure::TimedOut) => return Err(ClientError::TimedOut(Phase::Body)),
-                    Err(ReadFailure::Failed(reason)) => return Err(ClientError::Io(reason)),
-                }
-            }
+    let mut body = BodyReader::new(framing, limit, max_trailers);
+    loop {
+        if let Some(whole) = body.take(inbox)? {
+            return Ok(whole);
         }
-        Framing::Chunked => {
-            let mut body = Vec::new();
-            let mut section = Vec::new();
-            loop {
-                match inbox.take_chunk_keeping(&mut body, limit, &mut section, max_trailers) {
+        body.came(read_more(source, inbox), inbox)?;
+    }
+}
+
+/// Takes a whole body from what has come.
+struct BodyReader {
+    framing: Framing,
+    limit: usize,
+    max_trailers: usize,
+    /// For `Chunked`, the chunks so far, and the trailer section.
+    body: Vec<u8>,
+    section: Vec<u8>,
+    /// For `UntilClose`, whether the connection has ended.
+    has_ended: bool,
+}
+
+impl BodyReader {
+    fn new(framing: Framing, limit: usize, max_trailers: usize) -> BodyReader {
+        BodyReader { framing, limit, max_trailers, body: Vec::new(), section: Vec::new(), has_ended: false }
+    }
+
+    /// The body and its trailers once they have come whole, or `None` if more has to be read.
+    fn take(&mut self, inbox: &mut Inbox) -> Result<Option<(Vec<u8>, Vec<Field>)>, ClientError> {
+        match self.framing {
+            Framing::Empty => Ok(Some((Vec::new(), Vec::new()))),
+            Framing::Length(count) => {
+                if count > self.limit {
+                    return Err(ClientError::TooLarge("body"));
+                }
+                Ok(inbox.take(count).map(|body| (body, Vec::new())))
+            }
+            Framing::Chunked => loop {
+                match inbox.take_chunk_keeping(&mut self.body, self.limit, &mut self.section, self.max_trailers) {
                     Chunk::Data => {}
                     Chunk::Last => {
-                        return match parse_trailers(&section) {
-                            Ok(trailers) => Ok((body, trailers)),
+                        return match parse_trailers(&self.section) {
+                            Ok(trailers) => Ok(Some((std::mem::take(&mut self.body), trailers))),
                             Err(_) => Err(ClientError::BadResponse("the trailers are malformed")),
                         };
                     }
                     Chunk::Bad => return Err(ClientError::BadResponse("a chunk of the body is malformed")),
                     Chunk::TooLarge => return Err(ClientError::TooLarge("body")),
                     Chunk::TrailersTooLarge => return Err(ClientError::TooLarge("trailers")),
-                    Chunk::More => match read_more(source, inbox) {
-                        Ok(0) | Err(ReadFailure::Cut) => {
-                            return Err(ClientError::BodyCut { received: body.len(), expected: None });
-                        }
-                        Ok(_) => {}
-                        Err(ReadFailure::TimedOut) => return Err(ClientError::TimedOut(Phase::Body)),
-                        Err(ReadFailure::Failed(reason)) => return Err(ClientError::Io(reason)),
-                    },
+                    Chunk::More => return Ok(None),
                 }
-            }
-        }
-        Framing::UntilClose => {
-            loop {
-                if inbox.len() > limit {
+            },
+            Framing::UntilClose => {
+                if inbox.len() > self.limit {
                     return Err(ClientError::TooLarge("body"));
                 }
-                match read_more(source, inbox) {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    // Over TLS, an end without close_notify could be anyone's, so a body that only the end frames is
-                    // not known to be whole.
-                    Err(ReadFailure::Cut) => return Err(ClientError::BodyCut { received: inbox.len(), expected: None }),
-                    Err(ReadFailure::TimedOut) => return Err(ClientError::TimedOut(Phase::Body)),
-                    Err(ReadFailure::Failed(reason)) => return Err(ClientError::Io(reason)),
+                if !self.has_ended {
+                    return Ok(None);
                 }
+                let count = inbox.len();
+                Ok(Some((inbox.take(count).unwrap_or_default(), Vec::new())))
             }
-            let count = inbox.len();
-            let body = match inbox.take(count) {
-                Some(body) => body,
-                None => Vec::new(),
-            };
-            Ok((body, Vec::new()))
+        }
+    }
+
+    /// What a read for more of the body means: more of it, its end, or why there will be none.
+    fn came(&mut self, read: Result<usize, ReadFailure>, inbox: &Inbox) -> Result<(), ClientError> {
+        match read {
+            Ok(0) if self.framing == Framing::UntilClose => {
+                self.has_ended = true;
+                Ok(())
+            }
+            // Over TLS, an end without close_notify could be anyone's, so a body that only the end frames is not known to
+            // be whole.
+            Ok(0) | Err(ReadFailure::Cut) => Err(match self.framing {
+                Framing::Length(count) => ClientError::BodyCut { received: inbox.len(), expected: Some(count) },
+                Framing::Chunked => ClientError::BodyCut { received: self.body.len(), expected: None },
+                _ => ClientError::BodyCut { received: inbox.len(), expected: None },
+            }),
+            Ok(_) => Ok(()),
+            Err(ReadFailure::TimedOut) => Err(ClientError::TimedOut(Phase::Body)),
+            Err(ReadFailure::Failed(reason)) => Err(ClientError::Io(reason)),
         }
     }
 }

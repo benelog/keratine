@@ -27,6 +27,7 @@
 #![targets("x86_64-linux")]
 
 mod client;
+mod connection;
 mod error;
 mod h2;
 mod response_head;
@@ -43,3 +44,5 @@ pub use url::Url;
 mod tests;
 #[cfg(test)]
 mod server_tests;
+#[cfg(test)]
+mod tests_async;

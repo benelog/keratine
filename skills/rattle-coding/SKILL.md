@@ -315,6 +315,14 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   `std::os::linux::ioctl_fionread(fd, 0x541b, &mut count)` with a `[u8; 4]` proved in `keratine-core` with no answer (#201); it gives 0 for the end of what the peer sends, which a peek can't tell from bytes when some wait before it either.
 - **A test that several workers are held is run on one processor beside others too.**
   `taskset -c 7` around eight harnesses at once and three busy loops ran #201's tests, which hold every worker past a timeout, 40 times each in the minute that the quiet machine took, and showed that their margins of half a second hold.
+- **A blocking socket can be read and written without waiting, call by call.**
+  `std::os::linux::recvfrom(fd, buffer, 0x40, &mut address, &mut size)` and `sendto(fd, bytes, 0x40 | 0x4000, None, 0)`, with `MSG_DONTWAIT` and `MSG_NOSIGNAL`, proved in `keratine-client` (#210), so threads that wait and futures that must not share one socket with no `set_nonblocking`, which changes every copy of the descriptor.
+  `recvfrom` wants two things proved that a loop around it, which repeats an interrupted call, hid.
+  `size` has to be `[128, 0, 0, 0]` at each call, which writes it, so an array outside the loop left ``connection-impl-Tcp-receive-recvfrom-requires-clause-buffer_5_form`` open, and one made anew inside the loop ended that.
+  The flags have to be ones that `may_pass` allows, so a function that took them as a `u32` left ``recvfrom-requires-clause-may_pass`` open, and one that takes a `bool` and chooses between two constants itself ended that.
+- **A test for a lost wake says how long it may take, and wakes nothing itself.**
+  Four of #210's planted bugs passed at first: a time limit polled the future again and it found what it had missed, an alarm that had rung before the test began was taken for the wake, or a server that went on talking woke it.
+  So give the future a waker of its own once all is quiet, have the server say nothing more, and assert that the answer came well before the limit.
 - **No signal can be set to ignored, and no limit can be set.**
   `std::os::linux` has no `rt_sigaction`, its `rt_sigprocmask_block` is private to `Signals::new`, and `Signal` names `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, `SIGTERM` and `SIGWINCH` alone, so `SIGXFSZ` keeps its default action and ends a process that writes a file at `ulimit -f` (#77).
   `prlimit64` reads a limit, but its `may_pass` wants the new limit's pointer to be 0, so a test can't lower one; a shell test sets it with `ulimit` before it starts the program.

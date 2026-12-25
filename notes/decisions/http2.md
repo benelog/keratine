@@ -49,14 +49,18 @@ Limits against the attacks that HTTP/2 implementations have met:
 ### Streams from several threads
 
 A `Client` keeps one HTTP/2 connection per origin, beside its pool of idle HTTP/1.1 connections, and every request to the origin takes a stream of it.
-The connection's protocol state and its socket sit together behind one `Mutex`, so each thread that sends writes its frames under the lock, in the order that HPACK encoded them, which the peer's decoder needs.
+The connection's protocol state and its outbox sit together behind one `Mutex`, so each thread that sends puts its frames there under the lock, in the order that HPACK encoded them, which the peer's decoder needs.
+Nobody waits for the server with the lock held, since futures share the connection too and take the lock where a worker polls them (#210; `decisions/async.md`, "The HTTP client's futures (#210)", has what they do).
 Reading needs no thread of its own.
-A thread that waits for its stream takes the reader's turn if no other thread has it; it waits for bytes on a second handle of the socket (`TcpStream::try_clone`), with `peek` and without the lock, so that other threads can send meanwhile, and then reads what came under the lock and hands it to `Connection::receive`, which files each frame under its stream.
-That read never waits (#45): the socket is non-blocking while it runs, so it takes what has come, at most 16 reads of 16 KiB, and stops at `WouldBlock`.
-Over TLS, part of a record that has come stays in `kera-tls`, which keeps it across the `WouldBlock` and goes on from it at the next read, so the rest of a slow record is waited for with `peek` like any other bytes, and a NewSessionTicket that gives the streams nothing ends the read instead of making it wait under the lock for the record after it.
+A thread that waits for its stream takes the reader's turn if no other thread has it; it waits for bytes with `peek` and without the lock, so that others can send meanwhile, and then reads what came under the lock and hands it to `Connection::receive`, which files each frame under its stream.
+That read never waits (#45): it takes what has come, at most 16 reads of 16 KiB, and stops at `WouldBlock`.
+Over TLS, part of a record that has come stays in `kera-tls`, which goes on from it at the next read, so the rest of a slow record is waited for with `peek` like any other bytes, and a NewSessionTicket that gives the streams nothing ends the read instead of making it wait under the lock for the record after it.
 Part of a record that waits longer than `head_timeout` for the rest fails the connection, as a read that stopped halfway did before.
+Writing is the same: what is sent goes to the socket as far as that has room, without waiting, and a thread that leaves something in the outbox takes the writer's turn, and writes it, waiting up to `write_timeout` for each part, without the lock.
+Until #210 it wrote with the lock held, and every other request on the connection waited for it.
 After each read every waiting thread is woken, looks at its own stream, and takes the reader's turn if it is free; the reader gives it up once its own response is whole.
 A thread that waits without the turn looks again every 50 ms at most, for what changes without a read, such as a stream that another thread released.
+The socket itself always blocks, and what must not wait says so at each call, by `MSG_DONTWAIT`; before #210 it was made non-blocking around each read and blocking again, two system calls more, and a write by another at that moment would have failed.
 The shared value is one concrete type, `Arc<H2Connection>`, so the dialect's lack of `Arc<dyn T>` didn't matter.
 
 A stream that the server refused, by `REFUSED_STREAM` or a GOAWAY below its identifier, is sent again on a new connection whatever its method, since the server didn't act on it (8.7).
@@ -66,9 +70,9 @@ One turn of reading may take a response's last frame and the connection's end to
 Before, the flush after the poll gave that failure in place of the whole response, and a POST that had succeeded was reported as failed.
 A failure while the body is being sent looks at the stream first too, and reads once more what has come, as `exchange_head` does over HTTP/1.1, since a server may answer 413 and close while the client writes.
 Before, that failure counted as unanswered, so an idempotent request on a kept connection went again although it had been answered.
-Over TLS that last read gives nothing, since a failed write fails `kera-tls`'s stream for reading as well; an answer that was read before the write failed is still returned.
+Over TLS too since #210, whose TLS is `kera_tls::ClientConnection`, which knows nothing of the socket; before, a failed write failed `TlsStream` for reading as well.
 Before a request takes an idle HTTP/2 connection, the client reads whatever came while it idled, so a GOAWAY that came then sends the request to a new connection.
-That check takes the connection's lock, which a thread writing a large body holds until its write is done, so the pool's lock is not held meanwhile (#45): under it the client only picks the origin's connections, and drops those of other origins that have failed, gone away or idled too long, which it sees with `try_lock` and no read, skipping any whose lock is held; the origin's own are then checked outside it.
+That check takes the connection's lock and reads, so the pool's lock is not held meanwhile (#45): under it the client only picks the origin's connections, and drops those of other origins that have failed, gone away or idled too long, which it sees with `try_lock` and no read, skipping any whose lock is held; the origin's own are then checked outside it.
 Before, a request to one origin waited on the pool's lock while another origin's connection was being written or read.
 When no connection to the origin can take the request and the new one may speak HTTP/2, which means `https` with `http2` on, only one thread opens it (#45): the others wait, within `connect_timeout`, until it is in the pool, and take streams of it.
 Before, threads that started at once each opened a connection, which spent a handshake each and split the streams; it was what failed `several_requests_share_one_http2_connection` 4 runs of 5, since its server takes only one connection and the other threads timed out waiting for their heads.

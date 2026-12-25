@@ -38,7 +38,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 
 - **A handler is a function** from `&Request` to `Result<Response, HttpError>`, registered in code. What runs is what the code registers.
 - **Failures are values.** `?` turns an error into an error response, and input that doesn't parse is a 400 that says what was wrong.
-- **`async fn` handlers beside the plain ones**, for a handler that waits for a timer or a socket.
+- **`async fn` handlers beside the plain ones**, for a handler that waits for a timer, a socket or another service.
 - **JSON from one list of fields.** `json_fields!` writes both directions, and a field that the list forgets is a compile error.
 - **One executable.** Templates and static files are built into it, so there is no directory to ship.
 
@@ -54,7 +54,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 
 - **One database API over four databases.** A URL picks the driver, and the MySQL, PostgreSQL and libSQL ones are written in Rattle.
 - **Schema migrations** that run once each, also when several instances start together.
-- **An HTTP client** with connection reuse, HTTP/2 and TLS 1.3.
+- **An HTTP client** with connection reuse, HTTP/2 and TLS 1.3, by plain calls and by `async` ones.
 - **OpenTelemetry** traces, metrics and logs, with a request and its SQL in one trace.
 
 ## How it fits together

@@ -1,4 +1,5 @@
-//! A response whose body is read as it comes, by `Client::send_streaming`, as an `io::Read`.
+//! A response whose body is read as it comes, by `Client::send_streaming` and `send_streaming_async`, as an `io::Read` or
+//! by a future.
 //!
 //! Over HTTP/1.1 the body is framed as `read_body` frames it, by `keratine::wire`'s `Inbox` for its chunks, but a piece
 //! at a time into the caller's buffer, and the connection goes back to the pool only once the body has been read to its
@@ -9,10 +10,12 @@
 use std::io::{self, Read};
 use std::time::{Duration, Instant};
 
+use kera_async::Reactor;
 use keratine::head::Field;
 use keratine::wire::{Chunk, Inbox};
 
-use crate::client::{kept_h2_trailers, kept_trailers, read_more, Connection, Opened, Pool, ReadFailure, Response, Source};
+use crate::client::{kept_h2_trailers, kept_trailers, Opened, Pool, Response};
+use crate::connection::{read_more, Connection, ReadFailure, Source};
 use crate::h2::H2Body;
 use crate::response_head::{parse_trailers, Framing};
 use crate::{ClientConfig, ClientError, Phase};
@@ -83,6 +86,31 @@ impl StreamingResponse {
             }
             Body::Http2(body) => {
                 let result = body.read(buffer);
+                let trailers = body.take_trailers();
+                if !trailers.is_empty() {
+                    self.head.trailers = kept_h2_trailers(trailers);
+                }
+                result
+            }
+        }
+    }
+
+    /// `read_body`, as a future that waits on `reactor`, whichever way the response was asked for.
+    ///
+    /// Dropped while it waits, it has read nothing: the response stays as it was, and may be read again, or dropped.
+    pub async fn read_body_async(&mut self, reactor: &Reactor, buffer: &mut [u8]) -> Result<usize, ClientError> {
+        match &mut self.body {
+            Body::Whole { .. } => self.read_body(buffer),
+            Body::Http1(body) => {
+                let result = body.read_async(reactor, buffer).await;
+                let trailers = body.unframer.take_trailers();
+                if !trailers.is_empty() {
+                    self.head.trailers = kept_trailers(trailers);
+                }
+                result
+            }
+            Body::Http2(body) => {
+                let result = body.read_async(reactor, buffer).await;
                 let trailers = body.take_trailers();
                 if !trailers.is_empty() {
                     self.head.trailers = kept_h2_trailers(trailers);
@@ -183,7 +211,19 @@ struct H1Body {
 impl H1Body {
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize, ClientError> {
         let Some(connection) = self.connection.as_mut() else { return self.unframer.after_end() };
-        match self.unframer.read(connection, &mut self.inbox, buffer) {
+        let read = self.unframer.read(connection, &mut self.inbox, buffer);
+        self.settle(read)
+    }
+
+    async fn read_async(&mut self, reactor: &Reactor, buffer: &mut [u8]) -> Result<usize, ClientError> {
+        let Some(connection) = self.connection.as_mut() else { return self.unframer.after_end() };
+        let read = self.unframer.read_async(reactor, connection, &mut self.inbox, buffer).await;
+        self.settle(read)
+    }
+
+    /// Parts with the connection if the body has ended or failed by a read.
+    fn settle(&mut self, read: Result<usize, ClientError>) -> Result<usize, ClientError> {
+        match read {
             Ok(count) => {
                 if self.unframer.is_done() {
                     self.finish();
@@ -202,7 +242,7 @@ impl H1Body {
     /// Gives the connection back to the pool if nothing came after the body, or closes it.
     fn finish(&mut self) {
         let Some(mut connection) = self.connection.take() else { return };
-        if self.keeps && self.inbox.len() == 0 && connection.buffered() == 0 {
+        if self.keeps && self.inbox.len() == 0 && connection.is_at_rest() {
             self.pool.put(connection);
         } else {
             connection.close();
@@ -283,74 +323,88 @@ impl Unframer {
 
     /// Reads the next piece of the body into `buffer`, from `inbox` first and then from `source`; 0 once it has ended.
     pub(crate) fn read<S: Source>(&mut self, source: &mut S, inbox: &mut Inbox, buffer: &mut [u8]) -> Result<usize, ClientError> {
-        if let Some(failure) = &self.failure {
-            return Err(failure.clone());
-        }
-        if self.done || buffer.is_empty() {
-            return Ok(0);
-        }
-        match self.next(source, inbox, buffer) {
-            Ok(count) => {
-                self.received = self.received.saturating_add(count);
-                Ok(count)
+        loop {
+            if let Some(count) = self.take(inbox, buffer)? {
+                return Ok(count);
             }
-            Err(error) => {
-                self.failure = Some(error.clone());
-                Err(error)
+            source.set_deadline(Instant::now() + self.timeout);
+            let read = match self.wanted(buffer.len()) {
+                Some(want) => source.read_some(&mut buffer[..want]),
+                None => read_more(source, inbox),
+            };
+            if let Some(count) = self.came(read)? {
+                return Ok(count);
             }
         }
     }
 
-    fn next<S: Source>(&mut self, source: &mut S, inbox: &mut Inbox, buffer: &mut [u8]) -> Result<usize, ClientError> {
+    /// `read`, as a future. What it changes, it changes between two waits, so nothing is lost if it is dropped in one.
+    async fn read_async(&mut self, reactor: &Reactor, connection: &mut Connection, inbox: &mut Inbox, buffer: &mut [u8]) -> Result<usize, ClientError> {
+        loop {
+            if let Some(count) = self.take(inbox, buffer)? {
+                return Ok(count);
+            }
+            connection.set_deadline(Instant::now() + self.timeout);
+            let read = match self.wanted(buffer.len()) {
+                Some(want) => connection.read_some_async(reactor, &mut buffer[..want]).await,
+                None => connection.read_more_async(reactor, inbox).await,
+            };
+            if let Some(count) = self.came(read)? {
+                return Ok(count);
+            }
+        }
+    }
+
+    /// Remembers a failure, which every later read gives again, and counts what is given.
+    fn keep(&mut self, given: Result<Option<usize>, ClientError>) -> Result<Option<usize>, ClientError> {
+        match &given {
+            Ok(Some(count)) => self.received = self.received.saturating_add(*count),
+            Ok(None) => {}
+            Err(error) => self.failure = Some(error.clone()),
+        }
+        given
+    }
+
+    /// Gives what has come already, or `None` if more has to be read first.
+    fn take(&mut self, inbox: &mut Inbox, buffer: &mut [u8]) -> Result<Option<usize>, ClientError> {
+        if let Some(failure) = &self.failure {
+            return Err(failure.clone());
+        }
+        if self.done || buffer.is_empty() {
+            return Ok(Some(0));
+        }
+        let taken = self.take_framed(inbox, buffer);
+        self.keep(taken)
+    }
+
+    fn take_framed(&mut self, inbox: &mut Inbox, buffer: &mut [u8]) -> Result<Option<usize>, ClientError> {
         match self.framing {
             Framing::Empty => {
                 self.done = true;
-                Ok(0)
+                Ok(Some(0))
             }
-            Framing::Length(count) => {
+            Framing::Length(_) => {
+                if inbox.len() == 0 {
+                    return Ok(None);
+                }
                 // Never past the body, so that what follows it stays where the pool's check sees it.
                 let want = buffer.len().min(self.remaining);
-                let got = if inbox.len() > 0 {
-                    take_from(inbox, &mut buffer[..want])
-                } else {
-                    source.set_deadline(Instant::now() + self.timeout);
-                    match source.read_some(&mut buffer[..want]) {
-                        Ok(0) | Err(ReadFailure::Cut) => return Err(ClientError::BodyCut { received: self.received, expected: Some(count) }),
-                        Ok(got) => got.min(want),
-                        Err(ReadFailure::TimedOut) => return Err(ClientError::TimedOut(Phase::Body)),
-                        Err(ReadFailure::Failed(reason)) => return Err(ClientError::Io(reason)),
-                    }
-                };
-                self.remaining -= got;
-                if self.remaining == 0 {
-                    self.done = true;
-                }
-                Ok(got)
+                let got = take_from(inbox, &mut buffer[..want]);
+                self.count_down(got);
+                Ok(Some(got))
             }
             Framing::UntilClose => {
-                if inbox.len() > 0 {
-                    return Ok(take_from(inbox, buffer));
+                if inbox.len() == 0 {
+                    return Ok(None);
                 }
-                source.set_deadline(Instant::now() + self.timeout);
-                match source.read_some(buffer) {
-                    Ok(0) => {
-                        self.done = true;
-                        Ok(0)
-                    }
-                    Ok(got) => Ok(got.min(buffer.len())),
-                    // Over TLS, an end without close_notify could be anyone's, so a body that only the end frames is
-                    // not known to be whole.
-                    Err(ReadFailure::Cut) => Err(ClientError::BodyCut { received: self.received, expected: None }),
-                    Err(ReadFailure::TimedOut) => Err(ClientError::TimedOut(Phase::Body)),
-                    Err(ReadFailure::Failed(reason)) => Err(ClientError::Io(reason)),
-                }
+                Ok(Some(take_from(inbox, buffer)))
             }
             Framing::Chunked => loop {
                 if self.at < self.chunk.len() {
                     let count = (self.chunk.len() - self.at).min(buffer.len());
                     buffer[..count].copy_from_slice(&self.chunk[self.at..self.at + count]);
                     self.at += count;
-                    return Ok(count);
+                    return Ok(Some(count));
                 }
                 self.chunk.clear();
                 self.at = 0;
@@ -361,7 +415,7 @@ impl Unframer {
                             Ok(trailers) => {
                                 self.trailers = trailers;
                                 self.done = true;
-                                Ok(0)
+                                Ok(Some(0))
                             }
                             Err(_) => Err(ClientError::BadResponse("the trailers are malformed")),
                         };
@@ -369,19 +423,57 @@ impl Unframer {
                     Chunk::Bad => return Err(ClientError::BadResponse("a chunk of the body is malformed")),
                     Chunk::TooLarge => return Err(ClientError::TooLarge("body")),
                     Chunk::TrailersTooLarge => return Err(ClientError::TooLarge("trailers")),
-                    Chunk::More => {
-                        source.set_deadline(Instant::now() + self.timeout);
-                        match read_more(source, inbox) {
-                            Ok(0) | Err(ReadFailure::Cut) => {
-                                return Err(ClientError::BodyCut { received: self.received, expected: None });
-                            }
-                            Ok(_) => {}
-                            Err(ReadFailure::TimedOut) => return Err(ClientError::TimedOut(Phase::Body)),
-                            Err(ReadFailure::Failed(reason)) => return Err(ClientError::Io(reason)),
-                        }
-                    }
+                    Chunk::More => return Ok(None),
                 }
             },
+        }
+    }
+
+    fn count_down(&mut self, got: usize) {
+        self.remaining -= got.min(self.remaining);
+        if self.remaining == 0 {
+            self.done = true;
+        }
+    }
+
+    /// How much of the caller's buffer, of `length` bytes, the next read fills by itself, or `None` if it goes to the
+    /// inbox, as chunks do.
+    fn wanted(&self, length: usize) -> Option<usize> {
+        match self.framing {
+            Framing::Length(_) => Some(length.min(self.remaining)),
+            Framing::Empty | Framing::UntilClose => Some(length),
+            Framing::Chunked => None,
+        }
+    }
+
+    /// What a read that `wanted` described means: what it gave the caller, or `None` if it went to the inbox.
+    fn came(&mut self, read: Result<usize, ReadFailure>) -> Result<Option<usize>, ClientError> {
+        let given = self.came_framed(read);
+        self.keep(given)
+    }
+
+    fn came_framed(&mut self, read: Result<usize, ReadFailure>) -> Result<Option<usize>, ClientError> {
+        let expected = match self.framing {
+            Framing::Length(count) => Some(count),
+            _ => None,
+        };
+        match read {
+            Ok(0) if self.framing == Framing::UntilClose => {
+                self.done = true;
+                Ok(Some(0))
+            }
+            // Over TLS, an end without close_notify could be anyone's, so a body that only the end frames is not known to
+            // be whole.
+            Ok(0) | Err(ReadFailure::Cut) => Err(ClientError::BodyCut { received: self.received, expected }),
+            Ok(_) if self.framing == Framing::Chunked => Ok(None),
+            Ok(got) => {
+                if expected.is_some() {
+                    self.count_down(got);
+                }
+                Ok(Some(got))
+            }
+            Err(ReadFailure::TimedOut) => Err(ClientError::TimedOut(Phase::Body)),
+            Err(ReadFailure::Failed(reason)) => Err(ClientError::Io(reason)),
         }
     }
 }

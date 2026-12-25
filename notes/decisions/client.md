@@ -42,9 +42,9 @@ A body that ends before its length or its last chunk is `ClientError::BodyCut`, 
 A close_notify in the clear is no such end either: `kera-tls` refuses it, and the body fails with `ClientError::Io` (#103), which a test shows for `send` and `send_streaming` against `kera-tls`'s own server on the loopback, beside a close_notify under the keys, after which the same body is whole.
 Over plain TCP the end of the stream is the end of such a body, as RFC 9112 says.
 
-`kera-tls` reports a timeout and an end without close_notify alike, as `UnexpectedEof`, so the client wraps the TCP stream in a `Socket` that remembers which happened, and asks it when a read fails.
+A timeout and an end without close_notify are told apart by a `Socket` around the TCP stream, which remembers which happened and is asked when a read fails.
 The timeouts are those of the server: `connect_timeout` (10 seconds) for connecting, to the host's addresses in turn, and for the TLS handshake, `head_timeout` (30 seconds) for the whole head after the request is sent, and `body_timeout` (60 seconds) for the whole body, each a deadline that every read's timeout is cut to, not a timeout per read.
-`write_timeout` (30 seconds) bounds each write, and name lookup has no timeout of its own, since std's `to_socket_addrs` takes none.
+`write_timeout` (30 seconds) bounds each write, and name lookup has no timeout of its own, since std's `to_socket_addrs` takes none, but for `send_async` and its like, which give up on a lookup at `connect_timeout`.
 A body read as it comes is the exception: its `body_timeout` bounds each wait for more of it ("A body as a reader").
 
 A request's method has to be a token, its header names tokens and its values free of CR, LF and NUL, or it is refused before anything is sent; `Content-Length`, `Transfer-Encoding` and `Connection` are the client's own.
@@ -119,6 +119,20 @@ The tests read a body of 1 MiB, past a `max_body_bytes` of 64 KiB, by its length
 Over HTTP/2, a server that sends a body of 4 MiB as the client's windows allow had sent exactly the stream's window of 256 KiB 500 ms after the caller read one byte, then sent the rest as the caller read it, with its trailers at the end, and served the next request on the same connection; another got `RST_STREAM` with `CANCEL` when the caller dropped the body after 20,000 bytes, and served the next request on the same connection.
 Planting two bugs, giving the window back as data is taken rather than as it is read, and putting a half-read HTTP/1.1 connection back in the pool, failed those two tests at the assertion on the window and on the empty pool.
 On 20 December 2026, `bazel run //keratine-client:live_check -- http://www.google.com/ https://github.com/` read each page as it came to its end, 91,009 bytes over HTTP/1.1 and 533,193 bytes over HTTP/2, past a stream's window, and dropped each after 8 KiB: the next fetch of `www.google.com` opened a new connection and the next of `github.com` took a stream of the same one; the default run passed too, and `http://example.com/`'s 577 bytes came with the head, so its connection was kept.
+
+### Calls that hold no thread (#210)
+
+`send_async`, `get_async` and `send_streaming_async` are the plain calls as futures, over the same `Client`: its configuration, its pool and its HTTP/2 connections.
+They live in `decisions/async.md`, "The HTTP client's futures (#210)"; what changed under the plain calls for them is here.
+
+- **What a response's bytes mean is apart from reading them.**
+  `take_message_head`, `BodyReader` and `Unframer` take what has come and say when more is needed, and a thread and a future each bring it in their own way, so the refusals, the limits and the framing are written once.
+- **TLS is `kera_tls::ClientConnection` for both**, in `connection.rs`, in place of `TlsStream`, so a connection from the pool serves whichever comes next.
+  A read takes up to 16 KiB from the socket and not only the next record, so what follows a response may have been taken with it: a connection goes back to the pool only if TLS holds no data, no part of a record and no close_notify, which the peek at the socket can't see any more.
+- **The socket always blocks**, and what must not wait says so at each call.
+- **Closing never waits.**
+  close_notify and HTTP/2's GOAWAY and `RST_STREAM` go if the socket has room, where they waited up to `write_timeout` before, since a future may be dropped on a worker.
+  A connection closes when it is dropped, whoever held it.
 
 ### Kept-alive connections
 

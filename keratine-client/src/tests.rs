@@ -10,7 +10,7 @@ use crate::*;
 
 /// Takes one connection, reads one request, writes `parts` with a short pause after each, waits `hold`, and closes;
 /// the handle gives back the request that it read.
-fn serve(parts: &[&'static [u8]], hold: Duration) -> (u16, JoinHandle<Vec<u8>>) {
+pub(crate) fn serve(parts: &[&'static [u8]], hold: Duration) -> (u16, JoinHandle<Vec<u8>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let parts = parts.to_vec();
@@ -38,7 +38,7 @@ fn find(bytes: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// A request's head, and as much body as its `Content-Length` says.
-fn read_request(stream: &mut TcpStream) -> Vec<u8> {
+pub(crate) fn read_request(stream: &mut TcpStream) -> Vec<u8> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut request = Vec::new();
     let mut buffer = [0u8; 4096];
@@ -62,7 +62,7 @@ fn read_request(stream: &mut TcpStream) -> Vec<u8> {
     }
 }
 
-fn url(port: u16, path: &str) -> String {
+pub(crate) fn url(port: u16, path: &str) -> String {
     format!("http://127.0.0.1:{}{}", port, path)
 }
 
@@ -510,23 +510,23 @@ fn urls() {
 /// What a test server does on one connection: for each step, it reads a request and writes the answer after
 /// `pause`, or with `None` closes without answering; after the last step it reads until the client closes, or
 /// `close` says to close.
-struct Plan {
+pub(crate) struct Plan {
     answers: Vec<Option<&'static [u8]>>,
     close: bool,
     pause: Duration,
 }
 
-fn keep(answers: &[&'static [u8]]) -> Plan {
+pub(crate) fn keep(answers: &[&'static [u8]]) -> Plan {
     Plan { answers: answers.iter().map(|answer| Some(*answer)).collect(), close: false, pause: Duration::ZERO }
 }
 
-fn closing(answers: &[Option<&'static [u8]>]) -> Plan {
+pub(crate) fn closing(answers: &[Option<&'static [u8]>]) -> Plan {
     Plan { answers: answers.to_vec(), close: true, pause: Duration::ZERO }
 }
 
 /// Takes one connection for each plan, in turn, and serves it on a thread of its own; the handle gives back the
 /// requests that each connection read.
-fn serve_plans(plans: Vec<Plan>) -> (u16, JoinHandle<Vec<Vec<Vec<u8>>>>) {
+pub(crate) fn serve_plans(plans: Vec<Plan>) -> (u16, JoinHandle<Vec<Vec<Vec<u8>>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = thread::spawn(move || {
@@ -704,22 +704,22 @@ fn which_methods_are_idempotent() {
 // ---- HTTP/2, against a server on the loopback that the client speaks to with prior knowledge
 
 /// One HTTP/2 connection of a test server, which reads requests and writes responses frame by frame.
-struct H2Peer {
-    stream: TcpStream,
-    buffer: Vec<u8>,
-    decoder: kera_hpack::Decoder,
+pub(crate) struct H2Peer {
+    pub(crate) stream: TcpStream,
+    pub(crate) buffer: Vec<u8>,
+    pub(crate) decoder: kera_hpack::Decoder,
     encoder: kera_hpack::Encoder,
 }
 
 /// A request as the test server saw it: its stream, its fields and its body.
-struct H2Request {
-    id: u32,
+pub(crate) struct H2Request {
+    pub(crate) id: u32,
     fields: Vec<kera_h2::Field>,
     body: Vec<u8>,
 }
 
 impl H2Request {
-    fn field(&self, name: &str) -> String {
+    pub(crate) fn field(&self, name: &str) -> String {
         match self.fields.iter().find(|field| field.name == name.as_bytes()) {
             Some(field) => String::from_utf8_lossy(&field.value).to_string(),
             None => String::new(),
@@ -729,7 +729,7 @@ impl H2Request {
 
 impl H2Peer {
     /// Takes a connection, reads the client's preface, and sends this server's SETTINGS.
-    fn accept(listener: &TcpListener) -> H2Peer {
+    pub(crate) fn accept(listener: &TcpListener) -> H2Peer {
         let (stream, _) = listener.accept().unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut peer = H2Peer { stream, buffer: Vec::new(), decoder: kera_hpack::Decoder::new(), encoder: kera_hpack::Encoder::new() };
@@ -755,13 +755,13 @@ impl H2Peer {
         }
     }
 
-    fn write(&mut self, bytes: &[u8]) {
+    pub(crate) fn write(&mut self, bytes: &[u8]) {
         let _ = self.stream.write_all(bytes);
         let _ = self.stream.flush();
     }
 
     /// The next frame, or `None` once the client has closed.
-    fn frame(&mut self) -> Option<(kera_h2::frame::FrameHeader, Vec<u8>)> {
+    pub(crate) fn frame(&mut self) -> Option<(kera_h2::frame::FrameHeader, Vec<u8>)> {
         loop {
             if let Ok(Some(frame)) = kera_h2::frame::split_frame(&self.buffer, 1 << 24) {
                 let found = (frame.header, frame.payload.to_vec());
@@ -776,7 +776,7 @@ impl H2Peer {
 
     /// Reads frames until `count` requests have ended, acknowledging the client's SETTINGS and giving back the window
     /// of each body as it comes.
-    fn requests(&mut self, count: usize) -> Vec<H2Request> {
+    pub(crate) fn requests(&mut self, count: usize) -> Vec<H2Request> {
         let mut open: Vec<H2Request> = Vec::new();
         let mut done = Vec::new();
         while done.len() < count {
@@ -815,7 +815,7 @@ impl H2Peer {
         done
     }
 
-    fn head(&mut self, id: u32, fields: &[(&str, &str)], end_stream: bool) {
+    pub(crate) fn head(&mut self, id: u32, fields: &[(&str, &str)], end_stream: bool) {
         let out = self.head_frame(id, fields, end_stream);
         self.write(&out);
     }
@@ -830,30 +830,30 @@ impl H2Peer {
         out
     }
 
-    fn data(&mut self, id: u32, bytes: &[u8], end_stream: bool) {
+    pub(crate) fn data(&mut self, id: u32, bytes: &[u8], end_stream: bool) {
         let mut out = Vec::new();
         kera_h2::write::data(&mut out, id, bytes, end_stream);
         self.write(&out);
     }
 
-    fn reset(&mut self, id: u32, code: kera_h2::ErrorCode) {
+    pub(crate) fn reset(&mut self, id: u32, code: kera_h2::ErrorCode) {
         let mut out = Vec::new();
         kera_h2::write::rst_stream(&mut out, id, code.0);
         self.write(&out);
     }
 
     /// Reads until the client closes, so that its GOAWAY and its end are seen, not a reset.
-    fn drain(&mut self) {
+    pub(crate) fn drain(&mut self) {
         while self.frame().is_some() {}
     }
 }
 
 /// What a request's response says back: its method, its path and how long its body was.
-fn echo(request: &H2Request) -> String {
+pub(crate) fn echo(request: &H2Request) -> String {
     format!("{} {} {}", request.field(":method"), request.field(":path"), request.body.len())
 }
 
-fn h2_client() -> Client {
+pub(crate) fn h2_client() -> Client {
     let config = ClientConfig { head_timeout: Duration::from_secs(3), body_timeout: Duration::from_secs(3), ..ClientConfig::default() };
     Client::new().with_config(config).with_prior_knowledge()
 }
@@ -861,7 +861,7 @@ fn h2_client() -> Client {
 /// A server that takes one connection, waits until `count` requests have come on it, and only then answers them, the
 /// heads first and then each body in two halves, the streams' frames interleaved. Gives back the requests, and how
 /// many more connections came.
-fn serve_h2_at_once(count: usize) -> (u16, JoinHandle<(Vec<H2Request>, usize)>) {
+pub(crate) fn serve_h2_at_once(count: usize) -> (u16, JoinHandle<(Vec<H2Request>, usize)>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = thread::spawn(move || {
@@ -1180,7 +1180,7 @@ fn http2_fields_follow_the_request() {
 // ---- Bodies read as they come (#44)
 
 /// `length` bytes that a misplaced or lost piece would show in.
-fn pattern(length: usize) -> Vec<u8> {
+pub(crate) fn pattern(length: usize) -> Vec<u8> {
     (0..length).map(|i| (i % 251) as u8).collect()
 }
 
@@ -1727,7 +1727,7 @@ fn read_unanswered(peer: &mut H2Peer, count: usize) -> u32 {
 
 /// What a server does with a body that it refuses halfway.
 #[derive(Clone, Copy, PartialEq)]
-enum Refusal {
+pub(crate) enum Refusal {
     /// Ends the connection after a 413, with the client's windows spent.
     Closes,
     /// Opens the windows, so that the client would send on, and ends the connection after a 413, in one write.
@@ -1737,8 +1737,8 @@ enum Refusal {
 }
 
 /// A PUT on a kept connection, whose body the server refuses with a 413 and the connection's end, gets the 413, and
-/// doesn't go again on a new connection, though it is idempotent.
-fn an_early_refusal_is_returned(refusal: Refusal) {
+/// doesn't go again on a new connection, though it is idempotent; `send` sends it, by a thread or a future.
+pub(crate) fn an_early_refusal_is_returned(refusal: Refusal, send: fn(&Client, &Request) -> Result<Response, ClientError>) {
     for _ in 0..5 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1770,7 +1770,7 @@ fn an_early_refusal_is_returned(refusal: Refusal) {
         });
         let client = h2_client();
         client.get(&url(port, "/")).unwrap();
-        let response = client.send(&Request::put(&url(port, "/large")).unwrap().body(vec![b'z'; 32 << 20]));
+        let response = send(&client, &Request::put(&url(port, "/large")).unwrap().body(vec![b'z'; 32 << 20]));
         drop(client);
         assert!(!server.join().unwrap(), "the request went again");
         let response = response.unwrap();
@@ -1780,23 +1780,23 @@ fn an_early_refusal_is_returned(refusal: Refusal) {
 
 #[test]
 fn an_early_refusal_before_the_connections_end_is_returned() {
-    an_early_refusal_is_returned(Refusal::Closes);
+    an_early_refusal_is_returned(Refusal::Closes, Client::send);
 }
 
 #[test]
 fn an_early_refusal_that_opens_the_windows_is_returned() {
-    an_early_refusal_is_returned(Refusal::OpensAndCloses);
+    an_early_refusal_is_returned(Refusal::OpensAndCloses, Client::send);
 }
 
 #[test]
 fn an_early_refusal_that_fails_the_write_is_returned() {
-    an_early_refusal_is_returned(Refusal::ClosesUnread);
+    an_early_refusal_is_returned(Refusal::ClosesUnread, Client::send);
 }
 
 /// A server that takes one connection and answers each request with `200` as soon as its head has come, and then with
 /// its body as it comes, pausing for `pause` at each DATA frame. It gives the client's window back only for what it has
 /// echoed, so a client that takes nothing of the response while it sends is held once both windows are spent.
-fn serve_echo(pause: Duration) -> (u16, JoinHandle<()>) {
+pub(crate) fn serve_echo(pause: Duration) -> (u16, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = thread::spawn(move || {
@@ -1925,7 +1925,7 @@ fn a_body_that_takes_longer_than_body_timeout_to_send_isnt_cut_by_an_early_head(
 }
 
 /// A server that sends `200` and then a byte of its body every 50 ms, and never opens the client's windows.
-fn serve_without_windows() -> (u16, JoinHandle<()>) {
+pub(crate) fn serve_without_windows() -> (u16, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = thread::spawn(move || {
@@ -1959,7 +1959,7 @@ fn a_body_whose_windows_stay_shut_times_out_though_the_response_drips() {
 
 /// The CA, the certificate for localhost and its key of `kera-tls/src/tests_server.rs`, which says how OpenSSL made
 /// them; they are valid from 20 December 2026 for ten years.
-const CA_PEM: &str = "\
+pub(crate) const CA_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
 MIIBmzCCAUGgAwIBAgIUUZDoZEith25Q+mLuHlzT/yv2+qQwCgYIKoZIzj0EAwIw
 GzEZMBcGA1UEAwwQS2VyYXRpbmUgVGVzdCBDQTAeFw0yNjEyMjAwNTIwNDZaFw0z
@@ -1973,7 +1973,7 @@ zj0EAwIDSAAwRQIgTQEAtUE6bJAqa7NFVNnwH2fHk7q2VOTuKVosgwjFReYCIQDL
 -----END CERTIFICATE-----
 ";
 
-const LEAF_PEM: &str = "\
+pub(crate) const LEAF_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
 MIIBxDCCAWqgAwIBAgIUMXM9C0JnvuUxV9hXHciu7ecljUgwCgYIKoZIzj0EAwIw
 GzEZMBcGA1UEAwwQS2VyYXRpbmUgVGVzdCBDQTAeFw0yNjEyMjAwNTIwNDZaFw0z
@@ -1988,7 +1988,7 @@ TyoDRLJOA9HvXsMxtxdmUkMfkrsLTgBw
 -----END CERTIFICATE-----
 ";
 
-const LEAF_KEY_PEM: &str = "\
+pub(crate) const LEAF_KEY_PEM: &str = "\
 -----BEGIN EC PRIVATE KEY-----
 MHcCAQEEINYnv9F/H/YkZIsQ4FMwdctx3NnTB0Rt3djDy1BpvaFJoAoGCCqGSM49
 AwEHoUQDQgAEfy2cU8in8PWEGH8A6ULLSiOX6P9erqy4RHs/A+yXsu0bfAR09ro8

@@ -201,6 +201,7 @@ In this order, since each needs the one before:
 3. **`keratine-client`.**
    `kera-h2` has no I/O at all, and `keratine::wire` and the response's head are parsed by proved functions without any.
    The loops that read an HTTP/1.1 message are written over a blocking `Source`, and an HTTP/2 connection is shared by a `Mutex` and a `Condvar`, whose waiting threads would be wakers.
+   Done in #210: "The HTTP client's futures (#210)" below.
 4. **`keratine-db`'s pool and traits.**
    `Pool::acquire` waits on a `Condvar`, and needs a queue of wakers that keeps #66's handoff; `Connection` and `Connect` block, and need async twins, as do `query_each` and `transaction`, which take closures.
    A transaction whose future is dropped halfway has to roll back, or close its connection, with no thread to wait on.
@@ -511,3 +512,67 @@ Two of the bugs passed the tests as they were first written, and the tests were 
 Every test of the crate ran 30 times without a failure.
 
 **Not measured:** what an `AsyncDatabase` gains or costs beside a `Database`, which is for #213 with real drivers.
+
+## The HTTP client's futures (#210)
+
+`Client::send_async`, `get_async` and `send_streaming_async`, and `StreamingResponse::read_body_async`, are the plain calls as futures, over HTTP/1.1, HTTP/2 and TLS.
+They are methods of the same `Client`, and share its configuration, its idle connections and its HTTP/2 connections with the plain calls, also at the same time.
+
+**The reactor comes with each call**, `client.send_async(&reactor, &request)`, as it does with `kera_async::TcpStream::connect`.
+
+- *A client that is given one when it is built*, as it is its trust anchors, was rejected: a call without it would be an error at run time, a new one in `ClientError`, where this doesn't compile.
+- *Two types of streamed response*, one for each way to read, were rejected: a thread may read what a future asked for, and the other way round.
+
+**How it is built.**
+What a response's bytes mean, what an HTTP/2 exchange does between two waits and which failures go again are written once; a thread and a future differ in how they wait (`connection.rs`, `client.rs`, `h2.rs`).
+Finding a connection is the one sequence that is there twice, as `dispatch` and `dispatch_async`.
+
+- *One `async` code for both*, whose plain half polls a future that never waits, was left without a trial: every plain call would go through a future.
+- *The plain calls as `block_on` of the futures* was rejected, since a program with plain calls alone would need a reactor's thread.
+
+**One socket for both kinds.**
+A connection's socket always blocks, and a future's reads and writes ask Linux not to, one by one (`MSG_DONTWAIT`), so nobody changes a mode that another counts on.
+`epoll` doesn't care, so a future waits on a second descriptor of the same socket, which `kera-async` watches from the first future on, and which stays with the connection in the pool.
+So a pooled connection that a future has used holds two descriptors, and the reactor's thread lives until the client goes.
+
+**Who reads an HTTP/2 connection.**
+Threads pass a reader's turn among them ("Streams from several threads" in `http2.md`).
+Futures have none: each that waits is woken by the socket for itself, the first that is polled reads what came, for all, and wakes those whose streams it concerns.
+
+- **So a future that is dropped has nothing to pass on**, and one that is kept and not polled, as in a `poll_fn` that has gone on to something else, holds nobody up either.
+  A turn among futures was rejected for that second case: its holder would be woken and not read, and every other stream would run into its time limit.
+- **While a thread has the turn, no future waits for the socket**, or the bytes that the thread is about to read would wake them over and over.
+  The thread wakes those whose streams it read for, and all of them once it gives the turn up.
+- **A future leaves its waker before it lets the lock go**, so what another reads for it after that wakes it.
+  Wakers are woken and dropped with no lock held, since that may run their owner's code, which may drop another request.
+- **What it costs**: bytes that come wake every future that waits on the connection, at most 100 by the client's own limit on streams, and those whose streams they don't concern find nothing.
+  It wasn't measured.
+- *A read on the reactor's thread*, which would need no future at all, was rejected: it decrypts up to 256 KiB while every other socket's wait is held up.
+
+**What is sent goes into an outbox first**, and from there to the socket, so a future that finds no room, or is dropped, leaves the bytes in their order.
+Whoever waits then waits for room too, and sends what is there, whosever it is.
+A thread writes it without the lock, which it held before, and which would have held a worker in a future's poll.
+If the server takes nothing for `write_timeout`, the connection fails for all, as it did.
+
+**What a dropped future does to its connection.**
+
+| Dropped | HTTP/1.1 | HTTP/2 |
+|---|---|---|
+| While it waits for another to open the connection | Nothing | Nothing |
+| While it looks a name up, connects or shakes hands | The socket is closed, and one of those who waited for it opens its own | The same |
+| From then until the response is whole | The connection is closed, with close_notify over TLS | The stream is reset with `CANCEL`; the connection and its other streams go on |
+| `read_body_async` alone, with its `StreamingResponse` kept | Nothing: it has read nothing, and the next read goes on | The same |
+| A `StreamingResponse` before its end | As a request | As a request |
+
+None of it waits, since a server drops a handler's future on a worker: a reset that the socket has no room for goes with what the connection sends next, and a close_notify not at all.
+Whether the server acted on the request can't be known, so whoever keeps state by it, as the libSQL driver its baton (#211), has to give that up.
+
+**The limits** are the plain calls', part by part, and the errors are the same.
+The one difference is that `connect_timeout` bounds looking up the name too, since a future can give up on that.
+What is sent again is what `send` sends again: an idempotent request that a kept connection left unanswered, and one that the server refused.
+The client follows no redirect, for futures either.
+
+**What the proof says**, as for the parts above: all of it is memory safe, with no contract, no `unproved` and no `axioms`.
+It doesn't say that a future is woken, or that a connection isn't left half read, so the tests drop a request at its first wait, the next at its second, and so on until one gets through: over HTTP/1.1, over it and TLS, with a body of 24 MiB that the server is slow to take, and over HTTP/2 beside another request on the same connection, by a future and by a thread.
+Twenty-one bugs were planted, one at a time with the crate unproved, such as a reader that wakes nobody whose stream it read, a dropped stream that isn't reset, a future that leaves the socket non-blocking and a POST that goes again.
+Each made at least one test fail; five passed at first, and the tests were sharpened for them.

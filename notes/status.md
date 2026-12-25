@@ -105,5 +105,6 @@ The crypto crates' constant time, and that their secrets are wiped, are not prov
   - It fetches `http://example.com/` and `https://www.google.com/`, and pages framed by `Content-Length` over both, each twice, the second time over the connection that the first one kept.
   - `https://www.google.com/`, `https://github.com/` and `https://example.com/` choose HTTP/2, and four fetches at once from four threads share the origin's one connection.
   - Four more at once on a new client, which has no connection yet, open one between them: one thread opens it and the others wait for it.
+  - Futures on one thread do all of it again, over the connections that the plain calls left, and four at once share one HTTP/2 connection.
   - Each page is then read as it comes, to its end and once dropped after its first piece.
     A body dropped before its end leaves the next fetch a new connection over HTTP/1.1 and the same one over HTTP/2.
