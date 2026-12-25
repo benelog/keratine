@@ -424,6 +424,7 @@ For another agent, copy `plugins/keratine-web/skills/keratine-web/` and `plugins
 - **Constant time in the crypto crates isn't proved.** It is checked by reading their machine code.
 - **The drivers, TLS and the HTTP client are checked against real servers**, such as MySQL 8.4, MariaDB 11, PostgreSQL 17 and `sqld`.
 
+<a name="what-the-provers-verdicts-say"></a>
 [notes/status.md](notes/status.md) lists each proof, what it claims and assumes, and each run against a real server.
 
 ## Working on Keratine
