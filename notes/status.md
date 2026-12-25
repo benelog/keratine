@@ -16,6 +16,13 @@ No module is left out of a proof with `unproved`.
 | `keratine-mysql`'s, `keratine-postgres`'s, `keratine-libsql`'s, `keratine-migrate`'s, `kera-tls`'s and `keratine-client`'s `live_check`, and `kera-tls`'s `live_server` | Executables with an unconditional verdict |
 | `example-todo`, and `keratine-sqlite`'s and `keratine-migrate`'s tests | An executable with a verdict that assumes `keratine_sqlite`'s C functions as axioms |
 
+How far a proof reaches depends on whether the program links C, as Rattle's `docs/THREAT_MODEL.md` says ("What a verified build guarantees" and "With foreign code"):
+
+- One that links none, such as `example-stream`, is proved memory safe down to the bytes of its x86-64 executable, as Rattle's models of x86 and Linux run them, with no axioms.
+  `bazel build //example-stream:stream` writes no list of axioms, and `bazel-bin/example-stream/stream` is a copy of `stream.verdict`, the verified executable.
+- One that links SQLite is proved down to MIR, the compiler's intermediate form, and no theorem covers its executable.
+- What reaches the executable is memory safety, since no `main` here has a contract; the functional contracts below are proved of the functions that have them.
+
 `example-todo` links SQLite, so its verdict is conditional:
 
 - Rattle proves the program's MIR keeps `main`'s contract if each of the 28 functions in `keratine-sqlite/src/ffi.rs` is safe at any arguments, returns a valid value and doesn't exit.

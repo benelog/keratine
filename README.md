@@ -419,7 +419,8 @@ For another agent, copy `plugins/keratine-web/skills/keratine-web/` and `plugins
 
 - **There are no releases.** A project takes a commit of `main`.
 - **Every crate is proved memory safe**, its tests included, with the compiler bootstrapped from Rattle's `main` on 19 December 2026.
-- **A program that links SQLite has a conditional verdict:** it assumes that the C functions that the driver calls are safe.
+- **The proof reaches the executable where no C is linked.** Rattle proves such a program, `example-stream` for one, memory safe down to its x86-64 bytes, with no axioms.
+- **A program that links SQLite is proved down to MIR**, the compiler's intermediate form, and its verdict assumes that the C functions that the driver calls are safe.
 - **Constant time in the crypto crates isn't proved.** It is checked by reading their machine code.
 - **The drivers, TLS and the HTTP client are checked against real servers**, such as MySQL 8.4, MariaDB 11, PostgreSQL 17 and `sqld`.
 
