@@ -324,3 +324,81 @@ Without `SO_KEEPALIVE`, with the first probe 30 times later, and with a deadline
 `a_quiet_connection_is_probed_within_the_time_for_what_is_unacknowledged` has the times.
 A client that vanished takes a network to take away, so `tools/vanish/run.sh STREAM_BINARY /quiet` is the check of that.
 The build proves the calls' `requires` with no answer written.
+
+## A request that no worker reads in time (#201)
+
+A request waits in its socket until a worker reads it, which costs the server nothing (#63, above).
+But the poller closed a connection at `head_timeout` without looking into its socket, so when every worker was held for longer than that, a client that had sent its whole request was closed with no answer and no line in the log: 468 of 1,000 connections in a run of 15 seconds ("What does it gain?" in `async.md`).
+The same held for a kept-alive connection's next request, for a body, which got a 408, and over HTTP/2, where an open connection got GOAWAY for being idle with a request in its socket.
+
+**Chosen: more time, and a 503 once that has run out too.**
+When a client's time is up, the poller asks the socket whether it holds bytes that nobody has read (`FIONREAD`, `poll::has_unread`).
+If it does, the time that ran out was the server's, and the connection stays where it is for up to `body_timeout` more, 60 seconds by default.
+A worker that is free within that reads and serves it as if nothing had happened; otherwise the poller answers 503 with `Retry-After: 1`.
+If the socket is empty, nothing has changed: a slow client gets its 408 and a silent one is closed, on time, though every worker is held.
+
+- **More time first, since a wait that ends is better than a failure.**
+  It is what #63 decided for HTTP/1.1, where a 503 "would turn a wait into a failure", and for the HTTP/2 requests in the queue.
+  In the run above none of the 1,000 connections failed any more ("Requests that wait for a worker past `head_timeout` (#201)" in `load.md`).
+- **A bound, since a server whose handlers never return would keep every client.**
+  Its connections would fill `max_connections`, each with a client that has long left: with bytes still unread in front of it, the end of what a client sends can't be seen.
+  70 seconds from the accept, by default, is past the 30 or 60 that most clients and proxies wait, so the 503 seldom comes before the client would have given up.
+- **`body_timeout` as that bound, and no new setting.**
+  It is already how long the bytes of one request may hold a connection, in a body and after a refusal, and a program that wants short waits has it short.
+  A field of its own was rejected until someone needs the two apart, and `head_timeout` again was too short for a server that is held for 20 seconds.
+- **Once for each part of a request.**
+  The head, the body, or each wait for more of an upload can be late once; the next part starts anew.
+  Once a worker has read what waited, a client that has more to send gets `head_timeout` or `body_timeout` for it again, within the same bound, since it may have had no window to send it in.
+  So a client that sends a byte just as its time runs out gains `body_timeout` at most, and once.
+- **The poller asks only when a time has run out,** one system call then and none on any other path.
+  It asks under the table's lock, with the connection left in its slot, because parking it again would put it at the end of the `epoll` set's queue, behind every connection that came later.
+- **The 503 is written by the poller, which doesn't wait and runs no handler.**
+  It reads a turn's worth, 64 KiB at most, to learn what was asked: a HEAD gets no body, HTTP/2 gets its answer on its stream, the observers' `refused` hears of the method and the target, and a request that is malformed gets the 400 that it would have had.
+  The write goes whole or not at all, as a 408's does, and the connection then lingers.
+
+What each wait gets now, where every worker is held:
+
+| What waits unread when its time is up | Until a worker is free | After `body_timeout` more |
+|---|---|---|
+| A new connection's request | waits | 503 |
+| A kept-alive connection's next request, at `idle_timeout` and `head_timeout` | waits | 503 |
+| The rest of a head | waits; then the client has `head_timeout` for what is still missing | 503 if the head is whole with it, 408 if not |
+| The rest of a body, at `body_timeout` | waits; then `body_timeout` for what is still missing | 503 |
+| The next piece of a body for `App::upload` | waits | 503 by the program's error page, once a worker is free, since the handler has begun |
+| A new HTTP/2 connection's preface and requests | wait | 503 on each stream, and the connection goes on |
+| A new request on an open HTTP/2 connection, at the same time as over HTTP/1.1 | waits | 503 on its stream |
+| The rest of an HTTP/2 body or field block, or a window for a response | waits; then `head_timeout` for what is still missing | what was read counts, and what is still missing ends as before: a 408, `ENHANCE_YOUR_CALM`, `CANCEL` |
+| A TLS handshake | waits | closed without a word |
+| What a refused client still sends, for a second after the last | the poller reads and drops it | closed |
+
+**A TLS handshake is still closed without a word at the end,** 70 seconds in by default.
+No status can be sent before the handshake ends, and ending it takes milliseconds of processor time for each client, in which the poller would keep every other connection waiting.
+An alert would tell the client no more than the close does, and `SecureConnection` has no way to ask for one.
+
+**A client that lingers after a refusal** lost it to a reset when the workers were held, since the poller closed the connection over the bytes that it was still sending.
+The poller now drops them itself, 64 KiB a second at most, which is enough for a client that reads the refusal and stops, and not for one that writes a large body to its end first; that one still gets its refusal only if it reads as it writes.
+
+**In the log,** one `WARN` a second at most, for all of them together: `keratine: no worker read what clients had sent before their time ran out: 468 wait up to 60000 ms longer, and 0 that had waited so long were answered 503 or closed; more `workers` than 32 would handle more at once`.
+
+**Rejected.**
+
+- *A 503 at `head_timeout`.*
+  A server that is held for 11 seconds would refuse everyone who came in the first of them, where all can be answered.
+- *Reading the requests on the poller, into a queue as HTTP/2 has.*
+  They would take memory where they cost nothing in their sockets, need a limit as `max_queued_requests` is, and make the poller parse everything on a busy server.
+- *`recv` with `MSG_PEEK`.*
+  It says no more here, and std's `TcpStream::peek` can fail under gVisor (#49).
+- *Closing it, but with a line in the log.*
+  The client can't tell that from a server that broke, nor whether its request was run.
+
+**What it doesn't do.**
+A client that has given up while it waited is still served when a worker comes to it, as one in HTTP/2's queue is, since the server can't see that it left.
+Nor does it make the wait fair: in the run above, connections waited more than 10 seconds on a server that comes round to each in 3.
+With one shard of 32 workers none was late, so it comes of the shards, and probably of how they help each other, which was read in the code and not shown ("Shards of workers, and how many (#59)" in `workers.md`); under a load that lasted 82 seconds, 324 of them got their 503.
+
+**Tests**, in `keratine-core/src/late_tests.rs`, hold every worker in a handler.
+`a_client_that_has_sent_its_request_is_answered_however_long_every_worker_is_held` has a new connection, a kept one and one whose client ended its side answered with 200 after 1.5 seconds under a `head_timeout` of 0.5, half a head answered 408 after that, and a silent client closed on time meanwhile.
+`the_same_over_http2_on_a_new_connection_and_on_an_open_one`, `a_body_that_waits_unread_in_its_socket_is_taken_once_a_worker_is_free`, `a_request_that_no_worker_reads_in_body_timeout_more_gets_503`, `a_body_that_no_worker_reads_in_body_timeout_more_is_refused`, `what_a_refused_client_still_sends_is_dropped_while_every_worker_is_held` and `a_client_that_waits_for_a_worker_past_its_time_is_said_once_in_the_log` have the rest of the table, and `keratine-tls`'s `tests_late.rs` a handshake and a request over TLS.
+All but one of them were seen to fail with the code before; `what_a_refused_client_still_sends_is_dropped_while_every_worker_is_held` wasn't run on it, and fails where the poller doesn't drop those bytes.
+Each ran 40 times without a failure, those in `keratine-core` also on one busy processor.
+With the bound left out, with every socket taken for one with unread bytes, with a lingering connection's bytes not dropped, with HTTP/2's timeouts not put off, with no bound for them, and with no limit on a client's time once it is read, the tests of each failed.

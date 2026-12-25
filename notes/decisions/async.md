@@ -130,7 +130,8 @@ Two runs of each, 15 s, and 12 s for the rows marked with a star, which came hal
   At 4,000 connections for 10 s, one run each, async handlers on 32 workers answered 38,631/s with a p99 of 102 ms in 17 MiB, and plain ones on 1,024 workers 9,538/s with a p99 of 6.6 s and 735 failed.
 - **The failed requests are connections closed without a word.**
   A new connection whose first request no worker has read within `head_timeout`, 10 s, looks to the poller like a client that sent nothing.
-  It is so on `main` too: with one worker held for 14 s, a second client that had sent its whole request was closed after 10.0 s with no answer.
+  It was so on `main` too: with one worker held for 14 s, a second client that had sent its whole request was closed after 10.0 s with no answer.
+  Since #201 such a client waits up to `body_timeout` more, and none failed in the same run ("A request that no worker reads in time (#201)" in `limits.md`).
 - **HTTP/2, 100 connections of 10 streams**, 8 s, one run each: async 9,877/s with a p99 of 105 ms; plain on 32 workers 315/s with a p99 of 4.2 s.
 
 `/health`, a plain handler with 50 connections:

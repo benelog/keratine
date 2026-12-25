@@ -19,6 +19,7 @@ A client that stalled held a worker, so as many stalled clients as there were wo
 
 The timeouts bound the whole of each part, not each read, and the poller keeps them now.
 The head has `head_timeout` (10 seconds) to arrive in all, the body `body_timeout` (60 seconds), and a request that runs out gets a 408; an idle kept-alive connection gets `idle_timeout` more and is closed without a word.
+A client whose bytes no worker has read by then, since every worker is held, isn't late: it gets up to `body_timeout` more and then a 503 ("A request that no worker reads in time (#201)" in `decisions/limits.md`).
 On a kept-alive connection the head's time starts at its first byte (#132).
 One deadline, `idle_timeout` and `head_timeout` after the last answer, served for both at first, so a request that began late in it had only what was left for its head: against `example-todo`, a head sent in two parts 1.5 seconds apart got 200 after 5 seconds of idling and 408 after 19.
 Now a connection is idle from its answer (`Conn::is_idle`) until a byte comes that isn't part of an empty line, which ends that state and gives the head `head_timeout` from then.
@@ -40,7 +41,7 @@ An `Option<Duration>` for each timeout was rejected: every program that sets one
 How the pieces fit:
 
 - **Sockets don't block, and what can't wait doesn't.**
-  The poller writes only a 408, and that and the other refusals (a 400, a 413, `100 Continue`) go in one write or not at all.
+  The poller writes only a 408, and a 503 for a request that no worker read in time (#201), and those and the other refusals (a 400, a 413, `100 Continue`) go in one write or not at all.
   A client that hasn't read its earlier responses can fill its socket's buffer, and then a `100 Continue` that doesn't fit closes the connection instead of waiting.
 - **A refused connection lingers, so that its client sees why (#131).**
   A 400, 408, 413, 431 or 503 goes before the rest of the request has come, and the socket was closed with it; Linux answers bytes that come to a closed socket with a reset, which fails a client that writes its whole body before it reads, and may take back the answer.

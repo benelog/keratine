@@ -78,6 +78,8 @@ mod event_tests;
 #[cfg(test)]
 mod h2_tests;
 #[cfg(test)]
+mod late_tests;
+#[cfg(test)]
 mod stream_tests;
 #[cfg(test)]
 mod upload_tests;

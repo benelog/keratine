@@ -1560,3 +1560,23 @@ What is allocated, from scratch builds whose global allocator counts it, with cu
 | 8 at once of them over HTTP/1.1 | 31 KB | 23.4, 24.8 and 26.3 MB, 87.6 at most | 4.3 MB |
 
 So nothing leaks in any of them: what is allocated comes back to the same, and what stays resident is what the allocator keeps.
+
+## Requests that wait for a worker past `head_timeout` (#201)
+
+Measured on 25 December 2026 on the 8-core laptop of #193, at `--config=release`, with the server on processors 0 to 3 and the client on 4 to 7: a handler that sleeps 100 ms, 32 workers and 1,000 kept-alive connections, one run of 15 s of each, and the load average below 1 before them.
+"Before" is `b3e89aa`; the rates are `bench:load`'s, which divides by the planned seconds and so says about a tenth too much here (#202).
+
+| | Requests | p50 | p99 | Failed | Peak memory |
+|---|---|---|---|---|---|
+| HTTP/1.1, before | 5,309 | 1,103 ms | 3,212 ms | 468 | 4.4 MB |
+| HTTP/1.1, after | 5,778 | 1,103 ms | 17,864 ms | 0 | 4.3 MB |
+| HTTP/2, one stream each, before | 5,314 | 1,103 ms | 3,213 ms | 470 | |
+| HTTP/2, one stream each, after | 5,781 | 1,103 ms | 17,864 ms | 0 | |
+| HTTP/1.1, after, 82 s | 26,828 | 1,103 ms | 24,983 ms | 324, with 503 | |
+| HTTP/1.1, after, the server on processor 0 alone, so in 1 shard and not 4 | 5,800 | 3,113 ms | 3,212 ms | 0 | |
+
+- **Those that failed are answered,** late, once the load ends or a worker comes to them.
+- **They are late because the shards share unevenly.**
+  1,000 connections at 320 requests a second take 3.1 s for a turn each, which is what one shard gives all of them; with four, most have a turn in 1.1 s and the rest wait for as long as the load lasts.
+
+The server was a scratch program with one route, `thread::sleep` and `ServerConfig { workers: 32, http2: true, .. }`, and the client `taskset -c 4-7 load 127.0.0.1:18080 /plain 15 1000 1`.

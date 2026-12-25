@@ -112,7 +112,7 @@ pub(crate) fn client(http2: bool) -> Client {
 }
 
 /// A connection made with `kera-tls`'s client, which offers no ALPN protocol.
-fn connect(port: u16) -> kera_tls::TlsStream<TcpStream> {
+pub(crate) fn connect(port: u16) -> kera_tls::TlsStream<TcpStream> {
     let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     kera_tls::connect(stream, &TlsConfig::new("localhost", anchors())).unwrap()

@@ -29,6 +29,10 @@
 //! shut, and the connection is parked to read and drop what comes, for a while (`linger`, #131); so is one whose bytes
 //! the secure layer refused, once its alert has gone (#141).
 //!
+//! A request may wait in its socket because every worker is held, and not because its client is slow. So the poller looks
+//! for unread bytes before it ends a connection whose time is up: one that has some gets `body_timeout` more for a worker
+//! to read them, and then the poller answers it 503 (`expire`, `turn_away`, #201).
+//!
 //! Three limits bound what many clients together can hold (#63): `max_connections` over every listener, past which
 //! the poller stops accepting and the excess waits in the kernel's backlog; `max_buffered_bytes` over the bodies of
 //! every request from its head until its answer, past which a body is refused with 503; and `max_queued_requests`
@@ -72,7 +76,7 @@ use crate::date::http_date_now;
 use crate::h2::{self, H2Conn, Job, Task};
 use kera_h2::Event;
 use crate::head::{self, Refusal};
-use crate::poll::{Interest, Poll, Signal};
+use crate::poll::{has_unread, Interest, Poll, Signal};
 use crate::secure::{Arrived, Link, Outgoing, Secure};
 use crate::shutdown::{self, Shutdown};
 use crate::stream::{is_turn_over, Bell, BodySource, Flow, Piece, Quiet};
@@ -97,12 +101,15 @@ pub struct ServerConfig {
     /// A request's body, but for one of a route of `App::upload`, which has a limit of its own.
     pub max_body_bytes: usize,
     /// How long the request line and header fields may take to arrive, in all.
-    /// A client that stalls or sends a byte at a time gets a 408 when it runs out.
+    /// A client that stalls or sends a byte at a time gets a 408 when it runs out, and one that sends nothing is closed.
+    /// One whose bytes no worker has read by then, as when every worker is held, isn't late: it waits up to `body_timeout`
+    /// more for a worker, and is then answered 503 with `Retry-After`, or closed if its TLS handshake hasn't ended.
     pub head_timeout: Duration,
     /// How long the body may take to arrive, in all. A request that is refused before its body has come is answered at
     /// once, and what still comes of it is dropped for no longer than this.
     /// For a route of `App::upload` it bounds each wait for more of the body, and not the whole, which may take hours; the
     /// time that the handler's sink takes doesn't count.
+    /// It is also how much longer a client waits whose bytes no worker has read when its time is up (`head_timeout`).
     pub body_timeout: Duration,
     /// How long a response may wait with its client taking none of it, before its connection is closed. It bounds each
     /// wait and not the whole response, so a slow download of a large file goes on, and holds no worker.
@@ -247,7 +254,8 @@ const SWEEP_MILLIS: u64 = 100;
 /// What a body in pieces counts against `max_buffered_bytes` from its head, if it isn't shorter: what one turn reads over
 /// HTTP/1.1, and a stream's first window over HTTP/2, which takes more as it grows.
 const PIECE_ROOM: usize = 64 * 1024;
-/// How often, at most, the poller logs how many responses were cut for `max_unsent_bytes`.
+/// How often, at most, the poller logs how many responses were cut for `max_unsent_bytes`, and how many clients waited for
+/// a worker past their time.
 const SAY_CUT_MILLIS: u64 = 1000;
 /// How often, at most, the poller looks for quiet bodies to ask again.
 const QUIET_LOOK_MILLIS: u64 = 1000;
@@ -322,6 +330,10 @@ pub(crate) struct Shared {
     pub(crate) unsent: Arc<Unsent>,
     /// The HTTP/2 requests that have come whole and wait for a worker, against `max_queued_requests`.
     queued: AtomicUsize,
+    /// The connections whose client's time ran out with bytes that no worker had read, and those that were turned away
+    /// after `body_timeout` more, since the poller last logged them (#201).
+    pub(crate) unread: AtomicUsize,
+    pub(crate) turned_away: AtomicUsize,
     /// Every HTTP/2 connection that hasn't closed, for the poller's timeouts and for `stop`.
     h2s: Mutex<Vec<Arc<H2Conn>>>,
     /// The bodies whose sources ask to be asked again when they have been quiet for a while (#181).
@@ -465,8 +477,8 @@ enum Turn {
     /// What the poller took from a connection that ended, which it is not to wait for: its `Drop` is the program's code.
     Gone(Leftover),
     /// The HTTP/1.1 connection of an upload whose client sent nothing for `body_timeout`, to be answered 408 by the program's
-    /// own error page.
-    Late(Box<Conn>),
+    /// own error page, or 503 if what it sent waited for a worker for as long again.
+    Late(Box<Conn>, Status),
 }
 
 /// What makes or takes a body, once its connection has ended.
@@ -480,7 +492,7 @@ pub(crate) enum Work {
     Job(Job),
     Woken(u64),
     Gone(Leftover),
-    Late(Box<Conn>),
+    Late(Box<Conn>, Status),
 }
 
 /// A share of the parked connections, with its own `epoll` set and table, and the workers that wait on that set
@@ -876,6 +888,9 @@ pub(crate) struct Conn {
     phase: Phase,
     /// When the head or the body now arriving has to be in, or the response being sent has to have moved.
     deadline: Instant,
+    /// Its time ran out with bytes in its socket that no worker had read, and `deadline` came to be `body_timeout` later:
+    /// once for each part of a request, so that a client can't have more time for ever (#201).
+    is_unread_late: bool,
     /// When the server began to wait for the request now arriving, for observers of one that it refuses.
     started: Instant,
     /// Whether its socket is in the `epoll` set yet.
@@ -896,6 +911,25 @@ pub(crate) struct Conn {
     is_chunked: bool,
     /// Whether the request in hand was answered before its body had come, so that the rest of it is dropped after the answer.
     is_unread: bool,
+}
+
+impl Conn {
+    /// Gives the client `wait` from now for the next part of what it sends.
+    fn give(&mut self, wait: Duration) {
+        self.deadline = time_after(Instant::now(), wait);
+        self.is_unread_late = false;
+    }
+
+    /// Whether the client has sent bytes that wait in the socket for a worker to read them. While the layer's own bytes wait
+    /// for the client, or its sink isn't ready, nothing is read, and no worker is waited for.
+    fn waits_for_worker(&self) -> bool {
+        let is_reading = match &self.phase {
+            Phase::Head | Phase::Body(..) | Phase::Lingering(_) => true,
+            Phase::Upload(upload) => !upload.is_held,
+            Phase::Answer(..) | Phase::Quiet(_) => false,
+        };
+        is_reading && !self.link.owes() && has_unread(self.link.stream.as_raw_fd())
+    }
 }
 
 enum Phase {
@@ -1267,6 +1301,8 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
         budget,
         unsent,
         queued: AtomicUsize::new(0),
+        unread: AtomicUsize::new(0),
+        turned_away: AtomicUsize::new(0),
         h2s: Mutex::new(Vec::new()),
         quiet: Quiet::new(),
         #[cfg(test)]
@@ -1619,6 +1655,7 @@ fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
         if now.saturating_duration_since(last_said) >= Duration::from_millis(SAY_CUT_MILLIS) {
             last_said = now;
             say_cut(shared);
+            say_unread(shared, config);
         }
         if now.saturating_duration_since(last_quiet_look) >= Duration::from_millis(QUIET_LOOK_MILLIS) {
             last_quiet_look = now;
@@ -1681,6 +1718,24 @@ fn say_cut(shared: &Shared) {
         let limit = shared.unsent.limit();
         warn!(shared.app.logs().server, "keratine: cut {} {} that slow clients kept waiting, to hold them to max_unsent_bytes, {} bytes ({} MiB)", count, if count == 1 { "response or HTTP/2 connection" } else { "responses or HTTP/2 connections" }, limit, limit >> 20);
     }
+}
+
+/// Logs how many clients had sent bytes that no worker read in their time since the last look, and how many were turned
+/// away: one line for all of them, since they come together and have one remedy (#201).
+fn say_unread(shared: &Shared, config: &ServerConfig) {
+    let unread = shared.unread.swap(0, Ordering::SeqCst);
+    let turned_away = shared.turned_away.swap(0, Ordering::SeqCst);
+    if unread == 0 && turned_away == 0 {
+        return;
+    }
+    warn!(
+        shared.app.logs().server,
+        "keratine: no worker read what clients had sent before their time ran out: {} wait up to {} ms longer, and {} that had waited so long were answered 503 or closed; more `workers` than {} would handle more at once",
+        unread,
+        config.body_timeout.as_millis(),
+        turned_away,
+        config.workers.max(1)
+    );
 }
 
 /// The earliest deadline of a parked connection, in any shard, read without the tables' locks.
@@ -1777,7 +1832,7 @@ fn accept_some(shared: &Shared, config: &ServerConfig, listening: &Listening, ne
                 let shard = *next_shard % shared.shards.len().max(1);
                 *next_shard = shard + 1;
                 let held = Held::new(&shared.budget);
-                let conn = Conn { tracked, link, peer, shard, inbox: Inbox::new(), phase: Phase::Head, deadline, started, is_watched: false, opening, is_idle: false, awaits_handshake, held, is_head: false, flow: None, is_chunked: false, is_unread: false };
+                let conn = Conn { tracked, link, peer, shard, inbox: Inbox::new(), phase: Phase::Head, deadline, is_unread_late: false, started, is_watched: false, opening, is_idle: false, awaits_handshake, held, is_head: false, flow: None, is_chunked: false, is_unread: false };
                 park(shared, conn);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Accepted::Waiting,
@@ -2124,7 +2179,7 @@ fn next_job(shared: &Shared, ring: &mut Ring) -> Option<Work> {
             Turn::Http2(conn) => conn,
             Turn::Woken(token) => return Some(Work::Woken(token)),
             Turn::Gone(leftover) => return Some(Work::Gone(leftover)),
-            Turn::Late(conn) => return Some(Work::Late(conn)),
+            Turn::Late(conn, status) => return Some(Work::Late(conn, status)),
         };
         let (task, again) = {
             let mut queue = conn.queue.lock().unwrap();
@@ -2201,15 +2256,26 @@ pub(crate) fn rearm(shared: &Shared, fd: RawFd, interest: Interest, token: u64) 
 }
 
 /// Closes the parked connections whose deadline has passed: a request that had begun gets a 408, an idle connection and
-/// one that lingers are just closed, and a response whose client takes none of it is cut.
+/// one that lingers are just closed, and a response whose client takes none of it is cut. One that has sent bytes which
+/// no worker has read is left where it is, before the workers' set as in the table, for `body_timeout` more, and is
+/// turned away after that.
 fn expire(shared: &Shared, shard: &Shard, now: Instant) {
+    let config = shared.app.server_config();
     let mut late = Vec::new();
     {
         let mut parked = shard.parked.lock().unwrap();
         let mut earliest: Option<Instant> = None;
         let mut freed = Vec::new();
         for (index, slot) in parked.slots.iter_mut().enumerate() {
-            let Some(Waiting::Http1(conn)) = slot.conn.as_ref() else { continue };
+            let Some(Waiting::Http1(conn)) = slot.conn.as_mut() else { continue };
+            // The socket is asked under the lock, since a connection taken out would lose its turn among those that wait for
+            // a worker; it is asked only as a time runs out.
+            let may_wait = conn.deadline <= now && !conn.is_unread_late && !matches!(conn.phase, Phase::Lingering(_));
+            if may_wait && conn.waits_for_worker() {
+                conn.deadline = time_after(now, config.body_timeout);
+                conn.is_unread_late = true;
+                shared.unread.fetch_add(1, Ordering::SeqCst);
+            }
             let deadline = conn.deadline;
             if deadline <= now {
                 if let Some(Waiting::Http1(conn)) = slot.conn.take() {
@@ -2224,10 +2290,24 @@ fn expire(shared: &Shared, shard: &Shard, now: Instant) {
         shard.set_earliest(earliest);
     }
     for mut conn in late {
+        let is_turned_away = conn.is_unread_late && conn.waits_for_worker();
+        if is_turned_away {
+            shared.turned_away.fetch_add(1, Ordering::SeqCst);
+        }
         match conn.phase {
             // Its handler has begun, so its error page answers, on a worker.
             Phase::Upload(_) => {
-                add_turn(shared, Turn::Late(Box::new(conn)));
+                let status = if is_turned_away { Status::SERVICE_UNAVAILABLE } else { Status::REQUEST_TIMEOUT };
+                add_turn(shared, Turn::Late(Box::new(conn), status));
+                continue;
+            }
+            // Closed with bytes unread, it would be reset, which may take back the refusal that it lingers for.
+            Phase::Lingering(until) if conn.waits_for_worker() => {
+                drop_what_comes(shared, conn, until);
+                continue;
+            }
+            Phase::Head | Phase::Body(..) if is_turned_away => {
+                turn_away(shared, conn);
                 continue;
             }
             Phase::Answer(..) => {
@@ -2254,6 +2334,45 @@ fn expire(shared: &Shared, shard: &Shard, now: Instant) {
             conn.link.close();
         }
     }
+}
+
+/// Answers 503, on the poller, a client whose bytes no worker has read for `body_timeout` past its time. They are read here,
+/// a turn's worth, for what was asked, whether the answer has a body, and whether it goes over HTTP/2; no handler runs.
+fn turn_away(shared: &Shared, mut conn: Conn) {
+    // A handshake takes milliseconds of processor time, for which the poller would keep every other connection waiting, and
+    // nothing can be answered before it.
+    if conn.awaits_handshake {
+        return conn.link.close();
+    }
+    let asked = match &conn.phase {
+        // Its head has been read, so only the body waits.
+        Phase::Body(head, _) => Some(Asked::of(head)),
+        _ => None,
+    };
+    // What still comes of a refused request is dropped for as long as after any refusal.
+    conn.give(shared.app.server_config().body_timeout);
+    if asked.is_some() {
+        return refuse(shared, conn, Failure::Answer(Status::SERVICE_UNAVAILABLE), asked);
+    }
+    let has_ended = match read_in(&mut conn) {
+        Read::Came(has_ended) => has_ended,
+        Read::Refused => return linger(shared, conn),
+        Read::Failed => return,
+    };
+    let asked = match advance(&mut conn, &shared.app) {
+        Step::Ready(head, _) | Step::Upload(head, _) => Asked::of(&head),
+        Step::Http2 => return begin_h2(shared, conn, true),
+        Step::Refuse(failure, asked) => return refuse(shared, conn, failure, asked),
+        // A client that has gone can't finish its request.
+        Step::Wait if has_ended => return conn.link.close(),
+        Step::Wait => match &conn.phase {
+            Phase::Body(head, _) => Asked::of(head),
+            // A head that isn't whole after all its time, or empty lines alone.
+            _ if conn.inbox.len() > 0 && !conn.is_idle => return refuse(shared, conn, Failure::TimedOut, None),
+            _ => return conn.link.close(),
+        },
+    };
+    refuse(shared, conn, Failure::Answer(Status::SERVICE_UNAVAILABLE), Some(asked));
 }
 
 /// A response's time is up. Linux says that a socket can be written only once about a third of its buffer is free, which
@@ -2315,35 +2434,13 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
     if conn.link.owes() {
         match conn.link.send_owed() {
             Ok(true) => {}
-            Ok(false) => return park(shared, conn),
+            Ok(false) => return park_for_more(shared, conn),
             Err(_) => return,
         }
     }
-    let mut chunk = [0u8; 8192];
-    let mut has_ended = false;
-    let mut reads = 0;
-    while reads < READS_PER_TURN {
-        let count = match conn.link.read_raw(&mut chunk) {
-            Arrived::Bytes(count) => count,
-            Arrived::Nothing => break,
-            Arrived::Ended => {
-                has_ended = true;
-                break;
-            }
-            Arrived::Failed => return,
-        };
-        let Some(came) = chunk.get(..count) else { return };
-        let Conn { link, inbox, opening, .. } = &mut conn;
-        let is_open = link.open(came, |bytes| {
-            inbox.extend(bytes);
-            if let Some(opening) = opening.as_mut() {
-                let wanted = kera_h2::PREFACE.len().saturating_sub(opening.len()).min(bytes.len());
-                if let Some(first) = bytes.get(..wanted) {
-                    opening.extend_from_slice(first);
-                }
-            }
-        });
-        if !is_open {
+    let mut has_ended = match read_in(&mut conn) {
+        Read::Came(has_ended) => has_ended,
+        Read::Refused => {
             // The layer refused what came, as TLS refuses cleartext: its alert goes, and the client may still be sending.
             // Between requests the deadline is `idle_timeout`'s, which one that sends has no claim to.
             if conn.is_idle {
@@ -2351,17 +2448,14 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
             }
             return linger(shared, conn);
         }
-        if count < chunk.len() {
-            break;
-        }
-        reads += 1;
-    }
+        Read::Failed => return,
+    };
     // What the layer answers, such as the server's flight of a handshake, or a KeyUpdate. What the socket doesn't take
     // waits with the connection, under the deadline that it has, and what was read waits in the inbox behind it; a peer
     // that has gone is seen again by the read after.
     match conn.link.send_owed() {
         Ok(true) => {}
-        Ok(false) => return park(shared, conn),
+        Ok(false) => return park_for_more(shared, conn),
         Err(_) => return,
     }
     if conn.link.has_peer_closed() {
@@ -2370,7 +2464,7 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
     if conn.awaits_handshake {
         if conn.link.is_handshaking() {
             if !has_ended {
-                park(shared, conn);
+                park_for_more(shared, conn);
             }
             return;
         }
@@ -2378,9 +2472,9 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
         // `h2` was offered only if the layer chose to, so its choice is served whatever `http2` says.
         conn.awaits_handshake = false;
         conn.started = Instant::now();
-        conn.deadline = time_after(conn.started, config.head_timeout);
+        conn.give(config.head_timeout);
         if conn.link.protocol().is_some_and(|protocol| protocol == &b"h2"[..]) {
-            return begin_h2(shared, conn);
+            return begin_h2(shared, conn, false);
         }
     }
     if let Phase::Upload(_) = conn.phase {
@@ -2392,21 +2486,81 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
     match advance(&mut conn, &shared.app) {
         Step::Ready(head, body) => serve(shared, Due::Request(conn, head, body)),
         Step::Upload(head, limit) => serve(shared, Due::Upload(conn, head, limit)),
-        Step::Http2 => begin_h2(shared, conn),
+        Step::Http2 => begin_h2(shared, conn, false),
         // A peer that has gone can't finish its request; it is closed without a word, but close_notify over TLS.
         Step::Wait if has_ended => conn.link.close(),
-        Step::Wait => park(shared, conn),
+        Step::Wait => park_for_more(shared, conn),
         Step::Refuse(failure, asked) => refuse(shared, conn, failure, asked),
     }
 }
 
-/// Hands a connection that opened with HTTP/2's preface to `h2.rs`, with every byte it has read.
-fn begin_h2(shared: &Shared, mut conn: Conn) {
+/// What a turn of reading a connection came to.
+enum Read {
+    /// What came is in the inbox; whether the client has ended its side.
+    Came(bool),
+    /// The secure layer refused what came, and has an alert to send.
+    Refused,
+    /// The connection broke.
+    Failed,
+}
+
+/// Reads up to a turn's worth of what has come into the connection's inbox, without waiting.
+fn read_in(conn: &mut Conn) -> Read {
+    let mut chunk = [0u8; 8192];
+    let mut reads = 0;
+    while reads < READS_PER_TURN {
+        let count = match conn.link.read_raw(&mut chunk) {
+            Arrived::Bytes(count) => count,
+            Arrived::Nothing => break,
+            Arrived::Ended => return Read::Came(true),
+            Arrived::Failed => return Read::Failed,
+        };
+        let Some(came) = chunk.get(..count) else { return Read::Failed };
+        let Conn { link, inbox, opening, .. } = &mut *conn;
+        let is_open = link.open(came, |bytes| {
+            inbox.extend(bytes);
+            if let Some(opening) = opening.as_mut() {
+                let wanted = kera_h2::PREFACE.len().saturating_sub(opening.len()).min(bytes.len());
+                if let Some(first) = bytes.get(..wanted) {
+                    opening.extend_from_slice(first);
+                }
+            }
+        });
+        if !is_open {
+            return Read::Refused;
+        }
+        if count < chunk.len() {
+            break;
+        }
+        reads += 1;
+    }
+    Read::Came(false)
+}
+
+/// Parks a connection that needs more from its client. One that waited for a worker past its time has the rest of what it
+/// was given for that, but no more than a client gets for such a part, since it is the client's turn now; and nothing if it
+/// sent only empty lines, as between requests.
+fn park_for_more(shared: &Shared, mut conn: Conn) {
+    if conn.is_unread_late {
+        let config = shared.app.server_config();
+        let wait = match conn.phase {
+            Phase::Head if conn.is_idle => Duration::ZERO,
+            Phase::Head => config.head_timeout,
+            _ => config.body_timeout,
+        };
+        conn.deadline = conn.deadline.min(time_after(Instant::now(), wait));
+    }
+    park(shared, conn);
+}
+
+/// Hands a connection that opened with HTTP/2's preface to `h2.rs`, with every byte it has read. The
+/// requests among them are answered 503 if it `is_turned_away`, and nothing of them is done on this thread then.
+fn begin_h2(shared: &Shared, mut conn: Conn, is_turned_away: bool) {
     let read = conn.inbox.take(conn.inbox.len()).unwrap_or_default();
     let room: Arc<dyn kera_h2::Room> = shared.budget.clone();
     let (h2_conn, events) = H2Conn::start(conn.tracked, conn.link, conn.peer, conn.shard, conn.is_watched, &read, shared.app.server_config(), room, shared.weak(), &shared.unsent);
     shared.h2s.lock().unwrap().push(h2_conn.clone());
-    h2::begin(shared, h2_conn, events);
+    h2::begin(shared, h2_conn, events, is_turned_away);
 }
 
 // ---- The workers
@@ -2461,7 +2615,7 @@ pub(crate) fn do_work(shared: &Shared, work: Work) {
                     Phase::Upload(mut upload) => {
                         // The client's time begins again, since what went before was the sink's.
                         upload.is_held = false;
-                        conn.deadline = time_after(Instant::now(), shared.app.server_config().body_timeout);
+                        conn.give(shared.app.server_config().body_timeout);
                         conn.phase = Phase::Upload(upload);
                         feed(shared, conn, false)
                     }
@@ -2473,10 +2627,10 @@ pub(crate) fn do_work(shared: &Shared, work: Work) {
             }
         }
         Work::Gone(leftover) => drop(leftover),
-        Work::Late(conn) => {
+        Work::Late(conn, status) => {
             let mut conn = *conn;
             if let Phase::Upload(upload) = mem::replace(&mut conn.phase, Phase::Head) {
-                if let Some(due) = refuse_upload(shared, conn, upload, Status::REQUEST_TIMEOUT) {
+                if let Some(due) = refuse_upload(shared, conn, upload, status) {
                     serve(shared, due);
                 }
             }
@@ -2581,7 +2735,7 @@ fn begin_upload(shared: &Shared, mut conn: Conn, head: Head, limit: u64) -> Opti
                 return None;
             }
             let upload = Receiving { taking, framing, room: limit, is_held: false, keep_alive: head.keep_alive, is_http10: head.is_http10 };
-            conn.deadline = time_after(Instant::now(), shared.app.server_config().body_timeout);
+            conn.give(shared.app.server_config().body_timeout);
             conn.phase = Phase::Upload(Box::new(upload));
             feed(shared, conn, false)
         }
@@ -2597,7 +2751,7 @@ fn feed(shared: &Shared, mut conn: Conn, has_ended: bool) -> Option<Due> {
         match upload.next_part(&mut conn.inbox) {
             Part::Piece(piece) => match upload.taking.give(&shared.app, &piece) {
                 // The client's time runs from here, since what went before was the sink's.
-                Given::More => conn.deadline = time_after(Instant::now(), shared.app.server_config().body_timeout),
+                Given::More => conn.give(shared.app.server_config().body_timeout),
                 Given::Held => {
                     let bell = upload.taking.bell().cloned();
                     upload.is_held = true;
@@ -2626,7 +2780,7 @@ fn feed(shared: &Shared, mut conn: Conn, has_ended: bool) -> Option<Due> {
                     conn.link.close();
                 } else {
                     conn.phase = Phase::Upload(upload);
-                    park(shared, conn);
+                    park_for_more(shared, conn);
                 }
                 return None;
             }
@@ -2831,7 +2985,7 @@ fn after_answer(shared: &Shared, mut conn: Conn, keep_alive: bool) -> Option<Due
     // Until the next request begins, which `advance` sees, and at once if the client sent some of it ahead.
     conn.is_idle = true;
     conn.started = Instant::now();
-    conn.deadline = time_after(conn.started, config.idle_timeout.saturating_add(config.head_timeout));
+    conn.give(config.idle_timeout.saturating_add(config.head_timeout));
     match advance(&mut conn, &shared.app) {
         Step::Ready(head, body) => return Some(Due::Request(conn, head, body)),
         Step::Upload(head, limit) => return Some(Due::Upload(conn, head, limit)),
@@ -2910,7 +3064,7 @@ fn advance(conn: &mut Conn, app: &App) -> Step {
         let first = conn.inbox.first(2);
         if conn.is_idle && !first.is_empty() && first != b"\r" {
             conn.is_idle = false;
-            conn.deadline = time_after(Instant::now(), config.head_timeout);
+            conn.give(config.head_timeout);
         }
         let Some(raw_head) = conn.inbox.take_head() else {
             if conn.inbox.len() > config.max_head_bytes {
@@ -2919,7 +3073,7 @@ fn advance(conn: &mut Conn, app: &App) -> Step {
             return Step::Wait;
         };
         // From the head's end, whatever comes of it: a refusal lingers no longer than the body might have taken (#131).
-        conn.deadline = time_after(Instant::now(), config.body_timeout);
+        conn.give(config.body_timeout);
         // A head that came whole in one read is held to the limit too, not only one that is still arriving.
         if raw_head.len() > config.max_head_bytes {
             return Step::Refuse(Failure::Answer(Status::REQUEST_HEADER_FIELDS_TOO_LARGE), None);
@@ -3028,6 +3182,7 @@ fn linger(shared: &Shared, mut conn: Conn) {
     conn.opening = None;
     conn.held.release();
     conn.tracked.linger();
+    conn.is_unread_late = false;
     // The request's own deadline, which for one that has run out of time has passed.
     let quiet = Instant::now() + Duration::from_millis(LINGER_MILLIS);
     conn.phase = Phase::Lingering(conn.deadline.max(quiet));

@@ -2140,7 +2140,7 @@ fn stop_does_not_wait_for_a_connection_that_lingers() {
 }
 
 /// Reads one response from a kept-alive connection, by its `Content-Length`.
-fn read_response(stream: &mut TcpStream) -> String {
+pub(crate) fn read_response(stream: &mut TcpStream) -> String {
     let mut out = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -2912,6 +2912,11 @@ pub(crate) struct Captured {
 impl Captured {
     pub(crate) fn new(pattern: &str) -> Captured {
         Captured { pattern: kera_log::Pattern::parse(pattern).unwrap(), lines: Arc::new(Mutex::new(Vec::new())) }
+    }
+
+    /// Adds a line of a test's own.
+    pub(crate) fn note(&self, line: String) {
+        self.lines.lock().unwrap().push(line);
     }
 
     pub(crate) fn lines(&self) -> Vec<String> {

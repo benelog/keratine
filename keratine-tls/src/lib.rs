@@ -162,6 +162,8 @@ mod tests_cut;
 #[cfg(test)]
 mod tests_key_update;
 #[cfg(test)]
+mod tests_late;
+#[cfg(test)]
 mod tests_refused;
 #[cfg(test)]
 mod tests_streamed;

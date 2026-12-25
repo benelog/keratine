@@ -47,7 +47,7 @@ use crate::app::Begun;
 use crate::date::http_date_now;
 use crate::head;
 use crate::pieces::Pieces;
-use crate::poll::Interest;
+use crate::poll::{has_unread, Interest};
 use crate::secure::{Arrived, Link};
 use crate::server::{admit, do_work, job_done, let_go_later, make_room, park_h2, queue_jobs, rearm as rearm_in, refusal as refusal_of, take_turn, Leftover, Shared, Tracked, READS_PER_TURN};
 use crate::stream::{is_turn_over, Bell, BodySource, Flow, Piece};
@@ -165,6 +165,9 @@ struct State {
     has_layer_failed: bool,
     /// The connection has sent its last bytes and shut its side; it reads and drops until the client closes, or this.
     linger_until: Option<Instant>,
+    /// Since when its client's time is up with bytes in the socket that no worker has read, and when it last had such
+    /// bytes (#201).
+    unread_late: Option<(Instant, Instant)>,
     is_closed: bool,
     /// Its place among the connections whose responses wait for a slow client (#122).
     waiter: Waiter,
@@ -303,6 +306,7 @@ impl H2Conn {
             is_watched,
             has_layer_failed: false,
             linger_until: None,
+            unread_late: None,
             is_closed: false,
             waiter,
             largest: 0,
@@ -855,6 +859,44 @@ fn level(interest: Interest) -> u8 {
     }
 }
 
+/// Reads up to a turn's worth of what came, without waiting, and hands it to the protocol, whose events say what it was;
+/// what comes to a connection that lingers is dropped. It closes the connection if its client has.
+fn read_in(state: &mut State, now: Instant) {
+    let mut chunk = [0u8; 16384];
+    let mut reads = 0;
+    while reads < READS_PER_TURN && !state.is_closed && state.unsent.left() <= HIGH_WATER {
+        match state.link.read_raw(&mut chunk) {
+            Arrived::Bytes(count) => {
+                if state.linger_until.is_none() && !state.has_layer_failed {
+                    let Some(came) = chunk.get(..count) else { break };
+                    let State { link, proto, .. } = &mut *state;
+                    // A connection error is in the output as GOAWAY, which `settle` sends before it lingers.
+                    let is_open = link.open(came, |bytes| {
+                        let _ = proto.receive(bytes, now);
+                    });
+                    if !is_open {
+                        fail_layer(state, now);
+                        break;
+                    }
+                    if state.link.has_peer_closed() {
+                        close(state);
+                        break;
+                    }
+                }
+                if count < chunk.len() {
+                    break;
+                }
+                reads += 1;
+            }
+            Arrived::Nothing => break,
+            Arrived::Ended | Arrived::Failed => {
+                close(state);
+                break;
+            }
+        }
+    }
+}
+
 /// A worker got the connection's event: it writes what waits, reads what came, and parks the connection again,
 /// then queues the whole requests that came and answers the one whose turn it is.
 pub(crate) fn ready(shared: &Shared, conn: Arc<H2Conn>) {
@@ -873,39 +915,7 @@ pub(crate) fn ready(shared: &Shared, conn: Arc<H2Conn>) {
             return;
         }
         flush(&mut state, now);
-        let mut chunk = [0u8; 16384];
-        let mut reads = 0;
-        while reads < READS_PER_TURN && !state.is_closed && state.unsent.left() <= HIGH_WATER {
-            match state.link.read_raw(&mut chunk) {
-                Arrived::Bytes(count) => {
-                    if state.linger_until.is_none() && !state.has_layer_failed {
-                        let Some(came) = chunk.get(..count) else { break };
-                        let State { link, proto, .. } = &mut *state;
-                        // A connection error is in the output as GOAWAY, which `settle` sends before it lingers.
-                        let is_open = link.open(came, |bytes| {
-                            let _ = proto.receive(bytes, now);
-                        });
-                        if !is_open {
-                            fail_layer(&mut state, now);
-                            break;
-                        }
-                        if state.link.has_peer_closed() {
-                            close(&mut state);
-                            break;
-                        }
-                    }
-                    if count < chunk.len() {
-                        break;
-                    }
-                    reads += 1;
-                }
-                Arrived::Nothing => break,
-                Arrived::Ended | Arrived::Failed => {
-                    close(&mut state);
-                    break;
-                }
-            }
-        }
+        read_in(&mut state, now);
         if !state.is_closed {
             // None if the layer failed: requests that came whole before that can't be answered, so none is begun.
             events = state.proto.take_events();
@@ -948,8 +958,8 @@ fn take_or_refuse(shared: &Shared, conn: &Arc<H2Conn>, events: Vec<Event>) {
 }
 
 /// A connection that the HTTP/1.1 path found to start with the preface: it is parked, and its first requests queued,
-/// and this worker answers the one whose turn it is.
-pub(crate) fn begin(shared: &Shared, conn: Arc<H2Conn>, events: Vec<Event>) {
+/// and this worker answers the one whose turn it is. If it `is_turned_away`, this is the poller, and they are answered 503.
+pub(crate) fn begin(shared: &Shared, conn: Arc<H2Conn>, events: Vec<Event>, is_turned_away: bool) {
     let now = Instant::now();
     if conn.is_closed() {
         drop_requests(&mut conn.state.lock().unwrap(), &events, now);
@@ -966,7 +976,46 @@ pub(crate) fn begin(shared: &Shared, conn: Arc<H2Conn>, events: Vec<Event>) {
         }
     }
     park_h2(shared, conn.clone());
-    take_or_refuse(shared, &conn, events);
+    if is_turned_away {
+        turn_away(shared, &conn, events);
+    } else {
+        take_or_refuse(shared, &conn, events);
+    }
+}
+
+/// Answers 503, on the poller, the requests of a connection whose bytes no worker had read in their time and in
+/// `body_timeout` more (#201), and leaves the other events, which are the server's refusals, to a worker.
+fn turn_away(shared: &Shared, conn: &Arc<H2Conn>, events: Vec<Event>) {
+    let started = Instant::now();
+    let mut answers = Vec::new();
+    let mut rest = Vec::new();
+    for event in events {
+        let (Event::Request { stream, head, .. } | Event::Head { stream, head }) = event else {
+            rest.push(Task::Answer(event));
+            continue;
+        };
+        let (method, target) = asked(&head);
+        // The observers hear of it without the lock, since they are the program's.
+        let response = refusal(shared, conn, Status::SERVICE_UNAVAILABLE, method, target.as_deref(), started);
+        answers.push((stream, response_parts(response, head.method.as_slice() == b"HEAD")));
+    }
+    queue_jobs(shared, conn, rest);
+    if answers.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let mut state = conn.state.lock().unwrap();
+    for (stream, Parts { status, fields, body, .. }) in answers {
+        let _ = state.proto.respond(stream, status, &fields, body.into_bytes(), now);
+    }
+    if !state.is_closed {
+        settle(&mut state, now);
+        rearm(shared, conn, &mut state);
+    }
+    if state.is_closed {
+        conn.is_closed.store(true, Ordering::SeqCst);
+    }
+    unlock_on_poller(shared, conn, state);
 }
 
 /// Answers one stream, or sends more of its body, and then lets the connection take its turn again if it was at its limit.
@@ -1402,8 +1451,50 @@ fn response_parts(mut response: Response, head_only: bool) -> Parts {
     Parts { status: status.code(), fields, body: if has_body { body } else { Body::default() }, source: source.filter(|_| has_body), left_out }
 }
 
+/// What the poller finds of a connection whose client may be late.
+enum Lateness {
+    /// The timeouts hold.
+    None,
+    /// Its client has sent bytes that wait for a worker, or did just now, so its time isn't up.
+    Excused,
+    /// No worker has read them for `body_timeout` more.
+    Spent,
+}
+
+/// Tells a client that is late from one whose bytes no worker has read, which gets up to `body_timeout` more, as over
+/// HTTP/1.1 (#201). Once a worker has read them, the client has `head_timeout` of that at most to send what follows, such
+/// as the rest of a body for which it had no window.
+fn lateness(shared: &Shared, state: &mut State, fd: RawFd, now: Instant) -> Lateness {
+    if !state.proto.is_overdue(now) {
+        state.unread_late = None;
+        return Lateness::None;
+    }
+    let config = shared.app.server_config();
+    // While its client leaves too many bytes in the socket, the connection isn't read, and that is the client's doing.
+    let is_unread = !state.has_layer_failed && state.unsent.left() <= HIGH_WATER && has_unread(fd);
+    let (since, seen) = match state.unread_late {
+        Some((since, _)) if is_unread => (since, now),
+        Some(late) => late,
+        None if is_unread => {
+            shared.unread.fetch_add(1, Ordering::SeqCst);
+            (now, now)
+        }
+        None => return Lateness::None,
+    };
+    state.unread_late = Some((since, seen));
+    if now.saturating_duration_since(since) < config.body_timeout {
+        if now.saturating_duration_since(seen) < config.head_timeout { Lateness::Excused } else { Lateness::None }
+    } else if is_unread {
+        shared.turned_away.fetch_add(1, Ordering::SeqCst);
+        Lateness::Spent
+    } else {
+        Lateness::None
+    }
+}
+
 /// The poller's look at every HTTP/2 connection: the protocol's timeouts, a lingering connection whose time is up,
-/// and one whose client hasn't taken its bytes in `write_timeout`. Requests that time out are queued for a 408.
+/// and one whose client hasn't taken its bytes in `write_timeout`. Requests that time out are queued for a 408. One whose
+/// client sent what no worker has read gets more time, and after that its requests are read here and answered 503.
 pub(crate) fn sweep(shared: &Shared, conns: &[Arc<H2Conn>], now: Instant) {
     #[cfg(test)]
     if shared.window.is_sweep_off.load(Ordering::SeqCst) {
@@ -1411,6 +1502,7 @@ pub(crate) fn sweep(shared: &Shared, conns: &[Arc<H2Conn>], now: Instant) {
     }
     let write_timeout = shared.app.server_config().write_timeout;
     let mut timed_out = Vec::new();
+    let mut unread = Vec::new();
     for conn in conns {
         // A connection that a worker holds is looked at next time.
         let Ok(mut state) = conn.state.try_lock() else { continue };
@@ -1422,6 +1514,10 @@ pub(crate) fn sweep(shared: &Shared, conns: &[Arc<H2Conn>], now: Instant) {
         // Bytes wait, in the connection or in the hands of a worker that writes them.
         let is_waiting = !state.unsent.is_empty() || state.writer.is_out();
         let stalled = is_waiting && state.stalled_since.is_some_and(|since| now.saturating_duration_since(since) >= write_timeout);
+        if lingered {
+            // Bytes left in the socket would have it reset, which may take back the GOAWAY.
+            read_in(&mut state, now);
+        }
         if lingered || stalled {
             close(&mut state);
             conn.is_closed.store(true, Ordering::SeqCst);
@@ -1429,12 +1525,25 @@ pub(crate) fn sweep(shared: &Shared, conns: &[Arc<H2Conn>], now: Instant) {
             continue;
         }
         if state.linger_until.is_none() {
-            state.proto.expire(now);
-            let events = state.proto.take_events();
-            if !events.is_empty() {
-                timed_out.push((conn.clone(), events));
+            let lateness = lateness(shared, &mut state, conn.fd, now);
+            let is_spent = matches!(lateness, Lateness::Spent);
+            if is_spent {
+                read_in(&mut state, now);
             }
+            if !matches!(lateness, Lateness::Excused) {
+                state.proto.expire(now);
+            }
+            let events = state.proto.take_events();
             settle(&mut state, now);
+            if state.is_closed {
+                drop_requests(&mut state, &events, now);
+                conn.is_closed.store(true, Ordering::SeqCst);
+                unlock_on_poller(shared, conn, state);
+                continue;
+            }
+            if !events.is_empty() {
+                if is_spent { &mut unread } else { &mut timed_out }.push((conn.clone(), events));
+            }
             rearm(shared, conn, &mut state);
             unlock_on_poller(shared, conn, state);
         }
@@ -1442,6 +1551,9 @@ pub(crate) fn sweep(shared: &Shared, conns: &[Arc<H2Conn>], now: Instant) {
     // Outside each connection's lock, which is never held while the ring's is taken.
     for (conn, events) in timed_out {
         queue_jobs(shared, &conn, events.into_iter().map(Task::Answer).collect());
+    }
+    for (conn, events) in unread {
+        turn_away(shared, &conn, events);
     }
 }
 

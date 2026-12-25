@@ -124,6 +124,15 @@ impl Poll {
     }
 }
 
+/// Whether a socket holds bytes that came and weren't read yet, looked at without reading them. The end of what the peer
+/// sends isn't one.
+pub(crate) fn has_unread(fd: RawFd) -> bool {
+    const FIONREAD: u32 = 0x541b;
+    let mut count = [0u8; 4];
+    let Ok(descriptor) = u32::try_from(fd) else { return false };
+    linux::ioctl_fionread(descriptor, FIONREAD, &mut count) == 0 && i32::from_le_bytes(count) > 0
+}
+
 /// The tokens of the events that `epoll_wait` answered `made` for.
 fn collect(made: isize, buffer: &[u8], tokens: &mut Vec<u64>) -> io::Result<()> {
     if made == INTERRUPTED {

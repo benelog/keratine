@@ -311,6 +311,10 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **A test that needs a little room in a full socket is tried against the bug first, many times.**
   To have the server write 24 bytes into a socket that Linux doesn't call writable yet (#145), the client reads a part of what waits, and with buffers near the loopback's segments of 64 KiB that made room in 4 runs of 12, while 512 KiB to send, 128 KiB to receive and a read of 128 KiB made it in every run.
   One read of 1 KiB before the response had filled the sockets took the catch from 10 runs of 10 to none, and `keratine-core`'s `sweep` fills the room again within 250 ms, so the write under test has to follow the read at once.
+- **`FIONREAD` tells whether a socket holds unread bytes, without reading them.**
+  `std::os::linux::ioctl_fionread(fd, 0x541b, &mut count)` with a `[u8; 4]` proved in `keratine-core` with no answer (#201); it gives 0 for the end of what the peer sends, which a peek can't tell from bytes when some wait before it either.
+- **A test that several workers are held is run on one processor beside others too.**
+  `taskset -c 7` around eight harnesses at once and three busy loops ran #201's tests, which hold every worker past a timeout, 40 times each in the minute that the quiet machine took, and showed that their margins of half a second hold.
 - **No signal can be set to ignored, and no limit can be set.**
   `std::os::linux` has no `rt_sigaction`, its `rt_sigprocmask_block` is private to `Signals::new`, and `Signal` names `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, `SIGTERM` and `SIGWINCH` alone, so `SIGXFSZ` keeps its default action and ends a process that writes a file at `ulimit -f` (#77).
   `prlimit64` reads a limit, but its `may_pass` wants the new limit's pointer to be 0, so a test can't lower one; a shell test sets it with `ulimit` before it starts the program.

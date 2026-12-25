@@ -1068,6 +1068,32 @@ impl ServerConnection {
         self.let_streams_go();
     }
 
+    /// Whether `expire` would end something at `now` for what the client didn't send in time: a field block, a body, the
+    /// window that a response waits for, or a next request. A caller that finds bytes of the client's that it hasn't read
+    /// yet may give it more time instead, since the time that ran out was then the caller's.
+    pub fn is_overdue(&self, now: Instant) -> bool {
+        self.failure.is_none()
+            && (self.is_block_late(now)
+                || self.is_idle_late(now)
+                || self.streams.iter().any(|stream| self.is_body_late(stream, now) || self.is_window_late(stream, now)))
+    }
+
+    fn is_block_late(&self, now: Instant) -> bool {
+        self.block.as_ref().is_some_and(|block| now.saturating_duration_since(block.since) >= self.config.head_timeout)
+    }
+
+    fn is_body_late(&self, stream: &Stream, now: Instant) -> bool {
+        (stream.is_receiving() || stream.is_awaited()) && now.saturating_duration_since(stream.since) >= self.config.body_timeout
+    }
+
+    fn is_window_late(&self, stream: &Stream, now: Instant) -> bool {
+        stream.is_sending() && now.saturating_duration_since(self.waiting_since(stream)) >= self.config.write_timeout
+    }
+
+    fn is_idle_late(&self, now: Instant) -> bool {
+        self.streams.is_empty() && self.block.is_none() && now.saturating_duration_since(self.quiet_since) >= self.config.idle_timeout
+    }
+
     /// Enforces the timeouts at `now`: a field block that hasn't come whole in `head_timeout` ends the connection; a
     /// body that hasn't in `body_timeout` is given out as `TimedOut`, and one in pieces of which nothing came for as long,
     /// while the caller waited, says so to `take_body`; a response that has waited `write_timeout` for
@@ -1077,28 +1103,21 @@ impl ServerConnection {
         if self.failure.is_some() {
             return;
         }
-        if let Some(block) = &self.block {
-            if now.saturating_duration_since(block.since) >= self.config.head_timeout {
-                self.fail(ErrorCode::ENHANCE_YOUR_CALM, "a field block didn't come whole in time");
-                return;
-            }
+        if self.is_block_late(now) {
+            self.fail(ErrorCode::ENHANCE_YOUR_CALM, "a field block didn't come whole in time");
+            return;
         }
         for at in 0..self.streams.len() {
             let stream = &self.streams[at];
-            if (stream.is_receiving() || stream.is_awaited()) && now.saturating_duration_since(stream.since) >= self.config.body_timeout {
+            if self.is_body_late(stream, now) {
                 self.give_out_early(at, Early::TimedOut);
-            } else if stream.is_sending()
-                && now.saturating_duration_since(self.waiting_since(stream)) >= self.config.write_timeout
-            {
+            } else if self.is_window_late(stream, now) {
                 self.reset_stream(at, ErrorCode::CANCEL);
             }
         }
         self.tidy(now);
         self.settle_room();
-        if self.streams.is_empty()
-            && self.block.is_none()
-            && now.saturating_duration_since(self.quiet_since) >= self.config.idle_timeout
-        {
+        if self.is_idle_late(now) {
             self.go_away(ErrorCode::NO_ERROR);
         }
     }

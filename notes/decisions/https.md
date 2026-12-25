@@ -31,7 +31,7 @@ How it fits the server ("The server" in `decisions/server.md`):
   The wait has no timeout of its own: the connection keeps the deadline that it has, `head_timeout` in a handshake or a head and `body_timeout` in a body, so a client can't lengthen it by asking.
   One answer in place of several, which RFC 8446 allows, was left out: it would save bytes that are bounded already, and would have `kera-tls` know what its caller has sent.
 - **The handshake counts against `head_timeout`.**
-  A client that stalls in it is closed when that runs out, without a word, as an idle connection is, and holds no worker meanwhile; the first request gets `head_timeout` again from the handshake's end.
+  A client that stalls in it is closed when that runs out, without a word, as an idle connection is, and holds no worker meanwhile; one whose bytes no worker has read, since every worker is held, waits up to `body_timeout` more before that (#201); the first request gets `head_timeout` again from the handshake's end.
   A deadline of its own was weighed and left out: a handshake is one round trip, and one more setting would bound nothing that `head_timeout` doesn't.
 - **What is decrypted goes into the same `Inbox`.**
   The proved framing and head parser (`wire.rt`, `head.rt`) read the same bytes as in cleartext, and a response goes out as records, sealed 64 KiB at a time so that a large body isn't doubled in memory; a piece is sealed once the socket has taken the one before, and the rest waits unsealed with the parked connection (#101).
