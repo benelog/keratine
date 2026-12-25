@@ -151,7 +151,8 @@ pub struct ServerConfig {
     /// been written, or as much of it as the client takes at once. One that finds no room is answered 503 with
     /// `Retry-After`, before its client sends it if it waits for `100 Continue`. By default a quarter of the memory that the process may use, as the control group's
     /// `memory.max` or the machine's says, or 1 GiB if neither says; never less than `max_body_bytes`.
-    /// A body that goes to its handler as it comes, by `App::upload`, counts as 64 KiB at most, whatever its length.
+    /// A body that goes to its handler as it comes, by `App::upload`, counts as 64 KiB at most, whatever its length;
+    /// over HTTP/2 as up to 4 MiB while its client is far away and its sink keeps up, if no more than half of this is held.
     pub max_buffered_bytes: usize,
     /// The most HTTP/2 requests that have come whole and wait for a worker, over every connection; one past it is
     /// answered 503 with `Retry-After`. Over HTTP/1.1 a request waits in its socket, which costs the server nothing,
@@ -243,8 +244,8 @@ const LET_GO_MILLIS: u64 = 250;
 const LONGEST_WAIT_MILLIS: u64 = 250;
 /// How often, at most, the poller looks at the HTTP/2 connections for their timeouts.
 const SWEEP_MILLIS: u64 = 100;
-/// The most of a body in pieces that counts against `max_buffered_bytes`: what one turn reads over HTTP/1.1, and a stream's
-/// window over HTTP/2.
+/// What a body in pieces counts against `max_buffered_bytes` from its head, if it isn't shorter: what one turn reads over
+/// HTTP/1.1, and a stream's first window over HTTP/2, which takes more as it grows.
 const PIECE_ROOM: usize = 64 * 1024;
 /// How often, at most, the poller logs how many responses were cut for `max_unsent_bytes`.
 const SAY_CUT_MILLIS: u64 = 1000;
@@ -604,9 +605,14 @@ impl Budget {
 
     /// Takes `bytes` more if they fit under the limit; `false`, and nothing taken, if they don't.
     fn hold(&self, bytes: usize) -> bool {
+        self.hold_within(bytes, self.limit)
+    }
+
+    /// Takes `bytes` more if all that is held then fits under `limit`.
+    fn hold_within(&self, bytes: usize, limit: usize) -> bool {
         let mut seen = self.held.load(Ordering::SeqCst);
         loop {
-            let Some(next) = seen.checked_add(bytes).filter(|&next| next <= self.limit) else { return false };
+            let Some(next) = seen.checked_add(bytes).filter(|&next| next <= limit) else { return false };
             match self.held.compare_exchange(seen, next, Ordering::SeqCst, Ordering::SeqCst) {
                 Ok(_) => return true,
                 Err(found) => seen = found,
@@ -635,6 +641,12 @@ impl Budget {
 impl kera_h2::Room for Budget {
     fn take(&self, bytes: usize) -> bool {
         self.hold(bytes)
+    }
+
+    /// For the windows of uploads that grow: no more than half of the limit is held once it is taken, so that fast uploads
+    /// leave the other half to the requests that would be refused without room.
+    fn take_spare(&self, bytes: usize) -> bool {
+        self.hold_within(bytes, self.limit / 2)
     }
 
     fn give(&self, bytes: usize) {

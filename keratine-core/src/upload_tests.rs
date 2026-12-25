@@ -773,6 +773,85 @@ fn an_upload_takes_a_windows_room_and_is_refused_at_its_head_without() {
     server.stop();
 }
 
+/// A client whose SETTINGS acknowledgement comes late, which is what a long way looks like to the server.
+fn far_client(port: u16) -> H2Client {
+    let mut client = H2Client::connect(port, &[]);
+    let (first, _) = client.frame().expect("the server's SETTINGS");
+    assert_eq!(first.kind, kera_h2::frame::SETTINGS);
+    // Long, so that a busy machine still takes half a window within two of it.
+    thread::sleep(Duration::from_secs(1));
+    let mut out = Vec::new();
+    kera_h2::write::settings(&mut out, true, &[]);
+    client.send(&out);
+    client
+}
+
+#[test]
+fn a_far_uploads_window_grows_and_a_sink_that_stops_leaves_no_more_than_the_budget_counts() {
+    const BUDGET: usize = 4 << 20;
+    let (app, seen) = app(ServerConfig { max_buffered_bytes: BUDGET, ..config() });
+    let server = start(app);
+    let shared = server.shared();
+    let mut client = far_client(server.port());
+    h2_put(&mut client, 1, "/up/a", &[]);
+    let body = bytes(LIMIT as usize);
+    let (mut window, mut whole, mut sent) = (65_535usize, 65_535usize, 0);
+    let mut largest = 0;
+    // The sink keeps up for the first half, and then stops; the client goes on for as long as it may.
+    client.stream.set_read_timeout(Some(Duration::from_millis(1000))).unwrap();
+    loop {
+        if sent >= body.len() / 2 {
+            seen.is_slow.store(true, Ordering::SeqCst);
+        }
+        let count = window.min(whole).min(16_384).min(body.len() - 1 - sent);
+        if count == 0 {
+            // Nothing comes once the sink has stopped and has all that it takes.
+            let Some((header, payload)) = client.frame() else { break };
+            if header.kind == kera_h2::frame::WINDOW_UPDATE {
+                let more = kera_h2::frame::window_update(&payload).unwrap() as usize;
+                if header.stream == 0 { whole += more } else { window += more }
+            }
+            largest = largest.max(window);
+            continue;
+        }
+        client.data(1, &body[sent..sent + count], false);
+        sent += count;
+        window -= count;
+        whole -= count;
+        assert!(shared.budget.held() <= BUDGET / 2);
+    }
+    // What the sink hasn't taken is in the server, more than the first window, and the budget counts all of it.
+    let left = sent - seen.bytes();
+    assert!(sent < body.len() - 1 && largest > 4 * 65_535, "sent {}, at most {} at once", sent, largest);
+    assert!(left > 4 * 65_535 && left <= shared.budget.held(), "{} left, {} counted", left, shared.budget.held());
+    // The other half of the budget is there for other bodies.
+    let mut other = send(server.port(), &format!("{}5\r\nabcde\r\n0\r\n\r\n", put("/up/refused", "Transfer-Encoding: chunked\r\n")));
+    assert!(read_answer(&mut other).0.starts_with("HTTP/1.1 403 "));
+    // Once the sink is ready the upload goes on, and nothing was lost.
+    client.stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    seen.is_slow.store(false, Ordering::SeqCst);
+    seen.wake();
+    while sent < body.len() {
+        let count = window.min(whole).min(16_384).min(body.len() - sent);
+        if count == 0 {
+            let (header, payload) = client.frame().expect("a frame");
+            if header.kind == kera_h2::frame::WINDOW_UPDATE {
+                let more = kera_h2::frame::window_update(&payload).unwrap() as usize;
+                if header.stream == 0 { whole += more } else { window += more }
+            }
+            continue;
+        }
+        client.data(1, &body[sent..sent + count], sent + count == body.len());
+        sent += count;
+        window -= count;
+        whole -= count;
+    }
+    assert_eq!(client.answers(&[1]).0[0].body, answer_to(&body).as_bytes());
+    assert!(seen.longest.load(Ordering::SeqCst) <= 65_535);
+    wait_for("no room is held", || shared.budget.held() == 0);
+    server.stop();
+}
+
 /// An observer that keeps the request's path by its thread, as one that traces does, and notes what it hears there.
 #[derive(Clone, Default)]
 struct Following {

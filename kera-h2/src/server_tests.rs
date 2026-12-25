@@ -166,7 +166,7 @@ fn sends_settings_first_and_reads_the_preface() {
     let entries = frame::settings(&sent[0].1).unwrap();
     assert!(entries.contains(&(SETTINGS_MAX_CONCURRENT_STREAMS, 100)));
     assert!(entries.contains(&(SETTINGS_MAX_HEADER_LIST_SIZE, 16 * 1024)));
-    assert_eq!(frame::window_update(&sent[1].1).unwrap(), 1024 * 1024 - 65535);
+    assert_eq!(frame::window_update(&sent[1].1).unwrap(), 16 * 1024 * 1024 - 65535);
     // The preface in two pieces, then SETTINGS, which is acknowledged.
     server.receive(&PREFACE[..10], now).unwrap();
     server.receive(&PREFACE[10..], now).unwrap();
@@ -1990,4 +1990,126 @@ fn a_body_in_pieces_takes_a_windows_room_at_most() {
     assert_eq!(held(&room), 700);
     server.refuse(3, now);
     assert_eq!(held(&room), 0);
+}
+
+/// A client `round_trip` away, whose upload on stream 1 the server has begun at the instant that is given back.
+fn start_far(config: ServerConfig, round_trip: Duration, length: usize, room: &std::sync::Arc<FixedRoom>) -> (ServerConnection, Instant) {
+    let (mut server, mut client, start) = start_in_pieces(config);
+    server.set_head_check(std::sync::Arc::new(AllInPieces));
+    server.set_room(room.clone());
+    let now = start + round_trip;
+    server.receive(&raw(frame::SETTINGS, frame::ACK, 0, &[]), now).unwrap();
+    server.receive(&client.post(1, length), now).unwrap();
+    server.accept_body(1, now).unwrap();
+    server.take_output();
+    (server, now)
+}
+
+/// A `HeadCheck` that takes every body in pieces.
+struct AllInPieces;
+
+impl HeadCheck for AllInPieces {
+    fn refusal(&self, _: &RequestHead) -> Option<u16> {
+        None
+    }
+
+    fn takes_pieces(&self, _: &RequestHead) -> Option<u64> {
+        Some(1 << 30)
+    }
+}
+
+/// Sends `count` bytes on stream 1.
+fn send_body(server: &mut ServerConnection, count: usize, now: Instant) {
+    for piece in vec![7u8; count].chunks(16_384) {
+        server.receive(&data(1, piece, false), now).unwrap();
+    }
+}
+
+/// Takes all that has come, in pieces that are never longer than the first window, and gives how much it was.
+fn take_all(server: &mut ServerConnection, now: Instant) -> usize {
+    let mut taken = 0;
+    loop {
+        match server.take_body(1, now).unwrap() {
+            BodyPart::Piece { bytes, .. } => {
+                assert!(!bytes.is_empty() && bytes.len() <= 65_535 && bytes.capacity() <= 65_535);
+                taken += bytes.len();
+            }
+            BodyPart::Waiting => return taken,
+            other => panic!("expected a piece, got {:?}", other),
+        }
+    }
+}
+
+fn wide_room(limit: usize) -> std::sync::Arc<FixedRoom> {
+    std::sync::Arc::new(FixedRoom { held: std::sync::Mutex::new(0), limit })
+}
+
+#[test]
+fn the_window_of_a_body_in_pieces_grows_while_the_caller_keeps_up() {
+    let round_trip = Duration::from_millis(100);
+    let room = wide_room(1 << 30);
+    const MOST: usize = 15 * 65_535;
+    let config = ServerConfig { max_piece_window: MOST as u32, ..ServerConfig::default() };
+    let (mut server, mut now) = start_far(config, round_trip, 100_000_000, &room);
+    let mut window = 65_535;
+    // Each round trip the client sends all that its window allows, and what it may send then is what is counted.
+    for expected in [2, 4, 8, 15, 15, 15] {
+        now += round_trip;
+        send_body(&mut server, window, now);
+        assert_eq!(held(&room), window);
+        assert_eq!(take_all(&mut server, now), window);
+        window = granted(&server.take_output(), 1) as usize;
+        assert_eq!((window, held(&room)), (expected * 65_535, expected * 65_535));
+    }
+    // A part of it goes back as it is taken and not only half of it at once, which a client would wait a round trip for.
+    send_body(&mut server, 65_535, now);
+    assert_eq!(take_all(&mut server, now), 65_535);
+    assert_eq!(granted(&server.take_output(), 1), 65_535);
+    // A caller that takes nothing holds what the window lets the client send, and a client that sends more is still reset.
+    send_body(&mut server, MOST, now);
+    assert_eq!(granted(&server.take_output(), 1), 0);
+    assert_eq!(held(&room), MOST);
+    server.receive(&data(1, b"x", false), now).unwrap();
+    assert_eq!(rst_code(&server.take_output(), 1), Some(ErrorCode::FLOW_CONTROL_ERROR.0));
+    server.refuse(1, now);
+    assert_eq!(held(&room), 0);
+}
+
+#[test]
+fn the_window_of_a_body_in_pieces_stays_where_more_would_not_help() {
+    let round_trip = Duration::from_millis(100);
+    // What the client may send in all once it has sent one window, which took `took` until the caller had taken it.
+    let after = |config: ServerConfig, length: usize, took: Duration, room: usize| {
+        let room = wide_room(room);
+        let (mut server, now) = start_far(config, round_trip, length, &room);
+        let now = now + took;
+        send_body(&mut server, 65_535, now);
+        assert_eq!(take_all(&mut server, now), 65_535);
+        let window = granted(&server.take_output(), 1) as usize;
+        assert_eq!(held(&room), window);
+        window
+    };
+    let config = ServerConfig::default;
+    assert_eq!(after(config(), 10_000_000, round_trip, 1 << 30), 131_070);
+    // A line, or a caller, that is slower than the window.
+    assert_eq!(after(config(), 10_000_000, round_trip * 2, 1 << 30), 65_535);
+    // The rest of the body fits the window as it is.
+    assert_eq!(after(config(), 131_070, round_trip, 1 << 30), 65_535);
+    // There is room for the body and not for more, and the upload goes on.
+    assert_eq!(after(config(), 10_000_000, round_trip, 131_069), 65_535);
+    // The caller says that it stays.
+    assert_eq!(after(ServerConfig { max_piece_window: 0, ..config() }, 10_000_000, round_trip, 1 << 30), 65_535);
+}
+
+#[test]
+fn small_frames_of_a_body_in_pieces_wait_in_no_more_memory_than_their_window() {
+    let room = wide_room(1 << 30);
+    let (mut server, now) = start_far(ServerConfig::default(), Duration::ZERO, 1_000_000, &room);
+    let mut bytes = Vec::new();
+    for at in 0..9_362 {
+        bytes.extend_from_slice(&data(1, &[at as u8; 7], false));
+    }
+    server.receive(&bytes, now).unwrap();
+    // `take_all` holds each piece's memory to a window's.
+    assert_eq!(take_all(&mut server, now), 65_534);
 }

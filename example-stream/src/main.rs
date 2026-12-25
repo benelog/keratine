@@ -11,7 +11,7 @@
 //! - `/quiet` says one line and then nothing for as long as its client stays, as a long poll does that nothing answers yet,
 //!   for `tools/vanish/run.sh`.
 //! - `/sha256` hashes what is sent to it with PUT, as `curl -T FILE` does, up to 8 GiB, of which the server holds 64 KiB at
-//!   a time.
+//!   a time, or up to 4 MiB over HTTP/2 from far away, for `tools/far/run.sh`.
 //! - `/` is a page that shows them, with the browser's `EventSource`.
 
 use std::io::Write;

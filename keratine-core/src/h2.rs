@@ -31,6 +31,7 @@
 //! which `kera_h2` gives out by itself, and a worker gives its sink what has come whenever `due` finds some, one piece
 //! after another, with no lock held (`feed`). The stream's window opens again as the sink comes back for more, so a slow one
 //! holds back its own client's stream, and the connection's window, which the streams share, isn't held at all.
+//! One whose sink keeps up on a long way gets a larger window from what the `Budget` has to spare (#196).
 
 use std::collections::VecDeque;
 use std::net::{Shutdown, SocketAddr};

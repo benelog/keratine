@@ -23,11 +23,14 @@
 //! A body needn't fit in memory: a request whose head the caller's `HeadCheck` says to give in pieces is given out as
 //! `Event::Head` before its body, and the caller takes that with `take_body` as it comes. What it hasn't taken is held to
 //! the stream's window, which opens again only as the caller comes back for more, so a slow caller holds back that stream
-//! and no other: the connection's window goes back as DATA comes, as for every body.
+//! and no other: the connection's window goes back as DATA comes, as for every body. A window lets a client send no more
+//! than its bytes in a round trip, so where the caller takes half of one within two round trips it grows, twofold each
+//! time and up to `max_piece_window`, as far as the `Room` has some to spare (`growth`).
 //!
 //! There is no clock here: `receive`, `respond` and `expire` take the time, and `expire` enforces the timeouts.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -50,7 +53,11 @@ pub struct ServerConfig {
     pub max_concurrent_streams: u32,
     /// Each stream's receive window, sent as `SETTINGS_INITIAL_WINDOW_SIZE`; at least 65,535.
     pub stream_window: u32,
-    /// The connection's receive window, for all its streams together; at least 65,535.
+    /// The most that the window of a stream grows to while the caller takes its body in pieces as fast as it comes; no
+    /// more than `stream_window` keeps it as it is.
+    pub max_piece_window: u32,
+    /// The connection's receive window, for all its streams together; at least 65,535. It is given back as DATA comes,
+    /// so it holds a client back only by the round trip: what a connection holds is bounded by its streams' windows.
     pub connection_window: u32,
     /// Sent as `SETTINGS_MAX_HEADER_LIST_SIZE`, and the HPACK decoder's limit on a decoded field block.
     pub max_header_list_size: u32,
@@ -86,7 +93,8 @@ impl Default for ServerConfig {
         ServerConfig {
             max_concurrent_streams: 100,
             stream_window: DEFAULT_WINDOW,
-            connection_window: 1024 * 1024,
+            max_piece_window: 4 * 1024 * 1024,
+            connection_window: 16 * 1024 * 1024,
             max_header_list_size: 16 * 1024,
             max_header_block: 16 * 1024,
             max_body_bytes: 10 * 1024 * 1024,
@@ -158,8 +166,8 @@ pub trait HeadCheck: Send + Sync {
 pub enum BodyPart {
     /// Nothing more has come yet.
     Waiting,
-    /// All that has come since the last piece, no longer than the stream's window; the body is whole if `is_last`, and
-    /// only then may `bytes` be empty.
+    /// What has come since the last piece, no longer than `stream_window`, with the rest left for the next; the body is
+    /// whole if `is_last`, and only then may `bytes` be empty.
     Piece { bytes: Vec<u8>, is_last: bool },
     /// The body went past the limit that `takes_pieces` gave. What comes of it is dropped, and the caller answers.
     TooLarge,
@@ -170,13 +178,19 @@ pub enum BodyPart {
 /// Room for request bodies that many connections share, such as a server's budget of memory (`set_room`).
 ///
 /// A stream takes room for its body when its head comes, as much as its `content-length` says, or as its DATA comes
-/// if it has none, or a stream's window at most for one that is given in pieces, which holds no more; it gives the room back once its response has been handed in, or once it is refused or reset, so a
+/// if it has none, or a stream's window at most for one that is given in pieces, which holds no more, and as much again as
+/// that window grows by; it gives the room back once its response has been handed in, or once it is refused or reset, so a
 /// body counts from its head until it has been answered, its time in the caller's hands included. When the connection
 /// fails or is abandoned, the bodies still arriving give theirs back at once, and one in the caller's hands once it is
 /// answered, though the answer goes nowhere.
 pub trait Room: Send + Sync {
     /// Takes `bytes` more, if there is room for them; if there isn't, nothing changes.
     fn take(&self, bytes: usize) -> bool;
+    /// Takes `bytes` more for a body that goes on without them, only slower, if there is room to spare: an implementation
+    /// may keep some for the bodies that would be refused.
+    fn take_spare(&self, bytes: usize) -> bool {
+        self.take(bytes)
+    }
     /// Gives back `bytes` that `take` took.
     fn give(&self, bytes: usize);
 }
@@ -243,13 +257,19 @@ struct Stream {
     room: usize,
     /// The most bytes its body may have.
     max_body: u64,
-    /// Its body as the caller takes it, if it does so in pieces; `body` holds what the caller hasn't taken.
+    /// Its body as the caller takes it, if it does so in pieces, and then `body` stays empty.
     pieces: Option<Pieces>,
 }
 
 /// How far the caller has taken a body in pieces.
-#[derive(Clone, Copy, Default)]
 struct Pieces {
+    /// What has come and the caller hasn't taken, as the pieces that it will take.
+    arrived: Arrived,
+    /// The stream's window now, and how much of it has been given back since when, until that is half of it: from when the
+    /// caller first wanted the body.
+    window: u32,
+    returned: u32,
+    returned_since: Instant,
     /// The client waits for a 100 before it sends the body.
     awaits_continue: bool,
     /// The caller wants the body, so the client's time runs.
@@ -266,6 +286,43 @@ struct Pieces {
 enum Overrun {
     TooLarge,
     TimedOut,
+}
+
+/// The bytes of a body that wait for its caller, in chunks of at most a piece each, so that taking one copies nothing and
+/// lets its memory go.
+#[derive(Default)]
+struct Arrived {
+    chunks: VecDeque<Vec<u8>>,
+    length: usize,
+}
+
+impl Arrived {
+    /// Adds `data` behind the rest. No chunk takes memory for more than `most` bytes, so many small frames take no more than
+    /// a few large ones.
+    fn push(&mut self, data: &[u8], most: usize) {
+        self.length = self.length.saturating_add(data.len());
+        let mut data = data;
+        while !data.is_empty() {
+            let is_full = self.chunks.back().is_none_or(|last| last.len() >= most);
+            if is_full {
+                self.chunks.push_back(Vec::new());
+            }
+            let Some(last) = self.chunks.back_mut() else { return };
+            let (now, later) = data.split_at(data.len().min(most.saturating_sub(last.len()).max(1)));
+            if last.capacity() - last.len() < now.len() {
+                let wanted = last.capacity().saturating_mul(2).min(most).max(last.len() + now.len());
+                last.reserve_exact(wanted - last.len());
+            }
+            last.extend_from_slice(now);
+            data = later;
+        }
+    }
+
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        let chunk = self.chunks.pop_front()?;
+        self.length = self.length.saturating_sub(chunk.len());
+        Some(chunk)
+    }
 }
 
 impl Stream {
@@ -286,34 +343,55 @@ impl Stream {
     /// Whether the client has let the caller wait for more of the body since `since`.
     fn is_awaited(&self) -> bool {
         self.is_giving_pieces()
-            && self.body.is_empty()
-            && self.pieces.is_some_and(|pieces| pieces.is_wanted && pieces.lent == 0)
+            && self.pieces.as_ref().is_some_and(|pieces| pieces.arrived.length == 0 && pieces.is_wanted && pieces.lent == 0)
     }
 
     /// The bytes to give back to the stream's window: of a body in pieces, those that the caller is done with.
     fn returnable(&self) -> u32 {
-        match self.pieces {
+        match &self.pieces {
             Some(pieces) if !self.refusing => {
-                let held = self.body.len().saturating_add(pieces.lent);
+                let held = pieces.arrived.length.saturating_add(pieces.lent);
                 self.taken.saturating_sub(u32::try_from(held).unwrap_or(u32::MAX))
             }
             _ => self.taken,
         }
     }
 
+    /// How much larger a window of the body in pieces is worth having now that `count` bytes of it go back. Each time that
+    /// half of it has: as much again, up to `most`, if that took less than two of the client's `round_trip`s, since a client
+    /// that the window holds back sends one window in each. A caller that is slower than the line, or a line that is slower
+    /// than the window, takes longer. None for a body whose rest fits the window as it is.
+    fn growth(&mut self, count: u32, round_trip: Option<Duration>, most: u32, now: Instant) -> u32 {
+        let left = self.content_length.unwrap_or(self.max_body).saturating_sub(self.received);
+        let Some(pieces) = &mut self.pieces else { return 0 };
+        pieces.returned = pieces.returned.saturating_add(count);
+        if pieces.returned < pieces.window / 2 {
+            return 0;
+        }
+        let took = now.saturating_duration_since(pieces.returned_since);
+        pieces.returned = 0;
+        pieces.returned_since = now;
+        if left <= u64::from(pieces.window) || round_trip.is_none_or(|round_trip| took >= round_trip.saturating_mul(2)) {
+            return 0;
+        }
+        pieces.window.min(most.saturating_sub(pieces.window))
+    }
+
     /// Lets go of what came of the body, and gives what that was of the bytes that the connection counts as buffered,
     /// where a body in pieces isn't.
     fn drop_body(&mut self) -> usize {
-        let held = std::mem::take(&mut self.body).len();
-        if self.pieces.is_some() { 0 } else { held }
+        if let Some(pieces) = &mut self.pieces {
+            pieces.arrived = Arrived::default();
+        }
+        std::mem::take(&mut self.body).len()
     }
 
     /// The response has been handed in: what more comes of a body in pieces is dropped.
     fn let_request_go(&mut self) {
         self.in_hand = false;
         self.room = 0;
-        if self.pieces.is_some() {
-            self.body = Vec::new();
+        if let Some(pieces) = &mut self.pieces {
+            pieces.arrived = Arrived::default();
             self.refusing |= !rules::remote_ended(self.state);
         }
     }
@@ -401,6 +479,9 @@ pub struct ServerConnection {
     inbox: Vec<u8>,
     has_preface: bool,
     has_settings: bool,
+    /// When the server's SETTINGS went to the output, and how long the client took to acknowledge them.
+    began: Instant,
+    round_trip: Option<Duration>,
     streams: Vec<Stream>,
     /// A response may wait for the client's windows; while this is false none does, and `waiting` needn't look.
     may_wait: bool,
@@ -480,7 +561,8 @@ impl ServerConnection {
         }
         let mut decoder = Decoder::new();
         decoder.set_max_header_list_size(config.max_header_list_size as usize);
-        let config = ServerConfig { stream_window, connection_window, ..config };
+        let max_piece_window = config.max_piece_window.max(stream_window).min(MAX_WINDOW);
+        let config = ServerConfig { stream_window, max_piece_window, connection_window, ..config };
         ServerConnection {
             config,
             encoder: Encoder::new().with_table_size(kera_hpack::DEFAULT_TABLE_SIZE).with_huffman(true),
@@ -489,6 +571,8 @@ impl ServerConnection {
             inbox: Vec::new(),
             has_preface: false,
             has_settings: false,
+            began: now,
+            round_trip: None,
             streams: Vec::new(),
             may_wait: false,
             data_last: 0,
@@ -656,7 +740,7 @@ impl ServerConnection {
             return Err(self.fail(code, reason));
         }
         self.send_all(now);
-        self.grant_windows();
+        self.grant_windows(now);
         self.tidy(now);
         Ok(())
     }
@@ -746,6 +830,9 @@ impl ServerConnection {
         let has_begun = stream.received > 0 || rules::remote_ended(stream.state) || stream.refusing;
         let mut is_awaited = false;
         if let Some(pieces) = &mut stream.pieces {
+            if !pieces.is_wanted {
+                pieces.returned_since = now;
+            }
             pieces.is_wanted = true;
             is_awaited = std::mem::take(&mut pieces.awaits_continue);
         }
@@ -775,15 +862,16 @@ impl ServerConnection {
             pieces.lent = 0;
             stream.since = now;
         }
-        if pieces.is_over || (stream.body.is_empty() && !is_whole) {
-            self.grant_windows();
+        if pieces.is_over || (pieces.arrived.length == 0 && !is_whole) {
+            self.grant_windows(now);
             return Ok(BodyPart::Waiting);
         }
-        let bytes = std::mem::take(&mut stream.body);
+        let bytes = pieces.arrived.pop().unwrap_or_default();
+        let is_last = is_whole && pieces.arrived.length == 0;
         pieces.lent = bytes.len();
-        pieces.is_over = is_whole;
-        self.grant_windows();
-        Ok(BodyPart::Piece { bytes, is_last: is_whole })
+        pieces.is_over = is_last;
+        self.grant_windows(now);
+        Ok(BodyPart::Piece { bytes, is_last })
     }
 
     /// Whether the stream is one that `take_events` gave out, that no answer has come for and that neither side has reset, so
@@ -798,8 +886,8 @@ impl ServerConnection {
         let Ok(at) = self.find_in_pieces(id) else { return true };
         let stream = &self.streams[at];
         let is_whole = rules::remote_ended(stream.state);
-        stream.pieces.is_some_and(|pieces| {
-            pieces.failure.is_some() || (!pieces.is_over && (is_whole || !stream.body.is_empty()))
+        stream.pieces.as_ref().is_some_and(|pieces| {
+            pieces.failure.is_some() || (!pieces.is_over && (is_whole || pieces.arrived.length > 0))
         })
     }
 
@@ -1003,7 +1091,7 @@ impl ServerConnection {
         }
         self.streams.retain(|stream| stream.in_hand);
         for stream in &mut self.streams {
-            stream.body = Vec::new();
+            stream.drop_body();
         }
         self.may_wait = false;
         // A body in hand was given out with its request, so none is left here.
@@ -1120,7 +1208,7 @@ impl ServerConnection {
             frame::HEADERS => self.on_headers(header, payload, now),
             frame::PRIORITY => self.on_priority(header, payload),
             frame::RST_STREAM => self.on_rst_stream(header, payload),
-            frame::SETTINGS => self.on_settings(header, payload),
+            frame::SETTINGS => self.on_settings(header, payload, now),
             frame::PUSH_PROMISE => Err((ErrorCode::PROTOCOL_ERROR, "PUSH_PROMISE from a client")),
             frame::PING => {
                 if header.stream != 0 {
@@ -1147,13 +1235,17 @@ impl ServerConnection {
         }
     }
 
-    fn on_settings(&mut self, header: FrameHeader, payload: &[u8]) -> Result<(), Fault> {
+    fn on_settings(&mut self, header: FrameHeader, payload: &[u8], now: Instant) -> Result<(), Fault> {
         if header.stream != 0 {
             return Err((ErrorCode::PROTOCOL_ERROR, "SETTINGS on a stream"));
         }
         if header.flags & frame::ACK != 0 {
             if !payload.is_empty() {
                 return Err((ErrorCode::FRAME_SIZE_ERROR, "a SETTINGS acknowledgement with a payload"));
+            }
+            // The one frame of the server's that every client answers at once, so no PING is needed.
+            if self.round_trip.is_none() {
+                self.round_trip = Some(now.saturating_duration_since(self.began));
             }
             return self.idle();
         }
@@ -1437,7 +1529,7 @@ impl ServerConnection {
             // The body's room is taken whole as the head comes, so that it is refused before the client sends it.
             self.give_out_early(at, Early::Busy);
         } else if in_pieces.is_some() {
-            self.give_out_head(at, is_awaited);
+            self.give_out_head(at, is_awaited, now);
         } else if is_awaited {
             // The client holds the body back until it hears that it is wanted (RFC 9110, 10.1.1). There is one such
             // answer for a stream at most, so `max_concurrent_streams` and `max_resets` bound them as they do streams.
@@ -1537,9 +1629,9 @@ impl ServerConnection {
             self.give_out_early(at, Early::TooLarge);
             return Ok(());
         }
-        if stream.pieces.is_some() {
-            // Its room was taken with its head, and the stream's window bounds what is held.
-            stream.body.extend_from_slice(data);
+        if let Some(pieces) = &mut stream.pieces {
+            // Its room was taken with its head and as its window grew, and that window bounds what is held.
+            pieces.arrived.push(data, self.config.stream_window as usize);
             if ends {
                 self.end_of_request(at);
             }
@@ -1582,10 +1674,21 @@ impl ServerConnection {
     }
 
     /// Gives a request's head out, for a caller that takes the body in pieces.
-    fn give_out_head(&mut self, at: usize, awaits_continue: bool) {
+    fn give_out_head(&mut self, at: usize, awaits_continue: bool, now: Instant) {
+        let window = self.config.stream_window;
         let stream = &mut self.streams[at];
         let Some(head) = stream.head.take() else { return };
-        stream.pieces = Some(Pieces { awaits_continue, ..Pieces::default() });
+        stream.pieces = Some(Pieces {
+            arrived: Arrived::default(),
+            window,
+            returned: 0,
+            returned_since: now,
+            awaits_continue,
+            is_wanted: false,
+            lent: 0,
+            is_over: false,
+            failure: None,
+        });
         stream.in_hand = true;
         self.events.push(Event::Head { stream: stream.id, head });
     }
@@ -1596,7 +1699,7 @@ impl ServerConnection {
         let stream = &mut self.streams[at];
         if let Some(pieces) = &mut stream.pieces {
             pieces.failure = Some(if matches!(why, Early::TimedOut) { Overrun::TimedOut } else { Overrun::TooLarge });
-            stream.body = Vec::new();
+            pieces.arrived = Arrived::default();
             stream.refusing = true;
             return;
         }
@@ -1622,15 +1725,31 @@ impl ServerConnection {
         if bytes == 0 {
             return true;
         }
-        let Some(room) = &self.room else { return true };
-        if !room.take(bytes) {
+        if self.room.as_ref().is_some_and(|room| !room.take(bytes)) {
             return false;
+        }
+        self.note_room(at, bytes);
+        true
+    }
+
+    /// As `take_room`, for a larger window, which the body can do without.
+    fn take_spare(&mut self, at: usize, bytes: usize) -> bool {
+        if self.room.as_ref().is_some_and(|room| !room.take_spare(bytes)) {
+            return false;
+        }
+        self.note_room(at, bytes);
+        true
+    }
+
+    /// Counts `bytes` that the `Room`, if there is one, gave the stream at `at`.
+    fn note_room(&mut self, at: usize, bytes: usize) {
+        if self.room.is_none() {
+            return;
         }
         self.reserved = self.reserved.saturating_add(bytes);
         if let Some(stream) = self.streams.get_mut(at) {
             stream.room = stream.room.saturating_add(bytes);
         }
-        true
     }
 
     /// Gives back what the streams no longer hold: the room of those answered, refused, reset or gone.
@@ -1655,8 +1774,11 @@ impl ServerConnection {
     /// Gives the connection and the streams their windows back, by WINDOW_UPDATE once half of one has been taken: the
     /// connection always, and each stream whose request
     /// is being dropped, and each that is still sending its body while the bodies held come to no more than
-    /// `max_body_bytes`, or else the oldest of them alone. A body in pieces gives back what its caller is done with.
-    fn grant_windows(&mut self) {
+    /// `max_body_bytes`, or else the oldest of them alone. A body in pieces gives back what its caller is done with, and
+    /// its window grows then if that is what holds its client back and there is room to spare (`growth`). One that has grown
+    /// still gives back as little as half of its first window at a time: half of the grown one would wait each time for the
+    /// round trip after, and the client would send half a window in each (#196).
+    fn grant_windows(&mut self, now: Instant) {
         if self.taken > 0 && self.taken >= self.config.connection_window / 2 {
             write::window_update(&mut self.output, 0, self.taken);
             self.receive_window += self.taken as i64;
@@ -1665,16 +1787,26 @@ impl ServerConnection {
         let oldest = self.streams.iter().filter(|stream| stream.is_receiving()).map(|stream| stream.id).min();
         let roomy = self.buffered <= self.config.max_body_bytes;
         let half = self.config.stream_window / 2;
-        for stream in &mut self.streams {
+        let (round_trip, most) = (self.round_trip, self.config.max_piece_window);
+        for at in 0..self.streams.len() {
+            let stream = &mut self.streams[at];
             let wanted = stream.refusing
                 || stream.is_giving_pieces()
                 || (stream.is_receiving() && (roomy || Some(stream.id) == oldest));
             let count = stream.returnable();
-            if count >= half && wanted && !stream.reset && !rules::remote_ended(stream.state) {
-                write::window_update(&mut self.output, stream.id, count);
-                stream.receive_window += count as i64;
-                stream.taken -= count;
+            if count < half || !wanted || stream.reset || rules::remote_ended(stream.state) {
+                continue;
             }
+            let growth = if stream.refusing { 0 } else { stream.growth(count, round_trip, most, now) };
+            let more = if growth > 0 && self.take_spare(at, growth as usize) { growth } else { 0 };
+            let stream = &mut self.streams[at];
+            if let Some(pieces) = &mut stream.pieces {
+                pieces.window += more;
+            }
+            // The window's bytes in all are no more than `pieces.window`, which the configuration keeps below 2^31.
+            write::window_update(&mut self.output, stream.id, count + more);
+            stream.receive_window += (count + more) as i64;
+            stream.taken -= count;
         }
     }
 

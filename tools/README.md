@@ -71,6 +71,18 @@ tools/vanish/run.sh bazel-bin/example-stream/stream /quiet
 
 Each takes about a minute, and waits 20 at most, or `$LIMIT` seconds.
 
+## An upload from far away
+
+`tools/far/run.sh STREAM_BINARY [ROUND_TRIP_MS] [MIB] [RUNS]` prints how fast curl's upload to `example-stream`'s `/sha256` goes over HTTP/1.1 and over HTTP/2 at a round trip of 100 ms, or another, as `notes/load.md` ("An upload from far away (#196)") records, and the server's peak memory so far.
+It needs `docker`, and the network once, for `curl` and `iproute2` in an image on `ubuntu:24.04`.
+The server and the client are two containers on a network that it makes, and `tc netem` delays what each sends inside its own network namespace, so nothing of the host's interfaces changes; containers, network and image are removed at the end.
+`AT_ONCE=4` sends four at once, on one connection over HTTP/2, and `RATE=100mbit` bounds the line.
+
+```sh
+bazel build --config=release //example-stream:stream
+tools/far/run.sh bazel-bin/example-stream/stream 100 32 3
+```
+
 ## The starters
 
 `tools/starter.sh [web] [sqlite]` does with `starter/web` and `starter/sqlite` what `README.md` ("Using Keratine in your project") tells a user to do, against the working tree, and prints `all starters passed` or what failed.

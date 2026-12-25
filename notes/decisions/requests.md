@@ -125,7 +125,8 @@ A stop until then, and a drain, let an upload go on, and its response says `Conn
 A client that has reset the connection is noticed while the sink isn't ready too, by `EPOLLERR` and `EPOLLHUP`; one that has only ended its side is noticed when the sink is ready again, since what it sent before is still to be read.
 
 **Memory.**
-An upload counts against `max_buffered_bytes` for what the server holds of it and not for its length: its `Content-Length` if that is less, and 64 KiB otherwise, which is what one turn reads over HTTP/1.1 and a stream's window over HTTP/2, from its head to its answer.
+An upload counts against `max_buffered_bytes` for what the server holds of it and not for its length: its `Content-Length` if that is less, and 64 KiB otherwise, which is what one turn reads over HTTP/1.1 and a stream's first window over HTTP/2, from its head to its answer.
+Over HTTP/2 one whose window has grown counts for the window that it has, at most 4 MiB ("A window that grows (#196)" below).
 So it is refused at the head or not at all, and an upload that has begun is never cut for another's sake.
 The budget is never less than those 64 KiB when a route takes a body in pieces, as it is never less than `max_body_bytes`.
 A piece is what has come, so it is cut anywhere, is at most about 64 KiB and is never empty.
@@ -134,9 +135,36 @@ Over HTTP/1.1 the chunks that have come are joined into one piece, since a clien
 **Holding the client back.**
 The next bytes are read when the sink has returned, so over HTTP/1.1 the socket's buffers fill and the client waits.
 Over HTTP/2 the stream's window of 65,535 bytes is given back when the worker comes back for the next piece, so a slow sink stops its own stream at one window.
-The connection's window of 1 MiB is given back as the bytes come and not as they are taken, so a slow sink never holds back another stream: at most `max_concurrent_streams` windows, each counted in the budget, are held for that.
+The connection's window of 16 MiB is given back as the bytes come and not as they are taken, so a slow sink never holds back another stream: at most `max_concurrent_streams` windows, each counted in the budget, are held for that.
 Tying the connection's window to the sinks as well was rejected: sixteen slow uploads would have stopped every other request of a proxy's one connection.
-The price is on a long way: one window a round trip is 640 KB/s at 100 ms, where HTTP/1.1 has the kernel's window.
+
+**A window that grows (#196).**
+One window a round trip was 640 KB/s at 100 ms, however fast the line, where HTTP/1.1 has the kernel's window, which grows, and moved 14 MB/s ("An upload from far away (#196)" in `load.md`).
+So the window of a stream whose sink takes the body doubles while it is what holds the client back, from 65,535 bytes up to 4 MiB, and an upload over HTTP/2 now goes at 18 MB/s there.
+The rule is that of QUIC's flow control in Google's quiche: if half of the window has been given back in less than two round trips, the client is waiting for the window, since it sends one in each.
+A sink that is slower than the line, and a line that is slower than the window, take longer, so their uploads stay small; so does one whose rest fits the window as it is.
+The round trip is how long the client took to acknowledge the server's SETTINGS, which every client does at once, so no PING is sent; a client that is late with it gets a larger window sooner, which is counted as any other.
+A client that never acknowledges keeps the first window.
+
+- **What the window lets the client send is counted before the client is told.**
+  Each growth takes as much of `max_buffered_bytes` first, through `kera_h2::Room::take_spare`, and gives it back with the rest once the request is answered; where there is none, the window stays and the upload goes on as before.
+  A growth is taken only while no more than half of the budget is held with it, so that a few fast uploads don't have the next request refused with a 503 for bytes that only make them faster.
+  A window never shrinks, so a sink that keeps up at first and then stops holds up to 4 MiB, all of it counted.
+- **The body waits in chunks of a piece each**, so a sink still gets 64 KiB at most, a chunk's memory goes as it is taken, and none is reserved past a chunk's length.
+- **A grown window is given back 32 KiB at a time, as the first is, and not by halves.**
+  By halves it moved half a window a round trip: what came just short of a half waited for the bytes of the next round trip to bring it over, and 4 MiB gave 16.8 MB/s where it now gives 25.
+- **The connection's window is 16 MiB, for every connection.**
+  It is given back as DATA comes, so it never bounded what is held, only how much all uploads of a connection send in a round trip: at 1 MiB, four uploads at once had 5 MB/s together at 100 ms, whatever their own windows.
+  What is held is bounded by the streams' windows and `max_body_bytes`, as before.
+
+How others choose, as their sources were on 25 December 2026: Go's `http2` server gives every stream 1 MiB and the connection 1 MiB, both settings; nginx starts a stream at 64 KiB (`http2_body_preread_size`) and opens it to 2^31 - 1 once it reads the body, which it can since it writes what comes to a file, or to its buffer's size where the body isn't buffered, and gives the connection 2^31 - 1.
+
+Rejected:
+
+- One larger window for every upload, as Go's: at 1 MiB, 128 slow uploads would take the whole budget of a container of 512 MiB, where they take 8 MiB of it, and it still bounds a fast one at 10 MB/s.
+- A setting of the route or of `ServerConfig`: the right number depends on each client's distance, which who writes the route doesn't know, and `max_buffered_bytes` already says how much memory there is.
+  `kera_h2::ServerConfig::max_piece_window` is there for a program that takes `kera-h2` alone.
+- Growing the windows of bodies that are taken whole: they are held for their length anyway, so it needs no memory, but it is another change.
 
 **`body_timeout` bounds each wait, and not the body.**
 A gigabyte takes an hour on a slow line, and no one number fits every upload.
@@ -158,6 +186,8 @@ Rejected: a call for each frame as it comes, since the connection's lock would b
 
 **Tests.**
 `keratine-core/src/upload_tests.rs` has each of the above over both protocols, on real sockets: a body of 5 MiB in pieces with a request pipelined behind it, a chunked one whose framing comes a byte at a time, whose chunks are longer than a turn and whose trailers are dropped, the limits, a refusal at the head and the 100, an early answer, a client that leaves in each of six ways with the drop on a worker, forty slow uploads on two workers beside a route that answers, a sink that isn't ready, the 408 after one wait and not after six, a stop that lets them end and one that cuts them, and the budget.
+`a_far_uploads_window_grows_and_a_sink_that_stops_leaves_no_more_than_the_budget_counts` has a client acknowledge SETTINGS a second late, as one that is far away does, and its sink stop halfway: what the client could send and the sink hasn't taken, more than four first windows, is no more than the budget counts, which is no more than half of it.
+With the growth not counted it failed with `4128705 left, 65535 counted`, and with growth from the other half of the budget too it failed as well; it passed 24 runs of 24 beside twelve busy loops.
 `kera-h2/src/server_tests.rs` has the protocol's side, `keratine-tls` a body of 12 MB over TLS and in cleartext, and `keratine-otel` the statements of two uploads that share workers, each in its own request's span.
 
 **Measured** with `example-stream`'s `/sha256`, which hashes what `curl -T` sends, on 25 December 2026: 1 GiB arrived whole, by its `sha256sum`, over HTTP/1.1 with a length and in chunks and over HTTP/2, in a server whose resident memory never passed 6.1 MB, and a hundred slow uploads at once left its 32 workers free to answer `/` in half a millisecond ("A 1 GiB upload, taken as it comes (#188)" in `load.md`).

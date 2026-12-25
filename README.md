@@ -51,6 +51,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 * **Uploads larger than memory.**
   `app.upload(Method::Put, "/files/{name}", 1 << 40, handler)` runs its handler on the request's head, which refuses or gives a sink, and the server gives the sink the body as it comes, some 64 KiB at a time, over HTTP/1.1 and HTTP/2.
   A worker is held only while a piece is handled, so a server has many more slow uploads than threads, and a sink that isn't ready holds its own client back.
+  Over HTTP/2 the window of a stream whose sink keeps up grows with the client's distance, up to 4 MiB, from what `max_buffered_bytes` has to spare, so an upload from far away isn't held to 64 KiB a round trip.
 * **JSON from one list of fields.**
   `json_fields!(Todo { id: "id", created_at: "createdAt" })` writes the code that turns a struct into JSON and reads it back, or one of the two alone, and a field of the struct that the list forgets is a compile error.
   A body that doesn't fit answers 400 with the path to what is wrong, as `field '[2].title' is not a string`.

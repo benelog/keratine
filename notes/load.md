@@ -1428,3 +1428,33 @@ The sink is what the rate waits for: one worker at a time hashes, at about 150 M
 A body in memory would have taken the gigabyte.
 
 A hundred uploads at once of 400,000 bytes, each held to 40 KB a second by `--limit-rate`, half over each protocol, on the default 32 workers: `GET /` beside them took 0.4 to 0.6 ms, each upload ended after some ten seconds with the right hash, and the server's peak was 8.5 MB.
+
+## An upload from far away (#196)
+
+Measured on 25 December 2026 on the 8-core laptop, a Core Ultra 7 258V with Linux 7.0, at a load average of 2 to 11, with `example-stream` at `--config=release`: before, at `6279c0e`, and after, with the window that grows ("A request's body as it comes (#188)", "A window that grows (#196)", in `decisions/requests.md`).
+`tools/far/run.sh BINARY 100 32 2`, twice for each binary in turn, sent 32 MiB of random bytes with curl 8.5.0 to `/sha256`, between two containers whose own interfaces `tc netem` delays by 50 ms each way, with nothing else to bound the line.
+The time has the connection's opening in it, and every answer was `sha256sum`'s hash.
+
+| Round trip of 100 ms, four runs of each | Before | After |
+|---|---|---|
+| HTTP/1.1 | 13.7, 10.0, 13.7 and 8.5 MB/s | 13.8, 13.2, 14.3 and 14.3 MB/s |
+| HTTP/2 | 637, 641, 636 and 641 KB/s | 18.2, 18.3, 18.3 and 19.0 MB/s |
+
+Before, HTTP/2 moved one window of 65,535 bytes a round trip, as calculated.
+Nothing changed over HTTP/1.1, whose rate is the kernel's and curl's; in a few of the runs below it took two to six times as long as in the others, which wasn't looked into.
+
+How large the window may grow, and the connection's, with 64 MiB, five runs of each at a round trip of 100 ms, from a build that read both sizes from its environment:
+
+| The stream's window grows to | HTTP/2 | The server's peak memory after the first upload, and after the fifth |
+|---|---|---|
+| 1 MiB | 9.3 to 9.4 MB/s | 5.0 and 14.1 MB |
+| 2 MiB | 16.2 to 16.6 MB/s | 5.9 and 20.5 MB |
+| 4 MiB | 22.9 to 25.3 MB/s | 7.9 and 27.4 MB |
+
+HTTP/1.1 beside them had 18 to 20 MB/s in most runs, so 4 MiB is the first that isn't slower.
+The peak rises from one upload to the next because each thread's heap keeps what it once allocated; an earlier build that held more at a time levelled off after four or five uploads and stood at 51 MB after eight.
+
+Four uploads of 32 MiB at once, on one HTTP/2 connection, had 5.2 and 5.4 MB/s together with a connection's window of 1 MiB, and 26.4 and 28.1 MB/s with 16 MiB; on four connections over HTTP/1.1 they had 51 to 58 MB/s, since each has a congestion window of its own.
+
+With no delay, `tools/far/run.sh BINARY 0 1024 1`, twice for each in turn, gave 87 to 88 MB/s over HTTP/2 before and 167 and 179 MB/s after, against 162 to 170 MB/s over HTTP/1.1: at a window of 64 KiB the sink waited for each round trip even there.
+The server's peak was 4.4 and 3.8 MB before, and 10.3 and 5.9 MB after.
