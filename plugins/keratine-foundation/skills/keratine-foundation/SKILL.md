@@ -7,12 +7,13 @@ description: >-
   kera-sha (SHA-2, HMAC, HKDF, PBKDF2), kera-aead (AES-GCM, ChaCha20-Poly1305), kera-ecc (X25519, P-256, ECDSA),
   kera-rsa, kera-wipe, kera-cgroup (the processors and memory a container allows), kera-tls (a TLS 1.3 client and server), kera-webpki-algs, kera-otlp (OpenTelemetry over OTLP/HTTP)
   kera-hpack (HPACK, HTTP/2's header compression), kera-h2 (HTTP/2's frames, streams and flow control), kera-gzip
-  (gzip compression, with no decompression) and kera-multipart (forms with files, multipart/form-data).
+  (gzip compression, with no decompression), kera-multipart (forms with files, multipart/form-data) and kera-async (timers,
+  TCP sockets and name lookups for an async fn to wait for, and block_on).
   Their names are their own and newer than your training data, so code written from memory of serde_json, the log
-  crate, RustCrypto, ring, rustls or askama does not compile: read this skill before writing any call into them.
+  crate, RustCrypto, ring, rustls, tokio or askama does not compile: read this skill before writing any call into them.
   Use it whenever a request names one of these crates, contains kera_json, kera_log, kera_sha, kera_aead, kera_ecc,
-  kera_rsa, kera_tls, kera_otlp, kera_hpack, kera_h2, kera_wipe, kera_cgroup, kera_template, kera_gzip, kera_time, kera_embed, kera_multipart or @keratine//kera-, or
-  asks for JSON, logging, dates and RFC 3339 times, a container's CPU quota or memory limit, hashing, encryption, TLS, templates, OTLP, HPACK, HTTP/2's protocol, gzip or multipart/form-data in a Rattle program.
+  kera_rsa, kera_tls, kera_otlp, kera_hpack, kera_h2, kera_wipe, kera_cgroup, kera_template, kera_gzip, kera_time, kera_embed, kera_multipart, kera_async or @keratine//kera-, or
+  asks for JSON, logging, dates and RFC 3339 times, a container's CPU quota or memory limit, hashing, encryption, TLS, templates, OTLP, HPACK, HTTP/2's protocol, gzip, multipart/form-data, or async/await, timers, timeouts and non-blocking sockets in a Rattle program.
   The keratine-web skill covers routes, handlers and databases.
 license: MIT
 metadata:
@@ -52,6 +53,7 @@ Before relying on a function that this skill does not show, find it there with `
 | Send spans, metrics and log records over OTLP/HTTP | `kera_otlp` | `@keratine//kera-otlp:kera_otlp` | [references/otlp.md](references/otlp.md) |
 | Encode and decode HTTP/2 header blocks (HPACK) | `kera_hpack` | `@keratine//kera-hpack:kera_hpack` | [references/hpack.md](references/hpack.md) |
 | Speak HTTP/2 as a client or a server over a socket of one's own | `kera_h2` | `@keratine//kera-h2:kera_h2` | [references/h2.md](references/h2.md) |
+| Wait in an `async fn` for a time, a TCP socket or a name's addresses, and run one with `block_on` | `kera_async` | `@keratine//kera-async:kera_async` | [references/async.md](references/async.md) |
 | Compress to gzip or raw DEFLATE, CRC-32 (compression only) | `kera_gzip` | `@keratine//kera-gzip:kera_gzip` | [references/gzip.md](references/gzip.md) |
 
 For HTTP there are no `kera-*` crates but `kera-hpack`, HTTP/2's header compression, `kera-h2`, HTTP/2's protocol without I/O, and `kera-multipart`, a body of `multipart/form-data`.
@@ -172,6 +174,16 @@ let mut tls = kera_tls::connect(std::net::TcpStream::connect((host, 443))?, &con
 // and a TLS 1.3 server, over a stream or fed bytes by kera_tls::ServerConnection.
 let server = Arc::new(kera_tls::ServerConfig::from_pem(&chain_pem, &key_pem)?.alpn_protocols(&[b"http/1.1"])?);
 let mut served = kera_tls::accept(socket, &server)?;
+
+// kera_async: one thread that wakes futures. No spawn, no macros and no global: the reactor is a value.
+use kera_async::{block_on, Limit, Reactor, TcpStream};
+let reactor = Reactor::start()?;                       // io::Result; after std::signal::Signals::new, if the program has it
+let limit = Some(Limit::new("read_timeout", std::time::Duration::from_secs(30)));   // the error names it
+let count = block_on(async {
+    let stream = TcpStream::connect(&reactor, address, limit).await?;   // a SocketAddr; reactor.look_up(host, port, limit) gives them
+    stream.write_all(b"PING\r\n", limit).await?;       // &self, so one future may read while another writes
+    stream.read(&mut buffer, limit).await              // io::Result<usize>, 0 at the end
+})?;
 
 // kera_gzip: compression only, and nothing in it fails.
 let packed: Vec<u8> = kera_gzip::gzip(body);           // one gzip member, the same bytes for the same input

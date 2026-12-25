@@ -6,7 +6,8 @@ One part of the decisions; `notes/decisions.md` lists the others.
 
 A handler is a plain function on a worker, so one that waits 100 ms for another service holds its worker for 100 ms.
 #193 tried `async fn` handlers beside the plain ones, to see whether Rattle can run them, what they cost to build and what they gain.
-Nothing of it is on `main`: the code is on the branch `async-handlers-experiment`, at `88b4ab2`, whose server is as it was measured at `3625664`, with more tests since; whether to go on is the user's decision.
+Nothing of it is on `main`: the code is on the branch `async-handlers-experiment`, at `88b4ab2`, whose server is as it was measured at `3625664`, with more tests since.
+It recommended to wait, and on 25 December 2026 it was decided to go on all the same: "What a future waits for: `kera-async` (#204)" below is the first part, and #193 lists the others.
 
 **In short.**
 
@@ -193,6 +194,7 @@ In this order, since each needs the one before:
 1. **A reactor**: an `epoll` set for outgoing sockets that wakes a `Waker`, beside the timer that the branch has, with async connect, read and write over it.
    The server's `poll.rs` has the calls, but it is private to `keratine-core`, and the client and the drivers need it without that crate, so it would be a `kera-*` crate.
    Looking up a name blocks in std's `to_socket_addrs`, so it needs a thread, or async messages of its own.
+   Done in #204: "What a future waits for: `kera-async` (#204)" below.
 2. **`kera-tls`'s client.**
    The server's side is a state machine already, `ServerConnection`, which takes and gives bytes; the client's `handshake`, `TlsStream` and `Records` are written over a blocking `Read + Write`, and need the same shape.
    That code touches secrets, so its machine code is read again.
@@ -214,3 +216,94 @@ In this order, since each needs the one before:
 A database's handlers gain least: the pool's connections, about as many as the workers by default, bound them next, so a handler that no longer waits for a worker waits for a connection.
 
 Not tried on the branch: an async handler over TLS, one with `keratine-otel`, one that takes its body as it comes (`App::upload`), and async filters.
+
+## What a future waits for: `kera-async` (#204)
+
+On 25 December 2026 it was decided to go on with #193, database drivers included, and this is its first part: a crate over std alone with timers, a TCP socket, name lookups and `block_on`.
+Nothing here uses it yet; #205 and #207 to #211 will.
+
+**How it is built.**
+A `Reactor` is one thread, which sleeps in `epoll_wait` until a socket is ready, the first timer's time comes, or an `eventfd` says that something changed.
+It wakes `Waker`s and polls no future, so the same socket serves a task of `keratine-core`'s workers and one under `block_on`.
+
+- **One thread does both sockets and timers.**
+  The branch's timer had a thread and a `Condvar` of its own; here the first timer's time is `epoll_wait`'s timeout, and a new timer raises the `eventfd` only if it comes before the time at which the thread wakes anyway.
+  Timers taken back don't wake it, so a stale time costs one look at nothing.
+- **A reactor is a value, passed to what needs it**, as the logger and the pool are, and no global.
+  Its thread ends with the last clone, socket and future that hold it.
+- **A socket is in the set from its making to its drop, and is armed for one event by each wait** (`EPOLLONESHOT`).
+  Linux looks at the socket as it is armed, so what came between a read that found nothing and the wait is reported, and no flag has to remember it.
+  A socket at rest in a pool reports nothing, and one whose peer broke it wakes the thread once and not over and over.
+- **Every wait has a place of its own**, by a number that is given once.
+  Several futures may wait for one socket, an event wakes all of them that it concerns, and one that is dropped takes back its own place only.
+  So when several requests share an HTTP/2 connection and the one that reads is dropped, the others needn't be told.
+- **A socket's token is such a number too, and not its descriptor.**
+  Linux gives a closed descriptor's number to the next socket, and the thread may hold an event of the old one by then; its token finds nothing.
+- **A socket is taken out of the set before it is closed.**
+  Linux does that by itself only once every copy of the descriptor is closed (`epoll(7)`), and after the close it can't be done any more.
+- **No lock is held while a waker is cloned, woken or dropped**, since each runs its owner's code, and the last owner of a task may drop the reactor itself there.
+
+**What a drop leaves.**
+Nothing in the set's arms, the timers or the questions; `Reactor::waits` counts them.
+A `read`, a `write` or a `wait` that is dropped while it waits has moved no byte, since the bytes move in the poll that ends it.
+A `write_all` may have written a part, so what holds the stream has to give it up, or keep count with `write`.
+
+**Limits have names.**
+`Limit::new("read_timeout", length)` goes with each wait, and the error says `nothing came for 30 s (read_timeout)`, as #162 has the drivers say.
+It holds one wait for the peer and begins again with the next; `Reactor::timeout` holds several together, such as a connection's addresses, its TLS handshake and its login.
+An `io::Error` from Rattle's std gives no access to what it was made from, so `ran_out` tells a limit from the kernel's own `ETIMEDOUT` by the error number that only the kernel's has.
+
+**Names are looked up on threads**, 4 at most by default (`ReactorConfig::lookup_threads`), since std's resolver blocks.
+A question starts a thread while there are fewer, and a thread ends when it finds no question, so a program that looks up nothing has none.
+A thread can't be stopped in the middle of a question, so names that no server answers can hold all of them for as long as the resolver tries, and the questions behind them wait or run out of time.
+An IP address needs no thread.
+
+**What was rejected.**
+
+- *Edge-triggered events, armed once*, as tokio has them: one system call fewer for each wait, and a readiness flag for each direction, whose clearing races with the next event.
+  The simpler one was taken without a measurement.
+- *A lock for each socket*, in place of one for the reactor: also left until a measurement asks for it.
+- *A waker for each direction of a socket*, as `poll_read` in tokio keeps: a second reader would take the first one's place, and the first would wait for ever.
+- *A name for connecting to a host*: the client tries its addresses within one limit for all, and the drivers give each address the limit, so the loop is theirs, over `look_up` and `connect`.
+- *`keratine-core`'s `poll.rs` moved here*: its poller asks for other events and shares its set between threads, so about 60 lines of system calls are there twice, until the server needs this crate anyway.
+- *An executor with `spawn`*: the server's workers are one, and `block_on` runs a program without a server.
+- *DNS messages of its own over the reactor*: std's resolver reads `/etc/hosts` and `/etc/resolv.conf` as the plain client does, and two resolvers could give two answers.
+
+**What the proof says**, and what the tests have to.
+The build proves the crate and its tests memory safe, with no contract, no answer by hand, no `unproved` and no `axioms`.
+It doesn't say that a wait ends once the socket is ready, so 22 bugs were planted, one at a time with the crate unproved, and a test failed for each:
+
+| Bug | Refused by |
+|---|---|
+| `block_on` forgets a wake that came before it sleeps | `a_wake_before_the_thread_sleeps_is_kept` and three more |
+| A nearer timer doesn't wake the thread | `a_nearer_time_wakes_the_thread_from_its_sleep` and five more |
+| The `eventfd` is cleared after the thread has read the timers | `a_timer_set_before_the_thread_sleeps_ends_its_sleep` |
+| A read waits before it tries | `what_is_ready_at_once_waits_for_nothing` |
+| A socket's token is its descriptor | `a_closed_descriptors_event_wakes_nobody_who_waits_for_its_successor` |
+| A socket isn't taken out of the set before it is closed | `a_copied_descriptor_leaves_nothing_in_the_set` |
+| A dropped `Sleep` stays in the queue | `a_dropped_read_takes_its_wait_back_and_has_read_nothing` and five more |
+| A dropped `Wait` stays with its socket | the same, `a_dropped_write_takes_its_wait_back` and two more |
+| A dropped `Wait` leaves the socket armed | the same two |
+| A dropped `Wait` takes another's place back | `a_socket_wakes_all_who_wait_for_it_and_only_those` |
+| A dropped question stays, or is asked all the same (two bugs) | `names_are_looked_up_on_a_few_threads_that_end` |
+| Threads for names have no limit | the same |
+| Those whom an event didn't concern aren't armed again | `a_socket_wakes_all_who_wait_for_it_and_only_those` |
+| A socket armed for one is not armed for a second | the same |
+| A second poll keeps the first one's waker | `a_later_poll_changes_whom_to_wake` |
+| An error alone ends no wait | `an_error_alone_ends_every_wait` |
+| A socket reports over and over, after a wait or from its making (two bugs) | `bytes_that_nobody_reads_keep_no_thread_busy`, `a_broken_socket_that_nobody_waits_for_keeps_no_thread_busy` |
+| A waker runs under the lock | `the_last_may_be_dropped_by_a_waker_on_the_reactors_thread` |
+| `connect` doesn't ask how it ended | `a_refused_connection_and_a_reset_one_say_so` |
+| The reactor's end doesn't wake its thread | `the_thread_ends_with_the_last_that_holds_the_reactor` |
+
+Five of the bugs passed the tests as they were first written, and a test was added or sharpened for each: a late clear of the `eventfd`, a socket that goes on reporting unread bytes, an error alone, another's place, and a waker under the lock.
+Two further changes made no bug: with an event that wakes one reader of several, or a socket that is taken for armed when it isn't, the next `epoll_ctl` puts it right.
+
+Each test ran 40 times in a row without a failure.
+None of them asks that something be quick: a wake that is lost is a test that waits for ever, which it gives up after 30 s.
+
+**Not measured**, since the machine was on its battery; to be measured later, on mains power:
+
+- What a wait costs in processor time, one `epoll_ctl` to arm it and one to give it up, against edge-triggered events.
+- Whether the one lock is contended with as many workers as processors, all waiting on sockets.
+- Whether a timer for each wait with a limit costs more than one for each socket.

@@ -420,6 +420,14 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   A closure whose result is written `-> Pending<'_>`, passed where a trait and not an `Fn` bound is asked for, gave `this has to work for every lifetime, and doesn't`.
 - **A lost wake is not a proof's concern.**
   A `Waker`'s methods promise nothing, so a program that never polls a future again is proved all the same; test a future that wakes its waker before it returns `Pending`, which is the wake that a server loses first.
+- **A whole reactor proved with no answer but the default tactic's.**
+  `kera-async` (#204) has `async fn`s that borrow a `&mut [u8]` over their waits, a hand-written `Future` that borrows its socket and holds an `Option` of another, `poll_fn` over a `Box::pin`ned generic future, wakers in a `BTreeMap` under a `Mutex`, and an `Arc<dyn Fn(String, u16) -> …>`; all passed on the first proved build.
+  Without `proofs/Lib.antt` the `requires` of `epoll_ctl_add`, `epoll_wait` and the like stayed open, as `epoll_ctl_add-requires-clause-bytes_4`.
+- **`io::Error` has no `get_ref`, so what it was made from can't be asked for.**
+  `library/std/src/io/error.rt` has `kind` and `raw_os_error` alone; an error of one's own of the kind `TimedOut` is told from the kernel's by `raw_os_error()`, which only the kernel's has (#204).
+- **A test finds what an `epoll` set holds in `/proc/self/fdinfo/FD`,** a line `tfd: 7 events: 40002001 data: 5` for each descriptor, which shows one that was left behind (#204).
+  A test that needs a descriptor used again opens its listener first, since `TcpListener::bind` takes the lowest free number as well as `connect` does.
+- **A connection that stays unfinished, with no network to lose packets in, takes a full listener:** `std::os::linux::listen(fd, 0)` on one that listens already makes its queue one connection long, and Linux then leaves the next `connect` in progress (#204).
 - **An `Arc<dyn T>` of another crate's trait, with `Send + Sync` as supertraits, proved with no answer, and so did a `Drop` on a struct that holds one.**
   `kera-h2`'s `trait Room: Send + Sync` (#63), held as `Option<Arc<dyn Room>>` in `ServerConnection`, which sits in a `Mutex` shared by threads and now has a `Drop` that gives its room back, took `keratine-core`'s `Budget` as `let room: Arc<dyn kera_h2::Room> = shared.budget.clone();`, and the build proved both crates as written.
 

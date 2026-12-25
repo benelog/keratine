@@ -85,7 +85,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   Rattle has no `include_bytes!`, so `embedded_files` writes a package's `static/` into a crate at build time, and `keratine-static` serves it from memory with a type by extension, an `ETag` that the build computed, a 304 for a client that has the file, and a 206 for one that asks for a byte range.
   With `gzip = True` the build also keeps a gzip copy of each file that shrinks, which a client that takes gzip gets with no compression at run time.
 * **Standalone pieces.**
-  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH, ECDSA P-256 and P-384 verification and ECDSA P-256 signing (`kera-ecc`), signature algorithms for rustls-webpki (`kera-webpki-algs`), a TLS 1.3 client and server (`kera-tls`), HPACK for HTTP/2 (`kera-hpack`), HTTP/2's frames, streams and flow control without I/O (`kera-h2`), a wipe for secrets (`kera-wipe`), the processors and the memory that a control group allows (`kera-cgroup`), dates, fixed-offset zones and RFC 3339 (`kera-time`), gzip compression (`kera-gzip`), forms with files (`kera-multipart`), files built into a program (`kera-embed`) and templates compiled to Rust (`kera-template`) depend on nothing but std, each other and the crates ported under `third_party/`, so any Rattle program can take them alone.
+  JSON (`kera-json`), SHA-1 and SHA-2 with HMAC and HKDF (`kera-sha`), RSA-OAEP and RSA signatures (`kera-rsa`), AES-GCM and ChaCha20-Poly1305 (`kera-aead`), X25519, P-256 ECDH, ECDSA P-256 and P-384 verification and ECDSA P-256 signing (`kera-ecc`), signature algorithms for rustls-webpki (`kera-webpki-algs`), a TLS 1.3 client and server (`kera-tls`), HPACK for HTTP/2 (`kera-hpack`), HTTP/2's frames, streams and flow control without I/O (`kera-h2`), a wipe for secrets (`kera-wipe`), the processors and the memory that a control group allows (`kera-cgroup`), dates, fixed-offset zones and RFC 3339 (`kera-time`), gzip compression (`kera-gzip`), forms with files (`kera-multipart`), a reactor whose timers, TCP sockets and name lookups an `async fn` can wait for (`kera-async`), files built into a program (`kera-embed`) and templates compiled to Rust (`kera-template`) depend on nothing but std, each other and the crates ported under `third_party/`, so any Rattle program can take them alone.
 * **Skills for coding agents.**
   Two Agent Skills, for the framework and for the standalone crates, install into Claude Code and Codex from this repository as a plugin marketplace ("AI coding agents" below).
 
@@ -122,6 +122,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `kera-h2` | `kera_h2` | HTTP/2 for a client and a server, without I/O: a proved frame parser, proved stream states and flow-control windows both ways, proved rules for what a client sends a server, a response's body whole or in parts, and limits against floods |
 | `kera-wipe` | `kera_wipe` | Overwrites secrets with zeros, in calls that the optimizer keeps |
 | `kera-cgroup` | `kera_cgroup` | The processors and the memory that a process may use, with a control group's CPU quota and memory limit read from cgroup v2 or v1, as Rust's std and the JVM read them |
+| `kera-async` | `kera_async` | What an `async fn` waits for: timers, timeouts, TCP connect, read and write with named time limits, and name lookups, woken by one thread over `epoll`, and `block_on`; the web framework doesn't use it yet |
 | `kera-gzip` | `kera_gzip` | gzip compression: `gzip`, `deflate` (raw RFC 1951) and `crc32`; it only compresses |
 | `kera-template` | `kera_template` | HTML and text templates, compiled at build time into typed Rust functions |
 | `kera-embed` | `kera_embed` | Files built into a program at build time, in place of `include_bytes!`, each with its SHA-256 and, if asked, a gzip copy |
@@ -277,6 +278,7 @@ build:release --@keratine//:release
 | gzip compression | `@keratine//kera-gzip:kera_gzip` |
 | Dates, zones as fixed offsets, RFC 3339 | `@keratine//kera-time:kera_time` |
 | The processors and the memory that a container allows | `@keratine//kera-cgroup:kera_cgroup` |
+| Timers, TCP sockets and names for an `async fn` to wait for | `@keratine//kera-async:kera_async` |
 | Responses sent as gzip, with no proxy in front | `@keratine//keratine-gzip:keratine_gzip` |
 | Calls from a page on another origin (CORS) | `@keratine//keratine-cors:keratine_cors` |
 | HTTPS for the server, with HTTP/2 by ALPN | `@keratine//keratine-tls:keratine_tls`, and see "HTTPS" below |
@@ -734,7 +736,7 @@ No module is left out of a proof with `unproved`.
 
 | What | Verdict |
 |---|---|
-| `kera-json`, `kera-multipart`, `kera-log`, `kera-time`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-webpki-algs`, `kera-tls`, `kera-wipe`, `kera-cgroup`, `kera-gzip`, `kera-otlp`, `kera-hpack`, `kera-h2`, `kera-template` and its compiler, `kera-embed` and its tool, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-libsql`, `keratine-migrate`, `keratine-sqlite` and its `sql`, `keratine-otel`, `keratine-gzip`, `keratine-cors`, `keratine-static`, `keratine-tls`, `keratine-test`, `example-stream` | Proved memory safe, every module, with their tests |
+| `kera-json`, `kera-multipart`, `kera-log`, `kera-time`, `kera-sha`, `kera-rsa`, `kera-aead`, `kera-ecc`, `kera-webpki-algs`, `kera-tls`, `kera-wipe`, `kera-cgroup`, `kera-async`, `kera-gzip`, `kera-otlp`, `kera-hpack`, `kera-h2`, `kera-template` and its compiler, `kera-embed` and its tool, `keratine-core`, `keratine-client`, `keratine-db`, `keratine-mysql`, `keratine-postgres`, `keratine-libsql`, `keratine-migrate`, `keratine-sqlite` and its `sql`, `keratine-otel`, `keratine-gzip`, `keratine-cors`, `keratine-static`, `keratine-tls`, `keratine-test`, `example-stream` | Proved memory safe, every module, with their tests |
 | `third_party/rustcrypto-sha2` and `third_party/cfg-if`, RustCrypto's SHA-2 compression ported to weigh against `kera-sha` (#24), which nothing else uses | Proved memory safe, with their tests |
 | `third_party/rustls-webpki` 0.104.0-alpha.9 (#34), `third_party/rustls-pki-types` 1.16.0 and `third_party/untrusted` 0.9.0, ported for `kera-tls` (#25), and the shims `third_party/zeroize` and `third_party/base64` | Proved memory safe, with their tests; pki-types' one unsafe call, whose `requires` its `proofs/` proves |
 | `keratine-mysql`'s, `keratine-postgres`'s, `keratine-libsql`'s, `keratine-migrate`'s, `kera-tls`'s and `keratine-client`'s `live_check`, and `kera-tls`'s `live_server` | Executables with an unconditional verdict |

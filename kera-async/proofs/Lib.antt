@@ -1,0 +1,4 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+-- The `requires` of the system calls in `system.rs`: buffers of the sizes that they name.
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
