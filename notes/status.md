@@ -18,7 +18,7 @@ No module is left out of a proof with `unproved`.
 
 `example-todo` links SQLite, so its verdict is conditional:
 
-- Rattle proves the program's MIR keeps `main`'s contract if each of the 27 functions in `keratine-sqlite/src/ffi.rs` is safe at any arguments, returns a valid value and doesn't exit.
+- Rattle proves the program's MIR keeps `main`'s contract if each of the 28 functions in `keratine-sqlite/src/ffi.rs` is safe at any arguments, returns a valid value and doesn't exit.
 - That is true of the handles that the driver passes, not of any integer: the C side trusts that a handle is one that `ksq_open` or `ksq_prepare` returned and that hasn't been closed, and that one thread uses it at a time.
 - The prover doesn't check that; the code does, by construction, and a reader can check it in one file:
   - `ffi` is private to `keratine-sqlite`.
