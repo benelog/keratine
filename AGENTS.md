@@ -60,7 +60,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
 - `tools/starter.sh` copies `starter/web` and `starter/sqlite` out of the checkout, one after the other, and builds, proves, tests and serves each against the working tree, in every build that they offer; `tools/README.md` says how long it takes.
   `bazel test //...` leaves `starter/` out, since each is a module of its own, so run the script after a change to `starter/`, `MODULE.bazel`, `.bazelversion`, a flag of the root `BUILD.bazel`, or a label or public name that a starter uses, and after moving to a newer Rattle.
 - `tools/rollout/run.sh TODO_BINARY 0 15` rolls `example-todo` out on a kind cluster under load with each drain and counts the failed requests; `tools/README.md` says what it needs.
-- `tools/vanish/run.sh STREAM_BINARY` shows how long `example-stream` holds the stream of a client that vanished from its network, in two containers that it starts and removes; `tools/README.md` says what it needs.
+- `tools/vanish/run.sh STREAM_BINARY` shows how long `example-stream` holds the stream of a client that vanished from its network, in two containers that it starts and removes, and with `/quiet` after the binary that of one to which nothing is sent; `tools/README.md` says what it needs.
 - `bazel run //kera-aead/bench:bench -- 5` measures how fast each AEAD seals, in turn; `notes/load.md` has the numbers.
 - `bazel run //kera-webpki-algs:bench -- CHAIN_PEM HOST` times rustls-webpki checking a chain with Keratine's signature algorithms; `notes/load.md` has the numbers.
 - `bazel run //kera-gzip/check -- OUT_DIR FILE...` compresses files with `kera-gzip` and times it, for `gunzip -c` to check; `notes/decisions/gzip.md` has the numbers.

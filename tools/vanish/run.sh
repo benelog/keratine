@@ -3,6 +3,7 @@
 #
 #   tools/vanish/run.sh STREAM_BINARY [PATH]         # e.g. bazel-bin/example-stream/stream /events
 #
+# /events sends something each second; /quiet says a line and then nothing, so only the server's probes tell (#195).
 # It needs docker. The server and the client are two containers on a network of their own, so nothing of the host's
 # network changes; the client reads the stream for a few seconds and is then disconnected from the network, so that the
 # server gets no FIN, no reset and no acknowledgement from it. What is timed ends as the server closes its socket.

@@ -302,6 +302,9 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **A test can stand in for a vanished peer with one whose window is closed.**
   `unshare -Urn` failed on Ubuntu with `write failed /proc/self/uid_map: Operation not permitted`, and a test has no network to take away, but Linux's `TCP_USER_TIMEOUT` counts a peer that reads nothing as it does one that is gone (#187).
   `std::os::linux::setsockopt_user_timeout(fd, 6, 18, Some(&millis.to_le_bytes()), 4)` proved in `keratine-core` with no answer; `tools/vanish/run.sh` has the real case, with containers.
+- **`/proc/net/tcp` shows that a socket is probed, and when next.**
+  `setsockopt_keepalive`, `setsockopt_keepidle`, `setsockopt_keepintvl` and `setsockopt_keepcnt` on a listener hold for what it accepts, and proved in `keratine-core` with no answer (#195).
+  The sixth field of the socket's line is `02:` and the hundredths of a second, in hexadecimal, until the next probe, which a test in the server's process reads.
 - **A `write_all` under `set_write_timeout` can take several times the limit.**
   Linux gives a write that ran out of time as a short one, `Ok` with a smaller count, if a part of it went into the buffers first, and `write_all` then writes the rest with the whole limit again: 40 MiB to a server that read nothing, in writes of 64 KiB, took 6.3 s under a limit of 2 s (#163).
   `keratine_db::Socket` takes a short write after the limit's length for the timeout that it is.

@@ -38,7 +38,8 @@
 //! clients over both protocols, past which the one that would wait longest is cut (`unsent.rs`).
 //!
 //! A client that vanishes without closing is found out by what it doesn't acknowledge: Linux ends its connection within a
-//! time that follows `write_timeout` (`acknowledge_within`, #187).
+//! time that follows `write_timeout` (`acknowledge_within`, #187). One to which nothing is sent, as while a streamed body
+//! is quiet, is sent probes to acknowledge (`probe_quiet`, #195).
 //!
 //! A response's body may be made as it is sent (`stream.rs`, #180): the worker that sends it asks its source for a piece
 //! once the socket has taken the one before. One whose source has nothing for now is parked with no deadline, and the
@@ -259,6 +260,14 @@ const UNACKNOWLEDGED_MARGIN_SECONDS: u64 = 1;
 /// The longest that such a time is set, in seconds. Linux gives up after about 15 minutes by itself
 /// (`net.ipv4.tcp_retries2`), and a longer one would replace that.
 const LONGEST_UNACKNOWLEDGED_SECONDS: u64 = 15 * 60;
+/// How long a connection is quiet before Linux probes whether its client is still there, at the longest: past the comment
+/// that a stream of events says after 15 quiet seconds, so that such a stream is sent no probe as well.
+const LONGEST_UNPROBED_SECONDS: u32 = 30;
+/// The longest between two probes that aren't answered.
+const LONGEST_BETWEEN_PROBES_SECONDS: u32 = 10;
+/// How many probes in a row go unanswered before Linux ends a connection for which `unacknowledged_millis` sets no time;
+/// where it sets one, that time counts instead.
+const PROBES: u32 = 4;
 /// How a HEAD request begins; a method is written in capitals (RFC 9110, 9.1).
 const HEAD_REQUEST: &[u8] = b"HEAD ";
 /// How long a connection whose request was refused may stay silent before it is closed, while the server drops what its
@@ -1158,6 +1167,7 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
         addresses.push(address);
         notes.push(listening_note(address, listen.secure.is_some()));
         listener.set_nonblocking(true)?;
+        probe_quiet(listener.as_raw_fd(), unacknowledged_millis(app.server_config().write_timeout));
         accepting.add(listener.as_raw_fd(), Interest::Always, listener_token(index))?;
         listeners.push(Listening { listener, secure: listen.secure });
     }
@@ -1749,6 +1759,36 @@ fn acknowledge_within(fd: RawFd, millis: u32) {
     const TCP_USER_TIMEOUT: u32 = 18;
     let Ok(descriptor) = u32::try_from(fd) else { return };
     let _ = linux::setsockopt_user_timeout(descriptor, IPPROTO_TCP, TCP_USER_TIMEOUT, Some(&millis.to_le_bytes()), 4);
+}
+
+/// How long a connection is quiet before Linux probes it, and how long after a probe that isn't answered it sends the next,
+/// in whole seconds, as Linux takes them.
+///
+/// Linux ends a probed connection by the time that `acknowledge_within` gave it, counted from when the client was last
+/// heard, and looks at that only when a probe is due (tcp(7), and measured in #195). So the times shrink with it, or a
+/// single lost probe would end the connection of a client that is alive.
+pub(crate) fn probe_seconds(unacknowledged: Option<u32>) -> (u32, u32) {
+    let Some(millis) = unacknowledged else { return (LONGEST_UNPROBED_SECONDS, LONGEST_BETWEEN_PROBES_SECONDS) };
+    ((millis / 2000).clamp(1, LONGEST_UNPROBED_SECONDS), (millis / 6000).clamp(1, LONGEST_BETWEEN_PROBES_SECONDS))
+}
+
+/// Has Linux probe the connections that a listener accepts while they are quiet, and end those whose client doesn't answer
+/// (`SO_KEEPALIVE`, tcp(7)). An accepted socket takes these options over from its listener, so they cost a connection no
+/// system call. A client that is alive answers in its kernel, whatever its program does. A socket that refuses isn't
+/// probed.
+fn probe_quiet(listener: RawFd, unacknowledged: Option<u32>) {
+    const SOL_SOCKET: u32 = 1;
+    const SO_KEEPALIVE: u32 = 9;
+    const IPPROTO_TCP: u32 = 6;
+    const TCP_KEEPIDLE: u32 = 4;
+    const TCP_KEEPINTVL: u32 = 5;
+    const TCP_KEEPCNT: u32 = 6;
+    let Ok(descriptor) = u32::try_from(listener) else { return };
+    let (idle, between) = probe_seconds(unacknowledged);
+    let _ = linux::setsockopt_keepidle(descriptor, IPPROTO_TCP, TCP_KEEPIDLE, Some(&idle.to_le_bytes()), 4);
+    let _ = linux::setsockopt_keepintvl(descriptor, IPPROTO_TCP, TCP_KEEPINTVL, Some(&between.to_le_bytes()), 4);
+    let _ = linux::setsockopt_keepcnt(descriptor, IPPROTO_TCP, TCP_KEEPCNT, Some(&PROBES.to_le_bytes()), 4);
+    let _ = linux::setsockopt_keepalive(descriptor, SOL_SOCKET, SO_KEEPALIVE, Some(&1u32.to_le_bytes()), 4);
 }
 
 /// Puts a connection in the table and arms its event. A connection that can't be watched is closed.

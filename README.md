@@ -65,7 +65,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 * **Bodies made as they are sent.**
   `Response::stream("text/csv", next)` calls `next` for each piece once the client has taken the last, so an export of any size holds a piece or two in memory and its first rows go before its last are read.
   `body_channel` gives a sender that any thread pushes into, for progress or events, and a client that listens to a quiet one holds no worker, over HTTP/1.1 and HTTP/2, so a server has many more listeners than threads.
-  A body that fails halfway ends so that its client can tell, and one whose client leaves frees what made it.
+  A body that fails halfway ends so that its client can tell, and one whose client leaves frees what made it, also when the client vanishes without a word while nothing is sent.
 * **Server-sent events.**
   `event_stream()` gives a handler its response and a sender that any thread sends an `Event` with, so a page follows progress or notifications with the browser's own `EventSource`.
   Listeners take no thread and no worker, a quiet stream says a comment every 15 seconds so that no proxy closes it, and a browser that comes back after a restart says the last id that it saw (`Request::last_event_id`).

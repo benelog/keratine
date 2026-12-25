@@ -95,7 +95,7 @@ Pieces aren't gathered into larger ones: each goes as it comes, since the server
 **A body that is quiet.**
 Over HTTP/1.1 its connection is parked, in its own phase, with an `epoll` event that says only that the peer has gone (`EPOLLRDHUP`), since bytes that come belong to a next request that nobody reads yet, and would report without end.
 A client that closes its own side alone and goes on reading counts as gone; no browser and no common client does that, and telling it from one that left takes a write.
-A client that vanishes with no FIN shows only when something is written to it, so a program whose stream may be quiet for long sends something now and then, or has the server ask it again (`longest_quiet`, #181).
+A client that vanishes with no FIN is found out by Linux's probes, about a minute later by the defaults ("A client that vanishes while its body is quiet (#195)" in `limits.md`), so a program needs to send nothing for that; one whose stream goes through a proxy still sends something now and then, or has the server ask it again (`longest_quiet`, #181).
 The waker puts the connection into its shard's queue of work, as an HTTP/2 connection with requests waiting is put there.
 Arming `EPOLLOUT` from the waking thread was rejected, since it races the worker that parks the connection, and needs the table's lock on a thread of the program's.
 A wake that comes between `NotYet` and the parking isn't lost: it sets a flag (`Bell`), which the worker looks at after it has parked the connection.
@@ -169,7 +169,7 @@ An `EventSource` then comes back by itself with the last id that it got, and a p
   Left out until something needs it; `body_channel` takes one.
 
 **The server asks a quiet stream again, so nobody sends the comment.**
-A quiet stream needs a line now and then: a proxy closes a connection that says nothing for 30 to 60 seconds, and a client that vanished without closing shows only when something is written to it.
+A quiet stream needs a line now and then: a proxy closes a connection that says nothing for 30 to 60 seconds, and behind one the server's own probes (#195) reach the proxy alone.
 The standard suggests a comment every 15 seconds or so.
 `BodySource::longest_quiet` is how long a source may be left alone after a `NotYet` before the server asks it again, and the source of `event_stream` gives a comment when it is asked and has said nothing for 15 seconds.
 The poller wakes four times a second in any case, and once a second it looks through one list of such bodies and has a worker ask those whose time has come, so a listener costs an entry in the list and, while it is quiet, one short turn of a worker every 15 seconds.

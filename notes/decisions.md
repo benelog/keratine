@@ -20,7 +20,7 @@ The limit was 300 lines until 21 December 2026, set when one file of 1,094 lines
 - `decisions/server.md`, how the server takes connections and answers them: "The server", "Where it listens, in the log and in the error (#169)".
 - `decisions/workers.md`, the server's workers: "Shards of workers, and how many (#59)", "Processors and memory from the control group (#67)".
 - `decisions/stopping.md`, stopping the server: "Stopping on a signal, within a deadline (#56)", "Draining before stopping, for Kubernetes (#62)", "A drain from code, and a readiness route (#75)".
-- `decisions/limits.md`, the server's limits: "Limits on connections, bodies and waiting requests (#63)", "The soft limit on descriptors (#79)", "The byte limit in a container (#80)", "Responses that wait for their clients (#122)", "A client that vanishes (#187)".
+- `decisions/limits.md`, the server's limits: "Limits on connections, bodies and waiting requests (#63)", "The soft limit on descriptors (#79)", "The byte limit in a container (#80)", "Responses that wait for their clients (#122)", "A client that vanishes (#187)", "A client that vanishes while its body is quiet (#195)".
 - `decisions/https.md`, HTTPS in the server: "HTTPS: TLS from a crate beside the server (#39)".
 - `decisions/observers.md`, observers and OpenTelemetry: "Observers, and OpenTelemetry in a crate of its own".
 - `decisions/logging.md`, logging: "Logging: `kera-log`, a logger passed as a value", "Writing logs from a thread of their own (#58)", "When the writer wakes, and how long a record waits (#70)", "A log file at the file size limit (#77)", "A queue for each thread that logs (#82)".

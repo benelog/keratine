@@ -378,6 +378,64 @@ fn a_client_that_rests_for_less_than_write_timeout_gets_its_whole_download() {
     server.stop();
 }
 
+#[test]
+fn a_quiet_connection_is_probed_within_the_time_for_what_is_unacknowledged() {
+    let seconds = |write_timeout| crate::server::probe_seconds(crate::server::unacknowledged_millis(write_timeout));
+    assert_eq!(seconds(ServerConfig::default().write_timeout), (30, 10));
+    // Of 11 seconds, so that a few probes fit in them.
+    assert_eq!(seconds(Duration::from_secs(5)), (5, 1));
+    assert_eq!(seconds(Duration::ZERO), (1, 1));
+    assert_eq!(seconds(Duration::from_secs(400)), (30, 10));
+    assert_eq!(seconds(Duration::MAX), (30, 10));
+}
+
+/// In how many hundredths of a second Linux probes the server's end of `client`, from `/proc/net/tcp` (proc(5)), or `None`
+/// if it has no such timer.
+fn next_probe(server: u16, client: &TcpStream) -> Option<u64> {
+    let port = client.local_addr().unwrap().port();
+    let ends = (format!(":{:04X}", server), format!(":{:04X}", port));
+    let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+    let line = table.lines().find(|line| {
+        let mut fields = line.split_whitespace().skip(1);
+        fields.next().is_some_and(|local| local.ends_with(&ends.0)) && fields.next().is_some_and(|peer| peer.ends_with(&ends.1))
+    });
+    let (kind, left) = line.unwrap().split_whitespace().nth(5).unwrap().split_once(':').unwrap();
+    // 2 is the timer of a socket that waits for no acknowledgement.
+    if kind == "02" { Some(u64::from_str_radix(left, 16).unwrap()) } else { None }
+}
+
+/// One that vanished takes a network to take away, which `tools/vanish/run.sh` has.
+#[test]
+fn a_client_that_is_alive_keeps_a_body_that_is_quiet_for_longer_than_its_probes_take() {
+    // Probed after a second, each second, and ended after 1.6 if no probe is answered.
+    let config = || ServerConfig { write_timeout: Duration::from_millis(300), ..config() };
+    let quiet_for = Duration::from_secs(5);
+
+    let (sender, is_dropped, response) = quiet(false);
+    let server = start(serving(config(), response));
+    let mut stream = send(server.port(), GET);
+    read_to(&mut stream, "first\r\n");
+    let (h2_sender, h2_is_dropped, response) = quiet(false);
+    let h2_server = start(serving(config(), response));
+    let mut client = h2_get(h2_server.port());
+    assert_eq!(h2_piece(&mut client).0, b"first");
+
+    wait_for("a probe is due", || {
+        [next_probe(server.port(), &stream), next_probe(h2_server.port(), &client.stream)].iter().all(|due| due.is_some_and(|due| due <= 110))
+    });
+    thread::sleep(quiet_for);
+    assert!(!is_dropped.load(Ordering::SeqCst) && !h2_is_dropped.load(Ordering::SeqCst));
+    sender.try_send("more").unwrap();
+    sender.finish();
+    assert_eq!(read_to(&mut stream, "0\r\n\r\n"), "4\r\nmore\r\n0\r\n\r\n");
+    h2_sender.try_send("more").unwrap();
+    assert_eq!(h2_piece(&mut client).0, b"more");
+    h2_sender.finish();
+    assert!(h2_piece(&mut client).1);
+    server.stop();
+    h2_server.stop();
+}
+
 /// An app whose body fails after a piece, and its log.
 fn failing() -> (Captured, App) {
     let memory = Captured::new("%level %logger %msg");

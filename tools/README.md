@@ -64,9 +64,12 @@ What it times ends as the server closes its socket, which it reads from `/proc` 
 ```sh
 bazel build //example-stream:stream
 tools/vanish/run.sh bazel-bin/example-stream/stream
+tools/vanish/run.sh bazel-bin/example-stream/stream /quiet
 ```
 
-It takes about a minute, and waits 20 at most, or `$LIMIT` seconds.
+`/events`, the default, sends something each second, and `/quiet` a line and then nothing, so that the server's probes alone find the client out ("A client that vanishes while its body is quiet (#195)" in the same file).
+
+Each takes about a minute, and waits 20 at most, or `$LIMIT` seconds.
 
 ## The starters
 

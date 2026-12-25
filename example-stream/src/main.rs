@@ -8,6 +8,8 @@
 //! - `/events` is a stream of server-sent events, one for each second, sent by one thread to every client. A client that
 //!   listens holds no worker. Its ids are the seconds since 1970, so a client that comes back, even to a server that was
 //!   started again meanwhile, gets the seconds that it missed.
+//! - `/quiet` says one line and then nothing for as long as its client stays, as a long poll does that nothing answers yet,
+//!   for `tools/vanish/run.sh`.
 //! - `/sha256` hashes what is sent to it with PUT, as `curl -T FILE` does, up to 8 GiB, of which the server holds 64 KiB at
 //!   a time.
 //! - `/` is a page that shows them, with the browser's `EventSource`.
@@ -18,7 +20,9 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kera_sha::{to_hex, Sha256};
-use keratine::{event_stream, with, App, Event, EventSender, HandlerResult, HttpError, Method, Request, Response, ServerConfig, Shutdown, Upload};
+use keratine::{
+    event_stream, with, App, BodySource, BodyWaker, Event, EventSender, HandlerResult, HttpError, Method, Piece, Request, Response, ServerConfig, Shutdown, Upload,
+};
 
 /// The most seconds that a client which comes back is told of.
 const MOST_MISSED: u64 = 60;
@@ -65,6 +69,29 @@ fn export(req: &Request) -> HandlerResult {
         Ok(Some(line.into_bytes()))
     });
     Ok(response.attachment("squares.csv"))
+}
+
+/// A line, and then nothing: no event wakes it, and with no `longest_quiet` nobody asks it again.
+struct Quiet {
+    has_spoken: bool,
+}
+
+impl BodySource for Quiet {
+    fn next(&mut self, _: &BodyWaker) -> Result<Piece, HttpError> {
+        if self.has_spoken {
+            return Ok(Piece::NotYet);
+        }
+        self.has_spoken = true;
+        Ok(Piece::Bytes(b"nothing yet\n".to_vec()))
+    }
+
+    fn is_endless(&self) -> bool {
+        true
+    }
+}
+
+fn quiet(_: &Request) -> HandlerResult {
+    Ok(Response::from_source("text/plain; charset=utf-8", Quiet { has_spoken: false }))
 }
 
 /// The hash of the body, as `sha256sum` prints it.
@@ -140,6 +167,7 @@ fn app(listeners: &Listeners) -> App {
     app.get("/export", export);
     app.upload(Method::Put, "/sha256", MOST_HASHED, sha256);
     app.get("/events", with(listeners, |listeners: &Listeners, req: &Request| listeners.add(req)));
+    app.get("/quiet", quiet);
     app.get("/", |_: &Request| Ok(Response::html(PAGE)));
     app.after(keratine_gzip::filter);
     app.log_requests();
@@ -182,6 +210,12 @@ mod tests {
         let export = client.get("/export?rows=3&delay=0");
         export.assert_status(200).assert_header("Content-Type", "text/csv; charset=utf-8");
         assert_eq!(export.text(), "id,square\r\n1,1\r\n2,4\r\n3,9\r\n");
+    }
+
+    #[test]
+    fn says_a_line_and_is_quiet() {
+        let app = app(&Listeners::new(0));
+        assert_eq!(next(&TestClient::new(&app).get("/quiet")), "nothing yet\n");
     }
 
     #[test]

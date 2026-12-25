@@ -251,14 +251,75 @@ So the bound is about a minute, and no exact one.
 What ends sooner than before: a client that is alive and reads nothing for a minute loses what is in the socket's buffer for it.
 That is an event stream whose page is suspended, which comes back with its `Last-Event-ID`, or the end of a download whose client pauses, which `write_timeout` would have cut had it been larger.
 
-**What is left for `SO_KEEPALIVE`.**
-The option counts only what was sent, so a connection that is never written to isn't covered.
-`head_timeout`, `body_timeout` and `idle_timeout` end those that wait for a client, and `event_stream` writes a comment after 15 quiet seconds.
-A body made as it is sent, by a source or a `BodySender` that is quiet and has no `longest_quiet`, is left: it has no deadline, so a client that vanishes meanwhile is kept until something is sent.
-It was left as it is, since such a program can send something or give a `longest_quiet`.
+The option counts only what was sent; a connection that is quiet is the next section's.
 
 **Tests**, in `keratine-core/src/stream_tests.rs`.
 `a_client_that_rests_for_less_than_write_timeout_gets_its_whole_download` pauses four times for three quarters of `write_timeout` with its window closed, longer in all than the option's time, and gets all of 24 MiB; with the option at half of `write_timeout` it was reset.
 `a_stream_whose_pieces_nobody_acknowledges_is_ended` stands in for a vanished client with one whose window is closed, which needs no network of its own; without the option its stream went on.
 `what_a_client_may_leave_unacknowledged_follows_write_timeout` has the sum and its bounds.
 The build proves the call's `requires` with no answer written.
+
+## A client that vanishes while its body is quiet (#195)
+
+`TCP_USER_TIMEOUT` counts only what was sent, so until #195 a client that vanished while nothing was sent to it was kept for as long as that lasted.
+`head_timeout`, `body_timeout` and `idle_timeout` end the connections that wait for a client, and `event_stream` writes a comment after 15 quiet seconds, so what was left was a body made as it is sent, by a source or a `BodySender` with no `longest_quiet`, such as a long poll or an export whose next row takes long.
+Its program had to know of it, to send something or give a `longest_quiet`.
+Now Linux probes every connection that is quiet for 30 seconds, and each 10 seconds after a probe that isn't answered (`SO_KEEPALIVE`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, tcp(7)), and ends one whose client hasn't been heard of for the 61 seconds that #187 set.
+
+**Measured** with `tools/vanish/run.sh` on 25 December 2026 on Linux 7.0, with `example-stream`'s `/quiet`, which says a line and then nothing.
+The client was disconnected about 5 seconds after that line.
+
+| | Before | After |
+|---|---|---|
+| `/quiet` over HTTP/1.1 | still open after 1,200 s | 65.5, 65.8, 65.8 s |
+| `/quiet` over HTTP/2, with `curl` as the client | not measured | 55.8 s |
+| `/events`, to which a second's event is always on its way | 62 to 80 s (#187) | 80.0 s |
+
+**What the two options do together**, measured with a small server in Python whose listeners had each combination, and a client that vanished about 2 seconds after the one piece it got.
+The times are for a client whose address no longer answers ARP, and for one whose packets go out and nothing comes back.
+
+| Idle, interval, count | `TCP_USER_TIMEOUT` | Ended after |
+|---|---|---|
+| None | None, or 61 s | not within 1,000 s |
+| 15 s, 15 s, 9 | None | 153, 154 s |
+| 15 s, 15 s, 4 | None | 77, 77 s |
+| 15 s, 15 s, 4 | 61 s | 61, 61 s |
+| 15 s, 15 s, 2 | 61 s | 61, 61 s |
+| 15 s, 15 s, 4 | 11 s | 31, 31 s |
+| 15 s, 15 s, 4 | 900 s | 906, 906 s |
+| 2 s, 2 s, 4 | 11 s | 12, 12 s |
+| 30 s, 10 s, 4 | 61 s | 61 to 71 s over four runs |
+| 30 s, 10 s, 4 | None | 71, 71 s |
+| 5 s, 1 s, 4 | 11 s | 11, 11 s |
+
+So the count is not looked at where the other option is set, as tcp(7) says, and Linux looks at that one's time only when a probe is due.
+The row of 15 and 11 seconds shows what follows: one probe was sent, and the next look ended the connection, so there a single lost packet would end the connection of a client that is alive.
+
+- **The times follow `write_timeout`, as #187's does.**
+  The first probe goes after half of the time for what is unacknowledged and the next ones after a sixth of it each, at most 30 and 10 seconds and at least one, so about four probes go unanswered before the end by the defaults, and more with a `write_timeout` of 5 seconds.
+  With one under 1.5 seconds, two lost packets in a row, or one, are enough.
+  With one of more than 449.5 seconds, `Duration::MAX` included, #187 sets nothing, and the count of 4 ends the connection after about 70 seconds.
+  That breaks no promise of a long `write_timeout`: probes are sent only when nothing waits for the client, and one that is alive answers them.
+  A `write_timeout` a little under that limit has the longest time, up to 15 minutes, since #187's time then counts.
+- **30 seconds, and not Go's 15.**
+  Go 1.27's `net/http` has probes on for every connection that it accepts, by `net.Listen`'s defaults of 15 seconds, 15 seconds and 9 (`net/dial.go`).
+  At 15 every quiet stream of events would be probed as its comment is about to go, which doubles what it costs, and a phone's radio is woken twice as often for any other quiet body, while the end comes no sooner than the 61 seconds.
+- **On every connection, set on the listener.**
+  An accepted socket takes the options over, as `getsockopt` showed on each, so they cost a connection no system call.
+  Setting them only while a body is quiet was rejected: it takes system calls each time that a body turns quiet and goes on, over HTTP/2 for a connection with many streams, and saves next to nothing, since an ordinary connection is closed by its own timeouts before 30 quiet seconds by the defaults.
+  A connection whose handler takes longer than that is probed too, which keeps a NAT's entry for it alive.
+- **Not a field of `ServerConfig`,** as #187's time isn't: whoever sends anything has the same bound already.
+- **Leaving it as it was** was rejected: it needs the program's author to know of it, and the connection, its place in `max_connections` and its source were kept for ever.
+
+**A client that is alive and quiet.**
+Its kernel answers a probe, whatever its program does: with the client's processes frozen by `docker pause` for 200 seconds, none of ten connections ended, among them those of 30, 10 and 61 and of 2, 2 and 11 seconds in the table above, and `curl` kept `/quiet` for 200 seconds over HTTP/1.1 and HTTP/2.
+A machine that sleeps whole, or is off its network for more than about a minute, doesn't answer and is taken for one that vanished, which is what ends sooner than before: a quiet body used to outlast that if nothing was sent meanwhile.
+A phone whose processor sleeps while its radio stays connected was not measured; if it answers, each probe costs it a wake.
+
+**Tests**, in `keratine-core/src/stream_tests.rs`.
+`a_client_that_is_alive_keeps_a_body_that_is_quiet_for_longer_than_its_probes_take` has a client over HTTP/1.1 and one over HTTP/2 get nothing for 5 seconds, where an unanswered probe ends a connection after 2, and then the rest of their bodies.
+It reads in `/proc/net/tcp` that Linux has a probe due on both connections, since a server that never probes would keep them too.
+Without `SO_KEEPALIVE`, with the first probe 30 times later, and with a deadline of 1.6 seconds put on a quiet body, it failed.
+`a_quiet_connection_is_probed_within_the_time_for_what_is_unacknowledged` has the times.
+A client that vanished takes a network to take away, so `tools/vanish/run.sh STREAM_BINARY /quiet` is the check of that.
+The build proves the calls' `requires` with no answer written.
