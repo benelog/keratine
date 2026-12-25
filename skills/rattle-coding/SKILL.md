@@ -405,6 +405,14 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   A list is made complete by a pattern with no `..`, `let Self { $($field: _),* } = self;`, whose error is ``some fields are missing: `y` `` at the macro's call, and a rule that starts with a word, as `(ToJson for $name:ty { … })`, goes before the one that starts with `$name:ty`.
 - **A `macro_rules!` can be a derive.**
   There are no procedural macros, but `#[macro_derive(attributes(json))]` on a macro with `derive() (…struct…) => {…}` rules makes `#[derive(NAME)]` run it, with `#[json("key")]` on the fields for it to read (Rattle's `docs/MACROS.md`, "A derive's helper attributes"); one that wrote a `ToJson` compiled unproved in a scratch crate (#178).
+- **A `for<'a> Fn(&'a T) -> Pin<Box<dyn Future<Output = R> + Send + 'a>>` proves with no answer, and a trait that boxes the future for the caller doesn't.**
+  Async handlers (#193, `notes/decisions/async.md`) are registered as `|req: &Request| Box::pin(quote(req))`, and `Waker::from(Arc<impl Wake>)`, `poll` through `Pin<Box<dyn Future>>` and an `async move` block that owns what its inner future borrows all proved.
+  The bare `async fn` is refused where that `Fn` is asked for: ``error: `fn(&Request) -> future` doesn't implement `Fn<(&Request,), Output = PinBox<..>>` ``.
+  A trait with `type Made: Future + Send + 'a`, implemented for every `F: Fn(&'a Request) -> Made`, compiled and ran unproved, and the proof said ``no proof can be generated yet for a `dyn` that hides a generic associated type with a lifetime`` at the `Box::pin`; with `&'a self` in place of `&self` it said `no proof can be generated yet for a call that needs a bound between lifetimes which the function's trait doesn't have; write the bound in the trait`.
+  So try such a trait with the proof on before building on it.
+  A closure whose result is written `-> Pending<'_>`, passed where a trait and not an `Fn` bound is asked for, gave `this has to work for every lifetime, and doesn't`.
+- **A lost wake is not a proof's concern.**
+  A `Waker`'s methods promise nothing, so a program that never polls a future again is proved all the same; test a future that wakes its waker before it returns `Pending`, which is the wake that a server loses first.
 - **An `Arc<dyn T>` of another crate's trait, with `Send + Sync` as supertraits, proved with no answer, and so did a `Drop` on a struct that holds one.**
   `kera-h2`'s `trait Room: Send + Sync` (#63), held as `Option<Arc<dyn Room>>` in `ServerConnection`, which sits in a `Mutex` shared by threads and now has a `Drop` that gives its room back, took `keratine-core`'s `Budget` as `let room: Arc<dyn kera_h2::Room> = shared.budget.clone();`, and the build proved both crates as written.
 
