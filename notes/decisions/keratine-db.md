@@ -1,6 +1,7 @@
 # Decisions: `keratine-db`
 
 One part of the decisions; `notes/decisions.md` lists the others.
+This file is about `Database` and what every driver shares; `AsyncDatabase`, which follows it with futures in place of blocked threads, is in `async.md` ("`keratine-db`'s async half (#207)").
 
 ## keratine-db as a whole (#27)
 

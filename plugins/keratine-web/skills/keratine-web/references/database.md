@@ -5,7 +5,7 @@ A driver crate implements it for one: `keratine_sqlite`, `keratine_mysql` (MySQL
 The types follow Spring's `JdbcTemplate`, `NamedParameterJdbcTemplate` and `TransactionTemplate`, so that is the analogy to reason by, not sqlx or an ORM.
 SQL is written by hand, and there is no query builder and no mapping by derive; `keratine_migrate` runs the scripts that change the schema.
 
-Contents: [Opening a database](#opening-a-database), [URLs and their options](#urls-and-their-options), [Statements](#statements), [Parameters](#parameters), [Rows and values](#rows-and-values), [A repository](#a-repository), [Transactions](#transactions), [Large results and batches](#large-results-and-batches), [The pool](#the-pool), [A lock by name](#a-lock-by-name), [Errors](#errors), [SQL that differs](#sql-that-differs), [Migrations](#migrations).
+Contents: [Opening a database](#opening-a-database), [URLs and their options](#urls-and-their-options), [Statements](#statements), [Parameters](#parameters), [Rows and values](#rows-and-values), [A repository](#a-repository), [Transactions](#transactions), [Large results and batches](#large-results-and-batches), [The pool](#the-pool), [In an async handler](#in-an-async-handler), [A lock by name](#a-lock-by-name), [Errors](#errors), [SQL that differs](#sql-that-differs), [Migrations](#migrations).
 
 ## Opening a database
 
@@ -399,6 +399,11 @@ let db = drivers.open(&url, config)?;
 - A connection that fails with a connection error runs nothing more, `COMMIT` included, and is closed instead of returned to the pool.
 - A transaction that a script or a `BEGIN` of your own left open is rolled back when its connection returns, so `execute_batch("BEGIN; ...; COMMIT")` that fails in the middle leaves nothing behind; prefer `transaction`.
 - `db.observed(observer)` shows every statement to a `StatementObserver`, as `keratine_otel::Otel` is; see [observability-and-pages.md](observability-and-pages.md).
+
+## In an async handler
+
+- **Every driver blocks, for now.** An async handler (`app.get_async`, [web.md](web.md)) that queries a `Database` holds its worker for the length of the query, as a plain one does, so a route whose waiting is its query is a plain handler.
+- `keratine_db` has `AsyncDatabase` beside `Database`, with the same methods as futures and a pool of its own, for a driver that implements `AsyncConnect` and `AsyncConnection`. None of the four does: `drivers.open_async(&url, &reactor, config)` is a `Usage` error with each.
 
 ## A lock by name
 

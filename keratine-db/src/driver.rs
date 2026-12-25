@@ -1,6 +1,8 @@
 use std::fmt;
 
-use crate::{Connect, Database, DbError, PoolConfig};
+use kera_async::Reactor;
+
+use crate::{AsyncConnect, AsyncDatabase, Connect, Database, DbError, PoolConfig};
 
 /// What turns a database URL into a connector, as a JDBC driver does: `keratine_sqlite::SqliteDriver` for
 /// `sqlite:todo.db`, `keratine_mysql::MySqlDriver` for `mysql://…` and `keratine_postgres::PostgresDriver` for
@@ -11,6 +13,13 @@ pub trait Driver: Send + Sync {
 
     /// The connector for `url`, whose scheme is one of `schemes`; the URL's options are the driver's to read.
     fn connector(&self, url: &str) -> Result<Box<dyn Connect>, DbError>;
+
+    /// `connector` for an `AsyncDatabase`, from the same URL with the same options. The default refuses, for a driver with
+    /// no async half.
+    fn async_connector(&self, url: &str) -> Result<Box<dyn AsyncConnect>, DbError> {
+        let _ = url;
+        Err(DbError::usage(&format!("the driver of {}: URLs has no async half; use a Database", self.schemes().first().copied().unwrap_or("these"))))
+    }
 }
 
 /// The drivers that a program links, chosen among by a URL's scheme, so that moving to another database changes a
@@ -59,14 +68,14 @@ impl Drivers {
         found
     }
 
-    /// The connector for `url`, from the driver of its scheme.
-    pub fn connector(&self, url: &str) -> Result<Box<dyn Connect>, DbError> {
+    /// The driver that reads `url`, by its scheme.
+    fn driver_of(&self, url: &str) -> Result<&dyn Driver, DbError> {
         let scheme = match scheme_of(url) {
             Some(scheme) => scheme,
             None => return Err(DbError::usage("a database URL starts with its scheme, such as sqlite:, mysql:// or postgres://")),
         };
         match self.driver_for(scheme) {
-            Some(driver) => driver.connector(url),
+            Some(driver) => Ok(driver),
             None => Err(DbError::usage(&format!(
                 "no driver reads {}: URLs; this program has drivers for {}",
                 scheme,
@@ -75,9 +84,24 @@ impl Drivers {
         }
     }
 
+    /// The connector for `url`, from the driver of its scheme.
+    pub fn connector(&self, url: &str) -> Result<Box<dyn Connect>, DbError> {
+        self.driver_of(url)?.connector(url)
+    }
+
+    /// The connector for an `AsyncDatabase` over `url`; an error if its driver has no async half.
+    pub fn async_connector(&self, url: &str) -> Result<Box<dyn AsyncConnect>, DbError> {
+        self.driver_of(url)?.async_connector(url)
+    }
+
     /// A pool over the database that `url` names.
     pub fn open(&self, url: &str, config: PoolConfig) -> Result<Database, DbError> {
         Ok(Database::new(self.connector(url)?, config))
+    }
+
+    /// `open` for `async fn`s: a pool whose connections wait on `reactor`.
+    pub fn open_async(&self, url: &str, reactor: &Reactor, config: PoolConfig) -> Result<AsyncDatabase, DbError> {
+        Ok(AsyncDatabase::new(self.async_connector(url)?, reactor, config))
     }
 }
 

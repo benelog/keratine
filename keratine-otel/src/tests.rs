@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use kera_otlp::{ExporterConfig, Sink};
 use keratine::{with_async, App, BodyWaker, HttpError, Json, Method, Piece, Refused, Request, RequestObserver, Response, ServerConfig, Status, Upload};
-use keratine_db::{params, Connect, Connection, Database, DbError, DbTarget, ErrorKind, PoolConfig, Row, Value};
+use kera_async::Reactor;
+use keratine_db::{params, AsyncConnect, AsyncConnection, AsyncDatabase, Connect, Connection, Database, DbError, DbTarget, ErrorKind, PoolConfig, Row, Value, Waiting};
 
 use crate::sql::summarize;
 use crate::Otel;
@@ -278,6 +279,96 @@ fn an_async_handler_s_statements_are_in_its_request_s_span() {
             }
         }
         assert_eq!(names, ["INSERT line", "SELECT line"]);
+    }
+}
+
+/// `Fake` for an `AsyncDatabase`, whose every call waits on the reactor.
+struct AsyncFake {
+    reactor: Reactor,
+}
+
+impl AsyncConnection for AsyncFake {
+    fn execute<'a>(&'a mut self, sql: &'a str, params: &'a [Value]) -> Waiting<'a, u64> {
+        Box::pin(async move {
+            self.reactor.sleep(Duration::from_millis(3)).await;
+            Fake.execute(sql, params)
+        })
+    }
+
+    fn query<'a>(&'a mut self, sql: &'a str, params: &'a [Value]) -> Waiting<'a, Vec<Row>> {
+        Box::pin(async move {
+            self.reactor.sleep(Duration::from_millis(3)).await;
+            Fake.query(sql, params)
+        })
+    }
+
+    fn execute_batch<'a>(&'a mut self, sql: &'a str) -> Waiting<'a, ()> {
+        Box::pin(async move { self.execute(sql, &[]).await.map(|_| ()) })
+    }
+
+    fn insert<'a>(&'a mut self, sql: &'a str, params: &'a [Value], _key: &'a str) -> Waiting<'a, i64> {
+        Box::pin(async move { self.execute(sql, params).await.map(|_| 1) })
+    }
+
+    fn in_transaction(&self) -> Option<bool> {
+        Some(false)
+    }
+}
+
+impl AsyncConnect for Fake {
+    fn connect_async<'a>(&'a self, reactor: &'a Reactor) -> Waiting<'a, Box<dyn AsyncConnection>> {
+        let opened: Box<dyn AsyncConnection> = Box::new(AsyncFake { reactor: reactor.clone() });
+        Box::pin(std::future::ready(Ok(opened)))
+    }
+}
+
+/// Two statements that wait, one of them for a connection too, and one that is given up while it waits.
+async fn asks(db: &AsyncDatabase, reactor: &Reactor, req: &Request) -> Result<Response, HttpError> {
+    let name = req.path_param("name")?;
+    db.insert("INSERT INTO line (note) VALUES (?)", params![name], "id").await?;
+    db.query("SELECT id FROM line", params![]).await?;
+    let patience = kera_async::Limit::new("patience", Duration::ZERO);
+    let mut connection = db.connection().await?;
+    assert!(reactor.timeout(patience, connection.execute("UPDATE line SET note = 1", params![])).await.is_err());
+    Ok(Response::text(req.path()))
+}
+
+#[test]
+fn an_async_database_s_statements_are_in_their_requests_spans() {
+    let (mut app, otel, keeper) = setup();
+    let reactor = Reactor::start().unwrap();
+    // Fewer connections than requests, so that a request goes on where another gave its connection back.
+    let config = PoolConfig { max_connections: 3, ..PoolConfig::default() };
+    let db = AsyncDatabase::new(Fake, &reactor, config).observed(otel.clone());
+    app.get_async("/asks/{name}", with_async(&(db, reactor), |state, req| Box::pin(asks(&state.0, &state.1, req))));
+    app.config(ServerConfig { workers: 2, ..ServerConfig::default() });
+    let server = app.start(0).unwrap();
+    let mut streams: Vec<TcpStream> = Vec::new();
+    for name in 0..10 {
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        stream.write_all(format!("GET /asks/{} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", name).as_bytes()).unwrap();
+        streams.push(stream);
+    }
+    for (name, stream) in streams.iter_mut().enumerate() {
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 ") && answer.ends_with(&format!("/asks/{}", name)), "{}", answer);
+    }
+    server.stop();
+    let spans = spans(&otel, &keeper);
+    assert_eq!(spans.len(), 40);
+    let requests: Vec<&Json> = spans.iter().filter(|span| span.str_field("name").unwrap() == "GET /asks/{name}").collect();
+    assert_eq!(requests.len(), 10);
+    for request in requests {
+        let id = request.str_field("spanId").unwrap();
+        let mut seen = Vec::new();
+        for span in &spans {
+            if span.get("parentSpanId").and_then(|parent| parent.as_str()) == Some(id.as_str()) {
+                let failed = if span.get("status").is_some() { text(span, "error.type") } else { String::new() };
+                seen.push(format!("{} {}", span.str_field("name").unwrap(), failed));
+            }
+        }
+        assert_eq!(seen, ["INSERT line ", "SELECT line ", "UPDATE line Connection"]);
     }
 }
 

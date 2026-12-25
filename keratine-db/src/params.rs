@@ -2,7 +2,13 @@
 //! ones. The methods that run a statement take either, so the form of the placeholders is said by the argument and
 //! needs no type of its own.
 
+use std::borrow::Cow;
+
 use crate::{DbError, NamedParams, Value};
+
+/// SQL in its `?` form, and the values of its `?`s in order, as `Params::into_bound` gives them; or, as
+/// `BatchParams::into_bound` does, those of each run of the statement. Borrowed where they were `?`s already.
+pub type Bound<'p, T = Value> = (Cow<'p, str>, Cow<'p, [T]>);
 
 /// The parameters of one statement.
 ///
@@ -15,6 +21,14 @@ pub trait Params {
     fn bind<T, F>(self, sql: &str, run: F) -> Result<T, DbError>
     where
         F: FnOnce(&str, &[Value]) -> Result<T, DbError>;
+
+    /// What `bind` calls `run` with, as a value, for a future to keep while it waits. The default copies it.
+    fn into_bound<'p>(self, sql: &'p str) -> Result<Bound<'p>, DbError>
+    where
+        Self: Sized + 'p,
+    {
+        self.bind(sql, |positional, values| Ok((Cow::Owned(String::from(positional)), Cow::Owned(values.to_vec()))))
+    }
 }
 
 impl Params for &[Value] {
@@ -23,6 +37,13 @@ impl Params for &[Value] {
         F: FnOnce(&str, &[Value]) -> Result<T, DbError>,
     {
         run(sql, self)
+    }
+
+    fn into_bound<'p>(self, sql: &'p str) -> Result<Bound<'p>, DbError>
+    where
+        Self: 'p,
+    {
+        Ok((Cow::Borrowed(sql), Cow::Borrowed(self)))
     }
 }
 
@@ -33,6 +54,13 @@ impl Params for &Vec<Value> {
     {
         run(sql, self.as_slice())
     }
+
+    fn into_bound<'p>(self, sql: &'p str) -> Result<Bound<'p>, DbError>
+    where
+        Self: 'p,
+    {
+        Ok((Cow::Borrowed(sql), Cow::Borrowed(self.as_slice())))
+    }
 }
 
 impl<const N: usize> Params for &[Value; N] {
@@ -41,6 +69,13 @@ impl<const N: usize> Params for &[Value; N] {
         F: FnOnce(&str, &[Value]) -> Result<T, DbError>,
     {
         run(sql, self.as_slice())
+    }
+
+    fn into_bound<'p>(self, sql: &'p str) -> Result<Bound<'p>, DbError>
+    where
+        Self: 'p,
+    {
+        Ok((Cow::Borrowed(sql), Cow::Borrowed(self.as_slice())))
     }
 }
 
@@ -52,6 +87,14 @@ impl Params for &NamedParams {
         let (positional, values) = self.expand(sql)?;
         run(&positional, &values)
     }
+
+    fn into_bound<'p>(self, sql: &'p str) -> Result<Bound<'p>, DbError>
+    where
+        Self: 'p,
+    {
+        let (positional, values) = self.expand(sql)?;
+        Ok((Cow::Owned(positional), Cow::Owned(values)))
+    }
 }
 
 /// The parameters of a batch, for `execute_many`: one list of values for each run of the statement, or one
@@ -61,6 +104,14 @@ pub trait BatchParams {
     fn bind<T, F>(self, sql: &str, run: F) -> Result<T, DbError>
     where
         F: FnOnce(&str, &[Vec<Value>]) -> Result<T, DbError>;
+
+    /// What `bind` calls `run` with, as a value, for a future to keep while it waits. The default copies it.
+    fn into_bound<'p>(self, sql: &'p str) -> Result<Bound<'p, Vec<Value>>, DbError>
+    where
+        Self: Sized + 'p,
+    {
+        self.bind(sql, |positional, rows| Ok((Cow::Owned(String::from(positional)), Cow::Owned(rows.to_vec()))))
+    }
 }
 
 impl BatchParams for &[Vec<Value>] {
@@ -69,6 +120,13 @@ impl BatchParams for &[Vec<Value>] {
         F: FnOnce(&str, &[Vec<Value>]) -> Result<T, DbError>,
     {
         run(sql, self)
+    }
+
+    fn into_bound<'p>(self, sql: &'p str) -> Result<Bound<'p, Vec<Value>>, DbError>
+    where
+        Self: 'p,
+    {
+        Ok((Cow::Borrowed(sql), Cow::Borrowed(self)))
     }
 }
 
@@ -79,6 +137,13 @@ impl<const N: usize> BatchParams for &[Vec<Value>; N] {
     {
         run(sql, self.as_slice())
     }
+
+    fn into_bound<'p>(self, sql: &'p str) -> Result<Bound<'p, Vec<Value>>, DbError>
+    where
+        Self: 'p,
+    {
+        Ok((Cow::Borrowed(sql), Cow::Borrowed(self.as_slice())))
+    }
 }
 
 impl BatchParams for &Vec<Vec<Value>> {
@@ -88,6 +153,13 @@ impl BatchParams for &Vec<Vec<Value>> {
     {
         run(sql, self.as_slice())
     }
+
+    fn into_bound<'p>(self, sql: &'p str) -> Result<Bound<'p, Vec<Value>>, DbError>
+    where
+        Self: 'p,
+    {
+        Ok((Cow::Borrowed(sql), Cow::Borrowed(self.as_slice())))
+    }
 }
 
 /// Every element has to make the same SQL, so a list bound in one has the same length in all.
@@ -95,6 +167,14 @@ impl BatchParams for &[NamedParams] {
     fn bind<T, F>(self, sql: &str, run: F) -> Result<T, DbError>
     where
         F: FnOnce(&str, &[Vec<Value>]) -> Result<T, DbError>,
+    {
+        let (positional, rows) = self.into_bound(sql)?;
+        run(&positional, &rows)
+    }
+
+    fn into_bound<'p>(self, sql: &'p str) -> Result<Bound<'p, Vec<Value>>, DbError>
+    where
+        Self: 'p,
     {
         let mut positional = String::new();
         let mut rows = Vec::with_capacity(self.len());
@@ -109,9 +189,9 @@ impl BatchParams for &[NamedParams] {
         }
         // An empty batch runs nothing, so its SQL goes as it was written.
         if rows.is_empty() {
-            return run(sql, &rows);
+            return Ok((Cow::Borrowed(sql), Cow::Owned(rows)));
         }
-        run(&positional, &rows)
+        Ok((Cow::Owned(positional), Cow::Owned(rows)))
     }
 }
 
@@ -121,5 +201,12 @@ impl BatchParams for &Vec<NamedParams> {
         F: FnOnce(&str, &[Vec<Value>]) -> Result<T, DbError>,
     {
         BatchParams::bind(self.as_slice(), sql, run)
+    }
+
+    fn into_bound<'p>(self, sql: &'p str) -> Result<Bound<'p, Vec<Value>>, DbError>
+    where
+        Self: 'p,
+    {
+        BatchParams::into_bound(self.as_slice(), sql)
     }
 }

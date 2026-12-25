@@ -1,10 +1,15 @@
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 # What every driver shares: values, rows, errors, the Connection trait, a pool and transactions.
-# It knows no database; keratine_sqlite and keratine_mysql implement Connection.
+# It knows no database; keratine_sqlite and keratine_mysql implement Connection. kera_async has the time limits of the async
+# half, whose drivers wait for their sockets on the same reactor.
 rattle_library(
     name = "keratine_db",
-    deps = ["//kera-cgroup:kera_cgroup", "@rattle//library/std"],
+    deps = [
+        "//kera-async:kera_async",
+        "//kera-cgroup:kera_cgroup",
+        "@rattle//library/std",
+    ],
 )
 
 rattle_test(

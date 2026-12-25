@@ -10,7 +10,7 @@ Oracle is the running example, since it is the database most often asked for and
 
 A driver is a crate of its own, `keratine-<database>`, whose crate name is `keratine_<database>`, as `keratine-oracle` and `keratine_oracle`.
 It depends on `keratine-db` and on `kera-*` crates, never on `keratine-core`, and nothing in `keratine-db` knows it exists.
-It implements three traits of `keratine_db`:
+It implements three traits of `keratine_db`, and for `async fn`s two more ([The async half](#the-async-half)):
 
 | Trait | What implements it | What it does |
 |---|---|---|
@@ -222,6 +222,46 @@ Say in the docs whether a batch that fails part way keeps the rows before the er
 
 Anything that the protocol reads as a C string, such as SQL, a statement's name or a login parameter, is checked for a NUL first, since the rest would otherwise be read as the message's next fields (`keratine-postgres/src/message.rs`).
 A length that the server sends is bounded before it sizes anything, and a count that it sends doesn't size a vector before the items arrive.
+
+## The async half
+
+A driver may have a second half for an `AsyncDatabase`, whose statements are futures that hold no thread while they wait ("`keratine-db`'s async half (#207)" in `notes/decisions/async.md`).
+It is optional: a driver without it is refused by `Drivers::open_async` with a `Usage` error, and works in a `Database` as before.
+A database that runs in the process, as SQLite, has no socket to wait for and gains nothing from it.
+
+| Trait | What implements it | What it does |
+|---|---|---|
+| `AsyncConnection` | `AsyncOracleConnection` | Runs statements on one open connection, each as a boxed future (`Waiting`) |
+| `AsyncConnect` | `OracleOptions`, which implements `Connect` too | `connect_async(&reactor)`; `target` and `connection_limit` are `Connect`'s |
+| `Driver::async_connector` | `OracleDriver` | The same URL and options, as an `AsyncConnect` |
+
+Everything above holds for it: the placeholders, the values, the errors and their kinds, `insert`'s key, the transactions' SQL and the URL's options.
+Share the code that makes messages and reads replies between the halves, and leave only the waiting apart.
+What differs:
+
+- **A method never blocks its thread.**
+  Sockets are `kera_async::TcpStream`s on the reactor that `connect_async` is given, names are looked up with `Reactor::look_up`, and TLS is `kera_tls::ClientConnection` over them.
+- **A future may be dropped at any of its waits, and the driver has nothing to undo.**
+  The pool marks a connection as broken before each call and clears the mark when the call is done, so after a call that was dropped it calls no method again and drops the connection.
+  A driver may therefore keep half a message in its buffer over a wait, and needs no state that tells how far it got.
+- **Dropping the connection closes the socket at once.**
+  `Drop` can't wait, so a goodbye that the protocol has, as MySQL's COM_QUIT and PostgreSQL's Terminate, goes out by one `try_write` whose error is ignored, and only if no call was dropped or failed: a part of a message may have gone out before it.
+  The driver knows that by a flag of its own, set as each call begins and cleared as it ends.
+  The server rolls an open transaction back when it sees the end of the connection, which a server that is running a statement may do only once that is done.
+- **Dropping the future of `connect_async` closes what it has opened**, which a `TcpStream` in a local variable does by itself.
+- **`in_transaction` answers from what the server last said, and is no future**, since the pool asks when a connection is dropped.
+  Only `Some(false)` lets the connection go back to the pool, so a driver that never says it logs in again for every caller.
+  `None` is for a reply that didn't say, as MySQL's error; the pool then calls `ask_in_transaction`, once, where it can wait: at once after a failed call outside a transaction, and before the next statement inside one.
+  After that `in_transaction` has to know.
+- **`ping` has no limit to keep**, and `connect_async` has only the driver's own `connect_timeout`: the pool drops either future when its time is up.
+  So there is no twin of `connect_within`, and nothing to set on the socket and to restore.
+- **`read_timeout` means the same**: the driver gives it to each wait as a `kera_async::Limit` of that name, and an error of a wait that ran out is a `Connection` error with that message (`kera_async::ran_out` tells it from the kernel's).
+- **`lock` asks and doesn't wait**, and says `Lock::Busy`; the pool sleeps on the reactor and asks again.
+- **`query_each` calls `each` between two waits.**
+  It is no future, so a slow one holds the thread; an error from it is handled as in the plain half.
+
+Its checks are the plain half's, run over both, and one more: a query and a transaction dropped at each wait, by polling the future a number of times by hand, after which the pool holds no connection with an open transaction or an unread reply.
+`keratine-db/src/async_tests.rs` does it over a driver made for tests, which is a short example of the traits as well.
 
 ## What the application still writes per database
 

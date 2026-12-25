@@ -6,7 +6,7 @@ use crate::pooled::no_rows;
 use crate::{Connection, DbError, ErrorKind, Lock, PooledConnection, StatementKind};
 
 /// How long the pool waits before it asks again for a lock that another connection has.
-const ASK_AGAIN_MILLIS: u64 = 100;
+pub(crate) const ASK_AGAIN_MILLIS: u64 = 100;
 
 fn wait_for(connection: &mut Box<dyn Connection>, name: &str, limit: Duration) -> Result<Lock, DbError> {
     let started = Instant::now();

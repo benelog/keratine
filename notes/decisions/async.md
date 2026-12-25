@@ -204,6 +204,7 @@ In this order, since each needs the one before:
 4. **`keratine-db`'s pool and traits.**
    `Pool::acquire` waits on a `Condvar`, and needs a queue of wakers that keeps #66's handoff; `Connection` and `Connect` block, and need async twins, as do `query_each` and `transaction`, which take closures.
    A transaction whose future is dropped halfway has to roll back, or close its connection, with no thread to wait on.
+   Done in #207: "`keratine-db`'s async half (#207)" below.
 5. **The drivers.**
 
 | Driver | Apart from its I/O already | Still to be written as async |
@@ -374,3 +375,139 @@ A look at whether the route's handler is a future, and over HTTP/2 a look at an 
 `/health` took -1.8% of processor time a request over HTTP/1.1, and +1.2% over both protocols, each with a standard error of about 1%, so none was seen (`notes/load.md`, "`/health` beside async handlers (#205)").
 
 What an async handler gains with a database is for #213 to measure.
+
+## `keratine-db`'s async half (#207)
+
+`AsyncDatabase` is a `Database` whose methods are futures: `query`, `query_each`, `execute_many`, `insert`, `transaction` and the rest, and `with_lock` on its `AsyncPooledConnection`.
+The SQL, `Params`, rows, errors, `PoolConfig`, `TransactionOptions` and observers are the plain half's.
+A driver has it by implementing `AsyncConnection` and `AsyncConnect`, and no driver does yet: #208, #209 and #211 are to, and `notes/adding-a-database.md` ("The async half") says what each method has to do.
+
+```rust
+let db = drivers.open_async(&url, &reactor, PoolConfig::default())?;
+let id = db.transaction(|tx| Box::pin(async move {
+    let id = tx.insert("INSERT INTO todo (title) VALUES (?)", params![title], "id").await?;
+    tx.execute("UPDATE list SET newest = :id", named_params! { id: id }).await?;
+    Ok::<i64, DbError>(id)
+})).await?;
+```
+
+### Two databases, each with a pool
+
+An `AsyncDatabase` is a type of its own with connections of its own, and doesn't share a pool, nor its limit, with a `Database`.
+
+- **A connection is of one kind.**
+  A plain one reads a blocking socket, and an async one a socket in a reactor's set, with TLS over it that is driven in another way.
+  So one pool would hold two kinds, and at its limit a caller who finds only the other kind at rest would have to close one and log in again.
+  With plain and async handlers side by side that is a login for request after request.
+- **Plain calls over async connections**, by `block_on`, would make one kind do for both.
+  It was left: every plain query would then pay for the reactor's thread and two switches, and SQLite has no async half.
+- **The type says whether a call holds the thread.**
+  A service that an async handler uses holds an `AsyncDatabase`, and can't call the blocking `query` by mistake, as it could with one `Database` that had both `query` and `query_async`.
+- **What it costs:** a program that uses both adds the two `max_connections` up against what its server allows, and sets them.
+  A migration at startup runs over a `Database` that is dropped afterwards, which closes its connections.
+
+### The pool
+
+The rules are #66's and #78's ("The pool's size, and its handoff (#66)" in `keratine-db.md`), with wakers where threads slept.
+A connection that comes back goes on top of the resting ones, and the waker of the one that has waited longest is used, but whoever asks first takes it.
+Giving the connection to the waiter by name was measured there twice and lost, and a task that waits for a worker is slower to come than a thread.
+
+- **A waiter keeps its number until it has a connection or gives up.**
+  One that was woken and came too late has its old place again, in front of those that came after it, where a thread went to the back of the `Condvar`'s queue.
+- **A connection is never in a waiter's hands before it runs**, so one that is dropped, or whose time is up, can lose the wake alone.
+  One that was woken and goes without a connection wakes the next in its stead, and one whose time is up looks for a connection before it looks at the time.
+- **What a caller holds is a place** (`Place`), one of `max_connections`, from the moment that the pool counts it.
+  Its `Drop` closes what is in it and gives it back, so a future that is dropped while a connection opens, is checked, logs in or runs a statement needs no code of its own.
+- **`acquire_timeout` is one `Sleep` on the reactor** over the wait, the check of a resting connection and the opening of one in its place.
+  The check's second and the opening's limit are the pool's, which drops the driver's future, so the driver has no limits to set for either.
+- **A waiter that is held and not polled** can keep a wake to itself, as a future that was polled once and set aside does.
+  Those behind it then wait for the next connection to come back, or find the resting one when their time is up.
+
+### A future dropped halfway closes its connection
+
+**Closing was taken, over a rollback on another thread.**
+
+- After a statement whose reply wasn't read, a rollback can't be sent before the rest of that reply has been read, however long the statement runs, by a task that nobody owns: `kera-async` has no `spawn`, and a thread of the pool's own would be there for this alone.
+- Closing does it in a drop, with no wait, and the database rolls back what was open.
+  It costs a login, for a client that left or a time that ran out, neither of which should be the usual case.
+- PostgreSQL and MySQL may notice the end only once the statement that is running is done, so a transaction's locks can outlive the future by that long.
+  Cancelling the statement on the server, by a second connection, is a thing of its own.
+
+**How the pool knows.**
+A connection is marked broken before each call of the driver, and the mark is cleared when the call has given its result; so a call that was dropped, or even forgotten with `mem::forget`, leaves it marked, and `Drop` needs to run nowhere for that.
+A transaction, a savepoint or a lock is also dropped *between* two calls, at a wait for something else, when no mark is set.
+Each therefore holds a guard that breaks the connection unless the work was ended, for a holder who goes on: `reactor.timeout(limit, tx.transaction(…))` inside another transaction would otherwise leave the savepoint's half behind, and the outer COMMIT would keep it.
+
+**What goes back to the pool** is a connection that isn't broken and whose driver says that no transaction is open.
+A plain connection's `Drop` asks the database where the driver doesn't know, and rolls back what a script left open; here nothing can wait, so:
+
+- `in_transaction` is no future, and answers from the last reply; `None` closes the connection.
+- After an error that didn't say, as MySQL's, the pool has the driver ask at once outside a transaction, and inside one only before the next statement, so that a ROLLBACK that follows is sent without a question.
+  That is one round trip after such an error, which the plain half pays when the connection comes back.
+- `AsyncDatabase`'s own methods roll back what a script left open before they let the connection go, as the plain half does, and a connection that the program holds and drops in that state is closed.
+
+### The closure of `transaction`
+
+`work` is `for<'t, 'c> FnOnce(&'t mut AsyncTransaction<'c, 'env>) -> Waiting<'t, T, E>`, a boxed future that borrows its transaction, as an async handler's borrows its request.
+
+- **`'env` lets it borrow what is around it**, such as a title from the request.
+  A closure whose future has to live for any `'t` can otherwise borrow only what is `'static`: over `&'t mut Transaction<'c>` alone, a captured `&str` was refused with `a value is dropped while it is borrowed`.
+  A `&'t mut AsyncTransaction<'c, 'env>` says by itself that `'env` outlives `'t`.
+- **The struct says nothing of `'env: 'c`.**
+  With that bound written the crate compiled and its tests passed, and the proof refused each closure that called a method of `tx`: `no proof can be generated yet for a call that needs a bound between lifetimes which the function's trait doesn't have`.
+  `AsyncLocked<'c, 'env>` is there for the same reason, where the plain `with_lock` lends the connection itself.
+- **A closure that takes the transaction by value** proved as well: `|mut tx| async move { … }`, with no box and no lifetimes, whose connection comes back through a slot that the transaction's `Drop` fills.
+  It reads better, and was left because a transaction that is moved out of its closure then compiles, and is an error only at run time.
+
+### Observers
+
+An observer hears a statement as its future becomes ready, on the thread that polled it, with the time from its first poll.
+Around each poll the server has set the thread's context, so a statement is in the span of its request after any number of waits ("`async fn` handlers beside the plain ones (#205)" above); `keratine-otel` needed no change, and its test runs ten requests over three connections and two workers.
+One that was dropped is heard too, with an error of the kind `Connection`, since the database may have run it.
+If a time limit in the handler dropped it, it is in the request's span; if the client left, the server drops the whole future with no context set, and the statement is a trace of its own, as the request is in none.
+
+### What was left out
+
+- *`query_each` with a callback that waits*: a box for each row, or a cursor that the caller drives.
+  It would let a slow client hold a large result back; one can come with an application that needs it.
+- *A call that gives a held connection back and waits for it*, for one on which a script left a transaction open: the login is the price of a script that ends badly.
+- *One body for both halves*, in `pooled.rs` and the transactions: the rules of a broken connection, a lost transaction and a savepoint that can't be ended are there twice, about 250 lines.
+  Rattle has no way to write a function once for both, and the plain API was to stay as it is.
+- *SQLite*, which is #212's to settle.
+
+### What the proof says, and what the tests have to
+
+The crate and its tests are proved memory safe, with no contract, no answer by hand, no `unproved` and no `axioms`.
+That says nothing of a waiter that is never woken or a transaction that stays open, so bugs were planted, one at a time with the crate unproved, and a test failed for each:
+
+| Bug | Refused by |
+|---|---|
+| A returned connection wakes the one that came last | `a_returned_connection_wakes_the_one_that_waited_longest` and two more |
+| A waiter that was woken too late goes to the back | `a_newcomer_may_be_first_and_the_woken_one_keeps_its_turn` |
+| A woken waiter that is dropped wakes nobody | `a_waiter_that_is_dropped_loses_no_connection`, `a_waiter_whose_time_is_up_as_it_is_handed_a_connection_takes_it` |
+| A dropped waiter stays in the queue, and one that was served does (two bugs) | the first three above and more |
+| The time is looked at before the connections | `a_waiter_whose_time_is_up_as_it_is_handed_a_connection_takes_it` |
+| A returned connection wakes nobody | `a_returned_connection_wakes_the_one_that_waited_longest` and five more |
+| A later poll keeps the first one's waker | `a_later_poll_changes_whom_to_wake`, `a_newcomer_may_be_first_and_the_woken_one_keeps_its_turn` |
+| `acquire_timeout` ends no wait | `a_waiter_whose_time_is_up_as_it_is_handed_a_connection_takes_it` |
+| The check has no second of its own | `a_resting_connection_is_checked_after_the_interval_and_no_longer_than_a_second`, which waits for ever |
+| The check outlasts `acquire_timeout`, or the opening after it does (two bugs) | `a_dead_connection_and_the_one_in_its_place_have_acquire_timeout_together`, which waits for ever at the second |
+| A place that is dropped halfway isn't given back | `a_caller_dropped_while_its_connection_opens_or_is_checked_gives_the_place_back` and three more |
+| A connection that is dropped halfway goes back to the pool | the same and fourteen more |
+| A call under way isn't marked | `a_statement_dropped_at_any_wait_closes_its_connection`, `a_transaction_dropped_at_any_wait_leaves_none_open` and three more |
+| A broken connection goes back to the pool | the same two and five more |
+| A connection with an open transaction goes back, or a single call leaves the ROLLBACK to the drop (two bugs) | `a_transaction_that_a_script_left_open_is_not_kept` |
+| A transaction or a lock dropped between two calls leaves its holder unaware | `a_transaction_dropped_under_its_holder_breaks_the_connection`, `a_savepoint_that_is_dropped_takes_its_transaction_with_it` and two more |
+| The driver isn't asked after an error that said nothing, outside a transaction or inside (two bugs) | `after_an_error_that_says_nothing_the_driver_asks`, `a_transaction_that_the_database_ended_runs_nothing_more` |
+| A transaction that the database ended runs on | `a_transaction_that_the_database_ended_runs_nothing_more` |
+| A savepoint that couldn't be ended is forgotten | `a_savepoint_that_cannot_be_ended_rolls_back_the_whole` |
+| A refused COMMIT leaves the transaction open | `a_commit_that_the_database_refused_is_rolled_back` |
+| A lock is asked for once, is not noted as a transaction, or keeps its connection when it wasn't let go (three bugs) | `a_lock_is_waited_for_and_let_go_whatever_the_work_gives` and two more |
+| The observer isn't told of a dropped call | `observers_hear_every_statement_and_those_that_were_dropped` |
+
+Two of the bugs passed the tests as they were first written, and the tests were sharpened: the made driver forgot what it knew of a transaction as each call began, which hid a call that wasn't marked, and the pool's own ROLLBACK hid that of a refused COMMIT.
+
+`many_callers_over_few_connections_all_get_one_or_give_up` has 16 threads and three connections, with every third caller dropped after up to 200 µs, wherever it is then.
+Every test of the crate ran 30 times without a failure.
+
+**Not measured:** what an `AsyncDatabase` gains or costs beside a `Database`, which is for #213 with real drivers.

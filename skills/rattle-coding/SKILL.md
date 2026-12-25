@@ -418,6 +418,14 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   A trait with `type Made: Future + Send + 'a`, implemented for every `F: Fn(&'a Request) -> Made`, compiled and ran unproved, and the proof said ``no proof can be generated yet for a `dyn` that hides a generic associated type with a lifetime`` at the `Box::pin`; with `&'a self` in place of `&self` it said `no proof can be generated yet for a call that needs a bound between lifetimes which the function's trait doesn't have; write the bound in the trait`.
   So try such a trait with the proof on before building on it.
   A closure whose result is written `-> Pending<'_>`, passed where a trait and not an `Fn` bound is asked for, gave `this has to work for every lifetime, and doesn't`.
+- **A closure whose boxed future borrows its argument can borrow what is around it only through a lifetime in that argument.**
+  With `F: for<'t, 'c> FnOnce(&'t mut Transaction<'c>) -> Waiting<'t, T, E>` (#207), a closure that captured a `&str` was refused with `a value is dropped while it is borrowed`, since its future had to live for any `'t`.
+  `&'t mut AsyncTransaction<'c, 'env>`, with a `PhantomData<&'env ()>` in the struct and `'env` a parameter of the function, says that `'env` outlives `'t`, and took it.
+- **A bound between a struct's own lifetimes reaches every closure that is boxed over it.**
+  With `struct AsyncTransaction<'c, 'env: 'c>` in the same place, all compiled and ran unproved, and the proof refused each async block that called a method of it: ``no proof can be generated yet for a call that needs a bound between lifetimes which the function's trait doesn't have; write the bound in the trait``.
+  Without `: 'c` it proved, and nothing had needed the bound.
+- **A trait's method can lend what `self` borrows, by `Self: 'p`.**
+  `fn into_bound<'p>(self, sql: &'p str) -> Result<(Cow<'p, str>, Cow<'p, [Value]>), DbError> where Self: 'p`, implemented for `&[Value]` with `Cow::Borrowed(self)`, proved with no answer (#207), which gives a future its parameters without a copy where a callback would have had to end before the first wait.
 - **A closure that returns a future which borrows what the closure owns has to be a struct with an `Fn` impl.**
   `with_async` in `keratine-core` (#205), as a function that returned `impl for<'a> Fn(&'a Request) -> Pin<Box<dyn Future<Output = R> + Send + 'a>>` over an `Arc` of the state and the handler, was refused with `a lifetime may not live long enough`.
   `struct WithAsync<S, H> { kept: Arc<(S, H)> }` with `impl<'a, S, H> Fn<(&'a Request,)>`, whose `call` clones the `Arc` into an `async move` block, compiled and proved with no answer.

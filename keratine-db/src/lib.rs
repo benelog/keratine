@@ -39,8 +39,16 @@
 //! })?;
 //! ```
 //!
+//! `AsyncDatabase` is the same for `async fn`s: a pool of its own, whose methods are futures that hold no thread while they
+//! wait, over the reactor of `kera_async`. A driver has it by implementing `AsyncConnect` and `AsyncConnection` as well.
+//!
 //! `notes/decisions/keratine-db.md`, "keratine-db as a whole", says why the types are these.
 
+mod async_connection;
+mod async_database;
+mod async_pool;
+mod async_pooled;
+mod async_transaction;
 mod connection;
 mod database;
 mod driver;
@@ -56,13 +64,17 @@ mod socket;
 mod transaction;
 mod value;
 
+pub use async_connection::{AsyncConnect, AsyncConnection, Waiting};
+pub use async_database::AsyncDatabase;
+pub use async_pooled::AsyncPooledConnection;
+pub use async_transaction::{AsyncLocked, AsyncTransaction};
 pub use connection::{Connect, Connection, Fetch, Lock};
 pub use database::Database;
 pub use driver::{percent_decode, scheme_of, split_options, DbUrl, Driver, Drivers};
 pub use error::{DbError, ErrorKind};
 pub use named::{list, IntoParam, NamedParams, Param};
 pub use observe::{DbTarget, StatementEvent, StatementKind, StatementObserver};
-pub use params::{BatchParams, Params};
+pub use params::{BatchParams, Bound, Params};
 pub use pool::{PoolConfig, PoolState, PoolView};
 pub use pooled::PooledConnection;
 pub use row::Row;
@@ -95,5 +107,7 @@ macro_rules! named_params {
     };
 }
 
+#[cfg(test)]
+mod async_tests;
 #[cfg(test)]
 mod tests;

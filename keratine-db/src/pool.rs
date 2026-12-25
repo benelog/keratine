@@ -17,7 +17,7 @@ pub struct PoolConfig {
 }
 
 /// The longest that the check of a resting connection waits for its answer, in milliseconds.
-const CHECK_MILLIS: u64 = 1000;
+pub(crate) const CHECK_MILLIS: u64 = 1000;
 
 /// The default connections for each processor, and the bounds of that default (#66).
 const CONNECTIONS_PER_CORE: usize = 4;
@@ -68,14 +68,20 @@ pub struct PoolState {
     pub waiting: usize,
 }
 
+/// What a view asks of a pool, a `Database`'s or an `AsyncDatabase`'s.
+pub(crate) trait Viewed: Send + Sync {
+    fn state(&self) -> PoolState;
+    fn target(&self) -> &DbTarget;
+}
+
 /// A pool's state and target, without its connections or its observer, for a metrics reader to keep.
 #[derive(Clone)]
 pub struct PoolView {
-    pool: Arc<Pool>,
+    pool: Arc<dyn Viewed>,
 }
 
 impl PoolView {
-    pub(crate) fn new(pool: Arc<Pool>) -> PoolView {
+    pub(crate) fn new(pool: Arc<dyn Viewed>) -> PoolView {
         PoolView { pool }
     }
 
@@ -84,7 +90,7 @@ impl PoolView {
     }
 
     pub fn target(&self) -> &DbTarget {
-        &self.pool.target
+        self.pool.target()
     }
 }
 
@@ -95,6 +101,16 @@ pub(crate) struct Pool {
     config: PoolConfig,
     idle: Mutex<Idle>,
     returned: Condvar,
+}
+
+impl Viewed for Pool {
+    fn state(&self) -> PoolState {
+        Pool::state(self)
+    }
+
+    fn target(&self) -> &DbTarget {
+        &self.target
+    }
 }
 
 impl Pool {

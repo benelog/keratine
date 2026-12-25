@@ -35,7 +35,7 @@ pub(crate) fn no_rows<T>(_: &T) -> Option<u64> {
     None
 }
 
-fn that_many(rows: &u64) -> Option<u64> {
+pub(crate) fn that_many(rows: &u64) -> Option<u64> {
     Some(*rows)
 }
 
