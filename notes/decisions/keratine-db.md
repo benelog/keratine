@@ -139,7 +139,7 @@ It says that nothing is wrong with the statement and that the whole transaction,
 - **`keratine-db` has no `transaction` that retries.**
   The closure's error type is the caller's, so `transaction` can't see whether an `E` is a concurrency failure without asking every `E` for a way back to its `DbError`.
   How often to try and how long to wait between is a policy, and whether the closure may run twice, with what it does outside the database, only the application knows.
-  Spring leaves the loop out of `TransactionTemplate` too, to `spring-retry`; here it is a `loop` around `transaction`, which `README.md` shows.
+  Spring leaves the loop out of `TransactionTemplate` too, to `spring-retry`; here it is a `loop` around `transaction`, which `database.md` of the keratine-web skill shows ("Transactions").
 - **SQLite's busy timeout comes first.**
   A statement waits `busy_timeout`, five seconds by default, before SQLITE_BUSY, so the kind shows only after that; SQLITE_BUSY_SNAPSHOT, a transaction that read before another wrote and then writes, comes at once, since no waiting cures it.
 

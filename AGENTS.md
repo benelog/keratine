@@ -85,6 +85,10 @@ Several sessions work here at once, so work on an issue happens in a worktree of
 - `notes/decisions/` keeps the reasoning behind each piece and what was rejected, one file a subject.
   `notes/decisions.md` lists the files and their sections, and holds what is true of every crate.
   A reference names the file and the section's title, as in `notes/decisions/server.md` ("The server").
+- **`README.md` is the way in, and stays short.**
+  It says what a thing is, shows its usual case and links to the guide under `plugins/` that has the rest; reasons go to `notes/decisions/`.
+  `notes/status.md` lists what each proof claims and each run against a real server.
+- The pictures in `assets/*.drawio.svg` hold their own draw.io source: open the `.svg` in draw.io, and save it as an editable SVG.
 - `notes/adding-a-database.md` is the checklist for a new database driver, such as Oracle.
 - **`plugins/` holds the skills for people who use Keratine, and `skills/` those for working on it.**
   `plugins/keratine-web` is for an application on the framework and `plugins/keratine-foundation` for a program that takes the `kera-*` crates alone; `.claude-plugin/marketplace.json` offers both to Claude Code, where the first depends on the second, and `.agents/plugins/marketplace.json` offers both to Codex, which has no dependencies.
