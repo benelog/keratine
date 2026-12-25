@@ -166,6 +166,9 @@ impl Migrations {
     /// Before each, it compares the table with the list, and runs nothing if a script has changed or is gone from the
     /// list, or didn't finish. Versions above the list's last are let be: a newer program has run them, and this one may
     /// be an older one that starts again during a rollout.
+    ///
+    /// It makes the table `keratine_migration` only where it isn't there, so where nothing is left to run, a role that
+    /// may read that table and no more is enough. The lock takes no right of its own.
     pub fn run(&self, db: &Database) -> Result<Vec<i64>, MigrateError> {
         history::check_list(&self.steps)?;
         let system = db.target().system.clone();

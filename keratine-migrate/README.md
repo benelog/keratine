@@ -11,6 +11,7 @@ Its tests run on SQLite, in memory and in files, and have six pools of the same 
 ## Checking it against a live server
 
 `live_check` asks what is pending on a database with nothing, with a script missing and up to date; on PostgreSQL it asks as a role that may only read too, and as one that may not, which is an error and not taken for a new database.
+The role that may only read calls `run` there too: refused where the table is to be made, and where a script is pending, with an error that names `INSERT INTO keratine_migration`, and given an empty list where the schema is up to date.
 It makes the roles `migrate_reader` and `migrate_nobody` there and drops them, so its own role has to be allowed to.
 Then it runs a list from nothing, again, with a step added, and with a script that was changed, which is refused.
 A script then fails halfway: on MySQL what ran before the failure stays, the next run is refused, and it goes on once the part is undone by hand; on PostgreSQL and libSQL nothing stays.
@@ -33,6 +34,8 @@ It passed on 25 December 2026 against MySQL 8.4.11, MariaDB 11.8.10, PostgreSQL 
 On MySQL, MariaDB and PostgreSQL one of the four pools ran all six scripts and the others none; on `sqld` they shared them, as 1 and 5, 2 and 6, 3, and 4, since the lock is let go after each script and the server gives it to another that waits.
 On PostgreSQL the index was made by one of the four, 1.0 s after they started, and the others, which found nothing left to run, ended within 0.15 s after it.
 On `sqld` the connection that waited got the lock after 5.0 s, and the first holder's error was `Transaction timed out (TRANSACTION_TIMEOUT)`.
+
+Apart from the live check, a user with `SELECT` on `keratine_migration` alone called `run` that day on the same MySQL and MariaDB, and a token with read access (`"a": "ro"`) on the same `sqld`: each got an empty list on a schema that was up to date, and an error with a script pending.
 
 `example-todo` started that day over a `todo` table that the version before had made, with a row in it, on SQLite, MySQL and PostgreSQL: it wrote its first migration down, kept the row, and at the second start ran nothing.
 

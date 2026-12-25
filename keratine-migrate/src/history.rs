@@ -54,17 +54,28 @@ pub(crate) fn check_list(steps: &[Migration]) -> Result<(), MigrateError> {
     Ok(())
 }
 
-/// The rows of the table, which it makes if it isn't there.
+/// The rows of the table, which it makes if it isn't there, and only then: a role that may do no more than read the table
+/// can run a list of which nothing is left to run. It is called under the lock, so no other program makes the table
+/// between the two.
 pub(crate) fn read(connection: &mut PooledConnection) -> Result<Vec<Ran>, DbError> {
+    if let Some(ran) = rows_if_there(connection)? {
+        return Ok(ran);
+    }
     connection.execute_batch(CREATE_TABLE)?;
     rows(connection)
 }
 
 /// The rows of the table, or none if it isn't there; it changes nothing.
 pub(crate) fn look(connection: &mut PooledConnection) -> Result<Vec<Ran>, DbError> {
+    Ok(rows_if_there(connection)?.unwrap_or_default())
+}
+
+/// The rows of the table, or `None` if there is no such table.
+fn rows_if_there(connection: &mut PooledConnection) -> Result<Option<Vec<Ran>>, DbError> {
     match rows(connection) {
-        Err(error) if is_table_missing(connection, &error) => Ok(Vec::new()),
-        outcome => outcome,
+        Ok(ran) => Ok(Some(ran)),
+        Err(error) if is_table_missing(connection, &error) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -126,13 +137,25 @@ pub(crate) fn pending<'a>(steps: &'a [Migration], system: &str, history: &[Ran])
 /// Writes down that `step` begins.
 pub(crate) fn begin(connection: &mut PooledConnection, step: &Migration, script: &str) -> Result<(), DbError> {
     let sql = "INSERT INTO keratine_migration (version, name, digest, started_at) VALUES (?, ?, ?, ?)";
-    connection.execute(sql, params![step.version, step.name.as_str(), digest(script), now_millis()]).map(|_| ())
+    connection.execute(sql, params![step.version, step.name.as_str(), digest(script), now_millis()]).map(|_| ()).map_err(|error| refused("INSERT INTO", &error))
 }
 
 /// Writes down that a script has finished; `false` if nothing says that it began.
 pub(crate) fn finish(connection: &mut PooledConnection, version: i64) -> Result<bool, DbError> {
     let sql = "UPDATE keratine_migration SET finished_at = ? WHERE version = ? AND finished_at IS NULL";
-    Ok(connection.execute(sql, params![now_millis(), version])? > 0)
+    let changed = connection.execute(sql, params![now_millis(), version]).map_err(|error| refused("UPDATE", &error))?;
+    Ok(changed > 0)
+}
+
+/// `error` with the statement that it is of, `verb` on the table. PostgreSQL's `permission denied for table` leaves out
+/// which right the role lacks, and an error of this table isn't to be taken for one of the script.
+fn refused(verb: &str, error: &DbError) -> DbError {
+    let message = format!("{} keratine_migration: {}", verb, error.message());
+    match (error.code(), error.sql_state()) {
+        (Some(code), state) => DbError::from_database(error.kind(), code, state, &message),
+        (None, Some(state)) => DbError::with_sql_state(error.kind(), state, &message),
+        (None, None) => DbError::new(error.kind(), &message),
+    }
 }
 
 pub(crate) fn has_begun(connection: &mut PooledConnection, version: i64) -> Result<bool, DbError> {

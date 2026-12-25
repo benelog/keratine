@@ -1,8 +1,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use keratine_db::{params, Connect, Connection, Database, DbError, ErrorKind, Lock, PoolConfig, Row, TransactionOptions, Value};
+use keratine_db::{params, Connect, Connection, Database, DbError, ErrorKind, Lock, PoolConfig, Row, StatementEvent, StatementObserver, TransactionOptions, Value};
 use keratine_sqlite::SqliteOptions;
 
 use crate::{Kept, MigrateError, Migration, Migrations};
@@ -127,6 +127,54 @@ fn what_is_pending_has_the_errors_of_a_run() {
     db.execute("UPDATE keratine_migration SET finished_at = NULL WHERE version = 3", params![]).unwrap();
     let unfinished = pending(&db, vec![first(), third]);
     assert!(matches!(&unfinished, Err(MigrateError::Unfinished { version: 3, .. })), "{:?}", unfinished);
+}
+
+/// Keeps the first two words of each statement on the table of versions, with `!` behind one that failed.
+struct Watcher {
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl StatementObserver for Watcher {
+    fn statement(&self, event: &StatementEvent<'_>) {
+        if event.sql.contains("keratine_migration") {
+            let words: Vec<&str> = event.sql.split_whitespace().take(2).collect();
+            self.seen.lock().unwrap().push(format!("{}{}", words.join(" "), if event.error.is_some() { "!" } else { "" }));
+        }
+    }
+}
+
+/// What two runs of one script send about the table, the first on a new database.
+fn statements_of_two_runs(db: Database) -> (Vec<String>, Vec<String>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let db = db.observed(Watcher { seen: seen.clone() });
+    let list = Migrations::new(vec![first()]);
+    assert_eq!(list.run(&db).unwrap(), vec![1]);
+    let new = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(list.run(&db).unwrap(), Vec::<i64>::new());
+    let again = std::mem::take(&mut *seen.lock().unwrap());
+    (new, again)
+}
+
+#[test]
+fn the_table_is_made_only_where_it_is_not_there() {
+    // Under a lock that is a transaction, which the failed SELECT leaves open, and under one that is not.
+    for db in [memory(), committing().0] {
+        let (new, again) = statements_of_two_runs(db);
+        // The failed SELECT, and the question to SQLite's catalog whether the table is there.
+        assert_eq!(new, vec!["SELECT version,!", "SELECT count(*)", "CREATE TABLE", "SELECT version,", "INSERT INTO", "UPDATE keratine_migration"]);
+        assert_eq!(again, vec!["SELECT version,"]);
+    }
+}
+
+#[test]
+fn a_file_that_may_only_be_read_runs_an_up_to_date_list_and_no_script() {
+    let file = TempDb::new("read-only");
+    Migrations::new(vec![first()]).run(&SqliteOptions::file(&file.path).pool(1)).unwrap();
+    let reader = SqliteOptions::from_url(&format!("sqlite:file:{}?mode=ro", file.path)).unwrap().pool(1);
+    assert_eq!(Migrations::new(vec![first()]).run(&reader).unwrap(), Vec::<i64>::new());
+    let refused = Migrations::new(vec![first(), second()]).run(&reader).unwrap_err();
+    assert!(matches!(&refused, MigrateError::Failed { version: 2, kept: Kept::Nothing, .. }), "{}", refused);
+    assert!(refused.to_string().contains("INSERT INTO keratine_migration: "), "{}", refused);
 }
 
 #[test]

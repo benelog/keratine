@@ -109,3 +109,25 @@ A program that a command migrates can be deployed without that command having ru
 - **It takes no lock.**
   A lock is a write transaction on SQLite, and waiting for a migration that is running would turn a question into a wait.
   So on MySQL, where a script's row is committed with its first schema change, a script that another program is running now looks like one that died halfway, and `Unfinished` says so in its message before it tells a person to delete a row.
+
+### Reading before making the table (#194)
+
+`run` sent `CREATE TABLE IF NOT EXISTS keratine_migration` before each reading, and PostgreSQL asks for the right to create tables before it looks whether the table is there, so a program with a role of few rights couldn't start on a schema that was up to date.
+Now `run` reads the table first, by the same query as `pending`, and makes it only when that says that there is none.
+
+- **With nothing left to run, `SELECT` on `keratine_migration` is enough.**
+  With a script pending, the row that says that it began goes in first, so a role without `INSERT` is refused there, before the script has done anything.
+- **The error names the statement**, as `INSERT INTO keratine_migration: permission denied for table keratine_migration`, and so does one of the `UPDATE` that sets `finished_at`.
+  PostgreSQL's own message names the table and not the right, and a reader would look for the fault in the script.
+  The error keeps its kind, code and SQLSTATE.
+- **The failed `SELECT` runs under the lock, and each database goes on after it.**
+  On MySQL and PostgreSQL the lock is the session's and no transaction is open, so there is none that PostgreSQL could end.
+  On SQLite and libSQL the lock is a transaction, which a statement that fails for want of a table leaves open.
+  A savepoint around the `SELECT` was left out, since nothing needs it; a database whose lock is a transaction that an error ends would.
+- **The table is read again once it is made**, and the `CREATE` keeps its `IF NOT EXISTS`.
+  Under the lock nobody else makes it, but a table that did turn up would have its rows read, and not be taken for empty.
+- **The lock takes no right of its own.**
+  `GET_LOCK` is open to every MySQL and MariaDB user, and PostgreSQL lets every role call `pg_try_advisory_lock` unless somebody revoked it.
+  SQLite's `BEGIN IMMEDIATE` is a plain read transaction on a file opened with `mode=ro`, and `sqld` takes it from a token that may only read, so there too a list that is up to date runs, and only writing a script's row is refused.
+  That was tried against each server, since #194 expected SQLite and libSQL to refuse at the lock.
+- A new database costs an observer one failed statement, as `pending` does.

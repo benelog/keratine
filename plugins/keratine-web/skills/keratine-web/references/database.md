@@ -483,7 +483,8 @@ let ran: Vec<i64> = migrations().run(&db)?;      // Result<_, MigrateError>: the
 - Versions go up in the list, and any `i64` will do, such as `20261225`. Never edit, remove or insert before a script that has run anywhere: `run` refuses, with `Changed`, `Missing` or `OutOfOrder`. A change of the schema is a new script at the end.
 - Versions above the list's last are ignored, so the program of the version before still starts on a database that a newer one migrated.
 - Instances that start at once run each script once between them, under `with_lock`. One waits for another for up to 60 seconds for each script, or `lock_timeout(limit)`, and then fails with a `Database` error of kind `Concurrency`.
-- The role in the URL needs the right to create tables.
+- **The role in the URL needs `SELECT` on `keratine_migration` alone when nothing is left to run**, so a program that calls `run` at startup can start on an up-to-date schema with a role of few rights, a libSQL token that may only read, or a SQLite file opened with `mode=ro`. The lock takes no right of its own on any of them.
+- With a script to run, the role also needs `INSERT` and `UPDATE` on `keratine_migration`, and what the script itself does, such as creating a table. Without `INSERT` the run fails before the script starts, with `INSERT INTO keratine_migration: ` and the database's own message. The first run on a new database makes `keratine_migration`, which takes the right to create tables, and costs one failed `SELECT` that an observer sees.
 
 **A script that fails** stops `run` with `MigrateError::Failed`, whose `kept` says what stayed; the scripts before it stay.
 
@@ -549,7 +550,7 @@ fn serve() -> Result<(), Box<dyn Error>> {
 ```
 
 - `pending` gives the versions that `run` would run now, and `run`'s errors for a list that doesn't fit what ran: `List`, `Changed`, `Missing`, `OutOfOrder` and `Unfinished`. Versions above the list's last are ignored, so the version before still starts.
-- It changes nothing, makes no table and takes no lock. The role in the URL needs `SELECT` on `keratine_migration` alone, where `run` needs the right to create tables even if nothing is left to run. Grant it once the first migration has made the table.
+- It changes nothing, makes no table and takes no lock. The role in the URL needs `SELECT` on `keratine_migration` alone, as for `run` when nothing is left to run. Grant it once the first migration has made the table.
 - In a rollout, a new version that starts before its migration has run exits with status 1 and never listens. Its startup probe never passes, so Kubernetes starts it again, with a growing pause, and Cloud Run fails the new revision, while the old version goes on serving. Once the command has run, the next start passes.
 - While the command is running, `pending` still names the script, or says `Unfinished` where the script has committed on the way, as on MySQL; the program exits then too, and a later start passes.
 

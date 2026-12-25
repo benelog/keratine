@@ -49,7 +49,19 @@ fn as_role(url: &str, role: &str) -> Result<String, String> {
     Ok(format!("{}://{}:{}@{}", scheme, role, role, server))
 }
 
-/// What is pending, on a database that has nothing, then on one that lacks the last script, and on one that lacks none.
+/// The error of a run that a role hasn't the right to, which PostgreSQL gives the SQLSTATE 42501, `insufficient_privilege`.
+fn refusal(outcome: Result<Vec<i64>, MigrateError>) -> Result<String, Box<dyn Error>> {
+    match outcome {
+        Err(error) => match &error {
+            MigrateError::Failed { kept: Kept::Nothing, error: cause, .. } | MigrateError::Database(cause) if cause.sql_state() == Some("42501") => Ok(error.to_string()),
+            _ => Err(format!("a role without the right got another error: {}", error).into()),
+        },
+        Ok(ran) => Err(format!("a role without the right ran {:?}", ran).into()),
+    }
+}
+
+/// What is pending, on a database that has nothing, then on one that lacks the last script, and on one that lacks none;
+/// and on PostgreSQL what `run` does there as a role that may read the table of versions and nothing else.
 fn check_pending(db: &Database, url: &str) -> Result<(), Box<dyn Error>> {
     let both = Migrations::new(vec![first(), second()]);
     let is_postgres = db.target().system == "postgresql";
@@ -61,6 +73,7 @@ fn check_pending(db: &Database, url: &str) -> Result<(), Box<dyn Error>> {
     expect(db.query("SELECT version FROM keratine_migration", params![]).is_err(), "asking made no table")?;
     if is_postgres {
         expect(both.pending(&open(&as_role(url, "migrate_reader")?)?)? == vec![1, 2], "so it is for a role that may only read")?;
+        println!("its run is refused where the table is to be made: {}", refusal(both.run(&open(&as_role(url, "migrate_reader")?)?))?);
     }
     Migrations::new(vec![first()]).run(db)?;
     expect(both.pending(db)? == vec![2], "the last is pending")?;
@@ -68,7 +81,9 @@ fn check_pending(db: &Database, url: &str) -> Result<(), Box<dyn Error>> {
         db.execute_batch("GRANT SELECT ON keratine_migration TO migrate_reader")?;
         let reader = open(&as_role(url, "migrate_reader")?)?;
         expect(both.pending(&reader)? == vec![2], "a role that may only read is told the same")?;
-        println!("a role that may only read is told what is pending, and its run is refused: {}", both.run(&reader).err().ok_or("it ran")?);
+        let refused = refusal(both.run(&reader))?;
+        expect(refused.contains("INSERT INTO keratine_migration"), "the error names the right that is missing")?;
+        println!("a role that may only read is told what is pending, and its run is refused: {}", refused);
         match both.pending(&open(&as_role(url, "migrate_nobody")?)?) {
             Err(MigrateError::Database(error)) if error.sql_state() == Some("42501") => println!("a role that may not read is told so: {}", error),
             other => return Err(format!("a role that may not read got {:?}", other).into()),
@@ -78,6 +93,11 @@ fn check_pending(db: &Database, url: &str) -> Result<(), Box<dyn Error>> {
     both.run(db)?;
     expect(both.pending(db)?.is_empty(), "nothing is pending")?;
     expect(Migrations::new(vec![first()]).pending(db)?.is_empty(), "nor for the version before")?;
+    if is_postgres {
+        let reader = open(&as_role(url, "migrate_reader")?)?;
+        expect(both.run(&reader)?.is_empty(), "a role that may only read runs a list that is up to date")?;
+        println!("a role that may only read ran nothing on a schema that is up to date");
+    }
     println!("pending on a new database, with a step added, and up to date: 1 and 2, 2, nothing");
     drop_tables(db)?;
     if is_postgres {

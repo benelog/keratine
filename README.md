@@ -436,6 +436,7 @@ let ran = migrations.run(&db)?;   // the versions that ran now: [1, 2] on a new 
   MySQL commits at each schema change, so what ran before the failure stays, and nothing more runs until a person has looked, which the error says how to do.
 - `.outside_transaction()` after a script runs it outside one, for PostgreSQL's `CREATE INDEX CONCURRENTLY`; if it fails, its part stays as on MySQL, and SQLite and libSQL refuse it.
 - It runs at startup, as in `example-todo`, or from a command of its own before a rollout; during one the version before runs on the new schema, so a column is added first and dropped a release later.
+- With nothing left to run, `run` only reads its table, so a role with `SELECT` on `keratine_migration` can call it at startup.
 - `migrations.pending(&db)?` gives the versions that haven't run and changes nothing, for a program that refuses to start until that command has run.
 
 `connection.with_lock("nightly", limit, |connection| …)` is the lock alone, for other work that one instance does at a time.
