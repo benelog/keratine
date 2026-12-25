@@ -2,20 +2,29 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Split
+pub mod Pieces
+pub mod Unique
 pub mod Head
 
 use Rattle.kera_multipart.crate.needs as needs
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
-from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_front, take_next
 from Rattle.kera_multipart.crate.proofs.Head use kept, within-drop, within-slice, within-take, within-whole, within-within
+from Rattle.kera_multipart.crate.proofs.Pieces use
+    boundary-after-part, boundary-after-preamble, boundary-at-front, close-after-blanks, close-after-boundary, content-after-head,
+    content-longer, epilogue-after-close, head-after-line, held-front, held-passed, line-after-blanks, line-after-boundary, line-taken,
+    never-longer, reached-passed, split-at
 from Rattle.kera_multipart.crate.proofs.Split use
     blank-snoc, found-at, heads-snoc, part-added, starts-front, starts-short, starts-step
+from Rattle.kera_multipart.crate.proofs.Unique use body-same
 from Rattle.kera_multipart.specs.Head use Within
-from Rattle.kera_multipart.specs.Split use Closed, FirstAt, Opens, Parts, blank, starts
+from Rattle.kera_multipart.specs.Pieces use Body, BoundaryAfter, NeverAt, Reached, Stands, held, part_of, passed
+from Rattle.kera_multipart.specs.Split use Closed, FirstAt, Opens, Parts, blank, section, starts
+from Rattle.kera_multipart.types use AtBoundary, AtFront, AtHead, InClose, InContent, InEpilogue, InLine, InPreamble
 from RattleGenerated.Prelude use
-    List, Some, [], drop, eqb, false, inl, inr, length, refl, take, true, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
-from native.List use drop-length, drop_of_length-le, length-append, length-drop, length-take_of_le, take-append-drop, take-length
+    List, None, Some, [], drop, eqb, false, inl, inr, length, refl, take, true, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use drop-length, drop_of_length-le, get_elem?, length-append, length-drop, length-take_of_le, take-append-drop, take-length
 from std.List use append-nil, append_assoc
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -124,9 +133,9 @@ split-after_first-returns-then-begins known rest is =
     let dashes : known.index.result.now ≡ drop 2 delimiter = known.index.ensures.value in
     let found : starts (drop 2 delimiter) body ≡ true =
         ap (λ needle. starts needle body) (sym dashes) ∙ sym (known.begins.ensures.value omega) ∙ known.if-begins.is in
-    let count : length (drop 2 delimiter) ≡ known.len-then-begins.result - 2 =
-        length-drop 2 delimiter ∙ ap (λ n. n - 2) (sym known.len-then-begins.ensures.value) in
-    let same : drop (known.len-then-begins.result - 2) body ≡ rest.now = grind (known.index-then-begins.ensures.value) in
+    let count : length (drop 2 delimiter) ≡ known.len.result - 2 =
+        length-drop 2 delimiter ∙ ap (λ n. n - 2) (sym known.len.ensures.value) in
+    let same : drop (known.len.result - 2) body ≡ rest.now = grind (known.index-then-begins.ensures.value) in
     inl
       (starts-front (drop 2 delimiter) body found
         ∙ ap (λ n. drop 2 delimiter ++ drop n body) count
@@ -145,6 +154,7 @@ split-after_first-returns known rest is =
       ( take at body
       , found-at delimiter body at first.0 ∙ ap (λ back. take at body ++ (delimiter ++ back)) same
       , subst (λ n. FirstAt delimiter body n) (sym count) first
+      , ap (λ needle. starts needle body) (sym known.index.ensures.value) ∙ sym (known.begins.ensures.value omega) ∙ known.if-begins.is
       )
 
 pub split-sections_after-returns-then-is_closed-clause-parts {𝓁} : needs.split-sections_after-returns-then-is_closed-clause-parts-goal {𝓁}
@@ -202,6 +212,381 @@ split-sections-returns-clause-form known sections is =
     , subst (λ d. Parts d known.in-Some.field-0.now sections) (known.deref-2.ensures.value ∙ delimiter)
         (known.sections_after.ensures.parts sections is)
     )
+
+-- ---- pieces.rt: finding what may be cut
+
+pub pieces-may_begin-returns-then-bytes-needle-clause-no {𝓁} : needs.pieces-may_begin-returns-then-bytes-needle-clause-no-goal {𝓁}
+pieces-may_begin-returns-then-bytes-needle-clause-no known _ more =
+    let needle = known.args.needle.now in
+    let all = known.args.bytes.now ++ more in
+    let i = known.args.at + known.loop-j.j in
+    let within : i < length known.args.bytes.now = omega only (known.if-j-len-then-j-len.is, known.len-then-j-len.ensures.value) in
+    let at_all : get_elem? all i ≡ Some known.element-bytes.value = at_front known.args.bytes.now more i within ∙ known.element-bytes.is in
+    let step = starts-step needle all known.loop-j.j i known.element-needle.value known.element-bytes.value known.element-needle.is at_all in
+    let differ : eqb known.element-needle.value known.element-bytes.value ≡ false = grind (known.if-bytes-needle.is) in
+    known.loop-j.invariant.2 more ∙ step ∙ rw differ refl
+
+pub pieces-may_begin-loop-j-preserved {𝓁} : needs.pieces-may_begin-loop-j-preserved-goal {𝓁}
+pieces-may_begin-loop-j-preserved known =
+    let needle = known.args.needle.now in
+    let i = known.args.at + known.loop-j.j in
+    let within : i < length known.args.bytes.now = omega only (known.if-j-len-then-j-len.is, known.len-then-j-len.ensures.value) in
+    let equal : eqb known.element-needle.value known.element-bytes.value ≡ true = grind (known.if-bytes-needle.is) in
+    let next : i + 1 ≡ known.args.at + (known.loop-j.j + 1) = omega in
+    rw known.j.is
+      ( omega only (known.if-j-len.is, known.len.ensures.value)
+      , omega only (within)
+      , λ more.
+          let all = known.args.bytes.now ++ more in
+          let at_all : get_elem? all i ≡ Some known.element-bytes.value =
+              at_front known.args.bytes.now more i within ∙ known.element-bytes.is in
+          known.loop-j.invariant.2 more
+            ∙ starts-step needle all known.loop-j.j i known.element-needle.value known.element-bytes.value known.element-needle.is at_all
+            ∙ rw equal (ap (λ n. starts (drop (known.loop-j.j + 1) needle) (drop n all)) next)
+      )
+
+pub pieces-may_begin-returns-clause-yes {𝓁} : needs.pieces-may_begin-returns-clause-yes-goal {𝓁}
+pieces-may_begin-returns-clause-yes known _ fits =
+    let needle = known.args.needle.now in
+    let bytes = known.args.bytes.now in
+    let whole : length needle ≤ known.loop-j.j =
+        elim known.not-then-j-len.branch
+        [ inl way ↦ omega only (way.if-j-len.is, known.len.ensures.value)
+        | inr way ↦ omega only (way.if-j-len-then-j-len.is, way.len-then-j-len.ensures.value, fits)
+        ] in
+    ap (λ all. starts needle (drop known.args.at all)) (sym (append-nil bytes))
+      ∙ known.loop-j.invariant.2 []
+      ∙ ap (λ rest. starts rest (drop (known.args.at + known.loop-j.j) (bytes ++ []))) (drop_of_length-le needle whole)
+
+pub pieces-settle-loop-i-preserved {𝓁} : needs.pieces-settle-loop-i-preserved-goal {𝓁}
+pieces-settle-loop-i-preserved known =
+    let needle = known.args.needle.now in
+    let bytes = known.args.bytes.now in
+    let at = known.loop-i.i in
+    let within : at < length bytes = omega only (known.loop-i-test.is, known.requires.1) in
+    let not_here : NeverAt needle bytes at =
+        elim known.not-then-bytes-first.branch
+        [ inl way ↦ λ more.
+            let step = starts-step needle (bytes ++ more) 0 at known.element-needle.value known.element-bytes.value known.element-needle.is
+                (at_front bytes more at within ∙ known.element-bytes.is) in
+            let differ : eqb known.element-needle.value known.element-bytes.value ≡ false = grind (way.if-bytes-first.is) in
+            step ∙ rw differ refl
+        | inr way ↦ way.may_begin.ensures.no way.if-may_begin.is
+        ] in
+    rw known.i.is
+      ( omega only (known.loop-i.invariant.0)
+      , omega only (known.loop-i-test.is)
+      , λ j after before.
+          let cases : (j < at) ⊎ (j ≡ at) = omega only (before) in
+          elim cases
+          [ inl earlier ↦ known.loop-i.invariant.2 j after earlier
+          | inr here ↦ subst (NeverAt needle bytes) (sym here) not_here
+          ]
+      )
+
+-- ---- pieces.rt: the steps
+
+pub pieces-impl-Pieces-pass_front-returns-clause-kept {𝓁} : needs.pieces-impl-Pieces-pass_front-returns-clause-kept-goal {𝓁}
+pieces-impl-Pieces-pass_front-returns-clause-kept known =
+    let old = known.args.self.old in
+    let line : known.index-line.result.now ≡ drop 2 old.delimiter = known.index-line.ensures.value ∙ ap (drop 2) known.deref.ensures.value in
+    let bytes = known.held-held.ensures.value in
+    let count : known.len-needed.result ≡ length (drop 2 old.delimiter) = known.len-needed.ensures.value ∙ ap length line in
+    let fits : 0 + length known.index-line.result.now ≤ length known.held-held.result.now =
+        omega only (known.len-needed.ensures.value, known.len-count.ensures.value, known.if-count-needed.is) in
+    let found : starts (drop 2 old.delimiter) (held old) ≡ true =
+        ap (λ text. starts (drop 2 old.delimiter) text) (sym bytes)
+          ∙ ap (λ needle. starts needle known.held-held.result.now) (sym line)
+          ∙ known.may_begin.ensures.yes known.if-not-may_begin.is fits in
+    let step = boundary-at-front old.delimiter (held old) known.len-needed.result found count in
+    reached-passed old known.args.self.new known.len-needed.result AtBoundary AtFront (λ part. part) known.pass-2.ensures.value known.requires
+      (λ _ _ came parts unfinished _ _ _ (came_is, none, nothing).
+        ( take known.len-needed.result (held old)
+        , came_is ∙ step.0
+        , subst (BoundaryAfter old.delimiter (take known.len-needed.result (held old))) (sym none) step.1
+        , nothing
+        ))
+
+pub pieces-impl-Pieces-pass_preamble-returns-then-count-needed-clause-kept {𝓁} : needs.pieces-impl-Pieces-pass_preamble-returns-then-count-needed-clause-kept-goal {𝓁}
+pieces-impl-Pieces-pass_preamble-returns-then-count-needed-clause-kept known =
+    let old = known.args.self.old in
+    let at = known.settle-at.result in
+    let bytes = known.held-held.ensures.value in
+    let clear : (j : ℕ) → j < at → NeverAt old.delimiter (held old) j =
+        λ j before. subst (λ needle. NeverAt needle (held old) j) known.deref.ensures.value
+          (subst (λ text. NeverAt known.deref.result.now text j) bytes (known.settle-at.ensures.clear j omega before)) in
+    let within : at ≤ length (held old) =
+        subst (λ text. at ≤ length text) bytes (omega only (known.settle-at.ensures.range.1, known.len-count.ensures.value)) in
+    reached-passed old known.args.self.new at InPreamble InPreamble (λ part. part) known.pass.ensures.value known.requires
+      (λ _ _ came parts unfinished _ _ _ (passed, came_is, never, no_front, none, nothing).
+        ( passed ++ take at (held old)
+        , came_is ∙ split-at passed (held old) at
+        , never-longer old.delimiter passed (held old) at within never clear
+        , no_front
+        , none
+        , nothing
+        ))
+
+pub pieces-impl-Pieces-pass_preamble-returns-clause-kept {𝓁} : needs.pieces-impl-Pieces-pass_preamble-returns-clause-kept-goal {𝓁}
+pieces-impl-Pieces-pass_preamble-returns-clause-kept known =
+    let old = known.args.self.old in
+    let at = known.settle-at.result in
+    let bytes = known.held-held.ensures.value in
+    let needle = known.deref.ensures.value in
+    let needed : known.len-needed.result ≡ length old.delimiter = known.len-needed.ensures.value in
+    let clear : (j : ℕ) → j < at → NeverAt old.delimiter (held old) j =
+        λ j before. subst (λ needle. NeverAt needle (held old) j) needle
+          (subst (λ text. NeverAt known.deref.result.now text j) bytes (known.settle-at.ensures.clear j omega before)) in
+    let long : 4 ≤ length old.delimiter = known.ranges.self-invariant.long in
+    let room : at + length old.delimiter ≤ length known.held-held.result.now =
+        omega only (known.settle-at.ensures.range.1, known.len-count.ensures.value, known.if-count-needed.is, needed, long) in
+    let found : starts old.delimiter (drop at (held old)) ≡ true =
+        ap (λ text. starts old.delimiter (drop at text)) (sym bytes)
+          ∙ ap (λ text. starts text (drop at known.held-held.result.now)) (sym needle)
+          ∙ known.settle-at.ensures.found (omega only (room, long, known.len-count.ensures.value))
+              (subst (λ text. at + length text ≤ length known.held-held.result.now) (sym needle) room) in
+    reached-passed old known.args.self.new (at + known.len-needed.result) AtBoundary InPreamble (λ part. part) known.pass-2.ensures.value known.requires
+      (λ _ _ came parts unfinished _ _ _ (passed, came_is, never, no_front, none, nothing).
+        let step = boundary-after-preamble old.delimiter came passed (held old) at came_is never no_front
+            (subst (λ text. at + length old.delimiter ≤ length text) bytes room) clear found in
+        subst (λ n. Stands AtBoundary old.delimiter 0 0 came parts unfinished (drop (at + n) (held old)) 0) (sym needed)
+          ( passed ++ take (at + length old.delimiter) (held old)
+          , step.0
+          , subst (BoundaryAfter old.delimiter (passed ++ take (at + length old.delimiter) (held old))) (sym none) step.1
+          , nothing
+          ))
+
+pub pieces-impl-Pieces-pass_dashes-returns-clause-kept {𝓁} : needs.pieces-impl-Pieces-pass_dashes-returns-clause-kept-goal {𝓁}
+pieces-impl-Pieces-pass_dashes-returns-clause-kept known =
+    let old = known.args.self.old in
+    let found : starts [ 45, 45 ] (held old) ≡ true =
+        ap (starts [ 45, 45 ]) (sym known.held-held.ensures.value)
+          ∙ known.may_begin.ensures.yes known.if-not-may_begin.is (omega only (known.len-count.ensures.value, known.if-count-lt2.is)) in
+    reached-passed old known.args.self.new 2 InClose AtBoundary (λ part. part) known.pass-2.ensures.value known.requires
+      (λ _ _ came parts unfinished _ _ _ (taken, came_is, after, nothing).
+        ( taken ++ take 2 (held old)
+        , came_is ∙ split-at taken (held old) 2
+        , close-after-boundary old.delimiter taken (held old) parts after found
+        , nothing
+        ))
+
+pub pieces-impl-Pieces-pass_line-returns-then-count-lt2-clause-kept {𝓁} : needs.pieces-impl-Pieces-pass_line-returns-then-count-lt2-clause-kept-goal {𝓁}
+pieces-impl-Pieces-pass_line-returns-then-count-lt2-clause-kept known =
+    let old = known.args.self.old in
+    let blanks = known.count_blanks-blanks.result in
+    let is_blank : blank (take blanks (held old)) ≡ true =
+        ap (λ text. blank (take blanks text)) (sym known.held-held.ensures.value) ∙ known.count_blanks-blanks.ensures.value.1 in
+    reached-passed old known.args.self.new blanks InLine InLine (λ part. part) known.pass.ensures.value known.requires
+      (λ _ _ came parts unfinished _ _ _ (taken, came_is, after, nothing).
+        ( taken ++ take blanks (held old)
+        , came_is ∙ split-at taken (held old) blanks
+        , line-after-blanks old.delimiter taken (take blanks (held old)) parts after is_blank
+        , nothing
+        ))
+
+pub pieces-impl-Pieces-pass_line-returns-clause-kept {𝓁} : needs.pieces-impl-Pieces-pass_line-returns-clause-kept-goal {𝓁}
+pieces-impl-Pieces-pass_line-returns-clause-kept known =
+    let old = known.args.self.old in
+    let blanks = known.count_blanks-blanks.result in
+    let bytes = known.held-held.ensures.value in
+    let is_blank : blank (take blanks (held old)) ≡ true =
+        ap (λ text. blank (take blanks text)) (sym bytes) ∙ known.count_blanks-blanks.ensures.value.1 in
+    let fits : blanks + 2 ≤ length known.held-held.result.now = omega only (known.len-count.ensures.value, known.if-count-lt2.is) in
+    let found : starts [ 13, 10 ] (drop blanks (held old)) ≡ true =
+        ap (λ text. starts [ 13, 10 ] (drop blanks text)) (sym bytes) ∙ known.may_begin.ensures.yes known.if-not-may_begin.is fits in
+    let line = line-taken (held old) blanks (subst (λ text. blanks + 2 ≤ length text) bytes fits) found in
+    reached-passed old known.args.self.new (blanks + 2) AtHead InLine (λ part. part) known.pass-2.ensures.value known.requires
+      (λ _ _ came parts unfinished counted most _ (taken, came_is, after, nothing).
+        ( taken ++ take (blanks + 2) (held old)
+        , came_is ∙ split-at taken (held old) (blanks + 2)
+        , head-after-line old.delimiter taken (held old) blanks parts after is_blank line
+        , nothing
+        , omega only (counted, most, known.if-parts-max_parts.is)
+        , (λ j below. absurd omega)
+        , (λ j below. absurd omega)
+        ))
+
+pub pieces-impl-Pieces-pass_close-returns-then-count-lt2-clause-kept {𝓁} : needs.pieces-impl-Pieces-pass_close-returns-then-count-lt2-clause-kept-goal {𝓁}
+pieces-impl-Pieces-pass_close-returns-then-count-lt2-clause-kept known =
+    let old = known.args.self.old in
+    let blanks = known.count_blanks-blanks.result in
+    let is_blank : blank (take blanks (held old)) ≡ true =
+        ap (λ text. blank (take blanks text)) (sym known.held-held.ensures.value) ∙ known.count_blanks-blanks.ensures.value.1 in
+    reached-passed old known.args.self.new blanks InClose InClose (λ part. part) known.pass.ensures.value known.requires
+      (λ _ _ came parts unfinished _ _ _ (taken, came_is, after, nothing).
+        ( taken ++ take blanks (held old)
+        , came_is ∙ split-at taken (held old) blanks
+        , close-after-blanks old.delimiter taken (take blanks (held old)) parts after is_blank
+        , nothing
+        ))
+
+pub pieces-impl-Pieces-pass_close-returns-clause-kept {𝓁} : needs.pieces-impl-Pieces-pass_close-returns-clause-kept-goal {𝓁}
+pieces-impl-Pieces-pass_close-returns-clause-kept known =
+    let old = known.args.self.old in
+    let blanks = known.count_blanks-blanks.result in
+    let bytes = known.held-held.ensures.value in
+    let is_blank : blank (take blanks (held old)) ≡ true =
+        ap (λ text. blank (take blanks text)) (sym bytes) ∙ known.count_blanks-blanks.ensures.value.1 in
+    let fits : blanks + 2 ≤ length known.held-held.result.now = omega only (known.len-count.ensures.value, known.if-count-lt2.is) in
+    let found : starts [ 13, 10 ] (drop blanks (held old)) ≡ true =
+        ap (λ text. starts [ 13, 10 ] (drop blanks text)) (sym bytes) ∙ known.may_begin.ensures.yes known.if-not-may_begin.is fits in
+    let line = line-taken (held old) blanks (subst (λ text. blanks + 2 ≤ length text) bytes fits) found in
+    reached-passed old known.args.self.new (blanks + 2) InEpilogue InClose (λ part. part) known.pass-2.ensures.value known.requires
+      (λ _ _ came parts unfinished _ _ _ (taken, came_is, after, nothing).
+        ( (λ more. subst (λ text. Body old.delimiter (text ++ more) parts) (sym came_is)
+            (epilogue-after-close old.delimiter taken (held old) blanks parts after is_blank line more))
+        , nothing
+        ))
+
+-- ---- pieces.rt: what is told
+
+pub pieces-impl-Pieces-take_head-returns-clause-told {𝓁} : needs.pieces-impl-Pieces-take_head-returns-clause-told-goal {𝓁}
+pieces-impl-Pieces-take_head-returns-clause-told known =
+    let old = known.args.self.old in
+    let end = known.settle-end.result in
+    let bytes = known.held-held.ensures.value in
+    let whole : 4 ≤ known.len-count.result - end = grind (known.is_whole.is, known.if-not-is_whole.is) in
+    let fits : end + 4 ≤ length known.held-held.result.now = omega only (whole, known.len-count.ensures.value) in
+    let reach : end + 4 ≤ known.settle-at.result =
+        elim known.if-is_whole.branch
+        [ inl way ↦ omega only (way.reach-is, way.reach.is, known.if-at-reach-else-not-is_whole.is)
+        | inr way ↦ absurd (grind_qf (way.if-is_whole.is, known.if-not-is_whole.is))
+        ] in
+    let found : starts [ 13, 10, 13, 10 ] (drop end (held old)) ≡ true =
+        ap (λ text. starts [ 13, 10, 13, 10 ] (drop end text)) (sym bytes)
+          ∙ known.settle-end.ensures.found (omega only (fits, known.len-count.ensures.value)) fits in
+    let head : known.index.result.now ≡ take end (held old) =
+        known.index.ensures.value
+          ∙ ap (λ text. drop old.start (take (old.start + end) text)) (known.deref-2.ensures.value ∙ ap (λ reader. reader.bytes) known.pass.ensures.value)
+          ∙ held-front old.bytes old.start end in
+    reached-passed old known.args.self.new (end + 4) InContent AtHead (λ _. Some (part_of known.index.result.now []))
+      (known.end-self ∙ known.pass.ensures.value) known.requires
+      (λ max_parts max_head came parts unfinished _ _ longest (taken, came_is, after, _, few, no_end, no_delimiter).
+        content-after-head old.delimiter came taken (held old) known.index.result.now parts max_parts max_head end came_is after few
+          (omega only (longest, known.if-end-max_head.is))
+          (subst (λ text. end + 4 ≤ length text) bytes fits)
+          found
+          (λ j before.
+            let cases : (j < old.searched) ⊎ (old.searched ≤ j) = omega in
+            elim cases
+            [ inl seen ↦ no_end j seen
+            | inr new ↦ subst (λ text. NeverAt [ 13, 10, 13, 10 ] text j) bytes (known.settle-end.ensures.clear j new before)
+            ])
+          (λ j before.
+            let cases : (j < old.searched) ⊎ (old.searched ≤ j) = omega in
+            elim cases
+            [ inl seen ↦ no_delimiter j seen
+            | inr new ↦
+                subst (λ needle. NeverAt needle (held old) j) known.deref.ensures.value
+                  (subst (λ text. NeverAt known.deref.result.now text j) bytes
+                    (known.settle-at.ensures.clear j new (omega only (before, reach))))
+            ])
+          head)
+
+pub pieces-impl-Pieces-take_content-returns-then-at-gt0-clause-told {𝓁} : needs.pieces-impl-Pieces-take_content-returns-then-at-gt0-clause-told-goal {𝓁}
+pieces-impl-Pieces-take_content-returns-then-at-gt0-clause-told known =
+    let old = known.args.self.old in
+    let at = known.settle-at.result in
+    let bytes = known.held-held.ensures.value in
+    let clear : (j : ℕ) → j < at → NeverAt old.delimiter (held old) j =
+        λ j before. subst (λ needle. NeverAt needle (held old) j) known.deref.ensures.value
+          (subst (λ text. NeverAt known.deref.result.now text j) bytes (known.settle-at.ensures.clear j omega before)) in
+    let within : at ≤ length (held old) =
+        subst (λ text. at ≤ length text) bytes (omega only (known.settle-at.ensures.range.1, known.len-count.ensures.value)) in
+    let run : known.index.result.now ≡ take at (held old) =
+        known.index.ensures.value
+          ∙ ap (λ text. drop old.start (take (old.start + at) text))
+              (known.deref-then-at-gt0.ensures.value ∙ ap (λ reader. reader.bytes) known.pass.ensures.value)
+          ∙ held-front old.bytes old.start at in
+    reached-passed old known.args.self.new at InContent InContent
+      (λ told. elim told [ None ↦ None | Some part ↦ Some (part_of part.head.now (part.content.now ++ known.index.result.now)) ])
+      (known.end-self ∙ known.pass.ensures.value) known.requires
+      (λ max_parts max_head came parts unfinished _ _ _ stands.
+        content-longer old.delimiter came (held old) known.index.result.now parts unfinished max_parts max_head at stands within clear run)
+
+pub pieces-impl-Pieces-take_content-returns-clause-told {𝓁} : needs.pieces-impl-Pieces-take_content-returns-clause-told-goal {𝓁}
+pieces-impl-Pieces-take_content-returns-clause-told known boundary max_parts max_head came told (delimiter, most, longest, counted, few, short, stands) =
+    let old = known.args.self.old in
+    let new = known.args.self.new in
+    let bytes = known.held-held.ensures.value in
+    let needle = known.deref.ensures.value in
+    let needed : known.len-needed.result ≡ length old.delimiter = known.len-needed.ensures.value in
+    let passed_is : known.borrow-pass-2.new ≡ passed known.len-needed.result AtBoundary old = known.pass-2.ensures.value in
+    let long : 4 ≤ length old.delimiter = known.ranges.self-invariant.long in
+    let at_front_ : known.settle-at.result ≡ 0 = omega only (known.if-at-gt0.is) in
+    let room : length old.delimiter ≤ length known.held-held.result.now =
+        omega only (known.len-count.ensures.value, known.if-count-needed.is, needed) in
+    let found : starts old.delimiter (held old) ≡ true =
+        ap (λ text. starts old.delimiter text) (sym bytes)
+          ∙ ap (λ text. starts text known.held-held.result.now) (sym needle)
+          ∙ ap (λ n. starts known.deref.result.now (drop n known.held-held.result.now)) (sym at_front_)
+          ∙ known.settle-at.ensures.found (omega only (at_front_, room, long, known.len-count.ensures.value))
+              (subst (λ text. known.settle-at.result + length text ≤ length known.held-held.result.now) (sym needle) (omega only (at_front_, room))) in
+    let (taken, part, came_is, after, is_part, fewer, briefly, first, never) =
+        subst (λ p. Stands p old.delimiter max_parts max_head came told.0 told.1 (held old) old.searched) known.requires stands in
+    let step = boundary-after-part old.delimiter taken (held old) part told.0 known.len-needed.result after first never found needed in
+    let snoc : length (told.0 ++ [ part ]) ≡ length told.0 + 1 = length-append told.0 [ part ] in
+    let parts_is : known.if-parts-max_parts.self-parts ≡ old.parts + 1 =
+        elim known.if-parts-max_parts.branch
+        [ inl way ↦ way.self-parts-is ∙ grind (passed_is)
+        | inr way ↦
+            let same : known.borrow-pass-2.new.parts ≡ old.parts = ap (λ reader. reader.parts) passed_is in
+            let limit : known.borrow-pass-2.new.max_parts ≡ max_parts = ap (λ reader. reader.max_parts) passed_is ∙ most in
+            absurd (omega only (way.if-parts-max_parts.is, same, limit, fewer, counted))
+        ] in
+    let new_is : new ≡ record (passed known.len-needed.result AtBoundary old) { parts = old.parts + 1 } =
+        known.end-self ∙ ap (λ n. record known.borrow-pass-2.new { parts = n }) parts_is
+          ∙ ap (λ reader. record reader { parts = old.parts + 1 }) passed_is in
+    subst (λ last. Reached boundary max_parts max_head came (elim last [ None ↦ told.0 | Some part ↦ told.0 ++ [ part ] ], None) new) (sym is_part)
+      (subst (Reached boundary max_parts max_head came (told.0 ++ [ part ], None)) (sym new_is)
+        ( delimiter
+        , most
+        , longest
+        , snoc ∙ ap (λ n. n + 1) counted
+        , omega only (snoc, fewer)
+        , heads-snoc max_head told.0 part short briefly
+        , ( taken ++ (section part ++ old.delimiter)
+          , came_is ∙ step.0 ∙ ap (λ text. (taken ++ (section part ++ old.delimiter)) ++ text) (sym (held-passed known.len-needed.result AtBoundary old))
+          , step.1
+          , refl
+          )
+        ))
+
+-- ---- pieces.rt: the whole
+
+pub pieces-impl-Pieces-finish-returns-clause-form {𝓁} : needs.pieces-impl-Pieces-finish-returns-clause-form-goal {𝓁}
+pieces-impl-Pieces-finish-returns-clause-form known boundary max_parts max_head came told
+  (delimiter, most, longest, counted, few, short, stands) ok =
+    let reader = known.args.self in
+    let at = λ (place : _) (is : reader.place ≡ place).
+        subst (λ p. Stands p reader.delimiter max_parts max_head came told.0 told.1 (held reader) reader.searched) is stands in
+    let body : (told.1 ≡ None) × Body reader.delimiter came told.0 =
+        elim known.match-place.branch
+        [ inl way ↦ absurd (grind_qf (ok, way.value-is))
+        | inr (inl way) ↦ absurd (grind_qf (ok, way.value-is))
+        | inr (inr (inl way)) ↦ absurd (grind_qf (ok, way.value-is))
+        | inr (inr (inr (inl way))) ↦
+            elim way.if-start-len.branch
+            [ inl end ↦
+                let (taken, came_is, after, nothing) = at InClose way.in-InClose.is in
+                let empty : held reader ≡ [] =
+                    drop_of_length-le reader.bytes (omega only (end.if-start-len.is, way.len.ensures.value)) in
+                ( nothing
+                , subst (λ text. Body reader.delimiter text told.0) (ap (λ text. taken ++ text) (sym empty) ∙ sym came_is)
+                    (after [] ([], [], refl, refl, inl refl))
+                )
+            | inr more ↦ absurd (grind_qf (ok, way.value-is, more.value-is))
+            ]
+        | inr (inr (inr (inr way))) ↦
+            let (after, nothing) = at InEpilogue way.in-InEpilogue.is in
+            (nothing, subst (λ text. Body reader.delimiter text told.0) (append-nil came) (after []))
+        ] in
+    (body.0, subst (λ text. Body text came told.0) delimiter body.1, few, short)
+
+pub pieces-impl-Pieces-finish-returns-clause-only {𝓁} : needs.pieces-impl-Pieces-finish-returns-clause-only-goal {𝓁}
+pieces-impl-Pieces-finish-returns-clause-only known boundary max_parts max_head came told reached ok sections form =
+    let own = pieces-impl-Pieces-finish-returns-clause-form known boundary max_parts max_head came told reached ok in
+    body-same ([ 13, 10, 45, 45 ] ++ boundary) came told.0 sections own.1 form
 
 -- ---- head.rt: what is found lies within what was given
 

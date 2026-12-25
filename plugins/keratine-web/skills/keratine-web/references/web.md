@@ -177,7 +177,7 @@ app.post("/photos", with(&photos, |photos: &PhotoStore, req: &Request| {
 
 - `part.filename()` is `Some` for a file and `None` for a text. It is what the client says, as `../../etc/passwd`, so keep it as data and never use it as a path. `part.content_type()` is the client's word too: serve a kept file with a type of your own choosing, and with `Response::attachment` when it can be HTML or SVG.
 - `part.content()` is `&[u8]`, and `part.text()` an `Option<&str>`, `None` if it isn't UTF-8.
-- The whole body is in memory, up to `max_body_bytes` (10 MiB by default, 413 beyond), so raise that for larger files. A file larger than memory is sent by itself, as a script's `fetch(url, {method: "PUT", body: file})` does, to a route of `app.upload` ([A body taken as it comes](#a-body-taken-as-it-comes)), or to an object store by a signed URL; the form's parser reads whole bodies alone.
+- The whole body is in memory, up to `max_body_bytes` (10 MiB by default, 413 beyond), so raise that for larger files. A form whose files may not fit in memory goes to a route of `app.upload` ([A form taken as it comes](#a-form-taken-as-it-comes)).
 - Each `form_param`, `param` and `multipart` reads the body again. For files of many megabytes call `multipart` once and take the texts from its parts.
 - 1,000 parts and 8,192 bytes of header fields in each are the most. `kera_multipart::parse_within(req.content_type().unwrap_or(""), req.body(), &limits)` takes other limits, with `@keratine//kera-multipart:kera_multipart` in `deps`; the keratine-foundation skill has the rest of that crate.
 
@@ -236,6 +236,42 @@ impl BodySink for Relay {
 
 - A wake may come for a `NotYet` that is over, so `take` can be called a little before the sink is ready: keep the piece, or say `NotYet` again.
 - In a test, `app.handle(Request::new(Method::Put, "/files/a").with_body(bytes))` gives the sink the body in pieces of 64 KiB.
+
+### A form taken as it comes
+
+A page's `<form method="post" enctype="multipart/form-data">` sends its files inside a form, and `Upload::form` reads that as it comes, so a file in it can be larger than memory:
+
+```rust
+use keratine::{FormPiece, HttpError, Method, Request, Response, Upload};
+use kera_sha::{to_hex, Sha256};
+
+struct Hashing { title: String, filename: String, hash: Sha256, lines: String }
+
+app.upload(Method::Post, "/hashes", 8 << 30, |req: &Request| {
+    let state = Hashing { title: String::new(), filename: String::new(), hash: Sha256::new(), lines: String::new() };
+    let found = |state: &mut Hashing, found: FormPiece| {
+        match found {
+            FormPiece::Text(text) if text.name() == "title" => state.title = text.text().unwrap_or("").to_string(),
+            FormPiece::Text(_) => {}
+            FormPiece::File(file) => state.filename = file.filename().into_owned(),   // a file begins; the name is data, never a path
+            FormPiece::Content(bytes) => state.hash.update(bytes),                    // its next bytes, cut anywhere
+            FormPiece::End => {                                                       // it is whole
+                let hash = std::mem::replace(&mut state.hash, Sha256::new()).finish();
+                state.lines.push_str(&format!("{}  {}\n", to_hex(&hash), state.filename));
+            }
+        }
+        Ok(())                                                                        // an error answers and drops the state
+    };
+    Upload::form(req, state, found, |state| Ok(Response::text(format!("{}\n{}", state.title, state.lines))))
+});
+```
+
+- The parts come in the order of the page's inputs, so put a text that a file needs, such as a title or a CSRF token, before the file's input, and refuse there.
+- Between `File` and `End`, `Content` is that file's. To pass a file over, ignore its `Content`. An input that was left empty is a `File` whose `filename()` is empty, and its `End`.
+- `Text` is a `Part`, with `name()`, `text()` and `content()`, whole, and at most 64 KiB. There are at most 1,000 parts with 8,192 bytes of header fields each, and `max_bytes` of the route bounds the whole body.
+- A request that isn't `multipart/form-data` is a 400 before its body comes, and a body that isn't a form a 400 that says why at the first thing wrong, when some of its files may have come already. Only the last closure has the whole form, so undo in the state's `Drop` what a file left before it, as for `Upload::fold`.
+- On such a route `req.form_param` and `req.multipart` find nothing, since `body()` is empty.
+- Other limits, or `Taken::NotYet`, take a `BodySink` that holds a `keratine::FormReader`: `push(piece)` and `while let Some(found) = form.next()? { .. }` in `take`, and `form.finish()?` in `finish`, with its `MultipartError` made a 400 by `HttpError::bad_request(&error.to_string())`; the keratine-foundation skill has the type.
 
 ## Response
 
@@ -824,7 +860,7 @@ None of these has a method in `keratine`, so do not write one from memory of ano
 | Compression | A proxy in front, or `app.after(keratine_gzip::filter)` where none compresses (see [Compression](#compression)) |
 | Static files | The proxy, or `keratine-static` over files that the build writes into the program (see [Static files](#static-files)) |
 | Sessions, CSRF tokens | Application code over `Cookie` and a store |
-| Uploads larger than memory | A signed URL of an object store, or a proxy. A form's files are in memory (see [Forms with files](#forms-with-files)) |
+| Uploads that go past the server | A signed URL of an object store; `app.upload` takes one of any size through the server ([A body taken as it comes](#a-body-taken-as-it-comes)) |
 | WebSocket, a request's body as it comes | Not offered. A page that only listens takes [server-sent events](#server-sent-events) and sends with ordinary requests |
 | CORS | `keratine-cors` (see [CORS](#cors)) |
 | Request attributes set by a filter | `guarded`, whose guard hands the handler what it found (see [Filters](#filters)) |

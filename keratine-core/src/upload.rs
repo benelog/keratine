@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
+use kera_multipart::{FormPiece, FormReader};
+
 use crate::app::HandlerResult;
+use crate::request::not_a_form;
 use crate::stream::{Bell, BodyWaker};
 use crate::{App, HttpError, Request, Response, Status};
 
@@ -79,6 +82,27 @@ impl Upload {
     {
         Upload::to(Folded { state, piece, end })
     }
+
+    /// Has the server read the body as a form with files (`multipart/form-data`) as it comes, for files that may not fit
+    /// in memory: `found` is given each text whole and each file's head, the pieces of its content and its end, with
+    /// `state` to keep between them, and `end` makes the response once the whole form has come. A file that it doesn't
+    /// want is passed over by ignoring its pieces.
+    ///
+    /// It answers 400 with what was wrong for a request that isn't such a form, before its body comes, and for a body
+    /// that isn't one, at the first thing that is wrong, which may be after `found` has had some of it. A text has at most
+    /// 64 KiB, and there are at most 1,000 parts with 8,192 bytes of header fields each; a sink with a `FormReader` of its
+    /// own takes other limits.
+    pub fn form<S, P, E>(req: &Request, state: S, found: P, end: E) -> Result<Upload, HttpError>
+    where
+        S: Send + 'static,
+        P: FnMut(&mut S, FormPiece<'_>) -> Result<(), HttpError> + Send + 'static,
+        E: FnOnce(S) -> HandlerResult + Send + 'static,
+    {
+        match FormReader::new(req.content_type().unwrap_or("")) {
+            Ok(form) => Ok(Upload::to(FormSink { form, state, found, end })),
+            Err(error) => Err(not_a_form(&error)),
+        }
+    }
 }
 
 /// The sink that `Upload::fold` makes.
@@ -102,6 +126,40 @@ where
     fn finish(self: Box<Self>) -> HandlerResult {
         let Folded { state, end, .. } = *self;
         end(state)
+    }
+}
+
+/// The sink that `Upload::form` makes.
+struct FormSink<S, P, E> {
+    form: FormReader,
+    state: S,
+    found: P,
+    end: E,
+}
+
+impl<S, P, E> BodySink for FormSink<S, P, E>
+where
+    S: Send,
+    P: FnMut(&mut S, FormPiece<'_>) -> Result<(), HttpError> + Send,
+    E: FnOnce(S) -> HandlerResult + Send,
+{
+    fn take(&mut self, piece: &[u8], _: &BodyWaker) -> Result<Taken, HttpError> {
+        self.form.push(piece);
+        loop {
+            match self.form.next() {
+                Ok(Some(found)) => (self.found)(&mut self.state, found)?,
+                Ok(None) => return Ok(Taken::More),
+                Err(error) => return Err(not_a_form(&error)),
+            }
+        }
+    }
+
+    fn finish(self: Box<Self>) -> HandlerResult {
+        let FormSink { form, state, end, .. } = *self;
+        match form.finish() {
+            Ok(()) => end(state),
+            Err(error) => Err(not_a_form(&error)),
+        }
     }
 }
 

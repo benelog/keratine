@@ -6,9 +6,11 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.kera_multipart.crate.given use
     head-boundary_of-given, head-is_boundary-given, head-is_clean-given, head-next_param-given, head-read_disposition-given,
     head-read_field-given, head-read_head-given, head-same_name-given, head-token_end-given, head-value_end-given,
+    pieces-impl-Pieces-next-given, pieces-may_begin-given, pieces-settle-given,
     split-begins-given, split-count_blanks-given, split-find-given, split-sections_after-given
 from Rattle.kera_multipart.types use split-Section
 from Rattle.kera_multipart.specs.Head use Within, boundary_bytes
+from Rattle.kera_multipart.specs.Pieces use Keeps, NeverAt, rank
 from Rattle.kera_multipart.specs.Split use HeadsWithin, Parts, blank, starts
 from RattleGenerated.Prelude use List, None, Some, drop, false, length, take, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 
@@ -44,6 +46,32 @@ split-sections_after = record {
       × ((more : List split-Section) → Parts now.delimiter.now now.rest.now more
           → Parts now.delimiter.now now.start.now (now.sections ++ more));
   part-measure = λ now. length now.rest;
+}
+
+-- ---- pieces.rt
+
+abbrev pub pieces-may_begin {𝓁} : pieces-may_begin-given {𝓁, _}
+pieces-may_begin = record {
+  loop-j = λ now.
+      (now.j ≤ length now.needle.now) × (now.at + now.j ≤ length now.bytes.now)
+      × ((more : List ℕ)
+          → starts now.needle.now (drop now.at (now.bytes.now ++ more))
+            ≡ starts (drop now.j now.needle.now) (drop (now.at + now.j) (now.bytes.now ++ more)));
+  loop-j-measure = λ now. length now.needle - now.j;
+}
+
+abbrev pub pieces-settle {𝓁} : pieces-settle-given {𝓁, _}
+pieces-settle = record {
+  loop-i = λ now.
+      (now.from ≤ now.i) × (now.i ≤ now.to)
+      × ((j : ℕ) → now.from ≤ j → j < now.i → NeverAt now.needle.now now.bytes.now j);
+  loop-i-measure = λ now. now.to - now.i;
+}
+
+abbrev pub pieces-impl-Pieces-next {𝓁} : pieces-impl-Pieces-next-given {𝓁, _}
+pieces-impl-Pieces-next = record {
+  step = λ now. Keeps now.args.self.old now.self.old;
+  step-measure = λ now. rank now.self.place;
 }
 
 -- ---- head.rt

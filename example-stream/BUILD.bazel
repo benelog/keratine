@@ -1,7 +1,7 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
 
 # Bodies made as they are sent, to watch with `curl -N`: `/export`, whose rows the server asks for as the client takes
-# them, `/sha256`, which hashes a body of any length as it comes, and `/events`, server-sent events that a thread sends to every client that listens, with a page at `/`.
+# them, `/sha256` and `/form-sha256`, which hash a body and a form's files of any length as they come, and `/events`, server-sent events that a thread sends to every client that listens, with a page at `/`.
 rattle_binary(
     name = "stream",
     srcs = ["src/main.rs"],

@@ -55,12 +55,13 @@ Parts delimiter rest (part ∷ parts) =
       × FirstAt delimiter inner (length (section part)) × FirstAt [ 13, 10, 13, 10 ] (section part) (length part.head.now)
       × Parts delimiter after parts
 
--- `rest` follows the first boundary of `body`: at the front, without the CR LF of `delimiter`, or after text that has no
--- `delimiter`, which a reader ignores.
+-- `rest` follows the first boundary of `body`: at the front, without the CR LF of `delimiter`, or else after text that has
+-- no `delimiter`, which a reader ignores.
 abbrev pub Opens : List ℕ → List ℕ → List ℕ → Type 0
 Opens delimiter body rest =
     (body ≡ drop 2 delimiter ++ rest)
-      ⊎ ((preamble : List ℕ) × (body ≡ preamble ++ (delimiter ++ rest)) × FirstAt delimiter body (length preamble))
+      ⊎ ((preamble : List ℕ) × (body ≡ preamble ++ (delimiter ++ rest)) × FirstAt delimiter body (length preamble)
+          × (starts (drop 2 delimiter) body ≡ false))
 
 -- `body` is a form of `parts`, which `boundary` separates.
 abbrev pub Form : List ℕ → List ℕ → List split-Section → Type 0

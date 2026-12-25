@@ -2,7 +2,7 @@ use std::fmt::Display;
 use std::str::FromStr;
 
 use kera_json::{FromJson, Json};
-use kera_multipart::{Form, Part};
+use kera_multipart::{Form, MultipartError, Part};
 
 use crate::{percent, url, Headers, HttpError, Method, Status};
 
@@ -355,13 +355,19 @@ impl Request {
 
     /// The parts of a form that was sent with files (`multipart/form-data`), texts and files in the order they came, as
     /// slices of the body, or a 400 that says why it isn't one. It takes 1,000 parts with 8,192 bytes of header fields
-    /// each; `kera_multipart::parse_within` takes other limits.
+    /// each; `kera_multipart::parse_within` takes other limits. A form whose files may not fit in memory is one for
+    /// `App::upload` and `Upload::form`.
     pub fn multipart(&self) -> Result<Vec<Part<'_>>, HttpError> {
         match kera_multipart::parse(self.content_type().unwrap_or(""), &self.body) {
             Ok(parts) => Ok(parts),
-            Err(error) => Err(HttpError::bad_request(&format!("the body is not a multipart form: {}", error))),
+            Err(error) => Err(not_a_form(&error)),
         }
     }
+}
+
+/// The answer to a body that isn't the form that its handler reads.
+pub(crate) fn not_a_form(error: &MultipartError) -> HttpError {
+    HttpError::bad_request(&format!("the body is not a multipart form: {}", error))
 }
 
 fn read_param<T>(name: &str, value: &str) -> Result<T, HttpError>

@@ -12,11 +12,14 @@ pub struct Limits {
     pub parts: usize,
     /// The most bytes of header fields in a part, 8,192 by default.
     pub head_bytes: usize,
+    /// The most bytes of a text, 65,536 by default, which `FormReader` keeps until the text is whole. `parse`, whose
+    /// texts are slices of a body that is in memory, doesn't ask.
+    pub text_bytes: usize,
 }
 
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { parts: 1000, head_bytes: 8192 }
+        Limits { parts: 1000, head_bytes: 8192, text_bytes: 65536 }
     }
 }
 
@@ -30,6 +33,10 @@ pub struct Part<'a> {
 }
 
 impl<'a> Part<'a> {
+    pub(crate) fn text_part(name: &'a str, content_type: Option<&'a str>, content: &'a [u8]) -> Part<'a> {
+        Part { name, filename: None, content_type, content }
+    }
+
     /// The field's name in the form.
     pub fn name(&self) -> Cow<'a, str> {
         unescape(self.name)
@@ -83,24 +90,31 @@ pub fn parse_within<'a>(content_type: &str, body: &'a [u8], limits: &Limits) -> 
     };
     let sections = match sections(body, boundary, limits.parts, limits.head_bytes) {
         Ok(sections) => sections,
-        Err(refused) if refused.reason == Reason::NoStart => return Err(MultipartError::new(refused.reason)),
-        Err(refused) => return Err(MultipartError::in_part(refused.reason, refused.parts)),
+        Err(refused) => return Err(at_part(refused.reason, refused.parts)),
     };
     let mut parts = Vec::new();
     for (i, section) in sections.iter().enumerate() {
-        let head = match read_head(section.head) {
-            Ok(head) => head,
-            Err(reason) => return Err(MultipartError::in_part(reason, i)),
-        };
-        let not_utf8 = MultipartError::in_part(Reason::NotUtf8, i);
-        parts.push(Part {
-            name: text_of(head.name).ok_or(not_utf8)?,
-            filename: optional_text(head.filename).ok_or(not_utf8)?,
-            content_type: optional_text(head.content_type).ok_or(not_utf8)?,
-            content: section.content,
-        });
+        match texts_of(section.head) {
+            Ok((name, filename, content_type)) => parts.push(Part { name, filename, content_type, content: section.content }),
+            Err(reason) => return Err(at_part(reason, i)),
+        }
     }
     Ok(parts)
+}
+
+/// The error for a body that was refused after `before` parts, which is about a part unless none ever began.
+pub(crate) fn at_part(reason: Reason, before: usize) -> MultipartError {
+    if reason == Reason::NoStart { MultipartError::new(reason) } else { MultipartError::in_part(reason, before) }
+}
+
+/// The name, the file name and the content type in a part's head.
+pub(crate) fn texts_of(head: &[u8]) -> Result<(&str, Option<&str>, Option<&str>), Reason> {
+    let head = read_head(head)?;
+    Ok((
+        text_of(head.name).ok_or(Reason::NotUtf8)?,
+        optional_text(head.filename).ok_or(Reason::NotUtf8)?,
+        optional_text(head.content_type).ok_or(Reason::NotUtf8)?,
+    ))
 }
 
 /// Whether a `Content-Type` is `multipart/form-data`, whatever its parameters are.
@@ -129,7 +143,7 @@ fn optional_text(bytes: Option<&[u8]>) -> Option<Option<&str>> {
 
 /// A name without the three escapes that HTML has a browser write in it, `%22`, `%0D` and `%0A`. No other `%` is an
 /// escape, and a browser doesn't escape one that was in the name, so `100%25.txt` stays as it is.
-fn unescape(text: &str) -> Cow<'_, str> {
+pub(crate) fn unescape(text: &str) -> Cow<'_, str> {
     if !text.contains('%') {
         return Cow::Borrowed(text);
     }

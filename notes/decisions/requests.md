@@ -56,8 +56,6 @@ They aren't in `ServerConfig`, since a handler that needs others calls `kera_mul
 
 **What was left out.**
 
-- **A form read as it comes.**
-  A handler can take a body as it comes since #188 ("A request's body as it comes (#188)" below), but this parser reads a whole one, so a form larger than memory is #192's; until then one large file goes to a route of its own with PUT, or to a store by a signed URL.
 - **`Content-Transfer-Encoding`.**
   RFC 7578 (4.7) tells senders not to use it, and no browser does, so it is ignored with every field that isn't read, and a part sent as base64 is given as base64.
 - **The `_charset_` field, and names in other encodings.**
@@ -66,6 +64,53 @@ They aren't in `ServerConfig`, since a handler that needs others calls `kera_mul
 
 `Form` writes one, for `TestClient::post_multipart`, `Request::with_multipart`, or a client that posts what `encode` gives.
 Its boundary is `kera-multipart-` and the first number of ten digits that no part has after those words, found in one pass over the parts, so it needs no randomness and a part can't end early, whatever it holds.
+
+## A form read as it comes: `FormReader` (#192)
+
+`parse` takes a body that is in memory, so a file in a browser's form had to fit there, though one sent as the body itself no longer did (#188).
+`kera_multipart::FormReader` is given the body's pieces, cut anywhere, and says what is in them: a text whole, a file's head, runs of its content, and its end.
+`Upload::form(&req, state, found, end)` in `keratine-core` puts it behind a route of `App::upload`, as `Upload::fold` does a closure for the bytes themselves.
+`parse` stays as it was, for a body in memory.
+
+**Given pieces, and not a reader over an `io::Read`.**
+The server gives a sink what has come (#188), and a parser that asks for more would block a worker, or need a thread and a pipe between the two.
+So `push(piece)` takes a piece, `next()` gives the next thing in it or `None`, and `finish()` says whether the form was whole.
+
+- **`next` and not a callback in `push`:** the caller's loop can stop, fail with an error of its own, and hold its own state by `&mut`.
+  `Upload::form` is the callback for who wants one, and there the loop can't be left half read.
+- **What `next` gives borrows from the reader**, so a piece of a file is never copied for the caller.
+  The reader copies each piece once, behind what it held back, so that everything is found in one run of bytes; that is a `memcpy` of 64 KiB beside whatever the caller does with it, and two sources for a slice would have doubled the parser and its proof.
+- **A part that isn't wanted is passed over by ignoring what is told of it.**
+  A method that skips would be one more state, and the bytes have to be read for the delimiter anyway.
+
+**What is held back.**
+
+- Of a file, the last bytes that could begin the delimiter, fewer than the delimiter has; everything before them is given at once, so a file comes as fast as its body.
+- Of a part's head, all of it until its empty line has come, at most `Limits::head_bytes`, and then as many bytes as say that no delimiter begins in that empty line.
+  How far the search has gone is kept, so a head that comes a byte at a time isn't read from its front at each.
+- Of blanks after a boundary, nothing, however many come.
+- A text, until it is whole, within `Limits::text_bytes`, 64 KiB by default: it is a value to use and not to store, a client chooses the order of the parts, and one that sends a long text first would otherwise choose the server's memory.
+  A text past it is `Reason::TextTooLong`; `parse` doesn't ask, since its texts are slices.
+  It is counted by itself, not with the other texts: those are the application's once it has them, and 1,000 parts bound them.
+
+**The same parts and the same refusals as `parse`.**
+What the pieces come to is proved to be what `sections` gives (`proofs.md`, "What is proved about multipart forms").
+The refusals are tests: what curl and Chrome sent, cut at every byte into two pieces, in pieces of one byte, ended at every byte, and with seven other bytes or none at every place, gives what `parse` gives, the reason and the part included.
+Where two things are wrong with a body, the reader says the first that it comes to, and `parse` may say the other, since it finds all the parts before it reads a head: a bad name in a body that is cut off later is `NoName` here and `Unfinished` there, and a head that never ends is `HeadTooLong` here once it is.
+Holding an error back until the whole body has come, to say what `parse` would, was rejected: it is an upload taken for nothing.
+
+**What a handler is told, and when.**
+`Upload::form` answers 400 to a request whose content type is no form's before its body comes, and to a body that isn't one at the first thing that is wrong.
+By then `found` may have had parts of it, and whether the form is whole is known only at its end, so what a file leaves before `end` runs is undone in the state's `Drop`, as for `Upload::fold`.
+`FormReader` keeps an error and gives it again at every call, `finish` included, so a caller that goes on after one can't take the form for whole.
+
+Rejected:
+
+- **`req.form_param` and `multipart` on a route of `App::upload`:** they read `body()`, which is empty there, and a text may come after the file that it is about.
+- **Writing the files to a temporary directory and giving their paths**, as PHP and Java's servlets do: a disk to fill, to clean and to be told the place of, as for the body itself (#188).
+- **`Upload::form` with limits:** a fifth argument that few would give; a `BodySink` with a `FormReader::within` of its own is some twenty lines, and it can say `NotYet` too.
+
+**Measured** with `example-stream`'s `/form-sha256` on 25 December 2026: a form with a file of 1 GiB from curl, over HTTP/1.1 with a length and in chunks and over HTTP/2, and from Chrome 159, gave the file's `sha256sum`, in a server whose resident memory never passed 7.1 MB ("A 1 GiB file in a form, taken as it comes (#192)" in `load.md`).
 
 **Checked with a browser** on 25 December 2026: Chrome 159 sent a form of a text and four files picked in one `<input type=file multiple>`, of 9,000,000 random bytes, 30 bytes with line ends and dashes, none, and 19, under names with Korean, spaces and quotes, to a handler that hashed each part, and its SHA-256s were `sha256sum`'s for the four files.
 curl 8.18's `-F` with the large one gave the same.

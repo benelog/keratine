@@ -1,0 +1,348 @@
+-- Facts about the specs of `specs/Pieces.antt`, for the proofs of `src/pieces.rt`: how each step of a reader takes what
+-- holds of the bytes so far to what holds after it, on lists alone.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], drop, eqb, false, inl, inr, length, take, true, ℕ,
+    ◌&&◌, ◌+◌, ◌-◌, ◌++◌, ◌||◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.kera_multipart.crate.proofs.Split use starts-front, starts-short
+from Rattle.kera_multipart.specs.Pieces use
+    Body, BoundaryAfter, CloseAfter, HeadAfter, Inner, LineAfter, Never, NeverAt, Reached, Stands, StandsInContent, Told,
+    held, part_of, passed
+from Rattle.kera_multipart.specs.Split use Closed, FirstAt, LineEnd, Opens, Parts, blank, section, starts
+from Rattle.kera_multipart.types use pieces-Pieces, pieces-Place, split-Section
+from native.List use drop-append_of_le, drop-drop, drop-take, drop_left, length-append, length-drop, length-take_of_le, take-add,
+    take-append-drop, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- ---- Needles
+
+-- What follows the bytes that a needle has room in doesn't matter to it.
+pub starts-within : (needle bytes more : List ℕ) → length needle ≤ length bytes
+    → starts needle (bytes ++ more) ≡ starts needle bytes
+starts-within [] _ _ _ = refl
+starts-within (x ∷ xs) [] _ fits = absurd omega
+starts-within (x ∷ xs) (y ∷ ys) more fits =
+    let shorter : length xs ≤ length ys = grind (fits) in
+    ap (λ rest. eqb x y && rest) (starts-within xs ys more shorter)
+
+pub starts-within-at : (needle bytes more : List ℕ) (at : ℕ) → at + length needle ≤ length bytes
+    → starts needle (drop at (bytes ++ more)) ≡ starts needle (drop at bytes)
+starts-within-at needle bytes more at fits =
+    let room : length needle ≤ length (drop at bytes) = omega only (fits, length-drop at bytes) in
+    ap (starts needle) (drop-append_of_le at bytes more (omega only (fits)))
+      ∙ starts-within needle (drop at bytes) more room
+
+pub starts-self : (needle rest : List ℕ) → starts needle (needle ++ rest) ≡ true
+starts-self [] _ = refl
+starts-self (x ∷ xs) rest = grind_qf (starts-self xs rest)
+
+pub drop-past : (front bytes : List ℕ) (i : ℕ) → drop (length front + i) (front ++ bytes) ≡ drop i bytes
+drop-past front bytes i =
+    sym (drop-drop i (length front) (front ++ bytes)) ∙ ap (drop i) (drop_left front bytes)
+
+pub split-at : (front held : List ℕ) (at : ℕ) → front ++ held ≡ (front ++ take at held) ++ drop at held
+split-at front held at =
+    ap (λ back. front ++ back) (sym (take-append-drop at held)) ∙ sym (append_assoc front (take at held) (drop at held))
+
+-- ---- Bytes in which a needle doesn't begin
+
+pub never-none : (needle held : List ℕ) → Never needle [] held
+never-none _ _ _ below = absurd omega
+
+pub never_at-more : (needle bytes piece : List ℕ) (j : ℕ) → NeverAt needle bytes j → NeverAt needle (bytes ++ piece) j
+never_at-more needle bytes piece j never more =
+    ap (λ all. starts needle (drop j all)) (append_assoc bytes piece more) ∙ never (piece ++ more)
+
+pub never-more : (needle front held piece : List ℕ) → Never needle front held → Never needle front (held ++ piece)
+never-more needle front held piece never j below =
+    subst (λ all. NeverAt needle all j) (append_assoc front held piece)
+      (never_at-more needle (front ++ held) piece j (never j below))
+
+pub never-longer : (needle front held : List ℕ) (at : ℕ) → at ≤ length held → Never needle front held
+    → ((j : ℕ) → j < at → NeverAt needle held j) → Never needle (front ++ take at held) (drop at held)
+never-longer needle front held at within never clear j below =
+    let count : length (front ++ take at held) ≡ length front + at =
+        length-append front (take at held) ∙ ap (λ n. length front + n) (length-take_of_le at held within) in
+    let cases : (j < length front) ⊎ ((length front ≤ j) × (j - length front < at)) = omega only (count, below) in
+    subst (λ all. NeverAt needle all j) (split-at front held at)
+      (elim cases
+        [ inl before ↦ never j before
+        | inr after ↦ λ more.
+            let same : length front + (j - length front) ≡ j = omega only (after) in
+            let moved : drop j ((front ++ held) ++ more) ≡ drop (j - length front) (held ++ more) =
+                ap (drop j) (append_assoc front held more)
+                  ∙ ap (λ n. drop n (front ++ (held ++ more))) (sym same)
+                  ∙ drop-past front (held ++ more) (j - length front) in
+            ap (starts needle) moved ∙ clear (j - length front) after.1 more
+        ])
+
+-- The first needle is where `front` ends, if one is there.
+pub first-after : (needle front held : List ℕ) → Never needle front held → starts needle held ≡ true → (rest : List ℕ)
+    → FirstAt needle (front ++ (needle ++ rest)) (length front)
+first-after needle front held never found rest =
+    let whole : front ++ held ≡ (front ++ needle) ++ drop (length needle) held =
+        ap (λ back. front ++ back) (starts-front needle held found) ∙ sym (append_assoc front needle (drop (length needle) held)) in
+    ( ap (starts needle) (drop_left front (needle ++ rest)) ∙ starts-self needle rest
+    , λ j below.
+        let fits : j + length needle ≤ length (front ++ needle) = omega only (below, length-append front needle) in
+        ap (λ all. starts needle (drop j all)) (sym (append_assoc front needle rest))
+          ∙ starts-within-at needle (front ++ needle) rest j fits
+          ∙ sym (starts-within-at needle (front ++ needle) (drop (length needle) held) j fits)
+          ∙ ap (λ all. starts needle (drop j all)) (sym whole ∙ sym (append-nil (front ++ held)))
+          ∙ never j below []
+    )
+
+-- ---- Up to the first boundary
+
+pub boundary-at-front : (delimiter held : List ℕ) (count : ℕ) → starts (drop 2 delimiter) held ≡ true
+    → count ≡ length (drop 2 delimiter) → (held ≡ take count held ++ drop count held) × BoundaryAfter delimiter (take count held) []
+boundary-at-front delimiter held count found count_is =
+    let line = drop 2 delimiter in
+    let front : held ≡ line ++ drop count held =
+        starts-front line held found ∙ ap (λ n. line ++ drop n held) (sym count_is) in
+    let taken : take count held ≡ line =
+        ap (take count) front ∙ ap (λ n. take n (line ++ drop count held)) count_is ∙ take_left line (drop count held) in
+    ( sym (take-append-drop count held)
+    , λ rest more parts. (rest, inl (ap (λ text. text ++ rest) taken), parts)
+    )
+
+pub boundary-after-preamble : (delimiter came passed held : List ℕ) (at : ℕ) → came ≡ passed ++ held
+    → Never delimiter passed held → NeverAt (drop 2 delimiter) came 0 → at + length delimiter ≤ length held
+    → ((j : ℕ) → j < at → NeverAt delimiter held j) → starts delimiter (drop at held) ≡ true
+    → (came ≡ (passed ++ take (at + length delimiter) held) ++ drop (at + length delimiter) held)
+      × BoundaryAfter delimiter (passed ++ take (at + length delimiter) held) []
+boundary-after-preamble delimiter came passed held at came_is never no_front fits clear found =
+    let preamble = passed ++ take at held in
+    let count = at + length delimiter in
+    let further = never-longer delimiter passed held at (omega only (fits)) never clear in
+    let taken : passed ++ take count held ≡ preamble ++ delimiter =
+        ap (λ text. passed ++ text)
+            (take-add at (length delimiter) held
+              ∙ ap (λ text. take at held ++ text)
+                  (ap (take (length delimiter)) (starts-front delimiter (drop at held) found) ∙ take_left delimiter _))
+          ∙ sym (append_assoc passed (take at held) delimiter) in
+    let split : came ≡ (passed ++ take count held) ++ drop count held = came_is ∙ split-at passed held count in
+    ( split
+    , λ rest more parts.
+        let body : (passed ++ take count held) ++ rest ≡ preamble ++ (delimiter ++ rest) =
+            ap (λ text. text ++ rest) taken ∙ append_assoc preamble delimiter rest in
+        let taken_length : length (passed ++ take count held) ≡ length preamble + length delimiter =
+            ap length taken ∙ length-append preamble delimiter in
+        let room : length (drop 2 delimiter) ≤ length (passed ++ take count held) =
+            omega only (length-drop 2 delimiter, taken_length) in
+        ( rest
+        , inr
+            ( preamble
+            , body
+            , subst (λ text. FirstAt delimiter text (length preamble)) (sym body) (first-after delimiter preamble (drop at held) further found rest)
+            , starts-within (drop 2 delimiter) (passed ++ take count held) rest room
+                ∙ sym (starts-within (drop 2 delimiter) (passed ++ take count held) (drop count held) room)
+                ∙ ap (starts (drop 2 delimiter)) (sym split ∙ sym (append-nil came))
+                ∙ no_front []
+            )
+        , parts
+        ))
+
+-- ---- The line of a boundary
+
+pub blank-append : (front back : List ℕ) → blank front ≡ true → blank (front ++ back) ≡ blank back
+blank-append [] _ _ = refl
+blank-append (byte ∷ rest) back is_blank =
+    let more : blank rest ≡ true = grind (is_blank) in
+    let first : (eqb byte 32 || eqb byte 9) ≡ true = grind (is_blank) in
+    grind_qf (blank-append rest back more, first)
+
+pub line-after-boundary : (delimiter taken : List ℕ) (parts : List split-Section) → BoundaryAfter delimiter taken parts
+    → LineAfter delimiter taken parts
+line-after-boundary _ _ _ boundary rest inner part more line (after, inner_is, first, first_end, follow) =
+    boundary rest (part ∷ more) (inner, after, line, inner_is, first, first_end, follow)
+
+pub close-after-boundary : (delimiter taken held : List ℕ) (parts : List split-Section) → BoundaryAfter delimiter taken parts
+    → starts [ 45, 45 ] held ≡ true → CloseAfter delimiter (taken ++ take 2 held) parts
+close-after-boundary delimiter taken held parts boundary found rest closed =
+    let dashes : take 2 held ≡ [ 45, 45 ] = ap (take 2) (starts-front [ 45, 45 ] held found) in
+    subst (λ all. Body delimiter all parts)
+      (sym (append_assoc taken [ 45, 45 ] rest) ∙ ap (λ text. (taken ++ text) ++ rest) (sym dashes))
+      (subst (Body delimiter (taken ++ ([ 45, 45 ] ++ rest))) (append-nil parts) (boundary ([ 45, 45 ] ++ rest) [] (rest, refl, closed)))
+
+pub line-after-blanks : (delimiter taken blanks : List ℕ) (parts : List split-Section) → LineAfter delimiter taken parts
+    → blank blanks ≡ true → LineAfter delimiter (taken ++ blanks) parts
+line-after-blanks delimiter taken blanks parts line is_blank rest inner part more (padding, padding_blank, rest_is) found =
+    subst (λ all. Body delimiter all (parts ++ (part ∷ more))) (sym (append_assoc taken blanks rest))
+      (line (blanks ++ rest) inner part more
+        ( blanks ++ padding
+        , blank-append blanks padding is_blank ∙ padding_blank
+        , ap (λ text. blanks ++ text) rest_is ∙ sym (append_assoc blanks padding ([ 13, 10 ] ++ inner))
+        )
+        found)
+
+pub close-after-blanks : (delimiter taken blanks : List ℕ) (parts : List split-Section) → CloseAfter delimiter taken parts
+    → blank blanks ≡ true → CloseAfter delimiter (taken ++ blanks) parts
+close-after-blanks delimiter taken blanks parts close is_blank rest (padding, after, padding_blank, rest_is, ends) =
+    subst (λ all. Body delimiter all parts) (sym (append_assoc taken blanks rest))
+      (close (blanks ++ rest)
+        ( blanks ++ padding
+        , after
+        , blank-append blanks padding is_blank ∙ padding_blank
+        , ap (λ text. blanks ++ text) rest_is ∙ sym (append_assoc blanks padding after)
+        , ends
+        ))
+
+-- The CR LF after the blanks that `held` starts with.
+pub line-taken : (held : List ℕ) (blanks : ℕ) → blanks + 2 ≤ length held → starts [ 13, 10 ] (drop blanks held) ≡ true
+    → take (blanks + 2) held ≡ take blanks held ++ [ 13, 10 ]
+line-taken held blanks fits found =
+    take-add blanks 2 held ∙ ap (λ text. take blanks held ++ take 2 text) (starts-front [ 13, 10 ] (drop blanks held) found)
+
+pub head-after-line : (delimiter taken held : List ℕ) (blanks : ℕ) (parts : List split-Section) → LineAfter delimiter taken parts
+    → blank (take blanks held) ≡ true → take (blanks + 2) held ≡ take blanks held ++ [ 13, 10 ]
+    → HeadAfter delimiter (taken ++ take (blanks + 2) held) parts
+head-after-line delimiter taken held blanks parts line is_blank taken_is inner part more found =
+    subst (λ all. Body delimiter all (parts ++ (part ∷ more)))
+      (sym (append_assoc taken (take (blanks + 2) held) inner))
+      (line (take (blanks + 2) held ++ inner) inner part more
+        ( take blanks held
+        , is_blank
+        , ap (λ text. text ++ inner) taken_is ∙ append_assoc (take blanks held) [ 13, 10 ] inner
+        )
+        found)
+
+pub epilogue-after-close : (delimiter taken held : List ℕ) (blanks : ℕ) (parts : List split-Section) → CloseAfter delimiter taken parts
+    → blank (take blanks held) ≡ true → take (blanks + 2) held ≡ take blanks held ++ [ 13, 10 ]
+    → (more : List ℕ) → Body delimiter ((taken ++ held) ++ more) parts
+epilogue-after-close delimiter taken held blanks parts close is_blank taken_is more =
+    let rest = drop (blanks + 2) held ++ more in
+    let held_is : held ++ more ≡ take blanks held ++ ([ 13, 10 ] ++ rest) =
+        ap (λ text. text ++ more) (sym (take-append-drop (blanks + 2) held))
+          ∙ append_assoc (take (blanks + 2) held) (drop (blanks + 2) held) more
+          ∙ ap (λ text. text ++ rest) taken_is
+          ∙ append_assoc (take blanks held) [ 13, 10 ] rest in
+    subst (λ all. Body delimiter all parts) (sym (append_assoc taken held more))
+      (close (held ++ more) (take blanks held, [ 13, 10 ] ++ rest, is_blank, held_is, inr refl))
+
+-- ---- A part
+
+pub content-after-head : (delimiter came taken held head : List ℕ) (parts : List split-Section) (max_parts max_head end : ℕ)
+    → came ≡ taken ++ held → HeadAfter delimiter taken parts → length parts < max_parts → end ≤ max_head
+    → end + 4 ≤ length held → starts [ 13, 10, 13, 10 ] (drop end held) ≡ true
+    → ((j : ℕ) → j < end → NeverAt [ 13, 10, 13, 10 ] held j) → ((j : ℕ) → j < end + 4 → NeverAt delimiter held j)
+    → head ≡ take end held
+    → StandsInContent delimiter max_parts max_head came parts (Some (part_of head [])) (drop (end + 4) held)
+content-after-head delimiter came taken held head parts max_parts max_head end came_is after few short fits found no_end no_delimiter head_is =
+    let part = part_of head [] in
+    let whole : section part ≡ take (end + 4) held =
+        ap (λ text. text ++ [ 13, 10, 13, 10 ]) head_is
+          ∙ sym (take-add end 4 held ∙ ap (λ text. take end held ++ take 4 text) (starts-front [ 13, 10, 13, 10 ] (drop end held) found)) in
+    let count : length head ≡ end = ap length head_is ∙ length-take_of_le end held (omega only (fits)) in
+    let first : FirstAt [ 13, 10, 13, 10 ] (section part) (length head) =
+        subst (λ text. FirstAt [ 13, 10, 13, 10 ] (text ++ [ 13, 10, 13, 10 ]) (length text)) (sym head_is)
+          (first-after [ 13, 10, 13, 10 ] (take end held) (drop end held)
+            (never-longer [ 13, 10, 13, 10 ] [] held end (omega only (fits)) (never-none [ 13, 10, 13, 10 ] held) no_end) found []) in
+    ( taken
+    , part
+    , came_is ∙ ap (λ text. taken ++ text) (sym (take-append-drop (end + 4) held) ∙ ap (λ text. text ++ drop (end + 4) held) (sym whole))
+    , after
+    , refl
+    , few
+    , subst (λ n. n ≤ max_head) (sym count) short
+    , first
+    , subst (λ text. Never delimiter text (drop (end + 4) held)) (sym whole)
+        (never-longer delimiter [] held (end + 4) fits (never-none delimiter held) no_delimiter)
+    )
+
+pub section-longer : (part : split-Section) (run : List ℕ)
+    → section (part_of part.head.now (part.content.now ++ run)) ≡ section part ++ run
+section-longer part run =
+    ap (λ text. part.head.now ++ text) (sym (append_assoc [ 13, 10, 13, 10 ] part.content.now run))
+      ∙ sym (append_assoc part.head.now ([ 13, 10, 13, 10 ] ++ part.content.now) run)
+
+-- A head's end that is first in some bytes is first in them with more after.
+pub first-longer : (needle bytes more : List ℕ) (at : ℕ) → at + length needle ≤ length bytes → FirstAt needle bytes at
+    → FirstAt needle (bytes ++ more) at
+first-longer needle bytes more at fits (here, before) =
+    ( starts-within-at needle bytes more at fits ∙ here
+    , λ j below. starts-within-at needle bytes more j (omega only (fits, below)) ∙ before j below
+    )
+
+pub content-longer : (delimiter came held run : List ℕ) (parts : List split-Section) (unfinished : Option split-Section)
+    (max_parts max_head at : ℕ) → StandsInContent delimiter max_parts max_head came parts unfinished held → at ≤ length held
+    → ((j : ℕ) → j < at → NeverAt delimiter held j) → run ≡ take at held
+    → StandsInContent delimiter max_parts max_head came parts
+        (elim unfinished [ None ↦ None | Some part ↦ Some (part_of part.head.now (part.content.now ++ run)) ]) (drop at held)
+content-longer delimiter came held run parts unfinished max_parts max_head at
+  (taken, part, came_is, after, unfinished_is, few, short, first, never) within clear run_is =
+    let longer = part_of part.head.now (part.content.now ++ run) in
+    let whole : section longer ≡ section part ++ run = section-longer part run in
+    let split : section part ++ held ≡ section longer ++ drop at held =
+        split-at (section part) held at ∙ ap (λ text. (section part ++ text) ++ drop at held) (sym run_is) ∙ ap (λ text. text ++ drop at held) (sym whole) in
+    let fits : length part.head.now + 4 ≤ length (section part) =
+        omega only (length-append part.head.now ([ 13, 10, 13, 10 ] ++ part.content.now), length-append [ 13, 10, 13, 10 ] part.content.now) in
+    ( taken
+    , longer
+    , came_is ∙ ap (λ text. taken ++ text) split
+    , after
+    , ap (λ told. elim told [ None ↦ None | Some part ↦ Some (part_of part.head.now (part.content.now ++ run)) ]) unfinished_is
+    , few
+    , short
+    , subst (λ text. FirstAt [ 13, 10, 13, 10 ] text (length part.head.now)) (sym whole) (first-longer [ 13, 10, 13, 10 ] (section part) run _ fits first)
+    , subst (λ text. Never delimiter text (drop at held)) (ap (λ text. section part ++ text) (sym run_is) ∙ sym whole)
+        (never-longer delimiter (section part) held at within never clear)
+    )
+
+-- The delimiter after a part's content ends the part.
+pub boundary-after-part : (delimiter taken held : List ℕ) (part : split-Section) (parts : List split-Section) (count : ℕ)
+    → HeadAfter delimiter taken parts → FirstAt [ 13, 10, 13, 10 ] (section part) (length part.head.now)
+    → Never delimiter (section part) held → starts delimiter held ≡ true → count ≡ length delimiter
+    → (taken ++ (section part ++ held) ≡ (taken ++ (section part ++ delimiter)) ++ drop count held)
+      × BoundaryAfter delimiter (taken ++ (section part ++ delimiter)) (parts ++ [ part ])
+boundary-after-part delimiter taken held part parts count after first never found count_is =
+    let whole = section part in
+    let held_is : held ≡ delimiter ++ drop count held =
+        starts-front delimiter held found ∙ ap (λ n. delimiter ++ drop n held) (sym count_is) in
+    let joined : (rest : List ℕ) → taken ++ (whole ++ (delimiter ++ rest)) ≡ (taken ++ (whole ++ delimiter)) ++ rest =
+        λ rest. ap (λ text. taken ++ text) (sym (append_assoc whole delimiter rest)) ∙ sym (append_assoc taken (whole ++ delimiter) rest) in
+    ( ap (λ text. taken ++ (whole ++ text)) held_is ∙ joined (drop count held)
+    , λ rest more follow.
+        subst (λ all. Body delimiter all ((parts ++ [ part ]) ++ more)) (joined rest)
+          (subst (Body delimiter (taken ++ (whole ++ (delimiter ++ rest)))) (sym (append_assoc parts [ part ] more))
+            (after (whole ++ (delimiter ++ rest)) part more
+              (rest, refl, first-after delimiter whole held never found rest, first, follow)))
+    )
+
+-- ---- A reader
+
+pub held-passed : (count : ℕ) (place : pieces-Place) (reader : pieces-Pieces)
+    → held (passed count place reader) ≡ drop count (held reader)
+held-passed count place reader = sym (drop-drop count reader.start reader.bytes)
+
+-- A reader that is done with `count` bytes and in `place` stands there by those bytes, where `change` says what became of the
+-- part that hasn't ended. What is left of `Reached` stays as it is.
+pub reached-passed : (old new : pieces-Pieces) (count : ℕ) (place before : pieces-Place)
+    (change : Option split-Section → Option split-Section) → new ≡ passed count place old → old.place ≡ before
+    → ((max_parts max_head : ℕ) (came : List ℕ) (parts : List split-Section) (unfinished : Option split-Section)
+        → length parts ≡ old.parts → old.max_parts ≡ max_parts → old.max_head ≡ max_head
+        → Stands before old.delimiter max_parts max_head came parts unfinished (held old) old.searched
+        → Stands place old.delimiter max_parts max_head came parts (change unfinished) (drop count (held old)) 0)
+    → (boundary : List ℕ) (max_parts max_head : ℕ) (came : List ℕ) (told : Told)
+    → Reached boundary max_parts max_head came told old → Reached boundary max_parts max_head came (told.0, change told.1) new
+reached-passed old new count place before change is was step boundary max_parts max_head came told
+  (delimiter, most, longest, counted, few, short, stands) =
+    subst (Reached boundary max_parts max_head came (told.0, change told.1)) (sym is)
+      ( delimiter
+      , most
+      , longest
+      , counted
+      , few
+      , short
+      , subst (λ rest. Stands place old.delimiter max_parts max_head came told.0 (change told.1) rest 0)
+          (sym (held-passed count place old))
+          (step max_parts max_head came told.0 told.1 counted most longest
+            (subst (λ p. Stands p old.delimiter max_parts max_head came told.0 told.1 (held old) old.searched) was stands))
+      )
+
+-- `&bytes[start..start + count]` is the front of what is held.
+pub held-front : (bytes : List ℕ) (start count : ℕ) → drop start (take (start + count) bytes) ≡ take count (drop start bytes)
+held-front bytes start count =
+    drop-take start (start + count) bytes ∙ ap (λ n. take n (drop start bytes)) omega

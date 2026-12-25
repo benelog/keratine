@@ -508,6 +508,21 @@ These came from proving rustls-webpki, rustls-pki-types and untrusted as the dia
   An answer about another property first states `result ≡ spec …` as a `let`, with `grind (append-nil, known.loop-field.invariant, known.next.ensures.value, known.in-None.is)`; writing `= auto` there is ``error: `auto` is a `ruleset` or `instances`, a name for a list, and no term``.
 - **A loop that builds a list whose meaning is a recursive relation says what it keeps of any rest.**
   `sections_after` in `kera-multipart`'s `split.rt` (#182) pushes the parts it finds, and its spec `Parts delimiter rest parts` recurs from the front, where a loop has only the front so far; the invariant `(more : List split-Section) → Parts delimiter rest more → Parts delimiter start (sections ++ more)` ends with `more = []`, and each turn passes on `part ∷ more` through `append_assoc`.
+- **A contract over calls that come one after another quantifies over their history.**
+  A struct can't keep a ghost value of data, since a ghost field is a claim about its real fields, so `kera-multipart`'s `Pieces` (#192), whose claim is about every byte that was ever pushed, has none.
+  Its methods say instead `(came : _) (told : _) → spec.Reached came told self.old → spec.Reached (came ++ piece.now) told self.new`, `new` gives `Reached [] ([], None) result`, and `finish` turns `Reached` into the claim that a reader has to understand.
+  Such a clause can't discharge an index or an overflow, whose goals know no `Reached`, so what those need stays in ghost fields, such as `start ≤ length bytes`.
+- **What holds of the bytes so far is stated for any bytes that follow.**
+  "The delimiter isn't here" said of what has come is lost at the next piece, and `(more : List ℕ) → starts needle (drop at (bytes ++ more)) ≡ false` isn't: a `push` is one use of `append_assoc`.
+  For the same reason a state says what the rest will make of it, `(rest : _) (more : _) → Parts delimiter rest more → Body delimiter (taken ++ rest) (parts ++ more)`, so that no step needs an induction.
+- **The state machine's lemmas go first, on lists and with no goal in them.**
+  With one lemma for each step in `proofs/Pieces.antt`, and one that carries what the step leaves alone (`reached-passed`), the 17 goals that the tactic had left took an answer of ten to thirty lines each, and most passed on the first run.
+- **`open` is a reserved word in AnTT too:** ``no `=` before `open` (note: `open` is a reserved word; if it was meant as a name, rename it, or write it escaped wherever it is a name: `«open»`)``.
+- **A Σ of two binders is written with a `×` between them:** `(taken : List ℕ) (part : split-Section) × …` gave ``` `×` cannot continue a Π telescope; write `(x : A) → (y : B) × C` ```, and `(taken : List ℕ) × (part : split-Section) × …` ended it.
+- **A spec makes a value of a type that holds a reference with `record { now = … }`:** `record { head = record { now = head }; content = record { now = content } }` is a `Section<'a>` of two `&[u8]`s, so a spec can speak of one that no code has built.
+- **Enum variants that two types share are named by their type:** in a spec, `pieces-Found.Head` after `from Rattle.CRATE.types use pieces-Found`.
+  Variants with names of their own, as `AtHead` beside `Head`, are imported and matched alone.
+- **`dev -- --only` still checks all of `proofs/`,** so an answer for another function that no longer fits stops it as well.
 - **A loop that ends by its condition leaves its invariant and nothing else to prove from.**
   With `break` at the bottom of `read_head`'s loop, the three clauses after it had to go through the last turn's `if`s again; with `while let Some(rest) = next`, and `next` set at the bottom, they proved from the invariant alone, with the measure `elim now.next [ None ↦ 0 | Some rest ↦ length rest.now + 1 ]`.
   The branch of an `if` that is an expression has `value-is`, not `next-is`: ``its fields are `if-end-len`, `index-then-end-len`, `value-is` ``.

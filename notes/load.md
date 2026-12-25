@@ -1429,6 +1429,25 @@ A body in memory would have taken the gigabyte.
 
 A hundred uploads at once of 400,000 bytes, each held to 40 KB a second by `--limit-rate`, half over each protocol, on the default 32 workers: `GET /` beside them took 0.4 to 0.6 ms, each upload ended after some ten seconds with the right hash, and the server's peak was 8.5 MB.
 
+## A 1 GiB file in a form, taken as it comes (#192)
+
+Measured on 25 December 2026 on the same laptop, at a load average of 4 to 15, with `example-stream` at `--config=release`.
+`curl` 8.18.0 sent a form of a text and a file of 1,073,741,824 random bytes with `-F` to `/form-sha256`, and the file by itself with `-T` to `/sha256` in turn with them.
+Each run had a server of its own, whose peak is its `VmHWM`; it held 1.3 to 1.5 MB before the request.
+Every answer was `sha256sum`'s hash of the file.
+
+| Three runs of each | Peak resident memory | Time | The server's processor time |
+|---|---|---|---|
+| The form, HTTP/1.1 with a length | 2.8, 3.0 and 2.7 MB | 7.2, 7.0 and 7.1 s | 7.6, 7.4 and 7.5 s |
+| The form, HTTP/1.1 in chunks | 5.9, 6.2 and 5.2 MB | 7.1, 7.1 and 7.2 s | 7.5, 7.5 and 7.6 s |
+| The form, HTTP/2 | 5.5, 5.5 and 7.1 MB | 7.1, 7.0 and 7.1 s | 9.4, 9.2 and 9.2 s |
+| The file by itself, HTTP/1.1 with a length | 2.2, 2.2 and 2.4 MB | 6.7, 6.7 and 6.6 s | 7.0, 7.1 and 7.1 s |
+
+So the form costs about 0.4 s of processor time a gigabyte beside the file by itself, for one copy of each piece and the search for the delimiter, and less than 1 MB.
+
+Chrome 159, headless, sent the same file and a second one of nine bytes named `고양이 "1".txt` from the page at `/`: the page that answered had both hashes and both names, and the server's peak was 3.3 MB.
+`max_body_bytes` was its default, 10 MiB.
+
 ## An upload from far away (#196)
 
 Measured on 25 December 2026 on the 8-core laptop, a Core Ultra 7 258V with Linux 7.0, at a load average of 2 to 11, with `example-stream` at `--config=release`: before, at `6279c0e`, and after, with the window that grows ("A request's body as it comes (#188)", "A window that grows (#196)", in `decisions/requests.md`).

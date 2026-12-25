@@ -1,0 +1,398 @@
+//! The parts of a multipart body that comes a piece at a time, cut anywhere: what `split.rt` finds in a whole body.
+//!
+//! Every function is total, so no body can panic the program here. The contracts carry `specs/Pieces.antt`'s `Reached`
+//! from one call to the next, and `finish`'s says what it comes to: what `next` told is the parts of a form, whose bytes
+//! are the pieces that came, one after another.
+
+use crate::reason::Reason;
+use crate::split::{count_blanks, Refused, DASHES, DELIMITER_START, HEAD_END, LINE_END};
+
+ghost { use Rattle.kera_multipart.specs.Pieces as spec };
+ghost { use Rattle.kera_multipart.specs.Split as split };
+ghost { from native.List use drop, take };
+
+/// What was found in the body, in its order: a part's head, runs of its content, and its end.
+#[derive(Clone, Copy)]
+pub enum Found<'a> {
+    /// A part begins. These are its header fields, without the empty line that ends them.
+    Head(&'a [u8]),
+    /// The next bytes of the part's content, at least one.
+    Content(&'a [u8]),
+    /// The part's content has ended.
+    End,
+}
+
+/// Where in the body the next byte is.
+#[derive(Clone, Copy)]
+enum Place {
+    /// At the body's front, which may be the first boundary without its CR LF.
+    AtFront,
+    /// In the text before the first boundary.
+    InPreamble,
+    /// Right after a boundary.
+    AtBoundary,
+    /// After a boundary and perhaps some blanks, before the CR LF that ends its line.
+    InLine,
+    /// At the front of a part's head, or of what is left of it to come.
+    AtHead,
+    /// In a part's content.
+    InContent,
+    /// After the last boundary's `--` and perhaps some blanks.
+    InClose,
+    /// After the line of the last boundary.
+    InEpilogue,
+}
+
+/// A form's body as it comes: `push` gives it a piece, `next` says what is in it, and `finish` whether the body was whole.
+#[derive(Drop)]
+pub struct Pieces {
+    /// A CR LF, `--` and the boundary.
+    delimiter: Vec<u8>,
+    max_parts: usize,
+    max_head: usize,
+    /// The last piece, after what was held back of those before it.
+    bytes: Vec<u8>,
+    /// How many of `bytes`, from the front, are done with.
+    start: usize,
+    /// How far from `start` the search for a head's end has gone, so that a head that comes a byte at a time isn't read
+    /// from its front at each.
+    searched: usize,
+    place: Place,
+    /// The parts that have ended.
+    parts: usize,
+    ghost fits: { start + searched ≤ length bytes },
+    ghost long: { 4 ≤ length delimiter },
+}
+
+impl Pieces {
+    /// Nothing has come yet of a body whose parts `boundary` separates: at most `max_parts`, none with a head above
+    /// `max_head` bytes.
+    #[total]
+    pub fn new(boundary: &[u8], max_parts: usize, max_head: usize) -> Pieces
+        ensures { spec.Reached boundary.now max_parts max_head [] ([], None) result }
+    {
+        let mut delimiter: Vec<u8> = Vec::new();
+        delimiter.extend_from_slice(DELIMITER_START);
+        delimiter.extend_from_slice(boundary);
+        Pieces { delimiter, max_parts, max_head, bytes: Vec::new(), start: 0, searched: 0, place: Place::AtFront, parts: 0 }
+    }
+
+    /// How many parts have ended.
+    #[total]
+    pub fn parts(&self) -> usize {
+        self.parts
+    }
+
+    /// Takes the next piece of the body, of any length. What `next` hasn't told of the last one stays before it.
+    #[total]
+    pub fn push(&mut self, piece: &[u8])
+        ensures {
+            (boundary : _) (max_parts max_head : ℕ) (came : _) (told : _)
+              → spec.Reached boundary max_parts max_head came told self.old
+              → spec.Reached boundary max_parts max_head (came ++ piece.now) told self.new
+        }
+    {
+        if self.start > 0 {
+            self.bytes = self.bytes.split_off(self.start);
+            self.start = 0;
+        }
+        self.bytes.extend_from_slice(piece);
+    }
+
+    /// The next thing in what has come, or `None` once more has to come first. Then no more is held than the longest
+    /// head and a delimiter.
+    #[total]
+    pub fn next(&mut self) -> Result<Option<Found<'_>>, Refused>
+        ensures told {
+            (boundary : _) (max_parts max_head : ℕ) (came : _) (told : _)
+              → spec.Reached boundary max_parts max_head came told self.old
+              → spec.Reached boundary max_parts max_head came (spec.after result told) self.new
+        }
+        ensures bounded { result ≡ Ok None → length (spec.held self.new) ≤ self.new.max_head + 4 + length self.new.delimiter }
+    {
+        'step: loop {
+            match self.place {
+                Place::AtHead => return self.take_head(),
+                Place::InContent => return Ok(self.take_content()),
+                _ => {
+                    if !self.step()? {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the body that has come is a whole form, once `next` has told all that is in it.
+    #[total]
+    pub fn finish(self) -> Result<(), Refused>
+        ensures form {
+            (boundary : _) (max_parts max_head : ℕ) (came : _) (told : _)
+              → spec.Reached boundary max_parts max_head came told self → result ≡ Ok tt
+              → (told.1 ≡ None) × split.Form boundary came told.0 × (length told.0 ≤ max_parts) × split.HeadsWithin max_head told.0
+        }
+        ensures only {
+            (boundary : _) (max_parts max_head : ℕ) (came : _) (told : _)
+              → spec.Reached boundary max_parts max_head came told self → result ≡ Ok tt
+              → (sections : _) → split.Form boundary came sections → told.0 ≡ sections
+        }
+    {
+        let parts = self.parts;
+        match self.place {
+            Place::AtFront | Place::InPreamble => Err(Refused { reason: Reason::NoStart, parts }),
+            Place::AtBoundary | Place::InLine => Err(Refused { reason: Reason::BadDelimiter, parts }),
+            Place::AtHead | Place::InContent => Err(Refused { reason: Reason::Unfinished, parts }),
+            Place::InClose => if self.start == self.bytes.len() { Ok(()) } else { Err(Refused { reason: Reason::BadDelimiter, parts }) },
+            Place::InEpilogue => Ok(()),
+        }
+    }
+
+    /// What has come and isn't done with.
+    #[total]
+    fn held(&self) -> &[u8]
+        ensures { result.now ≡ spec.held self.now }
+    {
+        &self.bytes[self.start..]
+    }
+
+    /// Is done with the first `count` bytes, and in `place`.
+    #[total]
+    fn pass(&mut self, count: usize, place: Place)
+        requires { count ≤ length (spec.held self.old) }
+        ensures { self.new ≡ spec.passed count place self.old }
+    {
+        self.start += count;
+        self.searched = 0;
+        self.place = place;
+    }
+
+    /// Goes on to the next place, before a part's head or after the last part: `false` once more has to come first.
+    #[total]
+    fn step(&mut self) -> Result<bool, Refused>
+        ensures kept { spec.Keeps self.old self.new }
+        ensures on { result ≡ Ok true → spec.rank self.new.place < spec.rank self.old.place }
+        ensures bounded { result ≡ Ok false → self.old.place ≢ types.AtHead → self.old.place ≢ types.InContent → length (spec.held self.new) ≤ length self.new.delimiter }
+    {
+        match self.place {
+            Place::AtFront => Ok(self.pass_front()),
+            Place::InPreamble => Ok(self.pass_preamble()),
+            Place::AtBoundary => Ok(self.pass_dashes()),
+            Place::InLine => self.pass_line(),
+            Place::InClose => self.pass_close(),
+            Place::InEpilogue => {
+                let count = self.held().len();
+                self.pass(count, Place::InEpilogue);
+                Ok(false)
+            }
+            Place::AtHead | Place::InContent => Ok(false),
+        }
+    }
+
+    /// The first boundary at the body's front, without a CR LF before it, or else what comes is the preamble.
+    #[total]
+    fn pass_front(&mut self) -> bool
+        requires { self.old.place ≡ types.AtFront }
+        ensures kept { spec.Keeps self.old self.new }
+        ensures on { result ≡ true → spec.rank self.new.place < spec.rank self.old.place }
+        ensures bounded { result ≡ false → length (spec.held self.new) ≤ length self.new.delimiter }
+    {
+        let held = self.held();
+        let count = held.len();
+        let line = &self.delimiter[2..];
+        let needed = line.len();
+        if !may_begin(held, 0, line) {
+            self.pass(0, Place::InPreamble);
+            return true;
+        }
+        if count < needed {
+            return false;
+        }
+        self.pass(needed, Place::AtBoundary);
+        true
+    }
+
+    /// The text before the first boundary, which a reader ignores, and that boundary.
+    #[total]
+    fn pass_preamble(&mut self) -> bool
+        requires { self.old.place ≡ types.InPreamble }
+        ensures kept { spec.Keeps self.old self.new }
+        ensures on { result ≡ true → spec.rank self.new.place < spec.rank self.old.place }
+        ensures bounded { result ≡ false → length (spec.held self.new) ≤ length self.new.delimiter }
+    {
+        let held = self.held();
+        let count = held.len();
+        let needed = self.delimiter.len();
+        let at = settle(held, 0, count, &self.delimiter);
+        if count - at < needed {
+            self.pass(at, Place::InPreamble);
+            return false;
+        }
+        self.pass(at + needed, Place::AtBoundary);
+        true
+    }
+
+    /// Whether a boundary is the last, by the `--` after it.
+    #[total]
+    fn pass_dashes(&mut self) -> bool
+        requires { self.old.place ≡ types.AtBoundary }
+        ensures kept { spec.Keeps self.old self.new }
+        ensures on { result ≡ true → spec.rank self.new.place < spec.rank self.old.place }
+        ensures bounded { result ≡ false → length (spec.held self.new) ≤ length self.new.delimiter }
+    {
+        let held = self.held();
+        let count = held.len();
+        if !may_begin(held, 0, DASHES) {
+            self.pass(0, Place::InLine);
+            return true;
+        }
+        if count < 2 {
+            return false;
+        }
+        self.pass(2, Place::InClose);
+        true
+    }
+
+    /// The end of a boundary's line, after which a part begins.
+    #[total]
+    fn pass_line(&mut self) -> Result<bool, Refused>
+        requires { self.old.place ≡ types.InLine }
+        ensures kept { spec.Keeps self.old self.new }
+        ensures on { result ≡ Ok true → spec.rank self.new.place < spec.rank self.old.place }
+        ensures bounded { result ≡ Ok false → length (spec.held self.new) ≤ length self.new.delimiter }
+    {
+        let parts = self.parts;
+        let held = self.held();
+        let count = held.len();
+        let blanks = count_blanks(held);
+        if !may_begin(held, blanks, LINE_END) {
+            return Err(Refused { reason: Reason::BadDelimiter, parts });
+        }
+        if count - blanks < 2 {
+            self.pass(blanks, Place::InLine);
+            return Ok(false);
+        }
+        if parts >= self.max_parts {
+            return Err(Refused { reason: Reason::TooManyParts, parts });
+        }
+        self.pass(blanks + 2, Place::AtHead);
+        Ok(true)
+    }
+
+    /// The end of the last boundary's line.
+    #[total]
+    fn pass_close(&mut self) -> Result<bool, Refused>
+        requires { self.old.place ≡ types.InClose }
+        ensures kept { spec.Keeps self.old self.new }
+        ensures on { result ≡ Ok true → spec.rank self.new.place < spec.rank self.old.place }
+        ensures bounded { result ≡ Ok false → length (spec.held self.new) ≤ length self.new.delimiter }
+    {
+        let parts = self.parts;
+        let held = self.held();
+        let count = held.len();
+        let blanks = count_blanks(held);
+        if !may_begin(held, blanks, LINE_END) {
+            return Err(Refused { reason: Reason::BadDelimiter, parts });
+        }
+        if count - blanks < 2 {
+            self.pass(blanks, Place::InClose);
+            return Ok(false);
+        }
+        self.pass(blanks + 2, Place::InEpilogue);
+        Ok(true)
+    }
+
+    /// A part's head, once its empty line has come and enough after it to say that no delimiter begins in that line.
+    #[total]
+    fn take_head(&mut self) -> Result<Option<Found<'_>>, Refused>
+        requires { self.old.place ≡ types.AtHead }
+        ensures told { spec.Tells result self.old self.new }
+        ensures bounded { result ≡ Ok None → length (spec.held self.new) ≤ self.new.max_head + 4 + length self.new.delimiter }
+    {
+        let parts = self.parts;
+        let held = self.held();
+        let count = held.len();
+        let end = settle(held, self.searched, count, HEAD_END);
+        let is_whole = count - end >= 4;
+        let reach = if is_whole { end + 4 } else { count };
+        let at = settle(held, self.searched, reach, &self.delimiter);
+        if at < reach && count - at >= self.delimiter.len() {
+            return Err(Refused { reason: Reason::NoHeadEnd, parts });
+        }
+        if end > self.max_head {
+            return Err(Refused { reason: Reason::HeadTooLong, parts });
+        }
+        if !is_whole || at < reach {
+            self.searched = if at < end { at } else { end };
+            return Ok(None);
+        }
+        let from = self.start;
+        self.pass(end + 4, Place::InContent);
+        Ok(Some(Found::Head(&self.bytes[from..from + end])))
+    }
+
+    /// The next bytes of a part's content that can't be the front of a delimiter, or else the part's end.
+    #[total]
+    fn take_content(&mut self) -> Option<Found<'_>>
+        requires { self.old.place ≡ types.InContent }
+        ensures told { spec.Tells (Ok result) self.old self.new }
+        ensures bounded { result ≡ None → length (spec.held self.new) ≤ length self.new.delimiter }
+    {
+        let held = self.held();
+        let count = held.len();
+        let needed = self.delimiter.len();
+        let at = settle(held, 0, count, &self.delimiter);
+        if at > 0 {
+            let from = self.start;
+            self.pass(at, Place::InContent);
+            return Some(Found::Content(&self.bytes[from..from + at]));
+        }
+        if count < needed {
+            return None;
+        }
+        self.pass(needed, Place::AtBoundary);
+        // Always so, since no part began past the limit.
+        if self.parts < self.max_parts {
+            self.parts += 1;
+        }
+        Some(Found::End)
+    }
+}
+
+/// The first place in `from..to` where `needle` is, or could be once more bytes follow, or `to`.
+///
+/// It takes linear time for a needle whose first byte isn't in it again, as every one here is.
+#[total]
+fn settle(bytes: &[u8], from: usize, to: usize, needle: &[u8]) -> usize
+    requires { (from ≤ to) × (to ≤ length bytes.now) × (0 < length needle.now) }
+    ensures range { (from ≤ result) × (result ≤ to) }
+    ensures clear { (j : ℕ) → from ≤ j → j < result → spec.NeverAt needle.now bytes.now j }
+    ensures found { result < to → result + length needle.now ≤ length bytes.now → split.starts needle.now (drop result bytes.now) ≡ true }
+{
+    let first = needle[0];
+    let mut i = from;
+    while i < to {
+        // Almost every byte of a file fails this test, which costs less than a call.
+        if bytes[i] == first && may_begin(bytes, i, needle) {
+            return i;
+        }
+        i += 1;
+    }
+    to
+}
+
+/// Whether `needle` is in `bytes` at `at`, or could be once more bytes follow.
+#[total]
+fn may_begin(bytes: &[u8], at: usize, needle: &[u8]) -> bool
+    requires { at ≤ length bytes.now }
+    ensures no { result ≡ false → spec.NeverAt needle.now bytes.now at }
+    ensures yes { result ≡ true → at + length needle.now ≤ length bytes.now → split.starts needle.now (drop at bytes.now) ≡ true }
+{
+    let mut j = 0;
+    while j < needle.len() && j < bytes.len() - at {
+        if bytes[at + j] != needle[j] {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}

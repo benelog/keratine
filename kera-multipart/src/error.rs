@@ -43,6 +43,7 @@ impl fmt::Display for MultipartError {
             Reason::BadDelimiter => "neither a line's end nor -- follows the boundary",
             Reason::TooManyParts => "there are too many parts",
             Reason::HeadTooLong => "the header fields are too long",
+            Reason::TextTooLong => "the text is too long",
             Reason::NoHeadEnd => "no empty line ends the header fields",
             Reason::BadField => "a header field is malformed or repeated",
             Reason::NoDisposition => "there is no Content-Disposition of form-data",

@@ -47,7 +47,8 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
   An `HttpError` carries the headers that its response needs, such as a 401's `WWW-Authenticate`, and a code that a client can test, onto the default page and the application's own.
 * **Forms with files.**
   `req.multipart()?` gives the parts of a browser's `multipart/form-data` as slices of the body, with no copy, and answers 400 with what was wrong; `form_param` finds its texts as it does a plain form's.
-  The parser, `kera-multipart`, has contracts that the build proves: no body can panic it, and the parts it gives are the body, with nothing left out.
+  On a route of `app.upload`, `Upload::form(&req, state, |state, found| .., |state| ..)` reads the form as it comes, so that a file in it can be larger than memory.
+  The parser, `kera-multipart`, has contracts that the build proves: no body can panic it, and the parts it gives are the body, with nothing left out, however the body was cut into pieces.
 * **Uploads larger than memory.**
   `app.upload(Method::Put, "/files/{name}", 1 << 40, handler)` runs its handler on the request's head, which refuses or gives a sink, and the server gives the sink the body as it comes, some 64 KiB at a time, over HTTP/1.1 and HTTP/2.
   A worker is held only while a piece is handled, so a server has many more slow uploads than threads, and a sink that isn't ready holds its own client back.
@@ -105,7 +106,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `keratine-tls` | `keratine_tls` | HTTPS for the server: TLS 1.3 from `kera-tls` under a listener, with `h2` and `http/1.1` by ALPN |
 | `keratine-static` | `keratine_static` | Static files built into the program, served with a type by extension, an `ETag`, 304s and byte ranges |
 | `kera-json` | `kera_json` | JSON values, parsing and writing, and a macro that converts a struct both ways from one list of its fields |
-| `kera-multipart` | `kera_multipart` | Forms with files, `multipart/form-data`: a proved parser that gives slices of the body, and a writer |
+| `kera-multipart` | `kera_multipart` | Forms with files, `multipart/form-data`: a proved parser that gives slices of the body, one that takes the body in pieces, and a writer |
 | `kera-log` | `kera_log` | Logging: levels, named loggers, appenders, rolling files and patterns, with a logger passed as a value, and appenders written from a thread of their own |
 | `kera-time` | `kera_time` | Instants, the Gregorian calendar from 0000 to 9999, zones as fixed offsets, and RFC 3339 read with any offset and written in UTC |
 | `kera-sha` | `kera_sha` | SHA-1, SHA-256, SHA-384 and SHA-512, HMAC-SHA-256 and HMAC-SHA-384, HKDF, and PBKDF2-HMAC-SHA-256 |
@@ -123,7 +124,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `kera-template` | `kera_template` | HTML and text templates, compiled at build time into typed Rust functions |
 | `kera-embed` | `kera_embed` | Files built into a program at build time, in place of `include_bytes!`, each with its SHA-256 and, if asked, a gzip copy |
 | `example-todo` | | A todo list with a JSON API and a page from a template, on SQLite, MySQL, PostgreSQL or a libSQL server by a URL |
-| `example-stream` | | An export and server-sent events whose bodies are made as they are sent, for `curl -N`, a page that shows the events, and `/sha256`, which hashes an upload of any size as it comes |
+| `example-stream` | | An export and server-sent events whose bodies are made as they are sent, for `curl -N`, a page that shows the events, and `/sha256` and `/form-sha256`, which hash an upload, or the files of a form, of any size as they come |
 | `starter/web`, `starter/sqlite` | | Two applications to copy as the start of a new one, each a Bazel module of its own |
 
 ## Requirements
@@ -766,6 +767,7 @@ The rest of Keratine is proved memory safe, with no functional contract.
   - Parsing what the writer wrote gives the value back, for every value without floats; "What is proved about JSON" in `notes/decisions/proofs.md` says what is claimed about numbers and why floats are left out of the round trip.
 - **Forms with files:** `kera-multipart`'s parser, which is total.
   - The parts that it gives are the whole body between its first boundary and its last, each ends at the first delimiter, and there are no more of them, nor of their header fields, than the limits say.
+  - A body that comes in pieces gives the same parts, wherever it was cut.
   - "What is proved about multipart forms" lists the claims.
 - **HPACK:** `kera-hpack`'s decoder, which is total.
   - It never reads past a block, and accepts Huffman code only with at most 7 bits of EOS's padding.
@@ -804,6 +806,7 @@ The crypto crates' constant time, and that their secrets are wiped, are not prov
   - A request in flight at the signal gets its whole response, and an idle HTTPS connection gets close_notify; "Stopping on a signal, within a deadline (#56)" in `notes/decisions/stopping.md` lists the runs.
   - `curl -N` shows each row of `example-stream`'s `/export` and each event of its `/events` as it is made, over HTTP/1.1 and with `--http2-prior-knowledge`.
   - `curl -T` sends a 1 GiB file to `example-stream`'s `/sha256` over HTTP/1.1, in chunks and with a length, and over HTTP/2, and gets `sha256sum`'s hash from a server that holds at most 6.1 MB at its peak; `notes/load.md` has the runs.
+  - `curl -F` and Chrome 159 send a 1 GiB file in a form to its `/form-sha256`, and get the same from one that holds at most 7.1 MB.
   - Headless Chrome shows the events of `example-stream`'s page over HTTP/1.1, and after a restart of the server comes back by itself with its `Last-Event-ID` and misses none; "Server-sent events (#181)" in `notes/decisions/responses.md` has the run.
   - With `--drain 3`, `example-todo` answers `curl` with `Connection: close`, and over HTTP/2, for the 3 seconds after SIGTERM, then refuses a connection and exits 0; "Draining before stopping, for Kubernetes (#62)" in `notes/decisions/stopping.md` lists the runs.
   - On a kind cluster under load from outside, a rollout of three pods of `example-todo` failed 42 to 68 requests with no drain, each refused or closed before its answer, and none with `--drain 3` or `--drain 15`; the same section lists the runs, and `tools/rollout/run.sh` repeats them.

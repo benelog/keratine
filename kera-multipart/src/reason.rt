@@ -19,6 +19,8 @@ pub enum Reason {
     TooManyParts,
     /// A part's head is longer than the limit.
     HeadTooLong,
+    /// A text is longer than the limit of a reader that keeps it until it is whole.
+    TextTooLong,
     /// No empty line ends a part's head.
     NoHeadEnd,
     /// A line of a part's head isn't a header field, or one that is read comes twice.

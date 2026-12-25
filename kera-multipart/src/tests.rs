@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use crate::fixtures::{CAT, CHROME_BODY, CHROME_TYPE, CURL_BODY, CURL_TYPE, NOTES};
-use crate::{is_form_data, parse, parse_within, Form, Limits, Part, Reason};
+use crate::{is_form_data, parse, parse_within, Form, FormPiece, FormReader, Limits, MultipartError, Part, Reason};
 
 const TYPE: &str = "multipart/form-data; boundary=AaB03x";
 
@@ -246,11 +246,11 @@ fn refuses_more_than_the_limits() {
     assert_eq!(parse_within(&content_type, &body, &limits).unwrap().len(), 1001);
 
     let head = "Content-Disposition: form-data; name=\"a\"";
-    let limits = Limits { parts: 1, head_bytes: head.len() };
+    let limits = Limits { parts: 1, head_bytes: head.len(), ..Limits::default() };
     assert_eq!(parse_within(TYPE, &with_head(head), &limits).unwrap().len(), 1);
-    let limits = Limits { parts: 1, head_bytes: head.len() - 1 };
+    let limits = Limits { parts: 1, head_bytes: head.len() - 1, ..Limits::default() };
     assert_eq!(parse_within(TYPE, &with_head(head), &limits).unwrap_err().reason(), Reason::HeadTooLong);
-    let limits = Limits { parts: 0, head_bytes: 100 };
+    let limits = Limits { parts: 0, head_bytes: 100, ..Limits::default() };
     assert_eq!(parse_within(TYPE, &with_head(head), &limits).unwrap_err().reason(), Reason::TooManyParts);
 }
 
@@ -292,4 +292,215 @@ fn a_body_of_half_boundaries_takes_linear_time() {
     }
     assert_eq!(reason(&content_type, &body), Reason::NoStart);
     assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+
+/// A part as it was told: its name, file name, content type and content.
+type Told = (String, Option<String>, Option<String>, Vec<u8>);
+
+fn told_of(part: &Part) -> Told {
+    let filename = part.filename().map(|filename| filename.into_owned());
+    (part.name().into_owned(), filename, part.content_type().map(|kind| String::from(kind)), part.content().to_vec())
+}
+
+fn whole(content_type: &str, body: &[u8]) -> Result<Vec<Told>, MultipartError> {
+    let mut parts = Vec::new();
+    for part in &parse(content_type, body)? {
+        parts.push(told_of(part));
+    }
+    Ok(parts)
+}
+
+/// Reads `pieces` as they would come, with an `End` for each `File` and nothing out of place.
+fn in_pieces<'a>(content_type: &str, limits: &Limits, pieces: impl Iterator<Item = &'a [u8]>) -> Result<Vec<Told>, MultipartError> {
+    let mut form = FormReader::within(content_type, limits)?;
+    let mut parts: Vec<Told> = Vec::new();
+    let mut is_open = false;
+    for piece in pieces {
+        form.push(piece);
+        while let Some(found) = form.next()? {
+            match found {
+                FormPiece::Text(text) => {
+                    assert!(!is_open);
+                    parts.push(told_of(&text));
+                }
+                FormPiece::File(file) => {
+                    assert!(!is_open);
+                    is_open = true;
+                    let kind = file.content_type().map(|kind| String::from(kind));
+                    parts.push((file.name().into_owned(), Some(file.filename().into_owned()), kind, Vec::new()));
+                }
+                FormPiece::Content(bytes) => {
+                    assert!(is_open && !bytes.is_empty());
+                    parts.last_mut().unwrap().3.extend_from_slice(bytes);
+                }
+                FormPiece::End => {
+                    assert!(is_open);
+                    is_open = false;
+                }
+            }
+        }
+    }
+    form.finish()?;
+    assert!(!is_open);
+    Ok(parts)
+}
+
+#[test]
+fn reads_what_clients_sent_cut_at_every_byte() {
+    let limits = Limits::default();
+    for (content_type, body) in [(CURL_TYPE, CURL_BODY), (CHROME_TYPE, CHROME_BODY)] {
+        let parts = whole(content_type, body);
+        assert!(parts.is_ok());
+        for at in 0..=body.len() {
+            let (front, back) = body.split_at(at);
+            assert_eq!(in_pieces(content_type, &limits, [front, back].into_iter()), parts, "cut at {}", at);
+        }
+        for size in [1, 2, 3, 7, body.len()] {
+            assert_eq!(in_pieces(content_type, &limits, body.chunks(size)), parts, "in pieces of {}", size);
+        }
+    }
+}
+
+/// A body that ends anywhere is refused as `parse` refuses it.
+#[test]
+fn refuses_what_parse_refuses_of_a_body_that_was_cut_off() {
+    let limits = Limits::default();
+    for (content_type, body) in [(CURL_TYPE, CURL_BODY), (CHROME_TYPE, CHROME_BODY)] {
+        for end in 0..body.len() {
+            let body = &body[..end];
+            let parts = whole(content_type, body);
+            for size in [1, 5, 1000] {
+                assert_eq!(in_pieces(content_type, &limits, body.chunks(size)), parts, "{} bytes in pieces of {}", end, size);
+            }
+        }
+    }
+}
+
+/// So is one with a byte changed or dropped anywhere. A change that leaves two errors gives the first of them.
+#[test]
+fn reads_a_changed_body_in_pieces_as_parse_reads_it() {
+    let limits = Limits::default();
+    let mut refused = 0;
+    let mut others = Vec::new();
+    for (content_type, body) in [(CURL_TYPE, CURL_BODY), (CHROME_TYPE, CHROME_BODY)] {
+        for at in 0..body.len() {
+            let mut bodies: Vec<Vec<u8>> = Vec::new();
+            for byte in [0, b'\r', b'\n', b'-', b'"', b';', 0xff] {
+                let mut changed = body.to_vec();
+                changed[at] = byte;
+                bodies.push(changed);
+            }
+            let mut shorter = body.to_vec();
+            shorter.remove(at);
+            bodies.push(shorter);
+            for changed in &bodies {
+                let parts = whole(content_type, changed);
+                refused += parts.is_err() as usize;
+                for size in [1, 64] {
+                    let told = in_pieces(content_type, &limits, changed.chunks(size));
+                    if told != parts {
+                        others.push(format!("{} in {}s: {:?} and not {:?}", at, size, told, parts));
+                    }
+                }
+            }
+        }
+    }
+    assert!(refused > 1000, "{}", refused);
+    assert!(others.is_empty(), "{} others, such as {:?}", others.len(), others.first());
+}
+
+/// The refusals of the tests above, and the preamble, blanks and epilogue of RFC 2046's example.
+#[test]
+fn reads_and_refuses_as_parse_does_whatever_the_pieces() {
+    let limits = Limits::default();
+    let mut bodies: Vec<Vec<u8>> = Vec::new();
+    for body in [
+        "", "a=1&b=2", "--AaB03", "x--AaB03x--", "\n--AaB03x--", "--AaB03x", "--AaB03x-", "--AaB03xy\r\n", "--AaB03x\n", "--AaB03x--y",
+        "--AaB03x\r\n", "--AaB03x--", "--AaB03x--\r", "--AaB03x-- \t", "--AaB03x-- \t\r\nepilogue\r\n--AaB03x\r\n", "--AaB03x- -", "--AaB03x --",
+        "\r\n--AaB03x--", "--AaB03\r\n--AaB03x--", "--AaB0\r\r\n\r\n--AaB03x--\r\n", "\r\n\r\n--AaB03x \t\r\n\r\n--AaB03x--",
+        "--AaB03x\r\nContent-Disposition: form-data; name=a\r\n\r\nx\r\n--AaB03xy\r\n--AaB03x--",
+        "--AaB03x\r\nContent-Disposition: form-data; name=a\r\n\r\nx\n--AaB03x--",
+        "--AaB03x\r\nContent-Disposition: form-data; name=a\r\n--AaB03x--",
+        "--AaB03x\r\nContent-Disposition: form-data; name=a\r\n\r\n--AaB03x--",
+        "--AaB03x\r\nContent-Disposition: form-data; name=a\r\n\r\n\r\n--AaB03x--",
+        "--AaB03x\r\nContent-Disposition: form-data; name=a\r\n\r\n\r\n-\r\n--AaB03\r\n--AaB03x--",
+        "--AaB03x\r\n\r\nx\r\n--AaB03x--", "--AaB03x\r\n\r\n\r\nx\r\n--AaB03x--",
+        "preamble\r\n--AaB03x \t \r\nContent-Disposition: form-data; name=a; filename=b\r\n\r\nx\r\n--AaB03x-- \r\n\r\nepilogue",
+    ] {
+        bodies.push(body.as_bytes().to_vec());
+    }
+    for head in ["Content-Type: text/plain", "Content-Disposition: form-data", "no field", "Content-Disposition: form-data; name=\"\u{fffd}\""] {
+        bodies.push(with_head(head));
+    }
+    for body in &bodies {
+        let parts = whole(TYPE, body);
+        for size in 1..=body.len().max(1) {
+            assert_eq!(in_pieces(TYPE, &limits, body.chunks(size)), parts, "{:?} in {}s", String::from_utf8_lossy(body), size);
+        }
+    }
+    for bad in ["", "text/plain", "multipart/form-data", "multipart/form-data; boundary="] {
+        assert_eq!(FormReader::new(bad).err(), parse(bad, b"").err(), "{}", bad);
+    }
+}
+
+#[test]
+fn a_reader_refuses_more_than_the_limits() {
+    let head = "Content-Disposition: form-data; name=\"a\"";
+    let read = |limits: &Limits, body: &[u8], size: usize| in_pieces(TYPE, limits, body.chunks(size));
+    let limits = Limits { parts: 1, head_bytes: head.len(), text_bytes: 7 };
+    for size in [1, 10, 1000] {
+        assert_eq!(read(&limits, &with_head(head), size).unwrap()[0].3, b"content");
+        for (limits, reason, words) in [
+            (Limits { parts: 0, ..limits }, Reason::TooManyParts, "part 1: there are too many parts"),
+            (Limits { head_bytes: head.len() - 1, ..limits }, Reason::HeadTooLong, "part 1: the header fields are too long"),
+            (Limits { text_bytes: 6, ..limits }, Reason::TextTooLong, "part 1: the text is too long"),
+        ] {
+            let error = read(&limits, &with_head(head), size).unwrap_err();
+            assert_eq!((error.reason(), error.part()), (reason, Some(1)));
+            assert_eq!(error.to_string(), words);
+        }
+    }
+    // A head that never ends is refused once it is too long, and not at the end of the body, which `parse` says of it.
+    let mut form = FormReader::new(TYPE).unwrap();
+    form.push(b"--AaB03x\r\n");
+    assert_eq!(form.next(), Ok(None));
+    for _ in 0..8192 {
+        form.push(b"x");
+        assert_eq!(form.next(), Ok(None));
+    }
+    form.push(b"x");
+    let error = form.next().unwrap_err();
+    assert_eq!(error.reason(), Reason::HeadTooLong);
+    // It stays refused.
+    form.push(b"\r\n\r\n\r\n--AaB03x--");
+    assert_eq!(form.next(), Err(error));
+    assert_eq!(form.finish(), Err(error));
+}
+
+/// A file whose bytes are fronts of the boundary is told of as it comes, and no more of it is held than a boundary.
+#[test]
+fn a_file_of_half_boundaries_comes_as_it_is() {
+    let half = b"\r\n--AaB03\r\n--AaB\r\r\n--".repeat(200);
+    let mut body = b"--AaB03x\r\nContent-Disposition: form-data; name=a; filename=b\r\n\r\n".to_vec();
+    body.extend_from_slice(&half);
+    body.extend_from_slice(b"\r\n--AaB03x--");
+    for size in [1, 2, 9, 10, 11, 4096] {
+        let mut form = FormReader::new(TYPE).unwrap();
+        let mut told = 0;
+        let mut sent = 0;
+        for piece in body.chunks(size) {
+            form.push(piece);
+            sent += piece.len();
+            while let Some(found) = form.next().unwrap() {
+                if let FormPiece::Content(bytes) = found {
+                    assert_eq!(bytes, &half[told..told + bytes.len()]);
+                    told += bytes.len();
+                }
+            }
+            // The head and the delimiter are 67 and 12 bytes.
+            assert!(sent <= 80 || told + 80 + 12 >= sent.min(half.len()), "{} of {}", told, sent);
+        }
+        assert_eq!(told, half.len());
+        assert_eq!(form.finish(), Ok(()));
+    }
 }

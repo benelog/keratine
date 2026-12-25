@@ -1,3 +1,4 @@
 -- The definitions that the contracts of `src/split.rt` and `src/head.rt` use.
 pub mod Split
 pub mod Head
+pub mod Pieces

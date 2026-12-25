@@ -302,13 +302,13 @@ What these claims assume, and what they leave out:
 
 ## What is proved about multipart forms
 
-A form's body is whatever a client sent, so `kera-multipart/src/split.rt`, which finds the parts, and `head.rt`, which reads a part's head and the `Content-Type`'s boundary, are plain Rattle with contracts against `kera-multipart/specs/Split.antt` and `Head.antt`, which the build proves (#182).
-Every function in both is `#[total]`, so no body and no content type can panic them.
+A form's body is whatever a client sent, so `kera-multipart/src/split.rt`, which finds the parts, `pieces.rt`, which finds them in a body that comes in pieces, and `head.rt`, which reads a part's head and the `Content-Type`'s boundary, are plain Rattle with contracts against `kera-multipart/specs/Split.antt`, `Pieces.antt` and `Head.antt`, which the build proves (#182, #192).
+Every function in them is `#[total]`, so no body and no content type can panic them.
 
 - **The body is its parts, and nothing is left out.**
   `sections` gives parts only if the body is a boundary, and then for each part the end of the boundary's line, the part's fields, an empty line, its content, and a CR LF, `--` and the boundary; and after the last one `--`, spaces and tabs, and the body's end or a CR LF (`Form`, `Parts`).
   So each part's fields and content are the body's bytes between two boundaries, all of them, in their order.
-  What comes before the first boundary, and after the CR LF of the last, is what RFC 2046 has a reader ignore, and the first boundary is at the body's front or is the first that follows a CR LF (`Opens`).
+  What comes before the first boundary, and after the CR LF of the last, is what RFC 2046 has a reader ignore, and the first boundary is at the body's front, or else is the first that follows a CR LF (`Opens`).
 - **A part ends at the first boundary, and its fields at the first empty line.**
   In what follows a boundary's line, no delimiter is at any place before the part's end, and no CR LF CR LF in the part before the end of its fields (`FirstAt`), so no content that is given holds the delimiter.
 - **The limits hold.**
@@ -318,8 +318,27 @@ Every function in both is `#[total]`, so no body and no content type can panic t
 - **A boundary is one.**
   `boundary_of` gives 1 to 70 bytes, each of RFC 2046's `bchars` (`IsBoundary`).
 
+**A body in pieces (#192)** meets the same words, however it is cut.
+`Pieces` in `pieces.rt` is given the pieces by `push`, tells a head, a run of content or a part's end by each `next`, and says by `finish` whether the body was whole.
+The logic keeps no history of a value, so the contracts speak of every history: `Reached boundary max_parts max_head came told reader` says that a reader which was given `came` and has told `told` of it may be in the state `reader`, and each call takes any `came` and `told` that its reader had to those that it has after.
+
+- `new` gives a reader that has been given nothing and has told nothing.
+- `push` adds the piece to `came`, and leaves `told`.
+- `next` leaves `came`, and adds to `told` what it gives (`tell`): a head begins a part, a run of content is added to that part, and its end puts it after the others.
+- **What was told is the form, with nothing left out.**
+  If `finish` says `Ok`, no part is unfinished, and the parts told are a `Form` of `came`, the pieces one after another: the same `Form` that `sections` promises of a whole body, each part ending at the first delimiter, with its limits (`form`).
+- **So it is what `sections` gives.**
+  Whatever parts are a `Form` of the same bytes are those that were told (`only`), since a body is a form of one list of parts at most; `proofs/Unique.antt` has that, and `Opens` had to say for it that the text before the first boundary is ignored only where the body doesn't begin with one.
+- **What is held is bounded.**
+  Once `next` gives `None`, the reader holds at most `max_head + 4` bytes and the delimiter's length (`bounded`), whatever came, so it can't meet the claims above by keeping everything to the end.
+
+So the chain from `new` through any calls of `push` and `next` to `finish` says it of any way to cut the body, and no step says how; what `Reached` is made of needs no reading, since `new` gives it and `finish` turns it into `Form`.
+That chain is put together here and not by the build, which proves each call.
+
 What these claims assume, and what they leave out:
 
+- That a body of which `sections` makes parts is accepted in pieces too is tested and not proved, and so is the reverse, as are the reasons that the two give for a refusal.
+- `reader.rs`, which reads the heads, keeps a text until it is whole within its limit and keeps an error, is dialect code with tests: that a text is all of its runs is said by the tests alone.
 - `Within` doesn't say that the name is the value of the parameter called `name`: a reader that gave another piece of the head, or an empty one, would meet it, and the tests show that it is the right one.
   Nor do the contracts say which heads are refused, that a boundary is the one the content type names, or that a well-formed body is accepted; the tests check these, with what curl and Chrome sent, that body cut at every byte, and seven other bytes at every place of it.
   A twin of the parameters' grammar was left out for its length: it would say again what `next_param` does.
@@ -328,3 +347,6 @@ What these claims assume, and what they leave out:
 
 Twenty bugs were planted, one at a time, and the build refused each: among them a search that steps by two or that skips the needle's last byte, content that starts a byte early, a rest that starts too early, a part too many, no limit on the fields, `x` taken for a space after a boundary, anything taken for the form's end, a delimiter without its dashes, a boundary of 71 bytes or with a `;`, a parameter's value, a file name and a content type from elsewhere than the head, a parameter read past the text's end, and a loop that doesn't move on.
 Some were refused at the clause, the invariant, the measure or the index that they break, and the others inside the handwritten answer to one, which names the facts that the bug took away.
+
+Eleven more were planted in `pieces.rt`, one at a time, and each was refused, in the function that it was in: a delimiter cut between two pieces told as content, content without its last byte, a delimiter cut in a head's empty line not waited for, a head past the limit let through, a search that goes on past bytes that could begin a head's end, a `push` that loses what was held, a `finish` that takes unfinished content or something after the last `--` for whole, a part too many, a preamble dropped with the front of the first delimiter, and one `-` taken for two.
+The first also failed six of the crate's tests, the fixtures cut in two among them.

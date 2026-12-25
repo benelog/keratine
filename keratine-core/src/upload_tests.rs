@@ -989,3 +989,87 @@ fn a_test_gives_an_upload_its_body_without_a_server() {
     assert_eq!(app.handle(Request::new(Method::Get, "/up/a")).status(), Status::METHOD_NOT_ALLOWED);
     assert_eq!((seen.begun.load(Ordering::SeqCst), seen.dropped()), (3, 2));
 }
+
+/// Says what `/form` found: each text, and each file with the sum of its bytes.
+#[derive(Default)]
+struct Told {
+    lines: String,
+    count: usize,
+    sum: u64,
+}
+
+fn tell(told: &mut Told, found: FormPiece) -> Result<(), HttpError> {
+    match found {
+        FormPiece::Text(text) => told.lines.push_str(&format!("{}={}\n", text.name(), text.text().unwrap_or("?"))),
+        FormPiece::File(file) if file.filename() == "bad" => return Err(HttpError::forbidden("not that file")),
+        FormPiece::File(file) => told.lines.push_str(&format!("{}: {} {:?} ", file.name(), file.filename(), file.content_type())),
+        FormPiece::Content(bytes) => {
+            told.sum = sum(told.sum, told.count, bytes);
+            told.count += bytes.len();
+        }
+        FormPiece::End => {
+            told.lines.push_str(&format!("{} {}\n", told.count, told.sum));
+            (told.count, told.sum) = (0, 0);
+        }
+    }
+    Ok(())
+}
+
+fn form_app() -> App {
+    let mut app = App::new();
+    app.upload(Method::Post, "/form", LIMIT, |req: &Request| Upload::form(req, Told::default(), tell, |told| Ok(Response::text(told.lines))));
+    app.config(ServerConfig { max_body_bytes: 100, ..config() });
+    app
+}
+
+#[test]
+fn a_form_with_a_file_longer_than_any_body_is_read_as_it_comes() {
+    let (one, two) = (bytes(3 << 20), bytes(70_000));
+    let form = Form::new()
+        .with_text("title", "고양이")
+        .with_file("photo", "a \"cat\".png", "image/png", one.clone())
+        .with_file("photo", "", "", Vec::new())
+        .with_file("more", "b", "", two.clone())
+        .with_text("last", "");
+    let expected = format!(
+        "title=고양이\nphoto: a \"cat\".png Some(\"image/png\") {}\nphoto:  None 0 0\nmore: b None {}\nlast=\n",
+        answer_to(&one), answer_to(&two)
+    );
+    assert_eq!(form_app().handle(Request::new(Method::Post, "/form").with_multipart(&form)).body_text(), expected);
+
+    let server = start(form_app());
+    let (content_type, body) = form.encode();
+    let head = format!("POST /form HTTP/1.1\r\nHost: x\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n", content_type, body.len());
+    let mut stream = send(server.port(), &head);
+    stream.write_all(&body).unwrap();
+    let (head, text) = read_answer(&mut stream);
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{}", head);
+    assert_eq!(text, expected);
+    server.stop();
+}
+
+#[test]
+fn what_is_no_form_is_a_400_that_says_why_as_it_comes() {
+    let app = form_app();
+    let answer = |req: Request| {
+        let response = app.handle(req);
+        (response.status(), String::from(response.body_text()))
+    };
+    // Before the body has come.
+    let (status, text) = answer(Request::new(Method::Post, "/form").with_form(&[("a", "b")]));
+    assert_eq!((status, text.as_str()), (Status::BAD_REQUEST, "the body is not a multipart form: the content type is not multipart/form-data"));
+    let of = |body: &str| Request::new(Method::Post, "/form").with_header("Content-Type", "multipart/form-data; boundary=b").with_body(body);
+    for (body, expected) in [
+        ("", "the body is not a multipart form: the body does not have its boundary"),
+        ("--b\r\nX: y\r\n\r\ntext", "the body is not a multipart form: part 1: there is no Content-Disposition of form-data"),
+        (
+            "--b\r\nContent-Disposition: form-data; name=a; filename=c\r\n\r\ntext",
+            "the body is not a multipart form: part 1: the body ends before its closing boundary",
+        ),
+    ] {
+        assert_eq!(answer(of(body)), (Status::BAD_REQUEST, String::from(expected)));
+    }
+    // The handler's own error.
+    let bad = Form::new().with_file("a", "bad", "", bytes(200_000));
+    assert_eq!(answer(Request::new(Method::Post, "/form").with_multipart(&bad)), (Status::FORBIDDEN, String::from("not that file")));
+}

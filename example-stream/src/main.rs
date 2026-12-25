@@ -12,7 +12,9 @@
 //!   for `tools/vanish/run.sh`.
 //! - `/sha256` hashes what is sent to it with PUT, as `curl -T FILE` does, up to 8 GiB, of which the server holds 64 KiB at
 //!   a time, or up to 4 MiB over HTTP/2 from far away, for `tools/far/run.sh`.
-//! - `/` is a page that shows them, with the browser's `EventSource`.
+//! - `/form-sha256` hashes each file of a form (`multipart/form-data`), as a page or `curl -F file=@FILE` sends it, up to
+//!   8 GiB in all, of which it holds no more either.
+//! - `/` is a page that shows them, with the browser's `EventSource`, and sends such a form.
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -21,18 +23,23 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kera_sha::{to_hex, Sha256};
 use keratine::{
-    event_stream, with, App, BodySource, BodyWaker, Event, EventSender, HandlerResult, HttpError, Method, Piece, Request, Response, ServerConfig, Shutdown, Upload,
+    event_stream, with, App, BodySource, BodyWaker, Event, EventSender, FormPiece, HandlerResult, HttpError, Method, Piece, Request, Response,
+    ServerConfig, Shutdown, Upload,
 };
 
 /// The most seconds that a client which comes back is told of.
 const MOST_MISSED: u64 = 60;
 
-/// The longest body that `/sha256` takes.
+/// The longest body that `/sha256` and `/form-sha256` take.
 const MOST_HASHED: u64 = 8 << 30;
 
 const PAGE: &str = r#"<!doctype html>
 <meta charset="utf-8">
 <title>Events</title>
+<h1>Hash files</h1>
+<form method="post" action="/form-sha256" enctype="multipart/form-data">
+<input type="file" name="file" multiple> <button>Send</button>
+</form>
 <h1>Seconds</h1>
 <p id="state">connecting</p>
 <ol id="events"></ol>
@@ -103,6 +110,31 @@ fn sha256(_: &Request) -> Result<Upload, HttpError> {
     Ok(Upload::fold(Sha256::new(), piece, |hash| Ok(Response::text(format!("{}\n", to_hex(&hash.finish()))))))
 }
 
+/// The file of a form that is coming, and the lines of those that have come.
+struct Hashing {
+    hash: Sha256,
+    filename: String,
+    lines: String,
+}
+
+/// The hash of each file, with the name that the client gave it, which is told and never used as a path.
+fn form_sha256(req: &Request) -> Result<Upload, HttpError> {
+    let found = |hashing: &mut Hashing, found: FormPiece| {
+        match found {
+            FormPiece::File(file) => hashing.filename = file.filename().into_owned(),
+            FormPiece::Content(bytes) => hashing.hash.update(bytes),
+            FormPiece::End => {
+                let hash = std::mem::replace(&mut hashing.hash, Sha256::new()).finish();
+                hashing.lines.push_str(&format!("{}  {}\n", to_hex(&hash), hashing.filename));
+            }
+            FormPiece::Text(_) => {}
+        }
+        Ok(())
+    };
+    let hashing = Hashing { hash: Sha256::new(), filename: String::new(), lines: String::new() };
+    Upload::form(req, hashing, found, |hashing| Ok(Response::text(hashing.lines)))
+}
+
 /// The clients of `/events`, and the last second that they were told.
 #[derive(Clone)]
 struct Listeners {
@@ -166,6 +198,7 @@ fn app(listeners: &Listeners) -> App {
     let mut app = App::new();
     app.get("/export", export);
     app.upload(Method::Put, "/sha256", MOST_HASHED, sha256);
+    app.upload(Method::Post, "/form-sha256", MOST_HASHED, form_sha256);
     app.get("/events", with(listeners, |listeners: &Listeners, req: &Request| listeners.add(req)));
     app.get("/quiet", quiet);
     app.get("/", |_: &Request| Ok(Response::html(PAGE)));
@@ -201,6 +234,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use keratine::Form;
     use keratine_test::{TestClient, TestResponse};
 
     #[test]
@@ -224,6 +258,16 @@ mod tests {
         // FIPS 180-4's examples: https://csrc.nist.gov/projects/cryptographic-standards-and-guidelines/example-values
         let hash = app.handle(Request::new(Method::Put, "/sha256").with_body("abc")).body_text();
         assert_eq!(hash, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n");
+    }
+
+    #[test]
+    fn hashes_the_files_of_a_form() {
+        let app = app(&Listeners::new(0));
+        let form = Form::new().with_text("title", "abc").with_file("file", "abc.txt", "text/plain", "abc").with_file("file", "", "", Vec::new());
+        let text = String::from(TestClient::new(&app).post_multipart("/form-sha256", &form).text());
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let nothing = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert_eq!(text, format!("{}  abc.txt\n{}  \n", abc, nothing));
     }
 
     fn next(response: &TestResponse) -> String {

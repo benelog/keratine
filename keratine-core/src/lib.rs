@@ -55,7 +55,7 @@ pub use event::{event_stream, Event, EventSender};
 pub use guard::guarded;
 pub use headers::Headers;
 pub use kera_json::{json_fields, FromJson, Json, JsonError, ToJson};
-pub use kera_multipart::{Form, Part};
+pub use kera_multipart::{FileHead, Form, FormPiece, FormReader, Part};
 pub use method::Method;
 pub use observe::{Outcome, Refused, RequestObserver};
 pub use request::Request;

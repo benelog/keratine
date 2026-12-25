@@ -1,0 +1,82 @@
+-- A body is a form of one list of parts at most, so what a reader tells of the pieces is what `sections` gives of the whole.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], drop, eqb, false, inl, inr, length, take, true, ℕ, ◌&&◌, ◌+◌, ◌++◌, ◌||◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.kera_multipart.crate.proofs.Pieces use starts-self
+from Rattle.kera_multipart.specs.Pieces use Body, part_of
+from Rattle.kera_multipart.specs.Split use FirstAt, LineEnd, Opens, Parts, blank, section, starts
+from Rattle.kera_multipart.types use split-Section
+from native.List use drop_left, take_left
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub append-same : (a b c d : List ℕ) → a ++ b ≡ c ++ d → length a ≡ length c → (a ≡ c) × (b ≡ d)
+append-same a b c d same count =
+    ( sym (take_left a b) ∙ ap (take (length a)) same ∙ ap (λ n. take n (c ++ d)) count ∙ take_left c d
+    , sym (drop_left a b) ∙ ap (drop (length a)) same ∙ ap (λ n. drop n (c ++ d)) count ∙ drop_left c d
+    )
+
+pub first-same : (needle bytes : List ℕ) (i j : ℕ) → FirstAt needle bytes i → FirstAt needle bytes j → i ≡ j
+first-same needle bytes i j one other =
+    let cases : (i < j) ⊎ ((j < i) ⊎ (i ≡ j)) = omega in
+    elim cases
+    [ inl less ↦ absurd (grind_qf (one.0, other.1 i less))
+    | inr (inl more) ↦ absurd (grind_qf (other.0, one.1 j more))
+    | inr (inr same) ↦ same
+    ]
+
+pub line-same : (padding padding2 one other : List ℕ) → blank padding ≡ true → blank padding2 ≡ true
+    → padding ++ ([ 13, 10 ] ++ one) ≡ padding2 ++ ([ 13, 10 ] ++ other) → one ≡ other
+line-same [] [] one other _ _ same = ap (drop 2) same
+line-same [] (y ∷ ys) one other _ is_blank same = absurd (grind (is_blank, same))
+line-same (x ∷ xs) [] one other is_blank _ same = absurd (grind (is_blank, same))
+line-same (x ∷ xs) (y ∷ ys) one other is_blank is_blank2 same =
+    line-same xs ys one other (grind (is_blank)) (grind (is_blank2)) (ap (drop 1) same)
+
+-- A boundary with `--` after it isn't one with a line's end.
+pub no-line : (rest inner after : List ℕ) → LineEnd rest inner → rest ≡ [ 45, 45 ] ++ after → ⊥
+no-line rest inner after ([], _, line) dashes = grind (line, dashes)
+no-line rest inner after (x ∷ xs, is_blank, line) dashes = grind (line, dashes, is_blank)
+
+pub part-same : (one other : split-Section) → one.head.now ≡ other.head.now → one.content.now ≡ other.content.now → one ≡ other
+part-same one other head content = ap (λ text. part_of text one.content.now) head ∙ ap (part_of other.head.now) content
+
+pub parts-same : (delimiter rest : List ℕ) (one other : List split-Section) → Parts delimiter rest one → Parts delimiter rest other
+    → one ≡ other
+parts-same _ _ [] [] _ _ = refl
+parts-same _ rest [] (_ ∷ _) (after, dashes, _) (inner, _, line, _, _, _, _) = absurd (no-line rest inner after line dashes)
+parts-same _ rest (_ ∷ _) [] (inner, _, line, _, _, _, _) (after, dashes, _) = absurd (no-line rest inner after line dashes)
+parts-same delimiter rest (one ∷ ones) (other ∷ others)
+  (inner, after, line, inner_is, first, first_end, more) (inner2, after2, line2, inner_is2, first2, first_end2, more2) =
+    let inners : inner ≡ inner2 =
+        line-same line.0 line2.0 inner inner2 line.1 line2.1 (sym line.2 ∙ line2.2) in
+    let count : length (section one) ≡ length (section other) =
+        first-same delimiter inner _ _ first (subst (λ text. FirstAt delimiter text (length (section other))) (sym inners) first2) in
+    let sections = append-same (section one) (delimiter ++ after) (section other) (delimiter ++ after2)
+        (sym inner_is ∙ inners ∙ inner_is2) count in
+    let heads : length one.head.now ≡ length other.head.now =
+        first-same [ 13, 10, 13, 10 ] (section one) _ _ first_end
+          (subst (λ text. FirstAt [ 13, 10, 13, 10 ] text (length other.head.now)) (sym sections.0) first_end2) in
+    let split = append-same one.head.now ([ 13, 10, 13, 10 ] ++ one.content.now) other.head.now ([ 13, 10, 13, 10 ] ++ other.content.now)
+        sections.0 heads in
+    let afters = (append-same delimiter after delimiter after2 sections.1 refl).1 in
+    let tail = parts-same delimiter after ones others more (subst (λ text. Parts delimiter text others) (sym afters) more2) in
+    ap (λ part. part ∷ ones) (part-same one other split.0 (ap (drop 4) split.1)) ∙ ap (λ parts. other ∷ parts) tail
+
+pub opens-same : (delimiter body rest rest2 : List ℕ) → Opens delimiter body rest → Opens delimiter body rest2 → rest ≡ rest2
+opens-same delimiter body rest rest2 (inl front) (inl front2) =
+    (append-same (drop 2 delimiter) rest (drop 2 delimiter) rest2 (sym front ∙ front2) refl).1
+opens-same delimiter body rest rest2 (inl front) (inr later) =
+    absurd (grind_qf (ap (starts (drop 2 delimiter)) front ∙ starts-self (drop 2 delimiter) rest, later.3))
+opens-same delimiter body rest rest2 (inr later) (inl front) =
+    absurd (grind_qf (ap (starts (drop 2 delimiter)) front ∙ starts-self (drop 2 delimiter) rest2, later.3))
+opens-same delimiter body rest rest2 (inr (preamble, body_is, first, _)) (inr (preamble2, body_is2, first2, _)) =
+    let whole = append-same preamble (delimiter ++ rest) preamble2 (delimiter ++ rest2) (sym body_is ∙ body_is2)
+        (first-same delimiter body _ _ first first2) in
+    (append-same delimiter rest delimiter rest2 whole.1 refl).1
+
+pub body-same : (delimiter body : List ℕ) (one other : List split-Section) → Body delimiter body one → Body delimiter body other
+    → one ≡ other
+body-same delimiter body one other (rest, opens, parts) (rest2, opens2, parts2) =
+    parts-same delimiter rest one other parts
+      (subst (λ text. Parts delimiter text other) (sym (opens-same delimiter body rest rest2 opens opens2)) parts2)

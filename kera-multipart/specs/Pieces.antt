@@ -1,0 +1,166 @@
+-- A multipart body that comes a piece at a time: what the contracts of `src/pieces.rt` carry from one call to the next.
+-- What they come to is said with `specs/Split.antt`'s `Form` alone, in `finish`'s contract.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], drop, eqb, false, length, take, true, ℕ,
+    ◌+◌, ◌++◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌
+from Rattle.kera_multipart.types use
+    AtBoundary, AtFront, AtHead, InClose, InContent, InEpilogue, InLine, InPreamble, pieces-Found, pieces-Pieces, pieces-Place,
+    split-Refused, split-Section
+from Rattle.kera_multipart.specs.Split use Closed, FirstAt, HeadsWithin, LineEnd, Opens, Parts, section, starts
+
+-- ---- What `next` tells
+
+abbrev pub part_of : List ℕ → List ℕ → split-Section
+part_of head content = record { head = record { now = head }; content = record { now = content } }
+
+-- What has been told so far: the parts that have ended, and the one that hasn't, if one has begun.
+abbrev pub Told : Type 0
+Told = List split-Section × Option split-Section
+
+-- A head begins a part, each run of its content is added to it, and its end puts it after the others.
+abbrev pub tell : pieces-Found → Told → Told
+tell (pieces-Found.Head head) told = (told.0, Some (part_of head.now []))
+tell (pieces-Found.Content run) told =
+    (told.0, elim told.1 [ None ↦ None | Some part ↦ Some (part_of part.head.now (part.content.now ++ run.now)) ])
+tell pieces-Found.End told = (elim told.1 [ None ↦ told.0 | Some part ↦ told.0 ++ [ part ] ], None)
+
+abbrev pub after : Result (Option pieces-Found) split-Refused → Told → Told
+after (Ok (Some found)) told = tell found told
+after (Ok None) told = told
+after (Err _) told = told
+
+-- ---- What is settled before the rest has come
+
+-- `needle` isn't in `bytes` at `at`, whatever more follows.
+abbrev pub NeverAt : List ℕ → List ℕ → ℕ → Type 0
+NeverAt needle bytes at = (more : List ℕ) → starts needle (drop at (bytes ++ more)) ≡ false
+
+-- `needle` doesn't begin in `front`, which `held` and whatever more follow.
+abbrev pub Never : List ℕ → List ℕ → List ℕ → Type 0
+Never needle front held = (j : ℕ) → j < length front → NeverAt needle (front ++ held) j
+
+-- ---- What the bytes so far make of the rest
+
+-- `Form`, with the delimiter in place of the boundary.
+abbrev pub Body : List ℕ → List ℕ → List split-Section → Type 0
+Body delimiter body parts = (rest : List ℕ) × Opens delimiter body rest × Parts delimiter rest parts
+
+-- What `Parts` says of a part and those after it, from the front of its head.
+abbrev pub Inner : List ℕ → List ℕ → split-Section → List split-Section → Type 0
+Inner delimiter inner part more =
+    (after : List ℕ) × (inner ≡ section part ++ (delimiter ++ after))
+      × FirstAt delimiter inner (length (section part)) × FirstAt [ 13, 10, 13, 10 ] (section part) (length part.head.now)
+      × Parts delimiter after more
+
+-- After `taken`, which `parts` are in, a boundary has just ended: whatever parts the rest is, they follow these.
+abbrev pub BoundaryAfter : List ℕ → List ℕ → List split-Section → Type 0
+BoundaryAfter delimiter taken parts =
+    (rest : List ℕ) (more : List split-Section) → Parts delimiter rest more → Body delimiter (taken ++ rest) (parts ++ more)
+
+-- The same on the line of a boundary that isn't the last,
+abbrev pub LineAfter : List ℕ → List ℕ → List split-Section → Type 0
+LineAfter delimiter taken parts =
+    (rest inner : List ℕ) (part : split-Section) (more : List split-Section) → LineEnd rest inner
+      → Inner delimiter inner part more → Body delimiter (taken ++ rest) (parts ++ (part ∷ more))
+
+-- at the front of a part's head,
+abbrev pub HeadAfter : List ℕ → List ℕ → List split-Section → Type 0
+HeadAfter delimiter taken parts =
+    (inner : List ℕ) (part : split-Section) (more : List split-Section) → Inner delimiter inner part more
+      → Body delimiter (taken ++ inner) (parts ++ (part ∷ more))
+
+-- and after the last boundary's `--`.
+abbrev pub CloseAfter : List ℕ → List ℕ → List split-Section → Type 0
+CloseAfter delimiter taken parts = (rest : List ℕ) → Closed rest → Body delimiter (taken ++ rest) parts
+
+-- ---- Where a reader is
+
+-- `came` is what it was given, `held` the end of that which it isn't done with, `parts` and `unfinished` what it has told of, and
+-- `searched` how much of `held` can't begin a head's end or a delimiter.
+abbrev pub StandsAtFront : List ℕ → List split-Section → Option split-Section → List ℕ → Type 0
+StandsAtFront came parts unfinished held = (came ≡ held) × (parts ≡ []) × (unfinished ≡ None)
+
+abbrev pub StandsInPreamble : List ℕ → List ℕ → List split-Section → Option split-Section → List ℕ → Type 0
+StandsInPreamble delimiter came parts unfinished held =
+    (passed : List ℕ) × (came ≡ passed ++ held) × Never delimiter passed held × NeverAt (drop 2 delimiter) came 0
+      × (parts ≡ []) × (unfinished ≡ None)
+
+abbrev pub StandsAtBoundary : List ℕ → List ℕ → List split-Section → Option split-Section → List ℕ → Type 0
+StandsAtBoundary delimiter came parts unfinished held =
+    (taken : List ℕ) × (came ≡ taken ++ held) × BoundaryAfter delimiter taken parts × (unfinished ≡ None)
+
+abbrev pub StandsInLine : List ℕ → List ℕ → List split-Section → Option split-Section → List ℕ → Type 0
+StandsInLine delimiter came parts unfinished held =
+    (taken : List ℕ) × (came ≡ taken ++ held) × LineAfter delimiter taken parts × (unfinished ≡ None)
+
+abbrev pub StandsAtHead : List ℕ → ℕ → List ℕ → List split-Section → Option split-Section → List ℕ → ℕ → Type 0
+StandsAtHead delimiter max_parts came parts unfinished held searched =
+    (taken : List ℕ) × (came ≡ taken ++ held) × HeadAfter delimiter taken parts × (unfinished ≡ None)
+      × (length parts < max_parts) × ((j : ℕ) → j < searched → NeverAt [ 13, 10, 13, 10 ] held j)
+      × ((j : ℕ) → j < searched → NeverAt delimiter held j)
+
+abbrev pub StandsInContent : List ℕ → ℕ → ℕ → List ℕ → List split-Section → Option split-Section → List ℕ → Type 0
+StandsInContent delimiter max_parts max_head came parts unfinished held =
+    (taken : List ℕ) × (part : split-Section) × (came ≡ taken ++ (section part ++ held)) × HeadAfter delimiter taken parts
+      × (unfinished ≡ Some part) × (length parts < max_parts) × (length part.head.now ≤ max_head)
+      × FirstAt [ 13, 10, 13, 10 ] (section part) (length part.head.now) × Never delimiter (section part) held
+
+abbrev pub StandsInClose : List ℕ → List ℕ → List split-Section → Option split-Section → List ℕ → Type 0
+StandsInClose delimiter came parts unfinished held =
+    (taken : List ℕ) × (came ≡ taken ++ held) × CloseAfter delimiter taken parts × (unfinished ≡ None)
+
+abbrev pub StandsInEpilogue : List ℕ → List ℕ → List split-Section → Option split-Section → Type 0
+StandsInEpilogue delimiter came parts unfinished =
+    ((more : List ℕ) → Body delimiter (came ++ more) parts) × (unfinished ≡ None)
+
+abbrev pub Stands :
+    pieces-Place → List ℕ → ℕ → ℕ → List ℕ → List split-Section → Option split-Section → List ℕ → ℕ → Type 0
+Stands AtFront _ _ _ came parts unfinished held _ = StandsAtFront came parts unfinished held
+Stands InPreamble delimiter _ _ came parts unfinished held _ = StandsInPreamble delimiter came parts unfinished held
+Stands AtBoundary delimiter _ _ came parts unfinished held _ = StandsAtBoundary delimiter came parts unfinished held
+Stands InLine delimiter _ _ came parts unfinished held _ = StandsInLine delimiter came parts unfinished held
+Stands AtHead delimiter max_parts _ came parts unfinished held searched = StandsAtHead delimiter max_parts came parts unfinished held searched
+Stands InContent delimiter max_parts max_head came parts unfinished held _ = StandsInContent delimiter max_parts max_head came parts unfinished held
+Stands InClose delimiter _ _ came parts unfinished held _ = StandsInClose delimiter came parts unfinished held
+Stands InEpilogue delimiter _ _ came parts unfinished _ _ = StandsInEpilogue delimiter came parts unfinished
+
+-- What has come and isn't done with.
+abbrev pub held : pieces-Pieces → List ℕ
+held reader = drop reader.start reader.bytes
+
+-- A reader of a body that `boundary` separates has been given `came`, and has told `told` of it.
+abbrev pub Reached : List ℕ → ℕ → ℕ → List ℕ → Told → pieces-Pieces → Type 0
+Reached boundary max_parts max_head came told reader =
+    (reader.delimiter ≡ [ 13, 10, 45, 45 ] ++ boundary) × (reader.max_parts ≡ max_parts) × (reader.max_head ≡ max_head)
+      × (length told.0 ≡ reader.parts) × (length told.0 ≤ max_parts) × HeadsWithin max_head told.0
+      × Stands reader.place reader.delimiter max_parts max_head came told.0 told.1 (held reader) reader.searched
+
+-- ---- Steps
+
+abbrev pub passed : ℕ → pieces-Place → pieces-Pieces → pieces-Pieces
+passed count place reader = record reader { start = reader.start + count; searched = 0; place = place }
+
+-- A step that tells nothing.
+abbrev pub Keeps : pieces-Pieces → pieces-Pieces → Type 0
+Keeps old new =
+    (boundary : List ℕ) (max_parts max_head : ℕ) (came : List ℕ) (told : Told)
+      → Reached boundary max_parts max_head came told old → Reached boundary max_parts max_head came told new
+
+-- A step that tells `result`.
+abbrev pub Tells : Result (Option pieces-Found) split-Refused → pieces-Pieces → pieces-Pieces → Type 0
+Tells result old new =
+    (boundary : List ℕ) (max_parts max_head : ℕ) (came : List ℕ) (told : Told)
+      → Reached boundary max_parts max_head came told old → Reached boundary max_parts max_head came (after result told) new
+
+-- How many places can still come before one that tells of a part, or waits.
+abbrev pub rank : pieces-Place → ℕ
+rank AtFront = 6
+rank InPreamble = 5
+rank AtBoundary = 4
+rank InLine = 3
+rank AtHead = 0
+rank InContent = 0
+rank InClose = 2
+rank InEpilogue = 1

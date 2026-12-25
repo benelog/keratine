@@ -8,10 +8,10 @@ use crate::reason::Reason;
 ghost { use Rattle.kera_multipart.specs.Split as spec };
 ghost { from native.List use drop, take };
 
-const LINE_END: &[u8] = b"\r\n";
-const HEAD_END: &[u8] = b"\r\n\r\n";
-const DASHES: &[u8] = b"--";
-const DELIMITER_START: &[u8] = b"\r\n--";
+pub const LINE_END: &[u8] = b"\r\n";
+pub const HEAD_END: &[u8] = b"\r\n\r\n";
+pub const DASHES: &[u8] = b"--";
+pub const DELIMITER_START: &[u8] = b"\r\n--";
 
 /// A part as it lies in the body: its header fields, without the empty line that ends them, and its content.
 #[derive(Clone, Copy)]
@@ -47,9 +47,10 @@ pub fn sections<'a>(body: &'a [u8], boundary: &[u8], max_parts: usize, max_head:
 /// which RFC 2046 has a reader ignore.
 #[total]
 fn after_first<'a>(body: &'a [u8], delimiter: &[u8]) -> Option<&'a [u8]>
+    requires { 2 ≤ length delimiter.now }
     ensures { (rest : _) → result ≡ Some rest → spec.Opens delimiter.now body.now rest.now }
 {
-    if delimiter.len() >= 2 && begins(body, 0, &delimiter[2..]) {
+    if begins(body, 0, &delimiter[2..]) {
         return Some(&body[delimiter.len() - 2..]);
     }
     let at = find(body, delimiter)?;
@@ -118,7 +119,7 @@ fn is_closed(rest: &[u8]) -> bool
 
 /// How many spaces and tabs `bytes` starts with.
 #[total]
-fn count_blanks(bytes: &[u8]) -> usize
+pub fn count_blanks(bytes: &[u8]) -> usize
     ensures { (result ≤ length bytes.now) × (spec.blank (take result bytes.now) ≡ true) }
 {
     let mut i = 0;

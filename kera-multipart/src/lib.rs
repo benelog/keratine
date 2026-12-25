@@ -2,7 +2,8 @@
 //! and written.
 //!
 //! `parse` gives the parts as slices of the body, with no copy. It reads what a client sent, so it never panics, and
-//! gives an error that says what was wrong. The body is in memory whole.
+//! gives an error that says what was wrong. The body is in memory whole; `FormReader` takes one in pieces, as it comes, for
+//! files that don't fit there.
 //!
 //! ```ignore
 //! for part in kera_multipart::parse(content_type, body)? {
@@ -13,7 +14,8 @@
 //! }
 //! ```
 //!
-//! `split.rt` finds the parts and `head.rt` reads a part's head, with contracts that the build proves.
+//! `split.rt` finds the parts, `pieces.rt` finds them in pieces, and `head.rt` reads a part's head, with contracts that the
+//! build proves.
 
 #![targets("x86_64-linux")]
 
@@ -21,12 +23,15 @@ mod error;
 mod form;
 mod head;
 mod part;
+mod pieces;
+mod reader;
 mod reason;
 mod split;
 
 pub use error::MultipartError;
 pub use form::Form;
 pub use part::{is_form_data, parse, parse_within, Limits, Part};
+pub use reader::{FileHead, FormPiece, FormReader};
 pub use reason::Reason;
 
 #[cfg(test)]
