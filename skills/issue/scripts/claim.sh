@@ -66,6 +66,8 @@ if [ "$tree" != "$main" ]; then
             echo "warning: $main/user.bazelrc is missing, so this worktree can't find Rattle" >&2
         fi
         echo "common --disk_cache=$cache"
+        # Bazel sets no limit of its own, and this cache once grew to 412G in six days.
+        echo "common --experimental_disk_cache_gc_max_size=100G"
         [ -z "$cpus" ] || echo "build --local_resources=cpu=$cpus"
     } > "$tree/user.bazelrc"
 fi
