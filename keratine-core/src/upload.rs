@@ -12,6 +12,7 @@ use std::time::Instant;
 use kera_multipart::{FormPiece, FormReader};
 
 use crate::app::HandlerResult;
+use crate::later::AsyncHandler;
 use crate::request::not_a_form;
 use crate::stream::{Bell, BodyWaker};
 use crate::{App, HttpError, Request, Response, Status};
@@ -58,6 +59,8 @@ pub struct Upload {
 
 pub(crate) enum Destination {
     Sink(Box<dyn BodySink>),
+    /// No upload: an async handler's future is to make the response (#193).
+    Later(AsyncHandler),
     Answer(Response),
 }
 

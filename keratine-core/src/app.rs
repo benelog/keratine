@@ -8,6 +8,7 @@ use std::time::Instant;
 use kera_json::Json;
 use kera_log::{info, warn, Level, Logger};
 
+use crate::later::{Answering, Later};
 use crate::observe::{Outcome, Refused, RequestObserver};
 use crate::router::{Handler, Lookup};
 use crate::routes::Routes;
@@ -48,6 +49,8 @@ pub(crate) enum Begun {
     Answered(Response, Request),
     /// Its body goes to a sink, which makes the response.
     Taking(Box<Taking>),
+    /// Its handler's future makes the response; it hasn't been polled yet.
+    Later(Box<Later>),
 }
 
 /// The application: routes, filters and settings, built before it starts and fixed after.
@@ -169,6 +172,23 @@ impl App {
     {
         self.routes.upload(method, path, max_bytes, handler);
         self
+    }
+
+    /// Registers an async handler, whose worker is given back while its future waits (#193):
+    /// `app.get_async("/quote", |req: &Request| Box::pin(quote(req)))`, with `async fn quote(req: &Request) -> HandlerResult`.
+    pub fn route_async<F>(&mut self, method: Method, path: &str, handler: F) -> &mut App
+    where
+        F: for<'a> Fn(&'a Request) -> Answering<'a> + Send + Sync + 'static,
+    {
+        self.routes.route_async(method, path, handler);
+        self
+    }
+
+    pub fn get_async<F>(&mut self, path: &str, handler: F) -> &mut App
+    where
+        F: for<'a> Fn(&'a Request) -> Answering<'a> + Send + Sync + 'static,
+    {
+        self.route_async(Method::Get, path, handler)
     }
 
     pub fn get<F>(&mut self, path: &str, handler: F) -> &mut App
@@ -296,14 +316,26 @@ impl App {
     /// `handle`, with the request given back for `warn_left_out`, without its body, whose memory goes as the handler is
     /// done.
     pub(crate) fn run(&self, request: Request) -> (Response, Request) {
+        match self.begin_whole(request) {
+            Begun::Answered(response, request) => (response, request),
+            Begun::Taking(taking) => taking.run(self, &[]),
+            Begun::Later(later) => later.run(self),
+        }
+    }
+
+    /// Runs a request that has come whole, up to its answer or, for an async handler, its future.
+    pub(crate) fn begin_whole(&self, request: Request) -> Begun {
         let mut request = request;
         let body = match self.pieces_limit(request.method(), request.raw_path()) {
             Some(_) => request.take_body(),
             None => Vec::new(),
         };
         match self.begin(request) {
-            Begun::Answered(response, request) => (response, request),
-            Begun::Taking(taking) => taking.run(self, &body),
+            Begun::Taking(taking) => {
+                let (response, request) = taking.run(self, &body);
+                Begun::Answered(response, request)
+            }
+            begun => begun,
         }
     }
 
@@ -340,6 +372,11 @@ impl App {
                 let route = route.map(String::from);
                 let kept = self.set_aside();
                 Begun::Taking(Box::new(Taking::new(sink, request, route, started, kept, self.sinks.clone())))
+            }
+            Destination::Later(handler) => {
+                let route = route.map(String::from);
+                let kept = self.set_aside();
+                Begun::Later(Box::new(Later::new(handler, request, route, started, kept)))
             }
         }
     }
@@ -447,6 +484,7 @@ impl App {
                 request.set_path_params(params);
                 let to = match handler {
                     Handler::Whole(handler) => handler(request).map(Destination::Answer),
+                    Handler::Later(handler) => Ok(Destination::Later(handler.clone())),
                     Handler::Pieces(_, handler) => handler(request).map(|upload: Upload| upload.to),
                 };
                 match to {

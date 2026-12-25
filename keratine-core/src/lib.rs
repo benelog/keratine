@@ -27,6 +27,7 @@ mod h2;
 /// A request's head, parsed with proved contracts; `keratine-client` reuses its field parsing for responses.
 pub mod head;
 mod headers;
+mod later;
 mod method;
 mod observe;
 mod percent;
@@ -42,6 +43,7 @@ mod shutdown;
 mod state;
 mod status;
 mod stream;
+mod timer;
 mod unsent;
 mod upload;
 mod url;
@@ -54,6 +56,7 @@ pub use error::HttpError;
 pub use event::{event_stream, Event, EventSender};
 pub use guard::guarded;
 pub use headers::Headers;
+pub use later::{with_async, Answering};
 pub use kera_json::{json_fields, FromJson, Json, JsonError, ToJson};
 pub use kera_multipart::{FileHead, Form, FormPiece, FormReader, Part};
 pub use method::Method;
@@ -67,6 +70,7 @@ pub use shutdown::Shutdown;
 pub use state::with;
 pub use status::Status;
 pub use stream::{body_channel, BodyReceiver, BodySender, BodySource, BodyWaker, Piece, SendError};
+pub use timer::{Elapsed, Sleep, Timer};
 pub use percent::{percent_decode, percent_encode};
 pub use upload::{BodySink, Taken, Upload};
 pub use url::parse_query;
@@ -75,6 +79,8 @@ pub use url::parse_query;
 mod tests;
 #[cfg(test)]
 mod event_tests;
+#[cfg(test)]
+mod later_tests;
 #[cfg(test)]
 mod h2_tests;
 #[cfg(test)]

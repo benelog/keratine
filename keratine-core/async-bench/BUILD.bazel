@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The server that #193 measured, with an async handler beside a plain one.
+rattle_binary(
+    name = "async_bench",
+    srcs = ["main.rs"],
+    root = "main.rs",
+    o3 = select({
+        "//:release_build": True,
+        "//conditions:default": False,
+    }),
+    deps = [
+        "//keratine-core:keratine",
+        "@rattle//library/std",
+    ],
+)

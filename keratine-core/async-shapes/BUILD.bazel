@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Shapes of an API for async handlers, tried outside the server (#193).
+rattle_binary(
+    name = "async_shapes",
+    srcs = ["src/main.rs"],
+    root = "src/main.rs",
+    deps = ["@rattle//library/std"],
+)
+
+# One name for both kinds of handler.
+rattle_binary(
+    name = "async_one_name",
+    srcs = ["src/one_name.rs"],
+    root = "src/one_name.rs",
+    deps = ["@rattle//library/std"],
+)

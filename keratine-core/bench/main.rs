@@ -50,8 +50,15 @@ fn main() {
     let streams: usize = args.get(5).and_then(|value| value.parse().ok()).unwrap_or(10);
     let body: Option<String> = args.get(6).cloned();
     let length = Duration::from_secs(seconds);
-    report("HTTP/1.1", &run(connections, length, &address, &path, &body, &headers, 0), length);
-    report(&format!("HTTP/2 x{}", streams), &run(connections, length, &address, &path, &body, &headers, streams), length);
+    // Over the time until the last answer, since a request in hand at the end may take seconds more (#193).
+    let began = Instant::now();
+    let tally = run(connections, length, &address, &path, &body, &headers, 0);
+    report("HTTP/1.1", &tally, began.elapsed());
+    if streams > 0 {
+        let began = Instant::now();
+        let tally = run(connections, length, &address, &path, &body, &headers, streams);
+        report(&format!("HTTP/2 x{}", streams), &tally, began.elapsed());
+    }
 }
 
 fn run(

@@ -46,6 +46,7 @@ use kera_h2::{BodyPart, ErrorCode, Event, Field, HeadCheck, RequestHead, ServerC
 use crate::app::Begun;
 use crate::date::http_date_now;
 use crate::head;
+use crate::later::Later;
 use crate::pieces::Pieces;
 use crate::poll::Interest;
 use crate::secure::{Arrived, Link};
@@ -102,6 +103,8 @@ pub(crate) enum Task {
     Answer(Event),
     /// The body of this stream has room for more.
     Pull(u32),
+    /// The future of this stream's async handler was woken, or has no one to answer (#193).
+    Poll(u32),
     /// The sink of this stream's request has a piece to take, or has to hear that there is no more.
     Feed(u32),
 }
@@ -120,6 +123,16 @@ struct Uploading {
     is_asked: bool,
     /// Its sink has taken the last piece.
     is_whole: bool,
+}
+
+/// A request whose async handler's future isn't ready.
+struct Deferred {
+    id: u32,
+    /// `None` while a worker polls it.
+    later: Option<Box<Later>>,
+    /// A `Task::Poll` for it waits or is in hand.
+    is_polled: bool,
+    is_woken: bool,
 }
 
 /// A body that is made as it is sent.
@@ -148,6 +161,8 @@ struct State {
     in_writer: usize,
     /// The bodies that are made as they are sent and haven't ended.
     bodies: Vec<Streamed>,
+    /// The requests whose async handlers' futures aren't ready.
+    deferred: Vec<Deferred>,
     /// The requests whose bodies go to sinks.
     uploads: Vec<Uploading>,
     /// Who writes outside the lock, shared with that worker, which looks at it without the lock; while one does, no
@@ -296,6 +311,7 @@ impl H2Conn {
             in_writer: 0,
             bodies: Vec::new(),
             uploads: Vec::new(),
+            deferred: Vec::new(),
             writer: writer.clone(),
             stalled_since: None,
             token: None,
@@ -422,6 +438,12 @@ fn stopped(state: &mut State) -> Vec<Leftover> {
                 gone.push(Leftover::Sink(taking));
             }
         }
+        for deferred in std::mem::take(&mut state.deferred) {
+            if let Some(later) = deferred.later {
+                state.proto.refuse(deferred.id, now);
+                gone.push(Leftover::Later(later));
+            }
+        }
     }
     gone
 }
@@ -441,6 +463,13 @@ fn due(state: &mut State) -> Vec<Task> {
         if is_due {
             upload.is_fed = true;
             tasks.push(Task::Feed(upload.id));
+        }
+    }
+    let State { deferred, proto, .. } = &mut *state;
+    for deferred in deferred.iter_mut().filter(|deferred| !deferred.is_polled && deferred.later.is_some()) {
+        if deferred.is_woken || !proto.is_in_hand(deferred.id) {
+            deferred.is_polled = true;
+            tasks.push(Task::Poll(deferred.id));
         }
     }
     let is_wanting = |body: &Streamed| !body.is_pulled && !body.is_quiet && body.flow.is_some();
@@ -494,6 +523,9 @@ pub(crate) fn woken(shared: &Shared, conn: &Arc<H2Conn>, id: u32) {
     if let Some(upload) = state.uploads.iter_mut().find(|upload| upload.id == id) {
         upload.is_asked = upload.is_held;
         upload.is_held = false;
+    }
+    if let Some(deferred) = state.deferred.iter_mut().find(|deferred| deferred.id == id) {
+        deferred.is_woken = true;
     }
     // That thread may hold a lock of the program's, which the `Drop` of another body's source may take.
     unlock_on_poller(shared, conn, state);
@@ -976,6 +1008,7 @@ pub(crate) fn serve(shared: &Shared, job: Job) {
         Task::Answer(event) => answer(shared, conn.clone(), event),
         Task::Pull(id) => pull(shared, &conn, id),
         Task::Feed(id) => feed(shared, &conn, id),
+        Task::Poll(id) => poll_again(shared, &conn, id),
     }
     // The answer may have joined those that wait for their clients.
     make_room(shared);
@@ -999,9 +1032,18 @@ fn answer(shared: &Shared, conn: Arc<H2Conn>, event: Event) {
     let (id, response) = match event {
         Event::Request { stream, head, body } => match request_of(head, body, &conn.peer, conn.is_secure) {
             Some(request) => {
-                let (response, request) = shared.app.run(request);
-                served = Some(request);
-                (stream, response)
+                match shared.app.begin_whole(request) {
+                    Begun::Answered(response, request) => {
+                        served = Some(request);
+                        (stream, response)
+                    }
+                    Begun::Later(mut later) => {
+                        later.listen(Bell::new(shared.weak(), Some((Arc::downgrade(&conn), stream))));
+                        return poll_first(shared, &conn, stream, later);
+                    }
+                    // `begin_whole` has run it.
+                    Begun::Taking(taking) => return let_go(shared, &conn, stream, Leftover::Sink(taking)),
+                }
             }
             // `HeadRules` lets no such head through.
             None => (stream, refusal(shared, &conn, Status::BAD_REQUEST, None, None, started)),
@@ -1012,6 +1054,8 @@ fn answer(shared: &Shared, conn: Arc<H2Conn>, event: Event) {
                 (stream, response)
             }
             Some(Begun::Taking(taking)) => return begin_upload(shared, &conn, stream, taking),
+            // A route of `App::upload` has no async handler.
+            Some(Begun::Later(later)) => return let_go(shared, &conn, stream, Leftover::Later(later)),
             None => (stream, refusal(shared, &conn, Status::BAD_REQUEST, None, None, started)),
         },
         Event::Refused { stream, head, status } => {
@@ -1087,16 +1131,77 @@ fn begin_upload(shared: &Shared, conn: &Arc<H2Conn>, id: u32, mut taking: Box<Ta
     let mut state = conn.state.lock().unwrap();
     if state.is_closed || state.proto.accept_body(id, now).is_err() {
         drop(state);
-        return let_go(shared, conn, id, taking);
+        return let_go(shared, conn, id, Leftover::Sink(taking));
     }
     state.uploads.push(Uploading { id, taking: Some(taking), is_fed: false, is_held: false, is_asked: false, is_whole: false });
     send_out(shared, conn, state, now);
 }
 
+/// Polls the future of stream `id`'s async handler for the first time, on the worker that ran the filters, and lists it if it
+/// isn't ready.
+fn poll_first(shared: &Shared, conn: &Arc<H2Conn>, id: u32, mut later: Box<Later>) {
+    if let Some((response, request)) = later.poll(&shared.app) {
+        let head_only = request.method() == Method::Head;
+        return reply(shared, conn.clone(), id, response, Some(request), head_only);
+    }
+    let mut state = conn.state.lock().unwrap();
+    if state.is_closed {
+        drop(state);
+        return let_go(shared, conn, id, Leftover::Later(later));
+    }
+    // Woken since it was polled, when it wasn't listed: `unlock` queues it.
+    let is_woken = later.is_rung();
+    state.deferred.push(Deferred { id, later: Some(later), is_polled: false, is_woken });
+    drop(unlock(shared, conn, state));
+}
+
+/// Polls the future of stream `id`'s async handler again, and answers the request once it is ready; drops it if its client
+/// has reset the stream.
+fn poll_again(shared: &Shared, conn: &Arc<H2Conn>, id: u32) {
+    let mut later = {
+        let mut state = conn.state.lock().unwrap();
+        // One that isn't there went with its connection.
+        let Some(at) = state.deferred.iter().position(|deferred| deferred.id == id) else { return };
+        if !state.proto.is_in_hand(id) {
+            let gone = state.deferred.remove(at).later;
+            drop(state);
+            if let Some(later) = gone {
+                let_go(shared, conn, id, Leftover::Later(later));
+            }
+            return;
+        }
+        let Some(deferred) = state.deferred.get_mut(at) else { return };
+        deferred.is_woken = false;
+        let Some(later) = deferred.later.take() else { return };
+        later
+    };
+    let answered = later.poll(&shared.app);
+    let mut state = conn.state.lock().unwrap();
+    let at = state.deferred.iter().position(|deferred| deferred.id == id);
+    if let Some((response, request)) = answered {
+        if let Some(at) = at {
+            state.deferred.remove(at);
+        }
+        drop(state);
+        drop(later);
+        let head_only = request.method() == Method::Head;
+        return reply(shared, conn.clone(), id, response, Some(request), head_only);
+    }
+    let Some(deferred) = at.and_then(|at| state.deferred.get_mut(at)) else {
+        drop(state);
+        return let_go(shared, conn, id, Leftover::Later(later));
+    };
+    // Woken since it was polled, whether or not `woken` found it here.
+    deferred.is_woken = later.is_rung();
+    deferred.is_polled = false;
+    deferred.later = Some(later);
+    drop(unlock(shared, conn, state));
+}
+
 /// The client of stream `id` left before its request's body had ended: drops the sink, without the lock, and then gives the
 /// stream's place and its room back.
-fn let_go(shared: &Shared, conn: &Arc<H2Conn>, id: u32, taking: Box<Taking>) {
-    drop(taking);
+fn let_go(shared: &Shared, conn: &Arc<H2Conn>, id: u32, leftover: Leftover) {
+    drop(leftover);
     let now = Instant::now();
     let mut state = conn.state.lock().unwrap();
     state.proto.refuse(id, now);
@@ -1152,7 +1257,7 @@ fn feed(shared: &Shared, conn: &Arc<H2Conn>, id: u32) {
             Ok(BodyPart::TimedOut) => taking.refuse(&shared.app, Status::REQUEST_TIMEOUT),
             Err(_) => {
                 forget(conn, id);
-                return let_go(shared, conn, id, taking);
+                return let_go(shared, conn, id, Leftover::Sink(taking));
             }
         };
         forget(conn, id);
@@ -1167,7 +1272,7 @@ fn put_back(shared: &Shared, conn: &Arc<H2Conn>, id: u32, taking: Box<Taking>, i
     let mut state = conn.state.lock().unwrap();
     let Some(upload) = state.uploads.iter_mut().find(|upload| upload.id == id) else {
         drop(state);
-        let_go(shared, conn, id, taking);
+        let_go(shared, conn, id, Leftover::Sink(taking));
         return false;
     };
     upload.is_whole = is_whole;
@@ -1500,7 +1605,7 @@ pub(crate) fn finish(conns: &[Arc<H2Conn>]) {
             .drain(..)
             .filter_map(|task| match task {
                 Task::Answer(event) => Some(event),
-                Task::Pull(_) | Task::Feed(_) => None,
+                Task::Pull(_) | Task::Feed(_) | Task::Poll(_) => None,
             })
             .collect();
         if waiting.is_empty() {

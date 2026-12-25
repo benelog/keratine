@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use crate::app::{BeforeResult, HandlerResult};
+use crate::later::Answering;
 use crate::router::{Handler, Lookup, PathPattern, PathSegments, Router};
 use crate::upload::Upload;
 use crate::{HttpError, Method, Request, Response};
@@ -64,6 +67,16 @@ impl Routes {
     {
         let full = self.full_path(path);
         self.router.add(method, &full, Handler::Whole(Box::new(handler)));
+        self
+    }
+
+    /// `App::route_async`, under the group's prefix.
+    pub fn route_async<F>(&mut self, method: Method, path: &str, handler: F) -> &mut Routes
+    where
+        F: for<'a> Fn(&'a Request) -> Answering<'a> + Send + Sync + 'static,
+    {
+        let full = self.full_path(path);
+        self.router.add(method, &full, Handler::Later(Arc::new(handler)));
         self
     }
 
