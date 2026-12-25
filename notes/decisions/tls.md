@@ -6,6 +6,7 @@ The primitives under `kera-tls` are in `crypto.md`.
 ## `kera-tls`
 
 `kera-tls` is a TLS 1.3 client over any `Read + Write`: `connect(stream, &config)` runs the handshake and gives a `TlsStream`, which reads and writes application data.
+Under it is `ClientConnection`, a state machine with no stream, since #206, as "The client as a state machine (#206)" below says.
 It is a server too since #38, as "The server's side (#38)" below says; what follows here is the client's.
 It offers TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256 and TLS_AES_256_GCM_SHA384, in that order, since RFC 8446 makes the first mandatory and `kera-aead` seals it at least as fast as ChaCha20 ("AES-GCM's speed" in `crypto.md`); the groups X25519 and secp256r1, with a share for X25519 only; and the signature schemes ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, rsa_pss_rsae_sha256 and rsa_pss_rsae_sha384, plus rsa_pkcs1_sha256 and rsa_pkcs1_sha384, which RFC 8446 lets a client list for certificates and which CertificateVerify may not use.
 A TLS 1.3 ECDSA scheme names the curve as well as the hash, so a CertificateVerify whose scheme's curve isn't the leaf key's is refused with illegal_parameter, even where the signature would verify as X.509's ECDSA does.
@@ -101,8 +102,8 @@ It now checks the range with `kera_ecc::p256_secret_is_valid`, which compares by
 `ServerConnection` is the server's side of one connection as a state machine that holds no stream: `received(bytes)` takes what arrived, in pieces of any size, and handles every record that they make whole; `output()` and `output_sent(count)`, or `take_output()`, give what to send; `read` and `write` move application data once `is_handshaking()` is false.
 `keratine-core`'s server parks a connection that waits for bytes and gives its thread away (#39), so nothing in the state machine reads or writes, and nothing in it waits.
 `accept(stream, &config)` wraps it over a stream that blocks, as `connect` does for the client, and gives a `ServerStream`, whose `read` keeps a connection usable after a `WouldBlock`, as `TlsStream`'s does since #45, and whose `is_mid_record` says whether part of a record waits.
-`record.rs` is split for it: `RecordLayer` frames, protects and reassembles with no stream under it, and `Records` puts it over a stream for the client and `accept`, so both sides share one record layer, one key schedule and one record protection.
-The client was not reshaped into a state machine of its own, which the issue left to the work: nothing needs it yet, and #45's `WouldBlock` lets a reader of the client take only what has come.
+`record.rs` is split for it: `RecordLayer` frames, protects and reassembles with no stream under it, and each side's connection holds one, so both sides share one record layer, one key schedule and one record protection.
+The client was not reshaped into a state machine of its own then, since nothing needed it; #206 did it, for clients that wait in a future.
 
 **Ours, not a port of rustls.**
 "rustls → kera-tls: not yet" in `crypto.md` stopped the port at `Arc<dyn Trait>` and named server-side TLS as the reason to try again, so on 20 December 2026 rustls 0.23.49 was compiled again with the compiler bootstrapped on 19 December, unproved, with the shims that #24 used and rustls-webpki 0.103.17, which 0.23 needs.
@@ -170,3 +171,80 @@ A `WouldBlock` in the middle of a record, between records, and in the middle of 
 **Against other clients**, on 20 December 2026, with OpenSSL 3.5.5 and curl 8.18.0 on the loopback, `live_server` served a page with a P-256 certificate made by `openssl` for `localhost` and `127.0.0.1`, signed by a CA made the same way; `kera-tls/README.md` has the commands.
 `openssl s_client -tls1_3 -alpn h2,http/1.1` reported `ALPN protocol: h2` from a server that prefers it and `http/1.1` from one that offers it alone, `Peer signature type: ecdsa_secp256r1_sha256` and `Verify return code: 0 (ok)`, with X25519 by default and with `-groups P-256`; `curl --tlsv1.3 --cacert` fetched the page over each of the three suites and printed `HTTP/1.1 200`; and `openssl s_client -tls1_2` got protocol_version.
 A curl offered `h2` by a server that prefers it speaks HTTP/2, which `live_server`'s page doesn't; `keratine-tls` serves it since #39.
+
+## The client as a state machine (#206)
+
+An async driver or HTTP client waits for its socket in a future, and `connect` waits in a read that blocks ("What would have to follow" in `async.md`).
+So the client is `ClientConnection` now, in the shape of `ServerConnection`: `received(bytes)` takes what came, in pieces of any size, `output()` with `output_sent(count)`, or `take_output()`, gives what to send, and `read` and `write` move application data once `is_handshaking()` is false.
+`TlsStream` runs it over a stream that blocks, with its API as it was, and `kera-tls` knows nothing of `kera-async`.
+
+**The handshake is one message at a time.**
+`Client` in `handshake.rs` keeps what it waits for in `Awaited`, a state for each message that the server may send next, and `message` takes one handshake message and moves on, or fails.
+It is boxed and held by the connection only while the handshake runs, so its scalars and the key schedule's secrets are dropped, and so wiped, once it is over, has failed, or is given up by `close`.
+
+**What a future needs of it.**
+Everything owed to the peer stays in the output until `output_sent` says that it went, and everything that came of a record stays in the record layer, so a future dropped at any wait loses nothing, and the next one goes on.
+A `write` is the exception to that for its caller: it seals all its data into the output, so a future dropped after it leaves the data owed, and writing it again would send it twice.
+`write` puts no bound on the output, so a caller sends what is owed before it writes more.
+A throwaway program, not kept, drove it over `kera_async::TcpStream` against `accept`, gave futures up after 0 to 5 polls in the handshake, in writes and in reads, 6 in all, went on with the next, and got every byte back, with a KeyUpdate that asked for an answer before each reply.
+
+**The end of the stream is told, not guessed.**
+`received_end()` says that the peer's bytes are over: it is `Ok` only after close_notify, and otherwise the error that `TlsStream` always gave, in the handshake and after it.
+`ServerConnection` has no such method, and its callers judge by `received_close()`; a client cares more, since a body that was cut short looks whole without it.
+
+**What the server's side was made to do holds here.**
+
+- An alert that comes unprotected once the read keys are there is refused (#103), by the record layer that both share.
+- A fatal alert goes out alone: after a failure nothing is sealed behind it, neither data, nor a KeyUpdate, nor close_notify (#141).
+- A peer can't make the output grow by KeyUpdates that ask for one back (#123): one answer stands for every request until a part of it has gone, as RFC 8446 (4.6.3) allows.
+  A hundred requests with nothing sent leave one record.
+- After `close()` a KeyUpdate gets no answer, and `write` is `Closed`, while what the server still sends can be read.
+
+**`TlsStream` reads no more than the next record needs**, a header and then its body, as before, so what follows stays in the stream for whoever takes it back.
+After a retry, the ChangeCipherSpec goes out in one write with the second ClientHello, and later with Finished, where they were writes of their own; the bytes are the same.
+A configuration that can't be offered, such as an empty ALPN name, makes `ClientConnection::new` return the error, with no connection to hold an alert, and `connect` sends the internal_error alert itself, as it did.
+It now sends that alert too when the kernel gives no random numbers.
+
+**Secrets.**
+`ClientSecrets::generate` fills a box in place, so moving the connection leaves no copy of the scalars; before, the struct was returned by value.
+The connection itself holds the traffic keys inline, as `TlsStream` always did, so each move of it leaves a copy of them in the frame that it left ("Constant time and wiping" in `crypto.md`); a caller that moves it often, as into a future and a pool, does well to box it.
+The wipes were seen in the machine code of the drops, and in a run: with gdb on the test harness on 25 December 2026, a client that had read ServerHello and EncryptedExtensions was dropped, and each call of `kera_wipe::wipe` under the drop was stopped at.
+It wiped both directions' IVs, the X25519 and the P-256 scalar, and the schedule's three secrets, each not zero before and zero after.
+The AEAD's expanded keys are wiped through `wipe_u64`, which that run didn't stop at; their calls are in the listing.
+Then every writable page of the process was searched for the first 16 bytes of each, or all 12 of an IV: neither scalar was found, nor two of the three secrets, and nothing was left on the heap.
+The IVs were found on the stack, and the server's handshake traffic secret twice in stack that was no longer in use; the test's own server, in the same process, holds the same values, so whose copies those are was not told apart.
+
+**The tests.**
+`tests.rs` is unchanged: RFC 8448's traces and the hand-made servers pass over `TlsStream` as they did.
+`tests_client.rs` cuts the bytes at every place, of a handshake and of one with a retry, in what comes and in what is sent, feeds them one at a time over each suite, and ends the stream at every place; a hand-made server sends every message out of its place in each state.
+40 bugs were planted one at a time, unproved, and each made a test fail.
+Among them, by what refused them:
+
+| Planted | Refused by |
+|---|---|
+| ServerHello's, Certificate's or CertificateVerify's state is not left | most handshakes |
+| EncryptedExtensions or CertificateVerify may be left out, or CertificateRequest come twice | `refuses_each_message_out_of_its_place` |
+| A second retry is taken, or a suite that differs from the retry's | `refuses_a_second_retry_and_a_hello_that_differs_from_the_retry` |
+| Finished isn't compared | `refuses_a_wrong_finished` |
+| A message spans a change of keys | `refuses_a_message_that_spans_a_change_of_keys` |
+| Data is taken in the handshake | `refuses_what_is_no_handshake_message_in_each_state` |
+| Every KeyUpdate gets its answer, or one that was sent stands for the next | `one_answer_stands_for_every_key_update_that_came_before_it_went` |
+| `close` leaves the handshake going | `a_handshake_closed_in_the_middle_is_over` |
+| The end of the stream is taken without close_notify | `a_stream_that_ends_at_any_place_before_close_notify_is_an_error` |
+| More is read than the record needs | `a_stream_is_read_no_further_than_the_record_that_is_needed` |
+
+Four survived at first and got tests of their own: a ChangeCipherSpec taken after the handshake, which no test had looked for before either, more read than the record needs, a bad configuration that sends no alert, and an answer to a KeyUpdate that was not forgotten once taken.
+With the end of the stream taken in the handshake the test run failed with no test named; that it looped until its time ran out is a guess.
+
+The proof says that all of this is memory safe, and nothing about the protocol: no contract was written.
+
+**Not measured yet.**
+Whether a handshake is as fast as before is open, since no timing was run (#206).
+What to compare, before and after on mains power, is `//kera-tls:live_check` with `--connections`, as `notes/load.md` ("A TLS client's handshake, by part") did, and data sent and read through a `TlsStream`.
+What could have changed it, by reading the code: the leaf certificate is parsed twice, once for the chain and once for CertificateVerify, the configuration is cloned for each connection, and records are copied into the connection's buffers on their way.
+
+Rejected:
+
+- An async twin of `TlsStream` in `kera-tls`: it would tie the crate to one reactor, and each caller has its own rules for limits and for a future that is dropped.
+- Keeping the blocking handshake beside the state machine: two copies of code that touches secrets, to read and to keep alike.
+- Making `ServerConnection` answer several KeyUpdates once as well: its bound is its caller's, as #123 left it, and it is outside #206.

@@ -3,7 +3,7 @@
 This file covers `kera-tls`, a TLS 1.3 client with the trust anchors that it checks a server against and a TLS 1.3 server, and `kera-webpki-algs`, the signature algorithms that the ported rustls-webpki checks certificates with.
 For HTTP over TLS, `keratine-client` already wraps all of this; take `kera-tls` alone for another protocol, such as a database's or SMTP's.
 
-Contents: [Labels](#labels) · [Connecting](#connecting) · [TlsConfig](#tlsconfig) · [TlsStream](#tlsstream) · [Trust anchors](#trust-anchors) · [Serving](#serving) · [Errors](#errors) · [What it speaks](#what-it-speaks) · [Checking a chain without a handshake](#checking-a-chain-without-a-handshake) · [Not rustls](#not-rustls)
+Contents: [Labels](#labels) · [Connecting](#connecting) · [TlsConfig](#tlsconfig) · [TlsStream](#tlsstream) · [ClientConnection](#clientconnection) · [Trust anchors](#trust-anchors) · [Serving](#serving) · [Errors](#errors) · [What it speaks](#what-it-speaks) · [Checking a chain without a handshake](#checking-a-chain-without-a-handshake) · [Not rustls](#not-rustls)
 
 ## Labels
 
@@ -115,6 +115,67 @@ A configuration belongs to one server name and has no setter for it.
 - **One thread at a time.**
   Reading and writing both take `&mut self`, and the stream can't be split into halves.
 
+## ClientConnection
+
+`ClientConnection` is the same client with no stream, for a caller that waits for its socket in its own way, such as a future over `kera_async::TcpStream`: it never reads, writes or waits.
+
+```rust
+// socket: kera_async::TcpStream, limit: Option<kera_async::Limit>, tls: ClientConnection::new(&config)?
+async fn send(&mut self) -> io::Result<()> {
+    while !self.tls.output().is_empty() {
+        let count = self.socket.write(self.tls.output(), self.limit).await?;
+        self.tls.output_sent(count);
+    }
+    Ok(())
+}
+
+async fn receive(&mut self) -> io::Result<()> {
+    let mut buffer = [0u8; 4096];
+    let count = self.socket.read(&mut buffer, self.limit).await?;
+    let taken = if count == 0 { self.tls.received_end() } else { self.tls.received(&buffer[..count]) };
+    if let Err(error) = taken {
+        let _ = self.send().await;                     // the alert that says why is in the output
+        return Err(io::Error::new(io::ErrorKind::InvalidData, error.to_string()));
+    }
+    Ok(())
+}
+
+async fn handshake(&mut self) -> io::Result<()> {
+    self.send().await?;                                // the ClientHello is there from the start
+    while self.tls.is_handshaking() {
+        self.receive().await?;
+        self.send().await?;
+    }
+    Ok(())
+}
+
+async fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+    while self.tls.buffered() == 0 && !self.tls.received_close() {
+        self.send().await?;                            // the answer to a KeyUpdate, say
+        self.receive().await?;
+    }
+    Ok(self.tls.read(buffer))                          // 0 only after close_notify
+}
+```
+
+| Method | What it does |
+|---|---|
+| `new(&TlsConfig)` | A connection whose ClientHello is in the output; an error for a configuration that can't be offered. |
+| `received(&[u8])` | Takes bytes in pieces of any size. On `Err`, send the output, then close. |
+| `received_end()` | Says that the stream ended: `Ok` after close_notify, otherwise the error that the data may be cut short. |
+| `output()`, `output_sent(count)`, `take_output()` | What to send, and how much of it went. |
+| `write(&[u8])` | Seals data into the output, all of it; `TlsError::Handshaking` before the handshake is over. |
+| `read(&mut [u8])`, `buffered()` | Data that has come; 0 if none. |
+| `close()`, `received_close()` | Puts close_notify into the output, once; says whether the server sent its own. |
+| `key_update(request_peer)` | Changes the client's key, and asks for the server's to change. |
+| `failure()`, `is_mid_record()`, `handshake_times()` | The error that ended it, if one did; whether part of a record waits; as on `TlsStream`. |
+| `cipher_suite()`, `alpn_protocol()`, `peer_certificates()` | As on `TlsStream`, but `None` or empty until the handshake is over. |
+
+- **A future dropped at a wait loses nothing:** what is owed stays in the output and part of a record stays in the connection, so the next call goes on.
+  Data given to `write` is owed from then on, so don't write it again.
+- **Send the output before writing more,** since `write` puts no bound on it.
+- **Keep it in a `Box` if it moves about:** it holds the traffic keys inline, and a move leaves a copy of them in memory that isn't wiped.
+
 ## Trust anchors
 
 `kera_tls::TrustAnchors` is the set of certificates that a chain has to lead to.
@@ -196,7 +257,7 @@ A deadline for a handshake that stalls, and a bound on how many handshakes run a
 | `Protocol { alert, reason }` | The server broke the protocol or offered nothing in common; `alert` was sent. | `InvalidData` |
 | `Certificate(webpki::Error)` | webpki refused the certificate: expired, unknown issuer, wrong name and so on. | `InvalidData` |
 | `Closed` | The connection was already closed. | `NotConnected` |
-| `Handshaking` | A server's connection was given data to write before its handshake was over; nothing was sent. | `InvalidData` |
+| `Handshaking` | A `ClientConnection` or a server's connection was given data to write before its handshake was over; nothing was sent. | `InvalidData` |
 
 `error.alert()` gives the alert that was sent, if one was, and `kera_tls::alert_name(code)` its name, such as `handshake_failure`.
 A server that speaks only TLS 1.2 fails with a `Protocol` error of `protocol_version`, or with the server's own alert; there is no fallback to offer.
@@ -278,11 +339,12 @@ Code written from memory of rustls doesn't compile here.
 
 | rustls | Here |
 |---|---|
-| `ClientConfig::builder()...`, `ClientConnection`, `StreamOwned` | `TlsConfig::new(host, anchors)`, `kera_tls::connect(stream, &config)`, `TlsStream<S>` |
+| `ClientConfig::builder()...`, `ClientConnection` over a stream, `StreamOwned` | `TlsConfig::new(host, anchors)`, `kera_tls::connect(stream, &config)`, `TlsStream<S>` |
 | `RootCertStore`, `webpki-roots`, `rustls-native-certs` | `kera_tls::TrustAnchors::system()` or `from_pem_file` |
 | `ServerName::try_from(host)` passed to the connection | the `&str` given to `TlsConfig::new` |
 | a config shared by every host | one `TlsConfig` for each server name |
-| `complete_io`, `read_tls`, `process_new_packets` | none: `connect` blocks through the handshake, and `read` and `write` block on the stream |
+| `ClientConnection` with `read_tls`, `process_new_packets`, `write_tls` | `kera_tls::ClientConnection` with `received(bytes)`, `output()` and `output_sent(count)` |
+| `complete_io` | none: `connect` blocks through the handshake, and `read` and `write` block on the stream |
 | `ServerConfig::builder().with_single_cert(chain, key)` | `kera_tls::ServerConfig::from_pem(chain_pem, key_pem)?`, with a P-256 key |
 | `ServerConnection` with `read_tls`, `process_new_packets`, `write_tls` | `kera_tls::ServerConnection` with `received(bytes)`, `output()` and `output_sent(count)` |
 | `ServerConnection` over a stream, `StreamOwned` | `kera_tls::accept(stream, &config)`, `ServerStream<S>` |

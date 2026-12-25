@@ -171,7 +171,8 @@ use std::sync::Arc;
 let anchors = Arc::new(kera_tls::TrustAnchors::system()?);
 let config = kera_tls::TlsConfig::new(host, anchors).alpn_protocols(&[b"http/1.1"]);
 let mut tls = kera_tls::connect(std::net::TcpStream::connect((host, 443))?, &config)?;
-// and a TLS 1.3 server, over a stream or fed bytes by kera_tls::ServerConnection.
+// The same client fed bytes, for an async socket: kera_tls::ClientConnection::new(&config)?.
+// And a TLS 1.3 server, over a stream or fed bytes by kera_tls::ServerConnection.
 let server = Arc::new(kera_tls::ServerConfig::from_pem(&chain_pem, &key_pem)?.alpn_protocols(&[b"http/1.1"])?);
 let mut served = kera_tls::accept(socket, &server)?;
 

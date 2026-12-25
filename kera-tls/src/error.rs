@@ -37,7 +37,8 @@ pub enum TlsError {
     Certificate(CertificateError),
     /// The connection was already closed, or failed before.
     Closed,
-    /// A server's connection was given data to send before its handshake was over; nothing was sent.
+    /// A `ClientConnection` or a `ServerConnection` was given data to send before its handshake was over; nothing was
+    /// sent.
     Handshaking,
 }
 

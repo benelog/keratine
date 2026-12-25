@@ -17,6 +17,9 @@
 //! the reasons that `notes/decisions/tls.md` gives (#48). What it doesn't: TLS 1.2 and older, resumption and 0-RTT,
 //! client certificates (a CertificateRequest gets an empty Certificate), and other groups.
 //!
+//! `ClientConnection` is the client with no stream: it is fed the bytes that arrive and gives the bytes to send, for a
+//! caller that waits for its socket in its own way, such as a future. `connect` runs it over a stream that blocks.
+//!
 //! The server (`ServerConfig`, `ServerConnection`, `accept`) presents a certificate chain with a P-256 key, which
 //! signs CertificateVerify with ecdsa_secp256r1_sha256, and chooses a suite, an X25519 or P-256 share (asking for one
 //! by HelloRetryRequest if the client sent none that it takes) and an ALPN protocol in its own order.
@@ -27,8 +30,9 @@
 //! the AEADs aim at constant time as `kera_ecc` and `kera_aead` describe, which is a goal that is tested, not proved;
 //! SHA-2, HMAC and HKDF use wrapping arithmetic with no branch written on their data; Finished is compared in
 //! constant time. What is not constant time: removing a record's padding takes time that depends on the padding's
-//! length, as RFC 8446 (5.4) allows, and the certificate checks, which use public data only. Secrets are not wiped
-//! from memory when they are dropped.
+//! length, as RFC 8446 (5.4) allows, and the certificate checks, which use public data only. Secrets are wiped from
+//! memory when they are dropped, also in the middle of a handshake, within the limits that
+//! `notes/decisions/crypto.md` gives.
 //!
 //! The crate depends on std, the other `kera_*` crates and the Rust-dialect ports of rustls-webpki and
 //! rustls-pki-types under `third_party/`. `TrustAnchors` reads a PEM bundle with pki-types' PEM reader and
@@ -36,6 +40,7 @@
 
 mod anchors;
 mod cipher;
+mod client;
 mod client_hello;
 mod codec;
 mod config;
@@ -51,6 +56,7 @@ mod times;
 
 pub use anchors::{AnchorsError, TrustAnchors, SYSTEM_BUNDLE};
 pub use cipher::CipherSuite;
+pub use client::ClientConnection;
 pub use config::TlsConfig;
 pub use error::{alert_name, TlsError};
 pub use server::ServerConnection;
@@ -61,5 +67,7 @@ pub use times::HandshakeTimes;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_client;
 #[cfg(test)]
 mod tests_server;

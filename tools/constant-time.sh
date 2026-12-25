@@ -57,7 +57,8 @@ list "$bin/kera-ecc/kera_ecc_test_harness" \
 # TLS: the key schedule and the record protection; drawing the scalars, and the handshake, which holds them and the
 # schedule; the key exchange, the new key share after a HelloRetryRequest, and Finished both ways, with the comparison
 # of the server's; KeyUpdate; the drops that wipe a connection's secrets and IVs; and the forms of HKDF and of
-# ChaCha20-Poly1305's key that this harness links. Generic functions show once for each stream type.
+# ChaCha20-Poly1305's key that this harness links. The client's are of its state machine (#206), which knows no stream, so
+# each shows once; a drop that is inlined into its caller shows there, as calls to `kera_wipe::wipe`.
 # The server (#38): its scalars, its key exchange and schedule, CertificateVerify, which signs with the configuration's
 # key, the client's Finished, KeyUpdate both ways, the configuration's reading and check of the key, the wipe of the
 # key's DER, and the connection's drop, where the drops of the scalars, the secrets and, through the `Arc`, the
@@ -69,13 +70,13 @@ list "$bin/kera-tls/kera_tls_test_harness" \
     '^kera_tls::schedule::' \
     '^kera_tls::cipher::impl-Protection::' \
     '^kera_tls::handshake::impl-ClientSecrets::generate$' \
-    '^kera_tls::stream::connect$' \
-    '^kera_tls::handshake::handshake$' \
-    '^kera_tls::handshake::impl-Client-a::(shared_secret|key_exchange)$' \
-    '^kera_tls::handshake::impl-Client-a::retry$' \
-    '^kera_tls::handshake::impl-Client-a::(read_server_finished|send_client_finished)$' \
-    '^kera_tls::stream::impl-TlsStream-S::post_handshake$' \
-    '^kera_tls::(record::RecordLayer|stream::TlsStream|server::ServerConnection)::impl-Drop::drop$' \
+    '^kera_tls::handshake::impl-Client::(begin|message|read_server_hello|keys)$' \
+    '^kera_tls::handshake::impl-Client::(shared_secret|key_exchange|retry)$' \
+    '^kera_tls::handshake::impl-Client::(read_server_finished|send_client_finished)$' \
+    '^kera_tls::client::impl-ClientConnection::(new|with_secrets|fail|close|handshake_message)$' \
+    '^kera_tls::client::impl-ClientConnection::(post_handshake|send_key_update|key_update)$' \
+    '^kera_tls::(handshake::(Client|ClientSecrets|Keys|Established)|schedule::Schedule|cipher::Protection)::impl-Drop::drop$' \
+    '^kera_tls::(record::RecordLayer|client::ClientConnection|stream::TlsStream|server::ServerConnection)::impl-Drop::drop$' \
     '^kera_tls::server::impl-ServerSecrets::generate$' \
     '^kera_tls::server::impl-ServerConnection::(new|with_secrets|key_exchange|answer|certificate_verify)$' \
     '^kera_tls::server::impl-ServerConnection::(client_finished|post_handshake|send_key_update)$' \

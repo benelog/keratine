@@ -1,7 +1,10 @@
-//! The client's side of the full handshake (RFC 8446, 2 and 4), with HelloRetryRequest.
+//! The client's side of the full handshake (RFC 8446, 2 and 4), with HelloRetryRequest, one message at a time.
+//!
+//! `Client` does no IO and waits for nothing: `ClientConnection` in `client.rs` gives it each whole message as it
+//! comes, and what it answers goes into the connection's output.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -11,7 +14,7 @@ use webpki::{EndEntityCert, ExtendedKeyUsage, PathBuilder};
 use crate::cipher::{CipherSuite, Protection};
 use crate::codec::{handshake_message, put_extension, put_u16, put_u24, put_vec16, put_vec8, Reader};
 use crate::error::*;
-use crate::record::{Records, ALERT, APPLICATION_DATA, CHANGE_CIPHER_SPEC, HANDSHAKE};
+use crate::record::{RecordLayer, CHANGE_CIPHER_SPEC_RECORD, HANDSHAKE};
 use crate::schedule::{derive_secret, finished_data, Hash, Schedule, Secret};
 use crate::config::Algorithms;
 use crate::{HandshakeTimes, TlsConfig};
@@ -67,6 +70,7 @@ pub(crate) const RETRY_RANDOM: [u8; 32] = [
 ];
 
 /// The client's random values. Tests give fixed ones; `generate` reads them from the kernel.
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct ClientSecrets {
     pub(crate) random: [u8; 32],
     /// legacy_session_id: 32 random bytes for middlebox compatibility mode, or empty for none.
@@ -95,15 +99,16 @@ impl Drop for ClientSecrets {
 
 impl ClientSecrets {
     /// The scalars are read straight into the struct, so that its `Drop` wipes them on every way out, a failed read
-    /// of the kernel's random numbers included.
-    pub(crate) fn generate() -> Result<ClientSecrets, TlsError> {
-        let mut secrets = ClientSecrets {
+    /// of the kernel's random numbers included, and the struct is on the heap before they are, so that no move of
+    /// what holds it leaves a copy of them behind.
+    pub(crate) fn generate() -> Result<Box<ClientSecrets>, TlsError> {
+        let mut secrets = Box::new(ClientSecrets {
             random: [0u8; 32],
             session_id: vec![0u8; 32],
             key_share_secret: [0u8; 32],
             p256_secret: [0u8; 32],
             hellos: Vec::new(),
-        };
+        });
         random_bytes(&mut secrets.random)?;
         random_bytes(&mut secrets.session_id)?;
         random_bytes(&mut secrets.key_share_secret)?;
@@ -119,7 +124,7 @@ impl ClientSecrets {
     }
 }
 
-/// What a finished handshake leaves for the record layer.
+/// What a finished handshake leaves for the connection.
 pub(crate) struct Established {
     pub(crate) suite: CipherSuite,
     pub(crate) client_secret: Secret,
@@ -141,90 +146,51 @@ struct ServerHello {
     cookie: Option<Vec<u8>>,
 }
 
-struct Client<'a> {
-    config: &'a TlsConfig,
-    secrets: &'a ClientSecrets,
+/// The message that the client waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Awaited {
+    /// ServerHello or HelloRetryRequest.
+    ServerHello,
+    /// ServerHello, after a HelloRetryRequest, which may come once.
+    RetriedServerHello,
+    EncryptedExtensions,
+    /// CertificateRequest, or Certificate from a server that asks for none.
+    CertificateOrRequest,
+    Certificate,
+    CertificateVerify,
+    Finished,
+}
+
+/// What the ServerHello settled: the suite, and the handshake's secrets.
+struct Keys {
+    suite: CipherSuite,
+    schedule: Schedule,
+}
+
+/// A handshake that isn't over. Dropping it, at its end or in the middle, wipes the scalars and the schedule's
+/// secrets.
+pub(crate) struct Client {
+    config: TlsConfig,
+    secrets: Box<ClientSecrets>,
+    awaited: Awaited,
     /// The group of the key share offered, and the client's public share.
     group: u16,
     public_key: Vec<u8>,
     hellos_sent: usize,
+    /// The suite of the HelloRetryRequest, once one has come, which the ServerHello has to repeat.
+    retried: Option<CipherSuite>,
     /// Every handshake message so far, which the transcript hash covers. A handshake is a few kilobytes, so it is
     /// kept whole and hashed when a hash is needed.
     transcript: Vec<u8>,
     hash: Hash,
     sent_change_cipher_spec: bool,
+    keys: Option<Keys>,
     alpn_protocol: Option<Vec<u8>>,
+    /// The context of a CertificateRequest, if the server sent one.
+    certificate_request: Option<Vec<u8>>,
+    /// The server's certificates, whose chain has been checked.
+    certificates: Vec<CertificateDer<'static>>,
     times: HandshakeTimes,
-}
-
-/// Runs the handshake over `records`, from ClientHello to the client's Finished.
-pub(crate) fn handshake<S: Read + Write>(records: &mut Records<S>, config: &TlsConfig, secrets: &ClientSecrets) -> Result<Established, TlsError> {
-    if config.cipher_suites.is_empty() {
-        return Err(TlsError::internal("no cipher suite is configured"));
-    }
-    let names: usize = config.alpn_protocols.iter().map(|protocol| protocol.len() + 1).sum();
-    if config.alpn_protocols.iter().any(|protocol| protocol.is_empty() || protocol.len() > 255) || names > 0xff00 {
-        return Err(TlsError::internal("an ALPN protocol name is empty or longer than 255 bytes, or there are too many"));
-    }
-    let started = Instant::now();
-    let public_key = kera_ecc::x25519_public_key(&secrets.key_share_secret).to_vec();
-    let mut client = Client {
-        config,
-        secrets,
-        group: X25519,
-        public_key,
-        hellos_sent: 0,
-        transcript: Vec::new(),
-        hash: Hash::Sha256,
-        sent_change_cipher_spec: false,
-        alpn_protocol: None,
-        times: HandshakeTimes::default(),
-    };
-    client.times.key_exchange = started.elapsed();
-    let first_hello = client.client_hello(None)?;
-    client.transcript.extend_from_slice(&first_hello);
-    records.write_records(HANDSHAKE, &first_hello)?;
-
-    let mut message = next_message(records)?;
-    let mut hello = parse_server_hello(&message)?;
-    client.check_server_hello(&hello)?;
-    if hello.is_retry {
-        let (second, reply) = client.retry(records, &message, &hello)?;
-        hello = second;
-        message = reply;
-    }
-    client.hash = hello.suite.hash();
-    client.transcript.extend_from_slice(&message);
-    let schedule = client.key_exchange(records, &hello)?;
-    let (certificate_request, next) = client.read_server_parameters(records)?;
-    let certificates = client.read_server_certificate(records, next)?;
-    client.read_server_finished(records, &schedule)?;
-    let mut established = client.send_client_finished(records, hello.suite, &schedule, certificate_request, certificates)?;
-    established.times.total = started.elapsed();
-    Ok(established)
-}
-/// Reads records until a whole handshake message has come, skipping middlebox ChangeCipherSpec records.
-pub(crate) fn next_message<S: Read + Write>(records: &mut Records<S>) -> Result<Vec<u8>, TlsError> {
-    loop {
-        if let Some(message) = records.take_handshake()? {
-            return Ok(message);
-        }
-        let record = match records.read_record()? {
-            Some(record) => record,
-            None => return Err(TlsError::Io("the server closed the connection during the handshake".to_string())),
-        };
-        match record.content_type {
-            HANDSHAKE => records.add_handshake(&record.content)?,
-            CHANGE_CIPHER_SPEC => {
-                if record.content.len() != 1 || record.content[0] != 1 {
-                    return Err(TlsError::protocol(UNEXPECTED_MESSAGE, "a malformed ChangeCipherSpec"));
-                }
-            }
-            ALERT => return Err(alert_error(&record.content)),
-            APPLICATION_DATA => return Err(TlsError::protocol(UNEXPECTED_MESSAGE, "application data during the handshake")),
-            _ => return Err(TlsError::protocol(UNEXPECTED_MESSAGE, "a record of an unknown type")),
-        }
-    }
 }
 
 /// The error for an alert record that the peer sent.
@@ -298,7 +264,83 @@ fn parse_server_hello(message: &[u8]) -> Result<ServerHello, TlsError> {
     Ok(hello)
 }
 
-impl<'a> Client<'a> {
+impl Client {
+    /// Begins a handshake, and puts its ClientHello into `output`. A configuration that can't be offered is an error,
+    /// with nothing in `output`.
+    pub(crate) fn begin(config: &TlsConfig, secrets: Box<ClientSecrets>, layer: &mut RecordLayer, output: &mut Vec<u8>) -> Result<Client, TlsError> {
+        if config.cipher_suites.is_empty() {
+            return Err(TlsError::internal("no cipher suite is configured"));
+        }
+        let names: usize = config.alpn_protocols.iter().map(|protocol| protocol.len() + 1).sum();
+        if config.alpn_protocols.iter().any(|protocol| protocol.is_empty() || protocol.len() > 255) || names > 0xff00 {
+            return Err(TlsError::internal("an ALPN protocol name is empty or longer than 255 bytes, or there are too many"));
+        }
+        let started = Instant::now();
+        let public_key = kera_ecc::x25519_public_key(&secrets.key_share_secret).to_vec();
+        let mut client = Client {
+            config: config.clone(),
+            secrets,
+            awaited: Awaited::ServerHello,
+            group: X25519,
+            public_key,
+            hellos_sent: 0,
+            retried: None,
+            transcript: Vec::new(),
+            hash: Hash::Sha256,
+            sent_change_cipher_spec: false,
+            keys: None,
+            alpn_protocol: None,
+            certificate_request: None,
+            certificates: Vec::new(),
+            times: HandshakeTimes::default(),
+        };
+        client.times.key_exchange = started.elapsed();
+        let hello = client.client_hello(None)?;
+        client.transcript.extend_from_slice(&hello);
+        layer.seal(HANDSHAKE, &hello, output)?;
+        Ok(client)
+    }
+
+    /// Takes the server's next handshake message, whole and with its header. What the client answers goes into
+    /// `output`, and the keys into `layer` as they change. The last message, the server's Finished, gives what the
+    /// handshake established; after an error the handshake is over, and the caller drops it.
+    pub(crate) fn message(&mut self, message: &[u8], layer: &mut RecordLayer, output: &mut Vec<u8>) -> Result<Option<Established>, TlsError> {
+        match self.awaited {
+            Awaited::ServerHello | Awaited::RetriedServerHello => self.read_server_hello(message, layer, output)?,
+            Awaited::EncryptedExtensions => self.read_server_parameters(message)?,
+            Awaited::CertificateOrRequest if message.first() == Some(&CERTIFICATE_REQUEST) => self.read_certificate_request(message)?,
+            Awaited::CertificateOrRequest | Awaited::Certificate => self.read_certificate(message)?,
+            Awaited::CertificateVerify => self.read_certificate_verify(message)?,
+            Awaited::Finished => {
+                self.read_server_finished(message, layer)?;
+                return Ok(Some(self.send_client_finished(layer, output)?));
+            }
+        }
+        Ok(None)
+    }
+
+    /// ServerHello, which settles the suite and the keys, or a HelloRetryRequest, which is answered.
+    fn read_server_hello(&mut self, message: &[u8], layer: &mut RecordLayer, output: &mut Vec<u8>) -> Result<(), TlsError> {
+        let hello = parse_server_hello(message)?;
+        if let Some(suite) = self.retried {
+            if hello.is_retry {
+                return Err(TlsError::protocol(UNEXPECTED_MESSAGE, "a second HelloRetryRequest"));
+            }
+            if hello.suite != suite {
+                return Err(TlsError::protocol(ILLEGAL_PARAMETER, "the ServerHello's suite differs from the HelloRetryRequest's"));
+            }
+        }
+        self.check_server_hello(&hello)?;
+        if hello.is_retry {
+            return self.retry(message, &hello, layer, output);
+        }
+        self.hash = hello.suite.hash();
+        self.transcript.extend_from_slice(message);
+        self.key_exchange(&hello, layer)?;
+        self.awaited = Awaited::EncryptedExtensions;
+        Ok(())
+    }
+
     /// ClientHello, with the cookie of a HelloRetryRequest if there was one.
     fn client_hello(&mut self, cookie: Option<&[u8]>) -> Result<Vec<u8>, TlsError> {
         self.hellos_sent += 1;
@@ -341,7 +383,7 @@ impl<'a> Client<'a> {
         put_extension(&mut extensions, SIGNATURE_ALGORITHMS, &algorithms);
         put_extension(&mut extensions, SUPPORTED_VERSIONS, &[2, 0x03, 0x04]);
         if !self.config.alpn_protocols.is_empty() {
-            // A ProtocolNameList of one-byte-length names (RFC 7301, 3.1); `handshake` checked their lengths.
+            // A ProtocolNameList of one-byte-length names (RFC 7301, 3.1); `begin` checked their lengths.
             let mut names = Vec::new();
             for protocol in &self.config.alpn_protocols {
                 put_vec8(&mut names, protocol);
@@ -378,11 +420,11 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    /// Answers a HelloRetryRequest and reads the ServerHello that follows it.
+    /// Answers a HelloRetryRequest with a second ClientHello.
     ///
     /// This client offers X25519, with a share, and secp256r1, without one, so a retry may ask for secp256r1's
     /// share, for a cookie, or for both (RFC 8446, 4.1.4).
-    fn retry<S: Read + Write>(&mut self, records: &mut Records<S>, message: &[u8], retry: &ServerHello) -> Result<(ServerHello, Vec<u8>), TlsError> {
+    fn retry(&mut self, message: &[u8], retry: &ServerHello, layer: &mut RecordLayer, output: &mut Vec<u8>) -> Result<(), TlsError> {
         match retry.group {
             Some(SECP256R1) if self.group == X25519 => {
                 self.group = SECP256R1;
@@ -403,33 +445,31 @@ impl<'a> Client<'a> {
         let mut transcript = handshake_message(MESSAGE_HASH, &hash.digest(&self.transcript));
         transcript.extend_from_slice(message);
         self.transcript = transcript;
-        self.send_change_cipher_spec(records)?;
+        self.send_change_cipher_spec(output);
         let cookie = match &retry.cookie {
             Some(cookie) => Some(cookie.as_slice()),
             None => None,
         };
         let second_hello = self.client_hello(cookie)?;
         self.transcript.extend_from_slice(&second_hello);
-        records.write_records(HANDSHAKE, &second_hello)?;
-
-        let reply = next_message(records)?;
-        let hello = parse_server_hello(&reply)?;
-        if hello.is_retry {
-            return Err(TlsError::protocol(UNEXPECTED_MESSAGE, "a second HelloRetryRequest"));
-        }
-        if hello.suite != retry.suite {
-            return Err(TlsError::protocol(ILLEGAL_PARAMETER, "the ServerHello's suite differs from the HelloRetryRequest's"));
-        }
-        self.check_server_hello(&hello)?;
-        Ok((hello, reply))
+        layer.seal(HANDSHAKE, &second_hello, output)?;
+        self.retried = Some(retry.suite);
+        self.awaited = Awaited::RetriedServerHello;
+        Ok(())
     }
 
-    fn send_change_cipher_spec<S: Read + Write>(&mut self, records: &mut Records<S>) -> Result<(), TlsError> {
+    fn send_change_cipher_spec(&mut self, output: &mut Vec<u8>) {
         if !self.secrets.session_id.is_empty() && !self.sent_change_cipher_spec {
-            records.write_change_cipher_spec()?;
+            output.extend_from_slice(&CHANGE_CIPHER_SPEC_RECORD);
             self.sent_change_cipher_spec = true;
         }
-        Ok(())
+    }
+
+    fn keys(&self) -> Result<&Keys, TlsError> {
+        match &self.keys {
+            Some(keys) => Ok(keys),
+            None => Err(TlsError::internal("a message under the handshake's keys before there are any")),
+        }
     }
 
     fn transcript_hash(&self) -> Vec<u8> {
@@ -457,54 +497,49 @@ impl<'a> Client<'a> {
     }
 
     /// (EC)DHE with the server's share, the handshake secrets, and protection of what the server sends next.
-    fn key_exchange<S: Read + Write>(&mut self, records: &mut Records<S>, hello: &ServerHello) -> Result<Schedule, TlsError> {
+    fn key_exchange(&mut self, hello: &ServerHello, layer: &mut RecordLayer) -> Result<(), TlsError> {
         let started = Instant::now();
         let shared = self.shared_secret(&hello.share)?;
         let exchanged = Instant::now();
         self.times.key_exchange += exchanged - started;
         let schedule = Schedule::handshake(self.hash, shared.bytes(), &self.transcript_hash())?;
-        if records.has_partial_handshake() {
+        if layer.has_partial_handshake() {
             return Err(TlsError::protocol(UNEXPECTED_MESSAGE, "a handshake message spans the change of keys"));
         }
-        records.layer.read = Some(Protection::new(hello.suite, schedule.server_handshake.bytes())?);
+        layer.read = Some(Protection::new(hello.suite, schedule.server_handshake.bytes())?);
         // From here the client's records, an alert or its Finished, are under its handshake key; ChangeCipherSpec
         // alone goes unprotected.
-        records.layer.write = Some(Protection::new(hello.suite, schedule.client_handshake.bytes())?);
+        layer.write = Some(Protection::new(hello.suite, schedule.client_handshake.bytes())?);
+        self.keys = Some(Keys { suite: hello.suite, schedule });
         self.times.key_schedule += exchanged.elapsed();
-        Ok(schedule)
+        Ok(())
     }
 
-    /// EncryptedExtensions, and CertificateRequest if the server sends one. Gives the request's context, and the
-    /// message after them.
-    ///
-    /// ALPN's answer is read from the extensions, as `read_encrypted_extensions` says.
-    fn read_server_parameters<S: Read + Write>(&mut self, records: &mut Records<S>) -> Result<(Option<Vec<u8>>, Vec<u8>), TlsError> {
-        let message = next_message(records)?;
-        let body = body_of(&message, ENCRYPTED_EXTENSIONS, "EncryptedExtensions is missing")?;
+    /// EncryptedExtensions, from which ALPN's answer is read, as `read_encrypted_extensions` says.
+    fn read_server_parameters(&mut self, message: &[u8]) -> Result<(), TlsError> {
+        let body = body_of(message, ENCRYPTED_EXTENSIONS, "EncryptedExtensions is missing")?;
         self.alpn_protocol = read_encrypted_extensions(body, &self.config.alpn_protocols)?;
-        self.transcript.extend_from_slice(&message);
+        self.transcript.extend_from_slice(message);
+        self.awaited = Awaited::CertificateOrRequest;
+        Ok(())
+    }
 
-        let message = next_message(records)?;
-        if message.first() != Some(&CERTIFICATE_REQUEST) {
-            return Ok((None, message));
-        }
-        let mut reader = Reader::new(body_of(&message, CERTIFICATE_REQUEST, "CertificateRequest is malformed")?);
+    /// CertificateRequest, whose context goes back with the client's empty Certificate.
+    fn read_certificate_request(&mut self, message: &[u8]) -> Result<(), TlsError> {
+        let mut reader = Reader::new(body_of(message, CERTIFICATE_REQUEST, "CertificateRequest is malformed")?);
         let context = reader.vec8()?.to_vec();
         reader.vec16()?;
         reader.finish()?;
-        self.transcript.extend_from_slice(&message);
-        Ok((Some(context), next_message(records)?))
+        self.certificate_request = Some(context);
+        self.transcript.extend_from_slice(message);
+        self.awaited = Awaited::Certificate;
+        Ok(())
     }
 
-    /// Certificate, given, and CertificateVerify: webpki checks the chain against the configuration, and the
-    /// signature over the transcript against the server's key.
-    fn read_server_certificate<S: Read + Write>(
-        &mut self,
-        records: &mut Records<S>,
-        message: Vec<u8>,
-    ) -> Result<Vec<CertificateDer<'static>>, TlsError> {
+    /// Certificate, whose chain webpki checks against the configuration.
+    fn read_certificate(&mut self, message: &[u8]) -> Result<(), TlsError> {
         let started = Instant::now();
-        let mut reader = Reader::new(body_of(&message, CERTIFICATE, "the server sent no Certificate")?);
+        let mut reader = Reader::new(body_of(message, CERTIFICATE, "the server sent no Certificate")?);
         if !reader.vec8()?.is_empty() {
             return Err(TlsError::protocol(ILLEGAL_PARAMETER, "the server's Certificate has a request context"));
         }
@@ -525,36 +560,45 @@ impl<'a> Client<'a> {
         };
         let leaf = EndEntityCert::try_from(first).map_err(TlsError::Certificate)?;
         if self.config.verifies_chain {
-            verify_chain(&leaf, intermediates, self.config)?;
+            verify_chain(&leaf, intermediates, &self.config)?;
         }
-        self.transcript.extend_from_slice(&message);
+        self.certificates = certificates;
+        self.transcript.extend_from_slice(message);
+        self.awaited = Awaited::CertificateVerify;
         self.times.certificate_chain += started.elapsed();
+        Ok(())
+    }
 
-        let message = next_message(records)?;
+    /// CertificateVerify: the signature over the transcript, by the key of the server's own certificate.
+    fn read_certificate_verify(&mut self, message: &[u8]) -> Result<(), TlsError> {
         let started = Instant::now();
-        let mut reader = Reader::new(body_of(&message, CERTIFICATE_VERIFY, "the server sent no CertificateVerify")?);
+        let mut reader = Reader::new(body_of(message, CERTIFICATE_VERIFY, "the server sent no CertificateVerify")?);
         let scheme = reader.u16()?;
         let signature = reader.vec16()?;
         reader.finish()?;
+        let leaf = match self.certificates.first() {
+            Some(first) => EndEntityCert::try_from(first).map_err(TlsError::Certificate)?,
+            None => return Err(TlsError::internal("a CertificateVerify before a Certificate")),
+        };
         verify_certificate_verify(&leaf, &self.config.algorithms, scheme, signature, &self.transcript_hash())?;
-        self.transcript.extend_from_slice(&message);
+        self.transcript.extend_from_slice(message);
+        self.awaited = Awaited::Finished;
         self.times.certificate_verify += started.elapsed();
-        Ok(certificates)
+        Ok(())
     }
 
     /// The server's Finished, compared in constant time, after which the server's next records are under its
     /// application traffic key.
-    fn read_server_finished<S: Read + Write>(&mut self, records: &mut Records<S>, schedule: &Schedule) -> Result<(), TlsError> {
-        let message = next_message(records)?;
-        let verify_data = body_of(&message, FINISHED, "the server sent no Finished")?;
+    fn read_server_finished(&mut self, message: &[u8], layer: &RecordLayer) -> Result<(), TlsError> {
+        let verify_data = body_of(message, FINISHED, "the server sent no Finished")?;
         let started = Instant::now();
-        let expected = finished_data(self.hash, schedule.server_handshake.bytes(), &self.transcript_hash())?;
+        let expected = finished_data(self.hash, self.keys()?.schedule.server_handshake.bytes(), &self.transcript_hash())?;
         self.times.key_schedule += started.elapsed();
         if !kera_aead::equal_in_constant_time(verify_data, &expected) {
             return Err(TlsError::protocol(DECRYPT_ERROR, "the server's Finished is wrong"));
         }
-        self.transcript.extend_from_slice(&message);
-        if records.has_partial_handshake() {
+        self.transcript.extend_from_slice(message);
+        if layer.has_partial_handshake() {
             return Err(TlsError::protocol(UNEXPECTED_MESSAGE, "a handshake message spans the change of keys"));
         }
         Ok(())
@@ -562,25 +606,20 @@ impl<'a> Client<'a> {
 
     /// The application secrets, then the client's flight: ChangeCipherSpec in compatibility mode, an empty
     /// Certificate if the server asked for one, and Finished.
-    fn send_client_finished<S: Read + Write>(
-        &mut self,
-        records: &mut Records<S>,
-        suite: CipherSuite,
-        schedule: &Schedule,
-        certificate_request: Option<Vec<u8>>,
-        certificates: Vec<CertificateDer<'static>>,
-    ) -> Result<Established, TlsError> {
+    fn send_client_finished(&mut self, layer: &mut RecordLayer, output: &mut Vec<u8>) -> Result<Established, TlsError> {
         let started = Instant::now();
-        let master = schedule.master()?;
+        let keys = self.keys()?;
+        let suite = keys.suite;
+        let master = keys.schedule.master()?;
         let hello_to_server_finished = self.transcript_hash();
         let client_secret = Secret::new(derive_secret(self.hash, master.bytes(), b"c ap traffic", &hello_to_server_finished)?);
         let server_secret = Secret::new(derive_secret(self.hash, master.bytes(), b"s ap traffic", &hello_to_server_finished)?);
-        records.layer.read = Some(Protection::new(suite, server_secret.bytes())?);
+        layer.read = Some(Protection::new(suite, server_secret.bytes())?);
         self.times.key_schedule += started.elapsed();
 
-        self.send_change_cipher_spec(records)?;
+        self.send_change_cipher_spec(output);
         let mut flight = Vec::new();
-        if let Some(context) = certificate_request {
+        if let Some(context) = self.certificate_request.take() {
             // No client certificate: an empty list (RFC 8446, 4.4.2).
             let mut body = Vec::new();
             put_vec8(&mut body, &context);
@@ -590,17 +629,23 @@ impl<'a> Client<'a> {
             flight.extend_from_slice(&message);
         }
         let started = Instant::now();
-        let verify_data = finished_data(self.hash, schedule.client_handshake.bytes(), &self.transcript_hash())?;
+        let verify_data = finished_data(self.hash, self.keys()?.schedule.client_handshake.bytes(), &self.transcript_hash())?;
         self.times.key_schedule += started.elapsed();
         let finished = handshake_message(FINISHED, &verify_data);
         self.transcript.extend_from_slice(&finished);
         flight.extend_from_slice(&finished);
-        records.write_records(HANDSHAKE, &flight)?;
+        layer.seal(HANDSHAKE, &flight, output)?;
         let started = Instant::now();
-        records.layer.write = Some(Protection::new(suite, client_secret.bytes())?);
+        layer.write = Some(Protection::new(suite, client_secret.bytes())?);
         self.times.key_schedule += started.elapsed();
-        let alpn_protocol = self.alpn_protocol.take();
-        Ok(Established { suite, client_secret, server_secret, certificates, alpn_protocol, times: self.times })
+        Ok(Established {
+            suite,
+            client_secret,
+            server_secret,
+            certificates: std::mem::take(&mut self.certificates),
+            alpn_protocol: self.alpn_protocol.take(),
+            times: self.times,
+        })
     }
 }
 

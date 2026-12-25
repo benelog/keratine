@@ -196,8 +196,8 @@ In this order, since each needs the one before:
    Looking up a name blocks in std's `to_socket_addrs`, so it needs a thread, or async messages of its own.
    Done in #204: "What a future waits for: `kera-async` (#204)" below.
 2. **`kera-tls`'s client.**
-   The server's side is a state machine already, `ServerConnection`, which takes and gives bytes; the client's `handshake`, `TlsStream` and `Records` are written over a blocking `Read + Write`, and need the same shape.
-   That code touches secrets, so its machine code is read again.
+   The server's side is a state machine already, `ServerConnection`, which takes and gives bytes; the client's was written over a blocking `Read + Write`, and needed the same shape.
+   Done in #206: "The client as a state machine (#206)" in `tls.md`.
 3. **`keratine-client`.**
    `kera-h2` has no I/O at all, and `keratine::wire` and the response's head are parsed by proved functions without any.
    The loops that read an HTTP/1.1 message are written over a blocking `Source`, and an HTTP/2 connection is shared by a `Mutex` and a `Condvar`, whose waiting threads would be wakers.

@@ -52,6 +52,7 @@ On `sqld` the connection that waited got the lock after 5.0 s, and the first hol
 
 Apart from the live check, a user with `SELECT` on `keratine_migration` alone called `run` that day on the same MySQL and MariaDB, and a token with read access (`"a": "ro"`) on the same `sqld`: each got an empty list on a schema that was up to date, and an error with a script pending.
 It passed again that day against the same four servers, and against `sqld` with the two tokens above, whose reader got `migration 2 (add due) failed, and nothing of it was kept: INSERT INTO keratine_migration: the libSQL server refused this with 403: …` where it had been told that this isn't known (#197).
+It passed once more that day against the same four, with MySQL over TLS 1.3, and against PostgreSQL 17.12 over TLS 1.3 with `sslmode=verify-full` too, after `kera-tls`'s client became a state machine (#206).
 
 `example-todo` started that day over a `todo` table that the version before had made, with a row in it, on SQLite, MySQL and PostgreSQL: it wrote its first migration down, kept the row, and at the second start ran nothing.
 

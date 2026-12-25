@@ -116,7 +116,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `kera-aead` | `kera_aead` | AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 |
 | `kera-ecc` | `kera_ecc` | X25519 and P-256 ECDH key exchange, ECDSA P-256 and P-384 signature verification, and ECDSA P-256 signing with SHA-256 and RFC 6979's nonces, with its private key read from PKCS #8 or SEC 1 |
 | `kera-webpki-algs` | `kera_webpki_algs` | ECDSA P-256 and P-384, RSA PKCS #1 v1.5 and RSASSA-PSS over `kera-ecc` and `kera-rsa`, as rustls-webpki's signature algorithms |
-| `kera-tls` | `kera_tls` | A TLS 1.3 client over any `Read + Write`, whose server certificates rustls-webpki 0.104.0-alpha.9 checks against the trust anchors of a PEM bundle, KeyUsage included, and a TLS 1.3 server with ALPN and a P-256 certificate, as a state machine fed bytes (`ServerConnection`) or over a stream (`accept`) |
+| `kera-tls` | `kera_tls` | A TLS 1.3 client over any `Read + Write`, whose server certificates rustls-webpki 0.104.0-alpha.9 checks against the trust anchors of a PEM bundle, KeyUsage included, and a TLS 1.3 server with ALPN and a P-256 certificate; each is also a state machine fed bytes (`ClientConnection`, `ServerConnection`), for a caller that waits for its socket in its own way |
 | `kera-otlp` | `kera_otlp` | OpenTelemetry spans, W3C trace context, and an exporter over OTLP/HTTP in JSON |
 | `kera-hpack` | `kera_hpack` | HPACK, HTTP/2's header compression: a decoder with a proved reader of what a peer sends, and an encoder |
 | `kera-h2` | `kera_h2` | HTTP/2 for a client and a server, without I/O: a proved frame parser, proved stream states and flow-control windows both ways, proved rules for what a client sends a server, a response's body whole or in parts, and limits against floods |
@@ -790,7 +790,7 @@ The crypto crates' constant time, and that their secrets are wiped, are not prov
 
 - **Databases:**
   - The MySQL driver passes its live check against MySQL 8.4, with both of `caching_sha2_password`'s paths, in plain TCP and over TLS 1.3, also with `require_secure_transport=ON`, and against MariaDB 11.
-  - The PostgreSQL driver passes its live check against PostgreSQL 17, with SCRAM-SHA-256, streamed and fetched results, and batches pipelined and rewritten; `keratine-postgres/README.md` lists the runs.
+  - The PostgreSQL driver passes its live check against PostgreSQL 17, with SCRAM-SHA-256, in plain TCP and over TLS 1.3, streamed and fetched results, and batches pipelined and rewritten; `keratine-postgres/README.md` lists the runs.
   - Both live checks also run nested transactions, isolation levels and read-only transactions against their servers, and `keratine-sqlite`'s tests do on SQLite.
   - The libSQL driver passes its live check against `sqld` 0.24.33, with a transaction that the server ended, one that `INSERT OR ROLLBACK` ended, and batches that stop at their first error; `keratine-libsql/README.md` lists the run and what was left out.
   - `keratine-migrate` passes its live check on MySQL 8.4, MariaDB 11, PostgreSQL 17 and `sqld` 0.24.33, with four programs that migrate at once, a script that fails halfway, and an index made with `CREATE INDEX CONCURRENTLY`; `keratine-migrate/README.md` lists the runs.
@@ -798,6 +798,7 @@ The crypto crates' constant time, and that their secrets are wiped, are not prov
 - **TLS 1.3, `kera-tls`:**
   - Its client replays RFC 8448's 1-RTT and HelloRetryRequest traces byte for byte.
   - Its live check fetches `https://www.google.com/` with each of its three suites, and passes against `github.com`, `example.com` and `www.rfc-editor.org`, whose chains need P-384 keys.
+  - The client is a state machine under `TlsStream`, and its tests cut a handshake's bytes at every place in both directions.
   - `TlsStream::handshake_times` gives how long a handshake's key exchange, chain, CertificateVerify and key schedule took, which the live check prints; `notes/load.md` has them against an RSA chain and an ECDSA one.
   - Its server answers RFC 8448's ClientHello with the trace's ServerHello and handshake keys, and serves its own client over each suite and both groups.
   - The server also serves `curl --tlsv1.3` and `openssl s_client -tls1_3`, which reports the ALPN protocol that it chose.

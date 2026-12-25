@@ -33,4 +33,14 @@ It passed again that day, after a wait that runs out came to name its limit (#16
 It passed once more that day, after `read_timeout` came to bound a write too (#163), with a parameter of 8 MiB that goes out under `read_timeout=1`.
 It passed again against PostgreSQL 17.12 on 25 December 2026, after the driver got its lock by name (#184), which `keratine-migrate`'s own live check covers.
 `read_timeout` holds each wait of a statement for the server, to read and to write, and `connect_timeout` each wait of a login; that a server which takes no more bytes is given up in time is checked by the crate's tests, against a server that reads nothing.
-TLS (`sslmode`) has not been checked against a live server yet.
+It passed over TLS 1.3 for the first time on 25 December 2026, against PostgreSQL 17.12 with `ssl=on`, `hostssl` alone in `pg_hba.conf`, and a P-256 certificate for `localhost` and `127.0.0.1`, made as `kera-tls/README.md` says, after `kera-tls`'s client became a state machine (#206); the plain run passed again that day too.
+
+| Path | URL's query | Result |
+|---|---|---|
+| Each mode | `sslmode=prefer`, `require`, `verify-ca` or `verify-full`, with `sslrootcert=ca.pem` | passes; the server's log has `TLSv1.3`, `TLS_AES_256_GCM_SHA384` |
+| The host as an address | `sslmode=verify-full&sslrootcert=ca.pem` at `127.0.0.1` | passes |
+| No TLS | none | refused: no pg_hba.conf entry, no encryption |
+| System bundle | `sslmode=verify-full` | refused: `UnknownIssuer` |
+| Wrong password | `sslmode=verify-full&sslrootcert=ca.pem` | refused: password authentication failed |
+| A server without TLS | `sslmode=verify-full&sslrootcert=ca.pem` | refused: TLS is required, and the server doesn't offer it |
+| A server without TLS | `sslmode=prefer` | passes, in plain TCP |

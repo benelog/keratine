@@ -75,7 +75,7 @@ Start it after `std::signal::Signals::new` or Keratine's `Shutdown::subscribe`, 
 | `stream.get_ref()` | The `std::net::TcpStream`, for `set_nodelay`, `peer_addr` and `shutdown`; leave it non-blocking |
 
 - All of them take `&self`, so one future may read while another writes, and several may wait at once, each woken for itself.
-- **TLS, or any layer that takes and gives bytes,** goes on top by `try_read`, `try_write` and `wait`; `kera_tls::connect` is written over a blocking stream and can't.
+- **TLS, or any layer that takes and gives bytes,** goes on top by `try_read`, `try_write` and `wait`; `kera_tls::ClientConnection` is TLS in that shape ([tls.md](tls.md#clientconnection)), where `kera_tls::connect` needs a stream that blocks.
 - **A `Limit` is a name and a length**, `Limit::new("read_timeout", Duration::from_secs(30))`, or `None` to wait as long as the kernel does.
   It holds one wait for the peer, and begins again when a byte gets through; `timeout` holds the whole of a future.
 - **`ran_out(&error)`** says that it was a `Limit`, and not the kernel's `ETIMEDOUT`, whose kind is `TimedOut` too.

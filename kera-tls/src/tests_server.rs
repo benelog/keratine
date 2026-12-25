@@ -99,7 +99,7 @@ MC4CAQAwBQYDK2VwBCIEIFpd3TATJfqOED6dx0zf0FLy+tiSQV9Cky3uTsg1yDqm
 ";
 
 /// 1 June 2027, inside the certificates' dates.
-const JUNE_2027: i64 = 1811808000;
+pub(crate) const JUNE_2027: i64 = 1811808000;
 
 const ALL_SUITES: [CipherSuite; 3] = [CipherSuite::Aes128GcmSha256, CipherSuite::ChaCha20Poly1305Sha256, CipherSuite::Aes256GcmSha384];
 
@@ -111,7 +111,7 @@ pub(crate) fn server_config() -> ServerConfig {
     ServerConfig::from_pem(chain_pem().as_bytes(), LEAF_KEY_PEM.as_bytes()).unwrap()
 }
 
-fn client_config() -> TlsConfig {
+pub(crate) fn client_config() -> TlsConfig {
     let anchors = TrustAnchors::from_pem(CA_PEM).unwrap();
     TlsConfig::new("localhost", Arc::new(anchors)).time(JUNE_2027)
 }
@@ -445,11 +445,11 @@ fn refuses_a_configuration_that_cannot_serve() {
 // Hand-made clients.
 
 /// An unprotected fatal alert record, as the server sends before it has keys.
-fn alert_record(alert: u8) -> Vec<u8> {
+pub(crate) fn alert_record(alert: u8) -> Vec<u8> {
     vec![21, 0x03, 0x03, 0x00, 0x02, 2, alert]
 }
 
-fn record(content_type: u8, content: &[u8]) -> Vec<u8> {
+pub(crate) fn record(content_type: u8, content: &[u8]) -> Vec<u8> {
     let mut out = vec![content_type, 0x03, 0x03, (content.len() >> 8) as u8, content.len() as u8];
     out.extend_from_slice(content);
     out
@@ -875,7 +875,7 @@ fn forged_alert(alert: u8) -> Vec<u8> {
 
 /// The errors that unprotected alerts give once the read keys are there, by what the alert says: close_notify and
 /// user_canceled would end a connection or pass as nothing, so they are errors of their own.
-fn forgeries() -> Vec<(Vec<u8>, TlsError)> {
+pub(crate) fn forgeries() -> Vec<(Vec<u8>, TlsError)> {
     let refused = TlsError::protocol(UNEXPECTED_MESSAGE, "an unprotected alert after the keys changed");
     vec![
         (forged_alert(CLOSE_NOTIFY), refused.clone()),

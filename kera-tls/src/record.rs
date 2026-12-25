@@ -1,10 +1,8 @@
 //! The record layer (RFC 8446, 5): framing records, protecting them once there are keys, and reassembling handshake
 //! messages.
 //!
-//! `RecordLayer` does no IO: it is given the bytes that arrived and gives the bytes to send, so the server's state
-//! machine feeds it as bytes come. `Records` puts it over a stream that blocks, for the client and `accept`.
-
-use std::io::{Read, Write};
+//! `RecordLayer` does no IO: it is given the bytes that arrived and gives the bytes to send, so the client's and the
+//! server's state machines feed it as bytes come.
 
 use crate::cipher::{Protection, MAX_CIPHERTEXT, MAX_PLAINTEXT};
 use crate::error::{TlsError, BAD_RECORD_MAC, CLOSE_NOTIFY, DECODE_ERROR, RECORD_OVERFLOW, UNEXPECTED_MESSAGE, USER_CANCELED};
@@ -212,82 +210,3 @@ impl RecordLayer {
 
 /// A ChangeCipherSpec record, unprotected, as middlebox compatibility mode asks (RFC 8446, D.4).
 pub(crate) const CHANGE_CIPHER_SPEC_RECORD: [u8; 6] = [CHANGE_CIPHER_SPEC, 0x03, 0x03, 0x00, 0x01, 0x01];
-
-/// A record layer over a stream that blocks, or that says `WouldBlock` when it has no bytes yet.
-pub(crate) struct Records<S> {
-    pub(crate) stream: S,
-    pub(crate) layer: RecordLayer,
-    /// Whether the last read stopped because the stream had no bytes yet (`WouldBlock`), with what came of the record
-    /// kept in the layer, so that a read after the handshake may go on from it.
-    pub(crate) stalled: bool,
-}
-
-fn io_error(error: std::io::Error) -> TlsError {
-    TlsError::Io(format!("{}", error))
-}
-
-impl<S: Read + Write> Records<S> {
-    pub(crate) fn new(stream: S) -> Records<S> {
-        Records { stream, layer: RecordLayer::new(), stalled: false }
-    }
-
-    /// Whether part of a record has come and the rest hasn't.
-    pub(crate) fn is_mid_record(&self) -> bool {
-        self.layer.has_incoming()
-    }
-
-    /// The next record, opened if the read direction is protected. `Ok(None)` if the stream ends between records.
-    ///
-    /// It reads no more than the record needs, so nothing after it is taken from the stream. A stream that has no
-    /// bytes yet, by `WouldBlock`, sets `stalled`, and what came of the record stays in the layer.
-    pub(crate) fn read_record(&mut self) -> Result<Option<Record>, TlsError> {
-        let mut buffer = [0u8; 4096];
-        self.stalled = false;
-        loop {
-            if let Some(record) = self.layer.next_record()? {
-                return Ok(Some(record));
-            }
-            let wanted = self.layer.wanted().min(buffer.len());
-            let read = match self.stream.read(&mut buffer[..wanted]) {
-                Ok(read) => read,
-                Err(error) => {
-                    self.stalled = error.kind() == std::io::ErrorKind::WouldBlock;
-                    return Err(io_error(error));
-                }
-            };
-            if read == 0 {
-                if !self.layer.has_incoming() {
-                    return Ok(None);
-                }
-                return Err(TlsError::Io("the stream ended in the middle of a TLS record".to_string()));
-            }
-            self.layer.receive(&buffer[..read]);
-        }
-    }
-
-    /// Sends `content` in records of at most 2^14 bytes, protected if the write direction is.
-    pub(crate) fn write_records(&mut self, content_type: u8, content: &[u8]) -> Result<(), TlsError> {
-        let mut out = Vec::with_capacity(content.len() + 32);
-        self.layer.seal(content_type, content, &mut out)?;
-        self.stream.write_all(&out).map_err(io_error)?;
-        self.stream.flush().map_err(io_error)
-    }
-
-    /// Sends a ChangeCipherSpec record, unprotected.
-    pub(crate) fn write_change_cipher_spec(&mut self) -> Result<(), TlsError> {
-        self.stream.write_all(&CHANGE_CIPHER_SPEC_RECORD).map_err(io_error)?;
-        self.stream.flush().map_err(io_error)
-    }
-
-    pub(crate) fn add_handshake(&mut self, content: &[u8]) -> Result<(), TlsError> {
-        self.layer.add_handshake(content)
-    }
-
-    pub(crate) fn take_handshake(&mut self) -> Result<Option<Vec<u8>>, TlsError> {
-        self.layer.take_handshake()
-    }
-
-    pub(crate) fn has_partial_handshake(&self) -> bool {
-        self.layer.has_partial_handshake()
-    }
-}
