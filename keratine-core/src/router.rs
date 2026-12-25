@@ -1,8 +1,15 @@
 use std::borrow::Cow;
 
-use crate::{percent, HandlerResult, Method, Request};
+use crate::upload::Upload;
+use crate::{percent, HandlerResult, HttpError, Method, Request};
 
-pub(crate) type Handler = Box<dyn Fn(&Request) -> HandlerResult + Send + Sync>;
+/// What a route runs.
+pub(crate) enum Handler {
+    /// A handler of the whole request.
+    Whole(Box<dyn Fn(&Request) -> HandlerResult + Send + Sync>),
+    /// One of its head, which says where the body goes, and the most bytes that the body may have.
+    Pieces(u64, Box<dyn Fn(&Request) -> Result<Upload, HttpError> + Send + Sync>),
+}
 
 #[derive(Debug, Clone)]
 enum Part {
@@ -219,6 +226,8 @@ pub(crate) enum Lookup<'a> {
 #[derive(Default)]
 pub(crate) struct Router {
     routes: Vec<Route>,
+    /// Whether any of them takes its body in pieces.
+    pub(crate) has_pieces: bool,
 }
 
 impl Router {
@@ -237,7 +246,20 @@ impl Router {
             );
         }
         let rank = pattern.rank();
+        self.has_pieces |= matches!(handler, Handler::Pieces(..));
         self.routes.push(Route { method, text, pattern, rank, handler });
+    }
+
+    /// The most bytes that the body of such a request may have, if its route takes the body in pieces. It costs nothing in
+    /// an application that has no such route.
+    pub(crate) fn pieces_limit(&self, method: Method, raw_path: &str) -> Option<u64> {
+        if !self.has_pieces {
+            return None;
+        }
+        match self.find(method, raw_path) {
+            Lookup::Found(Handler::Pieces(limit, _), _, _) => Some(*limit),
+            _ => None,
+        }
     }
 
     /// The most specific route for the path and method. HEAD falls back to GET, and among equals, which `add` leaves

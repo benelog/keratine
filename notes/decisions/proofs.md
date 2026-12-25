@@ -25,6 +25,11 @@ What each contract says, in the words of `specs/`:
   The `Last` step took a size line of 0 and a trailer section: lines with no CR, LF or NUL, then an empty line (`Section`).
   `take_chunk_keeping`, which the client uses, also adds exactly that section to the caller's buffer, and the section's field lines take at most the limit it was given; `take_chunk` is it with the section dropped and a limit of 16 KiB.
   Every other step took nothing, and the body never grows past its limit.
+- **So is a chunked body that goes to its handler as it comes (#188).**
+  A chunk may be longer than what the server holds, so its line, its data and its CR LF are taken each by itself.
+  `take_chunk_line` gives `Size(size)` only if what it took was a size line that says `size`, which is at least 1, and `End` only if it was a size line of 0 and a trailer section; `take_chunk_end` gives `true` only if it took a CR LF, and `None` only if fewer than two bytes have come.
+  Any other answer took nothing.
+  That `server.rs` takes exactly `size` bytes between the two, by `Inbox::take`, whose contract says so, and never more than the route's limit, is dialect code and tested.
 - **An accepted head has no ambiguity.**
   If `parse_head` accepts a head, no LF in it is followed by a space or a tab (`unfolded`), the method is a token, the target starts with `/`, every field's name is a token and its value has no CR, LF or NUL (`AllFields`).
   Every `Content-Length` field gives the same decimal length, and that is the length that `parse_head` returns (`OneLength`); there is no length unless there is such a field.

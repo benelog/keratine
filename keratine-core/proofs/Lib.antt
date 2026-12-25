@@ -402,6 +402,58 @@ wire-impl-Inbox-take_chunk_keeping-returns-then-size-eq0-clause-last known found
       | inr (inr (inr way)) ↦ absurd (grind_qf (found, way.value-is))
     ]
 
+pub wire-impl-Inbox-take_chunk_line-returns-then-size-eq0-clause-ended {𝓁}
+    : needs.wire-impl-Inbox-take_chunk_line-returns-then-size-eq0-clause-ended-goal {𝓁}
+wire-impl-Inbox-take_chunk_line-returns-then-size-eq0-clause-ended known found =
+    elim known.match-trailer_end.branch [
+      | inl way ↦
+          let bytes = known.unread-bytes.result.now in
+          let end = known.in-Some.field-0 in
+          let start = known.start.result in
+          let stop = way.in-At.field-0 in
+          let old : known.args.self.old ≡ bytes = sym known.unread-bytes.ensures.value in
+          let section = known.trailer_end.ensures.value stop way.in-At.is in
+          let cr : get_elem? bytes end ≡ Some 13 = known.element-bytes.is ∙ ap Some known.if-bytes-ne13.is in
+          let lf : get_elem? bytes (end + 1) ≡ Some 10 = known.element-bytes-2.is ∙ ap Some known.if-bytes-ne10.is in
+          let text : take end bytes ≡ known.index-text.result.now = sym known.index-text.ensures.value in
+          let is_clean : clean (take end bytes) ≡ true = rw text (sym known.is_clean.ensures.value ∙ known.if-not-is_clean.is) in
+          let read : SizeText (take end bytes) known.in-Some-chunk_size.field-0 =
+              rw text (known.chunk_size-size.ensures.value known.in-Some-chunk_size.field-0 known.in-Some-chunk_size.is) in
+          let size : SizeText (take end bytes) 0 = subst (λ n. SizeText (take end bytes) n) known.if-size-eq0.is read in
+          let taken : take stop bytes ≡ take start bytes ++ slice bytes start stop = take-split bytes start stop section.0 in
+          let whole : known.args.self.old ≡ (take start bytes ++ slice bytes start stop) ++ known.args.self.new =
+              way.drop_front.ensures.value ∙ ap (λ front. front ++ known.args.self.new) (ap (take stop) old ∙ taken) in
+          ( take start bytes
+          , slice bytes start stop
+          , whole
+          , rw known.start.is (chunk-line bytes end 0 cr lf is_clean size)
+          , section.3
+          )
+      | inr (inl way) ↦ absurd (grind_qf (found, way.value-is))
+      | inr (inr way) ↦ absurd (grind_qf (found, way.value-is))
+    ]
+
+pub wire-impl-Inbox-take_chunk_line-returns-clause-sized {𝓁}
+    : needs.wire-impl-Inbox-take_chunk_line-returns-clause-sized-goal {𝓁}
+wire-impl-Inbox-take_chunk_line-returns-clause-sized known size found =
+    let bytes = known.unread-bytes.result.now in
+    let end = known.in-Some.field-0 in
+    let start = known.start.result in
+    let old : known.args.self.old ≡ bytes = sym known.unread-bytes.ensures.value in
+    let same : known.in-Some-chunk_size.field-0 ≡ size = grind_qf (found) in
+    let cr : get_elem? bytes end ≡ Some 13 = known.element-bytes.is ∙ ap Some known.if-bytes-ne13.is in
+    let lf : get_elem? bytes (end + 1) ≡ Some 10 = known.element-bytes-2.is ∙ ap Some known.if-bytes-ne10.is in
+    let text : take end bytes ≡ known.index-text.result.now = sym known.index-text.ensures.value in
+    let is_clean : clean (take end bytes) ≡ true = rw text (sym known.is_clean.ensures.value ∙ known.if-not-is_clean.is) in
+    let read : SizeText (take end bytes) known.in-Some-chunk_size.field-0 =
+        rw text (known.chunk_size-size.ensures.value known.in-Some-chunk_size.field-0 known.in-Some-chunk_size.is) in
+    let size_text : SizeText (take end bytes) size = subst (λ n. SizeText (take end bytes) n) same read in
+    ( take start bytes
+    , known.drop_front-2.ensures.value ∙ ap (λ front. take start front ++ known.args.self.new) old
+    , rw known.start.is (chunk-line bytes end size cr lf is_clean size_text)
+    , omega only (known.if-size-eq0.is, same)
+    )
+
 pub wire-impl-Inbox-take_chunk_keeping-returns-clause-took {𝓁}
     : needs.wire-impl-Inbox-take_chunk_keeping-returns-clause-took-goal {𝓁}
 wire-impl-Inbox-take_chunk_keeping-returns-clause-took known _ =

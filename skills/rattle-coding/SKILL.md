@@ -67,6 +67,7 @@ rattle_test(name = "my_lib_test", size = "small", crate = ":my_lib")
 - **List `@rattle//library/std` in every crate's `deps`,** and in every binary, even if only a dependency uses it: its prelude brings the allocator.
 - **Crates that only tests need go in `test_deps`,** not `deps`.
 - **`const_eval = True`** is needed when a constant or static calls into the library, such as `static COUNT: AtomicUsize = AtomicUsize::new(0)`, or the crate uses `thread_local!`.
+  A `thread_local!` in the crate's tests alone asks for it on the library's rule too, and only the proof says so, with ``the codegen interfaces don't describe `std::thread::local_key::LocalKey` ``: with `proved = False` the same tests build and pass (`keratine-core`, #188).
 - **`crate_edition = "2021"`** (or older) for code written to an older edition. The dialect defaults to 2024 rules, and a guard that is a temporary can be released at a different time.
 - **`env!` and `option_env!` read only `crate_env`,** never the build's environment.
 

@@ -1,6 +1,7 @@
+use std::any::Any;
 use std::borrow::Cow;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -8,9 +9,10 @@ use kera_json::Json;
 use kera_log::{info, warn, Level, Logger};
 
 use crate::observe::{Outcome, Refused, RequestObserver};
-use crate::router::Lookup;
+use crate::router::{Handler, Lookup};
 use crate::routes::Routes;
 use crate::server::{self, Listen, Server, ServerConfig};
+use crate::upload::{Destination, Taking, Upload};
 use crate::{HttpError, Method, Request, Response, Status};
 
 /// What a handler returns.
@@ -24,15 +26,28 @@ type ErrorPage = Box<dyn Fn(&Request, &HttpError) -> Response + Send + Sync>;
 
 /// What `dispatch` decided: the response before the `after` filters, the route that ran, and the error that a filter, the router or the handler gave.
 struct Dispatched<'s> {
-    response: Response,
+    to: Destination,
     route: Option<&'s str>,
     error: Option<HttpError>,
 }
 
 impl Dispatched<'_> {
     fn answered(response: Response) -> Dispatched<'static> {
-        Dispatched { response, route: None, error: None }
+        Dispatched { to: Destination::Answer(response), route: None, error: None }
     }
+
+    /// The response to `error`, which is its page.
+    fn failed(response: Response, route: Option<&str>, error: HttpError) -> Dispatched<'_> {
+        Dispatched { to: Destination::Answer(response), route, error: Some(error) }
+    }
+}
+
+/// What a request came to once its handler has run.
+pub(crate) enum Begun {
+    /// Its response, and the request without its body.
+    Answered(Response, Request),
+    /// Its body goes to a sink, which makes the response.
+    Taking(Box<Taking>),
 }
 
 /// The application: routes, filters and settings, built before it starts and fixed after.
@@ -47,6 +62,8 @@ pub struct App {
     log_requests: bool,
     logs: Logs,
     draining: Draining,
+    /// `App::sinks`.
+    sinks: Arc<AtomicUsize>,
 }
 
 /// Whether the server that an `App` starts has begun to drain or to stop, for a readiness route that answers 503
@@ -122,6 +139,7 @@ impl App {
             log_requests: false,
             logs: Logs::of(&Logger::console(Level::Info)),
             draining: Draining { flag: Arc::new(AtomicBool::new(false)) },
+            sinks: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -132,6 +150,24 @@ impl App {
         F: Fn(&Request) -> HandlerResult + Send + Sync + 'static,
     {
         self.routes.route(method, path, handler);
+        self
+    }
+
+    /// Registers a handler that takes its request's body as it comes, for one too large to hold in memory, such as a file
+    /// that goes on to a disk or an object store: `app.upload(Method::Put, "/files/{name}", 1 << 30, |req: &Request| ..)`.
+    ///
+    /// The handler runs once the head has come, before the body, whose bytes `Request::body` lacks. It gives the `Upload`
+    /// that the body goes to, or refuses, and only then is a client that waits for `100 Continue` told to send. The `before`
+    /// filters run on the head too, before the handler, and the `after` filters on the response, as for any route.
+    ///
+    /// A body of more than `max_bytes` is answered 413, by its `Content-Length` before any filter or handler runs, or else
+    /// once it passes them; `max_body_bytes` doesn't bound it. `body_timeout` bounds each wait for more of it, and not the
+    /// whole.
+    pub fn upload<F>(&mut self, method: Method, path: &str, max_bytes: u64, handler: F) -> &mut App
+    where
+        F: Fn(&Request) -> Result<Upload, HttpError> + Send + Sync + 'static,
+    {
+        self.routes.upload(method, path, max_bytes, handler);
         self
     }
 
@@ -251,7 +287,8 @@ impl App {
         self.draining.clone()
     }
 
-    /// Runs one request through the filters and the router.
+    /// Runs one request through the filters and the router. The body of one for a route of `App::upload` is given to its
+    /// sink in pieces, and this waits while the sink says `NotYet`; the route's limit is the server's to hold.
     pub fn handle(&self, request: Request) -> Response {
         self.run(request).0
     }
@@ -259,13 +296,71 @@ impl App {
     /// `handle`, with the request given back for `warn_left_out`, without its body, whose memory goes as the handler is
     /// done.
     pub(crate) fn run(&self, request: Request) -> (Response, Request) {
+        let mut request = request;
+        let body = match self.pieces_limit(request.method(), request.raw_path()) {
+            Some(_) => request.take_body(),
+            None => Vec::new(),
+        };
+        match self.begin(request) {
+            Begun::Answered(response, request) => (response, request),
+            Begun::Taking(taking) => taking.run(self, &body),
+        }
+    }
+
+    /// How many requests' bodies go to sinks that haven't been let go of.
+    pub(crate) fn sinks(&self) -> usize {
+        self.sinks.load(Ordering::SeqCst)
+    }
+
+    /// Whether any route takes its body in pieces.
+    pub(crate) fn has_pieces(&self) -> bool {
+        self.routes.has_pieces()
+    }
+
+    /// The most bytes of the body of such a request, if its route takes the body in pieces.
+    pub(crate) fn pieces_limit(&self, method: Method, raw_path: &str) -> Option<u64> {
+        self.routes.pieces_limit(method, raw_path)
+    }
+
+    /// Runs the `before` filters and the handler on a request, and what follows them if that makes its response.
+    pub(crate) fn begin(&self, request: Request) -> Begun {
         let started = Instant::now();
         let mut request = request;
         for observer in &self.observers {
             observer.started(&request);
         }
-        let Dispatched { response, route, error } = self.dispatch(&mut request);
-        let response = self.routes.run_afters(&request, response);
+        let Dispatched { to, route, error } = self.dispatch(&mut request);
+        match to {
+            Destination::Answer(response) => {
+                let response = self.end(&request, response, route, error.as_ref(), started);
+                request.drop_body();
+                Begun::Answered(response, request)
+            }
+            Destination::Sink(sink) => {
+                let route = route.map(String::from);
+                let kept = self.set_aside();
+                Begun::Taking(Box::new(Taking::new(sink, request, route, started, kept, self.sinks.clone())))
+            }
+        }
+    }
+
+    /// Takes what each observer keeps on this thread for the request that leaves it.
+    pub(crate) fn set_aside(&self) -> Vec<Option<Box<dyn Any + Send>>> {
+        self.observers.iter().map(|observer| observer.set_aside()).collect()
+    }
+
+    /// Gives each observer back what it kept for the request that comes to this thread.
+    pub(crate) fn take_up(&self, kept: Vec<Option<Box<dyn Any + Send>>>) {
+        for (observer, kept) in self.observers.iter().zip(kept) {
+            if let Some(kept) = kept {
+                observer.take_up(kept);
+            }
+        }
+    }
+
+    /// What follows a request's handler, or the sink of its body: the `after` filters, the request log and the observers.
+    pub(crate) fn end(&self, request: &Request, response: Response, route: Option<&str>, error: Option<&HttpError>, started: Instant) -> Response {
+        let response = self.routes.run_afters(request, response);
         let elapsed = started.elapsed();
         // Before the observers end the request, so a logger's context still sees it, as OpenTelemetry's trace id.
         if self.log_requests {
@@ -274,13 +369,12 @@ impl App {
             info!(self.logs.requests, "{} {} {} {}.{:03}ms{}", request.method(), for_log(request.path(), false), response.status().code(), micros / 1000, micros % 1000, streamed);
         }
         if !self.observers.is_empty() {
-            let outcome = Outcome { response: &response, route, error: error.as_ref(), elapsed };
+            let outcome = Outcome { response: &response, route, error, elapsed };
             for observer in &self.observers {
-                observer.finished(&request, &outcome);
+                observer.finished(request, &outcome);
             }
         }
-        request.drop_body();
-        (response, request)
+        response
     }
 
     /// Logs the names of the headers that the server left out of the response to `request`, if there are any, in one
@@ -325,7 +419,7 @@ impl App {
             Ok(Some(response)) => return Dispatched::answered(response),
             Err(error) => {
                 let response = self.error_response(request, &error);
-                return Dispatched { response, route: None, error: Some(error) };
+                return Dispatched::failed(response, None, error);
             }
         }
         let method = request.method();
@@ -344,31 +438,35 @@ impl App {
                 }
                 let error = HttpError::new(Status::METHOD_NOT_ALLOWED, &format!("{} is not allowed here", method));
                 let response = self.error_response(request, &error).with_header("Allow", &names);
-                return Dispatched { response, route: None, error: Some(error) };
+                return Dispatched::failed(response, None, error);
             }
             Lookup::Missing => None,
         };
         match found {
             Some((handler, params, route)) => {
                 request.set_path_params(params);
-                match handler(request) {
-                    Ok(response) => Dispatched { response, route: Some(route), error: None },
+                let to = match handler {
+                    Handler::Whole(handler) => handler(request).map(Destination::Answer),
+                    Handler::Pieces(_, handler) => handler(request).map(|upload: Upload| upload.to),
+                };
+                match to {
+                    Ok(to) => Dispatched { to, route: Some(route), error: None },
                     Err(error) => {
                         let response = self.error_response(request, &error);
-                        Dispatched { response, route: Some(route), error: Some(error) }
+                        Dispatched::failed(response, Some(route), error)
                     }
                 }
             }
             None => {
                 let error = HttpError::not_found(&format!("no route for {}", request.path()));
                 let response = self.error_response(request, &error);
-                Dispatched { response, route: None, error: Some(error) }
+                Dispatched::failed(response, None, error)
             }
         }
     }
 
     /// The error's page, with the error's headers on it, which are checked with the response's as it is written.
-    fn error_response(&self, request: &Request, error: &HttpError) -> Response {
+    pub(crate) fn error_response(&self, request: &Request, error: &HttpError) -> Response {
         let mut response = self.error_page(request, error);
         for (name, value) in error.headers().iter() {
             if response.header(name).is_none() {

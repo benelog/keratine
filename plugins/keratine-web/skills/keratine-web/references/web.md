@@ -2,7 +2,7 @@
 
 Everything here is in the crate `keratine`, whose label is `@keratine//keratine-core:keratine`.
 
-Contents: [Routing](#routing), [Handlers and state](#handlers-and-state), [Request](#request), [Response](#response), [A body made as it is sent](#a-body-made-as-it-is-sent), [Server-sent events](#server-sent-events), [Errors](#errors), [Filters](#filters), [CORS](#cors), [Cookies and a login](#cookies-and-a-login), [The server](#the-server), [Stopping](#stopping), [HTTPS](#https), [Observers](#observers), [Compression](#compression), [Static files](#static-files), [What core leaves out](#what-core-leaves-out).
+Contents: [Routing](#routing), [Handlers and state](#handlers-and-state), [Request](#request), [A body taken as it comes](#a-body-taken-as-it-comes), [Response](#response), [A body made as it is sent](#a-body-made-as-it-is-sent), [Server-sent events](#server-sent-events), [Errors](#errors), [Filters](#filters), [CORS](#cors), [Cookies and a login](#cookies-and-a-login), [The server](#the-server), [Stopping](#stopping), [HTTPS](#https), [Observers](#observers), [Compression](#compression), [Static files](#static-files), [What core leaves out](#what-core-leaves-out).
 
 ## Routing
 
@@ -16,6 +16,7 @@ app.put("/todos/{id}", replace);
 app.patch("/todos/{id}", update);
 app.delete("/todos/{id}", remove);
 app.route(Method::Options, "/todos", |_: &Request| Ok(Response::no_content()));   // any method
+app.upload(Method::Put, "/files/{name}", 1 << 30, keep);     // its body as it comes, up to 1 GiB
 ```
 
 Each of these returns `&mut App`, so calls chain.
@@ -50,7 +51,7 @@ app.path("/api", |api| {
 });
 ```
 
-The closure gets a `&mut Routes`, which has `route`, `get`, `post`, `put`, `patch`, `delete`, `path`, `before` and `after`, each under the prefix, and nothing that sets the application, such as `config` or `on_error`.
+The closure gets a `&mut Routes`, which has `route`, `get`, `post`, `put`, `patch`, `delete`, `upload`, `path`, `before` and `after`, each under the prefix, and nothing that sets the application, such as `config` or `on_error`.
 So a module can take its group as `pub fn routes(api: &mut Routes, todos: TodoRepository)`.
 Inside a group, the pattern `"/"` is the prefix itself.
 Its `before` and `after` are for the paths under the prefix alone ([Filters](#filters)).
@@ -92,7 +93,7 @@ Building the app in a function of its dependencies, as above, lets a test build 
 
 ## Request
 
-The body has been read in full before the handler runs.
+The body has been read in full before the handler runs, but on a route of `app.upload` ([A body taken as it comes](#a-body-taken-as-it-comes)), where `body()` is empty.
 
 | Read | Method | When the input is wrong |
 |---|---|---|
@@ -176,9 +177,65 @@ app.post("/photos", with(&photos, |photos: &PhotoStore, req: &Request| {
 
 - `part.filename()` is `Some` for a file and `None` for a text. It is what the client says, as `../../etc/passwd`, so keep it as data and never use it as a path. `part.content_type()` is the client's word too: serve a kept file with a type of your own choosing, and with `Response::attachment` when it can be HTML or SVG.
 - `part.content()` is `&[u8]`, and `part.text()` an `Option<&str>`, `None` if it isn't UTF-8.
-- The whole body is in memory, up to `max_body_bytes` (10 MiB by default, 413 beyond), so raise that for larger files, and send ones larger than memory to an object store by a signed URL, or through a proxy.
+- The whole body is in memory, up to `max_body_bytes` (10 MiB by default, 413 beyond), so raise that for larger files. A file larger than memory is sent by itself, as a script's `fetch(url, {method: "PUT", body: file})` does, to a route of `app.upload` ([A body taken as it comes](#a-body-taken-as-it-comes)), or to an object store by a signed URL; the form's parser reads whole bodies alone.
 - Each `form_param`, `param` and `multipart` reads the body again. For files of many megabytes call `multipart` once and take the texts from its parts.
 - 1,000 parts and 8,192 bytes of header fields in each are the most. `kera_multipart::parse_within(req.content_type().unwrap_or(""), req.body(), &limits)` takes other limits, with `@keratine//kera-multipart:kera_multipart` in `deps`; the keratine-foundation skill has the rest of that crate.
+
+## A body taken as it comes
+
+For an upload that may not fit in memory, `app.upload(method, path, max_bytes, handler)` runs the handler once the request's head has come, and the handler returns an `Upload` that takes the body:
+
+```rust
+use keratine::{HttpError, Method, Request, Response, Upload};
+
+// curl -T big.iso http://127.0.0.1:8080/files/big
+app.upload(Method::Put, "/files/{name}", 8 << 30, with(&files, |files: &Files, req: &Request| {
+    let id = files.check_name(req.path_param("name")?)?;         // an error here answers before the body is sent
+    let state = (files.create(&id)?, Sha256::new());             // what the pieces add to
+    let piece = |(file, hash): &mut (Draft, Sha256), piece: &[u8]| {
+        hash.update(piece);
+        file.write_all(piece)?;                                  // an error answers and drops the state
+        Ok(())
+    };
+    Ok(Upload::fold(state, piece, move |(file, hash)| {          // the body is whole
+        file.keep()?;
+        Ok(Response::text(to_hex(&hash.finish())).with_status(Status::CREATED))
+    }))
+}));
+```
+
+- `max_bytes` is this route's own limit, a `u64`, in place of `max_body_bytes`: 413 before the handler runs when `Content-Length` says more, and in the middle when a body without one passes it.
+- The handler, the `before` filters and `guarded` see the head alone, so a request that they refuse is refused before its body is sent, and a client that waits for `100 Continue` gets it only once the handler has returned a sink. `guarded(guard, handler)` and `with(&state, handler)` work as for any handler.
+- A piece is what has come: at most some 64 KiB, never empty, cut anywhere (in the middle of a line or of a UTF-8 character), and borrowed for the call alone.
+- A worker is held only while a piece is handled, so uploads don't use up `workers`. The next piece is read when the last has been taken, so a slow handler holds its client back.
+- The state is dropped without the end when the client leaves halfway, stops sending for `body_timeout` (408), passes the limit, or a piece fails. Undo there, in the state's `Drop`, what only a whole body should leave, as `Draft` above removes its file unless `keep` was called; the drop runs on a worker, or, once `stop_timeout` has run out, before `stop` returns, which waits up to 250 ms for one that a worker has in hand.
+- `Upload::answer(response)` answers without the body, as for a file that is there already. The rest of the body is dropped, and an HTTP/1.1 connection closes.
+- A handler that needs more than two closures implements `BodySink` and returns `Upload::to(sink)`:
+
+```rust
+use keratine::{BodySink, BodyWaker, HandlerResult, HttpError, Response, Taken};
+
+impl BodySink for Relay {
+    fn take(&mut self, piece: &[u8], waker: &BodyWaker) -> Result<Taken, HttpError> {
+        if !self.looks_right(piece) {
+            return Ok(Taken::Answer(Response::text("not an image").with_status(Status(415))));   // before the body ends
+        }
+        self.queue.push(piece.to_vec());                    // the piece is always taken whole
+        if self.queue.is_full() {
+            self.queue.wake_when_empty(waker.clone());      // another thread calls waker.wake()
+            return Ok(Taken::NotYet);                       // no more pieces and no finish until then, and no worker is held
+        }
+        Ok(Taken::More)
+    }
+
+    fn finish(self: Box<Self>) -> HandlerResult {           // only for a whole body
+        Ok(Response::no_content())
+    }
+}
+```
+
+- A wake may come for a `NotYet` that is over, so `take` can be called a little before the sink is ready: keep the piece, or say `NotYet` again.
+- In a test, `app.handle(Request::new(Method::Put, "/files/a").with_body(bytes))` gives the sink the body in pieces of 64 KiB.
 
 ## Response
 
@@ -582,9 +639,9 @@ server.join();                            // waits for it; server.stop() ends it
 |---|---|---|
 | `workers` | 4 a processor, 8 to 256 (32 on 8 cores; 8 under `docker run --cpus 1`, since a container's CPU quota counts as its processors, rounded up) | Requests being read, handled and answered at once. A connection that waits for bytes holds no worker. Workers past the processors cover handlers that wait, such as on a database, and cost the others little, since they wait in shards of their own |
 | `max_head_bytes` | 16 KiB | The request line and header fields together; 431 beyond |
-| `max_body_bytes` | 10 MiB | The body; 413 beyond |
+| `max_body_bytes` | 10 MiB | The body; 413 beyond. A route of `app.upload` has its own limit instead |
 | `head_timeout` | 10 s | The whole head; 408 when it runs out |
-| `body_timeout` | 60 s | The whole body; 408 |
+| `body_timeout` | 60 s | The whole body; 408. On a route of `app.upload`, each wait for more of it, and not the whole |
 | `write_timeout` | 30 s | How long a response waits with its client taking none of it, before the connection is cut; it starts again each time the client takes some, so a slow download goes on. Over HTTP/2 it holds for each stream, which is reset with `CANCEL`; streams that wait for the connection's window alone share it in turns, and any of them that sends starts it again for all. A response that waits holds no worker, but stays in memory until its client has read it, within `max_unsent_bytes`. A body made as it is sent is held to the same while a piece of it waits, and to nothing while it has none. A client that vanishes without closing follows it too: see below |
 | `idle_timeout` | 10 s | A kept-alive connection waiting for its next request: one that hasn't begun it `head_timeout` after that is closed, without a response. A request that begins, however late, has `head_timeout` for its head from its first byte |
 | `http2` | `false` | Also serve HTTP/2 with prior knowledge on a cleartext port (a client that opens with the preface), as a proxy or a gRPC client without TLS speaks. A TLS port offers HTTP/2 by ALPN whatever this says |
@@ -593,7 +650,7 @@ server.join();                            // waits for it; server.stop() ends it
 | `stop_timeout` | 5 s | How long `stop`, `stop_after` and `stop_on` let the requests in hand finish before they cut what is left |
 | `drain_after_signal` | 0 | How long `stop_on` goes on accepting and serving after the signal, telling each client to go elsewhere, before it stops; for Kubernetes, see [Stopping](#stopping) |
 | `max_connections` | `ulimit -n` less a quarter, at most 1,024 less | Connections open at once over every listener. At the limit the server stops accepting, and new connections wait in the kernel's backlog until one closes, one that was refused or sent away with GOAWAY included, which may stay open for a second or more to drop what its client still sends; the descriptors left over are the program's, for files and database connections. `usize::MAX` for none but the descriptors. It follows the soft limit, which the server can't raise to the hard one, so when the soft one is lower (1,024 under systemd's default) the server logs at startup a warning that names the `ulimit -n` or `LimitNOFILE=` that raises it |
-| `max_buffered_bytes` | A quarter of the memory (the control group's limit, `memory.max` or v1's `memory.limit_in_bytes`, or the machine's), 1 GiB if unknown; at least `max_body_bytes` | Request bodies held at once over every connection, HTTP/1.1 and HTTP/2: each counts from its head, at its `Content-Length` or as it comes, until its response is written. One that doesn't fit gets 503 with `Retry-After: 1`, before it is sent if the client waits for `100 Continue`. Raise it with `max_body_bytes` for large uploads from many clients |
+| `max_buffered_bytes` | A quarter of the memory (the control group's limit, `memory.max` or v1's `memory.limit_in_bytes`, or the machine's), 1 GiB if unknown; at least `max_body_bytes` | Request bodies held at once over every connection, HTTP/1.1 and HTTP/2: each counts from its head, at its `Content-Length` or as it comes, until its response is written. One that doesn't fit gets 503 with `Retry-After: 1`, before it is sent if the client waits for `100 Continue`. A body that an `app.upload` route takes as it comes counts for 64 KiB at most. Raise it with `max_body_bytes` for large bodies from many clients |
 | `max_queued_requests` | 4,096 | HTTP/2 requests that have come whole and wait for a worker, over every connection; 503 with `Retry-After: 1` past it. An HTTP/1.1 request waits in its socket, unread, which costs nothing, so `workers` bounds HTTP/1.1 alone |
 | `max_unsent_bytes` | A quarter of the memory, as `max_buffered_bytes`; 1 GiB if unknown | Responses held at once for clients that read slowly, over every connection, HTTP/1.1 and HTTP/2, besides the largest of them, so that a single one of any size always goes. Past it, the one that would wait longest at the rate its client has taken it is cut: its connection over HTTP/1.1, its stream over HTTP/2, with `CANCEL`. A response that goes as it is written doesn't count. A `&'static [u8]` body, as a static file's, counts only for what is copied of it to be sent: up to 64 KiB, and over HTTP/2 the frames that wait for the socket. Raise it for large downloads to many slow clients; `usize::MAX` for no limit |
 
@@ -693,7 +750,9 @@ app.observe(Slow);
 `Outcome` has `response`, `route` (the pattern that ran, such as `/api/todos/{id}`, or `None`), `error` and `elapsed`, which for a body made as it is sent is the time to its head.
 `started(&self, &Request)` and `refused(&self, &Refused)` have empty defaults; `refused` is called for a request that the server answered before it was whole.
 `Refused` has `status`, `method` and `target` (`None` if the head couldn't be read), `peer`, `is_secure`, with `scheme()` over it as `Request` has, and `elapsed`.
-`started` and `finished` come on the thread that runs the request, with nothing else on it in between.
+`started` and `finished` come on the thread that runs the request, with nothing else on it in between, but on a route of `app.upload`, whose pieces go to whichever worker is free.
+There the server calls `set_aside(&self) -> Option<Box<dyn Any + Send>>` as it lets go of the request on a thread, and `take_up(&self, kept)` with what it gave on the next, so an observer that keeps something in a thread-local moves it with them; both do nothing by default.
+An upload whose client left halfway has no `finished`.
 An observer must not panic.
 
 ## Compression

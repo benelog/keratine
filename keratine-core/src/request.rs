@@ -6,7 +6,8 @@ use kera_multipart::{Form, Part};
 
 use crate::{percent, url, Headers, HttpError, Method, Status};
 
-/// An HTTP request, with its body read in full.
+/// An HTTP request, with its body read in full; for a handler of `App::upload`, which takes the body as it comes, its head
+/// alone, with an empty body.
 #[derive(Debug, Clone)]
 pub struct Request {
     method: Method,
@@ -105,6 +106,10 @@ impl Request {
 
     pub(crate) fn drop_body(&mut self) {
         self.body = Vec::new();
+    }
+
+    pub(crate) fn take_body(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.body)
     }
 
     pub(crate) fn set_path_params(&mut self, params: Vec<(String, String)>) {

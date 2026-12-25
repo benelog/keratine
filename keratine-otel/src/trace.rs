@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -85,7 +86,8 @@ struct Inner {
 /// Turns requests and statements into spans, and sends them. Clones share one exporter.
 ///
 /// It is a `RequestObserver` for `App::observe` and a `StatementObserver` for `Database::observed`; the two meet in
-/// a thread-local, since Keratine serves a request on one thread from its first byte to its last.
+/// a thread-local, since Keratine serves a request on one thread from its first byte to its last, or, for one whose body
+/// comes in pieces, tells the observer as the request goes from one thread to another.
 #[derive(Clone)]
 pub struct Otel {
     inner: Arc<Inner>,
@@ -356,6 +358,18 @@ impl RequestObserver for Otel {
             span.fail(kind, message);
         }
         self.export(span);
+    }
+
+    /// The span of a request whose body comes in pieces goes from thread to thread with it, so that the statements that a
+    /// piece runs are the request's.
+    fn set_aside(&self) -> Option<Box<dyn Any + Send>> {
+        let current = CURRENT.with(|slot: &Cell<Option<Current>>| slot.take())?;
+        Some(Box::new(current))
+    }
+
+    fn take_up(&self, kept: Box<dyn Any + Send>) {
+        let current = kept.downcast_ref::<Current>().copied();
+        CURRENT.with(|slot: &Cell<Option<Current>>| slot.set(current));
     }
 
     /// A request that the server refused before it was whole is a trace of its own: its `traceparent`, if it had

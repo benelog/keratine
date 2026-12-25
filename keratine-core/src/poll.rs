@@ -39,6 +39,9 @@ pub(crate) enum Interest {
     /// The first time its peer ends its side or it breaks, and then nothing until it is armed again; what comes to be read
     /// stays unread.
     OnceGone,
+    /// The first time it breaks, as when its peer resets it, and then nothing until it is armed again; that its peer ended its
+    /// side stays to be read behind what came before.
+    OnceBroken,
     /// Nothing, while it stays in the set.
     Paused,
 }
@@ -51,6 +54,8 @@ impl Interest {
             Interest::OnceBoth => EPOLLIN | EPOLLOUT | EPOLLONESHOT,
             Interest::OnceWriting => EPOLLOUT | EPOLLONESHOT,
             Interest::OnceGone => EPOLLRDHUP | EPOLLONESHOT,
+            // Linux reports an error and a hang-up whatever is asked for (epoll_ctl(2)).
+            Interest::OnceBroken => EPOLLONESHOT,
             Interest::Paused => 0,
         }
     }

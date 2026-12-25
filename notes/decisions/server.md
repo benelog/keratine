@@ -117,7 +117,7 @@ Options weighed:
   Rejected: Rattle has none, and handlers that are plain functions are simpler to write and to prove.
 
 Until #63 a parked connection's buffered bytes counted against nothing but its own limits, so a thousand clients that each sent most of a 10 MiB body held up to 10 GiB between them, and nothing limited connections but the process's descriptors.
-`max_buffered_bytes` and `max_connections` bound both now ("Limits on connections, bodies and waiting requests (#63)" in `decisions/limits.md`); a proxy in front, which buffers to disk, is still the remedy for large uploads from many clients.
+`max_buffered_bytes` and `max_connections` bound both now ("Limits on connections, bodies and waiting requests (#63)" in `decisions/limits.md`); a route of `App::upload` (#188), or a proxy in front, which buffers to disk, is the remedy for large uploads from many clients.
 
 ## Where it listens, in the log and in the error (#169)
 

@@ -1410,3 +1410,21 @@ How much of the body is copied behind the head over HTTP/1.1, up to 64 KiB with 
 
 The second is what `kera-multipart` does, about 0.8 ns a byte there; almost no byte of a file is the CR that a delimiter starts with.
 A dev build of the first took 46 ms for the same file from Chrome.
+
+## A 1 GiB upload, taken as it comes (#188)
+
+Measured on 25 December 2026 on the 8-core laptop, a Core Ultra 7 258V with Linux 7.0, at a load average of 8 to 30, with `example-stream` at `--config=release`.
+`curl` 8.18.0 sent a file of 1,073,741,824 random bytes with `-T` to `/sha256`, whose sink hashes each piece with `kera-sha`, over HTTP/1.1 with its `Content-Length`, over HTTP/1.1 with `-H 'Transfer-Encoding: chunked'`, and with `--http2-prior-knowledge`.
+Each run had a server of its own, whose peak is its `VmHWM`; it held 1.3 to 1.5 MB before the request.
+Every answer was `sha256sum`'s hash of the file.
+
+| Three runs of each | Peak resident memory | Rate | The server's processor time |
+|---|---|---|---|
+| HTTP/1.1, with a length | 2.3, 2.4 and 2.4 MB | 143, 143 and 152 MB/s | 7.7, 7.7 and 7.4 s |
+| HTTP/1.1, in chunks | 4.2, 5.4 and 6.1 MB | 139, 141 and 136 MB/s | 7.9, 7.9 and 8.0 s |
+| HTTP/2 | 3.7, 3.5 and 3.7 MB | 120, 131 and 120 MB/s | 9.7, 9.5 and 9.5 s |
+
+The sink is what the rate waits for: one worker at a time hashes, at about 150 MB a second.
+A body in memory would have taken the gigabyte.
+
+A hundred uploads at once of 400,000 bytes, each held to 40 KB a second by `--limit-rate`, half over each protocol, on the default 32 workers: `GET /` beside them took 0.4 to 0.6 ms, each upload ended after some ten seconds with the right hash, and the server's peak was 8.5 MB.

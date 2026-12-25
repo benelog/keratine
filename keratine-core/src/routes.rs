@@ -1,6 +1,7 @@
 use crate::app::{BeforeResult, HandlerResult};
-use crate::router::{Lookup, PathPattern, PathSegments, Router};
-use crate::{Method, Request, Response};
+use crate::router::{Handler, Lookup, PathPattern, PathSegments, Router};
+use crate::upload::Upload;
+use crate::{HttpError, Method, Request, Response};
 
 type Before = Box<dyn Fn(&Request) -> BeforeResult + Send + Sync>;
 type After = Box<dyn Fn(&Request, Response) -> Response + Send + Sync>;
@@ -62,7 +63,17 @@ impl Routes {
         F: Fn(&Request) -> HandlerResult + Send + Sync + 'static,
     {
         let full = self.full_path(path);
-        self.router.add(method, &full, Box::new(handler));
+        self.router.add(method, &full, Handler::Whole(Box::new(handler)));
+        self
+    }
+
+    /// `App::upload`, under the group's prefix.
+    pub fn upload<F>(&mut self, method: Method, path: &str, max_bytes: u64, handler: F) -> &mut Routes
+    where
+        F: Fn(&Request) -> Result<Upload, HttpError> + Send + Sync + 'static,
+    {
+        let full = self.full_path(path);
+        self.router.add(method, &full, Handler::Pieces(max_bytes, Box::new(handler)));
         self
     }
 
@@ -181,5 +192,14 @@ impl Routes {
 
     pub(crate) fn find(&self, method: Method, raw_path: &str) -> Lookup<'_> {
         self.router.find(method, raw_path)
+    }
+
+    /// Whether any route takes its body in pieces.
+    pub(crate) fn has_pieces(&self) -> bool {
+        self.router.has_pieces
+    }
+
+    pub(crate) fn pieces_limit(&self, method: Method, raw_path: &str) -> Option<u64> {
+        self.router.pieces_limit(method, raw_path)
     }
 }

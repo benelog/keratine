@@ -48,6 +48,9 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 * **Forms with files.**
   `req.multipart()?` gives the parts of a browser's `multipart/form-data` as slices of the body, with no copy, and answers 400 with what was wrong; `form_param` finds its texts as it does a plain form's.
   The parser, `kera-multipart`, has contracts that the build proves: no body can panic it, and the parts it gives are the body, with nothing left out.
+* **Uploads larger than memory.**
+  `app.upload(Method::Put, "/files/{name}", 1 << 40, handler)` runs its handler on the request's head, which refuses or gives a sink, and the server gives the sink the body as it comes, some 64 KiB at a time, over HTTP/1.1 and HTTP/2.
+  A worker is held only while a piece is handled, so a server has many more slow uploads than threads, and a sink that isn't ready holds its own client back.
 * **JSON from one list of fields.**
   `json_fields!(Todo { id: "id", created_at: "createdAt" })` writes the code that turns a struct into JSON and reads it back, or one of the two alone, and a field of the struct that the list forgets is a compile error.
   A body that doesn't fit answers 400 with the path to what is wrong, as `field '[2].title' is not a string`.
@@ -119,7 +122,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 | `kera-template` | `kera_template` | HTML and text templates, compiled at build time into typed Rust functions |
 | `kera-embed` | `kera_embed` | Files built into a program at build time, in place of `include_bytes!`, each with its SHA-256 and, if asked, a gzip copy |
 | `example-todo` | | A todo list with a JSON API and a page from a template, on SQLite, MySQL, PostgreSQL or a libSQL server by a URL |
-| `example-stream` | | An export and server-sent events whose bodies are made as they are sent, for `curl -N`, and a page that shows the events |
+| `example-stream` | | An export and server-sent events whose bodies are made as they are sent, for `curl -N`, a page that shows the events, and `/sha256`, which hashes an upload of any size as it comes |
 | `starter/web`, `starter/sqlite` | | Two applications to copy as the start of a new one, each a Bazel module of its own |
 
 ## Requirements
@@ -549,7 +552,7 @@ A handler tells HTTPS from cleartext with `req.is_secure()` or `req.scheme()`, f
 The TLS port offers `h2` and then `http/1.1` by ALPN, so a browser gets HTTP/2 with no setting, and `Tls::http2(false)` offers `http/1.1` alone; `ServerConfig::http2`, which serves HTTP/2 with prior knowledge in cleartext, stays off by default, since there the first bytes choose for any client.
 `example-todo` serves HTTPS on 8443 beside HTTP with `--cert chain.pem --key key.pem`, and `keratine-tls/README.md` has the commands that make a certificate for `localhost` and fetch its API with `curl --cacert`.
 
-A proxy in front is still better for reloading a certificate without a restart, several certificates chosen by `server_name`, ACME, client certificates, TLS 1.2 for old clients, an RSA certificate, and large uploads from many clients, which it buffers to disk.
+A proxy in front is still better for reloading a certificate without a restart, several certificates chosen by `server_name`, ACME, client certificates, TLS 1.2 for old clients, and an RSA certificate.
 Redirecting cleartext to HTTPS is a `before` filter that the application writes, as `notes/decisions/https.md` ("HTTPS: TLS from a crate beside the server (#39)") says with the rest.
 
 ## Tracing
@@ -798,6 +801,7 @@ The crypto crates' constant time, and that their secrets are wiped, are not prov
   - `docker stop` of a container running `example-todo` ends it with exit code 0 in about a quarter of a second, under runc, where it is PID 1, and under gVisor's runsc, where before it was killed with 137 and 143.
   - A request in flight at the signal gets its whole response, and an idle HTTPS connection gets close_notify; "Stopping on a signal, within a deadline (#56)" in `notes/decisions/stopping.md` lists the runs.
   - `curl -N` shows each row of `example-stream`'s `/export` and each event of its `/events` as it is made, over HTTP/1.1 and with `--http2-prior-knowledge`.
+  - `curl -T` sends a 1 GiB file to `example-stream`'s `/sha256` over HTTP/1.1, in chunks and with a length, and over HTTP/2, and gets `sha256sum`'s hash from a server that holds at most 6.1 MB at its peak; `notes/load.md` has the runs.
   - Headless Chrome shows the events of `example-stream`'s page over HTTP/1.1, and after a restart of the server comes back by itself with its `Last-Event-ID` and misses none; "Server-sent events (#181)" in `notes/decisions/responses.md` has the run.
   - With `--drain 3`, `example-todo` answers `curl` with `Connection: close`, and over HTTP/2, for the 3 seconds after SIGTERM, then refuses a connection and exits 0; "Draining before stopping, for Kubernetes (#62)" in `notes/decisions/stopping.md` lists the runs.
   - On a kind cluster under load from outside, a rollout of three pods of `example-todo` failed 42 to 68 requests with no drain, each refused or closed before its answer, and none with `--drain 3` or `--drain 15`; the same section lists the runs, and `tools/rollout/run.sh` repeats them.

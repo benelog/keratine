@@ -1697,3 +1697,297 @@ fn the_rules_read_the_preface_and_the_states() {
     assert_eq!(rules::setting_fault(5, 16384), None);
     assert_eq!(rules::setting_fault(9, u32::MAX), None);
 }
+
+// ---- Bodies that the caller takes in pieces
+
+/// A `HeadCheck` that takes the bodies of `/up` in pieces, 200,000 bytes of them at most.
+struct InPieces;
+
+impl HeadCheck for InPieces {
+    fn refusal(&self, _: &RequestHead) -> Option<u16> {
+        None
+    }
+
+    fn takes_pieces(&self, head: &RequestHead) -> Option<u64> {
+        if head.path == b"/up" { Some(200_000) } else { None }
+    }
+}
+
+fn start_in_pieces(config: ServerConfig) -> (ServerConnection, Client, Instant) {
+    let (mut server, client, now) = start(config);
+    server.set_head_check(std::sync::Arc::new(InPieces));
+    (server, client, now)
+}
+
+/// The heads given out before their bodies, and nothing else.
+fn heads_out(server: &mut ServerConnection) -> Vec<u32> {
+    let events = server.take_events();
+    assert!(events.iter().all(|event| matches!(event, Event::Head { .. })));
+    events.iter().map(|event| event.stream()).collect()
+}
+
+fn piece(bytes: &[u8], is_last: bool) -> Result<BodyPart, H2Error> {
+    Ok(BodyPart::Piece { bytes: bytes.to_vec(), is_last })
+}
+
+/// The sum of the WINDOW_UPDATEs for `stream`.
+fn granted(bytes: &[u8], stream: u32) -> u32 {
+    let updates = frames(bytes).into_iter().filter(|(header, _)| header.kind == frame::WINDOW_UPDATE && header.stream == stream);
+    updates.map(|(_, payload)| frame::window_update(&payload).unwrap()).sum()
+}
+
+#[test]
+fn a_body_is_given_in_pieces_as_it_comes() {
+    // `max_body_bytes` is for bodies taken whole: the check's own limit bounds this one.
+    let (mut server, mut client, now) = start_in_pieces(ServerConfig { max_body_bytes: 100, ..ServerConfig::default() });
+    server.receive(&client.post(1, 1000), now).unwrap();
+    assert_eq!(heads_out(&mut server), [1]);
+    assert_eq!(server.in_hand(), 1);
+    assert!(!server.has_body_part(1));
+    server.accept_body(1, now).unwrap();
+    assert_eq!(server.take_body(1, now), Ok(BodyPart::Waiting));
+    // What came in several frames is one piece.
+    server.receive(&data(1, &[1u8; 300], false), now).unwrap();
+    server.receive(&data(1, &[2u8; 200], false), now).unwrap();
+    assert!(server.has_body_part(1));
+    let expected = [[1u8; 300].as_slice(), [2u8; 200].as_slice()].concat();
+    assert_eq!(server.take_body(1, now), piece(&expected, false));
+    assert!(!server.has_body_part(1));
+    assert_eq!(server.take_body(1, now), Ok(BodyPart::Waiting));
+    // The last piece says so, and nothing comes after it.
+    server.receive(&data(1, &[3u8; 500], true), now).unwrap();
+    assert_eq!(server.take_body(1, now), piece(&[3u8; 500], true));
+    assert!(!server.has_body_part(1));
+    assert_eq!(server.take_body(1, now), Ok(BodyPart::Waiting));
+    assert!(server.take_events().is_empty());
+    server.respond(1, 201, &[], Vec::new(), now).unwrap();
+    assert_eq!(statuses(&mut server, &mut client), [seen(1, "201", true)]);
+    assert_eq!(server.open_streams(), 0);
+    // One that ends with its head comes whole, and one of another path too.
+    let fields = [(":method", "PUT"), (":scheme", "http"), (":path", "/up")];
+    let mut bytes = client.headers(3, &fields, true);
+    bytes.extend_from_slice(&client.headers(5, &[(":method", "PUT"), (":scheme", "http"), (":path", "/")], false));
+    bytes.extend_from_slice(&data(5, b"whole", true));
+    server.receive(&bytes, now).unwrap();
+    let whole = requests(&mut server);
+    assert_eq!((whole[0].0, whole[0].2.as_slice()), (3, b"".as_slice()));
+    assert_eq!((whole[1].0, whole[1].2.as_slice()), (5, b"whole".as_slice()));
+}
+
+#[test]
+fn trailers_and_an_empty_frame_end_a_body_in_pieces_with_an_empty_one() {
+    let (mut server, mut client, now) = start_in_pieces(ServerConfig::default());
+    for (id, has_trailers) in [(1, true), (3, false)] {
+        server.receive(&client.headers(id, &[(":method", "PUT"), (":scheme", "http"), (":path", "/up")], false), now).unwrap();
+        assert_eq!(heads_out(&mut server), [id]);
+        server.accept_body(id, now).unwrap();
+        server.receive(&data(id, b"abc", false), now).unwrap();
+        assert_eq!(server.take_body(id, now), piece(b"abc", false));
+        let end = if has_trailers { client.headers(id, &[("x-sum", "7")], true) } else { data(id, b"", true) };
+        server.receive(&end, now).unwrap();
+        assert!(server.has_body_part(id));
+        assert_eq!(server.take_body(id, now), piece(b"", true));
+        server.respond(id, 204, &[], Vec::new(), now).unwrap();
+    }
+    assert_eq!(server.open_streams(), 0);
+}
+
+#[test]
+fn a_body_in_pieces_opens_its_window_as_the_caller_takes_it() {
+    let (mut server, mut client, now) = start_in_pieces(ServerConfig { connection_window: 100_000, ..ServerConfig::default() });
+    let mut bytes = client.post(1, 200_000);
+    bytes.extend_from_slice(&client.headers(3, &[(":method", "PUT"), (":scheme", "http"), (":path", "/")], false));
+    server.receive(&bytes, now).unwrap();
+    assert_eq!(server.take_events().len(), 1);
+    server.accept_body(1, now).unwrap();
+    server.take_output();
+    // The whole window comes, and only the connection's goes back: another stream isn't held back by this one.
+    for _ in 0..3 {
+        server.receive(&data(1, &[7u8; 16_384], false), now).unwrap();
+    }
+    server.receive(&data(1, &[7u8; 16_383], false), now).unwrap();
+    let out = server.take_output();
+    assert_eq!((granted(&out, 0) >= 50_000, granted(&out, 1)), (true, 0));
+    server.receive(&data(3, &[1u8; 16_384], false), now).unwrap();
+    // Not as the piece is taken either, while the caller has it in its hands.
+    assert_eq!(server.take_body(1, now), piece(&[7u8; 65_535], false));
+    assert_eq!(granted(&server.take_output(), 1), 0);
+    // It comes back for more, and the window opens, without a call of `receive`.
+    assert_eq!(server.take_body(1, now), Ok(BodyPart::Waiting));
+    assert_eq!(granted(&server.take_output(), 1), 65_535);
+    // A client that sends past its window has its stream reset, and the caller hears of it.
+    for _ in 0..4 {
+        server.receive(&data(1, &[7u8; 16_384], false), now).unwrap();
+    }
+    assert_eq!(rst_code(&server.take_output(), 1), Some(ErrorCode::FLOW_CONTROL_ERROR.0));
+    assert!(server.has_body_part(1));
+    assert!(matches!(server.take_body(1, now), Err(H2Error::ResetHere(ErrorCode::FLOW_CONTROL_ERROR, _))));
+    assert_eq!(server.in_hand(), 1);
+    server.refuse(1, now);
+    assert_eq!(server.in_hand(), 0);
+    assert!(!server.has_output());
+}
+
+#[test]
+fn padding_of_a_body_in_pieces_goes_back_to_the_window_too() {
+    let (mut server, mut client, now) = start_in_pieces(ServerConfig::default());
+    server.receive(&client.post(1, 200_000), now).unwrap();
+    server.accept_body(1, now).unwrap();
+    server.take_output();
+    let mut padded = vec![255u8];
+    padded.extend_from_slice(b"x");
+    padded.extend_from_slice(&[0u8; 255]);
+    let mut back = 0;
+    for _ in 0..1000 {
+        server.receive(&raw(frame::DATA, frame::PADDED, 1, &padded), now).unwrap();
+        assert_eq!(server.take_body(1, now), piece(b"x", false));
+        back += granted(&server.take_output(), 1);
+    }
+    // 257,000 bytes came, more than the window, and all but the last half window has gone back.
+    assert!(back >= 257_000 - 32_768, "{} came back", back);
+}
+
+#[test]
+fn a_body_in_pieces_past_its_limit_is_answered() {
+    let (mut server, mut client, now) = start_in_pieces(ServerConfig::default());
+    // One whose length says so never reaches the caller as a head.
+    server.receive(&client.post(1, 200_001), now).unwrap();
+    assert!(matches!(server.take_events().as_slice(), [Event::TooLarge { stream: 1, .. }]));
+    server.respond(1, 413, &[], Vec::new(), now).unwrap();
+    // One without a length is found out as it comes, after 200,000 bytes were taken.
+    server.receive(&client.headers(3, &[(":method", "PUT"), (":scheme", "http"), (":path", "/up")], false), now).unwrap();
+    assert_eq!(heads_out(&mut server), [3]);
+    server.accept_body(3, now).unwrap();
+    for _ in 0..200 {
+        server.receive(&data(3, &[7u8; 1000], false), now).unwrap();
+        assert_eq!(server.take_body(3, now), piece(&[7u8; 1000], false));
+    }
+    assert_eq!(server.take_body(3, now), Ok(BodyPart::Waiting));
+    server.receive(&data(3, &[7u8; 1], false), now).unwrap();
+    assert!(server.has_body_part(3));
+    assert_eq!(server.take_body(3, now), Ok(BodyPart::TooLarge));
+    assert!(server.take_events().is_empty());
+    server.take_output();
+    server.respond(3, 413, &[], b"no".to_vec(), now).unwrap();
+    let out = server.take_output();
+    assert_eq!(data_of(&out, 3), (b"no".to_vec(), true));
+    assert_eq!(rst_code(&out, 3), Some(ErrorCode::NO_ERROR.0));
+    // A length that the body doesn't keep to resets the stream.
+    let mut bytes = client.post(5, 10);
+    bytes.extend_from_slice(&data(5, b"short", true));
+    server.receive(&bytes, now).unwrap();
+    assert_eq!(heads_out(&mut server), [5]);
+    assert!(matches!(server.accept_body(5, now), Err(H2Error::ResetHere(ErrorCode::PROTOCOL_ERROR, _))));
+    server.refuse(5, now);
+    assert_eq!(server.open_streams(), 0);
+}
+
+#[test]
+fn a_caller_may_answer_before_a_body_in_pieces_has_come() {
+    let (mut server, mut client, now) = start_in_pieces(ServerConfig::default());
+    // Without the body, whose 100 then never goes.
+    server.receive(&asking(&mut client, 1, 5, "100-continue", false), now).unwrap();
+    assert_eq!(heads_out(&mut server), [1]);
+    assert!(!server.has_output());
+    server.respond(1, 401, &[], Vec::new(), now).unwrap();
+    let out = server.take_output();
+    assert_eq!(rst_code(&out, 1), Some(ErrorCode::NO_ERROR.0));
+    assert_eq!(client.heads(&out).len(), 1);
+    // With it, the 100 goes as the caller says so.
+    server.receive(&asking(&mut client, 3, 5, "100-continue", false), now).unwrap();
+    server.accept_body(3, now).unwrap();
+    server.accept_body(3, now).unwrap();
+    assert_eq!(statuses(&mut server, &mut client), [seen(3, "100", false)]);
+    // Halfway, while the response waits for the client's window, the rest is dropped and its window goes back.
+    server.receive(&settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 0)]), now).unwrap();
+    server.receive(&client.headers(5, &[(":method", "PUT"), (":scheme", "http"), (":path", "/up")], false), now).unwrap();
+    server.accept_body(5, now).unwrap();
+    server.receive(&data(5, &[7u8; 100], false), now).unwrap();
+    server.respond(5, 400, &[], b"no".to_vec(), now).unwrap();
+    server.take_output();
+    for _ in 0..3 {
+        server.receive(&data(5, &[7u8; 16_000], false), now).unwrap();
+    }
+    assert!(granted(&server.take_output(), 5) > 32_000);
+    server.receive(&window_update(5, 10), now).unwrap();
+    let out = server.take_output();
+    assert_eq!(data_of(&out, 5), (b"no".to_vec(), true));
+    assert_eq!(rst_code(&out, 5), Some(ErrorCode::NO_ERROR.0));
+}
+
+#[test]
+fn a_client_that_leaves_a_body_in_pieces_is_told_of() {
+    let (mut server, mut client, now) = start_in_pieces(ServerConfig { max_concurrent_streams: 1, ..ServerConfig::default() });
+    server.receive(&client.post(1, 100), now).unwrap();
+    server.accept_body(1, now).unwrap();
+    server.receive(&data(1, b"abc", false), now).unwrap();
+    assert!(server.is_in_hand(1));
+    server.receive(&rst(1, ErrorCode::CANCEL), now).unwrap();
+    assert!(server.has_body_part(1) && !server.is_in_hand(1));
+    assert_eq!(server.take_body(1, now), Err(H2Error::Reset(ErrorCode::CANCEL)));
+    // Until the caller has let go of what took the body, the stream counts.
+    server.take_output();
+    server.receive(&client.post(3, 100), now).unwrap();
+    assert_eq!(rst_code(&server.take_output(), 3), Some(ErrorCode::REFUSED_STREAM.0));
+    server.refuse(1, now);
+    assert!(!server.has_output());
+    server.take_events();
+    server.receive(&client.post(5, 100), now).unwrap();
+    assert_eq!(heads_out(&mut server), [5]);
+    server.accept_body(5, now).unwrap();
+    // So with a connection that ends, for either reason.
+    server.abandon();
+    assert!(server.has_body_part(5));
+    assert_eq!(server.take_body(5, now), Err(H2Error::Closed));
+    server.refuse(5, now);
+    assert_eq!(server.open_streams(), 0);
+}
+
+#[test]
+fn a_wait_for_more_of_a_body_in_pieces_is_bounded_and_the_callers_own_time_is_not() {
+    let (mut server, mut client, start) = start_in_pieces(ServerConfig::default());
+    let at = |seconds: u64| start + Duration::from_secs(seconds);
+    server.receive(&client.post(1, 100), at(0)).unwrap();
+    // Before the caller has said that it wants the body, no time runs.
+    server.expire(at(100));
+    server.accept_body(1, at(100)).unwrap();
+    server.expire(at(159));
+    server.receive(&data(1, b"a", false), at(159)).unwrap();
+    server.expire(at(300));
+    assert_eq!(server.take_body(1, at(300)), piece(b"a", false));
+    server.expire(at(500));
+    assert_eq!(server.take_body(1, at(500)), Ok(BodyPart::Waiting));
+    // Asking again gives the client no more time.
+    assert_eq!(server.take_body(1, at(550)), Ok(BodyPart::Waiting));
+    server.expire(at(559));
+    assert!(!server.has_body_part(1));
+    server.expire(at(560));
+    assert!(server.has_body_part(1));
+    assert_eq!(server.take_body(1, at(560)), Ok(BodyPart::TimedOut));
+    server.respond(1, 408, &[], Vec::new(), at(560)).unwrap();
+    assert_eq!(rst_code(&server.take_output(), 1), Some(ErrorCode::NO_ERROR.0));
+}
+
+#[test]
+fn a_body_in_pieces_takes_a_windows_room_at_most() {
+    let room = std::sync::Arc::new(FixedRoom { held: std::sync::Mutex::new(0), limit: 65_535 + 1000 });
+    let (mut server, mut client, now) = start_in_pieces(ServerConfig::default());
+    server.set_room(room.clone());
+    server.receive(&client.post(1, 200_000), now).unwrap();
+    assert_eq!(held(&room), 65_535);
+    server.receive(&client.post(3, 700), now).unwrap();
+    assert_eq!(held(&room), 65_535 + 700);
+    server.receive(&client.post(5, 700), now).unwrap();
+    let events = server.take_events();
+    assert!(matches!(
+        events.as_slice(),
+        [Event::Head { stream: 1, .. }, Event::Head { stream: 3, .. }, Event::Busy { stream: 5, .. }]
+    ));
+    server.accept_body(1, now).unwrap();
+    server.receive(&data(1, &[7u8; 10_000], false), now).unwrap();
+    assert_eq!(held(&room), 65_535 + 700);
+    server.respond(1, 200, &[], Vec::new(), now).unwrap();
+    assert_eq!(held(&room), 700);
+    server.refuse(3, now);
+    assert_eq!(held(&room), 0);
+}

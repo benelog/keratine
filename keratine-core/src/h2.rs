@@ -20,30 +20,37 @@
 //! connection, and `max_queued_requests` those that wait for a worker over every connection, past which a request is
 //! answered 503 at once (#63). A stream's body takes its room in the server's `Budget` through `kera_h2::Room`, and
 //! one that finds none is answered 503 too. A head that the HTTP/1.1 path would refuse is refused as it comes, before
-//! any of that, by `Http1Rules` (#140).
+//! any of that, by `HeadRules` (#140).
 //!
 //! A response's body that is made as it is sent (`stream.rs`, #180) is a job too: a worker asks its source for pieces while
 //! the client's windows and the bytes that wait for the socket leave room, and then leaves the stream until `due` finds
 //! that there is room again, or its source wakes it. The source is asked without the connection's lock, and dropped
 //! without it. Everything that lets go of the lock after a change does so through `unlock`, which looks at both.
+//!
+//! A request's body that its handler takes as it comes (`upload.rs`, #188) is a job as well: the handler runs on the head,
+//! which `kera_h2` gives out by itself, and a worker gives its sink what has come whenever `due` finds some, one piece
+//! after another, with no lock held (`feed`). The stream's window opens again as the sink comes back for more, so a slow one
+//! holds back its own client's stream, and the connection's window, which the streams share, isn't held at all.
 
 use std::collections::VecDeque;
 use std::net::{Shutdown, SocketAddr};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use kera_h2::{ErrorCode, Event, Field, HeadCheck, RequestHead, ServerConnection};
+use kera_h2::{BodyPart, ErrorCode, Event, Field, HeadCheck, RequestHead, ServerConnection};
 
+use crate::app::Begun;
 use crate::date::http_date_now;
 use crate::head;
 use crate::pieces::Pieces;
 use crate::poll::Interest;
 use crate::secure::{Arrived, Link};
-use crate::server::{admit, do_work, job_done, let_go_later, make_room, park_h2, queue_jobs, rearm as rearm_in, refusal as refusal_of, take_turn, Shared, Tracked, READS_PER_TURN};
+use crate::server::{admit, do_work, job_done, let_go_later, make_room, park_h2, queue_jobs, rearm as rearm_in, refusal as refusal_of, take_turn, Leftover, Shared, Tracked, READS_PER_TURN};
 use crate::stream::{is_turn_over, Bell, BodySource, Flow, Piece};
+use crate::upload::{Given, Taking};
 use crate::unsent::{Pace, Place, Unsent, Wait, Waiter};
 use crate::wire;
 use crate::{App, Body, Method, Refused, Request, Response, ServerConfig, Status};
@@ -94,6 +101,24 @@ pub(crate) enum Task {
     Answer(Event),
     /// The body of this stream has room for more.
     Pull(u32),
+    /// The sink of this stream's request has a piece to take, or has to hear that there is no more.
+    Feed(u32),
+}
+
+/// A request whose body goes to a sink, from its handler's return to its answer.
+struct Uploading {
+    id: u32,
+    /// `None` while a worker has it.
+    taking: Option<Box<Taking>>,
+    /// A `Task::Feed` for it waits or is in hand.
+    is_fed: bool,
+    /// Its sink isn't ready for more, and hasn't woken it since.
+    is_held: bool,
+    /// It is to be looked at though nothing has come: the stream's window has the last piece's bytes to get back, or the
+    /// sink has had the last piece.
+    is_asked: bool,
+    /// Its sink has taken the last piece.
+    is_whole: bool,
 }
 
 /// A body that is made as it is sent.
@@ -122,6 +147,8 @@ struct State {
     in_writer: usize,
     /// The bodies that are made as they are sent and haven't ended.
     bodies: Vec<Streamed>,
+    /// The requests whose bodies go to sinks.
+    uploads: Vec<Uploading>,
     /// Who writes outside the lock, shared with that worker, which looks at it without the lock; while one does, no
     /// one else writes, and what is added to `unsent` is its to send.
     writer: Arc<Writer>,
@@ -244,6 +271,7 @@ impl H2Conn {
         read: &[u8],
         config: &ServerConfig,
         room: Arc<dyn kera_h2::Room>,
+        shared: Weak<Shared>,
         unsent: &Arc<Unsent>,
     ) -> (Arc<H2Conn>, Vec<Event>) {
         let now = Instant::now();
@@ -254,7 +282,7 @@ impl H2Conn {
         let mut proto = ServerConnection::new(protocol_config(config), now);
         // Its streams' bodies take their room from the server's budget, shared with every other connection.
         proto.set_room(room);
-        proto.set_head_check(Arc::new(Http1Rules));
+        proto.set_head_check(Arc::new(HeadRules { shared }));
         let _ = proto.receive(read, now);
         let events = proto.take_events();
         let waiter = Waiter::new(unsent);
@@ -266,6 +294,7 @@ impl H2Conn {
             unsent: Pieces::default(),
             in_writer: 0,
             bodies: Vec::new(),
+            uploads: Vec::new(),
             writer: writer.clone(),
             stalled_since: None,
             token: None,
@@ -372,17 +401,26 @@ impl H2Conn {
 }
 
 /// Takes the sources of the bodies that ended before their sources did, as when the client reset the stream or the
-/// connection closed, for the caller to drop without the lock, since their `Drop` is the program's code.
-fn stopped(state: &mut State) -> Vec<Flow> {
+/// connection closed, and the sinks of a closed connection's requests, for the caller to drop without the lock, since their
+/// `Drop` is the program's code. The sink of a stream that ended by itself is let go by the worker that `due` sends to it.
+fn stopped(state: &mut State) -> Vec<Leftover> {
     let mut gone = Vec::new();
     // One whose source a worker is asking is dropped by that worker, which finds the stream gone.
     for (id, _) in state.proto.take_stopped() {
         if let Some(at) = state.bodies.iter().position(|body| body.id == id) {
-            gone.extend(state.bodies.remove(at).flow);
+            gone.extend(state.bodies.remove(at).flow.map(Leftover::Source));
         }
     }
     if state.is_closed {
-        gone.extend(std::mem::take(&mut state.bodies).into_iter().filter_map(|body| body.flow));
+        gone.extend(std::mem::take(&mut state.bodies).into_iter().filter_map(|body| body.flow.map(Leftover::Source)));
+        let now = Instant::now();
+        for upload in std::mem::take(&mut state.uploads) {
+            // One that a worker has is dropped by that worker, which then says so.
+            if let Some(taking) = upload.taking {
+                state.proto.refuse(upload.id, now);
+                gone.push(Leftover::Sink(taking));
+            }
+        }
     }
     gone
 }
@@ -390,12 +428,25 @@ fn stopped(state: &mut State) -> Vec<Flow> {
 /// Chooses the bodies that may be asked for more now, and marks them so, for the caller to queue without the lock: those
 /// whose source isn't known to have nothing, and for which both the client's windows and the output leave room.
 fn due(state: &mut State) -> Vec<Task> {
+    let mut tasks = Vec::new();
+    if state.is_closed {
+        return tasks;
+    }
+    // What a request's sink takes adds nothing to the output, so it goes on however full that is.
+    let State { uploads, proto, .. } = &mut *state;
+    for upload in uploads.iter_mut().filter(|upload| !upload.is_fed && upload.taking.is_some()) {
+        // One whose sink isn't ready has to hear only that its stream is gone.
+        let is_due = if upload.is_held { !proto.is_in_hand(upload.id) } else { upload.is_asked || proto.has_body_part(upload.id) };
+        if is_due {
+            upload.is_fed = true;
+            tasks.push(Task::Feed(upload.id));
+        }
+    }
     let is_wanting = |body: &Streamed| !body.is_pulled && !body.is_quiet && body.flow.is_some();
-    if state.is_closed || !state.bodies.iter().any(is_wanting) || is_full(state) {
-        return Vec::new();
+    if !state.bodies.iter().any(is_wanting) || is_full(state) {
+        return tasks;
     }
     let State { bodies, proto, .. } = state;
-    let mut tasks = Vec::new();
     for body in bodies.iter_mut() {
         if is_wanting(body) && proto.data_room(body.id).is_ok_and(|room| room > 0) {
             body.is_pulled = true;
@@ -417,7 +468,7 @@ fn is_full(state: &State) -> bool {
 
 /// Lets go of the lock after a change, and queues the bodies that have room now. It gives the sources of those that ended,
 /// which the caller drops, or on the poller leaves to a worker.
-fn unlock(shared: &Shared, conn: &Arc<H2Conn>, mut state: MutexGuard<'_, State>) -> Vec<Flow> {
+fn unlock(shared: &Shared, conn: &Arc<H2Conn>, mut state: MutexGuard<'_, State>) -> Vec<Leftover> {
     let gone = stopped(&mut state);
     let tasks = due(&mut state);
     drop(state);
@@ -427,16 +478,21 @@ fn unlock(shared: &Shared, conn: &Arc<H2Conn>, mut state: MutexGuard<'_, State>)
 
 /// `unlock` on the poller, and on a thread of the program's, which mustn't drop a source.
 fn unlock_on_poller(shared: &Shared, conn: &Arc<H2Conn>, state: MutexGuard<'_, State>) {
-    for flow in unlock(shared, conn, state) {
-        let_go_later(shared, flow);
+    for leftover in unlock(shared, conn, state) {
+        let_go_later(shared, leftover);
     }
 }
 
-/// The source of stream `id`'s body has more, says a thread that holds no lock of the server's.
+/// The source of stream `id`'s body has more, or the sink of its request's is ready for more, says a thread that holds no
+/// lock of the server's.
 pub(crate) fn woken(shared: &Shared, conn: &Arc<H2Conn>, id: u32) {
     let mut state = conn.state.lock().unwrap();
     if let Some(body) = state.bodies.iter_mut().find(|body| body.id == id) {
         body.is_quiet = false;
+    }
+    if let Some(upload) = state.uploads.iter_mut().find(|upload| upload.id == id) {
+        upload.is_asked = upload.is_held;
+        upload.is_held = false;
     }
     // That thread may hold a lock of the program's, which the `Drop` of another body's source may take.
     unlock_on_poller(shared, conn, state);
@@ -794,6 +850,7 @@ fn level(interest: Interest) -> u8 {
         Interest::OnceWriting => 3,
         Interest::Paused => 4,
         Interest::OnceGone => 5,
+        Interest::OnceBroken => 6,
     }
 }
 
@@ -877,7 +934,7 @@ fn take_or_refuse(shared: &Shared, conn: &Arc<H2Conn>, events: Vec<Event>) {
     }
     let (admitted, refused) = admit(shared, events);
     for event in refused {
-        if let Event::Request { stream, head, .. } = event {
+        if let Event::Request { stream, head, .. } | Event::Head { stream, head } = event {
             answer(shared, conn.clone(), Event::Busy { stream, head });
         }
     }
@@ -917,19 +974,21 @@ pub(crate) fn serve(shared: &Shared, job: Job) {
     match task {
         Task::Answer(event) => answer(shared, conn.clone(), event),
         Task::Pull(id) => pull(shared, &conn, id),
+        Task::Feed(id) => feed(shared, &conn, id),
     }
     // The answer may have joined those that wait for their clients.
     make_room(shared);
     job_done(shared, &conn);
 }
 
-/// Runs the app for a whole request, or answers one that the server refuses, and hands the response to the
-/// connection.
+/// Runs the app for a whole request, or for the head of one whose body comes in pieces, or answers one that the server
+/// refuses, and hands the response to the connection.
 fn answer(shared: &Shared, conn: Arc<H2Conn>, event: Event) {
     let started = Instant::now();
     // An answer to HEAD has no body, whether a route gives it or the server refuses the request (RFC 9110, 9.3.2).
     let head_only = match &event {
         Event::Request { head, .. }
+        | Event::Head { head, .. }
         | Event::TooLarge { head, .. }
         | Event::TimedOut { head, .. }
         | Event::Busy { head, .. }
@@ -943,7 +1002,15 @@ fn answer(shared: &Shared, conn: Arc<H2Conn>, event: Event) {
                 served = Some(request);
                 (stream, response)
             }
-            // `Http1Rules` lets no such head through.
+            // `HeadRules` lets no such head through.
+            None => (stream, refusal(shared, &conn, Status::BAD_REQUEST, None, None, started)),
+        },
+        Event::Head { stream, head } => match request_of(head, Vec::new(), &conn.peer, conn.is_secure).map(|request| shared.app.begin(request)) {
+            Some(Begun::Answered(response, request)) => {
+                served = Some(request);
+                (stream, response)
+            }
+            Some(Begun::Taking(taking)) => return begin_upload(shared, &conn, stream, taking),
             None => (stream, refusal(shared, &conn, Status::BAD_REQUEST, None, None, started)),
         },
         Event::Refused { stream, head, status } => {
@@ -966,6 +1033,11 @@ fn answer(shared: &Shared, conn: Arc<H2Conn>, event: Event) {
             (stream, refusal(shared, &conn, Status::SERVICE_UNAVAILABLE, method, target.as_deref(), started))
         }
     };
+    reply(shared, conn, id, response, served, head_only);
+}
+
+/// Hands the response to stream `id` to the connection, and sends what the client's windows and the socket take of it.
+fn reply(shared: &Shared, conn: Arc<H2Conn>, id: u32, response: Response, served: Option<Request>, head_only: bool) {
     let Parts { status, fields, body, source, left_out } = response_parts(response, head_only);
     if let Some(request) = &served {
         shared.app.warn_left_out(request, &left_out);
@@ -1004,6 +1076,114 @@ fn answer(shared: &Shared, conn: Arc<H2Conn>, event: Event) {
         state.proto.go_away_soon();
     }
     send_out(shared, &conn, state, now);
+}
+
+/// The handler of stream `id`'s request gave a sink: the client is told to send the body if it waits for that, and what has
+/// come of it already is a job for the next turn.
+fn begin_upload(shared: &Shared, conn: &Arc<H2Conn>, id: u32, mut taking: Box<Taking>) {
+    taking.listen(Bell::new(shared.weak(), Some((Arc::downgrade(conn), id))));
+    let now = Instant::now();
+    let mut state = conn.state.lock().unwrap();
+    if state.is_closed || state.proto.accept_body(id, now).is_err() {
+        drop(state);
+        return let_go(shared, conn, id, taking);
+    }
+    state.uploads.push(Uploading { id, taking: Some(taking), is_fed: false, is_held: false, is_asked: false, is_whole: false });
+    send_out(shared, conn, state, now);
+}
+
+/// The client of stream `id` left before its request's body had ended: drops the sink, without the lock, and then gives the
+/// stream's place and its room back.
+fn let_go(shared: &Shared, conn: &Arc<H2Conn>, id: u32, taking: Box<Taking>) {
+    drop(taking);
+    let now = Instant::now();
+    let mut state = conn.state.lock().unwrap();
+    state.proto.refuse(id, now);
+    send_out(shared, conn, state, now);
+}
+
+/// Gives the sink of stream `id`'s request what has come of the body, a piece at a time, until nothing more has, the sink
+/// isn't ready, or the turn is over; and answers the request once the body is whole or the sink says so.
+fn feed(shared: &Shared, conn: &Arc<H2Conn>, id: u32) {
+    let began = Instant::now();
+    loop {
+        let now = Instant::now();
+        let (part, mut taking) = {
+            let mut state = conn.state.lock().unwrap();
+            // One that isn't there went with its connection.
+            let Some(at) = state.uploads.iter().position(|upload| upload.id == id) else { return };
+            let is_over = is_turn_over(began);
+            let part = if is_over { Ok(BodyPart::Waiting) } else { state.proto.take_body(id, now) };
+            let Some(upload) = state.uploads.get_mut(at) else { return };
+            if is_over || (matches!(part, Ok(BodyPart::Waiting)) && !upload.is_whole) {
+                // One whose turn is over is queued again by `unlock` at once, behind what else waits.
+                upload.is_asked = is_over;
+                upload.is_fed = false;
+                return send_out(shared, conn, state, now);
+            }
+            upload.is_asked = false;
+            let Some(taking) = upload.taking.take() else { return };
+            let goes_on = matches!(&part, Ok(BodyPart::Piece { is_last: false, .. }));
+            if state.proto.has_output() && goes_on {
+                // The window that the piece before gave back.
+                send_out(shared, conn, state, now);
+            }
+            (part, taking)
+        };
+        let (response, request) = match part {
+            Ok(BodyPart::Piece { bytes, is_last }) => match taking.give(&shared.app, &bytes) {
+                Given::More if is_last => taking.finish(&shared.app),
+                Given::More => {
+                    if !put_back(shared, conn, id, taking, false, false) {
+                        return;
+                    }
+                    continue;
+                }
+                Given::Held => {
+                    put_back(shared, conn, id, taking, true, is_last);
+                    return;
+                }
+                Given::Answered(response) => (response, taking.into_request()),
+            },
+            // Its sink had the last piece before it was held.
+            Ok(BodyPart::Waiting) => taking.finish(&shared.app),
+            Ok(BodyPart::TooLarge) => taking.refuse(&shared.app, Status::PAYLOAD_TOO_LARGE),
+            Ok(BodyPart::TimedOut) => taking.refuse(&shared.app, Status::REQUEST_TIMEOUT),
+            Err(_) => {
+                forget(conn, id);
+                return let_go(shared, conn, id, taking);
+            }
+        };
+        forget(conn, id);
+        let head_only = request.method() == Method::Head;
+        return reply(shared, conn.clone(), id, response, Some(request), head_only);
+    }
+}
+
+/// Puts back the sink that a worker took to give it a piece; `false` if the connection has closed meanwhile, and the sink is
+/// dropped then. One that `is_held` is left alone until it is woken.
+fn put_back(shared: &Shared, conn: &Arc<H2Conn>, id: u32, taking: Box<Taking>, is_held: bool, is_whole: bool) -> bool {
+    let mut state = conn.state.lock().unwrap();
+    let Some(upload) = state.uploads.iter_mut().find(|upload| upload.id == id) else {
+        drop(state);
+        let_go(shared, conn, id, taking);
+        return false;
+    };
+    upload.is_whole = is_whole;
+    // Woken since it was given the piece: it goes on.
+    upload.is_asked = is_held && taking.is_rung();
+    upload.is_held = is_held && !upload.is_asked;
+    upload.is_fed = !is_held;
+    upload.taking = Some(taking);
+    if is_held {
+        drop(unlock(shared, conn, state));
+    }
+    true
+}
+
+/// Takes a request that is answered, or has gone, off the connection's list of those whose bodies go to sinks.
+fn forget(conn: &H2Conn, id: u32) {
+    conn.state.lock().unwrap().uploads.retain(|upload| upload.id != id);
 }
 
 /// Asks the source of stream `id`'s body for pieces, and sends each as it comes, until the windows or the output leave no
@@ -1091,10 +1271,19 @@ fn asked(head: &RequestHead) -> (Option<Method>, Option<String>) {
 /// What the HTTP/1.1 path refuses in a head that HTTP/2 allows, which `kera_h2` asks as the head comes, so that the
 /// refusal goes before the client is told to send the body and before the body takes its room (#140): a method that no
 /// route can name (501), a target that is no path, text that isn't UTF-8, no host, two `host` fields, and one that
-/// differs from `:authority` (400).
-struct Http1Rules;
+/// differs from `:authority` (400). It also says which bodies a route takes in pieces.
+struct HeadRules {
+    /// For its routes, which say whose bodies go in pieces.
+    shared: Weak<Shared>,
+}
 
-impl HeadCheck for Http1Rules {
+impl HeadCheck for HeadRules {
+    fn takes_pieces(&self, head: &RequestHead) -> Option<u64> {
+        let method = Method::parse(std::str::from_utf8(&head.method).ok()?)?;
+        let raw_path = std::str::from_utf8(&head.path).ok()?.split('?').next()?;
+        self.shared.upgrade()?.app.pieces_limit(method, raw_path)
+    }
+
     fn refusal(&self, head: &RequestHead) -> Option<u16> {
         let is_text = |bytes: &[u8]| std::str::from_utf8(bytes).is_ok();
         if std::str::from_utf8(&head.method).ok().and_then(Method::parse).is_none() {
@@ -1129,7 +1318,7 @@ impl HeadCheck for Http1Rules {
 
 /// The request that a stream's head and body make, as the HTTP/1.1 path makes one: the same `Request`, with the
 /// fields in the order they came, `:authority` as `host` when there is no `host`, and the `cookie` fields that
-/// HTTP/2 may split joined into one (8.2.3). `Http1Rules` has accepted the head, so its method and its text convert;
+/// HTTP/2 may split joined into one (8.2.3). `HeadRules` has accepted the head, so its method and its text convert;
 /// `None` if one doesn't.
 fn request_of(head: RequestHead, body: Vec<u8>, peer: &str, is_secure: bool) -> Option<Request> {
     let RequestHead { method, path, authority, fields, .. } = head;
@@ -1310,7 +1499,7 @@ pub(crate) fn finish(conns: &[Arc<H2Conn>]) {
             .drain(..)
             .filter_map(|task| match task {
                 Task::Answer(event) => Some(event),
-                Task::Pull(_) => None,
+                Task::Pull(_) | Task::Feed(_) => None,
             })
             .collect();
         if waiting.is_empty() {

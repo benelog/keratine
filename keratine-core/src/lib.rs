@@ -43,6 +43,7 @@ mod state;
 mod status;
 mod stream;
 mod unsent;
+mod upload;
 mod url;
 /// The bytes of HTTP/1.1 with no IO, framed with proved contracts; `keratine-client` reads responses with it.
 pub mod wire;
@@ -67,6 +68,7 @@ pub use state::with;
 pub use status::Status;
 pub use stream::{body_channel, BodyReceiver, BodySender, BodySource, BodyWaker, Piece, SendError};
 pub use percent::{percent_decode, percent_encode};
+pub use upload::{BodySink, Taken, Upload};
 pub use url::parse_query;
 
 #[cfg(test)]
@@ -77,3 +79,5 @@ mod event_tests;
 mod h2_tests;
 #[cfg(test)]
 mod stream_tests;
+#[cfg(test)]
+mod upload_tests;

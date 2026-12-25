@@ -26,7 +26,7 @@ pub(crate) struct H2Client {
 pub(crate) struct Answer {
     pub(crate) status: String,
     /// The interim statuses that came before it.
-    interim: Vec<String>,
+    pub(crate) interim: Vec<String>,
     fields: Vec<Field>,
     pub(crate) body: Vec<u8>,
     pub(crate) ended: bool,
@@ -94,6 +94,15 @@ impl H2Client {
         }
     }
 
+    /// Puts a frame back, to be read again next.
+    pub(crate) fn unread(&mut self, header: FrameHeader, payload: &[u8]) {
+        let mut out = Vec::new();
+        write::header(&mut out, payload.len(), header.kind, header.flags, header.stream);
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&self.buffer);
+        self.buffer = out;
+    }
+
     /// Reads frames until at least `bytes` of the response on `id` have come, or it has ended, or the server closes:
     /// how many came, and whether it ended.
     pub(crate) fn body(&mut self, id: u32, bytes: usize) -> (usize, bool) {
@@ -150,7 +159,8 @@ impl H2Client {
                         let mut out = Vec::new();
                         write::window_update(&mut out, 0, payload.len() as u32);
                         write::window_update(&mut out, header.stream, payload.len() as u32);
-                        self.send(&out);
+                        // A server that stops may have closed behind the last of it.
+                        let _ = self.stream.write_all(&out);
                     }
                 }
                 frame::RST_STREAM => {

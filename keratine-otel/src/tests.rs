@@ -5,7 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use kera_otlp::{ExporterConfig, Sink};
-use keratine::{App, BodyWaker, HttpError, Json, Method, Piece, Refused, Request, RequestObserver, Response, Status};
+use keratine::{App, BodyWaker, HttpError, Json, Method, Piece, Refused, Request, RequestObserver, Response, ServerConfig, Status, Upload};
 use keratine_db::{params, Connect, Connection, Database, DbError, DbTarget, ErrorKind, PoolConfig, Row, Value};
 
 use crate::sql::summarize;
@@ -176,6 +176,59 @@ fn a_body_made_as_it_is_sent_comes_after_its_request_s_span() {
     assert_eq!(trace(0), trace(1));
     assert!(trace(2) != trace(1) && trace(3) != trace(2));
     assert!(spans[2].get("parentSpanId").is_none());
+}
+
+#[test]
+fn a_body_taken_as_it_comes_is_in_its_request_s_span() {
+    let (mut app, otel, keeper) = setup();
+    let db = Database::new(Fake, PoolConfig::default()).observed(otel.clone());
+    app.upload(Method::Put, "/import/{name}", 1000, move |_: &Request| {
+        let end = db.clone();
+        let piece = |db: &mut Database, _: &[u8]| {
+            db.execute("INSERT INTO line (id) VALUES (1)", params![])?;
+            Ok(())
+        };
+        Ok(Upload::fold(db.clone(), piece, move |_| {
+            end.query("SELECT id FROM line", params![])?;
+            Ok(Response::no_content())
+        }))
+    });
+    app.config(ServerConfig { workers: 4, ..ServerConfig::default() });
+    let server = app.start(0).unwrap();
+    // Two at once, whose pieces go to whichever worker is free.
+    let mut streams: Vec<TcpStream> = Vec::new();
+    for name in ["a", "b"] {
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        stream.write_all(format!("PUT /import/{} HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nConnection: close\r\n\r\n", name).as_bytes()).unwrap();
+        streams.push(stream);
+    }
+    for _ in 0..3 {
+        for stream in &mut streams {
+            stream.write_all(b"x").unwrap();
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    for stream in &mut streams {
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 204 "), "{}", answer);
+    }
+    server.stop();
+    let spans = spans(&otel, &keeper);
+    assert_eq!(spans.len(), 10);
+    let requests: Vec<&Json> = spans.iter().filter(|span| span.str_field("name").unwrap() == "PUT /import/{name}").collect();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let id = request.str_field("spanId").unwrap();
+        let mut names = Vec::new();
+        for span in &spans {
+            if span.get("parentSpanId").and_then(|parent| parent.as_str()) == Some(id.as_str()) {
+                assert_eq!(span.str_field("traceId").unwrap(), request.str_field("traceId").unwrap());
+                names.push(span.str_field("name").unwrap());
+            }
+        }
+        assert_eq!(names, ["INSERT line", "INSERT line", "INSERT line", "SELECT line"]);
+    }
 }
 
 #[test]

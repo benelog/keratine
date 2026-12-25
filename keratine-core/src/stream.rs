@@ -414,7 +414,7 @@ impl Bell {
     }
 
     /// Before the source is asked: what was sent before now, it sees.
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         if self.quiet.is_some() {
             self.asked.store(self.now(), Ordering::SeqCst);
         }

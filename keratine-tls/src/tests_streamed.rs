@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use keratine::{body_channel, event_stream, App, Event, HttpError, Listen, Request, Response, Server, ServerConfig};
+use keratine::{body_channel, event_stream, App, Event, HttpError, Listen, Method, Request, Response, Server, ServerConfig, Upload};
 use keratine_client::{ClientError, StreamingResponse};
 
 use crate::tests::{client, tls, tls_port};
@@ -90,6 +90,36 @@ fn a_body_larger_than_every_buffer_comes_as_it_is_made() {
         }
         assert!(read(&mut response, 1).is_empty());
     }
+    server.stop();
+}
+
+#[test]
+fn a_body_larger_than_the_limit_of_any_other_goes_to_its_handler_in_pieces() {
+    let longest = Arc::new(AtomicUsize::new(0));
+    let most = longest.clone();
+    let mut app = App::new();
+    app.upload(Method::Put, "/large", 32 << 20, move |_: &Request| {
+        let most = most.clone();
+        let piece = move |whole: &mut (usize, u64), piece: &[u8]| {
+            most.fetch_max(piece.len(), Ordering::SeqCst);
+            whole.0 += piece.len();
+            for byte in piece {
+                whole.1 = whole.1.wrapping_mul(31).wrapping_add(u64::from(*byte));
+            }
+            Ok(())
+        };
+        Ok(Upload::fold((0usize, 0u64), piece, |whole| Ok(Response::text(format!("{} {}", whole.0, whole.1)))))
+    });
+    let server = serve(app);
+    let body: Vec<u8> = (0..12_000_000usize).map(|at| (at * 7 + at / 251) as u8).collect();
+    let sum = body.iter().fold(0u64, |sum, byte| sum.wrapping_mul(31).wrapping_add(u64::from(*byte)));
+    for (http2, origin) in ways(&server) {
+        let request = keratine_client::Request::new("PUT", &format!("{}/large", origin)).unwrap().body(body.clone());
+        let response = client(http2).send(&request).unwrap();
+        assert_eq!((response.status(), response.text().unwrap()), (200, format!("{} {}", body.len(), sum).as_str()), "over {}", origin);
+    }
+    // A record of TLS holds 16 KiB, and a turn ends with the one that fills its room.
+    assert!(longest.load(Ordering::SeqCst) <= 96 * 1024, "{:?}", longest);
     server.stop();
 }
 

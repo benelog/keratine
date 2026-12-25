@@ -1,4 +1,4 @@
-//! Responses whose bodies are made as they are sent, to watch with `curl -N` or in a browser.
+//! Bodies made as they are sent, to watch with `curl -N` or in a browser, and one taken as it comes.
 //!
 //! `bazel run //example-stream:stream -- [PORT]` serves on the loopback, on 8080 by default, over HTTP/1.1 and over HTTP/2
 //! with prior knowledge; an address with its port, as `0.0.0.0:8080`, serves there instead:
@@ -8,6 +8,8 @@
 //! - `/events` is a stream of server-sent events, one for each second, sent by one thread to every client. A client that
 //!   listens holds no worker. Its ids are the seconds since 1970, so a client that comes back, even to a server that was
 //!   started again meanwhile, gets the seconds that it missed.
+//! - `/sha256` hashes what is sent to it with PUT, as `curl -T FILE` does, up to 8 GiB, of which the server holds 64 KiB at
+//!   a time.
 //! - `/` is a page that shows them, with the browser's `EventSource`.
 
 use std::io::Write;
@@ -15,10 +17,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use keratine::{event_stream, with, App, Event, EventSender, HandlerResult, HttpError, Request, Response, ServerConfig, Shutdown};
+use kera_sha::{to_hex, Sha256};
+use keratine::{event_stream, with, App, Event, EventSender, HandlerResult, HttpError, Method, Request, Response, ServerConfig, Shutdown, Upload};
 
 /// The most seconds that a client which comes back is told of.
 const MOST_MISSED: u64 = 60;
+
+/// The longest body that `/sha256` takes.
+const MOST_HASHED: u64 = 8 << 30;
 
 const PAGE: &str = r#"<!doctype html>
 <meta charset="utf-8">
@@ -59,6 +65,15 @@ fn export(req: &Request) -> HandlerResult {
         Ok(Some(line.into_bytes()))
     });
     Ok(response.attachment("squares.csv"))
+}
+
+/// The hash of the body, as `sha256sum` prints it.
+fn sha256(_: &Request) -> Result<Upload, HttpError> {
+    let piece = |hash: &mut Sha256, piece: &[u8]| {
+        hash.update(piece);
+        Ok(())
+    };
+    Ok(Upload::fold(Sha256::new(), piece, |hash| Ok(Response::text(format!("{}\n", to_hex(&hash.finish()))))))
 }
 
 /// The clients of `/events`, and the last second that they were told.
@@ -123,6 +138,7 @@ fn unix_seconds() -> u64 {
 fn app(listeners: &Listeners) -> App {
     let mut app = App::new();
     app.get("/export", export);
+    app.upload(Method::Put, "/sha256", MOST_HASHED, sha256);
     app.get("/events", with(listeners, |listeners: &Listeners, req: &Request| listeners.add(req)));
     app.get("/", |_: &Request| Ok(Response::html(PAGE)));
     app.after(keratine_gzip::filter);
@@ -166,6 +182,14 @@ mod tests {
         let export = client.get("/export?rows=3&delay=0");
         export.assert_status(200).assert_header("Content-Type", "text/csv; charset=utf-8");
         assert_eq!(export.text(), "id,square\r\n1,1\r\n2,4\r\n3,9\r\n");
+    }
+
+    #[test]
+    fn hashes_what_is_sent() {
+        let app = app(&Listeners::new(0));
+        // FIPS 180-4's examples: https://csrc.nist.gov/projects/cryptographic-standards-and-guidelines/example-values
+        let hash = app.handle(Request::new(Method::Put, "/sha256").with_body("abc")).body_text();
+        assert_eq!(hash, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n");
     }
 
     fn next(response: &TestResponse) -> String {

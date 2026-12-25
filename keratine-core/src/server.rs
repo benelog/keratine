@@ -44,6 +44,10 @@
 //! once the socket has taken the one before. One whose source has nothing for now is parked with no deadline, and the
 //! thread that wakes it puts it among the ring's turns, for a worker to take it from its slot.
 //!
+//! A request's body may go to its handler as it comes (`upload.rs`, #188): the handler runs once the head has come, and a
+//! worker gives what it made each piece as it is read, and then parks the connection for more (`feed`). While the sink
+//! says that it isn't ready, nothing is read, so the client is held back by its own socket.
+//!
 //! `stop` closes the listeners and the connections that wait for a request, lets the requests in hand finish within
 //! `stop_timeout`, and then cuts what is left; `stop_on` does it when SIGTERM or SIGINT comes (`shutdown.rs`), after
 //! `drain_after_signal`, during which the server goes on accepting and serving and tells each client to go elsewhere,
@@ -62,6 +66,7 @@ use std::time::{Duration, Instant};
 
 use kera_log::{error, info, warn};
 
+use crate::app::Begun;
 use crate::date::http_date_now;
 use crate::h2::{self, H2Conn, Job, Task};
 use kera_h2::Event;
@@ -71,7 +76,8 @@ use crate::secure::{Arrived, Link, Outgoing, Secure};
 use crate::shutdown::{self, Shutdown};
 use crate::stream::{is_turn_over, Bell, BodySource, Flow, Piece, Quiet};
 use crate::unsent::{Pace, Place, Unsent, Wait, Waiter};
-use crate::wire::{self, Chunk, Inbox};
+use crate::upload::{Given, Taking};
+use crate::wire::{self, Chunk, ChunkStart, Inbox};
 use kera_h2::rules::Preface;
 use crate::{App, Body, Method, Refused, Request, Response, Status};
 
@@ -87,12 +93,15 @@ pub struct ServerConfig {
     pub workers: usize,
     /// The request line and header fields together.
     pub max_head_bytes: usize,
+    /// A request's body, but for one of a route of `App::upload`, which has a limit of its own.
     pub max_body_bytes: usize,
     /// How long the request line and header fields may take to arrive, in all.
     /// A client that stalls or sends a byte at a time gets a 408 when it runs out.
     pub head_timeout: Duration,
     /// How long the body may take to arrive, in all. A request that is refused before its body has come is answered at
     /// once, and what still comes of it is dropped for no longer than this.
+    /// For a route of `App::upload` it bounds each wait for more of the body, and not the whole, which may take hours; the
+    /// time that the handler's sink takes doesn't count.
     pub body_timeout: Duration,
     /// How long a response may wait with its client taking none of it, before its connection is closed. It bounds each
     /// wait and not the whole response, so a slow download of a large file goes on, and holds no worker.
@@ -141,6 +150,7 @@ pub struct ServerConfig {
     /// been written, or as much of it as the client takes at once. One that finds no room is answered 503 with
     /// `Retry-After`, before its client sends it if it waits for `100 Continue`. By default a quarter of the memory that the process may use, as the control group's
     /// `memory.max` or the machine's says, or 1 GiB if neither says; never less than `max_body_bytes`.
+    /// A body that goes to its handler as it comes, by `App::upload`, counts as 64 KiB at most, whatever its length.
     pub max_buffered_bytes: usize,
     /// The most HTTP/2 requests that have come whole and wait for a worker, over every connection; one past it is
     /// answered 503 with `Retry-After`. Over HTTP/1.1 a request waits in its socket, which costs the server nothing,
@@ -225,11 +235,16 @@ const SENT_PER_TURN: usize = 1024 * 1024;
 const ACCEPT_PAUSE_MILLIS: u64 = 50;
 /// How often, at most, `stop` looks whether the requests in hand are done.
 const STOP_LOOK_MILLIS: u64 = 10;
+/// How long past `stop_timeout`, at most, `stop` waits for the workers to let go of the sinks of the uploads that it cut.
+const LET_GO_MILLIS: u64 = 250;
 /// The longest the poller sleeps without looking at the clock. A worker that parks a connection doesn't wake the
 /// poller, so a deadline earlier than the poller knew of is kept late by up to this.
 const LONGEST_WAIT_MILLIS: u64 = 250;
 /// How often, at most, the poller looks at the HTTP/2 connections for their timeouts.
 const SWEEP_MILLIS: u64 = 100;
+/// The most of a body in pieces that counts against `max_buffered_bytes`: what one turn reads over HTTP/1.1, and a stream's
+/// window over HTTP/2.
+const PIECE_ROOM: usize = 64 * 1024;
 /// How often, at most, the poller logs how many responses were cut for `max_unsent_bytes`.
 const SAY_CUT_MILLIS: u64 = 1000;
 /// How often, at most, the poller looks for quiet bodies to ask again.
@@ -437,15 +452,25 @@ enum Turn {
     Http2(Arc<H2Conn>),
     /// The body of the HTTP/1.1 connection parked under this token has more.
     Woken(u64),
-    /// The source of a body that ended on the poller, which it is not to wait for: its `Drop` is the program's code.
-    Gone(Flow),
+    /// What the poller took from a connection that ended, which it is not to wait for: its `Drop` is the program's code.
+    Gone(Leftover),
+    /// The HTTP/1.1 connection of an upload whose client sent nothing for `body_timeout`, to be answered 408 by the program's
+    /// own error page.
+    Late(Box<Conn>),
+}
+
+/// What makes or takes a body, once its connection has ended.
+pub(crate) enum Leftover {
+    Source(Flow),
+    Sink(Box<Taking>),
 }
 
 /// What a worker does with a turn.
 pub(crate) enum Work {
     Job(Job),
     Woken(u64),
-    Gone(Flow),
+    Gone(Leftover),
+    Late(Box<Conn>),
 }
 
 /// A share of the parked connections, with its own `epoll` set and table, and the workers that wait on that set
@@ -777,7 +802,7 @@ impl Drop for Tracked {
     }
 }
 
-struct Conn {
+pub(crate) struct Conn {
     /// First, so that it is dropped before `link` closes the socket.
     tracked: Tracked,
     link: Link,
@@ -806,10 +831,14 @@ struct Conn {
     flow: Option<Flow>,
     /// Whether that body goes in chunks; to an HTTP/1.0 client it goes as it is.
     is_chunked: bool,
+    /// Whether the request in hand was answered before its body had come, so that the rest of it is dropped after the answer.
+    is_unread: bool,
 }
 
 enum Phase {
     Head,
+    /// A handler has begun on the head, and its sink takes the body as it comes.
+    Upload(Box<Receiving>),
     /// The head has been read; a chunked body gathers its chunks here.
     Body(Head, Vec<u8>),
     /// A response that the socket hasn't taken whole, and whether the connection is kept after it. Nothing is read until
@@ -821,6 +850,105 @@ enum Phase {
     /// The request, or what came for the secure layer, was refused, and the server's side is shut: what still comes is
     /// read and dropped, until the client closes, says nothing for `LINGER_MILLIS`, or this comes.
     Lingering(Instant),
+}
+
+/// A request whose body goes to a sink (`App::upload`).
+struct Receiving {
+    taking: Box<Taking>,
+    framing: Framing,
+    /// The bytes that a chunked body may still have.
+    room: u64,
+    /// The sink isn't ready for more, and nothing is read until it wakes the connection.
+    is_held: bool,
+    keep_alive: bool,
+    is_http10: bool,
+}
+
+/// Where a body that is taken as it comes stands.
+#[derive(Clone, Copy)]
+enum Framing {
+    /// So many bytes of `Content-Length` are left.
+    Length(u64),
+    /// A chunk's size line comes next.
+    Line,
+    /// So many bytes of a chunk's data are left.
+    Data(usize),
+    /// The CR LF after a chunk's data comes next.
+    Gap,
+    Whole,
+}
+
+/// What of a body has come.
+enum Part {
+    Piece(Vec<u8>),
+    End,
+    Nothing,
+    /// It goes past its limit, or isn't framed as HTTP/1.1 says.
+    Refused(Status),
+}
+
+impl Receiving {
+    /// Takes what has come of the body out of the inbox, as one piece however many chunks it came in.
+    fn next_part(&mut self, inbox: &mut Inbox) -> Part {
+        let mut piece: Vec<u8> = Vec::new();
+        loop {
+            match self.framing {
+                Framing::Length(0) => self.framing = Framing::Whole,
+                Framing::Length(left) => {
+                    let count = usize::try_from(left).unwrap_or(usize::MAX).min(inbox.len());
+                    self.framing = Framing::Length(left - count as u64);
+                    piece = inbox.take(count).unwrap_or_default();
+                    break;
+                }
+                Framing::Line => match inbox.take_chunk_line() {
+                    ChunkStart::Size(size) => {
+                        if size as u64 > self.room {
+                            return Part::Refused(Status::PAYLOAD_TOO_LARGE);
+                        }
+                        self.room -= size as u64;
+                        self.framing = Framing::Data(size);
+                    }
+                    ChunkStart::End => self.framing = Framing::Whole,
+                    ChunkStart::Waits => break,
+                    ChunkStart::Invalid => return Part::Refused(Status::BAD_REQUEST),
+                },
+                Framing::Data(left) => {
+                    let count = left.min(inbox.len());
+                    if count == 0 {
+                        break;
+                    }
+                    let data = inbox.take(count).unwrap_or_default();
+                    if piece.is_empty() {
+                        piece = data;
+                    } else {
+                        piece.extend_from_slice(&data);
+                    }
+                    self.framing = if count == left { Framing::Gap } else { Framing::Data(left - count) };
+                }
+                Framing::Gap => match inbox.take_chunk_end() {
+                    Some(true) => self.framing = Framing::Line,
+                    Some(false) => return Part::Refused(Status::BAD_REQUEST),
+                    None => break,
+                },
+                Framing::Whole => break,
+            }
+        }
+        if !piece.is_empty() {
+            return Part::Piece(piece);
+        }
+        if matches!(self.framing, Framing::Whole) { Part::End } else { Part::Nothing }
+    }
+
+    /// Drops what has come of a body that no one takes, and gives whether that was the rest of it.
+    fn skip(&mut self, inbox: &mut Inbox) -> bool {
+        loop {
+            match self.next_part(inbox) {
+                Part::Piece(_) => {}
+                Part::End => return true,
+                Part::Nothing | Part::Refused(_) => return false,
+            }
+        }
+    }
 }
 
 /// A parked response's place among those that wait, and how fast its client takes it.
@@ -1017,8 +1145,9 @@ pub(crate) fn start(app: App, listens: Vec<Listen>) -> io::Result<Server> {
     accepting.add(open.room.fd(), Interest::Always, ROOM)?;
     let held = Signal::new()?;
     accepting.add(held.fd(), Interest::Always, HELD)?;
-    // One body of the largest size always fits when no other is held.
-    let budget = Arc::new(Budget::new(config.max_buffered_bytes.max(config.max_body_bytes)));
+    // One body of the largest size always fits when no other is held, and so does one in pieces if a route takes any.
+    let least = config.max_body_bytes.max(if app.has_pieces() { PIECE_ROOM } else { 0 });
+    let budget = Arc::new(Budget::new(config.max_buffered_bytes.max(least)));
     // The poller owns the listeners, and drops them, which closes the ports, as soon as the server begins to stop.
     let mut listeners = Vec::with_capacity(listens.len());
     let mut addresses = Vec::with_capacity(listens.len());
@@ -1276,8 +1405,24 @@ impl Server {
         // HTTP/2 requests that no worker began are refused, so that their clients may send them again.
         let left = mem::take(&mut shared.jobs.lock().unwrap().turns);
         drop(left);
+        // The parked connections, which closes them, here and not on the poller, since a sink or a source goes with each.
+        for shard in &shared.shards {
+            let waiting = {
+                let mut parked = shard.parked.lock().unwrap();
+                parked.free.clear();
+                shard.set_earliest(None);
+                mem::take(&mut parked.slots)
+            };
+            drop(waiting);
+        }
         let conns = mem::take(&mut *shared.h2s.lock().unwrap());
         h2::finish(&conns);
+        // A sink undoes a part of a body as it is dropped, which the process's end would cut short: a worker that had one
+        // in hand when its connection was cut gets a moment to be done with it.
+        let until = time_after(Instant::now(), Duration::from_millis(LET_GO_MILLIS));
+        while shared.app.sinks() > 0 && Instant::now() < until {
+            rest(watch, until);
+        }
         Stopped { took: began.elapsed(), cut, signal: None }
     }
 }
@@ -1427,16 +1572,7 @@ fn poll_loop(shared: &Shared, listeners: Vec<Listening>) {
             }
         }
     }
-    // Quitting: the parked connections are dropped, which closes them; `stop` closes the HTTP/2 ones.
-    for shard in &shared.shards {
-        let waiting = {
-            let mut parked = shard.parked.lock().unwrap();
-            parked.free.clear();
-            shard.set_earliest(None);
-            mem::take(&mut parked.slots)
-        };
-        drop(waiting);
-    }
+    // Quitting: `stop` closes the parked connections.
 }
 
 /// Marks each shard stuck whose workers are all out and none of whom has come back since the last look, and wakes a
@@ -1577,7 +1713,7 @@ fn accept_some(shared: &Shared, config: &ServerConfig, listening: &Listening, ne
                 let shard = *next_shard % shared.shards.len().max(1);
                 *next_shard = shard + 1;
                 let held = Held::new(&shared.budget);
-                let conn = Conn { tracked, link, peer, shard, inbox: Inbox::new(), phase: Phase::Head, deadline, started, is_watched: false, opening, is_idle: false, awaits_handshake, held, is_head: false, flow: None, is_chunked: false };
+                let conn = Conn { tracked, link, peer, shard, inbox: Inbox::new(), phase: Phase::Head, deadline, started, is_watched: false, opening, is_idle: false, awaits_handshake, held, is_head: false, flow: None, is_chunked: false, is_unread: false };
                 park(shared, conn);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Accepted::Waiting,
@@ -1636,8 +1772,8 @@ fn park_waiting(shared: &Shared, waiting: Waiting) {
     }
 }
 
-/// Parks a connection, or gives it back to be closed: once the server quits, any connection, since the poller has
-/// emptied the table, and once it stops, an HTTP/1.1 one that waits for a request, as the poller closed those it had.
+/// Parks a connection, or gives it back to be closed: once the server quits, any connection, since `stop` empties
+/// the table, and once it stops, an HTTP/1.1 one that waits for a request, as the poller closed those it had.
 fn park_or_refuse(shared: &Shared, mut waiting: Waiting) -> Option<Waiting> {
     let shard_index = match &waiting {
         Waiting::Http1(conn) => conn.shard,
@@ -1658,6 +1794,7 @@ fn park_or_refuse(shared: &Shared, mut waiting: Waiting) -> Option<Waiting> {
         Waiting::Http1(conn) => {
             let interest = match conn.phase {
                 Phase::Quiet(_) => Interest::OnceGone,
+                Phase::Upload(ref upload) if upload.is_held => Interest::OnceBroken,
                 Phase::Answer(..) => Interest::OnceWriting,
                 _ if conn.link.owes() => Interest::OnceWriting,
                 _ => Interest::Once,
@@ -1697,6 +1834,11 @@ fn park_or_refuse(shared: &Shared, mut waiting: Waiting) -> Option<Waiting> {
             conn.is_watched = true;
             if let (Phase::Quiet(_), Some(flow)) = (&conn.phase, &conn.flow) {
                 flow.bell.parked(token);
+            }
+            if let Phase::Upload(upload) = &conn.phase {
+                if let Some(bell) = upload.taking.bell().filter(|_| upload.is_held) {
+                    bell.parked(token);
+                }
             }
             if let Phase::Answer(out, _, slow) = &mut conn.phase {
                 let held = out.held();
@@ -1771,7 +1913,7 @@ pub(crate) fn admit(shared: &Shared, events: Vec<Event>) -> (Vec<Event>, Vec<Eve
     let mut admitted = Vec::with_capacity(events.len());
     let mut refused = Vec::new();
     for event in events {
-        if matches!(event, Event::Request { .. }) && !take_place(&shared.queued, limit) {
+        if matches!(event, Event::Request { .. } | Event::Head { .. }) && !take_place(&shared.queued, limit) {
             refused.push(event);
         } else {
             admitted.push(event);
@@ -1804,10 +1946,10 @@ pub(crate) fn queue_woken(shared: &Shared, token: u64) {
     add_turn(shared, Turn::Woken(token));
 }
 
-/// Leaves what made a body to a worker to drop, for the poller, since a source's `Drop` may wait, as one that gives back a
+/// Leaves what made or took a body to a worker to drop, for the poller, since its `Drop` may wait, as one that gives back a
 /// database's connection does.
-pub(crate) fn let_go_later(shared: &Shared, flow: Flow) {
-    add_turn(shared, Turn::Gone(flow));
+pub(crate) fn let_go_later(shared: &Shared, leftover: Leftover) {
+    add_turn(shared, Turn::Gone(leftover));
 }
 
 /// Puts a turn at the back of the ring.
@@ -1887,7 +2029,8 @@ fn next_job(shared: &Shared, ring: &mut Ring) -> Option<Work> {
         let conn = match turn {
             Turn::Http2(conn) => conn,
             Turn::Woken(token) => return Some(Work::Woken(token)),
-            Turn::Gone(flow) => return Some(Work::Gone(flow)),
+            Turn::Gone(leftover) => return Some(Work::Gone(leftover)),
+            Turn::Late(conn) => return Some(Work::Late(conn)),
         };
         let (task, again) = {
             let mut queue = conn.queue.lock().unwrap();
@@ -1903,7 +2046,7 @@ fn next_job(shared: &Shared, ring: &mut Ring) -> Option<Work> {
             ring.turns.push_back(Turn::Http2(conn.clone()));
         }
         if let Some(task) = task {
-            if matches!(task, Task::Answer(Event::Request { .. })) {
+            if matches!(task, Task::Answer(Event::Request { .. } | Event::Head { .. })) {
                 shared.queued.fetch_sub(1, Ordering::SeqCst);
             }
             return Some(Work::Job(Job::new(conn, task)));
@@ -1988,6 +2131,11 @@ fn expire(shared: &Shared, shard: &Shard, now: Instant) {
     }
     for mut conn in late {
         match conn.phase {
+            // Its handler has begun, so its error page answers, on a worker.
+            Phase::Upload(_) => {
+                add_turn(shared, Turn::Late(Box::new(conn)));
+                continue;
+            }
             Phase::Answer(..) => {
                 look_again(shared, conn);
                 continue;
@@ -2003,7 +2151,7 @@ fn expire(shared: &Shared, shard: &Shard, now: Instant) {
         if has_begun {
             let asked = match &conn.phase {
                 Phase::Body(head, _) => Some(Asked::of(head)),
-                Phase::Head | Phase::Answer(..) | Phase::Quiet(_) | Phase::Lingering(_) => None,
+                _ => None,
             };
             refuse(shared, conn, Failure::TimedOut, asked);
         } else {
@@ -2039,7 +2187,7 @@ fn look_again(shared: &Shared, mut conn: Conn) {
 /// Cuts a connection in the middle of its response, and leaves what makes the rest of it to a worker.
 fn cut_on_poller(shared: &Shared, mut conn: Conn) {
     if let Some(flow) = conn.flow.take() {
-        let_go_later(shared, flow);
+        let_go_later(shared, Leftover::Source(flow));
     }
     conn.link.cut();
 }
@@ -2049,11 +2197,17 @@ fn cut_on_poller(shared: &Shared, mut conn: Conn) {
 fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
     if let Phase::Answer(..) = conn.phase {
         if let Phase::Answer(out, keep_alive, slow) = mem::replace(&mut conn.phase, Phase::Head) {
-            if let Some((conn, head, body)) = send_on(shared, conn, out, keep_alive, Some(slow)) {
-                serve(shared, conn, head, body);
+            if let Some(due) = send_on(shared, conn, out, keep_alive, Some(slow)) {
+                serve(shared, due);
             }
         }
         return;
+    }
+    if let Phase::Upload(upload) = &conn.phase {
+        if upload.is_held {
+            // Its client reset it: the sink goes with it.
+            return conn.link.cut();
+        }
     }
     if let Phase::Quiet(_) = conn.phase {
         // The client has gone, or has ended its side, which is as good: what makes the body goes with the connection.
@@ -2135,8 +2289,15 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
             return begin_h2(shared, conn);
         }
     }
-    match advance(&mut conn, config) {
-        Step::Ready(head, body) => serve(shared, conn, head, body),
+    if let Phase::Upload(_) = conn.phase {
+        if let Some(due) = feed(shared, conn, has_ended) {
+            serve(shared, due);
+        }
+        return;
+    }
+    match advance(&mut conn, &shared.app) {
+        Step::Ready(head, body) => serve(shared, Due::Request(conn, head, body)),
+        Step::Upload(head, limit) => serve(shared, Due::Upload(conn, head, limit)),
         Step::Http2 => begin_h2(shared, conn),
         // A peer that has gone can't finish its request; it is closed without a word, but close_notify over TLS.
         Step::Wait if has_ended => conn.link.close(),
@@ -2149,7 +2310,7 @@ fn read_and_advance(shared: &Shared, config: &ServerConfig, mut conn: Conn) {
 fn begin_h2(shared: &Shared, mut conn: Conn) {
     let read = conn.inbox.take(conn.inbox.len()).unwrap_or_default();
     let room: Arc<dyn kera_h2::Room> = shared.budget.clone();
-    let (h2_conn, events) = H2Conn::start(conn.tracked, conn.link, conn.peer, conn.shard, conn.is_watched, &read, shared.app.server_config(), room, &shared.unsent);
+    let (h2_conn, events) = H2Conn::start(conn.tracked, conn.link, conn.peer, conn.shard, conn.is_watched, &read, shared.app.server_config(), room, shared.weak(), &shared.unsent);
     shared.h2s.lock().unwrap().push(h2_conn.clone());
     h2::begin(shared, h2_conn, events);
 }
@@ -2201,14 +2362,31 @@ pub(crate) fn do_work(shared: &Shared, work: Work) {
         Work::Woken(token) => {
             // One that isn't there was taken for an earlier turn, or its client has gone.
             if let Some(Waiting::Http1(mut conn)) = unpark(shared, token) {
-                if let Phase::Quiet(keep_alive) = mem::replace(&mut conn.phase, Phase::Head) {
-                    if let Some((conn, head, body)) = send_on(shared, conn, Outgoing::new(Vec::new(), Body::default()), keep_alive, None) {
-                        serve(shared, conn, head, body);
+                let due = match mem::replace(&mut conn.phase, Phase::Head) {
+                    Phase::Quiet(keep_alive) => send_on(shared, conn, Outgoing::new(Vec::new(), Body::default()), keep_alive, None),
+                    Phase::Upload(mut upload) => {
+                        // The client's time begins again, since what went before was the sink's.
+                        upload.is_held = false;
+                        conn.deadline = time_after(Instant::now(), shared.app.server_config().body_timeout);
+                        conn.phase = Phase::Upload(upload);
+                        feed(shared, conn, false)
                     }
+                    _ => None,
+                };
+                if let Some(due) = due {
+                    serve(shared, due);
                 }
             }
         }
-        Work::Gone(flow) => drop(flow),
+        Work::Gone(leftover) => drop(leftover),
+        Work::Late(conn) => {
+            let mut conn = *conn;
+            if let Phase::Upload(upload) = mem::replace(&mut conn.phase, Phase::Head) {
+                if let Some(due) = refuse_upload(shared, conn, upload, Status::REQUEST_TIMEOUT) {
+                    serve(shared, due);
+                }
+            }
+        }
     }
 }
 
@@ -2252,36 +2430,147 @@ fn help(shared: &Shared, config: &ServerConfig, own: usize, tokens: &mut Vec<u64
     true
 }
 
-/// Serves a request that has arrived, and any whole one that the client sent after it, until the connection is parked,
+/// What a connection has for the worker that holds it.
+enum Due {
+    /// A whole request.
+    Request(Conn, Head, Vec<u8>),
+    /// A request whose handler takes the body as it comes, up to so many bytes, once its head has come.
+    Upload(Conn, Head, u64),
+}
+
+/// Serves a request that has arrived, and any that the client sent after it, until the connection is parked,
 /// for more bytes or for its client to take the response, or closed.
-fn serve(shared: &Shared, conn: Conn, head: Head, body: Vec<u8>) {
-    let mut next = Some((conn, head, body));
-    while let Some((conn, head, body)) = next {
-        next = answer(shared, conn, head, body);
+fn serve(shared: &Shared, due: Due) {
+    let mut next = Some(due);
+    while let Some(due) = next {
+        next = match due {
+            Due::Request(conn, head, body) => answer(shared, conn, head, body),
+            Due::Upload(conn, head, limit) => begin_upload(shared, conn, head, limit),
+        };
     }
 }
 
-/// Runs the app on one request and sends its response, and gives the connection back with its next request if that has
-/// come whole.
-fn answer(shared: &Shared, mut conn: Conn, head: Head, body: Vec<u8>) -> Option<(Conn, Head, Vec<u8>)> {
-    // Past the first request, the preface is an HTTP/1.1 request like any other.
-    conn.opening = None;
+/// The request that a head and a body make.
+fn request_of(conn: &Conn, head: &Head, body: Vec<u8>) -> Request {
     let mut request = Request::new(head.method, &head.target).with_body(body);
     for (name, value) in &head.headers {
         request.headers_mut().add(name, value);
     }
     request.set_remote_addr(conn.peer.to_string());
     request.set_secure(conn.link.is_secure());
-    let (response, request) = shared.app.run(request);
+    request
+}
+
+/// Runs the handler of a request whose body goes to a sink, and gives the sink what has come of the body already.
+fn begin_upload(shared: &Shared, mut conn: Conn, head: Head, limit: u64) -> Option<Due> {
+    // Past the first request, the preface is an HTTP/1.1 request like any other.
+    conn.opening = None;
+    let mut framing = if head.is_chunked { Framing::Line } else { Framing::Length(head.content_length.unwrap_or(0) as u64) };
+    let bell = Bell::new(shared.weak(), None);
+    match shared.app.begin(request_of(&conn, &head, Vec::new())) {
+        Begun::Answered(response, request) => {
+            // A body that has come whole with its head is dropped here, and the connection goes on; the rest of a longer one
+            // isn't waited for.
+            if let Framing::Length(left) = framing {
+                if usize::try_from(left).is_ok_and(|left| conn.inbox.take(left).is_some()) {
+                    framing = Framing::Whole;
+                }
+            }
+            let is_unread = !matches!(framing, Framing::Whole);
+            reply(shared, conn, response, request, head.keep_alive, head.is_http10, is_unread)
+        }
+        Begun::Taking(mut taking) => {
+            taking.listen(bell);
+            // The client holds the body back until it hears that it is wanted (RFC 9110, 10.1.1).
+            if head.expects_continue && conn.inbox.len() == 0 && !send_continue(&mut conn.link) {
+                conn.link.close();
+                return None;
+            }
+            let upload = Receiving { taking, framing, room: limit, is_held: false, keep_alive: head.keep_alive, is_http10: head.is_http10 };
+            conn.deadline = time_after(Instant::now(), shared.app.server_config().body_timeout);
+            conn.phase = Phase::Upload(Box::new(upload));
+            feed(shared, conn, false)
+        }
+    }
+}
+
+/// Gives a request's sink what has come of the body, a piece at a time, and parks the connection for more, or while the
+/// sink isn't ready; sends the response once the body is whole or the sink has answered. `has_ended` says that the
+/// client sends no more, so a body that isn't whole never will be, and the sink is dropped with the connection.
+fn feed(shared: &Shared, mut conn: Conn, has_ended: bool) -> Option<Due> {
+    let Phase::Upload(mut upload) = mem::replace(&mut conn.phase, Phase::Head) else { return None };
+    loop {
+        match upload.next_part(&mut conn.inbox) {
+            Part::Piece(piece) => match upload.taking.give(&shared.app, &piece) {
+                // The client's time runs from here, since what went before was the sink's.
+                Given::More => conn.deadline = time_after(Instant::now(), shared.app.server_config().body_timeout),
+                Given::Held => {
+                    let bell = upload.taking.bell().cloned();
+                    upload.is_held = true;
+                    conn.deadline = time_after(Instant::now(), Duration::MAX);
+                    conn.phase = Phase::Upload(upload);
+                    park(shared, conn);
+                    // Looked at once it is parked: a wake before then found no connection to tell.
+                    if let Some(bell) = bell.filter(|bell| bell.is_rung()) {
+                        bell.tell(shared);
+                    }
+                    return None;
+                }
+                Given::Answered(response) => {
+                    let is_unread = !upload.skip(&mut conn.inbox);
+                    let Receiving { taking, keep_alive, is_http10, .. } = *upload;
+                    return reply(shared, conn, response, taking.into_request(), keep_alive, is_http10, is_unread);
+                }
+            },
+            Part::End => {
+                let Receiving { taking, keep_alive, is_http10, .. } = *upload;
+                let (response, request) = taking.finish(&shared.app);
+                return reply(shared, conn, response, request, keep_alive, is_http10, false);
+            }
+            Part::Nothing => {
+                if has_ended {
+                    conn.link.close();
+                } else {
+                    conn.phase = Phase::Upload(upload);
+                    park(shared, conn);
+                }
+                return None;
+            }
+            Part::Refused(status) => return refuse_upload(shared, conn, upload, status),
+        }
+    }
+}
+
+/// Answers a request whose sink has begun with `status`, for a body that went past its limit, stopped coming or was
+/// framed wrong, and ends the connection.
+fn refuse_upload(shared: &Shared, conn: Conn, upload: Box<Receiving>, status: Status) -> Option<Due> {
+    let Receiving { taking, is_http10, .. } = *upload;
+    let (response, request) = taking.refuse(&shared.app, status);
+    reply(shared, conn, response, request, false, is_http10, true)
+}
+
+/// Runs the app on one request and sends its response, and gives the connection back with its next request if that has
+/// come whole.
+fn answer(shared: &Shared, mut conn: Conn, head: Head, body: Vec<u8>) -> Option<Due> {
+    // Past the first request, the preface is an HTTP/1.1 request like any other.
+    conn.opening = None;
+    let (response, request) = shared.app.run(request_of(&conn, &head, body));
+    reply(shared, conn, response, request, head.keep_alive, head.is_http10, false)
+}
+
+/// Sends the response to a request, and gives the connection back with its next request as `answer` does; `is_unread` if
+/// the request's body hasn't all been read, after which the connection carries no other.
+fn reply(shared: &Shared, mut conn: Conn, response: Response, request: Request, keep_alive: bool, is_http10: bool, is_unread: bool) -> Option<Due> {
     // Read after the handler, so that a server that began to drain or to stop meanwhile says so in this response.
     // An HTTP/1.0 client knows no chunks, so the end of the connection ends a body of unknown length.
-    let ends_with_connection = head.is_http10 && !conn.is_head && response.body().is_none();
-    let keep_alive = head.keep_alive && !ends_with_connection && !shared.draining.load(Ordering::SeqCst) && !shared.stopping.load(Ordering::SeqCst);
-    let Answered { head: bytes, body, source, left_out } = response_bytes(response, conn.is_head, keep_alive, head.is_http10);
+    let ends_with_connection = is_http10 && !conn.is_head && response.body().is_none();
+    conn.is_unread = is_unread;
+    let keep_alive = keep_alive && !is_unread && !ends_with_connection && !shared.draining.load(Ordering::SeqCst) && !shared.stopping.load(Ordering::SeqCst);
+    let Answered { head: bytes, body, source, left_out } = response_bytes(response, conn.is_head, keep_alive, is_http10);
     shared.app.warn_left_out(&request, &left_out);
     if let Some(source) = source {
         let bell = Bell::new(shared.weak(), None);
-        conn.is_chunked = !head.is_http10;
+        conn.is_chunked = !is_http10;
         conn.flow = Some(Flow::new(source, bell, App::named(&request)));
     }
     drop(request);
@@ -2292,7 +2581,7 @@ fn answer(shared: &Shared, mut conn: Conn, head: Head, body: Vec<u8>) -> Option<
 /// what follows the response, as `after_answer` says; until then
 /// the connection is parked with the rest, and closed if the client takes nothing for `write_timeout`, or if the
 /// responses that wait are past `max_unsent_bytes` and it would wait longest. `slow` is `None` the first time.
-fn send_on(shared: &Shared, mut conn: Conn, mut out: Outgoing, keep_alive: bool, mut slow: Option<Slow>) -> Option<(Conn, Head, Vec<u8>)> {
+fn send_on(shared: &Shared, mut conn: Conn, mut out: Outgoing, keep_alive: bool, mut slow: Option<Slow>) -> Option<Due> {
     // The clock is read only for a body that is made as it goes.
     let began = conn.flow.as_ref().map(|_| Instant::now());
     let mut sent = 0;
@@ -2433,7 +2722,13 @@ pub(crate) fn make_room(shared: &Shared) {
 
 /// A response has gone whole: closes the connection, parks it for its next request, or gives it back with that request
 /// if the client sent it ahead.
-fn after_answer(shared: &Shared, mut conn: Conn, keep_alive: bool) -> Option<(Conn, Head, Vec<u8>)> {
+fn after_answer(shared: &Shared, mut conn: Conn, keep_alive: bool) -> Option<Due> {
+    if conn.is_unread {
+        // The client may still be sending the body, as after a refusal, and gets as long.
+        conn.deadline = time_after(Instant::now(), shared.app.server_config().body_timeout);
+        linger(shared, conn);
+        return None;
+    }
     if !keep_alive {
         conn.link.close();
         return None;
@@ -2443,8 +2738,9 @@ fn after_answer(shared: &Shared, mut conn: Conn, keep_alive: bool) -> Option<(Co
     conn.is_idle = true;
     conn.started = Instant::now();
     conn.deadline = time_after(conn.started, config.idle_timeout.saturating_add(config.head_timeout));
-    match advance(&mut conn, config) {
-        Step::Ready(head, body) => return Some((conn, head, body)),
+    match advance(&mut conn, &shared.app) {
+        Step::Ready(head, body) => return Some(Due::Request(conn, head, body)),
+        Step::Upload(head, limit) => return Some(Due::Upload(conn, head, limit)),
         Step::Wait => park(shared, conn),
         Step::Refuse(failure, asked) => refuse(shared, conn, failure, asked),
         Step::Http2 => {}
@@ -2466,6 +2762,8 @@ enum Failure {
 enum Step {
     /// A whole request.
     Ready(Head, Vec<u8>),
+    /// The head of a request whose handler takes the body as it comes, and the most bytes that it may have.
+    Upload(Head, u64),
     /// More bytes are needed.
     Wait,
     /// The connection opened with HTTP/2's preface.
@@ -2498,7 +2796,8 @@ struct Head {
 }
 
 /// Takes as much of a request from the inbox as has arrived, with no read: the head, then the body.
-fn advance(conn: &mut Conn, config: &ServerConfig) -> Step {
+fn advance(conn: &mut Conn, app: &App) -> Step {
+    let config = app.server_config();
     if let Some(opening) = &conn.opening {
         // Until the first bytes tell, nothing goes to the HTTP/1.1 parser, which would take `PRI * HTTP/2.0` for a
         // request line; bytes that stop matching the preface go to it whole.
@@ -2535,6 +2834,19 @@ fn advance(conn: &mut Conn, config: &ServerConfig) -> Step {
             Ok(head) => head,
             Err(failure) => return Step::Refuse(failure, None),
         };
+        let has_body = head.is_chunked || head.content_length.unwrap_or(0) > 0;
+        let raw_path = head.target.split('?').next().unwrap_or_default();
+        if let Some(limit) = if has_body { app.pieces_limit(head.method, raw_path) } else { None } {
+            let length = if head.is_chunked { usize::MAX } else { head.content_length.unwrap_or(0) };
+            if !head.is_chunked && length as u64 > limit {
+                return Step::Refuse(Failure::Answer(Status::PAYLOAD_TOO_LARGE), Some(Asked::of(&head)));
+            }
+            // No more of it than this is held at once, however long it is.
+            if !conn.held.grow_to(length.min(PIECE_ROOM)) {
+                return Step::Refuse(Failure::Answer(Status::SERVICE_UNAVAILABLE), Some(Asked::of(&head)));
+            }
+            return Step::Upload(head, limit);
+        }
         if !head.is_chunked && head.content_length.unwrap_or(0) > config.max_body_bytes {
             return Step::Refuse(Failure::Answer(Status::PAYLOAD_TOO_LARGE), Some(Asked::of(&head)));
         }
@@ -2543,7 +2855,6 @@ fn advance(conn: &mut Conn, config: &ServerConfig) -> Step {
         if !head.is_chunked && !conn.held.grow_to(head.content_length.unwrap_or(0)) {
             return Step::Refuse(Failure::Answer(Status::SERVICE_UNAVAILABLE), Some(Asked::of(&head)));
         }
-        let has_body = head.is_chunked || head.content_length.unwrap_or(0) > 0;
         if has_body && head.expects_continue && conn.inbox.len() == 0 && !send_continue(&mut conn.link) {
             return Step::Refuse(Failure::Closed, None);
         }

@@ -56,8 +56,8 @@ They aren't in `ServerConfig`, since a handler that needs others calls `kera_mul
 
 **What was left out.**
 
-- **A body read as it comes.**
-  An upload larger than memory needs a request whose body the handler reads, which is another change to the server; until then such uploads go to a store by a signed URL, or through a proxy.
+- **A form read as it comes.**
+  A handler can take a body as it comes since #188 ("A request's body as it comes (#188)" below), but this parser reads a whole one, so a form larger than memory is #192's; until then one large file goes to a route of its own with PUT, or to a store by a signed URL.
 - **`Content-Transfer-Encoding`.**
   RFC 7578 (4.7) tells senders not to use it, and no browser does, so it is ignored with every field that isn't read, and a part sent as base64 is given as base64.
 - **The `_charset_` field, and names in other encodings.**
@@ -70,3 +70,94 @@ Its boundary is `kera-multipart-` and the first number of ten digits that no par
 **Checked with a browser** on 25 December 2026: Chrome 159 sent a form of a text and four files picked in one `<input type=file multiple>`, of 9,000,000 random bytes, 30 bytes with line ends and dashes, none, and 19, under names with Korean, spaces and quotes, to a handler that hashed each part, and its SHA-256s were `sha256sum`'s for the four files.
 curl 8.18's `-F` with the large one gave the same.
 What both sent for a smaller form is kept in `kera-multipart/src/fixtures.rs`.
+
+## A request's body as it comes (#188)
+
+A body was read whole before its handler ran, so an upload had to fit in memory, and one longer than `max_body_bytes` could only go past the server.
+`App::upload(method, path, max_bytes, handler)` registers a route whose handler runs on the head alone and gives an `Upload`: a sink, `BodySink`, that the server gives each piece of the body to, and that makes the response at the end.
+It is the mirror of the `BodySource` that makes a response's body (`responses.md`, "A body made as it is sent (#180)"), and the server treats the two alike: between two pieces the connection is parked, and no worker waits for a client.
+`upload.rs` has the sink and what surrounds it, `server.rs` feeds it over HTTP/1.1 and `h2.rs` over HTTP/2.
+Every other route is as it was, with its body in memory whole within `max_body_bytes`.
+
+**A sink, and not a reader.**
+
+- **The handler reads an `io::Read`.**
+  Rejected: it is the simplest to write, but the read blocks, so a worker is held for as long as the client takes to send, and as many slow clients as there are workers stop the server.
+  It would need a bound on the uploads at once and a 503 past it, where a sink needs neither.
+- **The server writes the body to a temporary file, and the handler gets that.**
+  Rejected: the server would have a disk to fill, to clean and to be told the place of, on platforms where the disk is memory, and nothing of the body could be looked at before its last byte.
+  A sink that writes a file is a few lines of the application's.
+- **`Request::body` as an enum, with every handler able to get either.**
+  Rejected: every handler, filter and helper that reads a body would have to say what it does with one that hasn't come, for the sake of a few routes; a route that is marked keeps the difference where it matters.
+
+**What a sink says.**
+`take` is given a piece and says `Taken::More`, `Taken::NotYet` or `Taken::Answer(response)`, or fails with an `HttpError`, which is answered as a handler's is.
+`finish` is called once the body has ended, and gives the response.
+
+- **`NotYet` is there, as `Piece::Wait` is for a source.**
+  A sink that passes the body on, to a slower server or a queue, would otherwise wait inside `take`, which holds a worker for nearly as long as the upload.
+  It has taken the piece whole all the same, so the server keeps no half of one, and it clones the `BodyWaker` that `take` is given and wakes it when it has room; until then nothing is read, and `finish` isn't called either if that piece was the last.
+  A wake that comes late, for a `NotYet` that is over, may end the next one early, so a sink that is given a piece before it is ready has to keep it or say `NotYet` again; the wakers aren't numbered, as they aren't for a source, since what they save is one spurious call.
+- **One closure isn't enough, as it is for `Response::stream`.**
+  A closure that is called with a piece and then with none has to hold its state in an `Option` to consume it at the end, as `Sha256::finish` does, so every use would start with an `unwrap`.
+  `Upload::fold(state, piece, end)` takes the state and two closures, `|&mut S, &[u8]| -> Result<(), HttpError>` and `|S| -> HandlerResult`, which is what hashing, counting or writing a file needs; what answers early, or says `NotYet`, or undoes something in `Drop`, writes the trait.
+- **`Upload::answer(response)`** is for a handler that needs no body, as one that knows the file by its hash.
+
+**What happens on the head.**
+The 413 for a `Content-Length` past the route's limit and the 503 for want of room come first, as for any body, before a filter runs.
+Then `before` filters, `guarded` and the handler run, with an empty `body()`, so a client with no right to upload is refused before it has sent anything.
+`100 Continue` goes out only once the handler has given a sink, over both protocols, so a client that waits for it never sends a body that nobody takes.
+For a body in memory the 100 comes before the filters, since they run once it has come; that is unchanged.
+A request with no body goes the way of every other, and its sink gets `finish` with no piece before it.
+
+**A handler that answers before the body has come**, or fails, or a body that passes the limit midway, leaves bytes on their way.
+Over HTTP/1.1, if the whole body came with the head or with the piece in hand, the connection goes on with the next request; otherwise the response says `Connection: close`, and the server drops what comes for as long as it does after a 413 (#131), at most `body_timeout`, holding no worker, so that a client which sends before it reads still sees the answer.
+Reading on to the end of the body to keep the connection was rejected: it is the bytes of an upload for the price of a handshake.
+Over HTTP/2 the stream is answered and reset with `NO_ERROR`, and the connection goes on.
+
+**The body's end.**
+The sink is dropped, with no `finish`, when the client leaves halfway, when the limit is passed, when the client stops sending, after an error and after an `Answer`; so `Drop` is where a file half written is removed, and only `finish` may take a body for whole.
+A `Content-Length` that isn't reached, a chunked body whose last chunk never came and a stream that is reset are all "the client left".
+The drop runs on a worker, never on the poller, which a sink that removes a file or gives a database's connection back would hold up; the poller hands it on as it does a source.
+After `stop_timeout` has run out there may be no worker free, and the thread that called `stop` drops what no worker has in hand; for those that a worker has, it waits up to 250 ms more, so that a program which exits then has undone what it began, unless a sink is stuck.
+Without that wait `stop` returned while a worker that had seen the cut still held the sink, in 5 runs of 480 of the test on a machine kept busy with sixteen at once.
+A stop until then, and a drain, let an upload go on, and its response says `Connection: close`.
+A client that has reset the connection is noticed while the sink isn't ready too, by `EPOLLERR` and `EPOLLHUP`; one that has only ended its side is noticed when the sink is ready again, since what it sent before is still to be read.
+
+**Memory.**
+An upload counts against `max_buffered_bytes` for what the server holds of it and not for its length: its `Content-Length` if that is less, and 64 KiB otherwise, which is what one turn reads over HTTP/1.1 and a stream's window over HTTP/2, from its head to its answer.
+So it is refused at the head or not at all, and an upload that has begun is never cut for another's sake.
+The budget is never less than those 64 KiB when a route takes a body in pieces, as it is never less than `max_body_bytes`.
+A piece is what has come, so it is cut anywhere, is at most about 64 KiB and is never empty.
+Over HTTP/1.1 the chunks that have come are joined into one piece, since a client may send a byte in each, and what has come of a chunk that hasn't ended goes on, since a chunk may be as long as the body; `wire.rt` has the framing for it, `take_chunk_line` and `take_chunk_end`, with contracts (`proofs.md`).
+
+**Holding the client back.**
+The next bytes are read when the sink has returned, so over HTTP/1.1 the socket's buffers fill and the client waits.
+Over HTTP/2 the stream's window of 65,535 bytes is given back when the worker comes back for the next piece, so a slow sink stops its own stream at one window.
+The connection's window of 1 MiB is given back as the bytes come and not as they are taken, so a slow sink never holds back another stream: at most `max_concurrent_streams` windows, each counted in the budget, are held for that.
+Tying the connection's window to the sinks as well was rejected: sixteen slow uploads would have stopped every other request of a proxy's one connection.
+The price is on a long way: one window a round trip is 640 KB/s at 100 ms, where HTTP/1.1 has the kernel's window.
+
+**`body_timeout` bounds each wait, and not the body.**
+A gigabyte takes an hour on a slow line, and no one number fits every upload.
+So it is the time that a client may send nothing, counted from the last piece that the sink took, and the sink's own time isn't the client's; past it the request gets a 408, by the application's own error page, since its handler has begun.
+A client that sends a byte a minute holds a connection of `max_connections` and up to 64 KiB of the budget, and no worker, as one that reads a response a byte at a time does; a least rate was rejected for uploads as it was for downloads (`limits.md`, "Responses that wait for their clients (#122)").
+
+**Filters, errors and observers.**
+A request whose sink has begun has one answer whatever ends it, and it goes through `on_error` for an error, the `after` filters and `RequestObserver::finished`, as if the handler had run for as long.
+An upload whose client left gets no answer, and so no `finished`.
+Its pieces go to whichever worker is free, and two uploads take turns on one, so the observers' rule that a request stays on its thread needed a word more: `set_aside` and `take_up` (`observers.md`).
+A 413 or a 503 at the head is `refused`, as before.
+
+**How `kera-h2` gives a body in pieces.**
+`HeadCheck::takes_pieces` says at the head whether the caller takes the body in pieces and how long it may be, which has to be known before DATA comes, since it decides the limit, the room and the window.
+Such a request comes out at once as `Event::Head`; the caller answers it, or calls `accept_body`, which sends the 100, and then `take_body` for each piece, `BodyPart::Piece { bytes, is_last }`.
+A body past its limit or late is told by `take_body` and not by an event, so that the caller hears of it where it has the sink in hand, and in order with the pieces before it.
+An `Err` says that the stream has gone, and the stream keeps its place among `max_concurrent_streams` until the caller has let the sink go and calls `refuse`, so a client that opens and resets uploads can't have more sinks at work than streams.
+Rejected: a call for each frame as it comes, since the connection's lock would be held while the caller's code ran.
+
+**Tests.**
+`keratine-core/src/upload_tests.rs` has each of the above over both protocols, on real sockets: a body of 5 MiB in pieces with a request pipelined behind it, a chunked one whose framing comes a byte at a time, whose chunks are longer than a turn and whose trailers are dropped, the limits, a refusal at the head and the 100, an early answer, a client that leaves in each of six ways with the drop on a worker, forty slow uploads on two workers beside a route that answers, a sink that isn't ready, the 408 after one wait and not after six, a stop that lets them end and one that cuts them, and the budget.
+`kera-h2/src/server_tests.rs` has the protocol's side, `keratine-tls` a body of 12 MB over TLS and in cleartext, and `keratine-otel` the statements of two uploads that share workers, each in its own request's span.
+
+**Measured** with `example-stream`'s `/sha256`, which hashes what `curl -T` sends, on 25 December 2026: 1 GiB arrived whole, by its `sha256sum`, over HTTP/1.1 with a length and in chunks and over HTTP/2, in a server whose resident memory never passed 6.1 MB, and a hundred slow uploads at once left its 32 workers free to answer `/` in half a millisecond ("A 1 GiB upload, taken as it comes (#188)" in `load.md`).

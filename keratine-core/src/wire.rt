@@ -204,6 +204,67 @@ impl Inbox {
         Chunk::Data
     }
 
+    /// Takes what comes before a chunk's data, its size line, for a body whose chunks aren't to be held whole: the data
+    /// follows, for `take`, and then `take_chunk_end`. Of the last chunk it takes the trailer section too, and drops it.
+    #[total]
+    pub fn take_chunk_line(&mut self) -> ChunkStart
+        ensures sized {
+            (size : ℕ) → result ≡ types.Size size
+              → (line : List ℕ) × (self.old ≡ line ++ self.new) × spec.ChunkLine line size × (1 ≤ size)
+        }
+        ensures ended {
+            result ≡ types.End
+              → (line trailers : List ℕ) × (self.old ≡ line ++ trailers ++ self.new)
+                  × spec.ChunkLine line 0 × spec.Section trailers
+        }
+        ensures held { ((size : ℕ) → result ≢ types.Size size) → result ≢ types.End → self.new ≡ self.old }
+    {
+        let bytes = self.unread();
+        let Some(end) = find_break(bytes, 0) else {
+            return if bytes.len() > MAX_CHUNK_LINE { ChunkStart::Invalid } else { ChunkStart::Waits };
+        };
+        if end + 1 >= bytes.len() {
+            return ChunkStart::Waits;
+        }
+        let text = &bytes[..end];
+        if bytes[end] != b'\r' || bytes[end + 1] != b'\n' || !is_clean(text) {
+            return ChunkStart::Invalid;
+        }
+        let Some(size) = chunk_size(text) else { return ChunkStart::Invalid };
+        let start = end + 2;
+        if size == 0 {
+            return match trailer_end(bytes, start, MAX_TRAILERS) {
+                Found::At(stop) => {
+                    self.drop_front(stop);
+                    ChunkStart::End
+                }
+                Found::More => ChunkStart::Waits,
+                Found::Bad | Found::TooLarge => ChunkStart::Invalid,
+            };
+        }
+        self.drop_front(start);
+        ChunkStart::Size(size)
+    }
+
+    /// Takes the CR LF that ends a chunk's data: `Some(true)` if it was there, `Some(false)` if something else is, and
+    /// `None` while it hasn't all come, and then it takes nothing.
+    #[total]
+    pub fn take_chunk_end(&mut self) -> Option<bool>
+        ensures ended { result ≡ Some true → self.old ≡ [ 13, 10 ] ++ self.new }
+        ensures waits { result ≡ None → (self.new ≡ self.old) × (length self.old < 2) }
+        ensures held { result ≡ Some false → (self.new ≡ self.old) × (take 2 self.old ≢ [ 13, 10 ]) }
+    {
+        let bytes = self.unread();
+        if bytes.len() < 2 {
+            return None;
+        }
+        if bytes[0] != b'\r' || bytes[1] != b'\n' {
+            return Some(false);
+        }
+        self.drop_front(2);
+        Some(true)
+    }
+
     /// Takes the first `count` bytes, which there are. What is at least half of the inbox, as a request's head or a large
     /// body mostly is, goes with the buffer that it came in, and the rest is copied; what is less is copied itself.
     #[total]
@@ -262,6 +323,19 @@ pub enum Chunk {
     TooLarge,
     /// The trailer section's field lines would pass their limit. It took nothing.
     TrailersTooLarge,
+}
+
+/// What `Inbox::take_chunk_line` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkStart {
+    /// It took a chunk's size line; so many bytes of data follow, at least one, and then a CR LF.
+    Size(usize),
+    /// It took the last chunk and the trailer section: the body is whole.
+    End,
+    /// The line, or the trailer section after the last one, hasn't all arrived. It took nothing.
+    Waits,
+    /// The bytes aren't a chunk's, or the trailer section is too large. It took nothing.
+    Invalid,
 }
 
 /// Where a line ends, if it has.

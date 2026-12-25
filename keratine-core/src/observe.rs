@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::time::Duration;
 
 use crate::request::scheme_of;
@@ -15,7 +16,7 @@ pub struct Outcome<'a> {
     /// The time from `started` to the response being final, before it is written. For a body that is made as it is sent,
     /// for which `response.body()` is `None`, it is the time to the head: nothing of the body has been made, so no
     /// observer learns its size or how long it takes, and what its source does, such as a query, comes after `finished`
-    /// and on any thread.
+    /// and on any thread. For a request of `App::upload` it has the time that the client took to send the body.
     pub elapsed: Duration,
 }
 
@@ -49,6 +50,11 @@ impl Refused<'_> {
 /// Both calls come on the thread that runs the request, and nothing else runs on that thread between them, so an
 /// observer may keep what it needs for the request in a thread-local: the handler and the database calls it makes
 /// run there too.
+/// A request of `App::upload` is the exception, since its body may take hours and holds no thread meanwhile. It leaves its
+/// thread after its handler and after each piece, and comes back on any: `set_aside` is called as it leaves, and
+/// `take_up` as it comes back, so that an observer with a thread-local moves what is there along, and what the sink does
+/// with a piece belongs to the request too. One whose client leaves before the body has ended doesn't come to
+/// `finished`: what `set_aside` gave is dropped.
 /// A request that the server refuses before it is whole comes to `refused` instead, once, before the error is sent.
 /// A connection that closes between requests, or idles out, is no request, and comes to no observer.
 ///
@@ -59,6 +65,15 @@ pub trait RequestObserver: Send + Sync {
 
     /// Called after the `after` filters.
     fn finished(&self, request: &Request, outcome: &Outcome<'_>);
+
+    /// Called as a request whose body comes in pieces leaves this thread, after `started` or `take_up`: gives what the
+    /// observer keeps for it on the thread, and leaves nothing there. The default keeps nothing.
+    fn set_aside(&self) -> Option<Box<dyn Any + Send>> {
+        None
+    }
+
+    /// Called as such a request comes to this thread, with what `set_aside` gave last, unless that was `None`.
+    fn take_up(&self, _kept: Box<dyn Any + Send>) {}
 
     /// Called for a request that the server refused before it was whole; `started` and `finished` are not.
     fn refused(&self, _refused: &Refused<'_>) {}

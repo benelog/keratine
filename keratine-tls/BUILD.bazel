@@ -23,6 +23,7 @@ rattle_library(
 
 rattle_test(
     name = "keratine_tls_test",
-    size = "small",
+    # 19 to 42 seconds, and past the 60 that "small" allows on a machine that is busy.
+    size = "medium",
     crate = ":keratine_tls",
 )
