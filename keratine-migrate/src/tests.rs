@@ -358,6 +358,82 @@ fn where_a_schema_change_commits_a_script_with_none_leaves_nothing() {
     assert_eq!((history(&db), count(&db, "SELECT count(*) FROM note")), (vec!["1 create note".to_string()], 1));
 }
 
+/// SQLite in the shape of a libSQL server with a token that may only read: the row that says that version 2 begins is
+/// refused, with an error of `kind`, and the transaction that is the lock ends over it.
+struct Refusing {
+    connection: Box<dyn Connection>,
+    kind: ErrorKind,
+}
+
+impl Connection for Refusing {
+    fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64, DbError> {
+        if sql.starts_with("INSERT INTO keratine_migration") && matches!(params.first(), Some(Value::Int(2))) {
+            self.connection.rollback()?;
+            return Err(DbError::new(self.kind, "no right to write"));
+        }
+        self.connection.execute(sql, params)
+    }
+
+    fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
+        self.connection.query(sql, params)
+    }
+
+    fn insert(&mut self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
+        self.connection.insert(sql, params, key)
+    }
+
+    fn execute_batch(&mut self, sql: &str) -> Result<(), DbError> {
+        self.connection.execute_batch(sql)
+    }
+
+    fn begin(&mut self, options: &TransactionOptions) -> Result<(), DbError> {
+        self.connection.begin(options)
+    }
+
+    fn commit(&mut self) -> Result<(), DbError> {
+        self.connection.commit()
+    }
+
+    fn rollback(&mut self) -> Result<(), DbError> {
+        self.connection.rollback()
+    }
+
+    fn in_transaction(&mut self) -> Result<Option<bool>, DbError> {
+        self.connection.in_transaction()
+    }
+
+    fn lock(&mut self, name: &str, limit: Duration) -> Result<Lock, DbError> {
+        self.connection.lock(name, limit)
+    }
+}
+
+struct RefusingOpener {
+    kind: ErrorKind,
+}
+
+impl Connect for RefusingOpener {
+    fn connect(&self) -> Result<Box<dyn Connection>, DbError> {
+        Ok(Box::new(Refusing { connection: SqliteOptions::memory().connect()?, kind: self.kind }))
+    }
+}
+
+#[test]
+fn a_script_whose_first_row_is_refused_leaves_nothing_even_where_the_lock_ends_with_it() {
+    // An error of the connection says nothing of what was done, so there it isn't known.
+    for (kind, expected) in [(ErrorKind::Statement, Kept::Nothing), (ErrorKind::Connection, Kept::Unknown)] {
+        let db = Database::new(RefusingOpener { kind }, PoolConfig { max_connections: 1, ..PoolConfig::default() });
+        let failed = Migrations::new(vec![first(), second()]).run(&db).unwrap_err();
+        match &failed {
+            MigrateError::Failed { version: 2, kept, error, .. } => assert_eq!((*kept, error.kind()), (expected, kind), "{}", failed),
+            _ => panic!("{}", failed),
+        }
+        assert!(failed.to_string().contains("INSERT INTO keratine_migration: no right to write"), "{}", failed);
+        if expected == Kept::Nothing {
+            assert_eq!(history(&db), vec!["1 create note"]);
+        }
+    }
+}
+
 #[test]
 fn a_script_outside_a_transaction_is_written_down_before_it_runs_and_after() {
     // VACUUM is a statement that SQLite refuses in a transaction, as PostgreSQL does CREATE INDEX CONCURRENTLY.

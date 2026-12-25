@@ -8,7 +8,7 @@ A file is meant to be read whole, in one read of an agent's tools, which return 
 With one sentence to a line, of about 150 characters, 60 KB is 400 to 450 lines and about 15,000 tokens, which leaves room for a file to grow between splits; `wc -c notes/decisions/*.md` shows where each stands.
 The limit was 300 lines until 21 December 2026, set when one file of 1,094 lines and 130 KB had become too long to read at once; it split three files that one read took whole.
 
-- `decisions/drivers.md`, what the database drivers share: "SQLite through C, MySQL in Rattle", "One URL picks the database", "Large results and batches", "Named parameters", "Times in `example-todo`", "A lock by name (#184)".
+- `decisions/drivers.md`, what the database drivers share: "SQLite through C, MySQL in Rattle", "One URL picks the database", "Large results and batches", "Named parameters", "Times in `example-todo`", "A lock by name (#184)", "A right that is missing (#197)".
 - `decisions/sqlite.md`, SQLite: "SQLite's statements, kept per connection (#71)", "SQLite's writers take turns (#72)", "`mmap_size` and a lighter turn, measured (#90)", "SQLite's SQL, read by both of its drivers (#109, #110)", "The write transaction in place of a lock by name (#184)".
 - `decisions/network-drivers.md`, the drivers over the network: "A server that goes silent (#150)", "MySQL details", "PostgreSQL in Rattle", "libSQL over HTTP".
 - `decisions/keratine-db.md`, `keratine-db`: "keratine-db as a whole (#27)", "The pool's size, and its handoff (#66)", "Past 16 processors, and a handoff to the woken (#78)", "A connection's state between statements (#96, #100, #107, #108)".

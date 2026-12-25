@@ -241,10 +241,12 @@ impl Migrations {
 /// with the first of them, so it is there if the script fails after that or the process dies, and nothing here has to
 /// know which databases those are.
 fn run_step(connection: &mut PooledConnection, step: &Migration, script: &Script) -> Result<(), MigrateError> {
+    let mut has_started = false;
     let mut has_run = false;
     let mut is_noted = false;
     let outcome: Result<(), DbError> = connection.transaction(|tx| {
         history::begin(tx, step, &script.sql)?;
+        has_started = true;
         if !script.is_empty() {
             tx.execute_batch(&script.sql)?;
         }
@@ -268,6 +270,9 @@ fn run_step(connection: &mut PooledConnection, step: &Migration, script: &Script
         // anything.
         Ok(false) if has_run && !is_noted => Kept::Unknown,
         Ok(false) => Kept::Nothing,
+        // The table can't be asked, as where the lock is a transaction that ended with the failure. The database refused
+        // the row, so the script never started. An error of the connection says no such thing.
+        Err(_) if !has_started && error.kind() != ErrorKind::Connection => Kept::Nothing,
         Err(_) => Kept::Unknown,
     };
     Err(MigrateError::failed(step, kept, error))

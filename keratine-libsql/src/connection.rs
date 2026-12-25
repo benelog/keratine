@@ -51,6 +51,8 @@ enum Ended {
     TimedOut,
     /// SQLite rolled it back over an error, as for `INSERT OR ROLLBACK`, or a statement in it ended it, as COMMIT does.
     RolledBack,
+    /// The server refused a statement in it for want of a right, and closed its stream over that.
+    Refused,
     /// Its stream is gone: an exchange failed, or a reply came with no baton.
     StreamLost,
 }
@@ -64,6 +66,9 @@ impl Ended {
             ),
             Ended::RolledBack => {
                 DbError::statement("the transaction had ended before this: the libSQL server rolled it back over an error, or a statement in it ended it")
+            }
+            Ended::Refused => {
+                DbError::statement("the transaction had ended before this: the libSQL server refused a statement in it for want of a right, and rolled it back")
             }
             Ended::StreamLost => DbError::connection("the transaction's stream on the libSQL server is lost, and the server rolled it back"),
         }
@@ -84,11 +89,11 @@ impl LibsqlConnection {
 
     /// The stream is gone. In a transaction, that ends the transaction, which stays open here until `commit` or
     /// `rollback`, so that the statements in between are refused rather than run outside it.
-    fn lose_stream(&mut self) {
+    fn lose_stream(&mut self, how: Ended) {
         self.baton = None;
         self.stream_base = None;
         if self.in_transaction {
-            self.ended = Some(self.ended.unwrap_or(Ended::StreamLost));
+            self.ended = Some(self.ended.unwrap_or(how));
         } else {
             self.forget_stream();
         }
@@ -129,13 +134,14 @@ impl LibsqlConnection {
         let reply = match answered {
             Ok(reply) => reply,
             Err(error) => {
-                self.lose_stream();
+                // Every other failure of an exchange is a `Connection` error.
+                self.lose_stream(if error.kind() == ErrorKind::Statement { Ended::Refused } else { Ended::StreamLost });
                 return Err(error);
             }
         };
         if self.in_transaction {
             if reply.baton.is_none() {
-                self.lose_stream();
+                self.lose_stream(Ended::StreamLost);
                 return Err(Ended::StreamLost.error());
             }
             self.baton = reply.baton;
@@ -143,7 +149,7 @@ impl LibsqlConnection {
                 match self.checked_base(&named) {
                     Ok(base) => self.stream_base = Some(base),
                     Err(error) => {
-                        self.lose_stream();
+                        self.lose_stream(Ended::StreamLost);
                         return Err(error);
                     }
                 }
@@ -154,7 +160,7 @@ impl LibsqlConnection {
         }
         let mut results = reply.results;
         if results.len() < asked {
-            self.lose_stream();
+            self.lose_stream(Ended::StreamLost);
             return Err(DbError::connection("the libSQL server answered fewer requests than were sent"));
         }
         let told = results.get(asked).map(wire::is_autocommit);
@@ -169,7 +175,7 @@ impl LibsqlConnection {
                     // Nothing says that the next statement would run in the transaction, so none does. A statement's own
                     // error is the one to report.
                     unknown => {
-                        self.lose_stream();
+                        self.lose_stream(Ended::StreamLost);
                         if results.iter().all(|result| wire::response_of(result).is_ok()) {
                             return Err(match unknown {
                                 Some(Err(error)) => error,
@@ -183,6 +189,9 @@ impl LibsqlConnection {
         Ok(results)
     }
 
+    /// Sends `body` and returns the text of a 200. A 403 of the server's own is a `Statement` error: the token hasn't the
+    /// right to what was sent, and the server ran none of it. Every other failure is a `Connection` error, since the
+    /// connection isn't there to be used, or nothing says what was done.
     fn exchange(&self, body: &str, again: bool) -> Result<String, DbError> {
         let failed = |error: ClientError| DbError::connection(&format!("cannot reach the libSQL server at {}: {}", self.options.base, error));
         let request = self.request(body).map_err(failed)?;
@@ -196,6 +205,9 @@ impl LibsqlConnection {
             Err(_) => return Err(DbError::connection("the libSQL server's reply is not UTF-8")),
         };
         if response.status() != 200 {
+            if let (403, Some(why)) = (response.status(), wire::refusal(text)) {
+                return Err(DbError::statement(&format!("the libSQL server refused this with 403: {}", shorten(&why))));
+            }
             let hint = if response.status() == 404 { " (this driver needs a server that speaks Hrana 3, at /v3/pipeline)" } else { "" };
             return Err(DbError::connection(&format!("the libSQL server answered {} {}: {}{}", response.status(), response.reason(), shorten(text), hint)));
         }

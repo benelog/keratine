@@ -422,13 +422,13 @@ Every method returns `Result<_, DbError>`, and a `DbError` has a kind that is th
 
 | `ErrorKind` | Meaning | Usual answer |
 |---|---|---|
-| `Connection` | The connection could not be made, or broke | 500 or 503; the same call may work later |
+| `Connection` | The connection could not be made, a refused login or libSQL token included, or broke | 500 or 503; the same call may work later |
 | `UniqueViolation` | A UNIQUE or PRIMARY KEY constraint refused a row | 409 |
 | `ForeignKeyViolation` | A FOREIGN KEY constraint refused a change | 409 or 422 |
 | `Concurrency` | The transaction lost to another one, or a `with_lock` was not given its lock in time | Run the transaction again |
 | `PoolTimeout` | No connection came free in time | 503 |
 | `Conversion` | A column did not convert to the type asked for, or no column has that name | A bug |
-| `Statement` | The database refused the statement for another reason | A bug |
+| `Statement` | The database refused the statement for another reason, a right that the role lacks included | A bug, or a missing `GRANT` |
 | `Usage` | Nothing was sent: a `:name` without a value, a URL no driver reads, a bad option | A bug or bad configuration |
 
 `error.kind()`, `error.is_unique_violation()`, `error.is_concurrency_failure()`, `error.message()`, `error.code()` (the database's own number) and `error.sql_state()` read one.
@@ -491,7 +491,7 @@ let ran: Vec<i64> = migrations().run(&db)?;      // Result<_, MigrateError>: the
 - On SQLite, PostgreSQL and libSQL nothing of it stays (`Kept::Nothing`): correct it and run again.
 - MySQL and MariaDB commit at each `CREATE`, `ALTER` or `DROP`, so what ran before the failure stays (`Kept::Part`), and every run after that is refused with `Unfinished`, also when the process died in the middle. A person compares the schema with the script, then undoes the part and deletes the script's row from `keratine_migration`, or finishes it by hand and sets the row's `finished_at`. **Write one schema change to a script there**, so that there is no halfway.
 - A script outside a transaction leaves its part on every database, in the same way and with the same repair.
-- `Kept::Unknown` is a lost connection: run again, and the table says.
+- `Kept::Unknown` is a lost connection: run again, and the table says. A right that is missing on `keratine_migration` is `Kept::Nothing` on every database.
 
 **A script outside a transaction.** PostgreSQL's `CREATE INDEX CONCURRENTLY`, which lets writes go on while it builds the index, refuses to run in a transaction, and so do `VACUUM` and a few others.
 `outside_transaction()` runs the script given just before it, by `new` or by `on`, outside one:

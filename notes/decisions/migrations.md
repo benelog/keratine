@@ -120,6 +120,12 @@ Now `run` reads the table first, by the same query as `pending`, and makes it on
 - **The error names the statement**, as `INSERT INTO keratine_migration: permission denied for table keratine_migration`, and so does one of the `UPDATE` that sets `finished_at`.
   PostgreSQL's own message names the table and not the right, and a reader would look for the fault in the script.
   The error keeps its kind, code and SQLSTATE.
+- **A row that was refused says that nothing was kept, also where the table can't be asked** (#197).
+  A libSQL server closes the stream over a right that the token lacks, and the transaction that is the lock goes with it, so `run` can't look for the row afterwards, and gave `Kept::Unknown` for a script that had never started.
+  Now `Kept::Nothing` follows from what failed: the row goes in before the script starts, and an error that isn't `Connection` says that the database refused it.
+  The table is still asked first, and its answer counts where there is one.
+  A `Connection` error stays `Unknown`.
+  A right that the script itself lacks, with the row written, would be `Unknown` there too, but `sqld`'s token may write everything or nothing.
 - **The failed `SELECT` runs under the lock, and each database goes on after it.**
   On MySQL and PostgreSQL the lock is the session's and no transaction is open, so there is none that PostgreSQL could end.
   On SQLite and libSQL the lock is a transaction, which a statement that fails for want of a table leaves open.

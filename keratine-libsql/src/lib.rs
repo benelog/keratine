@@ -18,6 +18,11 @@
 //!   SQLite can roll a transaction back by itself, as a failed `INSERT OR ROLLBACK` does, so each request in one asks
 //!   `get_autocommit` behind its statement, in the same exchange, and what follows such a rollback is refused too.
 //!   That question is Hrana 3's, so a server that speaks only Hrana 2 is an error at the first statement.
+//! - **A right that the token lacks is a `Statement` error.** The server answers a write with 403 where the token may
+//!   only read, runs none of the request, and closes the stream, so in a transaction every later statement and `commit`
+//!   fail too, with `Statement`; the connection is good for what comes after. A token that is missing, wrong or expired
+//!   gets 401, a `Connection` error as a refused login is on the other databases, and so is every other status, and a
+//!   403 that isn't the server's own, such as a proxy's.
 //! - **Statements:** `execute` and `query` are Hrana's `execute`, which the server refuses for more than one statement
 //!   (`SQL_MANY_STATEMENTS`) and for parameters that don't match the statement's (`ARGS_INVALID`), and
 //!   `execute_batch` is its `sequence`, a script with no parameters.

@@ -5,7 +5,7 @@
 use std::error::Error;
 use std::time::{Duration, Instant};
 
-use keratine_db::{params, Database, DbError, Drivers, PoolConfig};
+use keratine_db::{params, Database, DbError, Drivers, ErrorKind, PoolConfig};
 use keratine_libsql::LibsqlDriver;
 use keratine_migrate::{Kept, MigrateError, Migration, Migrations};
 use keratine_mysql::MySqlDriver;
@@ -109,6 +109,33 @@ fn check_pending(db: &Database, url: &str) -> Result<(), Box<dyn Error>> {
 /// The roles own nothing, and what they were granted went with its table.
 fn drop_roles(db: &Database) -> Result<(), DbError> {
     db.execute_batch("DROP ROLE IF EXISTS migrate_reader; DROP ROLE IF EXISTS migrate_nobody")
+}
+
+/// What `run` and `pending` do for `reader`, the URL of the same database with a role or a token that may only read: a
+/// libSQL server refuses a write with HTTP 403 and drops the transaction's stream with it.
+fn check_reader(db: &Database, reader: &str) -> Result<(), Box<dyn Error>> {
+    let reader = open(reader)?;
+    let both = Migrations::new(vec![first(), second()]);
+    match both.run(&reader) {
+        Err(MigrateError::Database(error)) if error.kind() == ErrorKind::Statement => println!("a reader's run is refused where the table is to be made: {}", error),
+        other => return Err(format!("a reader's run on a new database gave {:?}", other).into()),
+    }
+    Migrations::new(vec![first()]).run(db)?;
+    match both.run(&reader) {
+        Err(failed @ MigrateError::Failed { version: 2, .. }) => {
+            println!("a reader's run is refused with a script pending: {}", failed);
+            let is_right = matches!(&failed, MigrateError::Failed { kept: Kept::Nothing, error, .. } if error.kind() == ErrorKind::Statement);
+            expect(is_right, "nothing was kept, and the error is the statement's")?;
+            expect(failed.to_string().contains("INSERT INTO keratine_migration"), "the error names the right that is missing")?;
+        }
+        other => return Err(format!("a reader's run with a script pending gave {:?}", other).into()),
+    }
+    expect(both.pending(&reader)? == vec![2], "the reader's pool goes on, and is told what is pending")?;
+    expect(both.run(db)? == vec![2], "nothing was in the way of who may write")?;
+    expect(both.run(&reader)?.is_empty(), "a reader runs a list that is up to date")?;
+    println!("a reader is told what is pending, and runs nothing on a schema that is up to date");
+    drop_tables(db)?;
+    Ok(())
 }
 
 fn check_list(db: &Database) -> Result<(), Box<dyn Error>> {
@@ -317,11 +344,14 @@ fn check_lock(db: &Database, url: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn check(url: &str) -> Result<(), Box<dyn Error>> {
+fn check(url: &str, reader: Option<&str>) -> Result<(), Box<dyn Error>> {
     let db = open(url)?;
     println!("target {:?}", db.target());
     drop_tables(&db)?;
     check_pending(&db, url)?;
+    if let Some(reader) = reader {
+        check_reader(&db, reader)?;
+    }
     check_list(&db)?;
     check_failure(&db)?;
     check_at_once(&db, url)?;
@@ -335,11 +365,11 @@ fn main() {
     let url = match std::env::args().nth(1) {
         Some(url) => url,
         None => {
-            eprintln!("usage: live_check mysql://…, postgres://… or http://… of a scratch database");
+            eprintln!("usage: live_check mysql://…, postgres://… or http://… of a scratch database [the same for a role that may only read]");
             std::process::exit(2);
         }
     };
-    match check(&url) {
+    match check(&url, std::env::args().nth(2).as_deref()) {
         Ok(()) => println!("all checks passed"),
         Err(error) => {
             eprintln!("failed: {}", error);

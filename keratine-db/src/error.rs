@@ -17,7 +17,7 @@ pub enum ErrorKind {
     PoolTimeout,
     /// A column's value didn't convert to the type asked for, or a named column doesn't exist.
     Conversion,
-    /// The database refused the statement for another reason.
+    /// The database refused the statement for another reason, such as a right that the role lacks.
     Statement,
     /// The program asked for something that can't be done, and nothing was sent to a database: a `:name` with no
     /// value, a URL that no driver reads, an option with a bad value. It is a bug or a bad configuration, as

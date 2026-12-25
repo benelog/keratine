@@ -118,6 +118,12 @@ pub fn reply(text: &str) -> Result<Reply, DbError> {
     Ok(Reply { baton, base_url, results })
 }
 
+/// Why the server refused a whole request, from the body of an answer that is no 200, `{"error": …}`; `None` if the body
+/// isn't of that form, as one from a proxy in front of the server isn't.
+pub fn refusal(text: &str) -> Option<String> {
+    Json::parse(text).ok()?.get("error").and_then(|error| error.as_str()).map(|error| String::from(error))
+}
+
 /// The response inside one result, or the error that the server gave for that request.
 pub fn response_of(result: &Json) -> Result<&Json, DbError> {
     match result.get("type").and_then(|kind| kind.as_str()) {

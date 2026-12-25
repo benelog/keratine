@@ -33,6 +33,8 @@ It passed that day too with upserts whose key is a text column or no column, whi
 It passed on 24 December 2026 against the same `sqld` 0.24.33, over plain HTTP with no token, after unknown options in the URL came to be refused; `?tls_cs=…` was refused by its name before connecting (#149).
 It passed again that day against the same server, after a URL's secrets came to be kept out of errors (#160) and `tls_ca` over `http://` to be refused (#161).
 It passed on 25 December 2026 against the same server, after the driver got its lock by name (#184), which `keratine-migrate`'s own live check covers.
+It passed again that day against the same `sqld`, with no token, and with one that may read and write on a server that asks for a token, after a 403 came to be a `Statement` error (#197).
+On that second server a token that may only read got `the libSQL server refused this with 403: Authorization forbidden: …` for the check's first write, and an expired one `the libSQL server answered 401 Unauthorized: …`.
 `execute_many` took 2,500 rows in 3.4 to 4.6 s on its own, since each step commits by itself, and in 76 to 88 ms in a transaction; 200 statements one at a time took 0.85 to 1.0 s.
 The example served its API on the same server that day: a todo added, changed, listed by `done`, deleted, and the page rendered.
 

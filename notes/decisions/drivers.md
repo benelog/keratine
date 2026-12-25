@@ -214,3 +214,32 @@ Two instances of a program that start at once would both run a schema change, so
   A default that let the work run was rejected, since two would run what one should.
   `lock` and `unlock` run no transaction's words, so the observers see `LOCK name` and `UNLOCK name` as a `StatementKind::Transaction`; a new kind would have broken each `match` over them outside this repository.
 - **One lock at a time, and outside a transaction**, or `Usage`: on SQLite a second one is the first again, and inside a transaction it can't be the write transaction that it needs.
+
+## A right that is missing (#197)
+
+A role that may log in and not do what a statement asks gets `ErrorKind::Statement` on every database, and a login that is refused gets `Connection`.
+MySQL (1142) and PostgreSQL (`42501`) report a missing right like any other refusal of a statement, and the session goes on.
+A libSQL server says it by the HTTP status of the whole answer, and the driver had made every status other than 200 a `Connection` error, so a missing right looked like a server that had gone.
+
+| HTTP status from a libSQL server | `ErrorKind` | What it says |
+|---|---|---|
+| 200 | by the code of each result in the body | The server ran the pipeline |
+| 403 with a body `{"error": "…"}` | `Statement` | The token hasn't the right, and nothing of the request ran |
+| 403 with any other body | `Connection` | A proxy's, which says nothing about the stream |
+| 401 | `Connection` | The token is missing, wrong or expired: a refused login |
+| 404 | `Connection`, which names Hrana 3 | No `/v3/pipeline` there |
+| Every other, 400 and 5xx among them | `Connection` | The stream is unknown to the server, or nothing says what was done |
+
+`sqld` 0.24.33 answered so on 25 December 2026, to tokens signed with its key and `"a": "ro"`:
+
+- A write gets 403 and `{"error":"Authorization forbidden: …"}`, whether it is an `execute`, a step of a `batch` or a statement of a `sequence`, and also behind a `SELECT` in the same pipeline.
+  `BEGIN IMMEDIATE`, `SAVEPOINT` and `COMMIT` are no writes to it.
+- **The stream doesn't survive a 403.**
+  Its baton gets 400, `Received an invalid baton`, from then on, what a transaction on it had written is gone, and another writer gets the lock at once.
+  So the driver ends the transaction: its later statements and its `commit` fail with `Statement` and aren't sent, and `rollback` passes.
+  The connection itself is used again, since the next statement or transaction opens a stream of its own.
+- A 401 leaves the stream as it was, with the same baton, but nothing can be sent on it with that token.
+- **The body tells the server's 403 from a proxy's**, and not the server's text, whose wording may change.
+  A proxy that answers in the same form is believed: then the stream may still be open on the server, but the driver has let go of it, so nothing on it is ever committed.
+
+An `ErrorKind` of its own for a missing right was rejected: an application can do no more about it than about any other refused statement, and on MySQL and PostgreSQL the code or the SQLSTATE names it.

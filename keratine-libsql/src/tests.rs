@@ -4,7 +4,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use kera_json::Json;
-use keratine_db::{Connect, Connection, Drivers, ErrorKind, Lock, PoolConfig, TransactionOptions, Value};
+use keratine_db::{params, Connect, Connection, DbError, Drivers, ErrorKind, Lock, PoolConfig, TransactionOptions, Value};
 
 use crate::{wire, LibsqlConnection, LibsqlDriver, LibsqlOptions};
 
@@ -278,15 +278,21 @@ fn a_tls_option_with_no_tls_is_refused() {
 /// Takes one connection for each of `replies`, reads its request, answers with that reply as JSON and closes; the
 /// handle gives back the requests' bodies.
 fn serve(replies: Vec<&'static str>) -> (u16, JoinHandle<Vec<String>>) {
+    serve_http(replies.into_iter().map(|reply| ("200 OK", reply)).collect())
+}
+
+/// `serve` with the status of each reply.
+fn serve_http(replies: Vec<(&'static str, &'static str)>) -> (u16, JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = thread::spawn(move || {
         let mut bodies = Vec::new();
-        for reply in replies {
+        for (status, reply) in replies {
             let (mut stream, _) = listener.accept().unwrap();
             bodies.push(read_body(&mut stream));
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status,
                 reply.len(),
                 reply
             );
@@ -443,6 +449,82 @@ fn a_server_without_hrana_3_is_told_apart() {
     server.join().unwrap();
     assert_eq!(error.kind(), ErrorKind::Connection);
     assert!(error.message().contains("404") && error.message().contains("Hrana 3"), "{}", error);
+}
+
+// What sqld 0.24.33 answered on 25 December 2026 to a write with a token of `"a": "ro"`, in a transaction and outside
+// one, and to a token that had expired.
+const FORBIDDEN: &str = "{\"error\":\"Authorization forbidden: Current session doesn't not have Write permission to namespace default\"}";
+const EXPIRED: &str = "{\"error\":\"Unauthorized: `The JWT has expired`\"}";
+
+#[test]
+fn a_right_that_the_token_lacks_is_a_statement_error() {
+    let (port, server) = serve_http(vec![("403 Forbidden", FORBIDDEN), ("200 OK", INSERTED)]);
+    let db = LibsqlOptions::from_url(&format!("http://127.0.0.1:{}", port)).unwrap().pool(1);
+    let mut connection = db.connection().unwrap();
+    let refused = connection.execute("INSERT INTO t (a) VALUES (1)", params![]).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Statement);
+    assert_eq!(refused.message(), "the libSQL server refused this with 403: Authorization forbidden: Current session doesn't not have Write permission to namespace default");
+    // There was no stream to lose, so the same connection goes on.
+    assert_eq!(connection.execute("INSERT INTO t (a) VALUES (2)", params![]).unwrap(), 1);
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+fn a_refused_right_ends_the_transaction_and_its_stream() {
+    let (port, server) = serve_http(vec![("200 OK", BEGUN), ("403 Forbidden", FORBIDDEN), ("200 OK", INSERTED)]);
+    let mut connection = connect(port);
+    connection.begin(&TransactionOptions::new()).unwrap();
+    assert_eq!(connection.execute("INSERT INTO t (a) VALUES (1)", &[]).unwrap_err().kind(), ErrorKind::Statement);
+    assert_eq!(connection.in_transaction().unwrap(), Some(false));
+    // The server has dropped the stream, so nothing more is sent for the transaction, its end included.
+    let after = connection.query("SELECT 1", &[]).unwrap_err();
+    assert_eq!(after.kind(), ErrorKind::Statement);
+    assert!(after.message().contains("want of a right"), "{}", after);
+    assert_eq!(connection.commit().unwrap_err().kind(), ErrorKind::Statement);
+    // The next statement opens a stream of its own.
+    assert_eq!(connection.execute("INSERT INTO t (a) VALUES (2)", &[]).unwrap(), 1);
+    let bodies = server.join().unwrap();
+    assert!(bodies[1].starts_with("{\"baton\":\"b1\",") && bodies[2].starts_with("{\"baton\":null,") && bodies[2].contains("VALUES (2)"), "{:?}", bodies);
+}
+
+#[test]
+fn a_pooled_transaction_whose_statement_was_refused_does_not_commit() {
+    let (port, server) = serve_http(vec![("200 OK", BEGUN), ("403 Forbidden", FORBIDDEN), ("200 OK", INSERTED)]);
+    let db = LibsqlOptions::from_url(&format!("http://127.0.0.1:{}", port)).unwrap().pool(1);
+    let mut connection = db.connection().unwrap();
+    // The closure swallows the refusal.
+    let lost = connection.transaction(|tx| {
+        assert_eq!(tx.execute("INSERT INTO t (a) VALUES (1)", params![]).unwrap_err().kind(), ErrorKind::Statement);
+        Ok::<(), DbError>(())
+    });
+    assert_eq!(lost.unwrap_err().kind(), ErrorKind::Statement);
+    assert_eq!(connection.execute("INSERT INTO t (a) VALUES (2)", params![]).unwrap(), 1);
+    assert_eq!(server.join().unwrap().len(), 3);
+}
+
+#[test]
+fn any_other_status_is_a_connection_error() {
+    for (status, body) in [
+        ("401 Unauthorized", EXPIRED),
+        ("400 Bad Request", "Received an invalid baton"),
+        ("500 Internal Server Error", "{\"error\":\"Internal Error\"}"),
+        ("502 Bad Gateway", ""),
+        // From a proxy in front of the server, in no form of the server's.
+        ("403 Forbidden", "<html><body>403 Forbidden</body></html>"),
+        ("403 Forbidden", ""),
+        ("403 Forbidden", "{\"error\":3}"),
+        ("403 Forbidden", "[]"),
+    ] {
+        let (port, server) = serve_http(vec![("200 OK", BEGUN), (status, body)]);
+        let db = LibsqlOptions::from_url(&format!("http://127.0.0.1:{}", port)).unwrap().pool(1);
+        let mut connection = db.connection().unwrap();
+        let failed = connection.transaction(|tx| tx.execute("INSERT INTO t (a) VALUES (1)", params![])).unwrap_err();
+        assert_eq!(failed.kind(), ErrorKind::Connection, "{} {}", status, body);
+        assert!(failed.message().contains(&status[..3]), "{}", failed);
+        // Nothing more is sent on it.
+        assert_eq!(connection.execute("INSERT INTO t (a) VALUES (2)", params![]).unwrap_err().kind(), ErrorKind::Connection);
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
 }
 
 #[test]
