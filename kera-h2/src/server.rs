@@ -16,9 +16,10 @@
 //! WINDOW_UPDATE; the responses that wait for the connection's window take turns, a DATA frame each. A request's body
 //! is given back to the connection's window as it comes, but to a stream's own window only while the bodies that the
 //! connection holds come to no more than `max_body_bytes`, or for the oldest stream that is still sending one, so that
-//! one connection holds about what one HTTP/1.1 connection may, and the oldest body always finishes. A client that
-//! holds its body back with `expect: 100-continue` is told to send it by an interim 100, once the head is accepted, by
-//! the caller's `HeadCheck` too if it set one, and the body has its room.
+//! one connection holds about what one HTTP/1.1 connection may, and the oldest body always finishes. The window of that
+//! oldest one, if its head says how long it is, grows with what has come (`grant_windows`). A client that holds its body
+//! back with `expect: 100-continue` is told to send it by an interim 100, once the head is accepted, by the caller's
+//! `HeadCheck` too if it set one, and the body has its room.
 //!
 //! A body needn't fit in memory: a request whose head the caller's `HeadCheck` says to give in pieces is given out as
 //! `Event::Head` before its body, and the caller takes that with `take_body` as it comes. What it hasn't taken is held to
@@ -355,6 +356,16 @@ impl Stream {
             }
             _ => self.taken,
         }
+    }
+
+    /// How much more the window of a body that is taken whole, and whose head says how long it is, is to let the client
+    /// send: in all as much as has come and `first` more, or the rest of the body if that is less, so that it at least
+    /// doubles in each round trip. None before that is half of `first`, or the rest.
+    fn whole_growth(&self, first: u32) -> u32 {
+        let rest = self.content_length.unwrap_or(0).saturating_sub(self.received).min(u64::from(MAX_WINDOW));
+        let wanted = rest.min(self.received.saturating_add(u64::from(first)));
+        let more = u32::try_from((wanted as i64).saturating_sub(self.receive_window)).unwrap_or(0);
+        if more >= first / 2 || wanted == rest { more } else { 0 }
     }
 
     /// How much larger a window of the body in pieces is worth having now that `count` bytes of it go back. Each time that
@@ -1772,12 +1783,18 @@ impl ServerConnection {
     }
 
     /// Gives the connection and the streams their windows back, by WINDOW_UPDATE once half of one has been taken: the
-    /// connection always, and each stream whose request
-    /// is being dropped, and each that is still sending its body while the bodies held come to no more than
-    /// `max_body_bytes`, or else the oldest of them alone. A body in pieces gives back what its caller is done with, and
-    /// its window grows then if that is what holds its client back and there is room to spare (`growth`). One that has grown
-    /// still gives back as little as half of its first window at a time: half of the grown one would wait each time for the
-    /// round trip after, and the client would send half a window in each (#196).
+    /// connection always, and each stream whose request is being dropped, and each that is still sending its body while
+    /// the bodies held come to no more than `max_body_bytes`, or else the oldest of them alone.
+    ///
+    /// The window of the oldest grows with what has come, up to the rest of its `content-length`, whose room was taken
+    /// with its head (`whole_growth`, #198). No other's does: the connection then holds no more than it would with the
+    /// first windows alone, and a client that announces a body and doesn't send it takes nothing from the streams beside
+    /// it.
+    ///
+    /// A body in pieces gives back what its caller is done with, and its window grows then if that is what holds its client
+    /// back and there is room to spare (`growth`). One that has grown still gives back as little as half of its first
+    /// window at a time: half of the grown one would wait each time for the round trip after, and the client would send
+    /// half a window in each (#196).
     fn grant_windows(&mut self, now: Instant) {
         if self.taken > 0 && self.taken >= self.config.connection_window / 2 {
             write::window_update(&mut self.output, 0, self.taken);
@@ -1790,6 +1807,16 @@ impl ServerConnection {
         let (round_trip, most) = (self.round_trip, self.config.max_piece_window);
         for at in 0..self.streams.len() {
             let stream = &mut self.streams[at];
+            if Some(stream.id) == oldest && stream.content_length.is_some() {
+                let more = stream.whole_growth(self.config.stream_window);
+                if more > 0 {
+                    // The window comes to the rest of the body at most, which is no more than 2^31 - 1.
+                    write::window_update(&mut self.output, stream.id, more);
+                    stream.receive_window += more as i64;
+                    stream.taken = stream.taken.saturating_sub(more);
+                }
+                continue;
+            }
             let wanted = stream.refusing
                 || stream.is_giving_pieces()
                 || (stream.is_receiving() && (roomy || Some(stream.id) == oldest));

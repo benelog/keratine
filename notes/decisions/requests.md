@@ -209,7 +209,30 @@ Rejected:
 - One larger window for every upload, as Go's: at 1 MiB, 128 slow uploads would take the whole budget of a container of 512 MiB, where they take 8 MiB of it, and it still bounds a fast one at 10 MB/s.
 - A setting of the route or of `ServerConfig`: the right number depends on each client's distance, which who writes the route doesn't know, and `max_buffered_bytes` already says how much memory there is.
   `kera_h2::ServerConfig::max_piece_window` is there for a program that takes `kera-h2` alone.
-- Growing the windows of bodies that are taken whole: they are held for their length anyway, so it needs no memory, but it is another change.
+
+**A whole body's window (#198).**
+A body that is taken whole before its handler runs had the first window alone too, and 10 MiB took 23 seconds at a round trip of 100 ms; four at once on one connection didn't all come within `body_timeout` ("A body taken whole from far away (#198)" in `load.md`).
+Now the window of the connection's oldest body that is still coming lets the client send as much as has come and 64 KiB more, up to the rest of its `content-length`, so it at least doubles in each round trip, as TCP's own window does at its start, and the 10 MiB take 1.4 s.
+
+- **It takes no memory that isn't counted.**
+  The room for the whole length was taken from `max_buffered_bytes` with the head, and the window never lets the client send more than that length.
+- **Only the oldest body's window grows.**
+  The others keep their first window, given back while the connection's bodies come to no more than `max_body_bytes`, so a connection holds what it could before: `max_body_bytes`, the oldest's own length and a window for each of the others.
+  Their turn comes as the one before has come whole, a round trip each, and four of 10 MiB at once take 3 s.
+- **A client that announces a length and sends nothing** gets no larger window, and holds what it did: its room, until `body_timeout`.
+  While it is the oldest, the bodies behind it on its connection go at the rate that all had before.
+- **A body with no `content-length` keeps its first window.**
+  Its room is taken as DATA comes, so what a larger window lets the client send would have to be counted before the client is told, and one that then finds no room is a 503 in the middle; such a body is rare over HTTP/2, where only a client that makes it as it sends leaves the length out, and a route of `app.upload` takes it with a window that grows.
+
+Rejected:
+
+- The whole rest at once, with the head: it takes no more memory, but 13 of 18 runs took 2 to 10 seconds, with the server's TCP window small for seconds, where growing with what has come was fast in 24 of 26; it also gives a client that has sent nothing all that it asked for.
+- Larger windows for every body of a connection while they come to no more than `max_body_bytes` together: what has been promised to a client that then sends nothing would have to count against the others, which it would hold back until `body_timeout`, or not count, and the connection could hold more than before.
+- The rule of an upload's window, which grows while it is given back within two round trips: that finds out whether a sink keeps up and takes room for each step, and here there is neither a sink nor room to take.
+
+Tests, in `kera-h2/src/server_tests.rs`: `the_window_of_the_oldest_whole_body_grows_with_what_has_come`, `padding_takes_nothing_from_the_window_of_a_whole_body`, and `whole_bodies_at_once_hold_no_more_than_the_room_counts_and_the_connection_may`, whose client has twelve bodies of 1 MiB, some with no length, sends the youngest first and as much as it may, and stops each a byte short: after every frame what the server holds is no more than the room counts, and what it may yet come to hold no more than the bound above.
+With the window of every body growing, the last one failed by two bytes and `bodies_held_at_once_are_bounded` with it; with the room not taken at the head it failed too.
+`keratine-core`'s `whole_bodies_at_once_over_http2_hold_no_more_than_the_budget_counts` has four on a socket, against `max_buffered_bytes`, the oldest silent until the others can't go on.
 
 **`body_timeout` bounds each wait, and not the body.**
 A gigabyte takes an hour on a slow line, and no one number fits every upload.

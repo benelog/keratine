@@ -2101,6 +2101,159 @@ fn the_window_of_a_body_in_pieces_stays_where_more_would_not_help() {
     assert_eq!(after(ServerConfig { max_piece_window: 0, ..config() }, 10_000_000, round_trip, 1 << 30), 65_535);
 }
 
+/// A POST of a body whose length its head doesn't say.
+fn post_unsized(client: &mut Client, stream: u32) -> Vec<u8> {
+    client.headers(stream, &[(":method", "POST"), (":scheme", "http"), (":authority", "x"), (":path", "/up")], false)
+}
+
+#[test]
+fn the_window_of_the_oldest_whole_body_grows_with_what_has_come() {
+    const LONG: usize = 1 << 20;
+    let (mut server, mut client, now) = start(ServerConfig { max_body_bytes: LONG, ..ServerConfig::default() });
+    let mut bytes = client.post(1, LONG);
+    bytes.extend_from_slice(&client.post(3, LONG));
+    bytes.extend_from_slice(&data(3, &[3u8; 1000], false));
+    server.receive(&bytes, now).unwrap();
+    // Nothing more with the head, of which nothing may ever come.
+    let out = server.take_output();
+    assert_eq!((granted(&out, 1), granted(&out, 3)), (0, 0));
+    let (mut window, mut sent, mut round_trips) = (65_535usize, 0, 0);
+    while sent < LONG {
+        // One round trip: all that the window lets go, and what the server says to it.
+        let mut more = 0;
+        for piece in vec![1u8; window.min(LONG - sent)].chunks(16_384) {
+            sent += piece.len();
+            server.receive(&data(1, piece, sent == LONG), now).unwrap();
+            let out = server.take_output();
+            more += granted(&out, 1) as usize;
+            // The next stream keeps its first window until this one has come.
+            assert_eq!(granted(&out, 3), 0);
+        }
+        window = more;
+        round_trips += 1;
+        assert!(window <= LONG - sent, "{} open for {}", window, LONG - sent);
+    }
+    // 64 KiB, 128, 256 and 512, and the last 64; the first window alone took 17, as the next stream shows.
+    assert!(round_trips <= 5, "{} round trips", round_trips);
+    assert_eq!(requests(&mut server)[0].2, vec![1u8; LONG]);
+    // It is the oldest now, and its window grows once more of it comes.
+    server.receive(&data(3, &[3u8; 16_384], false), now).unwrap();
+    server.receive(&data(3, &[3u8; 16_384], false), now).unwrap();
+    assert!(granted(&server.take_output(), 3) >= 2 * 32_768);
+    server.receive(&rst(3, ErrorCode::CANCEL), now).unwrap();
+    // One that fits the first window needs no more, and one that is refused gets none.
+    server.receive(&client.post(5, 65_535), now).unwrap();
+    for _ in 0..3 {
+        server.receive(&data(5, &[5u8; 16_384], false), now).unwrap();
+    }
+    assert_eq!(granted(&server.take_output(), 5), 0);
+    server.receive(&rst(5, ErrorCode::CANCEL), now).unwrap();
+    server.receive(&client.post(7, LONG + 1), now).unwrap();
+    // Without a length half of the first window goes back once it has come, and no more.
+    server.receive(&post_unsized(&mut client, 9), now).unwrap();
+    server.receive(&data(9, &[9u8; 16_384], false), now).unwrap();
+    let out = server.take_output();
+    assert_eq!((granted(&out, 7), granted(&out, 9)), (0, 0));
+    server.receive(&data(9, &[9u8; 16_384], false), now).unwrap();
+    assert_eq!(granted(&server.take_output(), 9), 32_768);
+}
+
+#[test]
+fn padding_takes_nothing_from_the_window_of_a_whole_body() {
+    let (mut server, mut client, now) = start(ServerConfig::default());
+    server.receive(&client.post(1, 200_000), now).unwrap();
+    let mut window = 65_535 + granted(&server.take_output(), 1);
+    let mut left = 200_000u32;
+    while left > 0 {
+        // There is always a window for more of it, if with less padding at the end.
+        assert!(window > 0, "{} bytes are left and no window", left);
+        let count = left.min(100).min(window);
+        let padding = (window - count).saturating_sub(1).min(255);
+        let mut payload = vec![padding as u8];
+        payload.extend_from_slice(&vec![b'x'; count as usize]);
+        payload.extend_from_slice(&vec![0u8; padding as usize]);
+        let bytes = if window > count { raw(frame::DATA, frame::PADDED, 1, &payload) } else { data(1, &payload[1..=count as usize], false) };
+        server.receive(&bytes, now).unwrap();
+        window -= if window > count { count + padding + 1 } else { count };
+        window += granted(&server.take_output(), 1);
+        left -= count;
+    }
+    server.receive(&data(1, b"", true), now).unwrap();
+    assert_eq!(requests(&mut server)[0].2.len(), 200_000);
+}
+
+/// A client that sends on each of its streams, the youngest first, for as long as the server's windows let it, and holds
+/// the server to what its `Room` and its limit say after each frame.
+struct Greedy {
+    room: std::sync::Arc<FixedRoom>,
+    /// Each stream's identifier, its body's length, what has gone and what its window has left.
+    streams: Vec<(u32, usize, usize, usize)>,
+    most: usize,
+}
+
+impl Greedy {
+    fn read(&mut self, server: &mut ServerConnection) {
+        let out = server.take_output();
+        for (id, _, _, window) in &mut self.streams {
+            *window += granted(&out, *id) as usize;
+        }
+    }
+
+    /// Sends on the streams above `above` until no window of theirs is open, or all but `kept` bytes of each have gone, so
+    /// that the server goes on holding those that lack a byte.
+    fn send(&mut self, server: &mut ServerConnection, above: u32, kept: usize, now: Instant) {
+        while let Some(at) = (0..self.streams.len()).rev().find(|&at| {
+            let (id, length, sent, window) = self.streams[at];
+            id > above && sent < length - kept && window > 0
+        }) {
+            let (id, length, sent, window) = &mut self.streams[at];
+            let count = (*window).min(16_384).min(*length - kept - *sent);
+            *sent += count;
+            *window -= count;
+            server.receive(&data(*id, &vec![7u8; count], *sent == *length), now).unwrap();
+            self.read(server);
+            // None has been answered, so the server holds all that has gone.
+            let sent: usize = self.streams.iter().map(|(_, _, sent, _)| *sent).sum();
+            assert!(sent <= held(&self.room), "{} sent, {} counted", sent, held(&self.room));
+            // What it may still send without another WINDOW_UPDATE belongs to what the server may come to hold.
+            let unfinished = self.streams.iter().filter(|(_, length, sent, _)| sent < length);
+            let may_hold: usize = unfinished.map(|(_, length, sent, window)| sent + (*window).min(length - sent)).sum();
+            assert!(may_hold <= self.most, "{} may come, of {}", may_hold, self.most);
+        }
+    }
+}
+
+#[test]
+fn whole_bodies_at_once_hold_no_more_than_the_room_counts_and_the_connection_may() {
+    const LONG: usize = 1 << 20;
+    let room = wide_room(16 << 20);
+    let (mut server, mut client, now) = start(ServerConfig { max_body_bytes: LONG, ..ServerConfig::default() });
+    server.set_room(room.clone());
+    // Twelve bodies of 1 MiB, every third of which doesn't say so: `max_body_bytes`, the oldest's own, and a window each.
+    let mut greedy = Greedy { room: room.clone(), streams: Vec::new(), most: 2 * LONG + 12 * 65_535 };
+    for id in (1..24).step_by(2) {
+        let head = if id % 3 == 0 { post_unsized(&mut client, id) } else { client.post(id, LONG) };
+        server.receive(&head, now).unwrap();
+        greedy.streams.push((id, LONG, 0, 65_535));
+    }
+    greedy.read(&mut server);
+    assert_eq!(held(&room), 8 * LONG);
+    // The oldest sends nothing at first: the others go on until the connection holds its limit, as if it weren't there.
+    greedy.send(&mut server, 1, 1, now);
+    let others: usize = greedy.streams[1..].iter().map(|(_, _, sent, _)| *sent).sum();
+    assert!(others > LONG, "{} came beside a body that doesn't", others);
+    // Then the oldest does too, but for its last byte, and then all of them come, whole.
+    greedy.send(&mut server, 0, 1, now);
+    greedy.send(&mut server, 0, 0, now);
+    let whole = requests(&mut server);
+    assert_eq!(whole.len(), 12);
+    assert!(whole.iter().all(|(_, _, body)| body.len() == LONG));
+    for (id, _, _) in whole {
+        server.respond(id, 200, &[], Vec::new(), now).unwrap();
+    }
+    assert_eq!(held(&room), 0);
+}
+
 #[test]
 fn small_frames_of_a_body_in_pieces_wait_in_no_more_memory_than_their_window() {
     let room = wide_room(1 << 30);

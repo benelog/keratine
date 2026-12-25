@@ -12,6 +12,8 @@
 //!   for `tools/vanish/run.sh`.
 //! - `/sha256` hashes what is sent to it with PUT, as `curl -T FILE` does, up to 8 GiB, of which the server holds 64 KiB at
 //!   a time, or up to 4 MiB over HTTP/2 from far away, for `tools/far/run.sh`.
+//! - `/whole-sha256` hashes a body that the server takes whole before the handler runs, as it does JSON, up to its
+//!   `max_body_bytes` of 10 MiB, for the same script.
 //! - `/form-sha256` hashes each file of a form (`multipart/form-data`), as a page or `curl -F file=@FILE` sends it, up to
 //!   8 GiB in all, of which it holds no more either.
 //! - `/` is a page that shows them, with the browser's `EventSource`, and sends such a form.
@@ -110,6 +112,13 @@ fn sha256(_: &Request) -> Result<Upload, HttpError> {
     Ok(Upload::fold(Sha256::new(), piece, |hash| Ok(Response::text(format!("{}\n", to_hex(&hash.finish()))))))
 }
 
+/// As `sha256`, of a body that has come whole.
+fn whole_sha256(req: &Request) -> HandlerResult {
+    let mut hash = Sha256::new();
+    hash.update(req.body());
+    Ok(Response::text(format!("{}\n", to_hex(&hash.finish()))))
+}
+
 /// The file of a form that is coming, and the lines of those that have come.
 struct Hashing {
     hash: Sha256,
@@ -198,6 +207,7 @@ fn app(listeners: &Listeners) -> App {
     let mut app = App::new();
     app.get("/export", export);
     app.upload(Method::Put, "/sha256", MOST_HASHED, sha256);
+    app.put("/whole-sha256", whole_sha256);
     app.upload(Method::Post, "/form-sha256", MOST_HASHED, form_sha256);
     app.get("/events", with(listeners, |listeners: &Listeners, req: &Request| listeners.add(req)));
     app.get("/quiet", quiet);
@@ -256,8 +266,10 @@ mod tests {
     fn hashes_what_is_sent() {
         let app = app(&Listeners::new(0));
         // FIPS 180-4's examples: https://csrc.nist.gov/projects/cryptographic-standards-and-guidelines/example-values
-        let hash = app.handle(Request::new(Method::Put, "/sha256").with_body("abc")).body_text();
-        assert_eq!(hash, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n");
+        for target in ["/sha256", "/whole-sha256"] {
+            let hash = app.handle(Request::new(Method::Put, target).with_body("abc")).body_text();
+            assert_eq!(hash, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n");
+        }
     }
 
     #[test]

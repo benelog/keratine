@@ -1477,3 +1477,43 @@ Four uploads of 32 MiB at once, on one HTTP/2 connection, had 5.2 and 5.4 MB/s t
 
 With no delay, `tools/far/run.sh BINARY 0 1024 1`, twice for each in turn, gave 87 to 88 MB/s over HTTP/2 before and 167 and 179 MB/s after, against 162 to 170 MB/s over HTTP/1.1: at a window of 64 KiB the sink waited for each round trip even there.
 The server's peak was 4.4 and 3.8 MB before, and 10.3 and 5.9 MB after.
+
+## A body taken whole from far away (#198)
+
+Measured on 25 December 2026 on the same laptop, with nothing built beside it, with `example-stream` at `--config=release`, whose `/whole-sha256` hashes a body that the server has taken whole: before, `f4f52c4` with that route added, and after, with the window that grows with what has come ("A whole body's window (#198)" in `decisions/requests.md`).
+`TARGET=/whole-sha256 tools/far/run.sh BINARY 100 10 RUNS` sent 10 MiB of random bytes, the default `max_body_bytes`, with curl 8.5.0, over each protocol in turn, and every answer was `sha256sum`'s hash.
+The time has the connection's opening in it.
+
+| Round trip of 100 ms, 10 MiB | Before, 5 runs | After, 17 runs |
+|---|---|---|
+| HTTP/1.1 | 1.4 to 1.7 s, and one of 6.4 | 1.5 to 7.2 s, 3.0 in the middle |
+| HTTP/2 | 22.8 to 22.9 s, 456 to 459 KB/s | 1.40 to 1.61 s, 6.5 to 7.5 MB/s, in 14; the others 2.0, 2.2 and 5.1 s |
+
+Before was slower than the 640 KB/s that one window of 65,535 bytes a round trip gives, probably since a whole body's window went back a half at a time, and so less than all of it in each round trip.
+That wasn't looked into.
+Nothing changed over HTTP/1.1, whose spread is #200's.
+The server's peak memory was 21 MB after the first pair of runs and 25 MB after the fifth, before and after.
+
+Four bodies at once, with `AT_ONCE=4`, on one connection over HTTP/2 and on four over HTTP/1.1:
+
+| Round trip of 100 ms | Before | After |
+|---|---|---|
+| 4 of 5 MiB, HTTP/2 | 21.8, 21.9 and 22.2 s | 2.4, 2.4 and 2.5 s |
+| 4 of 5 MiB, HTTP/1.1 | 1.3 to 1.6 s | 1.3 to 1.4 s |
+| 4 of 10 MiB, HTTP/2 | one of the four got a 408 after `body_timeout`, 60 s | 3.1, 3.1, 3.5 and 4.2 s |
+| 4 of 10 MiB, HTTP/1.1 | 1.7 s | 1.4 to 1.7 s |
+
+With no delay (`run.sh BINARY 0 10 5`, twice for each binary in turn) 10 MiB over HTTP/2 took 85 to 112 ms before and 84 to 102 ms after, and over HTTP/1.1 63 to 102 ms.
+
+How the window opens, 10 MiB over HTTP/2 at 100 ms, from builds that differ in the rule alone:
+
+| The window lets the client send | Times |
+|---|---|
+| The whole rest, told with the head | 1.4 to 9.7 s, 13 of 18 over 2 s; six more were cut off unfinished after a minute |
+| The whole rest, and 32 KiB more after each 32 KiB, which it can't use | 1.4 to 1.5 s in five runs, and 2.2 |
+| 64 KiB and as much as has come | 1.4 to 1.6 s in 24 of 26 runs, and 2.6 and 3.7 |
+| 64 KiB and twice as much as has come | 1.4 to 1.6 s in six runs |
+| 64 KiB and four times as much as has come | 1.4 to 1.9 s in 20 of 26 runs, and 2.1 to 6.1 |
+
+In the slow runs of the first, `ss -ti` in the client's container said `rwnd_limited` for up to 96% of the time: the server's kernel advertised a TCP window of 59 to 117 KB for seconds, where in the fast ones it grew to 13 MB and more; `tc -s qdisc` had dropped nothing.
+So HTTP/2's window no longer held the client back, but Linux's receive buffer, which didn't grow; why it does or doesn't wasn't found, and is left to #200, whose slow runs over HTTP/1.1 look the same from outside.

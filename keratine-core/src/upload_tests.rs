@@ -852,6 +852,73 @@ fn a_far_uploads_window_grows_and_a_sink_that_stops_leaves_no_more_than_the_budg
     server.stop();
 }
 
+/// Four bodies at once that are taken whole, whose client sends the youngest first and as much as the windows allow.
+#[test]
+fn whole_bodies_at_once_over_http2_hold_no_more_than_the_budget_counts() {
+    const LONG: usize = 1 << 20;
+    let (mut app, _) = app(config());
+    app.config(ServerConfig { max_body_bytes: LONG, max_buffered_bytes: 5 * LONG, ..config() });
+    let server = start(app);
+    let shared = server.shared();
+    let mut client = H2Client::connect(server.port(), &[]);
+    let ids = [1u32, 3, 5, 7];
+    let mut left = [LONG; 4];
+    let mut windows = [65_535usize; 4];
+    let mut whole = 65_535usize;
+    for id in ids {
+        h2_put(&mut client, id, "/whole", &[("content-length", &LONG.to_string())]);
+    }
+    let mut most = 0;
+    let mut has_first_come = false;
+    // What answers a body that has come while others still do, to be read behind the last.
+    let mut answered = Vec::new();
+    client.stream.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    loop {
+        // The first sends nothing until the others can't go on.
+        let from = if has_first_come { 0 } else { 1 };
+        let next = (from..4).rev().find(|&at| left[at] > 0 && windows[at] > 0);
+        let Some(at) = next.filter(|_| whole > 0) else {
+            if left.iter().all(|&left| left == 0) {
+                break;
+            }
+            let Some((header, payload)) = client.frame() else {
+                assert!(!has_first_come, "{:?} left, {:?} open", left, windows);
+                // The budget counts all four from their heads, and the silent one has its first window alone.
+                assert_eq!((windows[0], shared.budget.held()), (65_535, 4 * LONG));
+                most = 4 * LONG - left.iter().sum::<usize>();
+                has_first_come = true;
+                client.stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                continue;
+            };
+            if header.kind == kera_h2::frame::WINDOW_UPDATE {
+                let more = kera_h2::frame::window_update(&payload).unwrap() as usize;
+                match ids.iter().position(|&id| id == header.stream) {
+                    Some(at) => windows[at] += more,
+                    None => whole += more,
+                }
+            } else if header.stream != 0 {
+                answered.push((header, payload));
+            }
+            continue;
+        };
+        let count = windows[at].min(whole).min(16_384).min(left[at]);
+        left[at] -= count;
+        client.data(ids[at], &vec![7u8; count], left[at] == 0);
+        windows[at] -= count;
+        whole -= count;
+    }
+    // Beside the silent one the others sent what the connection holds, `max_body_bytes` and a window each.
+    assert!(most > LONG / 2 && most <= LONG + 3 * 65_535, "{} came", most);
+    for (header, payload) in answered.into_iter().rev() {
+        client.unread(header, &payload);
+    }
+    for answer in client.answers(&ids).0 {
+        assert_eq!((answer.status.as_str(), answer.body), ("200", LONG.to_string().into_bytes()));
+    }
+    wait_for("no room is held", || shared.budget.held() == 0);
+    server.stop();
+}
+
 /// An observer that keeps the request's path by its thread, as one that traces does, and notes what it hears there.
 #[derive(Clone, Default)]
 struct Following {

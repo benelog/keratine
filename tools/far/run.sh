@@ -5,7 +5,8 @@
 #
 # It needs docker. The server and the client are two containers on a network of their own, and `tc netem` holds back
 # what each sends by half of the round trip, inside its own network namespace, so nothing of the host's network changes.
-# curl sends MIB of random bytes to /sha256 with PUT, and each answer is compared with `sha256sum`. $AT_ONCE uploads go at
+# curl sends MIB of random bytes with PUT to $TARGET, by default /sha256, whose handler takes the body as it comes;
+# /whole-sha256 takes one of up to 10 MiB whole. Each answer is compared with `sha256sum`. $AT_ONCE uploads go at
 # once, 1 by default, over HTTP/2 as streams of one connection and over HTTP/1.1 on a connection each; the rate is that of
 # all of them together, with the connection's opening. $RATE limits the line each way, as `100mbit`; without it only the
 # windows do. The containers, the network and the image with curl and tc are removed at the end.
@@ -16,6 +17,7 @@ round_trip=${2:-100}
 mib=${3:-32}
 runs=${4:-3}
 at_once=${AT_ONCE:-1}
+target=${TARGET:-/sha256}
 name=keratine-far-$$
 
 clean() {
@@ -38,13 +40,13 @@ for side in server client; do
 done
 docker exec "$name-client" sh -c "head -c $((mib * 1048576)) /dev/urandom > /file"
 hash=$(docker exec "$name-client" sha256sum /file | cut -d' ' -f1)
-echo "round trip ${round_trip} ms, ${at_once} x ${mib} MiB, tcp_rmem $(docker exec "$name-server" cat /proc/sys/net/ipv4/tcp_rmem | tr '\t' ' ')"
+echo "round trip ${round_trip} ms, ${at_once} x ${mib} MiB to ${target}, tcp_rmem $(docker exec "$name-server" cat /proc/sys/net/ipv4/tcp_rmem | tr '\t' ' ')"
 
 for run in $(seq "$runs"); do
     for protocol in http1.1 http2-prior-knowledge; do
         docker exec "$name-client" bash -c '
             put=()
-            for each in $(seq '"$at_once"'); do put+=(-T /file "http://'"$name-server"':8080/sha256"); done
+            for each in $(seq '"$at_once"'); do put+=(-T /file "http://'"$name-server"':8080'"$target"'"); done
             began=$(date +%s%N)
             curl -sS -Z --'"$protocol"' "${put[@]}" > /answers
             took=$((($(date +%s%N) - began) / 1000000))
