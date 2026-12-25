@@ -40,5 +40,6 @@ On 20 December 2026, with curl 8.18.0 over OpenSSL 3.5.5 and nghttp2 1.68.0, aga
 ## Load
 
 `bazel run //keratine-tls/bench:load -- $PWD/ca.pem 127.0.0.1:8080 localhost:8443 /health 10 50 10` loads a running server over HTTP/1.1 in cleartext and over TLS with kept-alive connections, then over HTTP/2 in cleartext with prior knowledge and over TLS with `h2` chosen by ALPN, 10 streams open on each connection, then over TLS with a handshake for each request; a last argument of 0 streams leaves HTTP/2 out.
-A TLS connection on which the server doesn't choose `h2` counts as failed.
+A TLS connection on which the server doesn't choose `h2` counts as failed, and so does a request that has no answer after 10 seconds.
+The rate is of the requests answered within the seconds asked for, and a line whose last answer came later says how many did, when the last came, and the rate with them (`notes/load.md`, "What the load tools divide by (#202)").
 `notes/load.md` ("HTTPS: handshakes and kept-alive requests (#39)" and "HTTPS over HTTP/2 (#95)") has the numbers.

@@ -5,6 +5,10 @@
 //! connection, and so a full handshake, for each request. Every response has to be a 200; a `STREAMS` of 0 leaves
 //! HTTP/2 out.
 //!
+//! What it prints is counted as `//keratine-core/bench:load` counts it: the rate is of the requests answered within
+//! `SECONDS`, and a run whose last answer came later says so. A client here waits 10 seconds for an answer, and then
+//! counts the request as failed and leaves its connection.
+//!
 //! ```sh
 //! bazel run //keratine-tls/bench:load -- $PWD/ca.pem 127.0.0.1:8080 localhost:8443 /health 10 50 10
 //! ```
@@ -14,17 +18,69 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use kera_h2::{Config, Connection, Field};
 use kera_tls::{TlsConfig, TrustAnchors};
 
+/// The planned seconds of a run, on one clock for all its connections.
+#[derive(Clone, Copy)]
+struct Plan {
+    began: Instant,
+    length: Duration,
+}
+
+impl Plan {
+    fn is_over(&self) -> bool {
+        self.began.elapsed() >= self.length
+    }
+}
+
+/// Where the connections of a run wait for each other, so that its clock starts once all of them are open, or failed.
+struct Start {
+    ready: Barrier,
+    began: OnceLock<Instant>,
+    length: Duration,
+}
+
+impl Start {
+    fn wait(&self) -> Plan {
+        self.ready.wait();
+        Plan { began: *self.began.get_or_init(Instant::now), length: self.length }
+    }
+}
+
+#[derive(Default)]
 struct Tally {
     done: u64,
+    /// How many of `done` were answered after the planned seconds, which the rate leaves out.
+    late: u64,
+    /// When the last of `done` was answered, from the start of the run.
+    last: Duration,
     failed: u64,
+    /// How many of `failed` were answered, but with another status than a 200.
+    refused: u64,
     latencies: Vec<Duration>,
+}
+
+impl Tally {
+    fn answered(&mut self, plan: Plan, sent: Instant) {
+        let now = Instant::now();
+        let at = now.duration_since(plan.began);
+        self.done += 1;
+        if at > plan.length {
+            self.late += 1;
+        }
+        self.last = self.last.max(at);
+        self.latencies.push(now.duration_since(sent));
+    }
+
+    fn refused(&mut self) {
+        self.failed += 1;
+        self.refused += 1;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -73,24 +129,29 @@ fn main() {
 }
 
 fn run(mode: Mode, connections: usize, length: Duration, address: &str, path: &str, config: &Arc<TlsConfig>) -> Tally {
+    let start = Arc::new(Start { ready: Barrier::new(connections), began: OnceLock::new(), length });
     let mut threads = Vec::new();
     for _ in 0..connections {
         let address = address.to_string();
         let path = path.to_string();
         let config = config.clone();
+        let start = start.clone();
         threads.push(thread::spawn(move || match mode {
-            Mode::Cleartext => kept(&address, &path, length, None),
-            Mode::Kept => kept(&address, &path, length, Some(&config)),
-            Mode::Handshakes => handshakes(&address, &path, length, &config),
-            Mode::H2Cleartext(streams) => http2(&address, &path, length, None, streams),
-            Mode::H2Tls(streams) => http2(&address, &path, length, Some(&config), streams),
+            Mode::Cleartext => kept(&address, &path, &start, None),
+            Mode::Kept => kept(&address, &path, &start, Some(&config)),
+            Mode::Handshakes => handshakes(&address, &path, &start, &config),
+            Mode::H2Cleartext(streams) => http2(&address, &path, &start, None, streams),
+            Mode::H2Tls(streams) => http2(&address, &path, &start, Some(&config), streams),
         }));
     }
-    let mut all = Tally { done: 0, failed: 0, latencies: Vec::new() };
+    let mut all = Tally::default();
     for thread in threads {
         if let Ok(tally) = thread.join() {
             all.done += tally.done;
+            all.late += tally.late;
+            all.last = all.last.max(tally.last);
             all.failed += tally.failed;
+            all.refused += tally.refused;
             all.latencies.extend(tally.latencies);
         }
     }
@@ -107,15 +168,30 @@ fn report(name: &str, tally: &Tally, length: Duration) {
         let index = ((latencies.len() as f64 - 1.0) * share) as usize;
         latencies[index].as_secs_f64() * 1000.0
     };
-    println!(
+    let seconds = length.as_secs_f64();
+    let mut line = format!(
         "{}: {} requests, {:.0}/s, p50 {:.2} ms, p99 {:.2} ms, {} failed",
         name,
         tally.done,
-        tally.done as f64 / length.as_secs_f64(),
+        (tally.done - tally.late) as f64 / seconds,
         at(0.5),
         at(0.99),
         tally.failed
     );
+    if tally.refused > 0 {
+        line.push_str(&format!(", {} of them answered with a status other than 200", tally.refused));
+    }
+    let last = tally.last.as_secs_f64();
+    if last > seconds * 1.01 {
+        line.push_str(&format!(
+            "; {} of the requests ended after the {:.0} s and aren't in that rate: the last at {:.2} s, which with them makes {:.0}/s",
+            tally.late,
+            seconds,
+            last,
+            tally.done as f64 / last
+        ));
+    }
+    println!("{}", line);
 }
 
 /// A connection, in cleartext or over TLS.
@@ -159,27 +235,29 @@ impl Stream {
     }
 }
 
-fn kept(address: &str, path: &str, length: Duration, config: Option<&TlsConfig>) -> Tally {
-    let mut tally = Tally { done: 0, failed: 0, latencies: Vec::new() };
-    let Some(mut stream) = Stream::open(address, config) else {
+fn kept(address: &str, path: &str, start: &Start, config: Option<&TlsConfig>) -> Tally {
+    let mut tally = Tally::default();
+    let opened = Stream::open(address, config);
+    let plan = start.wait();
+    let Some(mut stream) = opened else {
         tally.failed += 1;
         return tally;
     };
     let request = format!("GET {} HTTP/1.1\r\nHost: {}\r\n\r\n", path, address);
-    let started = Instant::now();
     let mut buffer: Vec<u8> = Vec::new();
-    while started.elapsed() < length {
+    while !plan.is_over() {
         let sent = Instant::now();
         if stream.write_all(request.as_bytes()).is_err() {
             tally.failed += 1;
             return tally;
         }
         match read_response(&mut stream, &mut buffer) {
-            Some(200) => {
-                tally.done += 1;
-                tally.latencies.push(sent.elapsed());
+            Some(200) => tally.answered(plan, sent),
+            Some(_) => {
+                tally.refused();
+                return tally;
             }
-            _ => {
+            None => {
                 tally.failed += 1;
                 return tally;
             }
@@ -188,11 +266,11 @@ fn kept(address: &str, path: &str, length: Duration, config: Option<&TlsConfig>)
     tally
 }
 
-fn handshakes(address: &str, path: &str, length: Duration, config: &TlsConfig) -> Tally {
-    let mut tally = Tally { done: 0, failed: 0, latencies: Vec::new() };
+fn handshakes(address: &str, path: &str, start: &Start, config: &TlsConfig) -> Tally {
+    let mut tally = Tally::default();
     let request = format!("GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", path, address);
-    let started = Instant::now();
-    while started.elapsed() < length {
+    let plan = start.wait();
+    while !plan.is_over() {
         let sent = Instant::now();
         let Some(mut stream) = Stream::open(address, Some(config)) else {
             tally.failed += 1;
@@ -201,11 +279,9 @@ fn handshakes(address: &str, path: &str, length: Duration, config: &TlsConfig) -
         let mut buffer: Vec<u8> = Vec::new();
         let status = if stream.write_all(request.as_bytes()).is_ok() { read_response(&mut stream, &mut buffer) } else { None };
         match status {
-            Some(200) => {
-                tally.done += 1;
-                tally.latencies.push(sent.elapsed());
-            }
-            _ => tally.failed += 1,
+            Some(200) => tally.answered(plan, sent),
+            Some(_) => tally.refused(),
+            None => tally.failed += 1,
         }
     }
     tally
@@ -243,9 +319,11 @@ fn read_response(stream: &mut Stream, buffer: &mut Vec<u8>) -> Option<u16> {
 
 /// Keeps `streams` GETs open at once on one HTTP/2 connection, in cleartext or over TLS, until `length` is over, as
 /// `//keratine-core/bench:load` does, and counts each that ends with a 200.
-fn http2(address: &str, path: &str, length: Duration, config: Option<&TlsConfig>, streams: usize) -> Tally {
-    let mut tally = Tally { done: 0, failed: 0, latencies: Vec::new() };
-    let Some(mut stream) = Stream::open(address, config) else {
+fn http2(address: &str, path: &str, start: &Start, config: Option<&TlsConfig>, streams: usize) -> Tally {
+    let mut tally = Tally::default();
+    let opened = Stream::open(address, config);
+    let plan = start.wait();
+    let Some(mut stream) = opened else {
         tally.failed += 1;
         return tally;
     };
@@ -257,10 +335,9 @@ fn http2(address: &str, path: &str, length: Duration, config: Option<&TlsConfig>
     let fields = [Field::new(":method", "GET"), Field::new(":scheme", scheme), Field::new(":authority", address), Field::new(":path", path)];
     let mut h2 = Connection::new(Config::default());
     let mut open: Vec<(u32, Instant, bool)> = Vec::new();
-    let started = Instant::now();
     let mut chunk = [0u8; 65536];
     loop {
-        while started.elapsed() < length && open.len() < streams && h2.can_open_stream() {
+        while !plan.is_over() && open.len() < streams && h2.can_open_stream() {
             let id = match h2.open_stream(&fields, true) {
                 Ok(id) => id,
                 Err(_) => break,
@@ -301,10 +378,9 @@ fn http2(address: &str, path: &str, length: Duration, config: Option<&TlsConfig>
                 }
                 Ok(progress) => {
                     if open[at].2 && progress.head.map_or(true, |head| head.status == 200) {
-                        tally.done += 1;
-                        tally.latencies.push(sent.elapsed());
+                        tally.answered(plan, sent);
                     } else {
-                        tally.failed += 1;
+                        tally.refused();
                     }
                     h2.release(id);
                     open.remove(at);

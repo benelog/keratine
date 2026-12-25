@@ -1201,6 +1201,7 @@ The dev and the O3 build of `b04971c`, each with `--db` on a container of `skill
 | `POST /api/todos`, PostgreSQL, HTTP/2 x10 | 6,670 to 8,027/s, mean 7,448/s | 6,577 to 7,914/s, mean 7,334/s | 54.8 and 52.7 µs; 33.0 and 53.7 µs |
 
 O3 took a third to two fifths off the server's user time for each request on both databases, as on SQLite, and nothing off its system time, which the drivers' socket calls fill.
+The client of these runs counted the answers that came after its 5 seconds too (#202), up to 500 over HTTP/2, so the `POST`s' rates over HTTP/2 may be too high by up to 100/s, 4% on MySQL and 1.5% on PostgreSQL, in both builds alike.
 The rates are the databases', on their two processors, and moved by under a tenth between the builds; the `POST`s' ranges overlap, and so do the `GET`s' over HTTP/1.1.
 Over HTTP/2 the O3 build answered 7% fewer `GET`s on MySQL in all four of its runs, and 5% more on PostgreSQL, each outside both builds' spread; these runs don't say why, and the O3 server did less for each request on both.
 So a server on MySQL or PostgreSQL gains from O3 in the processor it leaves free, not in its rate, which the database sets.
@@ -1564,7 +1565,7 @@ So nothing leaks in any of them: what is allocated comes back to the same, and w
 ## Requests that wait for a worker past `head_timeout` (#201)
 
 Measured on 25 December 2026 on the 8-core laptop of #193, at `--config=release`, with the server on processors 0 to 3 and the client on 4 to 7: a handler that sleeps 100 ms, 32 workers and 1,000 kept-alive connections, one run of 15 s of each, and the load average below 1 before them.
-"Before" is `b3e89aa`; the rates are `bench:load`'s, which divides by the planned seconds and so says about a tenth too much here (#202).
+"Before" is `b3e89aa`; the table counts requests, since the rates that `bench:load` printed then were a fifth too high, such as 385/s for 5,778 requests that took over 18 seconds ("What the load tools divide by (#202)" below).
 
 | | Requests | p50 | p99 | Failed | Peak memory |
 |---|---|---|---|---|---|
@@ -1580,3 +1581,57 @@ Measured on 25 December 2026 on the 8-core laptop of #193, at `--config=release`
   1,000 connections at 320 requests a second take 3.1 s for a turn each, which is what one shard gives all of them; with four, most have a turn in 1.1 s and the rest wait for as long as the load lasts.
 
 The server was a scratch program with one route, `thread::sleep` and `ServerConfig { workers: 32, http2: true, .. }`, and the client `taskset -c 4-7 load 127.0.0.1:18080 /plain 15 1000 1`.
+
+## What the load tools divide by (#202)
+
+`keratine-core/bench:load` and `keratine-tls/bench:load` send nothing new once their seconds are over, but each connection waits for the answers it is owed, and those count as requests.
+Until #202 the rate was all of them over the planned seconds, so it was too high by up to the open requests divided by the seconds: nothing that shows for `/health`, and a fifth for a handler that sleeps 100 ms on 32 workers with 1,000 connections and 15 seconds.
+The TLS tool was worse, since each connection's seconds began when its own handshake was done, and on a held server a handshake waits for a worker, so those connections went on after the others had stopped; this is read from the code, and one clock for all took the 578/s below to 316/s.
+
+**Chosen: the answers that came within the seconds, over the seconds, on one clock for all connections,** which starts once every one is open.
+A line whose last answer came more than a hundredth late says so and gives the other rate too, all answers over the time to the last:
+
+```
+HTTP/1.1: 5768 requests, 318/s, p50 1103.32 ms, p99 17898.65 ms, 0 failed; 1000 of the requests ended after the 15 s and aren't in that rate: the last at 18.16 s, which with them makes 318/s
+```
+
+- **That other rate alone, as #193's branch had it, was rejected,** since after the seconds nobody sends more, and one late answer stretches the time.
+  With 1,000 connections and a handshake for each request it said 235/s, the last answer at 22.7 s, where 289/s came within the 15.
+  In the other runs below the two are within 3% of each other or one request a second.
+- **A rate that counts whole waits is coarse when they are few.**
+  A handler of 1 s in a run of 10 s gave 29/s and 30/s where 32 workers can give 32, so run for 50 times the wait or longer.
+- **`failed` says how many of them were answered with a wrong status,** such as the 503s of a server held for over 70 seconds (#201), and the rest had no answer.
+  Over HTTP/1.1 either ends its connection.
+
+Measured on 25 December 2026 on the 8-core laptop of #193, at `--config=release`, with the server on processors 0 to 3, so in 4 shards, and the client on 4 to 7, one run of each, and no build beside them:
+
+| Workers, wait, connections, seconds | Workers / wait | Printed before | Printed now | All to the last answer |
+|---|---|---|---|---|
+| 32, 100 ms, 1,000, 15 s, HTTP/1.1 | 320/s | 385/s | 318/s | 318/s at 18.16 s |
+| The same, HTTP/2 with one stream each | 320/s | 385/s | 318/s | 318/s at 18.16 s |
+| The same, HTTP/1.1, the server on processor 0 alone, so in 1 shard | 320/s | | 318/s | 317/s at 18.17 s |
+| 20, 250 ms, 200, 10 s, HTTP/1.1 | 80/s | | 78/s | 78/s at 12.52 s |
+| 32, 100 ms, 100, 8 s, HTTP/2 with 10 streams each | 320/s | | 316/s | 314/s at 11.24 s |
+| TLS tool: 32, 100 ms, 200, 8 s, HTTP/1.1 in cleartext | 320/s | 341/s | 316/s | 316/s at 8.63 s |
+| The same, HTTP/1.1 over TLS | 320/s | 578/s | 316/s | 316/s at 8.63 s |
+| The same, HTTP/2 in cleartext, 4 streams each | 320/s | 417/s | 316/s | 315/s at 10.58 s |
+| The same, HTTP/2 over TLS, 4 streams each | 320/s | 455/s | 316/s | 314/s at 10.61 s |
+| The same, a handshake for each request | 320/s | 340/s | 312/s | 305/s at 8.84 s |
+
+What is missing to 320 is mostly the first and last wait, which the seconds cut: 149 whole waits fit in 15 s, and 79 in 8 s.
+
+The TLS tool waits 10 seconds for an answer, so with 1,000 connections to that server it counted 500 as failed over HTTP/1.1, in cleartext and over TLS, where `keratine-core/bench:load`, which waits for as long as it takes, counted none; its rate was 317/s in both.
+
+`/health` with 50 connections, and 10 streams over HTTP/2, before and after taking turns, six runs of each, 3 s a protocol with the first tool and 2 s with the TLS one; none of the 29.5 million requests failed:
+
+| Median, requests per second (lowest to highest) | Before | After |
+|---|---|---|
+| HTTP/1.1 | 163,597 (138,032 to 166,109) | 164,470 (163,177 to 165,374) |
+| HTTP/2 x10 | 216,757 (214,563 to 226,227) | 217,032 (211,670 to 221,408) |
+| TLS tool: HTTP/1.1, cleartext, kept alive | 169,625 (167,780 to 173,280) | 166,882 (165,252 to 171,437) |
+| TLS tool: HTTP/1.1, TLS 1.3, kept alive | 118,357 (109,738 to 121,638) | 120,224 (119,192 to 121,408) |
+| TLS tool: HTTP/2 x10, cleartext | 225,612 (220,924 to 225,914) | 224,225 (219,730 to 225,590) |
+| TLS tool: HTTP/2 x10, TLS 1.3 | 145,458 (140,367 to 148,471) | 145,485 (145,176 to 145,700) |
+| TLS tool: HTTP/1.1, TLS 1.3, a handshake each | 3,399 (3,350 to 3,550) | 3,360 (3,331 to 3,382) |
+
+The medians are within 2% of each other, and the ranges overlap in every row.
