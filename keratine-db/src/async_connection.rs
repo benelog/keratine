@@ -19,7 +19,7 @@ pub type Waiting<'a, T, E = DbError> = Pin<Box<dyn Future<Output = Result<T, E>>
 /// driver may keep half a reply in its buffer over a wait, and need not be able to go on from there.
 ///
 /// **Dropping the connection closes it, and may not wait.** A goodbye that the protocol has is sent only if the socket takes
-/// it at once, and none after a call that was dropped or failed, since a part of a message may have gone out. The database
+/// it at once, and none after a write that was dropped or failed, since a part of a message may have gone out. The database
 /// then ends the session, and rolls back what it had open.
 ///
 /// No method blocks its thread, which is a server's worker or whatever else polls the future.

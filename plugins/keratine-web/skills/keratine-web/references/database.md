@@ -402,8 +402,58 @@ let db = drivers.open(&url, config)?;
 
 ## In an async handler
 
-- **A `Database` blocks, whatever its driver.** An async handler (`app.get_async`, [web.md](web.md)) that queries a `Database` holds its worker for the length of the query, as a plain one does, so a route whose waiting is its query is a plain handler.
-- `keratine_db` has `AsyncDatabase` beside `Database`, with the same methods as futures and a pool of its own, for a driver that implements `AsyncConnect` and `AsyncConnection`. Of the four, SQLite's and libSQL's do; `drivers.open_async(&url, &reactor, config)` is a `Usage` error with the others.
+An `AsyncDatabase` has the methods of a `Database` as futures, for an async handler (`app.get_async`, [web.md](web.md#an-async-handler)).
+**The drivers of PostgreSQL, libSQL and SQLite have it**; `drivers.open_async(&url, &reactor, config)` is a `Usage` error with MySQL's.
+
+- **A `Database` blocks, whatever its driver.** An async handler that queries one holds its worker for the length of the query, as a plain one does, so on MySQL a route whose waiting is its query is a plain handler.
+- **The URL and its options are the same**, and so are the SQL, `params!`, the rows, the errors and `PoolConfig`. In code, the driver's options go into `AsyncDatabase::new(options, &reactor, config)`.
+- **The closure of `transaction` boxes its future**, `|tx| Box::pin(async move { … })`, and says its error type, as `Ok::<i64, DbError>(id)`. It may borrow what is around it.
+- **A future that is dropped while it waits closes its connection**, as when the client leaves or `reactor.timeout(limit, db.query(…))` runs out. An open transaction is rolled back, and a single statement, or a COMMIT, may have been done all the same. The next caller gets another connection.
+- **It is a pool of its own.** A program with a `Database` beside it, for its plain handlers or for `keratine_migrate`, adds both `max_connections` up against what the server allows. The pool bounds how many queries run at once, so more handlers that wait don't make the database faster.
+- `query_each`'s callback is no future and runs between two waits, so it may not block. `db.connection().await?` lends one connection for several statements, and `with_lock` on it takes a lock by name.
+
+**Over PostgreSQL**, a handler holds no worker while the server works on its query:
+
+```rust
+// BUILD.bazel: deps = [..., "@keratine//keratine-postgres:keratine_postgres", "@keratine//kera-async:kera_async"]
+use kera_async::Reactor;
+use keratine::{with_async, App, HandlerResult, Request, Response, Shutdown};
+use keratine_db::{params, AsyncDatabase, DbError, Drivers, PoolConfig};
+use keratine_postgres::PostgresDriver;
+
+async fn count(db: &AsyncDatabase, _req: &Request) -> HandlerResult {
+    let row = db.query_one("SELECT count(*) AS n FROM todo WHERE done = ?", params![false]).await?;
+    let open = row.ok_or_else(|| DbError::statement("no count"))?.get::<i64>("n")?;
+    Ok(Response::text(format!("{} open\n", open)))
+}
+
+async fn add(db: &AsyncDatabase, req: &Request) -> HandlerResult {
+    let title = req.body_text()?;
+    let id = db
+        .transaction(|tx| {
+            Box::pin(async move {
+                let id = tx.insert("INSERT INTO todo (title) VALUES (?)", params![title], "id").await?;
+                tx.execute("INSERT INTO note (todo_id) VALUES (?)", params![id]).await?;
+                Ok::<i64, DbError>(id)
+            })
+        })
+        .await?;
+    Ok(Response::text(format!("{}\n", id)))
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let shutdown = Shutdown::subscribe()?;                       // before the reactor starts a thread
+    let reactor = Reactor::start()?;
+    let url = std::env::var("DATABASE_URL")?;                    // postgres://user:password@db.internal/todo?read_timeout=30
+    let db = Drivers::new().with(PostgresDriver).open_async(&url, &reactor, PoolConfig::default())?;
+
+    let mut app = App::new();
+    app.get_async("/todos/count", with_async(&db, |db, req| Box::pin(count(db, req))));
+    app.post_async("/todos", with_async(&db, |db, req| Box::pin(add(db, req))));
+    app.start(8080)?.stop_on(shutdown);
+    Ok(())
+}
+```
 
 **Over SQLite**, a query is work on the thread that asks, in an `AsyncDatabase` too, and what the handler gives its worker back for is the wait for another writer, up to `busy_timeout`:
 
@@ -461,7 +511,6 @@ fn build(url: &str) -> Result<App, Box<dyn Error>> {
 ```
 
 - The URL and its options are the plain half's, and `LibsqlOptions::async_pool(&reactor, 10)` is `pool` for futures. A `Database` over a clone of the same `LibsqlOptions` shares its HTTP connections.
-- The transaction's closure gives a boxed future, `|tx| Box::pin(async move { … })`, which may borrow what is around it, and names its error in `Ok::<_, DbError>(…)`.
 - **A handler's future is dropped if its client leaves.** A statement on its own may have run then. A transaction is never committed, unless its COMMIT had gone out already, and nothing later runs in it.
 - **A dropped transaction that had written may hold the server's write lock for up to five seconds** from its first write, if another writer waits for it, and for about ten if none does, since a libSQL server isn't told that it was given up. So keep a write transaction to its statements: call other services before or after it, not inside.
 

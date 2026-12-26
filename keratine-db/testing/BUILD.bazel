@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# What the drivers' tests and live checks share, for a driver with two halves: a check written once that runs over either, a
+# future dropped at one of its waits, and a certificate for a server of a test's own. No application takes it.
+rattle_library(
+    name = "keratine_db_testing",
+    deps = [
+        "//kera-async:kera_async",
+        "//keratine-db:keratine_db",
+        "@rattle//library/std",
+    ],
+)

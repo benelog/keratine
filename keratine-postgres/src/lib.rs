@@ -20,6 +20,9 @@
 //! - no COPY to or from the client: `COPY … FROM STDIN` is an error, and what `COPY … TO STDOUT` sends is dropped;
 //! - TLS 1.3 by `kera_tls`, as `sslmode` asks, with the server's certificate checked.
 //!
+//! It has both halves of `keratine_db`: `PostgresConnection` blocks its thread for a `Database`, and
+//! `AsyncPostgresConnection` gives futures for an `AsyncDatabase`. What either sends and reads is in `session.rs` once.
+//!
 //! Values come back as `keratine_db` has them: integers as `Int`, floats as `Float`, a boolean as `Int` 1 or 0, bytea as
 //! `Blob`, and every other type, NUMERIC and dates included, as `Text`, so no precision is lost to a float or a time
 //! zone. Parameters go as text with no type, and the server reads each as the type that its place in the statement
@@ -27,13 +30,16 @@
 
 #![targets("x86_64-linux")]
 
+mod async_connection;
 mod channel;
 mod connection;
 mod message;
 mod options;
 mod scram;
+mod session;
 mod sql;
 
+pub use async_connection::AsyncPostgresConnection;
 pub use connection::PostgresConnection;
 pub use options::{PostgresDriver, PostgresOptions, SslMode};
 

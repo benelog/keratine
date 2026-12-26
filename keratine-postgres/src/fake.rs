@@ -3,11 +3,12 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use kera_tls::{ServerConfig, ServerStream};
+use keratine_db_testing::certificate::{LEAF_KEY_PEM, LEAF_PEM};
 
 /// What the server says to one round, which a Query or a Sync ends: these bytes, after a wait.
 pub(crate) struct Answer {
@@ -140,45 +141,6 @@ pub(crate) fn converse(listener: TcpListener, answers: Vec<Answer>) -> JoinHandl
     })
 }
 
-/// The CA, the certificate for localhost and its key of `kera-tls/src/tests_server.rs`, which says how OpenSSL made
-/// them; they are valid from 20 December 2026 for ten years.
-pub(crate) const CA_PEM: &str = "\
------BEGIN CERTIFICATE-----
-MIIBmzCCAUGgAwIBAgIUUZDoZEith25Q+mLuHlzT/yv2+qQwCgYIKoZIzj0EAwIw
-GzEZMBcGA1UEAwwQS2VyYXRpbmUgVGVzdCBDQTAeFw0yNjEyMjAwNTIwNDZaFw0z
-NjEyMTcwNTIwNDZaMBsxGTAXBgNVBAMMEEtlcmF0aW5lIFRlc3QgQ0EwWTATBgcq
-hkjOPQIBBggqhkjOPQMBBwNCAARv4n3Ovbj3PXmuvTkkKDlprgOsyAqp1xQhXdW+
-uTgowzUZQTsKRgFhVoDXNZi4EKS4GEqV0IYDwpWP8X28Wdp3o2MwYTAdBgNVHQ4E
-FgQUmPysjABA78DXGxprHckrcegcIQswHwYDVR0jBBgwFoAUmPysjABA78DXGxpr
-HckrcegcIQswDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI
-zj0EAwIDSAAwRQIgTQEAtUE6bJAqa7NFVNnwH2fHk7q2VOTuKVosgwjFReYCIQDL
-7+3JAdYN9scQQ/pLKP3F9Md/h0lj2PjfX4/GBAEMGQ==
------END CERTIFICATE-----
-";
-
-const LEAF_PEM: &str = "\
------BEGIN CERTIFICATE-----
-MIIBxDCCAWqgAwIBAgIUMXM9C0JnvuUxV9hXHciu7ecljUgwCgYIKoZIzj0EAwIw
-GzEZMBcGA1UEAwwQS2VyYXRpbmUgVGVzdCBDQTAeFw0yNjEyMjAwNTIwNDZaFw0z
-NjEyMTcwNTIwNDZaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEG
-CCqGSM49AwEHA0IABH8tnFPIp/D1hBh/AOlCy0ojl+j/Xq6suER7PwPsl7LtG3wE
-dPa6PODz3/0GvOPW+x0mcv1USInCxVcIJj2ZKtOjgZIwgY8wDAYDVR0TAQH/BAIw
-ADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwGgYDVR0RBBMw
-EYIJbG9jYWxob3N0hwR/AAABMB0GA1UdDgQWBBQsCHx/SZD9mkE8vI0RDzc6BFnX
-qjAfBgNVHSMEGDAWgBSY/KyMAEDvwNcbGmsdyStx6BwhCzAKBggqhkjOPQQDAgNI
-ADBFAiEApu+mKDrh/soRRYkoRE5EmKIYeXkCfdK8AS+36lin7ZQCIGd9xNZMjZZm
-TyoDRLJOA9HvXsMxtxdmUkMfkrsLTgBw
------END CERTIFICATE-----
-";
-
-const LEAF_KEY_PEM: &str = "\
------BEGIN EC PRIVATE KEY-----
-MHcCAQEEINYnv9F/H/YkZIsQ4FMwdctx3NnTB0Rt3djDy1BpvaFJoAoGCCqGSM49
-AwEHoUQDQgAEfy2cU8in8PWEGH8A6ULLSiOX6P9erqy4RHs/A+yXsu0bfAR09ro8
-4PPf/Qa849b7HSZy/VRIicLFVwgmPZkq0w==
------END EC PRIVATE KEY-----
-";
-
 /// `stream` once a client's TLS handshake over it has passed.
 fn secured(stream: TcpStream) -> ServerStream<TcpStream> {
     let config = Arc::new(ServerConfig::from_pem(LEAF_PEM.as_bytes(), LEAF_KEY_PEM.as_bytes()).unwrap());
@@ -229,4 +191,96 @@ pub(crate) fn silent_before_tls(listener: TcpListener) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let _ = std::io::copy(&mut agree_to_tls(&listener), &mut std::io::sink());
     })
+}
+
+/// What `serve_all` has seen.
+#[derive(Default)]
+pub(crate) struct Seen {
+    /// Each statement, after the transaction status that its session had: `T UPDATE a`. A Terminate is `X`.
+    pub(crate) rounds: Vec<String>,
+    /// How many sessions are there now.
+    pub(crate) open: usize,
+}
+
+/// Lets everyone in, over TLS or not, and answers every statement `after` a time, in pieces with a pause between, so that the
+/// client has to wait for each. `SELECT 7` gives a row whose `n` is 7, and BEGIN, COMMIT and ROLLBACK do what they say.
+pub(crate) fn serve_all(listener: TcpListener, over_tls: bool, after: Duration) -> Arc<Mutex<Seen>> {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let shared = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (mut stream, seen) = (stream.unwrap(), shared.clone());
+            let _ = stream.set_nodelay(true);
+            seen.lock().unwrap().open += 1;
+            std::thread::spawn(move || {
+                if !over_tls {
+                    let _ = serve_one(stream, after, &seen);
+                } else if read(&mut stream, false).is_some() && stream.write_all(b"S").is_ok() {
+                    let config = Arc::new(ServerConfig::from_pem(LEAF_PEM.as_bytes(), LEAF_KEY_PEM.as_bytes()).unwrap());
+                    if let Ok(stream) = kera_tls::accept(stream, &config) {
+                        let _ = serve_one(stream, after, &seen);
+                    }
+                }
+                seen.lock().unwrap().open -= 1;
+            });
+        }
+    });
+    seen
+}
+
+/// `messages` in five pieces, which end where messages do and where they don't.
+fn in_pieces(stream: &mut impl Write, messages: &[Vec<u8>]) -> std::io::Result<()> {
+    let bytes = messages.concat();
+    for piece in bytes.chunks(bytes.len() / 5 + 1) {
+        std::thread::sleep(Duration::from_millis(2));
+        stream.write_all(piece)?;
+    }
+    Ok(())
+}
+
+/// The messages of a row whose one column `n`, of type int4, is `n`.
+fn row(n: &str) -> Vec<Vec<u8>> {
+    let described = [&[0u8, 1][..], b"n\0", &[0, 0, 0, 0, 0, 0, 0, 0, 0, 23, 0, 4, 0xff, 0xff, 0xff, 0xff, 0, 0]].concat();
+    let data = [&[0u8, 1][..], &(n.len() as i32).to_be_bytes(), n.as_bytes()].concat();
+    vec![message(b'T', &described), message(b'D', &data), complete("SELECT 1")]
+}
+
+fn serve_one<S: Read + Write>(mut stream: S, after: Duration, seen: &Mutex<Seen>) -> std::io::Result<()> {
+    let mut status = b'I';
+    let mut parsed = String::new();
+    if read(&mut stream, false).is_none() {
+        return Ok(());
+    }
+    in_pieces(&mut stream, &[message(b'R', &[0, 0, 0, 0]), ready(status)])?;
+    while let Some((kind, body)) = read(&mut stream, true) {
+        let text = String::from_utf8_lossy(&body).to_string();
+        let sql = match kind {
+            b'P' => {
+                parsed = String::from(text.split('\0').nth(1).unwrap_or(""));
+                continue;
+            }
+            b'Q' => String::from(text.trim_end_matches('\0')),
+            b'S' => std::mem::take(&mut parsed),
+            b'X' => String::from("X"),
+            _ => continue,
+        };
+        seen.lock().unwrap().rounds.push(format!("{} {}", status as char, sql));
+        if kind == b'X' {
+            break;
+        }
+        std::thread::sleep(after);
+        let mut answer = if kind == b'S' { vec![message(b'1', &[]), message(b'2', &[])] } else { Vec::new() };
+        match sql.as_str() {
+            "BEGIN" => status = b'T',
+            "COMMIT" | "ROLLBACK" => status = b'I',
+            _ => {}
+        }
+        match sql.strip_prefix("SELECT ") {
+            Some(n) => answer.extend(row(n)),
+            None => answer.push(complete("UPDATE 1")),
+        }
+        answer.push(ready(status));
+        in_pieces(&mut stream, &answer)?;
+    }
+    Ok(())
 }

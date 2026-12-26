@@ -1,36 +1,57 @@
-//! Runs the PostgreSQL driver against a live server, given as a URL: creates a table, writes, reads and drops it,
-//! with the same SQL, `?` placeholders included, that the other drivers take.
+//! Runs both halves of the PostgreSQL driver against a live server, given as a URL: creates a table, writes, reads and drops
+//! it, with the same SQL, `?` placeholders included, that the other drivers take.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use keratine_db::{named_params, params, Connection, Database, DbError, Drivers, ErrorKind, Fetch, Isolation, PoolConfig, PooledConnection, TransactionOptions, Value};
-use keratine_postgres::{PostgresConnection, PostgresDriver, PostgresOptions};
+use kera_async::{block_on, Reactor};
+use keratine_db::{named_params, params, AsyncDatabase, DbError, Drivers, ErrorKind, Fetch, Isolation, PoolConfig, TransactionOptions, Value};
+use keratine_db_testing::{drop_at, Conn, Db, Half, One};
+use keratine_postgres::{PostgresDriver, PostgresOptions};
 
 /// How many times this session's connection parsed a statement that it named, as the server shows them.
-fn named_statements(connection: &mut PostgresConnection) -> Result<i64, DbError> {
+fn named_statements(connection: &mut One) -> Result<i64, DbError> {
     let rows = connection.query("SELECT count(*) AS n FROM pg_prepared_statements WHERE name LIKE 'keratine_%'", &[])?;
     rows.first().ok_or_else(|| DbError::statement("no count"))?.get::<i64>("n")
 }
 
-fn check(url: &str) -> Result<(), DbError> {
+/// What the server and the connection to it are, as each half's own type says.
+fn greeting(options: &PostgresOptions, half: &Half) -> Result<String, DbError> {
+    let (version, suite) = match half {
+        Half::Plain => {
+            let one = options.open()?;
+            (String::from(one.server_version()), one.tls_cipher_suite())
+        }
+        Half::Async(reactor) => {
+            let one = block_on(options.open_async(reactor))?;
+            (String::from(one.server_version()), one.tls_cipher_suite())
+        }
+    };
+    Ok(format!("server {}, TLS {:?}", version, suite))
+}
+
+fn open(half: &Half, url: &str, config: PoolConfig) -> Result<Db, DbError> {
+    // The URL alone picks the driver, as it would among SQLite and MySQL too.
+    half.open(&Drivers::new().with(PostgresDriver), url, config)
+}
+
+fn check(url: &str, half: &Half) -> Result<(), DbError> {
     let options = PostgresOptions::from_url(url)?;
     // On one connection, a statement used twice is parsed once and kept, and with no cache, kept never.
     for (cache, expected) in [(64usize, 2i64), (0, 0)] {
-        let mut one = options.clone().statement_cache(cache).open()?;
+        let mut one = half.connect(&options.clone().statement_cache(cache))?;
         for n in 0..2i64 {
             let rows = one.query("SELECT ? + 1 AS n", params![n])?;
             assert_eq!(rows[0].get::<i64>("n")?, n + 1);
         }
         // The count's own statement is kept too, when the cache is on.
         let kept = named_statements(&mut one)?;
-        println!("statement_cache={}: {} statement(s) kept, server {}, TLS {:?}", cache, kept, one.server_version(), one.tls_cipher_suite());
+        println!("statement_cache={}: {} statement(s) kept, {}", cache, kept, greeting(&options, half)?);
         assert_eq!(kept, expected);
     }
 
-    // The URL alone picks the driver, as it would among SQLite and MySQL too.
-    let db = Drivers::new().with(PostgresDriver).open(url, PoolConfig { max_connections: 4, ..PoolConfig::default() })?;
+    let db = open(half, url, PoolConfig { max_connections: 4, ..PoolConfig::default() })?;
     println!("target {:?}", db.target());
     db.execute_batch(
         "DROP TABLE IF EXISTS keratine_check;
@@ -102,21 +123,22 @@ fn check(url: &str) -> Result<(), DbError> {
     commented_inserts(&db)?;
     returning_inserts(&db)?;
     integer_keys(&db)?;
-    copies(&options)?;
-    left_open(url)?;
+    copies(&options, half)?;
+    left_open(url, half)?;
     concurrency(&db)?;
-    pool_checks(url)?;
+    locks(&db)?;
+    pool_checks(url, half)?;
     let separator = if url.contains('?') { '&' } else { '?' };
     let hasty = format!("{}{}connect_timeout=5&read_timeout=1", url, separator);
-    read_timeouts(&db, &Drivers::new().with(PostgresDriver).open(&hasty, PoolConfig { max_connections: 1, ..PoolConfig::default() })?)?;
-    large(&db, url)
+    read_timeouts(&db, &open(half, &hasty, PoolConfig { max_connections: 1, ..PoolConfig::default() })?)?;
+    large(&db, url, half)
 }
 
 /// What the pool's check of a resting connection costs: the same statements with a check at every use, and with the
 /// default, which skips it for a connection that came back less than half a second ago.
-fn pool_checks(url: &str) -> Result<(), DbError> {
+fn pool_checks(url: &str, half: &Half) -> Result<(), DbError> {
     for (label, interval) in [("checked at every use", Duration::ZERO), ("checked after a rest", PoolConfig::default().validation_interval)] {
-        let db = Drivers::new().with(PostgresDriver).open(url, PoolConfig { max_connections: 1, validation_interval: interval, ..PoolConfig::default() })?;
+        let db = open(half, url, PoolConfig { max_connections: 1, validation_interval: interval, ..PoolConfig::default() })?;
         db.query_one("SELECT 1 AS n", params![])?;
         let started = Instant::now();
         for _ in 0..2000 {
@@ -127,12 +149,12 @@ fn pool_checks(url: &str) -> Result<(), DbError> {
     Ok(())
 }
 
-fn count(connection: &mut PooledConnection) -> Result<i64, DbError> {
+fn count(connection: &mut Conn<'_>) -> Result<i64, DbError> {
     connection.query_one("SELECT count(*) AS n FROM keratine_tx", params![])?.ok_or_else(|| DbError::statement("no count"))?.get::<i64>("n")
 }
 
 /// Whether a transaction at `isolation` sees a row that another connection commits after its first read.
-fn sees_a_later_commit(db: &Database, isolation: Isolation, id: i64) -> Result<bool, DbError> {
+fn sees_a_later_commit(db: &Db, isolation: Isolation, id: i64) -> Result<bool, DbError> {
     db.transaction_with(TransactionOptions::new().isolation(isolation), |tx| {
         let before = count(tx)?;
         // On the pool, so on another connection, and committed at once.
@@ -142,7 +164,7 @@ fn sees_a_later_commit(db: &Database, isolation: Isolation, id: i64) -> Result<b
 }
 
 /// Savepoints, isolation levels and a read-only transaction, as the server runs them.
-fn transactions(db: &Database) -> Result<(), DbError> {
+fn transactions(db: &Db) -> Result<(), DbError> {
     db.execute_batch("DROP TABLE IF EXISTS keratine_tx; CREATE TABLE keratine_tx (id BIGINT PRIMARY KEY, name VARCHAR(100) NOT NULL UNIQUE)")?;
     let insert = "INSERT INTO keratine_tx (id, name) VALUES (?, ?)";
     db.transaction(|tx| {
@@ -183,27 +205,33 @@ fn transactions(db: &Database) -> Result<(), DbError> {
 }
 
 /// Transactions that lose to another one, each of which has to come back as `ErrorKind::Concurrency`.
-fn concurrency(db: &Database) -> Result<(), DbError> {
+fn concurrency(db: &Db) -> Result<(), DbError> {
     db.execute_batch("DROP TABLE IF EXISTS keratine_lock; CREATE TABLE keratine_lock (id BIGINT PRIMARY KEY, n BIGINT NOT NULL)")?;
     db.execute_many("INSERT INTO keratine_lock (id, n) VALUES (?, ?)", &[vec![Value::Int(1), Value::Int(0)], vec![Value::Int(2), Value::Int(0)]])?;
     let update = "UPDATE keratine_lock SET n = n + 1 WHERE id = ?";
 
     // A deadlock: each of two transactions holds one row and wants the other's, and the server ends one of them.
-    let holds_second = Arc::new(AtomicBool::new(false));
+    // Each waits until both hold theirs, since the login of a new connection may take longer than the other's transaction.
+    let (holds_first, holds_second) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let await_flag = |flag: &AtomicBool| {
+        while !flag.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
     let other = db.clone();
-    let flag = holds_second.clone();
+    let (first_flag, second_flag) = (holds_first.clone(), holds_second.clone());
     let second = std::thread::spawn(move || -> Result<u64, DbError> {
         other.transaction(|tx| {
             tx.execute(update, params![2])?;
-            flag.store(true, Ordering::SeqCst);
+            second_flag.store(true, Ordering::SeqCst);
+            await_flag(&first_flag);
             tx.execute(update, params![1])
         })
     });
     let first: Result<u64, DbError> = db.transaction(|tx| {
         tx.execute(update, params![1])?;
-        while !holds_second.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        holds_first.store(true, Ordering::SeqCst);
+        await_flag(&holds_second);
         tx.execute(update, params![2])
     });
     let second = second.join().unwrap();
@@ -246,8 +274,23 @@ fn concurrency(db: &Database) -> Result<(), DbError> {
     db.execute_batch("DROP TABLE keratine_lock")
 }
 
+/// A lock by name, which one connection has at a time, and which a ROLLBACK doesn't let go.
+fn locks(db: &Db) -> Result<(), DbError> {
+    let moment = Duration::from_millis(200);
+    db.held(|first| {
+        first.with_lock("keratine_live", moment, |first| {
+            let _ = first.transaction(|_| Err::<(), DbError>(DbError::usage("rolled back")));
+            let refused = db.held(|second| second.with_lock("keratine_live", moment, |_| Ok::<(), DbError>(()))).unwrap_err();
+            println!("lock: held by another connection: {}", refused);
+            assert_eq!(refused.kind(), ErrorKind::Concurrency);
+            Ok::<(), DbError>(())
+        })
+    })?;
+    db.held(|second| second.with_lock("keratine_live", moment, |_| Ok(())))
+}
+
 /// A transaction that an error aborted can't be committed, and says so.
-fn aborted(db: &Database) -> Result<(), DbError> {
+fn aborted(db: &Db) -> Result<(), DbError> {
     let swallowed: Result<(), DbError> = db.transaction(|tx| {
         let _ = tx.query("SELECT nothing", params![]);
         Ok(())
@@ -260,7 +303,7 @@ fn aborted(db: &Database) -> Result<(), DbError> {
 }
 
 /// `insert` of SQL that ends in a comment, or in a `;` and one: each adds its row and returns that row's id.
-fn commented_inserts(db: &Database) -> Result<(), DbError> {
+fn commented_inserts(db: &Db) -> Result<(), DbError> {
     db.execute_batch("DROP TABLE IF EXISTS keratine_noted; CREATE TABLE keratine_noted (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name TEXT NOT NULL)")?;
     let mut expected = 0;
     for end in [" -- note", " /* note; */", "; -- note", " /* one */ ; /* two; */ -- three;\n", " -- note\r;"] {
@@ -275,7 +318,7 @@ fn commented_inserts(db: &Database) -> Result<(), DbError> {
 
 /// `insert` of SQL with a `RETURNING` of its own, and of SQL that has the word where it is no clause: each adds its row
 /// and returns that row's id, and not the first thing that its own clause returns.
-fn returning_inserts(db: &Database) -> Result<(), DbError> {
+fn returning_inserts(db: &Db) -> Result<(), DbError> {
     // The ids start at 1000 and the notes' at 1, so that no other column or table gives the right number.
     db.execute_batch(
         "DROP TABLE IF EXISTS keratine_returned, keratine_log;
@@ -320,7 +363,7 @@ fn returning_inserts(db: &Database) -> Result<(), DbError> {
 
 /// `insert` with a key that is no integer: the server refuses it before a row is added or changed (#128). A key of each
 /// integer type, and of a domain over one, comes back as it is.
-fn integer_keys(db: &Database) -> Result<(), DbError> {
+fn integer_keys(db: &Db) -> Result<(), DbError> {
     db.execute_batch(
         "DROP TABLE IF EXISTS keratine_keyed; DROP DOMAIN IF EXISTS keratine_id;
          CREATE DOMAIN keratine_id AS BIGINT;
@@ -352,29 +395,29 @@ fn integer_keys(db: &Database) -> Result<(), DbError> {
 /// COPY to and from the client, which the driver refuses or drops, on each path that runs a statement: the error comes
 /// back, the transaction status is right, and the statements after it on the connection get their own rows. A view
 /// can't be copied into, which the server says after it has asked for the data and before it reads any.
-fn copies(options: &PostgresOptions) -> Result<(), DbError> {
+fn copies(options: &PostgresOptions, half: &Half) -> Result<(), DbError> {
     // A server that waits for the driver, as the driver waits for it, ends the check here.
     let options = options.clone().read_timeout(Duration::from_secs(5));
-    let mut setup = options.open()?;
+    let mut setup = half.connect(&options)?;
     setup.execute_batch(
         "DROP TABLE IF EXISTS keratine_copy CASCADE; CREATE TABLE keratine_copy (id BIGINT); CREATE VIEW keratine_copied AS SELECT id FROM keratine_copy",
     )?;
-    type Path = fn(&mut PostgresConnection, &str) -> Result<(), DbError>;
+    type Path = fn(&mut One, &str) -> Result<(), DbError>;
     let paths: [(&str, Path); 7] = [
         ("execute", |one, sql| one.execute(sql, &[]).map(|_| ())),
         ("query", |one, sql| one.query(sql, &[]).map(|_| ())),
-        ("query_each, streamed", |one, sql| one.query_each(sql, &[], Fetch::Stream, &mut |_| Ok(())).map(|_| ())),
-        ("query_each, 10 at a time", |one, sql| one.query_each(sql, &[], Fetch::Cursor(10), &mut |_| Ok(())).map(|_| ())),
+        ("query_each, streamed", |one, sql| one.query_each(sql, &[], Fetch::Stream, |_| Ok(())).map(|_| ())),
+        ("query_each, 10 at a time", |one, sql| one.query_each(sql, &[], Fetch::Cursor(10), |_| Ok(())).map(|_| ())),
         ("execute_many, once", |one, sql| one.execute_many(sql, &[vec![]]).map(|_| ())),
         ("execute_many, three times", |one, sql| one.execute_many(sql, &[vec![], vec![], vec![]]).map(|_| ())),
         ("execute_batch", |one, sql| one.execute_batch(sql)),
     ];
     for (label, path) in paths {
         for sql in ["COPY keratine_copy FROM STDIN", "/* a comment */ copy keratine_copied FROM STDIN", "COPY keratine_copy TO STDOUT"] {
-            let mut one = options.open()?;
+            let mut one = half.connect(&options)?;
             let mut next = 0i64;
             // Two statements, since one ReadyForQuery too many shows at the second.
-            let mut in_step = |one: &mut PostgresConnection, open: bool| -> Result<(), DbError> {
+            let mut in_step = |one: &mut One, open: bool| -> Result<(), DbError> {
                 assert_eq!(one.in_transaction()?, Some(open));
                 if open {
                     one.execute_batch("ROLLBACK")?;
@@ -413,7 +456,7 @@ fn copies(options: &PostgresOptions) -> Result<(), DbError> {
 /// Statements that the server answers later than `hasty`'s `read_timeout` of a second, since they wait for a row that
 /// another transaction holds: the caller gets an error in time, and the server runs the statement to its end all the
 /// same, which stays if the statement was on its own, and is rolled back if it was in a transaction.
-fn read_timeouts(db: &Database, hasty: &Database) -> Result<(), DbError> {
+fn read_timeouts(db: &Db, hasty: &Db) -> Result<(), DbError> {
     db.execute_batch("DROP TABLE IF EXISTS keratine_silent; CREATE TABLE keratine_silent (id BIGINT PRIMARY KEY, n BIGINT NOT NULL)")?;
     db.execute_many("INSERT INTO keratine_silent (id, n) VALUES (?, ?)", &[vec![Value::Int(1), Value::Int(0)], vec![Value::Int(2), Value::Int(0)]])?;
     let update = "UPDATE keratine_silent SET n = n + 1 WHERE id = ?";
@@ -457,12 +500,12 @@ fn read_timeouts(db: &Database, hasty: &Database) -> Result<(), DbError> {
 
 /// Transactions that statements outside `transaction` left open: the pool rolls each back, so the next caller of a pool
 /// of one runs its statement, and commits it, which another connection sees.
-fn left_open(url: &str) -> Result<(), DbError> {
+fn left_open(url: &str, half: &Half) -> Result<(), DbError> {
     let one = PoolConfig { max_connections: 1, ..PoolConfig::default() };
-    let db = Drivers::new().with(PostgresDriver).open(url, one.clone())?;
-    let other = Drivers::new().with(PostgresDriver).open(url, one)?;
+    let db = open(half, url, one.clone())?;
+    let other = open(half, url, one)?;
     db.execute_batch("DROP TABLE IF EXISTS keratine_left; CREATE TABLE keratine_left (id BIGINT PRIMARY KEY)")?;
-    let session = |db: &Database| db.query_one("SELECT pg_backend_pid() AS id", params![])?.ok_or_else(|| DbError::statement("no id"))?.get::<i64>("id");
+    let session = |db: &Db| db.query_one("SELECT pg_backend_pid() AS id", params![])?.ok_or_else(|| DbError::statement("no id"))?.get::<i64>("id");
     let first = session(&db)?;
     let script = "BEGIN; INSERT INTO keratine_left VALUES (1); INSERT INTO keratine_left VALUES (1); COMMIT";
     let mut next = 100;
@@ -486,7 +529,7 @@ fn left_open(url: &str) -> Result<(), DbError> {
 }
 
 /// Batches, and results read a row at a time, by streaming and with a fetch size.
-fn large(db: &Database, url: &str) -> Result<(), DbError> {
+fn large(db: &Db, url: &str, half: &Half) -> Result<(), DbError> {
     db.execute_batch("DROP TABLE IF EXISTS keratine_large; CREATE TABLE keratine_large (id BIGINT PRIMARY KEY, name TEXT NOT NULL, done BOOLEAN NOT NULL)")?;
     let batch: Vec<Vec<Value>> = (1..=20_000i64).map(|i| vec![Value::Int(i), Value::from(format!("row {}", i)), Value::from(i % 2 == 0)]).collect();
     let started = Instant::now();
@@ -513,7 +556,7 @@ fn large(db: &Database, url: &str) -> Result<(), DbError> {
 
     // Rewritten into statements of many rows, in one transaction, with an upsert.
     let separator = if url.contains('?') { '&' } else { '?' };
-    let rewriting = Drivers::new().with(PostgresDriver).open(&format!("{}{}rewrite_batched_inserts=true", url, separator), PoolConfig::default())?;
+    let rewriting = open(half, &format!("{}{}rewrite_batched_inserts=true", url, separator), PoolConfig::default())?;
     let more: Vec<Vec<Value>> = (40_001..=60_000i64).map(|i| vec![Value::Int(i), Value::from(format!("row {}", i)), Value::from(true)]).collect();
     let started = Instant::now();
     assert_eq!(rewriting.execute_many("INSERT INTO keratine_large (id, name, done) VALUES (?, ?, ?)", &more)?, 20_000);
@@ -542,7 +585,7 @@ fn large(db: &Database, url: &str) -> Result<(), DbError> {
         assert_eq!((rows, sum, done), (20_000, 20_000 * 20_001 / 2, 10_000));
     }
     // A callback that stops early leaves the connection in step, on one connection, with both ways of fetching.
-    let one = Drivers::new().with(PostgresDriver).open(url, PoolConfig { max_connections: 1, ..PoolConfig::default() })?;
+    let one = open(half, url, PoolConfig { max_connections: 1, ..PoolConfig::default() })?;
     for fetch in [Fetch::Stream, Fetch::Cursor(100)] {
         let mut seen = 0;
         let stopped = one
@@ -566,6 +609,72 @@ fn large(db: &Database, url: &str) -> Result<(), DbError> {
     Ok(())
 }
 
+/// Futures of a query, whose reply comes in many reads, and of a transaction, dropped at each of their waits in turn: the
+/// pool of one keeps no such connection, the next caller gets its own rows, and the server ends each transaction.
+fn dropped(url: &str) -> Result<(), DbError> {
+    const NAME: &str = "keratine_dropped";
+    let reactor = Reactor::start().map_err(|e| DbError::connection(&e.to_string()))?;
+    let options = PostgresOptions::from_url(url)?;
+    let one = PoolConfig { max_connections: 1, ..PoolConfig::default() };
+    let watch = options.clone().pool(1);
+    watch.execute_batch("DROP TABLE IF EXISTS keratine_dropped; CREATE TABLE keratine_dropped (id BIGINT NOT NULL)")?;
+    let db = AsyncDatabase::new(options.application_name(NAME), &reactor, one);
+    // The transactions that had come to their COMMIT, and may have been committed.
+    let mut at_commit: Vec<i64> = Vec::new();
+    // How many waits each has at least, where the server is quick enough to have answered before some of them.
+    for (label, least) in [("a query", 10), ("a transaction", 7)] {
+        let (mut wait, mut dropped) = (0, 0);
+        loop {
+            wait += 1;
+            let is_done = if label == "a query" {
+                drop_at(db.query("SELECT repeat('x', 9000) AS n, pg_sleep(0.003) FROM generate_series(1, 12)", params![]), wait).transpose()?.is_some()
+            } else {
+                let is_worked = AtomicBool::new(false);
+                let work = db.transaction(|tx| {
+                    let is_worked = &is_worked;
+                    Box::pin(async move {
+                        tx.execute("INSERT INTO keratine_dropped VALUES (?)", params![wait as i64]).await?;
+                        tx.query("SELECT repeat('x', 9000) AS n, pg_sleep(0.003) FROM generate_series(1, 4)", params![]).await?;
+                        is_worked.store(true, Ordering::SeqCst);
+                        Ok::<(), DbError>(())
+                    })
+                });
+                let is_done = drop_at(work, wait).transpose()?.is_some();
+                if is_worked.load(Ordering::SeqCst) {
+                    at_commit.push(wait as i64);
+                }
+                is_done
+            };
+            assert_eq!((db.state().used, db.state().idle), (0, is_done as usize));
+            assert_eq!(block_on(db.query("SELECT ?::bigint AS n", params![wait as i64]))?[0].get::<i64>("n")?, wait as i64);
+            dropped += !is_done as usize;
+            if is_done && wait > least {
+                println!("{} was dropped at each of its waits, {} times, and the next statement got its own row", label, dropped);
+                break;
+            }
+        }
+    }
+    let open = "SELECT count(*) AS n FROM pg_stat_activity WHERE application_name = ? AND xact_start IS NOT NULL";
+    let started = Instant::now();
+    while watch.query(open, params![NAME])?[0].get::<i64>("n")? > 0 {
+        assert!(started.elapsed() < Duration::from_secs(10), "a transaction that was dropped is still open");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let kept = watch.query_map("SELECT id FROM keratine_dropped ORDER BY id", params![], |row| row.get::<i64>("id"))?;
+    println!("no transaction is left open; {:?} came to their COMMIT, and {:?} were committed", at_commit, kept);
+    assert!(kept.last() == at_commit.last() && kept.iter().all(|id| at_commit.contains(id)));
+    watch.execute_batch("DROP TABLE keratine_dropped")
+}
+
+fn check_all(url: &str) -> Result<(), DbError> {
+    for half in Half::both().map_err(|e| DbError::connection(&e.to_string()))? {
+        println!("== {}", half);
+        check(url, &half)?;
+    }
+    println!("== futures dropped at each wait");
+    dropped(url)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let url = match args.first() {
@@ -575,8 +684,8 @@ fn main() {
             std::process::exit(2);
         }
     };
-    match check(&url) {
-        Ok(()) => println!("ok"),
+    match check_all(&url) {
+        Ok(()) => println!("all checks passed"),
         Err(error) => {
             eprintln!("failed: {}", error);
             std::process::exit(1);

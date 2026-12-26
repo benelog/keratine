@@ -344,11 +344,12 @@ A module's label is `@keratine//MODULE:CRATE`, as `@keratine//keratine-core:kera
 
 | Module | Crate | What it is |
 |---|---|---|
-| `keratine-db` | `keratine_db` | The API that the drivers share: statements, rows, transactions and a connection pool, and the same for `async fn`s, which SQLite's and libSQL's drivers have |
+| `keratine-db` | `keratine_db` | The API that the drivers share: statements, rows, transactions and a connection pool, and the same for `async fn`s, which the drivers of PostgreSQL, libSQL and SQLite have |
+| `keratine-db-wire` | `keratine_db_wire` | The connection under a driver that speaks its server's protocol, over TCP or TLS, for a thread or a future |
 | `keratine-migrate` | `keratine_migrate` | Schema migrations, with any driver |
 | `keratine-sqlite` | `keratine_sqlite` | SQLite, over its C library |
 | `keratine-mysql` | `keratine_mysql` | MySQL and MariaDB |
-| `keratine-postgres` | `keratine_postgres` | PostgreSQL |
+| `keratine-postgres` | `keratine_postgres` | PostgreSQL, by plain calls and by `async` ones |
 | `keratine-libsql` | `keratine_libsql` | libSQL servers, such as Turso's and `sqld` |
 
 ### Standalone crates

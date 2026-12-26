@@ -27,13 +27,28 @@ impl Limit {
         }
     }
 
-    fn name(&self) -> &'static str {
+    /// The setting that it came from, as messages name it.
+    pub fn name(&self) -> &'static str {
         match self {
             Limit::ConnectTimeout(_) => "connect_timeout",
             Limit::AcquireTimeout(_) => "what was left of acquire_timeout",
             Limit::LivenessCheck(_) => "the check of a resting connection",
             Limit::ReadTimeout(_) => "read_timeout",
         }
+    }
+
+    /// What to say of a wait for `server` to send something that lasted longer than this.
+    pub fn sent_nothing(&self, server: &str) -> String {
+        let mut message = format!("the {} server sent nothing for {} ({})", server, written(self.length()), self.name());
+        if let Limit::ReadTimeout(_) = self {
+            message.push_str(", and may still finish the statement");
+        }
+        message
+    }
+
+    /// What to say of a wait for `server` to take more bytes that lasted longer than this.
+    pub fn took_nothing(&self, server: &str) -> String {
+        format!("the {} server took nothing more for {} ({})", server, written(self.length()), self.name())
     }
 }
 
@@ -95,10 +110,7 @@ impl Read for Socket {
         self.ran_out = None;
         match (self.stream.read(buffer), self.limit) {
             (Err(error), Some(limit)) if is_timeout(&error) => {
-                let mut message = format!("the {} server sent nothing for {} ({})", self.server, written(limit.length()), limit.name());
-                if let Limit::ReadTimeout(_) = limit {
-                    message.push_str(", and may still finish the statement");
-                }
+                let message = limit.sent_nothing(self.server);
                 self.ran_out = Some(message.clone());
                 Err(io::Error::new(error.kind(), message))
             }
@@ -123,7 +135,7 @@ impl Write for Socket {
             Err(error) if is_timeout(&error) => error.kind(),
             written => return written,
         };
-        let message = format!("the {} server took nothing more for {} ({})", self.server, written(limit.length()), limit.name());
+        let message = limit.took_nothing(self.server);
         self.ran_out = Some(message.clone());
         Err(io::Error::new(kind, message))
     }

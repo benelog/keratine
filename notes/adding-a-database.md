@@ -200,7 +200,7 @@ Say in the docs whether a batch that fails part way keeps the rows before the er
 - `is_alive` is the cheapest round trip that runs nothing: MySQL's COM_PING, PostgreSQL's Sync alone, Oracle's ping (OCI's `OCIPing`, or the TTC ping).
   The pool calls it only for a connection that has rested longer than `PoolConfig::validation_interval`, and gives it a limit, which the driver sets on its socket for the check alone.
 - `Connect::connect_within` is `connect` with no more time than a limit, for a caller that has just found a connection dead; a driver that waits for a server lowers its own timeout to it.
-- A driver that speaks its protocol over TCP puts a `keratine_db::Socket` under it, under TLS too, and tells it with `set_limit` which limit is in force: `connect_timeout`, what was left of `acquire_timeout`, the check's, or `read_timeout`; `Socket::failure` then turns a failed read or write into the error that names the limit (#162).
+- A driver that speaks its protocol over TCP puts a `keratine_db_wire::Wire` under it, which has a `keratine_db::Socket` in it for the plain half and TLS over either, and tells it with `set_limit` which limit is in force: `connect_timeout`, what was left of `acquire_timeout`, the check's, or `read_timeout`; `Socket::failure` then turns a failed read or write into the error that names the limit (#162).
   After a failed write the driver sends nothing more, not even its goodbye, since a part of a statement may have gone out (#163).
 - `Connect::target` names the database as OpenTelemetry's semantic conventions do, with `system` as their `db.system.name` (`oracle.db` for Oracle), `namespace` as the database or service name, and the host and port; never the password.
   `keratine-otel` needs no change for a new database.
@@ -228,7 +228,7 @@ A length that the server sends is bounded before it sizes anything, and a count 
 A driver may have a second half for an `AsyncDatabase`, whose statements are futures that hold no thread while they wait ("`keratine-db`'s async half (#207)" in `notes/decisions/async.md`).
 It is optional: a driver without it is refused by `Drivers::open_async` with a `Usage` error, and works in a `Database` as before.
 A database that runs in the process, as SQLite, has no socket to wait for, and its statements run on the thread that polls; what its half waits for is another writer's lock, up to its busy timeout.
-`keratine-sqlite/src/async_connection.rs` does that by trying each call of the plain half with no patience, and again once the lock may be free ("SQLite's async half: only its locks are waited for (#212)" in the same file).
+`keratine-sqlite/src/async_connection.rs` does that by trying each call of the plain half with no patience, and again once the lock may be free ("SQLite's async half: only its locks are waited for (#212)" in `notes/decisions/async-drivers.md`).
 
 | Trait | What implements it | What it does |
 |---|---|---|
@@ -237,17 +237,21 @@ A database that runs in the process, as SQLite, has no socket to wait for, and i
 | `Driver::async_connector` | `OracleDriver` | The same URL and options, as an `AsyncConnect` |
 
 Everything above holds for it: the placeholders, the values, the errors and their kinds, `insert`'s key, the transactions' SQL and the URL's options.
-Share the code that makes messages and reads replies between the halves, and leave only the waiting apart.
+**Write what a connection sends and reads once, as `async fn`s over a `keratine_db_wire::Wire`, for both halves**, as `keratine-postgres/src/session.rs` does.
+A `Wire` that was connected with a reactor waits there, and one that was connected without blocks inside the poll, so `Connection`'s methods are `now(self.session.query(sql, params))` and `AsyncConnection`'s `Box::pin(self.session.query(sql, params))`.
+It has TCP and TLS, the limits and their messages, and the goodbye, so a driver in Rattle needs neither `Socket` nor `kera_tls::ClientConnection` itself.
+The shared part waits for nothing but its `Wire`, or the plain half's `now` gives an error.
+"The PostgreSQL driver's async half (#208)" in `notes/decisions/async-drivers.md` says why.
 What differs:
 
 - **A method never blocks its thread.**
-  Sockets are `kera_async::TcpStream`s on the reactor that `connect_async` is given, names are looked up with `Reactor::look_up`, and TLS is `kera_tls::ClientConnection` over them.
+  Sockets are `kera_async::TcpStream`s on the reactor that `connect_async` is given, names are looked up with `Reactor::look_up`, and TLS is `kera_tls::ClientConnection` over them; a `Wire` is all of it.
 - **A future may be dropped at any of its waits, and the driver has nothing to undo.**
   The pool marks a connection as broken before each call and clears the mark when the call is done, so after a call that was dropped it calls no method again and drops the connection.
   A driver may therefore keep half a message in its buffer over a wait, and needs no state that tells how far it got.
 - **Dropping the connection closes the socket at once.**
-  `Drop` can't wait, so a goodbye that the protocol has, as MySQL's COM_QUIT and PostgreSQL's Terminate, goes out by one `try_write` whose error is ignored, and only if no call was dropped or failed: a part of a message may have gone out before it.
-  The driver knows that by a flag of its own, set as each call begins and cleared as it ends.
+  `Drop` can't wait, so a goodbye that the protocol has, as MySQL's COM_QUIT and PostgreSQL's Terminate, goes out by one `try_write` whose error is ignored, and only if no write was dropped or failed: a part of a message may have gone out before it.
+  `Wire::goodbye` keeps to that; a driver without it needs a flag, set as each write begins and cleared as it ends.
   The server rolls an open transaction back when it sees the end of the connection, which a server that is running a statement may do only once that is done.
   Where the session isn't the socket, as libSQL's stream over HTTP, a drop may tell the server nothing, and the server's own limit ends the transaction ("libSQL's async half (#211)" in `decisions/async-drivers.md`): find out how long that takes, and say it in the skill file.
 - **Dropping the future of `connect_async` closes what it has opened**, which a `TcpStream` in a local variable does by itself.
@@ -264,6 +268,7 @@ What differs:
 
 Its checks are the plain half's, run over both, and one more: a query and a transaction dropped at each wait, by polling the future a number of times by hand, after which the pool holds no connection with an open transaction or an unread reply.
 `keratine-db/src/async_tests.rs` does it over a driver made for tests, which is a short example of the traits as well.
+`keratine-db/testing` has what a driver's own checks need: `Half` and `Db`, over which one check runs with either half, and `drop_at`; `keratine-postgres/live/main.rs` and `src/tests.rs` use them.
 
 ## What the application still writes per database
 

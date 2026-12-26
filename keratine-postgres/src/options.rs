@@ -1,8 +1,9 @@
 use std::time::Duration;
 
-use keratine_db::{Connect, Connection, Database, DbError, DbTarget, DbUrl, Driver, Limit, PoolConfig};
+use kera_async::Reactor;
+use keratine_db::{AsyncConnect, AsyncConnection, Connect, Connection, Database, DbError, DbTarget, DbUrl, Driver, Limit, PoolConfig, Waiting};
 
-use crate::PostgresConnection;
+use crate::{AsyncPostgresConnection, PostgresConnection};
 
 /// Whether a connection uses TLS, by the names of libpq's `sslmode`.
 ///
@@ -228,10 +229,22 @@ impl PostgresOptions {
     }
 
     fn open_within(&self, limit: Limit) -> Result<PostgresConnection, DbError> {
+        self.check()?;
+        PostgresConnection::open(self, limit)
+    }
+
+    /// `open` as a future, for a connection whose calls are futures that wait on `reactor`. Dropped, it closes what it has
+    /// opened.
+    pub async fn open_async(&self, reactor: &Reactor) -> Result<AsyncPostgresConnection, DbError> {
+        self.check()?;
+        AsyncPostgresConnection::open(reactor, self, Limit::ConnectTimeout(self.connect_timeout)).await
+    }
+
+    fn check(&self) -> Result<(), DbError> {
         if self.ssl_root_cert.is_some() && self.ssl_mode == SslMode::Disable {
             return Err(DbError::usage("ssl_root_cert needs an ssl_mode that uses TLS, such as SslMode::VerifyFull"));
         }
-        PostgresConnection::open(self, limit)
+        Ok(())
     }
 
     pub fn pool(self, max_connections: usize) -> Database {
@@ -260,6 +273,15 @@ impl Connect for PostgresOptions {
     }
 }
 
+impl AsyncConnect for PostgresOptions {
+    fn connect_async<'a>(&'a self, reactor: &'a Reactor) -> Waiting<'a, Box<dyn AsyncConnection>> {
+        Box::pin(async move {
+            let connection: Box<dyn AsyncConnection> = Box::new(self.open_async(reactor).await?);
+            Ok(connection)
+        })
+    }
+}
+
 static SCHEMES: [&str; 2] = ["postgres", "postgresql"];
 
 /// The driver for `postgres://` and `postgresql://` URLs, for `keratine_db::Drivers`.
@@ -272,6 +294,10 @@ impl Driver for PostgresDriver {
     }
 
     fn connector(&self, url: &str) -> Result<Box<dyn Connect>, DbError> {
+        Ok(Box::new(PostgresOptions::from_url(url)?))
+    }
+
+    fn async_connector(&self, url: &str) -> Result<Box<dyn AsyncConnect>, DbError> {
         Ok(Box::new(PostgresOptions::from_url(url)?))
     }
 }

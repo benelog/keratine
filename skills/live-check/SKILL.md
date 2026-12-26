@@ -45,7 +45,7 @@ Run each from the worktree that holds the change, one at a time, since Bazel tak
 | Target | Command after `bazel run` | Passes when it prints |
 |---|---|---|
 | `//keratine-mysql:live_check` | `-- URL`, once for each MySQL and MariaDB URL that `servers.sh` printed | `all checks passed` |
-| `//keratine-postgres:live_check` | `-- URL` | `ok` |
+| `//keratine-postgres:live_check` | `-- URL`, which runs over the plain half and the async one | `all checks passed` |
 | `//keratine-libsql:live_check` | `-- URL [TOKEN]` | `all checks passed` |
 | `//keratine-migrate:live_check` | `-- URL [READER_URL]`, once for each server that `servers.sh` printed; it drops `keratine_migration`, which an `example-todo` on the same database writes again at its next start | `all checks passed` |
 | `//kera-tls:live_check` | `-- HOST 443`, for `www.google.com`, `github.com`, `example.com` and `www.rfc-editor.org` | `live check passed` |

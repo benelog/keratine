@@ -445,6 +445,9 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   `F: FnMut(&Row) -> …` by value, called with `|row: &Row| each(row)`, took both a `dyn FnMut + Send`, whose future is then `Send`, and a plain one.
 - **One file of tests can run over two halves of a crate.**
   `mod tests;` in `lib.rs` and `#[path = "tests.rs"] mod both;` in another test module compile it twice, and its `use super::{SqliteConnection, SqliteOptions};` finds other types each time (#212).
+- **One `async fn` serves a caller that blocks and one that awaits, and proved with no answer.**
+  `keratine-postgres` (#208) has its protocol as `async fn`s over a connection that is an enum of a blocking socket and a `kera_async::TcpStream`; over the first, a future is ready at its first poll, and `pin!(future)` with `poll(&mut Context::from_waker(Waker::noop()))` takes its result with no allocation.
+  An `async fn` that is generic over a trait (`async fn read<S: Rows>(&mut self, sink: &mut S)`) goes into a `Box<dyn Future + Send>` where its `S` is `Send`, and into the plain call where it isn't.
 - **A lost wake is not a proof's concern.**
   A `Waker`'s methods promise nothing, so a program that never polls a future again is proved all the same; test a future that wakes its waker before it returns `Pending`, which is the wake that a server loses first.
 - **A whole reactor proved with no answer but the default tactic's.**

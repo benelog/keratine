@@ -131,6 +131,8 @@ libpq would have brought OpenSSL and Kerberos, global state that Rattle's FFI co
   The locks are the database's own, so the database isn't in the key.
   A proxy that gives each transaction another session, as PgBouncer does with `pool_mode=transaction`, breaks it, since the lock stays with a session that another client gets; a migration goes to the server itself.
   `pg_advisory_xact_lock`, which such a proxy allows, was rejected: it would hold one transaction over all of the work.
+- **What a connection sends and reads is written once, as `async fn`s in `session.rs`, for the plain half and the async one** (#208).
+  The plain half polls each once, over a socket that blocks; "The PostgreSQL driver's async half (#208)" in `async-drivers.md` has the reasons and what it cost.
 
 ## libSQL over HTTP
 

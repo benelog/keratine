@@ -1,10 +1,15 @@
+use std::future::poll_fn;
 use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use keratine_db::{params, Connection, Database, DbError, DbTarget, Drivers, ErrorKind, Fetch, Lock, PoolConfig, Value};
+use kera_async::{block_on, Reactor};
+use keratine_db::{params, AsyncDatabase, Connection, Database, DbError, DbTarget, Drivers, ErrorKind, Fetch, Lock, PoolConfig, Value};
+use keratine_db_testing::{certificate, drop_at, Db, Half, One};
 
-use crate::connection::{data_row, row_description, server_error};
+use crate::session::{data_row, row_description, server_error};
 use crate::fake::{self, Answer};
 use crate::message::{float_text, Fields, Writer};
 use crate::scram::Scram;
@@ -416,9 +421,11 @@ fn a_tls_option_with_no_tls_is_refused() {
     assert!(PostgresOptions::from_url("postgres://app@db.local/todo?sslmode=disable").is_ok());
     // From code it is refused as it opens, before it connects: nothing listens at port 1.
     let built = PostgresOptions::new("127.0.0.1", 1, "app", "").ssl_root_cert("/ca.pem");
-    let refused = built.open().err().unwrap();
-    assert_eq!(refused.kind(), ErrorKind::Usage, "{}", refused);
-    assert_eq!(built.ssl_mode(SslMode::Require).open().err().unwrap().kind(), ErrorKind::Connection);
+    for half in halves() {
+        let refused = half.connect(&built).err().unwrap();
+        assert_eq!(refused.kind(), ErrorKind::Usage, "{}", refused);
+        assert_eq!(half.connect(&built.clone().ssl_mode(SslMode::Require)).err().unwrap().kind(), ErrorKind::Connection);
+    }
 }
 
 #[test]
@@ -465,57 +472,66 @@ fn batched_inserts_are_rewritten_in_powers_of_two() {
     assert!(rewritten_sizes(0, 3, 128).is_empty());
 }
 
-/// A pool of one over a server that gives `answers`, round by round.
-fn pool_over(answers: Vec<Answer>) -> (Database, JoinHandle<Vec<String>>) {
-    pool_with(answers, |options| options)
+/// Both halves of the driver, over each of which a test runs in turn.
+fn halves() -> Vec<Half> {
+    Half::both().unwrap()
 }
 
-fn pool_with(answers: Vec<Answer>, options: impl FnOnce(PostgresOptions) -> PostgresOptions) -> (Database, JoinHandle<Vec<String>>) {
+/// A pool of one over a server that gives `answers`, round by round.
+fn pool_over(half: &Half, answers: Vec<Answer>) -> (Db, JoinHandle<Vec<String>>) {
+    pool_with(half, answers, |options| options)
+}
+
+fn pool_with(half: &Half, answers: Vec<Answer>, options: impl FnOnce(PostgresOptions) -> PostgresOptions) -> (Db, JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = fake::converse(listener, answers);
     let base = PostgresOptions::new("127.0.0.1", port, "app", "");
-    (Database::new(options(base), PoolConfig { max_connections: 1, ..PoolConfig::default() }), server)
+    (half.pool(options(base), PoolConfig { max_connections: 1, ..PoolConfig::default() }), server)
 }
 
 #[test]
 fn a_transaction_that_a_script_left_open_is_rolled_back_on_return() {
-    let script = "BEGIN; INSERT INTO t VALUES (1); INSERT INTO t VALUES (1); COMMIT";
-    let (db, server) = pool_over(vec![
-        Answer::at_once(&[fake::complete("BEGIN"), fake::complete("INSERT 0 1"), fake::error("23505"), fake::ready(b'E')]),
-        Answer::at_once(&[fake::complete("ROLLBACK"), fake::ready(b'I')]),
-        Answer::at_once(&[fake::message(b'1', &[]), fake::message(b'2', &[]), fake::complete("DELETE 0"), fake::ready(b'I')]),
-        // A BEGIN of the application's own, whose transaction is sound but nobody's.
-        Answer::at_once(&[fake::message(b'1', &[]), fake::message(b'2', &[]), fake::complete("BEGIN"), fake::ready(b'T')]),
-        Answer::at_once(&[fake::complete("ROLLBACK"), fake::ready(b'I')]),
-    ]);
-    assert!(db.execute_batch(script).unwrap_err().is_unique_violation());
-    db.execute("DELETE FROM t", params![]).unwrap();
-    db.execute("BEGIN", params![]).unwrap();
-    drop(db);
-    // One ROLLBACK for each transaction left open, and nothing after the statement that left none.
-    assert_eq!(server.join().unwrap(), vec![script, "ROLLBACK", "DELETE FROM t", "BEGIN", "ROLLBACK"]);
+    for half in halves() {
+        let script = "BEGIN; INSERT INTO t VALUES (1); INSERT INTO t VALUES (1); COMMIT";
+        let (db, server) = pool_over(&half, vec![
+            Answer::at_once(&[fake::complete("BEGIN"), fake::complete("INSERT 0 1"), fake::error("23505"), fake::ready(b'E')]),
+            Answer::at_once(&[fake::complete("ROLLBACK"), fake::ready(b'I')]),
+            Answer::at_once(&[fake::message(b'1', &[]), fake::message(b'2', &[]), fake::complete("DELETE 0"), fake::ready(b'I')]),
+            // A BEGIN of the application's own, whose transaction is sound but nobody's.
+            Answer::at_once(&[fake::message(b'1', &[]), fake::message(b'2', &[]), fake::complete("BEGIN"), fake::ready(b'T')]),
+            Answer::at_once(&[fake::complete("ROLLBACK"), fake::ready(b'I')]),
+        ]);
+        assert!(db.execute_batch(script).unwrap_err().is_unique_violation());
+        db.execute("DELETE FROM t", params![]).unwrap();
+        db.execute("BEGIN", params![]).unwrap();
+        drop(db);
+        // One ROLLBACK for each transaction left open, and nothing after the statement that left none.
+        assert_eq!(server.join().unwrap(), vec![script, "ROLLBACK", "DELETE FROM t", "BEGIN", "ROLLBACK"]);
+    }
 }
 
 #[test]
 fn a_late_reply_is_not_read_as_the_next_statements() {
-    let late = [fake::message(b'1', &[]), fake::message(b'2', &[]), fake::complete("UPDATE 5"), fake::ready(b'T')].concat();
-    let answers = vec![Answer::at_once(&[fake::complete("BEGIN"), fake::ready(b'T')]), Answer { after: Duration::from_millis(300), bytes: late }];
-    let (db, server) = pool_with(answers, |options| options.read_timeout(Duration::from_millis(100)));
-    let mut second = None;
-    let outcome: Result<(), DbError> = db.transaction(|tx| {
-        let late = tx.execute("UPDATE a", params![]).unwrap_err();
-        assert_eq!(late.kind(), ErrorKind::Connection);
-        assert!(late.message().contains("for 100 ms (read_timeout)"), "{}", late);
-        // By now the reply to the first UPDATE has come, and is all that there is to read.
-        std::thread::sleep(Duration::from_millis(500));
-        second = Some(tx.execute("UPDATE b", params![]));
-        Ok(())
-    });
-    assert_eq!(second.unwrap().unwrap_err().kind(), ErrorKind::Connection);
-    assert_eq!(outcome.unwrap_err().kind(), ErrorKind::Connection);
-    drop(db);
-    assert_eq!(server.join().unwrap(), vec!["BEGIN", "UPDATE a"]);
+    for half in halves() {
+        let late = [fake::message(b'1', &[]), fake::message(b'2', &[]), fake::complete("UPDATE 5"), fake::ready(b'T')].concat();
+        let answers = vec![Answer::at_once(&[fake::complete("BEGIN"), fake::ready(b'T')]), Answer { after: Duration::from_millis(300), bytes: late }];
+        let (db, server) = pool_with(&half, answers, |options| options.read_timeout(Duration::from_millis(100)));
+        let mut second = None;
+        let outcome: Result<(), DbError> = db.transaction(|tx| {
+            let late = tx.execute("UPDATE a", params![]).unwrap_err();
+            assert_eq!(late.kind(), ErrorKind::Connection);
+            assert!(late.message().contains("for 100 ms (read_timeout)"), "{}", late);
+            // By now the reply to the first UPDATE has come, and is all that there is to read.
+            std::thread::sleep(Duration::from_millis(500));
+            second = Some(tx.execute("UPDATE b", params![]));
+            Ok(())
+        });
+        assert_eq!(second.unwrap().unwrap_err().kind(), ErrorKind::Connection);
+        assert_eq!(outcome.unwrap_err().kind(), ErrorKind::Connection);
+        drop(db);
+        assert_eq!(server.join().unwrap(), vec!["BEGIN", "UPDATE a"]);
+    }
 }
 
 #[test]
@@ -563,61 +579,65 @@ fn a_check_leaves_the_statements_their_own_timeout() {
 
 #[test]
 fn a_refused_copy_ends_at_one_ready_for_query() {
-    type Path = fn(&mut dyn Connection, &str) -> Result<(), DbError>;
+    type Path = fn(&mut One, &str) -> Result<(), DbError>;
     let paths: [(&str, Path); 6] = [
         ("execute", |one, sql| one.execute(sql, &[]).map(|_| ())),
         ("query", |one, sql| one.query(sql, &[]).map(|_| ())),
-        ("query_each", |one, sql| one.query_each(sql, &[], Fetch::Stream, &mut |_| Ok(())).map(|_| ())),
-        ("query_each with a fetch size", |one, sql| one.query_each(sql, &[], Fetch::Cursor(10), &mut |_| Ok(())).map(|_| ())),
+        ("query_each", |one, sql| one.query_each(sql, &[], Fetch::Stream, |_| Ok(())).map(|_| ())),
+        ("query_each with a fetch size", |one, sql| one.query_each(sql, &[], Fetch::Cursor(10), |_| Ok(())).map(|_| ())),
         ("execute_many", |one, sql| one.execute_many(sql, &[vec![], vec![], vec![]]).map(|_| ())),
         ("execute_batch", |one, sql| one.execute_batch(sql)),
     ];
-    for (label, path) in paths {
-        for (sql, state) in [("COPY t FROM STDIN", "57014"), ("COPY a_view FROM STDIN", "42809")] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let row = |n: &str| {
-                let described = [&[0u8, 1][..], b"n\0", &[0, 0, 0, 0, 0, 0, 0, 0, 0, 23, 0, 4, 0xff, 0xff, 0xff, 0xff, 0, 0]].concat();
-                let data = [&[0u8, 1, 0, 0, 0, 1][..], n.as_bytes()].concat();
-                let bound = [fake::message(b'1', &[]), fake::message(b'2', &[]), fake::message(b'T', &described)].concat();
-                Answer::at_once(&[bound, fake::message(b'D', &data), fake::complete("SELECT 1"), fake::ready(b'I')])
-            };
-            let answers = vec![Answer::at_once(&[fake::ready(b'E')]), row("1"), row("2")];
-            let server = fake::converse(listener, answers);
-            // The driver and the server that wait for each other end here.
-            let mut one = PostgresOptions::new("127.0.0.1", port, "app", "").read_timeout(Duration::from_secs(3)).open().unwrap();
-            let refused = path(&mut one, sql).unwrap_err();
-            assert_eq!(refused.sql_state(), Some(state), "{} of {}: {}", label, sql, refused);
-            assert_eq!(one.in_transaction().unwrap(), Some(true));
-            for n in [1i64, 2] {
-                let rows = one.query(&format!("SELECT {}", n), &[]).unwrap();
-                assert_eq!(rows[0].get::<i64>("n").unwrap(), n);
-                assert_eq!(one.in_transaction().unwrap(), Some(false));
+    for half in halves() {
+        for (label, path) in &paths {
+            for (sql, state) in [("COPY t FROM STDIN", "57014"), ("COPY a_view FROM STDIN", "42809")] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let row = |n: &str| {
+                    let described = [&[0u8, 1][..], b"n\0", &[0, 0, 0, 0, 0, 0, 0, 0, 0, 23, 0, 4, 0xff, 0xff, 0xff, 0xff, 0, 0]].concat();
+                    let data = [&[0u8, 1, 0, 0, 0, 1][..], n.as_bytes()].concat();
+                    let bound = [fake::message(b'1', &[]), fake::message(b'2', &[]), fake::message(b'T', &described)].concat();
+                    Answer::at_once(&[bound, fake::message(b'D', &data), fake::complete("SELECT 1"), fake::ready(b'I')])
+                };
+                let answers = vec![Answer::at_once(&[fake::ready(b'E')]), row("1"), row("2")];
+                let server = fake::converse(listener, answers);
+                // The driver and the server that wait for each other end here.
+                let mut one = half.connect(&PostgresOptions::new("127.0.0.1", port, "app", "").read_timeout(Duration::from_secs(3))).unwrap();
+                let refused = path(&mut one, sql).unwrap_err();
+                assert_eq!(refused.sql_state(), Some(state), "{} of {}: {}", label, sql, refused);
+                assert_eq!(one.in_transaction().unwrap(), Some(true));
+                for n in [1i64, 2] {
+                    let rows = one.query(&format!("SELECT {}", n), &[]).unwrap();
+                    assert_eq!(rows[0].get::<i64>("n").unwrap(), n);
+                    assert_eq!(one.in_transaction().unwrap(), Some(false));
+                }
+                drop(one);
+                // One round for each, and no Sync beside them.
+                assert_eq!(server.join().unwrap(), vec![sql, "SELECT 1", "SELECT 2"]);
             }
-            drop(one);
-            // One round for each, and no Sync beside them.
-            assert_eq!(server.join().unwrap(), vec![sql, "SELECT 1", "SELECT 2"]);
         }
     }
 }
 
 #[test]
 fn insert_reads_the_key_from_the_last_column() {
-    // `name` and `id`, of type int4 both, so that a key read from the first column would be 7.
-    let column = |name: &str| [name.as_bytes(), b"\0", &[0, 0, 0, 0, 0, 0, 0, 0, 0, 23, 0, 4, 0xff, 0xff, 0xff, 0xff, 0, 0]].concat();
-    let described = [&[0u8, 2][..], &column("name"), &column("id")].concat();
-    let data = [0u8, 2, 0, 0, 0, 1, b'7', 0, 0, 0, 1, b'3'];
-    let (db, server) = pool_over(vec![Answer::at_once(&[
-        fake::message(b'1', &[]),
-        fake::message(b'2', &[]),
-        fake::message(b'T', &described),
-        fake::message(b'D', &data),
-        fake::complete("INSERT 0 1"),
-        fake::ready(b'I'),
-    ])]);
-    assert_eq!(db.insert("INSERT INTO t (name) VALUES (7) RETURNING name", params![], "id").unwrap(), 3);
-    drop(db);
-    assert_eq!(server.join().unwrap(), vec!["INSERT INTO t (name) VALUES (7) RETURNING name, id & -1::bigint"]);
+    for half in halves() {
+        // `name` and `id`, of type int4 both, so that a key read from the first column would be 7.
+        let column = |name: &str| [name.as_bytes(), b"\0", &[0, 0, 0, 0, 0, 0, 0, 0, 0, 23, 0, 4, 0xff, 0xff, 0xff, 0xff, 0, 0]].concat();
+        let described = [&[0u8, 2][..], &column("name"), &column("id")].concat();
+        let data = [0u8, 2, 0, 0, 0, 1, b'7', 0, 0, 0, 1, b'3'];
+        let (db, server) = pool_over(&half, vec![Answer::at_once(&[
+            fake::message(b'1', &[]),
+            fake::message(b'2', &[]),
+            fake::message(b'T', &described),
+            fake::message(b'D', &data),
+            fake::complete("INSERT 0 1"),
+            fake::ready(b'I'),
+        ])]);
+        assert_eq!(db.insert("INSERT INTO t (name) VALUES (7) RETURNING name", params![], "id").unwrap(), 3);
+        drop(db);
+        assert_eq!(server.join().unwrap(), vec!["INSERT INTO t (name) VALUES (7) RETURNING name, id & -1::bigint"]);
+    }
 }
 
 #[test]
@@ -643,38 +663,42 @@ fn urls_set_the_timeouts() {
 
 #[test]
 fn a_read_timeout_in_the_url_ends_the_wait_for_a_silent_server() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    // The login passes, and the statement gets no answer.
-    let server = fake::converse(listener, Vec::new());
-    let url = format!("postgres://app@127.0.0.1:{}/todo?read_timeout=1", port);
-    let db = Drivers::new().with(PostgresDriver).open(&url, PoolConfig::default()).unwrap();
-    let started = Instant::now();
-    let silent = db.execute("DELETE FROM t", params![]).unwrap_err();
-    assert_eq!(silent.kind(), ErrorKind::Connection);
-    assert_eq!(silent.message(), "the PostgreSQL server sent nothing for 1 s (read_timeout), and may still finish the statement");
-    let took = started.elapsed();
-    assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(5), "{:?}", took);
-    // The connection is closed and not kept, which ends the server's side.
-    assert_eq!(server.join().unwrap(), vec!["DELETE FROM t"]);
-    assert_eq!(db.state().idle, 0);
+    for half in halves() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // The login passes, and the statement gets no answer.
+        let server = fake::converse(listener, Vec::new());
+        let url = format!("postgres://app@127.0.0.1:{}/todo?read_timeout=1", port);
+        let db = half.open(&Drivers::new().with(PostgresDriver), &url, PoolConfig::default()).unwrap();
+        let started = Instant::now();
+        let silent = db.execute("DELETE FROM t", params![]).unwrap_err();
+        assert_eq!(silent.kind(), ErrorKind::Connection);
+        assert_eq!(silent.message(), "the PostgreSQL server sent nothing for 1 s (read_timeout), and may still finish the statement");
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(5), "{:?}", took);
+        // The connection is closed and not kept, which ends the server's side.
+        assert_eq!(server.join().unwrap(), vec!["DELETE FROM t"]);
+        assert_eq!(db.state().idle, 0);
+    }
 }
 
 #[test]
 fn a_connect_timeout_in_the_url_ends_the_wait_for_a_login() {
-    // The system takes the connection, and nobody answers the StartupMessage.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("postgres://app@127.0.0.1:{}/todo?connect_timeout=1", listener.local_addr().unwrap().port());
-    let started = Instant::now();
-    let silent = PostgresOptions::from_url(&url).unwrap().open().err().unwrap();
-    assert_eq!(silent.kind(), ErrorKind::Connection);
-    assert_eq!(silent.message(), "the PostgreSQL server sent nothing for 1 s (connect_timeout)");
-    let took = started.elapsed();
-    assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(5), "{:?}", took);
+    for half in halves() {
+        // The system takes the connection, and nobody answers the StartupMessage.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("postgres://app@127.0.0.1:{}/todo?connect_timeout=1", listener.local_addr().unwrap().port());
+        let started = Instant::now();
+        let silent = half.connect(&PostgresOptions::from_url(&url).unwrap()).err().unwrap();
+        assert_eq!(silent.kind(), ErrorKind::Connection);
+        assert_eq!(silent.message(), "the PostgreSQL server sent nothing for 1 s (connect_timeout)");
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(5), "{:?}", took);
+    }
 }
 
 /// A pool of one over `fake::deaf`, over TLS or not, whose statements have `limit` for each wait.
-fn pool_that_goes_deaf(over_tls: bool, limit: Duration) -> (Database, JoinHandle<usize>) {
+fn pool_that_goes_deaf(half: &Half, over_tls: bool, limit: Duration) -> (Db, JoinHandle<usize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = fake::deaf(listener, over_tls);
@@ -682,35 +706,37 @@ fn pool_that_goes_deaf(over_tls: bool, limit: Duration) -> (Database, JoinHandle
     if over_tls {
         options = with_the_fakes_ca(options);
     }
-    (Database::new(options, PoolConfig { max_connections: 1, ..PoolConfig::default() }), server)
+    (half.pool(options, PoolConfig { max_connections: 1, ..PoolConfig::default() }), server)
 }
 
 fn with_the_fakes_ca(options: PostgresOptions) -> PostgresOptions {
     let base = std::env::var("TEST_TMPDIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
     let path = format!("{}/keratine-ca-{}.pem", base, std::process::id());
-    std::fs::write(&path, fake::CA_PEM).unwrap();
+    std::fs::write(&path, certificate::CA_PEM).unwrap();
     options.ssl_mode(SslMode::VerifyFull).ssl_root_cert(&path)
 }
 
 #[test]
 fn a_silent_server_is_named_with_the_limit_over_tls_too() {
-    let (db, server) = pool_that_goes_deaf(true, Duration::from_millis(500));
-    let silent = db.execute("DELETE FROM t", params![]).unwrap_err();
-    assert_eq!(silent.kind(), ErrorKind::Connection);
-    assert_eq!(silent.message(), "the PostgreSQL server sent nothing for 500 ms (read_timeout), and may still finish the statement");
-    db.execute("DELETE FROM t", params![]).unwrap();
-    drop(db);
-    assert_eq!(server.join().unwrap(), 1);
+    for half in halves() {
+        let (db, server) = pool_that_goes_deaf(&half, true, Duration::from_millis(500));
+        let silent = db.execute("DELETE FROM t", params![]).unwrap_err();
+        assert_eq!(silent.kind(), ErrorKind::Connection);
+        assert_eq!(silent.message(), "the PostgreSQL server sent nothing for 500 ms (read_timeout), and may still finish the statement");
+        db.execute("DELETE FROM t", params![]).unwrap();
+        drop(db);
+        assert_eq!(server.join().unwrap(), 1);
 
-    // Silent in the TLS handshake, which `connect_timeout` bounds.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let options = PostgresOptions::new("127.0.0.1", listener.local_addr().unwrap().port(), "app", "").connect_timeout(Duration::from_millis(200));
-    let server = fake::silent_before_tls(listener);
-    let silent = with_the_fakes_ca(options).open().err().unwrap();
-    assert_eq!(silent.kind(), ErrorKind::Connection);
-    assert!(silent.message().contains("the PostgreSQL server sent nothing for 200 ms (connect_timeout)"), "{}", silent);
-    assert!(!silent.message().contains("os error"), "{}", silent);
-    server.join().unwrap();
+        // Silent in the TLS handshake, which `connect_timeout` bounds.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let options = PostgresOptions::new("127.0.0.1", listener.local_addr().unwrap().port(), "app", "").connect_timeout(Duration::from_millis(200));
+        let server = fake::silent_before_tls(listener);
+        let silent = half.connect(&with_the_fakes_ca(options)).err().unwrap();
+        assert_eq!(silent.kind(), ErrorKind::Connection);
+        assert!(silent.message().contains("the PostgreSQL server sent nothing for 200 ms (connect_timeout)"), "{}", silent);
+        assert!(!silent.message().contains("os error"), "{}", silent);
+        server.join().unwrap();
+    }
 }
 
 /// More than both sockets hold: Linux lets one hold 4 MiB to send and 32 MiB that nobody has read, by default at most.
@@ -718,72 +744,221 @@ const TOO_MUCH: usize = 40 << 20;
 
 #[test]
 fn a_server_that_takes_no_more_bytes_is_given_up_within_the_limit() {
-    for over_tls in [false, true] {
-        let (db, server) = pool_that_goes_deaf(over_tls, Duration::from_secs(2));
-        let large = [Value::Blob(vec![7u8; TOO_MUCH])];
+    for half in halves() {
+        for over_tls in [false, true] {
+            let (db, server) = pool_that_goes_deaf(&half, over_tls, Duration::from_secs(2));
+            let large = [Value::Blob(vec![7u8; TOO_MUCH])];
+            let started = Instant::now();
+            let stuck = db.execute("INSERT INTO t VALUES (?)", &large[..]).unwrap_err();
+            let took = started.elapsed();
+            assert_eq!(stuck.kind(), ErrorKind::Connection, "{}", stuck);
+            assert_eq!(stuck.message(), "the PostgreSQL server took nothing more for 2 s (read_timeout)");
+            // One wait, however little room the buffers had left.
+            assert!(took >= Duration::from_millis(1900) && took < Duration::from_millis(3800), "{:?}", took);
+            assert_eq!(db.state().idle, 0);
+            db.execute("DELETE FROM t", params![]).unwrap();
+            drop(db);
+            assert_eq!(server.join().unwrap(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_login_that_the_server_takes_no_more_of_ends_within_connect_timeout() {
+    for half in halves() {
+        // The system takes the connection, and nobody reads the StartupMessage.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let options = PostgresOptions::new("127.0.0.1", port, "app", "").application_name(&"x".repeat(TOO_MUCH)).connect_timeout(Duration::from_secs(1));
         let started = Instant::now();
-        let stuck = db.execute("INSERT INTO t VALUES (?)", &large[..]).unwrap_err();
-        let took = started.elapsed();
-        assert_eq!(stuck.kind(), ErrorKind::Connection, "{}", stuck);
-        assert_eq!(stuck.message(), "the PostgreSQL server took nothing more for 2 s (read_timeout)");
-        // One wait, however little room the buffers had left.
-        assert!(took >= Duration::from_millis(1900) && took < Duration::from_millis(3800), "{:?}", took);
-        assert_eq!(db.state().idle, 0);
-        db.execute("DELETE FROM t", params![]).unwrap();
+        let stuck = half.connect(&options).err().unwrap();
+        assert_eq!(stuck.message(), "the PostgreSQL server took nothing more for 1 s (connect_timeout)");
+        assert!(started.elapsed() < Duration::from_millis(1900), "{:?}", started.elapsed());
+    }
+}
+
+#[test]
+fn after_a_write_that_ran_out_a_connection_sends_nothing_more() {
+    for half in halves() {
+        // No pool stands before the driver here: a second statement would go into the middle of the first one's parameter.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _server = fake::deaf(listener, false);
+        let mut one = half.connect(&PostgresOptions::new("127.0.0.1", port, "app", "").read_timeout(Duration::from_secs(1))).unwrap();
+        let stuck = one.execute("INSERT INTO t VALUES (?)", &[Value::Blob(vec![7u8; TOO_MUCH])]).unwrap_err();
+        let started = Instant::now();
+        let refused = one.execute("DELETE FROM t", &[]).unwrap_err();
+        assert_eq!((refused.kind(), refused.message()), (ErrorKind::Connection, stuck.message()));
+        assert!(!one.is_alive(Duration::from_secs(1)));
+        drop(one);
+        assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+    }
+}
+
+#[test]
+fn a_lock_is_what_the_advisory_lock_functions_say() {
+    for half in halves() {
+        let says = |held: &str| {
+            // One column of type boolean, 16.
+            let described = [&[0u8, 1][..], b"held\0", &[0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 1, 0xff, 0xff, 0xff, 0xff, 0, 0]].concat();
+            let data = [&[0u8, 1, 0, 0, 0, 1][..], held.as_bytes()].concat();
+            let bound = [fake::message(b'1', &[]), fake::message(b'2', &[]), fake::message(b'T', &described)].concat();
+            Answer::at_once(&[bound, fake::message(b'D', &data), fake::complete("SELECT 1"), fake::ready(b'I')])
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = fake::converse(listener, vec![says("f"), says("t"), says("t"), says("f")]);
+        let mut one = half.connect(&PostgresOptions::new("127.0.0.1", port, "app", "").statement_cache(0)).unwrap();
+        assert_eq!(one.lock("nightly").unwrap(), Lock::Busy);
+        assert_eq!(one.lock("nightly").unwrap(), Lock::Held);
+        one.unlock("nightly").unwrap();
+        assert_eq!(one.unlock("nightly").unwrap_err().message(), "this PostgreSQL session no longer held the lock nightly");
+        drop(one);
+        let (lock, unlock) = ("SELECT pg_try_advisory_lock($1)", "SELECT pg_advisory_unlock($1)");
+        assert_eq!(server.join().unwrap(), vec![lock, lock, unlock, unlock]);
+        // The first eight bytes of the name's SHA-256, by `printf keratine_migrate | sha256sum`.
+        assert_eq!(crate::session::lock_key("keratine_migrate"), 0xdeb6bd69f47f66b9u64 as i64);
+    }
+}
+
+/// Options for a server of `fake::serve_all`, which it has started.
+fn slow_server(over_tls: bool, after: Duration) -> (PostgresOptions, Arc<Mutex<fake::Seen>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Each statement is parsed, so that the server is told its SQL.
+    let options = PostgresOptions::new("127.0.0.1", port, "app", "").statement_cache(0).read_timeout(Duration::from_secs(20));
+    let seen = fake::serve_all(listener, over_tls, after);
+    (if over_tls { with_the_fakes_ca(options) } else { options }, seen)
+}
+
+/// Waits until the server has `count` sessions, which it learns of a little after the client.
+fn await_sessions(seen: &Mutex<fake::Seen>, count: usize) {
+    let started = Instant::now();
+    while seen.lock().unwrap().open != count {
+        assert!(started.elapsed() < Duration::from_secs(20), "{} sessions, not {}", seen.lock().unwrap().open, count);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_statement_or_a_transaction_dropped_at_any_wait_leaves_no_connection_behind() {
+    type Work = fn(&AsyncDatabase, usize) -> Option<Result<(), DbError>>;
+    let works: [(&str, usize, Work); 3] = [
+        ("a query", 5, |db, wait| drop_at(async { db.query("SELECT 1", params![]).await.map(|_| ()) }, wait)),
+        ("a script", 5, |db, wait| drop_at(db.execute_batch("UPDATE a; UPDATE b"), wait)),
+        ("a transaction", 20, |db, wait| {
+            let work = db.transaction(|tx| {
+                Box::pin(async move {
+                    tx.execute("UPDATE a", params![]).await?;
+                    tx.query("SELECT 1", params![]).await?;
+                    Ok::<(), DbError>(())
+                })
+            });
+            drop_at(work, wait)
+        }),
+    ];
+    for over_tls in [false, true] {
+        let (options, seen) = slow_server(over_tls, Duration::ZERO);
+        let reactor = Reactor::start().unwrap();
+        let db = AsyncDatabase::new(options, &reactor, PoolConfig { max_connections: 1, ..PoolConfig::default() });
+        for (label, least, work) in &works {
+            block_on(db.query("SELECT 0", params![])).unwrap();
+            let mut dropped = 0;
+            for wait in 1.. {
+                let done = work(&db, wait);
+                let state = db.state();
+                assert_eq!((state.used, state.idle), (0, done.is_some() as usize), "{} dropped at wait {}", label, wait);
+                assert_eq!((reactor.waits().sockets, reactor.waits().timers), (0, 0), "{} dropped at wait {}", label, wait);
+                // The next caller gets the answer to its own question, and is in nobody's transaction.
+                let next = 1000 + wait as i64;
+                let rows = block_on(db.query(&format!("SELECT {}", next), params![])).unwrap();
+                assert_eq!(rows[0].get::<i64>("n").unwrap(), next);
+                assert_eq!(seen.lock().unwrap().rounds.last().unwrap(), &format!("I SELECT {}", next), "{} dropped at wait {}", label, wait);
+                await_sessions(&seen, 1);
+                match done {
+                    None => dropped += 1,
+                    // A reply that comes in five pieces is waited for that often, unless this thread was late for some.
+                    Some(done) => {
+                        done.unwrap();
+                        if wait > *least {
+                            break;
+                        }
+                    }
+                }
+            }
+            assert!(dropped > 0, "{} never waited", label);
+        }
+        drop(db);
+        await_sessions(&seen, 0);
+    }
+}
+
+#[test]
+fn a_login_dropped_at_any_wait_closes_what_it_opened() {
+    for over_tls in [false, true] {
+        let (options, seen) = slow_server(over_tls, Duration::ZERO);
+        let reactor = Reactor::start().unwrap();
+        for wait in 1.. {
+            let opened = drop_at(options.open_async(&reactor), wait);
+            if let Some(opened) = opened {
+                let connection = opened.unwrap();
+                assert_eq!(connection.tls_cipher_suite().is_some(), over_tls);
+                assert!(wait > 1, "it never waited");
+                drop(connection);
+                await_sessions(&seen, 0);
+                break;
+            }
+            let waits = reactor.waits();
+            assert_eq!((waits.sockets, waits.timers), (0, 0), "dropped at wait {}", wait);
+            await_sessions(&seen, 0);
+        }
+        // Those that had sent their StartupMessage may have said goodbye, and none anything else.
+        let rounds = &seen.lock().unwrap().rounds;
+        assert!(!rounds.is_empty() && rounds.iter().all(|round| round == "I X"), "{:?}", rounds);
+    }
+}
+
+#[test]
+fn a_statement_dropped_while_it_is_sent_leaves_no_connection_behind() {
+    for over_tls in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = fake::deaf(listener, over_tls);
+        let options = PostgresOptions::new("127.0.0.1", port, "app", "");
+        let reactor = Reactor::start().unwrap();
+        let db = AsyncDatabase::new(if over_tls { with_the_fakes_ca(options) } else { options }, &reactor, PoolConfig { max_connections: 1, ..PoolConfig::default() });
+        drop(block_on(db.connection()).unwrap());
+        // The server reads nothing of the first connection, so the wait is for room.
+        let large = [Value::Blob(vec![7u8; TOO_MUCH])];
+        assert!(drop_at(db.execute("INSERT INTO t VALUES (?)", &large[..]), 1).is_none());
+        assert_eq!((db.state().used, db.state().idle), (0, 0));
+        block_on(db.execute("DELETE FROM t", params![])).unwrap();
         drop(db);
         assert_eq!(server.join().unwrap(), 1);
     }
 }
 
 #[test]
-fn a_login_that_the_server_takes_no_more_of_ends_within_connect_timeout() {
-    // The system takes the connection, and nobody reads the StartupMessage.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let options = PostgresOptions::new("127.0.0.1", port, "app", "").application_name(&"x".repeat(TOO_MUCH)).connect_timeout(Duration::from_secs(1));
+fn statements_that_wait_hold_no_thread() {
+    // Twenty connections log in and wait 300 ms each for their answers, all on this thread.
+    let (options, seen) = slow_server(false, Duration::from_millis(300));
+    let reactor = Reactor::start().unwrap();
+    let db = AsyncDatabase::new(options, &reactor, PoolConfig { max_connections: 20, ..PoolConfig::default() });
     let started = Instant::now();
-    let stuck = options.open().err().unwrap();
-    assert_eq!(stuck.message(), "the PostgreSQL server took nothing more for 1 s (connect_timeout)");
-    assert!(started.elapsed() < Duration::from_millis(1900), "{:?}", started.elapsed());
-}
-
-#[test]
-fn after_a_write_that_ran_out_a_connection_sends_nothing_more() {
-    // No pool stands before the driver here: a second statement would go into the middle of the first one's parameter.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let _server = fake::deaf(listener, false);
-    let mut one = PostgresOptions::new("127.0.0.1", port, "app", "").read_timeout(Duration::from_secs(1)).open().unwrap();
-    let stuck = one.execute("INSERT INTO t VALUES (?)", &[Value::Blob(vec![7u8; TOO_MUCH])]).unwrap_err();
-    let started = Instant::now();
-    let refused = one.execute("DELETE FROM t", &[]).unwrap_err();
-    assert_eq!((refused.kind(), refused.message()), (ErrorKind::Connection, stuck.message()));
-    assert!(!one.is_alive(Duration::from_secs(1)));
-    drop(one);
-    assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
-}
-
-#[test]
-fn a_lock_is_what_the_advisory_lock_functions_say() {
-    let says = |held: &str| {
-        // One column of type boolean, 16.
-        let described = [&[0u8, 1][..], b"held\0", &[0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 1, 0xff, 0xff, 0xff, 0xff, 0, 0]].concat();
-        let data = [&[0u8, 1, 0, 0, 0, 1][..], held.as_bytes()].concat();
-        let bound = [fake::message(b'1', &[]), fake::message(b'2', &[]), fake::message(b'T', &described)].concat();
-        Answer::at_once(&[bound, fake::message(b'D', &data), fake::complete("SELECT 1"), fake::ready(b'I')])
-    };
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = fake::converse(listener, vec![says("f"), says("t"), says("t"), says("f")]);
-    let mut one = PostgresOptions::new("127.0.0.1", port, "app", "").statement_cache(0).open().unwrap();
-    let limit = Duration::from_secs(60);
-    assert_eq!(one.lock("nightly", limit).unwrap(), Lock::Busy);
-    assert_eq!(one.lock("nightly", limit).unwrap(), Lock::Held);
-    one.unlock("nightly").unwrap();
-    assert_eq!(one.unlock("nightly").unwrap_err().message(), "this PostgreSQL session no longer held the lock nightly");
-    drop(one);
-    let (lock, unlock) = ("SELECT pg_try_advisory_lock($1)", "SELECT pg_advisory_unlock($1)");
-    assert_eq!(server.join().unwrap(), vec![lock, lock, unlock, unlock]);
-    // The first eight bytes of the name's SHA-256, by `printf keratine_migrate | sha256sum`.
-    assert_eq!(crate::connection::lock_key("keratine_migrate"), 0xdeb6bd69f47f66b9u64 as i64);
+    let texts: Vec<String> = (0..20).map(|n| format!("SELECT {}", n)).collect();
+    let mut asked: Vec<_> = texts.iter().map(|sql| Box::pin(db.query(sql, params![]))).collect();
+    let mut answers: Vec<Option<i64>> = vec![None; asked.len()];
+    block_on(poll_fn(|context| {
+        for (future, answer) in asked.iter_mut().zip(answers.iter_mut()) {
+            if answer.is_none() {
+                if let Poll::Ready(rows) = future.as_mut().poll(context) {
+                    *answer = Some(rows.unwrap()[0].get::<i64>("n").unwrap());
+                }
+            }
+        }
+        if answers.iter().all(|answer| answer.is_some()) { Poll::Ready(()) } else { Poll::Pending }
+    }));
+    assert_eq!(answers, (0..20).map(Some).collect::<Vec<Option<i64>>>());
+    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    assert_eq!(seen.lock().unwrap().open, 20);
 }

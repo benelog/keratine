@@ -28,6 +28,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
   Code that is general, such as a hash or a cipher, goes into one of them or a new `kera-*` crate, not into a driver.
 - **A module names what it is tied to.**
   `keratine-sqlite`, `keratine-mysql`, `keratine-postgres` and `keratine-libsql` implement `keratine_db::Connection` and `keratine_db::Driver`; the core of keratine-db knows no database.
+  Nor does `keratine-db-wire`, the connection over TCP or TLS under a driver, for a thread and for a future; `keratine-db/testing` runs a driver's checks over both of its halves.
 - **No reflection and no lookup by name at run time.**
   A handler is a closure or a function registered in code, and a type converts to JSON or from a row by code that it writes.
   `json_fields!` writes a struct's JSON code from a list of its fields and their keys, which counts as code that the type writes: it runs at compile time, in the application's own source, and names nothing that the list doesn't.
@@ -48,7 +49,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
 - `bazel run //example-stream:stream -- 8080 [WORKERS]` serves an export and a stream of server-sent events whose bodies are made as they are sent, for `curl -N http://127.0.0.1:8080/export` and `/events`, and a page at `/` that shows the events; `curl -T FILE http://127.0.0.1:8080/sha256` gives the hash of a file of any size, taken as it comes, and `curl -F file=@FILE http://127.0.0.1:8080/form-sha256`, or the form on the page, that of each file in a form.
 - `bazel run //keratine-mysql:live_check -- mysql://kera:kerapw@127.0.0.1:3307/keratine?allow_public_key_retrieval=true` checks the MySQL driver against a live server.
   `keratine-mysql/README.md` has the runs that cover each authentication path.
-- `bazel run //keratine-postgres:live_check -- postgres://kera:kerapw@127.0.0.1:5433/keratine` checks the PostgreSQL driver against a live server, such as `docker run -e POSTGRES_USER=kera -e POSTGRES_PASSWORD=kerapw -e POSTGRES_DB=keratine -p 127.0.0.1:5433:5432 postgres:17`.
+- `bazel run //keratine-postgres:live_check -- postgres://kera:kerapw@127.0.0.1:5433/keratine` checks both halves of the PostgreSQL driver, plain and async, against a live server, such as `docker run -e POSTGRES_USER=kera -e POSTGRES_PASSWORD=kerapw -e POSTGRES_DB=keratine -p 127.0.0.1:5433:5432 postgres:17`.
 - `bazel run //keratine-libsql:live_check -- http://127.0.0.1:8099` checks the libSQL driver against a live server, such as `sqld` from `skills/live-check/scripts/servers.sh up libsql`; a token can follow the URL.
 - `bazel run //keratine-migrate:live_check -- URL` runs schema migrations against a live MySQL, PostgreSQL or libSQL server, by the same URLs; it drops `keratine_migration`, and on PostgreSQL makes and drops two roles, so point it at a scratch database; a second URL, with a libSQL token that may only read, checks what `run` tells it.
 - `bazel run //kera-tls:live_check -- www.google.com 443` fetches a page over TLS 1.3 with the system's CA bundle.

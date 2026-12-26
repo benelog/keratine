@@ -4,7 +4,7 @@
 //! A connection here never sleeps in SQLite's busy handler or on the turn's condition variable: each call of the plain half
 //! is tried with no patience at all, and one that was refused for a lock is tried again once the turn has come, or after a
 //! while on the reactor's timer if the lock is another process's.
-//! `notes/decisions/async.md` ("SQLite's async half: only its locks are waited for (#212)") says why it is so.
+//! `notes/decisions/async-drivers.md` ("SQLite's async half: only its locks are waited for (#212)") says why it is so.
 
 use std::time::{Duration, Instant};
 
