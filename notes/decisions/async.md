@@ -213,7 +213,7 @@ In this order, since each needs the one before:
 | `keratine-postgres` | `message.rs`, `scram.rs`, `sql.rs` | `channel.rs`, which has all the I/O, and `connection.rs`, about 960 lines that call it in sequence |
 | `keratine-mysql` | `frame.rt`, `replies.rt`, `rows.rt`, `fields.rt` | `packet.rs`'s `Channel`, which has all the I/O, and `connection.rs`, about 1,070 lines |
 | `keratine-libsql` | `wire.rs`, the JSON | Little: its I/O is `keratine-client`'s, so it follows the client |
-| `keratine-sqlite` | Nothing to part | It gains nothing: a query is work in C on the caller's thread |
+| `keratine-sqlite` | Nothing to part | The waits for a lock alone: a query is work in C on the caller's thread (#212, below) |
 
 A database's handlers gain least: the pool's connections, about as many as the workers by default, bound them next, so a handler that no longer waits for a worker waits for a connection.
 
@@ -401,7 +401,7 @@ An `AsyncDatabase` is a type of its own with connections of its own, and doesn't
   So one pool would hold two kinds, and at its limit a caller who finds only the other kind at rest would have to close one and log in again.
   With plain and async handlers side by side that is a login for request after request.
 - **Plain calls over async connections**, by `block_on`, would make one kind do for both.
-  It was left: every plain query would then pay for the reactor's thread and two switches, and SQLite has no async half.
+  It was left: every plain query would then pay for the reactor's thread and two switches.
 - **The type says whether a call holds the thread.**
   A service that an async handler uses holds an `AsyncDatabase`, and can't call the blocking `query` by mistake, as it could with one `Database` that had both `query` and `query_async`.
 - **What it costs:** a program that uses both adds the two `max_connections` up against what its server allows, and sets them.
@@ -474,7 +474,7 @@ If a time limit in the handler dropped it, it is in the request's span; if the c
 - *A call that gives a held connection back and waits for it*, for one on which a script left a transaction open: the login is the price of a script that ends badly.
 - *One body for both halves*, in `pooled.rs` and the transactions: the rules of a broken connection, a lost transaction and a savepoint that can't be ended are there twice, about 250 lines.
   Rattle has no way to write a function once for both, and the plain API was to stay as it is.
-- *SQLite*, which is #212's to settle.
+- *SQLite*, which #212 settled: "SQLite's async half: only its locks are waited for (#212)" below.
 
 ### What the proof says, and what the tests have to
 
@@ -576,3 +576,96 @@ The client follows no redirect, for futures either.
 It doesn't say that a future is woken, or that a connection isn't left half read, so the tests drop a request at its first wait, the next at its second, and so on until one gets through: over HTTP/1.1, over it and TLS, with a body of 24 MiB that the server is slow to take, and over HTTP/2 beside another request on the same connection, by a future and by a thread.
 Twenty-one bugs were planted, one at a time with the crate unproved, such as a reader that wakes nobody whose stream it read, a dropped stream that isn't reset, a future that leaves the socket non-blocking and a POST that goes again.
 Each made at least one test fail; five passed at first, and the tests were sharpened for them.
+
+## SQLite's async half: only its locks are waited for (#212)
+
+SQLite reads its file on the thread that calls it, so there is no socket to wait for, and #193 and #207 had taken it that an async half would gain nothing.
+A query does wait for something, though: for another connection's write transaction, up to `busy_timeout`, 5 seconds by default, and a handler that waits so holds its worker.
+Three ways were built and measured on 26 December 2026, taking turns, three times in all (`keratine-sqlite/bench:ways`; `notes/load.md`, "SQLite in an async handler (#212)", has every figure; these are the quietest run's):
+
+| | `plain`: a `Database`, called from the async handler | `turn`: SQLite on the polling thread, and only its locks awaited | `thread`: a thread of the driver's for each connection |
+|---|---|---|---|
+| A read by key: processor time | 3.5 µs | 3.2 µs | 15.5 µs |
+| The same, one after the other | 5.9 µs | 5.6 µs | 50.9 µs |
+| The same over HTTP/1.1, with 32 workers | 26,085/s | 21,113/s, within `plain`'s spread | 11,213/s |
+| Two workers, four writes behind a transaction of 200 ms: `/health` answered meanwhile | none; it waited 202 ms | 42 times; the slowest took 13.5 ms | 37 times; 8.2 ms |
+| The same, the transaction another process's | none; 234 ms | 37 times; 10.5 ms | 34 times; 15.8 ms |
+| Two workers, eight clients that write without a pause: `/health`'s p50 and p99 | 21.4 and 40.0 ms | 1.3 and 16.2 ms | 0.9 and 12.0 ms |
+
+**`turn` was taken.**
+
+- **It costs a short query nothing**, where a thread costs it four to five times the processor time and seven to nine times the wait, in each of three runs: the statement and its values are copied to the thread, and two switches follow.
+- **It frees the workers as well as threads do while a lock is waited for**, which is what a `Database` can't: with every worker behind one writer, a server answers nobody, and `/health` least of all.
+- **What it doesn't free them from** is SQLite's own work: a long query, a page that comes from the disk, and the sync of a commit.
+  Threads do, and it shows in the last row, where a commit's sync holds one of only two workers: their p99 was a quarter to a third shorter there in each of the three runs.
+  But one connection commits at a time, so that is one worker, and a long query keeps a processor busy on any thread; an application that has many of those sets `ServerConfig::workers` higher, or runs them on a thread of its own.
+- The figures come from a machine that others used, at a load average of 11 to 65 on 8 processors, with quartiles often twice apart.
+  The choice hangs on none of the small differences: a read's cost by threads and `/health`'s wait behind a writer differ by several times what the runs differ by.
+
+### How it is built
+
+`AsyncSqliteConnection` is a `SqliteConnection` that has no patience: its busy timeout is zero, and so is its wait for the turn to write (#72).
+Each call of the plain half is tried as it is, and one that was refused for a lock is tried again, so the statements, the cache, `insert`'s key and the errors are the plain half's own code, and the async half is about 180 lines and the turn's queue of wakers about 100.
+
+- **The turn has wakers beside its condition variable.**
+  A future waits for it in a queue, as for a connection of the pool ("The pool" above): it keeps its number until it has the turn or gives up, and one that was woken and is dropped wakes the next.
+  Giving the turn back wakes one thread and one future, since neither queue knows of the other, and the one that comes second waits on.
+- **So a `Database` and an `AsyncDatabase` made from clones of one `SqliteOptions` share the turn.**
+  Two that were opened by a URL each don't, and meet at SQLite's lock.
+- **For SQLite's own lock, which another process may hold, nothing wakes anyone**, so it tries again on the reactor's timer, after the same 1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50 and then 100 ms as SQLite's busy handler.
+  It holds no turn meanwhile, so each waiting writer tries for itself, and at most as many do as the pool has connections.
+- **The limits are the plain half's**: `busy_timeout` for the turn, and as long again for the lock.
+  `SQLITE_BUSY_SNAPSHOT` is given at once, since no waiting cures it.
+- **What is run again has done nothing.**
+  The driver finalizes a statement that SQLite refused with `SQLITE_BUSY`, which undoes it, and a COMMIT refused so leaves its transaction open.
+  A script goes on at the statement that was refused, by the bytes that it has run, and `query_each` doesn't run a statement again that has handed over a row, which a rollback journal's commit can refuse after the last one.
+- **A transaction of statements alone runs on one worker from its BEGIN to its end**, since a statement that holds the write lock waits for nothing, so only its BEGIN gives the worker back.
+- **A future is never dropped inside SQLite**, only while it waits for a lock, when nothing of it has run.
+  The pool closes its connection all the same, since it can't tell; opening one again took no login.
+
+**What to know of it**, and `database.md` says:
+
+- A transaction that waits for something else, such as another service, holds the turn meanwhile, and every other writer waits.
+  With plain writers beside it that hold every worker, it isn't polled again until one of them gives up at `busy_timeout`; a transaction in a `Database` can't do that, since its closure can't wait.
+- `sqlite::memory:` lives in its one connection, so a transaction that is dropped at such a wait takes the database with it.
+
+**What was rejected.**
+
+- *No async half*, with the plain API called from an async handler: it was the way until the figures above, and it still is what a `Database` does there.
+  An application whose URL picks the database also had no `AsyncDatabase` for SQLite, as in its tests.
+- *Threads of the driver's own*: the figures above.
+  `keratine-sqlite/bench/threaded.rs` keeps the prototype, over any `Connect`, for the measurement alone.
+- *Threads for what may write, and the polling thread for reads*: the lock is what a write waits for longest, and that needs no thread.
+- *A waker in SQLite's busy handler*, a callback in C: SQLite calls it inside a step that has to return first, so it could only say no, which a timeout of zero does.
+- *`sqlite3_unlock_notify`*, which calls back once a lock is let go: it is for connections that share one cache in one process, which these don't.
+
+### What the proof says, and what the tests have to
+
+The crate and its tests are proved memory safe, with no contract, no answer by hand and no `unproved`, assuming the C functions as before; no function was added to those.
+`tests.rs` runs twice, over a `SqliteConnection` and, included again by `async_tests.rs`, over an async connection whose calls are waited for, and 16 tests are the async half's own.
+Most have a busy timeout of an hour, so a poll that waited for a lock on its thread would never come back.
+Each of the 16 ran 30 times in a row without a failure.
+Bugs were planted, one at a time with the crate unproved, and a test failed for each:
+
+| Bug | Refused by |
+|---|---|
+| Giving the turn back wakes no future | `a_write_waits_for_the_turn_and_is_woken_when_it_comes` and five more |
+| It wakes no thread | `threads_and_futures_take_turns_and_lose_no_write`, `many_writers_take_turns_and_every_write_succeeds` |
+| It wakes the one that came last, one that was woken too late goes to the back, or one that is dropped when woken wakes nobody (three bugs) | `the_turn_wakes_the_one_that_has_waited_longest` |
+| One that is dropped stays in the queue, or one that was served (two bugs) | the same, `what_is_dropped_while_it_waits_for_a_lock_has_done_nothing` and two more |
+| A later poll keeps the first one's waker | `a_later_poll_changes_whom_the_turn_wakes` |
+| The time is looked at before the turn | `a_turn_that_comes_as_the_time_runs_out_is_taken` |
+| The wait for the turn has no end, or that for SQLite's lock (two bugs) | `the_busy_timeout_ends_either_wait` |
+| A turn that came isn't noted on the connection | `a_write_waits_for_the_turn_and_is_woken_when_it_comes` and four more |
+| SQLite's lock isn't waited for | `a_script_goes_on_where_a_lock_stopped_it` and six more |
+| A snapshot that is too old is waited out | `a_snapshot_that_is_too_old_is_not_waited_out` |
+| A script starts over | `a_script_goes_on_where_a_lock_stopped_it` |
+| A statement runs again after it handed over a row | `no_row_is_handed_over_twice` |
+| The thread waits in SQLite's busy handler | `what_is_dropped_while_it_waits_for_a_lock_has_done_nothing`, which waits for ever |
+| It waits for the turn on the condition variable | `a_write_waits_for_the_turn_and_is_woken_when_it_comes`, which waits for ever |
+| `lock` waits on the thread | `a_lock_is_the_write_transaction_and_holds_no_thread_while_it_is_waited_for`, which waits for ever, and one more |
+
+One more change made no bug: without the line of `patiently` that gives the turn back after each try, `run_statement` has done so already.
+The line is for a try that ends before that, as when SQLite has no memory left to prepare the statement, which no test brings about.
+
+**Not measured:** a long query beside short ones, and what an application gains by an `AsyncDatabase` over SQLite in all, which is for #213.

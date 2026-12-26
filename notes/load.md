@@ -1652,3 +1652,50 @@ None of the 33.8 million requests failed.
 - **No cost was seen**, and one over about 3% of the processor time is ruled out, where #193 couldn't rule out a tenth.
 - **The rates say less.**
   A browser of another session's took one to five processors meanwhile, and in the last ten rounds over both protocols all rates fell to about a third, before and after alike, which the processor time a request hardly shows.
+
+## SQLite in an async handler (#212)
+
+Measured on 26 December 2026 on the 8-core laptop of #193, on mains power with its `low-power` profile, from 08:42 to 09:04, while other sessions built and ran browsers.
+`bazel run --config=release //keratine-sqlite/bench:ways -- DIR 15 200` measures three ways for an async handler to run a statement: `plain`, a `Database` called on the worker; `turn`, the driver's async half, which runs SQLite on the worker and awaits its locks; and `thread`, an `AsyncDatabase` each of whose connections is a thread that runs the plain driver.
+The program is server, clients and database in one process, so its processor time a request has the clients' in it.
+The file was in WAL mode with SQLite's default sync, on an ext4 file system on an NVMe disk, and all three shared it and the turn to write.
+Each part took 15 rounds of 200 ms for each way, the order moved by one each round, about ten seconds a part.
+It ran three times; the table has the medians of the second, the quietest, with the quartiles in brackets, and the load average of each part as it began and ended.
+
+| Part, load average | | `plain` | `turn` | `thread` |
+|---|---|---|---|---|
+| A read by key, `block_on` in a loop, 11 to 17 | µs a read | 5.9 (4.3 to 10.9) | 5.6 (4.4 to 8.2) | 50.9 (22.7 to 68.1) |
+| | processor time | 3.5 µs (3.2 to 3.6) | 3.2 µs (3.1 to 3.5) | 15.5 µs (13.6 to 19.7) |
+| The same over HTTP/1.1, 32 connections, 32 workers, 17 to 25 | requests a second | 26,085 (16,879 to 32,270) | 21,113 (18,849 to 33,667) | 11,213 (8,612 to 14,244) |
+| | processor time | 49.8 µs (46.4 to 56.1) | 49.8 µs (43.6 to 54.9) | 101.9 µs (92.3 to 106.0) |
+| | p50 | 210 µs (125 to 318) | 230 µs (105 to 344) | 1,134 µs (992 to 1,722) |
+| Four writes behind a transaction of 200 ms that shares the turn, 2 workers, 25 to 28 | `/health` answered meanwhile | 0 (0 to 0) | 42 (25 to 61) | 37 (24 to 49) |
+| | the slowest `/health` | 202 ms (199 to 212) | 13.5 ms (8.6 to 22.3) | 8.2 ms (6.0 to 16.7) |
+| | the last write, after the lock's end | 18.1 ms (10.2 to 30.8) | 19.3 ms (15.1 to 23.1) | 24.2 ms (14.3 to 42.1) |
+| The same behind one that doesn't, as another process, 28 to 32 | `/health` answered meanwhile | 0 (0 to 0) | 37 (30 to 51) | 34 (20 to 52) |
+| | the slowest `/health` | 234 ms (228 to 253) | 10.5 ms (7.1 to 14.9) | 15.8 ms (9.2 to 22.1) |
+| | the last write, after the lock's end | 45.7 ms (40.1 to 67.5) | 50.2 ms (41.5 to 63.1) | 52.2 ms (35.3 to 62.5) |
+| 8 clients write row after row, 2 workers, 32 to 35 | writes a second | 226 (177 to 289) | 223 (164 to 298) | 294 (218 to 330) |
+| | `/health` p50 | 21.4 ms (18.8 to 30.2) | 1.3 ms (0.9 to 2.6) | 0.9 ms (0.4 to 1.5) |
+| | `/health` p99 | 40.0 ms (33.7 to 70.4) | 16.2 ms (14.8 to 18.5) | 12.0 ms (7.1 to 20.5) |
+| 64 clients, 32 workers, 35 to 42 | writes a second | 219 (173 to 250) | 235 (200 to 262) | 225 (167 to 294) |
+| | `/health` p50 | 18.5 ms (11.1 to 89.3) | 0.2 ms (0.2 to 0.3) | 0.2 ms (0.1 to 0.3) |
+| | `/health` p99 | 69.5 ms (55.1 to 101.9) | 11.4 ms (7.1 to 16.7) | 9.2 ms (5.2 to 13.8) |
+
+The other two runs, at a load average of 49 to 62 and of 42 to 65, had the same order wherever the ways are several times apart:
+
+| | `plain` | `turn` | `thread` |
+|---|---|---|---|
+| A read by key: processor time | 4.8 and 4.2 µs | 4.7 and 4.0 µs | 22.0 and 20.7 µs |
+| Over HTTP/1.1: processor time | 61.4 and 72.2 µs | 69.7 and 68.2 µs | 132.5 and 141.4 µs |
+| Behind a transaction that shares the turn: the slowest `/health` | 208 and 224 ms | 10.0 and 19.9 ms | 14.5 and 22.1 ms |
+| Behind another process's: the slowest `/health` | 233 and 259 ms | 13.9 and 19.2 ms | 10.1 and 24.9 ms |
+| 8 writers, 2 workers: writes a second | 287 and 163 | 302 and 95 | 299 and 189 |
+| 8 writers, 2 workers: `/health` p99 | 54.5 and 63.6 ms | 16.0 and 24.1 ms | 10.1 and 16.1 ms |
+| 64 writers, 32 workers: `/health` p99 | 66.6 and 161.0 ms | 10.9 and 10.9 ms | 9.0 and 14.1 ms |
+
+- **`turn` costs a read what `plain` does**, and `thread` four to five times as much processor time by itself and twice as much over HTTP, in each run.
+- **`plain` answered nothing while its workers waited for a lock**, in every round of every run, and the other two went on.
+- **Whether `turn` writes as many rows as the others isn't settled.**
+  With 8 writers on 2 workers it was level twice and wrote 95 a second against 163 and 189 in the third run, whose quartiles (66 to 119 against 107 to 315 and 127 to 251) hardly overlap `plain`'s; the disk's sync, which other builds shared, sets that rate.
+- `/health`'s p99 beside writers was a little shorter with `thread` in five of the six pairs with `turn`, since a commit's sync holds a worker there.

@@ -1,0 +1,27 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# What an async handler does with SQLite, measured three ways (#212): `bazel run --config=release //keratine-sqlite/bench:ways`.
+# `notes/load.md` ("SQLite in an async handler (#212)") has the numbers and says what each part is.
+rattle_binary(
+    name = "ways",
+    o3 = select({
+        "//:release_build": True,
+        "//conditions:default": False,
+    }),
+    root = "main.rs",
+    srcs = [
+        "main.rs",
+        "threaded.rs",
+    ],
+    cc_deps = ["//keratine-sqlite:sqlite_shim"],
+    axioms = ["keratine_sqlite"],
+    foreign_stack = 1048576,
+    deps = [
+        "//kera-async:kera_async",
+        "//kera-log:kera_log",
+        "//keratine-core:keratine",
+        "//keratine-db:keratine_db",
+        "//keratine-sqlite:keratine_sqlite",
+        "@rattle//library/std",
+    ],
+)

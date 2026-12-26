@@ -31,7 +31,7 @@ How far a proof reaches depends on whether the program links C, as Rattle's `doc
   - `ffi` is private to `keratine-sqlite`.
   - Each handle is owned by one `SqliteConnection` or `Statement` that closes it in `Drop`.
   - A `Statement` is owned by the connection that prepared it, in the statements it keeps or in the method that runs it, and the connection finalizes the ones it keeps before it closes its own handle.
-  - Every method that uses one takes `&mut self`.
+  - Every method that uses one takes `&mut self`, but for `in_transaction` of the async half, which reads one flag of the connection by `&self` and so can't run beside a method that changes it.
 - The verdict also trusts SQLite and the shim in `keratine-sqlite/c/`, the backend, the link and libc, and `bazel build //example-todo:todo` writes the full list to `bazel-bin/example-todo/todo.verdict.axioms`.
 
 ## Functional contracts

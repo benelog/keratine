@@ -440,6 +440,11 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   Its constructor carries the bound `H: for<'a> Fn(&'a S, &'a Request) -> Answering<'a>`, without which a closure's parameters get no types.
 - **A blanket impl of a crate's own trait over a public one proved with no answer, beside impls for structs with closures.**
   `impl<S: BodySink> Takes for S` stands beside `impl<S, P, E, O> Takes for Folded<S, P, E> where E: FnOnce(S) -> O, O: Into<End>` (#205), whose `O` only the closure's bound names, and both went into a `Box<dyn Takes>`.
+- **A type parameter can't be a `dyn`, even with `?Sized`.**
+  `async fn each_row<F: FnMut(&Row) -> … + ?Sized>(…, each: &mut F)`, called with a `&mut dyn FnMut`, was refused with ``a type parameter can't be `str`, a slice or a `dyn`, even with `?Sized`, so write that type in its place, or make the pointer the parameter`` (#212).
+  `F: FnMut(&Row) -> …` by value, called with `|row: &Row| each(row)`, took both a `dyn FnMut + Send`, whose future is then `Send`, and a plain one.
+- **One file of tests can run over two halves of a crate.**
+  `mod tests;` in `lib.rs` and `#[path = "tests.rs"] mod both;` in another test module compile it twice, and its `use super::{SqliteConnection, SqliteOptions};` finds other types each time (#212).
 - **A lost wake is not a proof's concern.**
   A `Waker`'s methods promise nothing, so a program that never polls a future again is proved all the same; test a future that wakes its waker before it returns `Pending`, which is the wake that a server loses first.
 - **A whole reactor proved with no answer but the default tactic's.**

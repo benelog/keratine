@@ -1,8 +1,10 @@
 use keratine_db::{params, Connection, DbError, ErrorKind, Value};
 
-use crate::SqliteOptions;
+// The options and the connection of the half that these tests run over: the plain one's, or those that `async_tests` makes of
+// the async one's.
+use super::{SqliteConnection, SqliteOptions};
 
-fn schema() -> &'static str {
+pub(crate) fn schema() -> &'static str {
     "CREATE TABLE deck (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
      CREATE TABLE card (id INTEGER PRIMARY KEY, deck_id INTEGER NOT NULL REFERENCES deck(id),
                         front TEXT NOT NULL, weight REAL, picture BLOB);"
@@ -405,7 +407,7 @@ fn a_kept_statement_keeps_its_column_names() {
 fn savepoints_are_kept_as_statements() {
     use keratine_db::TransactionOptions;
 
-    fn round(db: &mut crate::SqliteConnection, name: &str) -> Result<(), DbError> {
+    fn round(db: &mut SqliteConnection, name: &str) -> Result<(), DbError> {
         db.begin(&TransactionOptions::new())?;
         db.savepoint("keratine_1")?;
         db.execute("INSERT INTO deck (name) VALUES (?)", params![format!("{} undone", name)])?;
@@ -486,12 +488,12 @@ fn a_kept_statement_holds_no_lock() {
 }
 
 /// A file in the temporary directory, removed with its WAL files when dropped.
-struct TempDb {
-    path: String,
+pub(crate) struct TempDb {
+    pub(crate) path: String,
 }
 
 impl TempDb {
-    fn new(name: &str) -> TempDb {
+    pub(crate) fn new(name: &str) -> TempDb {
         let path = std::env::temp_dir().join(format!("keratine-sqlite-{}-{}.db", name, std::process::id())).to_string_lossy().to_string();
         let db = TempDb { path };
         db.remove();
@@ -829,7 +831,7 @@ fn an_upsert_that_updates_gives_the_updated_rows_id() {
         assert_eq!(db.insert(sql, params!["하나"], "id").unwrap_err().message(), "the INSERT added no row", "{}", sql);
     }
     // A key that is no integer, or no column, is an error before a row is kept, one added or one updated (#128).
-    let rows = |db: &mut crate::SqliteConnection| {
+    let rows = |db: &mut SqliteConnection| {
         db.query("SELECT name, seen FROM word ORDER BY id", params![]).unwrap().iter().map(|row| (row.get::<String>("name").unwrap(), row.get::<i64>("seen").unwrap())).collect::<Vec<_>>()
     };
     let before = rows(&mut db);
@@ -890,7 +892,7 @@ fn an_insert_without_a_rowid_gives_its_key_or_writes_nothing() {
             assert_eq!(db.insert(&sql, params![id + 1, "b"], "ID").unwrap(), id + 1, "{}", sql);
         }
         // A key that is no integer, or no column, is an error with no row written, and the transaction goes on.
-        let count = |db: &mut crate::SqliteConnection, table: &str| {
+        let count = |db: &mut SqliteConnection, table: &str| {
             db.query(&format!("SELECT count(*) AS n FROM {}", table), params![]).unwrap()[0].get::<i64>("n").unwrap()
         };
         let before = (count(&mut db, "code"), count(&mut db, "word"));

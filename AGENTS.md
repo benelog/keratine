@@ -64,6 +64,7 @@ Rattle is a Rust-like language whose compiler proves memory safety, and function
 - `tools/far/run.sh STREAM_BINARY 100 32 3` measures an upload of 32 MiB to `example-stream` over HTTP/1.1 and HTTP/2 at a round trip of 100 ms, between two containers that it starts and removes; `tools/README.md` says what it needs, and `notes/load.md` has the numbers.
   `tools/far/memory.sh STREAM_BINARY default 100 64 100` prints the server's resident memory over a hundred uploads of 64 MiB, one after the other, on the default workers or as many as are given in place of `default`.
 - `bazel run //kera-aead/bench:bench -- 5` measures how fast each AEAD seals, in turn; `notes/load.md` has the numbers.
+- `bazel run --config=release //keratine-sqlite/bench:ways -- [DIR] [ROUNDS] [MILLIS]` measures three ways to run SQLite in an async handler, which take turns, with the file in DIR; `notes/load.md` ("SQLite in an async handler (#212)") has the numbers.
 - `bazel run //kera-webpki-algs:bench -- CHAIN_PEM HOST` times rustls-webpki checking a chain with Keratine's signature algorithms; `notes/load.md` has the numbers.
 - `bazel run //kera-gzip/check -- OUT_DIR FILE...` compresses files with `kera-gzip` and times it, for `gunzip -c` to check; `notes/decisions/gzip.md` has the numbers.
 - `tools/constant-time.sh` lists the branches and indices in the machine code of every function that touches a secret; `tools/README.md` says how to compare it with the listing last read.

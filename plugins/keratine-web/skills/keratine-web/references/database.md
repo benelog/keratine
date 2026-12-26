@@ -402,8 +402,32 @@ let db = drivers.open(&url, config)?;
 
 ## In an async handler
 
-- **Every driver blocks, for now.** An async handler (`app.get_async`, [web.md](web.md)) that queries a `Database` holds its worker for the length of the query, as a plain one does, so a route whose waiting is its query is a plain handler.
-- `keratine_db` has `AsyncDatabase` beside `Database`, with the same methods as futures and a pool of its own, for a driver that implements `AsyncConnect` and `AsyncConnection`. None of the four does: `drivers.open_async(&url, &reactor, config)` is a `Usage` error with each.
+- **A `Database` blocks, whatever its driver.** An async handler (`app.get_async`, [web.md](web.md)) that queries a `Database` holds its worker for the length of the query, as a plain one does, so a route whose waiting is its query is a plain handler.
+- `keratine_db` has `AsyncDatabase` beside `Database`, with the same methods as futures and a pool of its own, for a driver that implements `AsyncConnect` and `AsyncConnection`. Of the four, SQLite's does; `drivers.open_async(&url, &reactor, config)` is a `Usage` error with the others.
+
+**Over SQLite**, a query is work on the thread that asks, in an `AsyncDatabase` too, and what the handler gives its worker back for is the wait for another writer, up to `busy_timeout`:
+
+```rust
+use kera_async::Reactor;
+use keratine_db::{params, AsyncDatabase, DbError, PoolConfig};
+use keratine_sqlite::SqliteOptions;
+
+let reactor = Reactor::start().expect("a thread");            // after Shutdown::subscribe
+let options = SqliteOptions::file("todo.db");
+let db = AsyncDatabase::new(options.clone(), &reactor, PoolConfig::default());
+
+let id = db.transaction(|tx| Box::pin(async move {            // waits for its turn to write, and holds no worker
+    let id = tx.insert("INSERT INTO todo (title) VALUES (?)", params!["milk"], "id").await?;
+    tx.execute("UPDATE list SET newest = ?", params![id]).await?;
+    Ok::<i64, DbError>(id)
+})).await?;
+```
+
+- **Use it where handlers write**: with a `Database`, as many handlers as there are workers behind one long transaction, or behind another process's, leave the server answering nobody until it ends.
+- A read costs what it does in a `Database`, and never waits for a lock, in WAL mode. A long query, a read from the disk and a commit's sync hold the worker for as long as they take, as in a plain handler.
+- **Keep a transaction to its statements.** One that awaits something else, such as another service, holds the turn to write meanwhile, and every other writer waits for it. Beside plain handlers that write, those can hold every worker until `busy_timeout`, so that it can't go on either.
+- A `Database` beside it, for plain handlers, is made from a clone of the same `SqliteOptions`, `Database::new(options, config)`, so that the two take turns to write; opened by a URL each, they wait for each other's lock by trying again every 1 to 100 ms.
+- **`sqlite::memory:`** is in its pool's one connection: a transaction that is dropped while it awaits something else closes it, and the database is gone.
 
 ## A lock by name
 

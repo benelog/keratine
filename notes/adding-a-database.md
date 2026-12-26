@@ -227,7 +227,8 @@ A length that the server sends is bounded before it sizes anything, and a count 
 
 A driver may have a second half for an `AsyncDatabase`, whose statements are futures that hold no thread while they wait ("`keratine-db`'s async half (#207)" in `notes/decisions/async.md`).
 It is optional: a driver without it is refused by `Drivers::open_async` with a `Usage` error, and works in a `Database` as before.
-A database that runs in the process, as SQLite, has no socket to wait for and gains nothing from it.
+A database that runs in the process, as SQLite, has no socket to wait for, and its statements run on the thread that polls; what its half waits for is another writer's lock, up to its busy timeout.
+`keratine-sqlite/src/async_connection.rs` does that by trying each call of the plain half with no patience, and again once the lock may be free ("SQLite's async half: only its locks are waited for (#212)" in the same file).
 
 | Trait | What implements it | What it does |
 |---|---|---|
