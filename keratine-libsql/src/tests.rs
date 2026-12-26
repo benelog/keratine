@@ -3,8 +3,9 @@ use std::net::{TcpListener, TcpStream};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use kera_async::{block_on, Reactor};
 use kera_json::Json;
-use keratine_db::{params, Connect, Connection, DbError, Drivers, ErrorKind, Lock, PoolConfig, TransactionOptions, Value};
+use keratine_db::{params, AsyncConnect, AsyncConnection, Connect, Connection, Database, DbError, Drivers, ErrorKind, Lock, PoolConfig, Row, TransactionOptions, Value};
 
 use crate::{wire, LibsqlConnection, LibsqlDriver, LibsqlOptions};
 
@@ -311,7 +312,7 @@ fn find(bytes: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// A request's body, as long as its `Content-Length` says.
-fn read_body(stream: &mut TcpStream) -> String {
+pub(crate) fn read_body(stream: &mut TcpStream) -> String {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut request = Vec::new();
     let mut buffer = [0u8; 4096];
@@ -334,8 +335,97 @@ fn read_body(stream: &mut TcpStream) -> String {
     }
 }
 
+pub(crate) fn options(port: u16) -> LibsqlOptions {
+    LibsqlOptions::from_url(&format!("http://127.0.0.1:{}", port)).unwrap()
+}
+
 fn connect(port: u16) -> LibsqlConnection {
-    LibsqlOptions::from_url(&format!("http://127.0.0.1:{}", port)).unwrap().auth_token("secret").unwrap().open()
+    options(port).auth_token("secret").unwrap().open()
+}
+
+// The tests that take one of these run twice, over the calls that block and over the futures, each awaited at once
+// (`in_both_halves!` at the end).
+type Connecting = fn(u16) -> Box<dyn Connection>;
+type Pooling = fn(u16) -> Database;
+
+fn blocking(port: u16) -> Box<dyn Connection> {
+    Box::new(connect(port))
+}
+
+fn awaited(port: u16) -> Box<dyn Connection> {
+    Awaiting::new(options(port).auth_token("secret").unwrap()).connect().unwrap()
+}
+
+fn blocking_pool(port: u16) -> Database {
+    options(port).pool(1)
+}
+
+fn awaited_pool(port: u16) -> Database {
+    Database::new(Awaiting::new(options(port)), PoolConfig { max_connections: 1, ..PoolConfig::default() })
+}
+
+/// The driver's futures behind the calls that block, each awaited where it is made.
+struct Awaiting {
+    options: LibsqlOptions,
+    reactor: Reactor,
+}
+
+impl Awaiting {
+    fn new(options: LibsqlOptions) -> Awaiting {
+        Awaiting { options, reactor: Reactor::start().unwrap() }
+    }
+}
+
+impl Connect for Awaiting {
+    fn connect(&self) -> Result<Box<dyn Connection>, DbError> {
+        Ok(Box::new(Awaited { inner: block_on(self.options.connect_async(&self.reactor))? }))
+    }
+}
+
+struct Awaited {
+    inner: Box<dyn AsyncConnection>,
+}
+
+impl Connection for Awaited {
+    fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64, DbError> {
+        block_on(self.inner.execute(sql, params))
+    }
+
+    fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, DbError> {
+        block_on(self.inner.query(sql, params))
+    }
+
+    fn execute_batch(&mut self, sql: &str) -> Result<(), DbError> {
+        block_on(self.inner.execute_batch(sql))
+    }
+
+    fn insert(&mut self, sql: &str, params: &[Value], key: &str) -> Result<i64, DbError> {
+        block_on(self.inner.insert(sql, params, key))
+    }
+
+    fn execute_many(&mut self, sql: &str, batch: &[Vec<Value>]) -> Result<u64, DbError> {
+        block_on(self.inner.execute_many(sql, batch))
+    }
+
+    fn begin(&mut self, options: &TransactionOptions) -> Result<(), DbError> {
+        block_on(self.inner.begin(options))
+    }
+
+    fn commit(&mut self) -> Result<(), DbError> {
+        block_on(self.inner.commit())
+    }
+
+    fn rollback(&mut self) -> Result<(), DbError> {
+        block_on(self.inner.rollback())
+    }
+
+    fn in_transaction(&mut self) -> Result<Option<bool>, DbError> {
+        Ok(self.inner.in_transaction())
+    }
+
+    fn lock(&mut self, name: &str, _limit: Duration) -> Result<Lock, DbError> {
+        block_on(self.inner.lock(name))
+    }
 }
 
 const BEGUN: &str = "{\"baton\":\"b1\",\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":\
@@ -363,8 +453,7 @@ const BATCH_ROLLED_BACK: &str = "{\"baton\":\"b3\",\"base_url\":null,\"results\"
     {\"type\":\"ok\",\"response\":{\"type\":\"get_autocommit\",\"is_autocommit\":true}}]}";
 const CLOSED: &str = "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"close\"}}]}";
 
-#[test]
-fn a_transaction_keeps_its_stream_by_the_baton() {
+fn a_transaction_keeps_its_stream_by_the_baton(connect: Connecting) {
     let (port, server) = serve(vec![BEGUN, INSERTED_IN_IT, COMMITTED, INSERTED]);
     let mut connection = connect(port);
     connection.begin(&TransactionOptions::new()).unwrap();
@@ -381,8 +470,7 @@ fn a_transaction_keeps_its_stream_by_the_baton() {
     assert!(bodies[3].starts_with("{\"baton\":null,") && bodies[3].ends_with("{\"type\":\"close\"}]}"), "{}", bodies[3]);
 }
 
-#[test]
-fn a_transaction_that_the_server_ended_refuses_what_follows() {
+fn a_transaction_that_the_server_ended_refuses_what_follows(connect: Connecting) {
     let (port, server) = serve(vec![BEGUN, TIMED_OUT, CLOSED, INSERTED]);
     let mut connection = connect(port);
     connection.begin(&TransactionOptions::new()).unwrap();
@@ -398,8 +486,7 @@ fn a_transaction_that_the_server_ended_refuses_what_follows() {
     assert!(bodies[3].contains("VALUES (3)"), "{}", bodies[3]);
 }
 
-#[test]
-fn a_transaction_that_or_rollback_ended_refuses_what_follows() {
+fn a_transaction_that_or_rollback_ended_refuses_what_follows(connect: Connecting) {
     let or_rollback = "INSERT OR ROLLBACK INTO t (a) VALUES (?)";
     for in_a_batch in [false, true] {
         let failed = if in_a_batch { BATCH_ROLLED_BACK } else { ROLLED_BACK };
@@ -426,8 +513,7 @@ fn a_transaction_that_or_rollback_ended_refuses_what_follows() {
     }
 }
 
-#[test]
-fn a_reply_in_a_transaction_that_says_nothing_of_it_loses_the_transaction() {
+fn a_reply_in_a_transaction_that_says_nothing_of_it_loses_the_transaction(connect: Connecting) {
     let (port, server) = serve(vec![BEGUN, INSERTED]);
     let mut connection = connect(port);
     connection.begin(&TransactionOptions::new()).unwrap();
@@ -436,8 +522,7 @@ fn a_reply_in_a_transaction_that_says_nothing_of_it_loses_the_transaction() {
     assert_eq!(server.join().unwrap().len(), 2);
 }
 
-#[test]
-fn a_server_without_hrana_3_is_told_apart() {
+fn a_server_without_hrana_3_is_told_apart(connect: Connecting) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = thread::spawn(move || {
@@ -456,10 +541,9 @@ fn a_server_without_hrana_3_is_told_apart() {
 const FORBIDDEN: &str = "{\"error\":\"Authorization forbidden: Current session doesn't not have Write permission to namespace default\"}";
 const EXPIRED: &str = "{\"error\":\"Unauthorized: `The JWT has expired`\"}";
 
-#[test]
-fn a_right_that_the_token_lacks_is_a_statement_error() {
+fn a_right_that_the_token_lacks_is_a_statement_error(pool: Pooling) {
     let (port, server) = serve_http(vec![("403 Forbidden", FORBIDDEN), ("200 OK", INSERTED)]);
-    let db = LibsqlOptions::from_url(&format!("http://127.0.0.1:{}", port)).unwrap().pool(1);
+    let db = pool(port);
     let mut connection = db.connection().unwrap();
     let refused = connection.execute("INSERT INTO t (a) VALUES (1)", params![]).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::Statement);
@@ -469,8 +553,7 @@ fn a_right_that_the_token_lacks_is_a_statement_error() {
     assert_eq!(server.join().unwrap().len(), 2);
 }
 
-#[test]
-fn a_refused_right_ends_the_transaction_and_its_stream() {
+fn a_refused_right_ends_the_transaction_and_its_stream(connect: Connecting) {
     let (port, server) = serve_http(vec![("200 OK", BEGUN), ("403 Forbidden", FORBIDDEN), ("200 OK", INSERTED)]);
     let mut connection = connect(port);
     connection.begin(&TransactionOptions::new()).unwrap();
@@ -487,10 +570,9 @@ fn a_refused_right_ends_the_transaction_and_its_stream() {
     assert!(bodies[1].starts_with("{\"baton\":\"b1\",") && bodies[2].starts_with("{\"baton\":null,") && bodies[2].contains("VALUES (2)"), "{:?}", bodies);
 }
 
-#[test]
-fn a_pooled_transaction_whose_statement_was_refused_does_not_commit() {
+fn a_pooled_transaction_whose_statement_was_refused_does_not_commit(pool: Pooling) {
     let (port, server) = serve_http(vec![("200 OK", BEGUN), ("403 Forbidden", FORBIDDEN), ("200 OK", INSERTED)]);
-    let db = LibsqlOptions::from_url(&format!("http://127.0.0.1:{}", port)).unwrap().pool(1);
+    let db = pool(port);
     let mut connection = db.connection().unwrap();
     // The closure swallows the refusal.
     let lost = connection.transaction(|tx| {
@@ -502,8 +584,7 @@ fn a_pooled_transaction_whose_statement_was_refused_does_not_commit() {
     assert_eq!(server.join().unwrap().len(), 3);
 }
 
-#[test]
-fn any_other_status_is_a_connection_error() {
+fn any_other_status_is_a_connection_error(pool: Pooling) {
     for (status, body) in [
         ("401 Unauthorized", EXPIRED),
         ("400 Bad Request", "Received an invalid baton"),
@@ -516,7 +597,7 @@ fn any_other_status_is_a_connection_error() {
         ("403 Forbidden", "[]"),
     ] {
         let (port, server) = serve_http(vec![("200 OK", BEGUN), (status, body)]);
-        let db = LibsqlOptions::from_url(&format!("http://127.0.0.1:{}", port)).unwrap().pool(1);
+        let db = pool(port);
         let mut connection = db.connection().unwrap();
         let failed = connection.transaction(|tx| tx.execute("INSERT INTO t (a) VALUES (1)", params![])).unwrap_err();
         assert_eq!(failed.kind(), ErrorKind::Connection, "{} {}", status, body);
@@ -527,8 +608,7 @@ fn any_other_status_is_a_connection_error() {
     }
 }
 
-#[test]
-fn a_rollback_after_the_server_ended_the_transaction_passes() {
+fn a_rollback_after_the_server_ended_the_transaction_passes(connect: Connecting) {
     let (port, server) = serve(vec![BEGUN, TIMED_OUT, CLOSED]);
     let mut connection = connect(port);
     connection.begin(&TransactionOptions::new()).unwrap();
@@ -541,8 +621,7 @@ fn a_rollback_after_the_server_ended_the_transaction_passes() {
 const UNBATONED: &str = "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":\
     {\"cols\":[],\"rows\":[],\"affected_row_count\":1,\"last_insert_rowid\":\"7\"}}}]}";
 
-#[test]
-fn a_transaction_whose_stream_closed_runs_nothing_more_and_cannot_commit() {
+fn a_transaction_whose_stream_closed_runs_nothing_more_and_cannot_commit(connect: Connecting) {
     let (port, server) = serve(vec![BEGUN, UNBATONED, INSERTED]);
     let mut connection = connect(port);
     connection.begin(&TransactionOptions::new()).unwrap();
@@ -560,8 +639,7 @@ fn a_transaction_whose_stream_closed_runs_nothing_more_and_cannot_commit() {
 const SCRIPT_FAILED: &str = "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\":\"error\",\"error\":\
     {\"message\":\"UNIQUE constraint failed: t.a\",\"code\":\"SQLITE_CONSTRAINT\"}},{\"type\":\"ok\",\"response\":{\"type\":\"close\"}}]}";
 
-#[test]
-fn a_script_takes_what_it_left_open_with_its_stream() {
+fn a_script_takes_what_it_left_open_with_its_stream(connect: Connecting) {
     let (port, server) = serve(vec![SCRIPT_FAILED, INSERTED]);
     let mut connection = connect(port);
     let script = "BEGIN; INSERT INTO t VALUES (1); INSERT INTO t VALUES (1); COMMIT";
@@ -573,8 +651,7 @@ fn a_script_takes_what_it_left_open_with_its_stream() {
     assert!(bodies[1].starts_with("{\"baton\":null,"), "{}", bodies[1]);
 }
 
-#[test]
-fn a_transaction_whose_server_went_away_cannot_commit() {
+fn a_transaction_whose_server_went_away_cannot_commit(connect: Connecting) {
     let (port, server) = serve(vec![BEGUN]);
     let mut connection = connect(port);
     connection.begin(&TransactionOptions::new()).unwrap();
@@ -592,7 +669,7 @@ fn a_request_carries_the_token_and_a_read_only_transaction_is_refused() {
     let mut connection = connect(1);
     let refused = connection.begin(&TransactionOptions::new().read_only()).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::Usage);
-    let request = connection.request("{}").unwrap();
+    let request = connection.session.request("{}").unwrap();
     assert!(request.headers().iter().any(|(name, value)| name == "Authorization" && value == "Bearer secret"));
     assert_eq!(request.url().target, "/v3/pipeline");
 }
@@ -602,15 +679,14 @@ fn a_base_url_that_leaves_tls_is_refused() {
     let mut options = LibsqlOptions::from_url("http://db.local").unwrap();
     options.base = "https://db.local".to_string();
     let connection = options.open();
-    assert_eq!(connection.checked_base("https://other.local/").unwrap(), "https://other.local");
-    assert!(connection.checked_base("http://other.local").is_err());
-    assert!(connection.checked_base("ftp://other.local").is_err());
+    assert_eq!(connection.session.checked_base("https://other.local/").unwrap(), "https://other.local");
+    assert!(connection.session.checked_base("http://other.local").is_err());
+    assert!(connection.session.checked_base("ftp://other.local").is_err());
     let plain = connect(1);
-    assert_eq!(plain.checked_base("http://other.local:8080").unwrap(), "http://other.local:8080");
+    assert_eq!(plain.session.checked_base("http://other.local:8080").unwrap(), "http://other.local:8080");
 }
 
-#[test]
-fn insert_takes_comments_before_its_keyword() {
+fn insert_takes_comments_before_its_keyword(connect: Connecting) {
     let (port, server) = serve(vec![INSERTED, INSERTED]);
     let mut connection = connect(port);
     let commented = ["-- 사용자 추가\nINSERT INTO t (a) VALUES (1)", "/* 사용자 추가 */ replace INTO t (a) VALUES (1)"];
@@ -629,8 +705,7 @@ const UPDATED: &str = "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\":
 const NO_ROWS: &str = "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":\
     {\"cols\":[{\"name\":\"id\"}],\"rows\":[],\"affected_row_count\":0,\"last_insert_rowid\":\"7\"}}}]}";
 
-#[test]
-fn an_upsert_asks_for_the_key_of_its_row() {
+fn an_upsert_asks_for_the_key_of_its_row(connect: Connecting) {
     let (port, server) = serve(vec![UPDATED, NO_ROWS]);
     let mut connection = connect(port);
     let upsert = "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET b = 1 -- 끝";
@@ -645,8 +720,7 @@ const NO_ROWID: &str = "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\"
 const OVERFLOW: &str = "{\"baton\":null,\"base_url\":null,\"results\":[{\"type\":\"error\",\"error\":\
     {\"message\":\"SQLite error: integer overflow\",\"code\":\"SQLITE_UNKNOWN\"}}]}";
 
-#[test]
-fn an_insert_into_a_table_without_a_rowid_asks_for_the_key() {
+fn an_insert_into_a_table_without_a_rowid_asks_for_the_key(connect: Connecting) {
     let (port, server) = serve(vec![INSERTED, NO_ROWID, UPDATED, NO_ROWID, OVERFLOW]);
     let mut connection = connect(port);
     let insert = "INSERT INTO t (id) VALUES (3); -- 끝";
@@ -668,8 +742,7 @@ const BUSY: &str = "{\"baton\":\"b1\",\"base_url\":null,\"results\":[{\"type\":\
     {\"message\":\"SQLite error: database is locked\",\"code\":\"SQLITE_BUSY\"}},\
     {\"type\":\"ok\",\"response\":{\"type\":\"get_autocommit\",\"is_autocommit\":true}}]}";
 
-#[test]
-fn a_lock_is_the_servers_write_transaction() {
+fn a_lock_is_the_servers_write_transaction(connect: Connecting) {
     let (port, server) = serve(vec![BUSY, BEGUN, INSERTED_IN_IT, COMMITTED, BEGUN, TIMED_OUT, CLOSED]);
     let mut connection = connect(port);
     let limit = Duration::from_secs(60);
@@ -685,3 +758,84 @@ fn a_lock_is_the_servers_write_transaction() {
     let bodies = server.join().unwrap();
     assert!(bodies[0].contains("\"BEGIN IMMEDIATE\"") && bodies[1].starts_with("{\"baton\":null,"), "{} {}", bodies[0], bodies[1]);
 }
+
+/// The kept HTTP connection ends as the second request arrives on it, before anything of an answer.
+fn only_a_select_goes_again_over_a_new_connection(connect: Connecting) {
+    for (sql, goes_again) in [("SELECT id FROM t", true), ("DELETE FROM t", false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let mut bodies = Vec::new();
+            let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", UPDATED.len(), UPDATED);
+            let (mut kept, _) = listener.accept().unwrap();
+            bodies.push(read_body(&mut kept));
+            kept.write_all(answer.as_bytes()).unwrap();
+            bodies.push(read_body(&mut kept));
+            drop(kept);
+            if goes_again {
+                let (mut second, _) = listener.accept().unwrap();
+                bodies.push(read_body(&mut second));
+                second.write_all(answer.as_bytes()).unwrap();
+            }
+            (listener, bodies)
+        });
+        let mut connection = connect(port);
+        connection.query("SELECT 1", &[]).unwrap();
+        let answered = connection.query(sql, &[]);
+        // Before the server is waited for, which waits for a second connection if there is to be one.
+        assert_eq!(answered.map(|rows| rows.len()).map_err(|error| error.kind()), if goes_again { Ok(1) } else { Err(ErrorKind::Connection) });
+        let (listener, bodies) = server.join().unwrap();
+        assert!(bodies[1..].iter().all(|body| body.contains(sql)), "{:?}", bodies);
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err(), "{} was sent over one connection more", sql);
+    }
+}
+
+macro_rules! in_both_halves {
+    ($module:ident, $blocking:ident, $awaited:ident, $($name:ident),+ $(,)?) => {
+        mod $module {
+            mod blocking {
+                $(#[test]
+                fn $name() {
+                    super::super::$name(super::super::$blocking)
+                })+
+            }
+            mod awaited {
+                $(#[test]
+                fn $name() {
+                    super::super::$name(super::super::$awaited)
+                })+
+            }
+        }
+    };
+}
+
+in_both_halves!(
+    connections,
+    blocking,
+    awaited,
+    a_transaction_keeps_its_stream_by_the_baton,
+    a_transaction_that_the_server_ended_refuses_what_follows,
+    a_transaction_that_or_rollback_ended_refuses_what_follows,
+    a_reply_in_a_transaction_that_says_nothing_of_it_loses_the_transaction,
+    a_server_without_hrana_3_is_told_apart,
+    a_refused_right_ends_the_transaction_and_its_stream,
+    a_rollback_after_the_server_ended_the_transaction_passes,
+    a_transaction_whose_stream_closed_runs_nothing_more_and_cannot_commit,
+    a_script_takes_what_it_left_open_with_its_stream,
+    a_transaction_whose_server_went_away_cannot_commit,
+    insert_takes_comments_before_its_keyword,
+    an_upsert_asks_for_the_key_of_its_row,
+    an_insert_into_a_table_without_a_rowid_asks_for_the_key,
+    a_lock_is_the_servers_write_transaction,
+    only_a_select_goes_again_over_a_new_connection,
+);
+
+in_both_halves!(
+    pools,
+    blocking_pool,
+    awaited_pool,
+    a_right_that_the_token_lacks_is_a_statement_error,
+    a_pooled_transaction_whose_statement_was_refused_does_not_commit,
+    any_other_status_is_a_connection_error,
+);

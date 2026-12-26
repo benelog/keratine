@@ -38,18 +38,29 @@
 //!   statement that starts with SELECT is sent once more over a new one; any other fails, since the server may have
 //!   run it. The client keeps an idle connection for 3 seconds only, since Turso closes one that has rested for 4 to 5.
 //!
+//! - **Futures, for an `AsyncDatabase`.** `Drivers::open_async` and `LibsqlOptions::async_pool` give the same driver whose
+//!   exchanges wait on a reactor and hold no thread. A future that is dropped halfway takes its stream's baton with it, so
+//!   nothing can reach that stream again. A statement on its own closes its stream in the same exchange, and may have run.
+//!   A transaction is rolled back by the server and never committed, but nothing tells the server so: it holds the write
+//!   lock until the server sees the dropped exchange's end, if that is still running, and otherwise until another writer
+//!   has waited for it, five seconds after the transaction took the lock at the latest, or its stream has rested for ten.
+//!
 //! Left out: read-only transactions, which the server takes but does not enforce, so `begin` refuses them with a
 //! `Usage` error; `query_each` as a stream or a cursor (it reads the whole result, as `/v3/pipeline` sends it, up to
 //! the client's 16 MiB for a body); and WebSocket, whose URLs are read as their HTTP forms.
 
 #![targets("x86_64-linux")]
 
+mod async_connection;
 mod connection;
 mod options;
+mod session;
 mod wire;
 
 pub use connection::LibsqlConnection;
 pub use options::{LibsqlDriver, LibsqlOptions};
 
+#[cfg(test)]
+mod async_tests;
 #[cfg(test)]
 mod tests;

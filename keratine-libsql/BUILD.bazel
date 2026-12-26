@@ -4,6 +4,7 @@ load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test
 rattle_library(
     name = "keratine_libsql",
     deps = [
+        "//kera-async:kera_async",
         "//kera-json:kera_json",
         "//kera-rsa:kera_rsa",
         "//kera-tls:kera_tls",
@@ -25,9 +26,14 @@ rattle_test(
 rattle_binary(
     name = "live_check",
     root = "live/main.rs",
-    srcs = ["live/main.rs"],
+    srcs = [
+        "live/awaiting.rs",
+        "live/dropping.rs",
+        "live/main.rs",
+    ],
     deps = [
         ":keratine_libsql",
+        "//kera-async:kera_async",
         "//keratine-db:keratine_db",
         "@rattle//library/std",
     ],

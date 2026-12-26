@@ -16,6 +16,8 @@ In three more, an `INSERT OR ROLLBACK` fails, on its own, in `execute_many` and 
 One rests for 12 seconds, past the server's limit for a stream (`STREAM_EXPIRED`), and its next statements and its commit fail with `Connection`, with none of its rows kept.
 It sets two connections against each other: one holds the write lock in a transaction while the other's statement waits, the server ends the first after about five seconds and runs the second, and the first gets `ErrorKind::Concurrency`, loses its changes, and passes when it runs again.
 Then it times `execute_many` of 2,500 rows on its own and in a transaction, and 200 statements one at a time, and checks that a batch that fails part way keeps the rows before the error, and none in a transaction, `query_each`, and a callback that stops early.
+All of this runs twice, over the calls that block and over the futures of the async half, each awaited at once behind the same `Database`.
+Then an `AsyncDatabase` runs a transaction that commits, one that rolls back, a savepoint, a lock, and forty queries at once on one thread, and a transaction is dropped at its first wait, at its second, and so on: none of its rows is there unless its COMMIT had gone out, and the check prints how long the next writers took, up to about 5 s while the server lets the dropped one hold the lock.
 It prints `all checks passed`, or the error and exits with 1.
 
 ```sh
@@ -35,7 +37,8 @@ It passed again that day against the same server, after a URL's secrets came to 
 It passed on 25 December 2026 against the same server, after the driver got its lock by name (#184), which `keratine-migrate`'s own live check covers.
 It passed again that day against the same `sqld`, with no token, and with one that may read and write on a server that asks for a token, after a 403 came to be a `Statement` error (#197).
 It passed once more that day, over plain HTTP with no token, after `kera-tls`'s client became a state machine (#206); no `sqld` over TLS was at hand.
-On that second server a token that may only read got `the libSQL server refused this with 403: Authorization forbidden: …` for the check's first write, and an expired one `the libSQL server answered 401 Unauthorized: …`.
+It passed on 26 December 2026 against the same `sqld` 0.24.33, over plain HTTP with no token, over the calls that block and over the futures (#211), with a transaction dropped at each of its five waits.
+On the second server of 25 December a token that may only read got `the libSQL server refused this with 403: Authorization forbidden: …` for the check's first write, and an expired one `the libSQL server answered 401 Unauthorized: …`.
 `execute_many` took 2,500 rows in 3.4 to 4.6 s on its own, since each step commits by itself, and in 76 to 88 ms in a transaction; 200 statements one at a time took 0.85 to 1.0 s.
 The example served its API on the same server that day: a todo added, changed, listed by `done`, deleted, and the page rendered.
 
@@ -49,5 +52,7 @@ What has not been checked here against a live server: Turso over `libsql://` or 
   `sqld` takes `BEGIN TRANSACTION READONLY` and still runs the changes inside it, and refuses `PRAGMA query_only`, so `begin` refuses them with a `Usage` error rather than run one that isn't.
 - **WebSocket.**
   `wss://` and `ws://` URLs are read as `https://` and `http://`.
+- **A close for a transaction whose future was dropped.**
+  The server ends it by its own limits; "libSQL's async half (#211)" in `notes/decisions/async-drivers.md` has what a close would do.
 - **Contracts.**
   The crate is proved memory safe with no contracts; the reader of the server's JSON (`src/wire.rs`) is where one would go.

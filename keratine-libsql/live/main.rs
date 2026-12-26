@@ -1,6 +1,7 @@
 //! Runs the libSQL driver against a live server: `live_check URL [TOKEN]`.
 //!
-//! It creates a table `keratine_check`, uses it and drops it, so give it a scratch database, such as `sqld` in a
+//! It runs its checks over the calls that block, and again over the futures, each awaited at once; then it drops futures
+//! at each of their waits. It creates tables of its own, such as `keratine_check`, and drops them, so give it a scratch database, such as `sqld` in a
 //! container: `docker run -d --name keratine-libsql -p 127.0.0.1:8099:8080 ghcr.io/tursodatabase/libsql-server` at
 //! `http://127.0.0.1:8099`.
 
@@ -8,8 +9,15 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use keratine_db::{named_params, params, Database, DbError, Drivers, ErrorKind, Fetch, PoolConfig, TransactionOptions, Value};
+use kera_async::{block_on, Reactor};
+use keratine_db::{named_params, params, AsyncDatabase, Database, DbError, Drivers, ErrorKind, Fetch, PoolConfig, TransactionOptions, Value};
 use keratine_libsql::{LibsqlDriver, LibsqlOptions};
+
+mod awaiting;
+mod dropping;
+
+use awaiting::Awaiting;
+use dropping::{all, up_to};
 
 fn check(name: &str, passed: bool) -> Result<(), DbError> {
     if passed {
@@ -345,23 +353,148 @@ fn large(db: &Database) -> Result<(), DbError> {
     Ok(())
 }
 
+/// What an `AsyncDatabase` adds to the driver's futures: transactions whose work is a future, and many at once on one thread.
+fn futures(db: &AsyncDatabase) -> Result<(), DbError> {
+    block_on(async {
+        db.execute_batch("DELETE FROM keratine_child; DELETE FROM keratine_check").await?;
+        let name = String::from("borrowed");
+        let name = name.as_str();
+        let id = db
+            .transaction(|tx| {
+                Box::pin(async move {
+                    let id = tx.insert("INSERT INTO keratine_check (name) VALUES (?)", params![name], "id").await?;
+                    let inner: Result<u64, DbError> = tx
+                        .transaction(|inner| {
+                            Box::pin(async move {
+                                inner.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["inner"]).await?;
+                                Err(DbError::statement("only the inner one"))
+                            })
+                        })
+                        .await;
+                    check("an async savepoint's error comes back", inner.is_err())?;
+                    Ok::<i64, DbError>(id)
+                })
+            })
+            .await?;
+        let names = db.query_map("SELECT id, name FROM keratine_check", params![], |row| Ok((row.get::<i64>("id")?, row.get::<String>("name")?))).await?;
+        check("an async transaction commits, without what its savepoint undid", names == vec![(id, String::from("borrowed"))])?;
+        let undone: Result<(), DbError> = db
+            .transaction(|tx| {
+                Box::pin(async move {
+                    tx.execute("DELETE FROM keratine_check", params![]).await?;
+                    Err(DbError::statement("changed my mind"))
+                })
+            })
+            .await;
+        check("an async transaction rolls back", undone.is_err() && counted(db).await? == 1)?;
+        let mut connection = db.connection().await?;
+        connection
+            .with_lock("nightly", Duration::from_secs(10), |locked| {
+                Box::pin(async move { locked.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["locked"]).await })
+            })
+            .await?;
+        drop(connection);
+        check("what ran under an async lock is kept", counted(db).await? == 2)?;
+        let asked: Vec<i64> = (0..40).collect();
+        let answered = all(asked.iter().map(|n| async move {
+            let row = db.query_one("SELECT ? AS n", params![*n]).await?.ok_or_else(|| DbError::statement("no row"))?;
+            row.get::<i64>("n")
+        }).collect())
+        .await;
+        let answered: Result<Vec<i64>, DbError> = answered.into_iter().collect();
+        check("forty queries at once on one thread each get their own answer", answered? == asked)
+    })
+}
+
+async fn counted(db: &AsyncDatabase) -> Result<i64, DbError> {
+    match db.query_one("SELECT COUNT(*) AS n FROM keratine_check", params![]).await? {
+        Some(row) => row.get("n"),
+        None => Err(DbError::statement("COUNT returned no row")),
+    }
+}
+
+/// Runs a transaction that waits for something else between its two statements, and drops it at its wait number `waits`.
+/// Gives how often it waited, if it got through before that.
+fn drop_at(db: &AsyncDatabase, reactor: &Reactor, waits: usize) -> Result<Option<usize>, DbError> {
+    let insert = "INSERT INTO keratine_check (name) VALUES (?)";
+    block_on(db.execute("DELETE FROM keratine_check", params![]))?;
+    up_to(
+        waits,
+        db.transaction(|tx| {
+            Box::pin(async move {
+                tx.execute(insert, params!["dropped 1"]).await?;
+                reactor.sleep(Duration::from_millis(5)).await;
+                tx.execute(insert, params!["dropped 2"]).await
+            })
+        }),
+    )
+}
+
+/// The transaction dropped at its first wait, then at its second, and so on. Nothing tells the server of it, so a later
+/// writer may wait until the server gives it the lock.
+fn dropped(db: &AsyncDatabase, reactor: &Reactor) -> Result<(), DbError> {
+    // An answer that is there before it is asked for takes no wait, so the number differs from run to run.
+    let mut waited = Vec::new();
+    for _ in 0..20 {
+        waited.push(drop_at(db, reactor, usize::MAX)?.unwrap_or(0));
+    }
+    let most = waited.iter().copied().max().unwrap_or(0);
+    println!("the transaction waits {} to {} times", waited.iter().copied().min().unwrap_or(0), most);
+    let insert = "INSERT INTO keratine_check (name) VALUES (?)";
+    for waits in 1..=most {
+        let mut tries = 0;
+        while drop_at(db, reactor, waits)?.is_some() {
+            tries += 1;
+            if tries == 200 {
+                return Err(DbError::statement(&format!("the transaction never came to wait {}", waits)));
+            }
+        }
+        let started = Instant::now();
+        block_on(async {
+            db.execute(insert, params!["later"]).await?;
+            db.transaction(|tx| Box::pin(async move { tx.execute(insert, params!["later still"]).await })).await
+        })?;
+        let took = started.elapsed();
+        let names = block_on(db.query_map("SELECT name FROM keratine_check ORDER BY name", params![], |row| row.get::<String>("name")))?;
+        // Both rows of the dropped one are there if its COMMIT had gone out, and otherwise neither.
+        let is_whole = names == ["later", "later still"] || names == ["dropped 1", "dropped 2", "later", "later still"];
+        check(&format!("dropped at wait {}, a transaction leaves nothing half done, and the next writers took {} ms", waits, took.as_millis()), is_whole)?;
+        check("which is no longer than the server lets it hold the lock", took < Duration::from_secs(8))?;
+    }
+    Ok(())
+}
+
+fn checks(db: &Database) -> Result<(), DbError> {
+    values(db)?;
+    inserts(db)?;
+    inserts_without_rowid(db)?;
+    transactions(db)?;
+    transactions_rolled_back(db)?;
+    concurrency(db)?;
+    large(db)
+}
+
 fn run(url: &str, token: &str) -> Result<(), DbError> {
+    let config = PoolConfig { max_connections: 4, ..PoolConfig::default() };
+    let reactor = Reactor::start().map_err(|error| DbError::statement(&error.to_string()))?;
+    let options = LibsqlOptions::from_url(url)?;
     // The URL alone picks the driver, as it would among SQLite, MySQL and PostgreSQL too.
-    let db = if token.is_empty() {
-        Drivers::new().with(LibsqlDriver).open(url, PoolConfig { max_connections: 4, ..PoolConfig::default() })?
+    let drivers = Drivers::new().with(LibsqlDriver);
+    let (options, db, async_db) = if token.is_empty() {
+        (options, drivers.open(url, config.clone())?, drivers.open_async(url, &reactor, config.clone())?)
     } else {
-        LibsqlOptions::from_url(url)?.auth_token(token)?.pool(4)
+        let options = options.auth_token(token)?;
+        (options.clone(), options.clone().pool(4), options.async_pool(&reactor, 4))
     };
     println!("target {:?}", db.target());
-    values(&db)?;
-    inserts(&db)?;
-    inserts_without_rowid(&db)?;
-    transactions(&db)?;
-    transactions_rolled_back(&db)?;
-    concurrency(&db)?;
-    large(&db)?;
-    db.execute_batch("DROP TABLE keratine_child; DROP TABLE keratine_check")?;
-    Ok(())
+    println!("---- calls that block");
+    checks(&db)?;
+    println!("---- futures, each awaited at once");
+    checks(&Database::new(Awaiting::new(options, &reactor), config))?;
+    println!("---- futures");
+    futures(&async_db)?;
+    dropped(&async_db, &reactor)?;
+    db.execute_batch("DROP TABLE keratine_child; DROP TABLE keratine_check")
 }
 
 fn main() {

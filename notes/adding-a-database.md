@@ -249,6 +249,7 @@ What differs:
   `Drop` can't wait, so a goodbye that the protocol has, as MySQL's COM_QUIT and PostgreSQL's Terminate, goes out by one `try_write` whose error is ignored, and only if no call was dropped or failed: a part of a message may have gone out before it.
   The driver knows that by a flag of its own, set as each call begins and cleared as it ends.
   The server rolls an open transaction back when it sees the end of the connection, which a server that is running a statement may do only once that is done.
+  Where the session isn't the socket, as libSQL's stream over HTTP, a drop may tell the server nothing, and the server's own limit ends the transaction ("libSQL's async half (#211)" in `decisions/async-drivers.md`): find out how long that takes, and say it in the skill file.
 - **Dropping the future of `connect_async` closes what it has opened**, which a `TcpStream` in a local variable does by itself.
 - **`in_transaction` answers from what the server last said, and is no future**, since the pool asks when a connection is dropped.
   Only `Some(false)` lets the connection go back to the pool, so a driver that never says it logs in again for every caller.

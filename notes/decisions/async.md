@@ -1,6 +1,6 @@
 # Async handlers
 
-One part of the decisions; `notes/decisions.md` lists the others.
+One part of the decisions; `notes/decisions.md` lists the others, and `async-drivers.md` goes on with the async half of the drivers over the network.
 
 ## `async fn` handlers beside the plain ones, tried and measured (#193)
 
@@ -381,7 +381,7 @@ What an async handler gains with a database is for #213 to measure.
 
 `AsyncDatabase` is a `Database` whose methods are futures: `query`, `query_each`, `execute_many`, `insert`, `transaction` and the rest, and `with_lock` on its `AsyncPooledConnection`.
 The SQL, `Params`, rows, errors, `PoolConfig`, `TransactionOptions` and observers are the plain half's.
-A driver has it by implementing `AsyncConnection` and `AsyncConnect`, and no driver does yet: #208, #209 and #211 are to, and `notes/adding-a-database.md` ("The async half") says what each method has to do.
+A driver has it by implementing `AsyncConnection` and `AsyncConnect`, as SQLite's does (#212 below) and the network drivers' in `async-drivers.md`, and `notes/adding-a-database.md` ("The async half") says what each method has to do.
 
 ```rust
 let db = drivers.open_async(&url, &reactor, PoolConfig::default())?;

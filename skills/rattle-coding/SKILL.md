@@ -454,6 +454,8 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   `library/std/src/io/error.rt` has `kind` and `raw_os_error` alone; an error of one's own of the kind `TimedOut` is told from the kernel's by `raw_os_error()`, which only the kernel's has (#204).
 - **A test finds what an `epoll` set holds in `/proc/self/fdinfo/FD`,** a line `tfd: 7 events: 40002001 data: 5` for each descriptor, which shows one that was left behind (#204).
   A test that needs a descriptor used again opens its listener first, since `TcpListener::bind` takes the lowest free number as well as `connect` does.
+- **How often a future waits differs from run to run,** so a test that drops it at each wait first runs it a few times to see how often it can.
+  An answer that is there before it is asked for takes no wait: at a load average of 40 on 8 processors, `keratine-libsql`'s tests, which had stopped at the first run that got through, failed a few times in 25 runs on the number of waits that they expected (#211).
 - **A connection that stays unfinished, with no network to lose packets in, takes a full listener:** `std::os::linux::listen(fd, 0)` on one that listens already makes its queue one connection long, and Linux then leaves the next `connect` in progress (#204).
 - **An `Arc<dyn T>` of another crate's trait, with `Send + Sync` as supertraits, proved with no answer, and so did a `Drop` on a struct that holds one.**
   `kera-h2`'s `trait Room: Send + Sync` (#63), held as `Option<Arc<dyn Room>>` in `ServerConnection`, which sits in a `Mutex` shared by threads and now has a `Drop` that gives its room back, took `keratine-core`'s `Budget` as `let room: Arc<dyn kera_h2::Room> = shared.budget.clone();`, and the build proved both crates as written.

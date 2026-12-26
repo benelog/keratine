@@ -403,7 +403,7 @@ let db = drivers.open(&url, config)?;
 ## In an async handler
 
 - **A `Database` blocks, whatever its driver.** An async handler (`app.get_async`, [web.md](web.md)) that queries a `Database` holds its worker for the length of the query, as a plain one does, so a route whose waiting is its query is a plain handler.
-- `keratine_db` has `AsyncDatabase` beside `Database`, with the same methods as futures and a pool of its own, for a driver that implements `AsyncConnect` and `AsyncConnection`. Of the four, SQLite's does; `drivers.open_async(&url, &reactor, config)` is a `Usage` error with the others.
+- `keratine_db` has `AsyncDatabase` beside `Database`, with the same methods as futures and a pool of its own, for a driver that implements `AsyncConnect` and `AsyncConnection`. Of the four, SQLite's and libSQL's do; `drivers.open_async(&url, &reactor, config)` is a `Usage` error with the others.
 
 **Over SQLite**, a query is work on the thread that asks, in an `AsyncDatabase` too, and what the handler gives its worker back for is the wait for another writer, up to `busy_timeout`:
 
@@ -428,6 +428,42 @@ let id = db.transaction(|tx| Box::pin(async move {            // waits for its t
 - **Keep a transaction to its statements.** One that awaits something else, such as another service, holds the turn to write meanwhile, and every other writer waits for it. Beside plain handlers that write, those can hold every worker until `busy_timeout`, so that it can't go on either.
 - A `Database` beside it, for plain handlers, is made from a clone of the same `SqliteOptions`, `Database::new(options, config)`, so that the two take turns to write; opened by a URL each, they wait for each other's lock by trying again every 1 to 100 ms.
 - **`sqlite::memory:`** is in its pool's one connection: a transaction that is dropped while it awaits something else closes it, and the database is gone.
+
+**Over libSQL**, every wait for the server is a future's, and no worker is held meanwhile:
+
+```rust
+// BUILD.bazel: deps has "@keratine//kera-async:kera_async" too
+use std::error::Error;
+
+use kera_async::Reactor;
+use keratine::{with_async, App, HandlerResult, HttpError, Request, Response};
+use keratine_db::{named_params, params, AsyncDatabase, DbError, Drivers, PoolConfig};
+use keratine_libsql::LibsqlDriver;
+
+async fn add(db: &AsyncDatabase, req: &Request) -> HandlerResult {
+    let title = req.query_param("title").ok_or_else(|| HttpError::bad_request("a todo needs a title"))?;
+    let title = title.as_str();
+    let id = db.transaction(|tx| Box::pin(async move {
+        let id = tx.insert("INSERT INTO todo (title) VALUES (?)", params![title], "id").await?;
+        tx.execute("UPDATE list SET newest = :id", named_params! { id: id }).await?;
+        Ok::<i64, DbError>(id)
+    })).await?;
+    Ok(Response::text(id.to_string()))
+}
+
+fn build(url: &str) -> Result<App, Box<dyn Error>> {
+    let reactor = Reactor::start()?;                                // one for the program, which the HTTP client can use too
+    let db = Drivers::new().with(LibsqlDriver).open_async(url, &reactor, PoolConfig::default())?;
+    let mut app = App::new();
+    app.post_async("/todos", with_async(&db, |db, req| Box::pin(add(db, req))));
+    Ok(app)
+}
+```
+
+- The URL and its options are the plain half's, and `LibsqlOptions::async_pool(&reactor, 10)` is `pool` for futures. A `Database` over a clone of the same `LibsqlOptions` shares its HTTP connections.
+- The transaction's closure gives a boxed future, `|tx| Box::pin(async move { … })`, which may borrow what is around it, and names its error in `Ok::<_, DbError>(…)`.
+- **A handler's future is dropped if its client leaves.** A statement on its own may have run then. A transaction is never committed, unless its COMMIT had gone out already, and nothing later runs in it.
+- **A dropped transaction that had written may hold the server's write lock for up to five seconds** from its first write, if another writer waits for it, and for about ten if none does, since a libSQL server isn't told that it was given up. So keep a write transaction to its statements: call other services before or after it, not inside.
 
 ## A lock by name
 

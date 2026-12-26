@@ -344,7 +344,7 @@ A module's label is `@keratine//MODULE:CRATE`, as `@keratine//keratine-core:kera
 
 | Module | Crate | What it is |
 |---|---|---|
-| `keratine-db` | `keratine_db` | The API that the drivers share: statements, rows, transactions and a connection pool, and the same for `async fn`s, which SQLite's driver has |
+| `keratine-db` | `keratine_db` | The API that the drivers share: statements, rows, transactions and a connection pool, and the same for `async fn`s, which SQLite's and libSQL's drivers have |
 | `keratine-migrate` | `keratine_migrate` | Schema migrations, with any driver |
 | `keratine-sqlite` | `keratine_sqlite` | SQLite, over its C library |
 | `keratine-mysql` | `keratine_mysql` | MySQL and MariaDB |

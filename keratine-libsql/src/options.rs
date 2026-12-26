@@ -1,14 +1,17 @@
 //! Where a libSQL server is, the token it asks for, and the client that reaches it.
 
 use std::fmt;
+use std::future::ready;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use kera_async::Reactor;
 use kera_tls::TrustAnchors;
 use keratine_client::{Client, ClientConfig};
-use keratine_db::{Connect, Connection, Database, DbError, DbTarget, DbUrl, Driver, PoolConfig};
+use keratine_db::{AsyncConnect, AsyncConnection, AsyncDatabase, Connect, Connection, Database, DbError, DbTarget, DbUrl, Driver, PoolConfig, Waiting};
 
+use crate::async_connection::AsyncLibsqlConnection;
 use crate::connection::LibsqlConnection;
 
 /// Where a libSQL server is, and the token it asks for. A clone shares the HTTP client, and with it the kept
@@ -146,6 +149,12 @@ impl LibsqlOptions {
     pub fn pool(self, max_connections: usize) -> Database {
         Database::new(self, PoolConfig { max_connections, ..PoolConfig::default() })
     }
+
+    /// `pool` for `async fn`s, whose exchanges wait on `reactor`. Over a clone of the same options, it shares the kept HTTP
+    /// connections with a `Database`.
+    pub fn async_pool(self, reactor: &Reactor, max_connections: usize) -> AsyncDatabase {
+        AsyncDatabase::new(self, reactor, PoolConfig { max_connections, ..PoolConfig::default() })
+    }
 }
 
 impl Connect for LibsqlOptions {
@@ -156,6 +165,14 @@ impl Connect for LibsqlOptions {
     /// `sqlite`, since the SQL is SQLite's and that is what an application branches on, with the server's host and port.
     fn target(&self) -> DbTarget {
         DbTarget { host: Some(self.host.clone()), port: self.port, ..DbTarget::new("sqlite") }
+    }
+}
+
+impl AsyncConnect for LibsqlOptions {
+    /// Ready at once, since a connection holds no socket until a statement needs one.
+    fn connect_async<'a>(&'a self, reactor: &'a Reactor) -> Waiting<'a, Box<dyn AsyncConnection>> {
+        let connection: Box<dyn AsyncConnection> = Box::new(AsyncLibsqlConnection::new(self.clone(), reactor.clone()));
+        Box::pin(ready(Ok(connection)))
     }
 }
 
@@ -171,6 +188,10 @@ impl Driver for LibsqlDriver {
     }
 
     fn connector(&self, url: &str) -> Result<Box<dyn Connect>, DbError> {
+        Ok(Box::new(LibsqlOptions::from_url(url)?))
+    }
+
+    fn async_connector(&self, url: &str) -> Result<Box<dyn AsyncConnect>, DbError> {
         Ok(Box::new(LibsqlOptions::from_url(url)?))
     }
 }
