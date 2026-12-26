@@ -1,8 +1,9 @@
 use std::time::Duration;
 
-use keratine_db::{split_options, Connect, Connection, Database, DbError, DbTarget, Driver, Limit, PoolConfig};
+use kera_async::Reactor;
+use keratine_db::{split_options, AsyncConnect, AsyncConnection, Connect, Connection, Database, DbError, DbTarget, Driver, Limit, PoolConfig, Waiting};
 
-use crate::MySqlConnection;
+use crate::{AsyncMySqlConnection, MySqlConnection};
 
 /// Whether a connection uses TLS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,10 +255,22 @@ impl MySqlOptions {
     }
 
     fn open_within(&self, limit: Limit) -> Result<MySqlConnection, DbError> {
+        self.check()?;
+        MySqlConnection::open(self, limit)
+    }
+
+    /// `open` as a future, for a connection whose calls are futures that wait on `reactor`. Dropped, it closes what it has
+    /// opened.
+    pub async fn open_async(&self, reactor: &Reactor) -> Result<AsyncMySqlConnection, DbError> {
+        self.check()?;
+        AsyncMySqlConnection::open(reactor, self, Limit::ConnectTimeout(self.connect_timeout)).await
+    }
+
+    fn check(&self) -> Result<(), DbError> {
         if self.tls_ca.is_some() && self.tls == TlsMode::Off {
             return Err(DbError::usage("tls_ca_file needs TLS, as tls(TlsMode::Required)"));
         }
-        MySqlConnection::open(self, limit)
+        Ok(())
     }
 
     pub fn pool(self, max_connections: usize) -> Database {
@@ -278,6 +291,15 @@ impl Connect for MySqlOptions {
 
     fn target(&self) -> DbTarget {
         DbTarget { system: String::from("mysql"), namespace: self.database.clone(), host: Some(self.host.clone()), port: Some(self.port) }
+    }
+}
+
+impl AsyncConnect for MySqlOptions {
+    fn connect_async<'a>(&'a self, reactor: &'a Reactor) -> Waiting<'a, Box<dyn AsyncConnection>> {
+        Box::pin(async move {
+            let connection: Box<dyn AsyncConnection> = Box::new(self.open_async(reactor).await?);
+            Ok(connection)
+        })
     }
 }
 
@@ -324,16 +346,24 @@ static SCHEMES: [&str; 2] = ["mysql", "mariadb"];
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MySqlDriver;
 
+/// The options that `url` gives, by either of the schemes.
+fn read_url(url: &str) -> Result<MySqlOptions, DbError> {
+    match url.strip_prefix("mariadb://") {
+        Some(rest) => MySqlOptions::from_url(&format!("mysql://{}", rest)),
+        None => MySqlOptions::from_url(url),
+    }
+}
+
 impl Driver for MySqlDriver {
     fn schemes(&self) -> &'static [&'static str] {
         &SCHEMES
     }
 
     fn connector(&self, url: &str) -> Result<Box<dyn Connect>, DbError> {
-        let url = match url.strip_prefix("mariadb://") {
-            Some(rest) => format!("mysql://{}", rest),
-            None => String::from(url),
-        };
-        Ok(Box::new(MySqlOptions::from_url(&url)?))
+        Ok(Box::new(read_url(url)?))
+    }
+
+    fn async_connector(&self, url: &str) -> Result<Box<dyn AsyncConnect>, DbError> {
+        Ok(Box::new(read_url(url)?))
     }
 }

@@ -1,17 +1,20 @@
 # keratine-mysql
 
-A `keratine_db` driver for MySQL and MariaDB, written in Rattle with no C library.
+A `keratine_db` driver for MySQL and MariaDB, written in Rattle with no C library, with a plain half for a `Database` and an async one for an `AsyncDatabase`.
 `src/lib.rs` says what it supports.
 
 ## Checking it against a live server
 
-`live_check` creates a table, writes every kind of value, reads it back over both protocols, checks a unique violation and a rollback, and drops the table.
+`live_check` runs everything below twice, by plain calls and by futures, each through its own pool.
+It creates a table, writes every kind of value, reads it back over both protocols, checks a unique violation and a rollback, and drops the table.
 It calls `insert` on a table with no `AUTO_INCREMENT` too, which is an error with the row written, as MySQL tells the driver nothing of the key before (#128, seen on 22 December 2026 on MySQL 8.4.11).
 It prints `all checks passed`, or the error and exits with 1.
 
 ```sh
-bazel run //keratine-mysql:live_check -- URL [server-key.pem]
+bazel run //keratine-mysql:live_check -- [plain|async] URL [server-key.pem]
 ```
+
+`plain` or `async` before the URL runs that half alone, which the runs below on how a login goes need: only the first login after a `FLUSH PRIVILEGES` takes the full path, and a login that is refused ends the check.
 
 One of those values is a JSON column's, read as a `String` over both protocols (#113, passed on 22 December 2026 against MySQL 8.4.11 and MariaDB 11.8.10; before, MySQL's came as a `Blob`).
 
@@ -40,8 +43,17 @@ They passed once more that day, with `require_secure_transport=ON` as well, afte
 After `kera-tls`'s client became a state machine (#206), every run of the tables below for `caching_sha2_password` over TLS, with `require_secure_transport=ON` as well, gave the same results against MySQL 8.4.11 on 25 December 2026, and the plain runs with the key from the server, with the key given and on the fast path passed, as did MariaDB 11.8.10; the wrong key and no key were not run again.
 `read_timeout` holds each wait of a statement for the server, to read and to write, and `connect_timeout` each wait of a login; that a server which takes no more bytes is given up in time is checked by the crate's tests, against a server that reads nothing.
 
+Two connections ask for one lock by name, and the second gets it only once the first has let it go, whatever rolled back meanwhile.
+
 Then it checks the options for large volumes on a table of 100,001 rows: `execute_many` a row at a time and with `rewrite_batched_statements`, which has to take 5 executions for 98,000 rows of three parameters, an upsert, and `query_each` streamed and from a cursor, counting the session's `Com_stmt_execute` and `Com_stmt_fetch`, and a callback that stops early.
 These passed against MySQL 8.4 and MariaDB 11 on 20 December 2026.
+
+At the end it drops futures at each of their waits in turn, on a pool of one: of a query, of one from a cursor, of a procedure that fails in its transaction, after which the pool asks the server what is open, and of a transaction.
+The pool keeps no such connection, the next statement gets its own row, no transaction holds a row afterwards, and only transactions that had come to their COMMIT were committed.
+
+Every check passed over both halves on 26 December 2026, against MySQL 8.4.11 and MariaDB 11.8.10, when the driver got its async one (#209).
+Every row of the tables below gave its result over each half by itself that day, those over TLS, with `require_secure_transport=ON` and with `mysql_native_password` too, all over TLS 1.3 with `TLS_AES_128_GCM_SHA256` where they use it.
+So did MariaDB 11.8.10 over TLS, with `tls=required`, the host checked, a certificate for `localhost` from a CA made for the run and `--require-secure-transport=ON`: each half passed over TLS 1.3, and a login without TLS was refused with 3159.
 
 It also prints the session's `Ssl_version` and `Ssl_cipher`, which are empty on a plain connection, and checks on one connection, by the session's `Com_stmt_prepare`, that a statement used twice is prepared once, and twice with `statement_cache=0`.
 
@@ -60,6 +72,7 @@ After the driver came to refuse an RSA key that it hadn't asked for (#97), every
 docker run -d --name keratine-mysql -e MYSQL_ROOT_PASSWORD=rootpw -e MYSQL_DATABASE=keratine \
     -e MYSQL_USER=kera -e MYSQL_PASSWORD=kerapw -p 127.0.0.1:3307:3306 mysql:8.4
 flush() { docker exec keratine-mysql mysql -uroot -prootpw -e "FLUSH PRIVILEGES"; }
+live_check() { bazel run //keratine-mysql:live_check -- $HALF "$@"; }   # with HALF=plain, and then with HALF=async
 URL=mysql://kera:kerapw@127.0.0.1:3307/keratine
 ```
 

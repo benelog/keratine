@@ -16,6 +16,9 @@
 //!   TLS handshake on the socket, checks the server's certificate against `tls_ca` (or the system's bundle) and,
 //!   unless `tls_verify_host` is off, its host name, and logs in over TLS.
 //!
+//! A connection is a `MySqlConnection`, whose calls block, or an `AsyncMySqlConnection`, whose calls are futures that hold
+//! no thread while they wait for the server. `session.rs` has what either sends and reads, once.
+//!
 //! `caching_sha2_password` needs the password itself on a connection's first login after a server restart. Over TLS
 //! it is sent as it is, inside the encrypted connection. Without TLS it is encrypted to the server's RSA key, which
 //! needs that key: give it with `server_public_key`, or let the driver ask the server with
@@ -23,10 +26,12 @@
 //!
 //! What a server sends is read by plain Rattle with contracts, which the build proves: `frame.rt` takes packets from
 //! the bytes, `fields.rt` reads their fields, `rows.rt` splits rows into values and `replies.rt` reads the other
-//! replies. `packet.rs` does the IO, and `connection.rs` turns values into `Value`s.
+//! replies. `packet.rs` sends and reads the packets over a `keratine_db_wire::Wire`, and `session.rs` has their sequence, and
+//! turns values into `Value`s.
 
 #![targets("x86_64-linux")]
 
+mod async_connection;
 mod auth;
 mod batch;
 mod connection;
@@ -37,7 +42,9 @@ mod packet;
 mod protocol;
 mod replies;
 mod rows;
+mod session;
 
+pub use async_connection::AsyncMySqlConnection;
 pub use connection::MySqlConnection;
 pub use options::{MySqlDriver, MySqlOptions, TlsMode};
 

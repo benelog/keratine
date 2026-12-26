@@ -207,7 +207,9 @@ In this order, since each needs the one before:
    A transaction whose future is dropped halfway has to roll back, or close its connection, with no thread to wait on.
    Done in #207: "`keratine-db`'s async half (#207)" below.
 5. **The drivers.**
-   Done for PostgreSQL in #208, libSQL in #211 and SQLite in #212: `async-drivers.md`.
+   Done for PostgreSQL in #208, MySQL in #209, libSQL in #211 and SQLite in #212: `async-drivers.md`.
+
+What was there before them:
 
 | Driver | Apart from its I/O already | Still to be written as async |
 |---|---|---|

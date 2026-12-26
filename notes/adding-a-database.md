@@ -237,11 +237,11 @@ A database that runs in the process, as SQLite, has no socket to wait for, and i
 | `Driver::async_connector` | `OracleDriver` | The same URL and options, as an `AsyncConnect` |
 
 Everything above holds for it: the placeholders, the values, the errors and their kinds, `insert`'s key, the transactions' SQL and the URL's options.
-**Write what a connection sends and reads once, as `async fn`s over a `keratine_db_wire::Wire`, for both halves**, as `keratine-postgres/src/session.rs` does.
+**Write what a connection sends and reads once, as `async fn`s over a `keratine_db_wire::Wire`, for both halves**, as `keratine-postgres/src/session.rs` and `keratine-mysql/src/session.rs` do.
 A `Wire` that was connected with a reactor waits there, and one that was connected without blocks inside the poll, so `Connection`'s methods are `now(self.session.query(sql, params))` and `AsyncConnection`'s `Box::pin(self.session.query(sql, params))`.
 It has TCP and TLS, the limits and their messages, and the goodbye, so a driver in Rattle needs neither `Socket` nor `kera_tls::ClientConnection` itself.
 The shared part waits for nothing but its `Wire`, or the plain half's `now` gives an error.
-"The PostgreSQL driver's async half (#208)" in `notes/decisions/async-drivers.md` says why.
+"The PostgreSQL driver's async half (#208)" in `notes/decisions/async-drivers.md` says why, and "The MySQL driver's async half (#209)" there what a protocol whose errors don't say the transaction's status adds.
 What differs:
 
 - **A method never blocks its thread.**
@@ -268,7 +268,7 @@ What differs:
 
 Its checks are the plain half's, run over both, and one more: a query and a transaction dropped at each wait, by polling the future a number of times by hand, after which the pool holds no connection with an open transaction or an unread reply.
 `keratine-db/src/async_tests.rs` does it over a driver made for tests, which is a short example of the traits as well.
-`keratine-db/testing` has what a driver's own checks need: `Half` and `Db`, over which one check runs with either half, and `drop_at`; `keratine-postgres/live/main.rs` and `src/tests.rs` use them.
+`keratine-db/testing` has what a driver's own checks need: `Half` and `Db`, over which one check runs with either half, and `drop_at`; `live/main.rs` and `src/tests.rs` of `keratine-postgres` and `keratine-mysql` use them.
 
 ## What the application still writes per database
 

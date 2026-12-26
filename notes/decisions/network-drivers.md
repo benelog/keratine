@@ -65,6 +65,8 @@ The message is now `the PostgreSQL server sent nothing for 30 s (read_timeout), 
 
 ## MySQL details
 
+- **What a connection sends and reads is written once, as `async fn`s in `session.rs`, for the plain half and the async one** (#209).
+  "The MySQL driver's async half (#209)" in `async-drivers.md` has what it took and what it cost.
 - Parameters always go through server-side prepared statements, so a parameter never becomes SQL text.
   Each connection keeps the statements it prepared, by their SQL text, so a statement used again skips COM_STMT_PREPARE and its round trip.
   It keeps at most `statement_cache` of them (64 by default), and no more than the server's `max_prepared_stmt_count`, which it reads when it connects; the one used longest ago is closed to make room, and all are closed when the connection is dropped.

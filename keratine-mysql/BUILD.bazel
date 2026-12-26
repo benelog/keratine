@@ -3,18 +3,21 @@ load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test
 # A keratine_db driver that speaks MySQL's client/server protocol itself, over a TCP socket.
 rattle_library(
     name = "keratine_mysql",
+    test_deps = ["//keratine-db/testing:keratine_db_testing"],
     deps = [
+        "//kera-async:kera_async",
         "//kera-rsa:kera_rsa",
         "//kera-sha:kera_sha",
         "//kera-tls:kera_tls",
         "//keratine-db:keratine_db",
+        "//keratine-db-wire:keratine_db_wire",
         "@rattle//library/std",
     ],
 )
 
 rattle_test(
     name = "keratine_mysql_test",
-    size = "small",
+    size = "medium",
     crate = ":keratine_mysql",
 )
 
@@ -28,7 +31,9 @@ rattle_binary(
     specs = [],
     deps = [
         ":keratine_mysql",
+        "//kera-async:kera_async",
         "//keratine-db:keratine_db",
+        "//keratine-db/testing:keratine_db_testing",
         "@rattle//library/std",
     ],
 )

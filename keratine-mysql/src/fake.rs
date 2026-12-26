@@ -1,13 +1,14 @@
-//! A MySQL server that knows just enough of the protocol for the tests of the statement cache: a greeting, a login,
-//! `SELECT @@max_prepared_stmt_count`, and prepared statements, whose preparations, executions and closes it counts.
+//! MySQL servers that know just enough of the protocol for the tests: one that counts what is prepared, executed and
+//! closed, one that answers as its test says, one that goes deaf, and one that lets everyone in and answers in pieces.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use kera_tls::{ServerConfig, ServerStream};
+use keratine_db_testing::certificate::{LEAF_KEY_PEM, LEAF_PEM};
 
 use crate::fields::{put_lenenc, put_lenenc_bytes};
 use crate::frame::{self, Inbox};
@@ -55,7 +56,7 @@ impl<S: Read + Write> Peer<S> {
     }
 }
 
-impl Peer<TcpStream> {
+impl<S: Read + Write> Peer<S> {
     fn play(&mut self, steps: Vec<Step>) -> Vec<Vec<u8>> {
         let mut read = Vec::new();
         for step in steps {
@@ -64,7 +65,6 @@ impl Peer<TcpStream> {
                 Step::Read => read.extend(self.read()),
             }
         }
-        let _ = self.stream.set_read_timeout(Some(Duration::from_millis(500)));
         while let Some(packet) = self.read() {
             read.push(packet);
         }
@@ -117,34 +117,48 @@ pub(crate) enum Step {
     Read,
 }
 
-/// Greets one client with caching_sha2_password, reads its handshake response and plays `steps`; returns every packet
-/// that the client sent after that response, up to the end of the connection or half a second of silence.
-pub(crate) fn log_in(listener: TcpListener, steps: Vec<Step>) -> JoinHandle<Vec<Vec<u8>>> {
+/// Greets one client with caching_sha2_password, over TLS or not, reads its handshake response and plays `steps`; returns
+/// every packet that the client sent after that response, up to the end of the connection.
+pub(crate) fn log_in(listener: TcpListener, over_tls: bool, steps: Vec<Step>) -> JoinHandle<Vec<Vec<u8>>> {
     std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut peer = Peer { stream, inbox: Inbox::new(), sequence: 0 };
-        peer.send(&greeting("caching_sha2_password", 0));
+        let mut peer = welcome(&listener, "caching_sha2_password", if over_tls { OFFERS_TLS } else { 0 });
+        if !over_tls {
+            peer.read().unwrap();
+            return peer.play(steps);
+        }
+        let mut peer = after_tls(peer);
         peer.read().unwrap();
         peer.play(steps)
     })
 }
 
-/// `log_in` from after the handshake response, for a test that calls the driver's `authenticate` itself.
-pub(crate) fn play(listener: TcpListener, steps: Vec<Step>) -> JoinHandle<Vec<Vec<u8>>> {
+/// Takes one client and greets it.
+fn welcome(listener: &TcpListener, plugin: &str, more: u32) -> Peer<TcpStream> {
+    let (stream, _) = listener.accept().unwrap();
+    let mut peer = Peer { stream, inbox: Inbox::new(), sequence: 0 };
+    peer.send(&greeting(plugin, more));
+    peer
+}
+
+/// Greets one client, offering TLS, and sends another packet right behind the greeting; says whether the client then began a
+/// TLS handshake.
+pub(crate) fn hasty_before_tls(listener: TcpListener) -> JoinHandle<bool> {
     std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        Peer { stream, inbox: Inbox::new(), sequence: 0 }.play(steps)
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut sequence = 0;
+        let mut bytes = frame::frame(&greeting("mysql_native_password", OFFERS_TLS), &mut sequence);
+        bytes.extend_from_slice(&frame::frame(&OK, &mut 2));
+        stream.write_all(&bytes).unwrap();
+        // SSLRequest is a packet of 32 bytes, and a ClientHello would come behind it.
+        stream.read_exact(&mut [0u8; 36]).unwrap();
+        matches!(stream.read(&mut [0u8; 1]), Ok(1))
     })
 }
 
 /// Serves one connection on `listener`, and says what it saw when the client quits.
 pub(crate) fn serve(listener: TcpListener, script: Script) -> JoinHandle<Seen> {
     std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut peer = Peer { stream, inbox: Inbox::new(), sequence: 0 };
-        peer.send(&greeting("mysql_native_password", 0));
-        peer.read().unwrap(); // the handshake response
-        peer.send(&OK);
+        let mut peer = let_in(&listener, 0, |peer| peer);
 
         let mut seen = Seen::default();
         let mut next_id: u32 = 1;
@@ -241,11 +255,7 @@ pub(crate) fn err(code: u16, message: &str) -> Vec<u8> {
 /// commands that it got, as the byte that names each and its text; COM_STMT_CLOSE and COM_QUIT have no answer.
 pub(crate) fn converse(listener: TcpListener, answers: Vec<Answer>) -> JoinHandle<Vec<String>> {
     std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut peer = Peer { stream, inbox: Inbox::new(), sequence: 0 };
-        peer.send(&greeting("mysql_native_password", 0));
-        peer.read().unwrap();
-        peer.send(&OK);
+        let mut peer = let_in(&listener, 0, |peer| peer);
         let mut answers = answers.into_iter();
         let mut commands = Vec::new();
         while let Some(command) = { peer.sequence = 0; peer.read() } {
@@ -273,45 +283,6 @@ pub(crate) fn converse(listener: TcpListener, answers: Vec<Answer>) -> JoinHandl
     })
 }
 
-/// The CA, the certificate for localhost and its key of `kera-tls/src/tests_server.rs`, which says how OpenSSL made
-/// them; they are valid from 20 December 2026 for ten years.
-pub(crate) const CA_PEM: &str = "\
------BEGIN CERTIFICATE-----
-MIIBmzCCAUGgAwIBAgIUUZDoZEith25Q+mLuHlzT/yv2+qQwCgYIKoZIzj0EAwIw
-GzEZMBcGA1UEAwwQS2VyYXRpbmUgVGVzdCBDQTAeFw0yNjEyMjAwNTIwNDZaFw0z
-NjEyMTcwNTIwNDZaMBsxGTAXBgNVBAMMEEtlcmF0aW5lIFRlc3QgQ0EwWTATBgcq
-hkjOPQIBBggqhkjOPQMBBwNCAARv4n3Ovbj3PXmuvTkkKDlprgOsyAqp1xQhXdW+
-uTgowzUZQTsKRgFhVoDXNZi4EKS4GEqV0IYDwpWP8X28Wdp3o2MwYTAdBgNVHQ4E
-FgQUmPysjABA78DXGxprHckrcegcIQswHwYDVR0jBBgwFoAUmPysjABA78DXGxpr
-HckrcegcIQswDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI
-zj0EAwIDSAAwRQIgTQEAtUE6bJAqa7NFVNnwH2fHk7q2VOTuKVosgwjFReYCIQDL
-7+3JAdYN9scQQ/pLKP3F9Md/h0lj2PjfX4/GBAEMGQ==
------END CERTIFICATE-----
-";
-
-const LEAF_PEM: &str = "\
------BEGIN CERTIFICATE-----
-MIIBxDCCAWqgAwIBAgIUMXM9C0JnvuUxV9hXHciu7ecljUgwCgYIKoZIzj0EAwIw
-GzEZMBcGA1UEAwwQS2VyYXRpbmUgVGVzdCBDQTAeFw0yNjEyMjAwNTIwNDZaFw0z
-NjEyMTcwNTIwNDZaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEG
-CCqGSM49AwEHA0IABH8tnFPIp/D1hBh/AOlCy0ojl+j/Xq6suER7PwPsl7LtG3wE
-dPa6PODz3/0GvOPW+x0mcv1USInCxVcIJj2ZKtOjgZIwgY8wDAYDVR0TAQH/BAIw
-ADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwGgYDVR0RBBMw
-EYIJbG9jYWxob3N0hwR/AAABMB0GA1UdDgQWBBQsCHx/SZD9mkE8vI0RDzc6BFnX
-qjAfBgNVHSMEGDAWgBSY/KyMAEDvwNcbGmsdyStx6BwhCzAKBggqhkjOPQQDAgNI
-ADBFAiEApu+mKDrh/soRRYkoRE5EmKIYeXkCfdK8AS+36lin7ZQCIGd9xNZMjZZm
-TyoDRLJOA9HvXsMxtxdmUkMfkrsLTgBw
------END CERTIFICATE-----
-";
-
-const LEAF_KEY_PEM: &str = "\
------BEGIN EC PRIVATE KEY-----
-MHcCAQEEINYnv9F/H/YkZIsQ4FMwdctx3NnTB0Rt3djDy1BpvaFJoAoGCCqGSM49
-AwEHoUQDQgAEfy2cU8in8PWEGH8A6ULLSiOX6P9erqy4RHs/A+yXsu0bfAR09ro8
-4PPf/Qa849b7HSZy/VRIicLFVwgmPZkq0w==
------END EC PRIVATE KEY-----
-";
-
 /// `stream` once a client's TLS handshake over it has passed.
 fn secured(stream: TcpStream) -> ServerStream<TcpStream> {
     let config = Arc::new(ServerConfig::from_pem(LEAF_PEM.as_bytes(), LEAF_KEY_PEM.as_bytes()).unwrap());
@@ -321,37 +292,41 @@ fn secured(stream: TcpStream) -> ServerStream<TcpStream> {
 /// CLIENT_SSL.
 const OFFERS_TLS: u32 = 0x800;
 
+/// `peer` once it has asked for TLS and its handshake has passed.
+fn after_tls(mut peer: Peer<TcpStream>) -> Peer<ServerStream<TcpStream>> {
+    // SSLRequest, a packet of 32 bytes, and no more: the ClientHello comes right behind it.
+    peer.stream.read_exact(&mut [0u8; 36]).unwrap();
+    Peer { stream: secured(peer.stream), inbox: Inbox::new(), sequence: peer.sequence + 1 }
+}
+
 /// Greets one client and logs it in, once it has come through `secure`.
 fn let_in<S: Read + Write>(listener: &TcpListener, more: u32, secure: impl Fn(Peer<TcpStream>) -> Peer<S>) -> Peer<S> {
-    let (stream, _) = listener.accept().unwrap();
-    let mut peer = Peer { stream, inbox: Inbox::new(), sequence: 0 };
-    peer.send(&greeting("mysql_native_password", more));
-    let mut peer = secure(peer);
+    let mut peer = secure(welcome(listener, "mysql_native_password", more));
     peer.read().unwrap(); // the handshake response
     peer.send(&OK);
     peer
 }
 
-/// Lets two clients in. It reads one command of the first, answers it only if it prepares a statement, and then reads
-/// nothing more and says nothing until the second has gone, whose every command it answers with an OK. Returns how many
+/// Lets two clients in. It reads the start of the first one's first command, answers it only if it prepares a statement, and
+/// then reads nothing more and says nothing until the second has gone, whose every command it answers with an OK. Returns how many
 /// the second sent.
 pub(crate) fn deaf(listener: TcpListener, over_tls: bool) -> JoinHandle<usize> {
     std::thread::spawn(move || {
         if !over_tls {
             return deaf_to_the_first(&listener, 0, |peer| peer);
         }
-        deaf_to_the_first(&listener, OFFERS_TLS, |mut peer: Peer<TcpStream>| {
-            // SSLRequest, a packet of 32 bytes, and no more: the ClientHello comes right behind it.
-            peer.stream.read_exact(&mut [0u8; 36]).unwrap();
-            Peer { stream: secured(peer.stream), inbox: Inbox::new(), sequence: peer.sequence + 1 }
-        })
+        deaf_to_the_first(&listener, OFFERS_TLS, after_tls)
     })
 }
 
 fn deaf_to_the_first<S: Read + Write>(listener: &TcpListener, more: u32, secure: impl Fn(Peer<TcpStream>) -> Peer<S>) -> usize {
     let mut first = let_in(listener, more, &secure);
-    first.sequence = 0;
-    if first.read().unwrap()[0] == 0x16 {
+    // The head of the first command and the byte that names it.
+    let mut start = [0u8; 5];
+    first.stream.read_exact(&mut start).unwrap();
+    if start[4] == 0x16 {
+        first.stream.read_exact(&mut vec![0u8; start[0] as usize - 1]).unwrap();
+        first.sequence = 1;
         // Statement 1, with no columns and one parameter.
         first.send(&[0x00, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
         first.send(&column("?", 253));
@@ -371,9 +346,7 @@ fn deaf_to_the_first<S: Read + Write>(listener: &TcpListener, more: u32, secure:
 /// Greets one client, takes its SSLRequest, and says nothing to its ClientHello, until it goes.
 pub(crate) fn silent_before_tls(listener: TcpListener) -> JoinHandle<()> {
     std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut peer = Peer { stream, inbox: Inbox::new(), sequence: 0 };
-        peer.send(&greeting("mysql_native_password", OFFERS_TLS));
+        let mut peer = welcome(&listener, "mysql_native_password", OFFERS_TLS);
         let _ = std::io::copy(&mut peer.stream, &mut std::io::sink());
     })
 }
@@ -381,9 +354,154 @@ pub(crate) fn silent_before_tls(listener: TcpListener) -> JoinHandle<()> {
 /// Greets one client, and reads nothing of its login; the connection stays open as long as the handle does.
 pub(crate) fn greet(listener: TcpListener) -> JoinHandle<TcpStream> {
     std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut peer = Peer { stream, inbox: Inbox::new(), sequence: 0 };
-        peer.send(&greeting("mysql_native_password", 0));
-        peer.stream
+        welcome(&listener, "mysql_native_password", 0).stream
     })
+}
+
+/// What `serve_all` has seen.
+#[derive(Default)]
+pub(crate) struct Sessions {
+    /// Each command, after whether its session was in a transaction, as `T`, or not, as `I`: `T UPDATE a`. A statement's
+    /// preparation is `PREPARE` and its SQL, and COM_QUIT is `X`.
+    pub(crate) commands: Vec<String>,
+    /// How many sessions are there now.
+    pub(crate) open: usize,
+}
+
+/// Lets everyone in, over TLS or not, and answers every command `after` a time, in pieces with a pause between, so that the
+/// client has to wait for each.
+///
+/// `SELECT 7` gives a row whose `n` is 7, `SELECT ?` one with its integer parameter, and either from a cursor two such rows, a
+/// fetch for each. START TRANSACTION, COMMIT and ROLLBACK do what they say, and a CALL is refused.
+pub(crate) fn serve_all(listener: TcpListener, over_tls: bool, after: Duration) -> Arc<Mutex<Sessions>> {
+    let seen = Arc::new(Mutex::new(Sessions::default()));
+    let shared = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (stream, seen) = (stream.unwrap(), shared.clone());
+            let _ = stream.set_nodelay(true);
+            seen.lock().unwrap().open += 1;
+            std::thread::spawn(move || {
+                let mut peer = Peer { stream, inbox: Inbox::new(), sequence: 0 };
+                let greeted = peer.send_in_pieces(&[greeting("mysql_native_password", if over_tls { OFFERS_TLS } else { 0 })]);
+                if greeted.is_ok() && !over_tls {
+                    let _ = serve_one(peer, after, &seen);
+                } else if greeted.is_ok() && peer.stream.read_exact(&mut [0u8; 36]).is_ok() {
+                    let config = Arc::new(ServerConfig::from_pem(LEAF_PEM.as_bytes(), LEAF_KEY_PEM.as_bytes()).unwrap());
+                    if let Ok(stream) = kera_tls::accept(peer.stream, &config) {
+                        let _ = serve_one(Peer { stream, inbox: Inbox::new(), sequence: 2 }, after, &seen);
+                    }
+                }
+                seen.lock().unwrap().open -= 1;
+            });
+        }
+    });
+    seen
+}
+
+impl<S: Read + Write> Peer<S> {
+    /// Sends `packets` in five pieces, which end where packets do and where they don't.
+    fn send_in_pieces(&mut self, packets: &[Vec<u8>]) -> std::io::Result<()> {
+        let mut bytes = Vec::new();
+        for packet in packets {
+            bytes.extend_from_slice(&frame::frame(packet, &mut self.sequence));
+        }
+        for piece in bytes.chunks(bytes.len() / 5 + 1) {
+            std::thread::sleep(Duration::from_millis(2));
+            self.stream.write_all(piece)?;
+        }
+        Ok(())
+    }
+}
+
+/// The packet that ends rows, with the status flags `status`.
+fn end(status: u16) -> Vec<u8> {
+    let mut packet = ok(status);
+    packet[0] = 0xfe;
+    packet
+}
+
+/// A row whose one column is the integer `n`, for a prepared statement or not.
+fn row(n: &str, is_binary: bool) -> Vec<u8> {
+    if is_binary {
+        return [&[0u8, 0][..], &n.parse::<i64>().unwrap().to_le_bytes()].concat();
+    }
+    let mut row = Vec::new();
+    put_lenenc_bytes(&mut row, n.as_bytes());
+    row
+}
+
+fn serve_one<S: Read + Write>(mut peer: Peer<S>, after: Duration, seen: &Mutex<Sessions>) -> std::io::Result<()> {
+    if peer.read().is_none() {
+        return Ok(());
+    }
+    peer.send_in_pieces(&[OK.to_vec()])?;
+    let mut status = 0x2u16;
+    let mut prepared = String::new();
+    // What a cursor has left to give.
+    let (mut left, mut kept) = (0, String::new());
+    while let Some(command) = { peer.sequence = 0; peer.read() } {
+        let text = || String::from_utf8_lossy(&command[1..]).to_string();
+        let what = match command[0] {
+            0x01 => String::from("X"),
+            0x03 => text(),
+            0x0e => String::from("PING"),
+            0x16 => format!("PREPARE {}", text()),
+            0x17 => prepared.clone(),
+            0x19 => continue,
+            0x1b => format!("OPTION {}", command[1]),
+            0x1c => String::from("FETCH"),
+            other => format!("command {}", other),
+        };
+        seen.lock().unwrap().commands.push(format!("{} {}", if status & 1 == 1 { 'T' } else { 'I' }, what));
+        std::thread::sleep(after);
+        let answer = match command[0] {
+            0x01 => break,
+            0x16 => {
+                prepared = text();
+                let parameters = prepared.matches('?').count() as u8;
+                let mut packets = vec![vec![0x00, 1, 0, 0, 0, 0, 0, parameters, 0, 0, 0, 0]];
+                packets.extend((0..parameters).map(|_| column("?", 253)));
+                packets
+            }
+            0x1c => {
+                left -= 1;
+                vec![row(&kept, true), end(status | if left == 0 { 0xc0 } else { 0x40 })]
+            }
+            0x03 | 0x17 => {
+                let is_binary = command[0] == 0x17;
+                let statements: Vec<&str> = what.split("; ").collect();
+                let mut packets = Vec::new();
+                for (at, sql) in statements.iter().enumerate() {
+                    match *sql {
+                        "START TRANSACTION" => status |= 1,
+                        "COMMIT" | "ROLLBACK" => status &= !1,
+                        _ => {}
+                    }
+                    let flags = status | if at + 1 < statements.len() { 0x8 } else { 0 };
+                    let Some(n) = sql.strip_prefix("SELECT ") else {
+                        packets.push(if sql.starts_with("CALL ") { err(1644, "signalled") } else { ok(flags) });
+                        continue;
+                    };
+                    let n = match n {
+                        "@@max_prepared_stmt_count" => String::from("16382"),
+                        // The one parameter, a BIGINT, is the end of the command.
+                        "?" => i64::from_le_bytes(command[command.len() - 8..].try_into().unwrap()).to_string(),
+                        n => String::from(n),
+                    };
+                    packets.extend([vec![1], column("n", 8)]);
+                    if is_binary && command[5] == 1 {
+                        (left, kept) = (2, n);
+                        packets.push(end(flags | 0x40));
+                    } else {
+                        packets.extend([row(&n, is_binary), end(flags)]);
+                    }
+                }
+                packets
+            }
+            _ => vec![ok(status)],
+        };
+        peer.send_in_pieces(&answer)?;
+    }
+    Ok(())
 }

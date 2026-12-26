@@ -29,7 +29,7 @@ An `async fn` is a state machine that says where it waits, which the compiler wr
 
 **What it cost.**
 
-- The driver's connection was 1,135 lines in `connection.rs` and `channel.rs`, and is 1,260 with both halves, of which 175 are the methods of the two; `Wire` has 346 more, which MySQL's half can share.
+- The driver's connection was 1,135 lines in `connection.rs` and `channel.rs`, and is 1,260 with both halves, of which 175 are the methods of the two; `Wire` has 346 more, which MySQL's half shares.
 - `live_check`, which calls both halves, took 1.62 MB before and 2.01 MB as soon as the options could open an async connection, still calling the plain half alone; so a program that uses `PostgresOptions` links the async half, whether it calls it or not.
 - A plain call makes a future and polls it once, on the stack and with no allocation, and each message read is a call through a few more of them.
   It wasn't measured; it stands beside a round trip to the server.
@@ -38,7 +38,7 @@ An `async fn` is a state machine that says where it waits, which the compiler wr
 
 ### What `keratine-db-wire` has, and why it is a crate
 
-MySQL's `packet.rs` has the same socket, TLS and failed writes as `channel.rs` had, so #209 can put its packets over the same `Wire`.
+MySQL's `packet.rs` has the same socket, TLS and failed writes as `channel.rs` had, so #209 put its packets over the same `Wire`.
 It is no part of `keratine-db`, which would then bring TLS to a program with SQLite alone.
 
 - **TLS is `ClientConnection` for both kinds**, where the plain half had `TlsStream`; so a handshake, an answer to a KeyUpdate and an alert go one way.
@@ -62,7 +62,7 @@ A login and a parameter of 40 MiB that the server doesn't take are dropped in th
 
 ### The checks run over both halves
 
-`keratine-db/testing` has `Db`, a `Database` or an `AsyncDatabase` behind one set of calls that block, so `live_check` and the driver's tests are written once and run over each; it has `drop_at` as well, and #209 can take both.
+`keratine-db/testing` has `Db`, a `Database` or an `AsyncDatabase` behind one set of calls that block, so `live_check` and the driver's tests are written once and run over each; it has `drop_at` as well, and MySQL's checks take both.
 It is for checks alone: an async transaction's work runs in a `block_on` inside another, which holds the thread.
 
 ### What the proof says, and what the tests have to
@@ -90,6 +90,62 @@ The tests that run over both halves met the bugs in `session.rs` in either.
 Every test of the two crates ran 10 times, eight harnesses at once, without a failure.
 
 **Not measured:** what the plain half pays for going through a future, and what the async one gains or costs beside it, which is for #213.
+
+## The MySQL driver's async half (#209)
+
+`MySqlOptions` is an `AsyncConnect`, so `drivers.open_async(&url, &reactor, config)` gives an `AsyncDatabase` over MySQL or MariaDB from the URL that `open` takes, by either scheme.
+Every option means the same, every way to log in and every `tls` works, and the messages of the errors are the same words.
+
+It is built as PostgreSQL's half is, above: `session.rs` has the sequence once, as `async fn`s over a `Wire`, `MySqlConnection` runs them with `now`, and `AsyncMySqlConnection` boxes them.
+`packet.rs` has a `Wire` where it had a socket or a `TlsStream`, and still takes packets with the proved `frame.rt`; no `.rt` module changed.
+What is MySQL's own:
+
+- **An error doesn't say whether a transaction is open**, so `in_transaction` gives `None` after one that may have changed it, and `ask_in_transaction` sends the COM_PING whose OK says it.
+  The plain half does both in one call, since it may wait there.
+  Which errors surely change nothing is decided in `session.rs`, so both halves ask as often: the test that counts the pings has one list of commands for the two.
+- **The statements that a connection keeps are closed in its goodbye**, a COM_STMT_CLOSE for each and COM_QUIT, now in one write and no longer in one each, since a drop on a reactor may try only once.
+- **COMMIT, ROLLBACK and the savepoints are one COM_QUERY each**, so the async half overrides the trait's defaults as the plain one does: `execute_batch` would turn multi-statements on and off around each.
+- **A read's buffer still grows with a large packet**, in place, so a read that was dropped leaves it as it is.
+- **Whether a login goes over TLS is asked of the `Wire`**, and is no argument beside it any more, so the test that the password goes as it is, and that no key is taken, logs in over TLS, where it had said so on a plain socket.
+- **Bytes behind the greeting are refused before the TLS handshake**, by the driver, which alone knows that the server has nothing to say there; a test sends some now.
+
+**What it cost.**
+`connection.rs` and `packet.rs` were 1,237 lines, and with both halves the four files are 1,388, of which 215 are the methods of the two.
+`live_check` as it was, which calls the plain half alone, took 1.57 MB before and 1.80 MB with this driver, so a program that uses `MySqlOptions` links the async half, whether it calls it or not.
+
+**A future that is dropped** leaves a connection that the pool closes, as over PostgreSQL.
+`a_statement_or_a_transaction_dropped_at_any_wait_leaves_no_connection_behind` drops six things at their first wait, their second and so on: a query, a prepared statement, a cursor between its fetches, a script of two statements, a CALL that fails, whose pool then asks what is open, and a transaction, in cleartext and over TLS, against a server that answers in five pieces.
+A login, with the question for `max_prepared_stmt_count` in it, and a statement of 40 MiB that the server doesn't take are dropped in the same way.
+`live_check` drops a query, a cursor, a procedure that fails in its transaction and a transaction against MySQL 8.4 and MariaDB 11, and then reads the table `FOR UPDATE`, which would wait for a transaction that was still there.
+
+**What the proof says, and what the tests have to.**
+The driver, its tests and its live check are proved memory safe, with no new contract, no answer by hand, no `unproved` and no `axioms`; the driver and its tests passed on their first proved build.
+The contracts of the four `.rt` modules hold as before ("What is proved about MySQL" in `proofs.md`).
+Bugs were planted for the rest, one at a time with the crate unproved, and a test failed for each:
+
+| Bug | Refused by |
+|---|---|
+| No COM_QUIT | `a_login_dropped_at_any_wait_closes_what_it_opened` |
+| The kept statements aren't closed at the end | `prepares_a_statement_used_twice_once`, `evicts_the_statement_used_longest_ago` |
+| A script's later results are left unread | `a_transaction_that_a_script_left_open_is_rolled_back_on_return`, `a_statement_or_a_transaction_dropped_at_any_wait_leaves_no_connection_behind` |
+| After an error the status before it is taken for the status still, or never is (two bugs) | `only_an_error_that_may_have_changed_the_transaction_asks_the_server`, `after_a_deadlock_the_transaction_runs_nothing_more` |
+| The futures take a status that isn't known for no transaction | the same two |
+| The futures can't ask what is open | the same two, and the one that drops at any wait |
+| No transaction is said to be open | the same three and two more |
+| A cursor stops after its first fetch | the one that drops at any wait |
+| What an earlier read brought is lost at a wait | the two that drop, `statements_that_wait_hold_no_thread` and two more |
+| Bytes behind the greeting are kept over the TLS handshake | `what_comes_before_the_tls_handshake_is_refused` |
+| `tls=required` goes on in clear, the host is never checked, or always (three bugs) | `tls_is_used_as_the_option_says` |
+| The login doesn't notice TLS | `over_tls_the_password_goes_as_it_is_and_no_key_is_taken` |
+| An RSA key is taken unasked | the same, `a_key_that_was_not_asked_for_is_refused_before_the_password` |
+| `open_async` takes a `tls_ca` with no TLS | `a_tls_option_with_no_tls_is_refused` |
+| The statements keep `connect_timeout` | `a_read_timeout_in_the_url_ends_the_wait_for_a_silent_server` and three more |
+| The check's limit stays for the statements | `a_check_leaves_the_statements_their_own_timeout` |
+
+The tests that run over both halves met the bugs in `session.rs` in either.
+Every test of the crate ran 10 times, eight harnesses at once, without a failure.
+
+**Not measured:** what an `AsyncDatabase` over MySQL gains or costs beside a `Database`, and what the plain half pays for going through a future, which are for #213.
 
 ## libSQL's async half (#211)
 

@@ -44,7 +44,7 @@ Run each from the worktree that holds the change, one at a time, since Bazel tak
 
 | Target | Command after `bazel run` | Passes when it prints |
 |---|---|---|
-| `//keratine-mysql:live_check` | `-- URL`, once for each MySQL and MariaDB URL that `servers.sh` printed | `all checks passed` |
+| `//keratine-mysql:live_check` | `-- URL`, once for each MySQL and MariaDB URL that `servers.sh` printed; it runs over the plain half and the async one, or with `plain` or `async` before the URL over that one alone | `all checks passed` |
 | `//keratine-postgres:live_check` | `-- URL`, which runs over the plain half and the async one | `all checks passed` |
 | `//keratine-libsql:live_check` | `-- URL [TOKEN]` | `all checks passed` |
 | `//keratine-migrate:live_check` | `-- URL [READER_URL]`, once for each server that `servers.sh` printed; it drops `keratine_migration`, which an `example-todo` on the same database writes again at its next start | `all checks passed` |
@@ -62,7 +62,7 @@ Run each from the worktree that holds the change, one at a time, since Bazel tak
 
 `servers.sh` gives a URL for the common path.
 `keratine-mysql/README.md` has a table for each authentication path and for TLS: the full path after `FLUSH PRIVILEGES`, the key given as a file, the wrong key, `tls=required` against the container's own CA, and the server refusing plain connections.
-Run those tables again when the change touches the handshake, authentication or TLS in the driver, or `kera-tls` itself, with the commands that the README gives.
+Run those tables again when the change touches the handshake, authentication or TLS in the driver, or `kera-tls` itself, with the commands that the README gives, which run each half by itself: only the first login after a `FLUSH PRIVILEGES` takes the full path, and only the first refusal is seen.
 A run that sets `require_secure_transport=ON` sets it `OFF` again afterwards, or the next session's plain checks fail for no reason of their own.
 
 ## 5. When one fails

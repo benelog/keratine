@@ -1,18 +1,22 @@
-use std::net::{TcpListener, TcpStream};
+use std::future::poll_fn;
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use keratine_db::{params, Connection, Database, DbError, Drivers, ErrorKind, Lock, PoolConfig, Value};
+use kera_async::{block_on, Reactor};
+use keratine_db::{params, AsyncDatabase, Connection, Database, DbError, Drivers, ErrorKind, Fetch, Lock, PoolConfig, Value};
+use keratine_db_testing::{certificate, drop_at, Db, Half};
 
 use crate::auth::{caching_sha2_password, native_password};
-use crate::connection::{authenticate, binary_values, text_values};
+use crate::session::{binary_values, text_values};
 use crate::fields::{put_lenenc, put_lenenc_bytes, Malformed, Reader};
 use crate::frame::{self, Inbox, OutOfOrder};
 use crate::protocol::{parse_err, BINARY_CHARSET, TYPE_DATETIME, TYPE_JSON, TYPE_LONGLONG, TYPE_NEWDECIMAL, TYPE_TIME, TYPE_TINY, TYPE_VAR_STRING, UNSIGNED_FLAG};
 use crate::replies::{parse_column, Column};
 use crate::rows::{binary_row, text_row};
 use crate::fake::{self, Answer, Script, Step};
-use crate::packet::Channel;
 use crate::{MySqlDriver, MySqlOptions, TlsMode};
 
 fn hex(bytes: &[u8]) -> String {
@@ -352,9 +356,16 @@ fn a_tls_option_with_no_tls_is_refused() {
     assert!(MySqlOptions::from_url("mysql://app@db.local/todo?tls=off").is_ok());
     // From code it is refused as it opens, before it connects: nothing listens at port 1.
     let built = MySqlOptions::new("127.0.0.1", 1, "app", "").tls_ca_file("/ca.pem");
-    let refused = built.open().err().unwrap();
-    assert_eq!(refused.kind(), ErrorKind::Usage, "{}", refused);
-    assert_eq!(built.tls(TlsMode::Required).open().err().unwrap().kind(), ErrorKind::Connection);
+    for half in halves() {
+        let refused = half.connect(&built).err().unwrap();
+        assert_eq!(refused.kind(), ErrorKind::Usage, "{}", refused);
+        assert_eq!(half.connect(&built.clone().tls(TlsMode::Required)).err().unwrap().kind(), ErrorKind::Connection);
+    }
+}
+
+/// Both halves of the driver, over each of which a test runs in turn.
+fn halves() -> Vec<Half> {
+    Half::both().unwrap()
 }
 
 const UPDATE: &str = "UPDATE t SET a = ? WHERE b = ?";
@@ -368,58 +379,64 @@ fn fake_server(script: Script) -> (MySqlOptions, std::thread::JoinHandle<fake::S
 
 #[test]
 fn prepares_a_statement_used_twice_once() {
-    let (options, server) = fake_server(Script { max_statements: 16382, forgets: false });
-    let mut connection = options.open().unwrap();
-    connection.execute(UPDATE, &[Value::Int(1), Value::Int(2)]).unwrap();
-    connection.execute(UPDATE, &[Value::Int(3), Value::Int(4)]).unwrap();
-    assert_eq!(connection.cached_statements(), 1);
-    drop(connection);
-    let seen = server.join().unwrap();
-    assert_eq!(seen.prepares, vec![UPDATE.to_string()]);
-    assert_eq!(seen.executes, 2);
-    // Closing the connection closes the statement that it kept.
-    assert_eq!(seen.closes, 1);
+    for half in halves() {
+        let (options, server) = fake_server(Script { max_statements: 16382, forgets: false });
+        let mut connection = half.connect(&options).unwrap();
+        connection.execute(UPDATE, &[Value::Int(1), Value::Int(2)]).unwrap();
+        connection.execute(UPDATE, &[Value::Int(3), Value::Int(4)]).unwrap();
+        drop(connection);
+        let seen = server.join().unwrap();
+        assert_eq!(seen.prepares, vec![UPDATE.to_string()]);
+        assert_eq!(seen.executes, 2);
+        // Closing the connection closes the statement that it kept.
+        assert_eq!(seen.closes, 1);
+    }
 }
 
 #[test]
 fn without_a_cache_each_use_prepares() {
-    let (options, server) = fake_server(Script { max_statements: 16382, forgets: false });
-    let mut connection = options.statement_cache(0).open().unwrap();
-    connection.execute(UPDATE, &[Value::Int(1), Value::Int(2)]).unwrap();
-    connection.execute(UPDATE, &[Value::Int(3), Value::Int(4)]).unwrap();
-    drop(connection);
-    let seen = server.join().unwrap();
-    assert_eq!(seen.prepares.len(), 2);
-    assert_eq!(seen.closes, 2);
+    for half in halves() {
+        let (options, server) = fake_server(Script { max_statements: 16382, forgets: false });
+        let mut connection = half.connect(&options.statement_cache(0)).unwrap();
+        connection.execute(UPDATE, &[Value::Int(1), Value::Int(2)]).unwrap();
+        connection.execute(UPDATE, &[Value::Int(3), Value::Int(4)]).unwrap();
+        drop(connection);
+        let seen = server.join().unwrap();
+        assert_eq!(seen.prepares.len(), 2);
+        assert_eq!(seen.closes, 2);
+    }
 }
 
 #[test]
 fn evicts_the_statement_used_longest_ago() {
-    // The server allows one statement, below the 8 asked for, so the cache holds one.
-    let (options, server) = fake_server(Script { max_statements: 1, forgets: false });
-    let mut connection = options.statement_cache(8).open().unwrap();
-    connection.execute(UPDATE, &[Value::Int(1), Value::Int(2)]).unwrap();
-    connection.execute(DELETE, &[Value::Int(1)]).unwrap();
-    connection.execute(UPDATE, &[Value::Int(1), Value::Int(2)]).unwrap();
-    assert_eq!(connection.cached_statements(), 1);
-    drop(connection);
-    let seen = server.join().unwrap();
-    assert_eq!(seen.prepares, vec![UPDATE.to_string(), DELETE.to_string(), UPDATE.to_string()]);
-    // Two closed on eviction, one when the connection closed.
-    assert_eq!(seen.closes, 3);
+    for half in halves() {
+        // The server allows one statement, below the 8 asked for, so the cache holds one.
+        let (options, server) = fake_server(Script { max_statements: 1, forgets: false });
+        let mut connection = half.connect(&options.statement_cache(8)).unwrap();
+        connection.execute(UPDATE, &[Value::Int(1), Value::Int(2)]).unwrap();
+        connection.execute(DELETE, &[Value::Int(1)]).unwrap();
+        connection.execute(UPDATE, &[Value::Int(1), Value::Int(2)]).unwrap();
+        drop(connection);
+        let seen = server.join().unwrap();
+        assert_eq!(seen.prepares, vec![UPDATE.to_string(), DELETE.to_string(), UPDATE.to_string()]);
+        // Two closed on eviction, one when the connection closed.
+        assert_eq!(seen.closes, 3);
+    }
 }
 
 #[test]
 fn prepares_again_when_the_server_forgot() {
-    let (options, server) = fake_server(Script { max_statements: 16382, forgets: true });
-    let mut connection = options.open().unwrap();
-    connection.execute(UPDATE, &[Value::Int(1), Value::Int(2)]).unwrap();
-    // The server answers this execution with error 1243, and the driver prepares the statement again.
-    connection.execute(UPDATE, &[Value::Int(3), Value::Int(4)]).unwrap();
-    drop(connection);
-    let seen = server.join().unwrap();
-    assert_eq!(seen.prepares.len(), 2);
-    assert_eq!(seen.executes, 3);
+    for half in halves() {
+        let (options, server) = fake_server(Script { max_statements: 16382, forgets: true });
+        let mut connection = half.connect(&options).unwrap();
+        connection.execute(UPDATE, &[Value::Int(1), Value::Int(2)]).unwrap();
+        // The server answers this execution with error 1243, and the driver prepares the statement again.
+        connection.execute(UPDATE, &[Value::Int(3), Value::Int(4)]).unwrap();
+        drop(connection);
+        let seen = server.join().unwrap();
+        assert_eq!(seen.prepares.len(), 2);
+        assert_eq!(seen.executes, 3);
+    }
 }
 
 #[test]
@@ -431,6 +448,7 @@ fn the_driver_reads_mysql_and_mariadb_urls() {
         let target = driver.connector(url).unwrap().target();
         assert_eq!((target.system.as_str(), target.host.as_deref(), target.port), ("mysql", Some("db.local"), Some(3307)));
         assert_eq!(target.namespace.as_deref(), Some("shop"));
+        assert_eq!(driver.async_connector(url).unwrap().target(), target);
     }
     // Opening the pool connects to nothing until a statement runs.
     let db = Drivers::new().with(driver).open("mysql://kera@127.0.0.1:1/x", PoolConfig::default()).unwrap();
@@ -502,79 +520,124 @@ fn key_packet() -> Step {
     Step::Send([&[1u8][..], SERVER_KEY.as_bytes()].concat())
 }
 
-/// Logs in to a server that plays `steps`: how it went, and what the client sent after its handshake response.
-fn login(options: impl FnOnce(MySqlOptions) -> MySqlOptions, steps: Vec<Step>) -> (Result<(), DbError>, Vec<Vec<u8>>) {
+/// Logs in to a server that plays `steps`, over TLS or not: how it went, and what the client sent after its handshake
+/// response.
+fn login(half: &Half, over_tls: bool, options: impl FnOnce(MySqlOptions) -> MySqlOptions, steps: Vec<Step>) -> (Result<(), DbError>, Vec<Vec<u8>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let server = fake::log_in(listener, steps);
+    let server = fake::log_in(listener, over_tls, steps);
     let base = MySqlOptions::new("127.0.0.1", port, "app", "secret").statement_cache(0).connect_timeout(Duration::from_secs(5));
-    let opened = options(base).open().map(|_| ());
+    let opened = half.connect(&options(if over_tls { with_the_fakes_ca(base) } else { base })).map(|_| ());
     (opened, server.join().unwrap())
 }
 
 #[test]
 fn a_key_that_was_asked_for_encrypts_the_password() {
-    let steps = vec![Step::Send(vec![1, 4]), Step::Read, key_packet(), Step::Read, Step::Send(fake::OK.to_vec())];
-    let (opened, sent) = login(|options| options.allow_public_key_retrieval(true), steps);
-    opened.unwrap();
-    // The request for the key, and the password encrypted to it.
-    assert_eq!(sent[0], vec![2]);
-    assert_eq!(sent[1].len(), 256);
-    assert_eq!(sent.len(), 2);
+    for half in halves() {
+        let steps = vec![Step::Send(vec![1, 4]), Step::Read, key_packet(), Step::Read, Step::Send(fake::OK.to_vec())];
+        let (opened, sent) = login(&half, false, |options| options.allow_public_key_retrieval(true), steps);
+        opened.unwrap();
+        // The request for the key, and the password encrypted to it.
+        assert_eq!(sent[0], vec![2]);
+        assert_eq!(sent[1].len(), 256);
+        assert_eq!(sent.len(), 2);
+    }
 }
 
 #[test]
 fn a_key_that_was_not_asked_for_is_refused_before_the_password() {
-    // Whether or not the option would have let the driver ask.
-    for allowed in [false, true] {
-        let (opened, sent) = login(|options| options.allow_public_key_retrieval(allowed), vec![key_packet()]);
-        assert!(sent.is_empty(), "{} packets, the first of {} bytes", sent.len(), sent[0].len());
-        let refused = opened.unwrap_err();
-        assert_eq!(refused.kind(), ErrorKind::Connection);
-        assert!(refused.message().contains("didn't ask for"), "{}", refused.message());
+    for half in halves() {
+        // Whether or not the option would have let the driver ask.
+        for allowed in [false, true] {
+            let (opened, sent) = login(&half, false, |options| options.allow_public_key_retrieval(allowed), vec![key_packet()]);
+            assert!(sent.is_empty(), "{} packets, the first of {} bytes", sent.len(), sent[0].len());
+            let refused = opened.unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::Connection);
+            assert!(refused.message().contains("didn't ask for"), "{}", refused.message());
+        }
+        // With a configured key, whether before the driver used it or after.
+        let (opened, sent) = login(&half, false, |options| options.server_public_key(SERVER_KEY), vec![key_packet()]);
+        assert!(opened.is_err() && sent.is_empty());
+        let (opened, sent) = login(&half, false, |options| options.server_public_key(SERVER_KEY), vec![Step::Send(vec![1, 4]), Step::Read, key_packet()]);
+        assert!(opened.is_err());
+        assert_eq!(sent.len(), 1);
+        // One request takes one key.
+        let twice = vec![Step::Send(vec![1, 4]), Step::Read, key_packet(), Step::Read, key_packet()];
+        let (opened, sent) = login(&half, false, |options| options.allow_public_key_retrieval(true), twice);
+        assert!(opened.is_err());
+        assert_eq!(sent.iter().map(|packet: &Vec<u8>| packet.len()).collect::<Vec<usize>>(), vec![1, 256]);
+        // A switch of plugins, which starts the exchange again, ends the request.
+        let switch = [&[0xfeu8][..], b"caching_sha2_password\0ABCDEFGHIJKLMNOPQRST\0"].concat();
+        let switched = vec![Step::Send(vec![1, 4]), Step::Read, Step::Send(switch), Step::Read, key_packet()];
+        let (opened, sent) = login(&half, false, |options| options.allow_public_key_retrieval(true), switched);
+        assert!(opened.is_err());
+        assert_eq!(sent.iter().map(|packet: &Vec<u8>| packet.len()).collect::<Vec<usize>>(), vec![1, 32]);
     }
-    // With a configured key, whether before the driver used it or after.
-    let (opened, sent) = login(|options| options.server_public_key(SERVER_KEY), vec![key_packet()]);
-    assert!(opened.is_err() && sent.is_empty());
-    let (opened, sent) = login(|options| options.server_public_key(SERVER_KEY), vec![Step::Send(vec![1, 4]), Step::Read, key_packet()]);
-    assert!(opened.is_err());
-    assert_eq!(sent.len(), 1);
-    // One request takes one key.
-    let twice = vec![Step::Send(vec![1, 4]), Step::Read, key_packet(), Step::Read, key_packet()];
-    let (opened, sent) = login(|options| options.allow_public_key_retrieval(true), twice);
-    assert!(opened.is_err());
-    assert_eq!(sent.iter().map(|packet: &Vec<u8>| packet.len()).collect::<Vec<usize>>(), vec![1, 256]);
-    // A switch of plugins, which starts the exchange again, ends the request.
-    let switch = [&[0xfeu8][..], b"caching_sha2_password\0ABCDEFGHIJKLMNOPQRST\0"].concat();
-    let switched = vec![Step::Send(vec![1, 4]), Step::Read, Step::Send(switch), Step::Read, key_packet()];
-    let (opened, sent) = login(|options| options.allow_public_key_retrieval(true), switched);
-    assert!(opened.is_err());
-    assert_eq!(sent.iter().map(|packet: &Vec<u8>| packet.len()).collect::<Vec<usize>>(), vec![1, 32]);
 }
 
 #[test]
 fn over_tls_the_password_goes_as_it_is_and_no_key_is_taken() {
-    // The exchange after a TLS handshake, on a plain socket: `is_tls` is what `authenticate` goes by.
-    let run = |steps: Vec<Step>| {
+    for half in halves() {
+        let run = |steps: Vec<Step>| login(&half, true, |options| options.allow_public_key_retrieval(true), steps);
+        let (outcome, sent) = run(vec![Step::Send(vec![1, 4]), Step::Read, Step::Send(fake::OK.to_vec())]);
+        outcome.unwrap();
+        assert_eq!(sent, vec![b"secret\0".to_vec()]);
+        let (outcome, sent) = run(vec![key_packet()]);
+        assert!(outcome.is_err() && sent.is_empty());
+        let (outcome, sent) = run(vec![Step::Send(vec![1, 4]), Step::Read, key_packet()]);
+        assert!(outcome.is_err());
+        assert_eq!(sent.len(), 1);
+    }
+}
+
+#[test]
+fn tls_is_used_as_the_option_says() {
+    for half in halves() {
+        // This server offers none.
+        let (options, server) = fake_server(Script { max_statements: 16382, forgets: false });
+        half.connect(&options.tls(TlsMode::Preferred)).unwrap().execute(UPDATE, &[Value::Int(1), Value::Int(2)]).unwrap();
+        assert_eq!(server.join().unwrap().executes, 1);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = fake::play(listener, steps);
-        let options = MySqlOptions::new("127.0.0.1", port, "app", "secret").allow_public_key_retrieval(true);
-        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut channel = Channel::new(stream).unwrap();
-        let outcome = authenticate(&mut channel, &options, "caching_sha2_password".to_string(), b"abcdefghijklmnopqrst".to_vec(), true);
-        drop(channel);
-        (outcome, server.join().unwrap())
-    };
-    let (outcome, sent) = run(vec![Step::Send(vec![1, 4]), Step::Read, Step::Send(fake::OK.to_vec())]);
-    outcome.unwrap();
-    assert_eq!(sent, vec![b"secret\0".to_vec()]);
-    let (outcome, sent) = run(vec![key_packet()]);
-    assert!(outcome.is_err() && sent.is_empty());
-    let (outcome, sent) = run(vec![Step::Send(vec![1, 4]), Step::Read, key_packet()]);
-    assert!(outcome.is_err());
-    assert_eq!(sent.len(), 1);
+        let options = MySqlOptions::new("127.0.0.1", listener.local_addr().unwrap().port(), "app", "").tls(TlsMode::Required);
+        let _server = fake::greet(listener);
+        let refused = half.connect(&options).err().unwrap();
+        assert_eq!(refused.message(), "TLS is required, and the MySQL server doesn't offer it");
+
+        // These do, and the certificate has to lead to a CA that is trusted and name the host, each unless it is told not to.
+        let (options, _seen) = slow_server(true, Duration::ZERO);
+        half.connect(&options.clone().tls(TlsMode::Preferred)).unwrap();
+        let (elsewhere, _seen) = slow_server_at("127.0.0.2", true, Duration::ZERO);
+        let refused = half.connect(&elsewhere).err().unwrap();
+        assert!(refused.message().contains("the TLS handshake with the MySQL server failed"), "{}", refused);
+        half.connect(&elsewhere.tls_verify_host(false)).unwrap();
+    }
+}
+
+#[test]
+fn what_comes_before_the_tls_handshake_is_refused() {
+    for half in halves() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let options = MySqlOptions::new("127.0.0.1", listener.local_addr().unwrap().port(), "app", "");
+        let server = fake::hasty_before_tls(listener);
+        let refused = half.connect(&with_the_fakes_ca(options)).err().unwrap();
+        assert_eq!((refused.kind(), refused.message()), (ErrorKind::Connection, "the MySQL server sent data before the TLS handshake"));
+        assert!(!server.join().unwrap());
+    }
+}
+
+#[test]
+fn either_connection_says_what_it_is_and_what_it_keeps() {
+    for over_tls in [false, true] {
+        let (options, _seen) = slow_server(over_tls, Duration::ZERO);
+        let options = options.statement_cache(8);
+        let mut plain = options.open().unwrap();
+        plain.query("SELECT ?", &[Value::Int(1)]).unwrap();
+        assert_eq!((plain.server_version(), plain.tls_cipher_suite().is_some(), plain.cached_statements()), ("8.4.0-fake", over_tls, 1));
+        let reactor = Reactor::start().unwrap();
+        let mut waiting = block_on(options.open_async(&reactor)).unwrap();
+        block_on(keratine_db::AsyncConnection::query(&mut waiting, "SELECT ?", &[Value::Int(1)])).unwrap();
+        assert_eq!((waiting.server_version(), waiting.tls_cipher_suite().is_some(), waiting.cached_statements()), ("8.4.0-fake", over_tls, 1));
+    }
 }
 
 /// The status flags of a session in autocommit mode, outside a transaction and inside one.
@@ -582,110 +645,118 @@ const IDLE: u16 = 0x2;
 const OPEN: u16 = 0x3;
 
 /// A pool of one over a server that gives `answers`, command by command.
-fn pool_over(answers: Vec<Answer>) -> (Database, JoinHandle<Vec<String>>) {
-    pool_with(answers, |options| options)
+fn pool_over(half: &Half, answers: Vec<Answer>) -> (Db, JoinHandle<Vec<String>>) {
+    pool_with(half, answers, |options| options)
 }
 
-fn pool_with(answers: Vec<Answer>, options: impl FnOnce(MySqlOptions) -> MySqlOptions) -> (Database, JoinHandle<Vec<String>>) {
+fn pool_with(half: &Half, answers: Vec<Answer>, options: impl FnOnce(MySqlOptions) -> MySqlOptions) -> (Db, JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = fake::converse(listener, answers);
     let base = MySqlOptions::new("127.0.0.1", port, "app", "").statement_cache(0);
-    (Database::new(options(base), PoolConfig { max_connections: 1, ..PoolConfig::default() }), server)
+    (half.pool(options(base), PoolConfig { max_connections: 1, ..PoolConfig::default() }), server)
 }
 
 #[test]
 fn a_transaction_that_a_script_left_open_is_rolled_back_on_return() {
-    let script = "BEGIN; INSERT INTO t VALUES (1); INSERT INTO t VALUES (1); COMMIT";
-    let more = 0x8;
-    let (db, server) = pool_over(vec![
-        Answer::at_once(fake::ok(IDLE)),
-        Answer { after: Duration::ZERO, packets: vec![fake::ok(OPEN | more), fake::ok(OPEN | more), fake::err(1062, "Duplicate entry")] },
-        // An EOF as servers before CLIENT_DEPRECATE_EOF send it: the header, warnings and the status.
-        Answer::at_once(vec![0xfe, 0, 0, OPEN as u8, 0]),
-        Answer::at_once(fake::ok(IDLE)),
-        Answer::at_once(fake::ok(IDLE)),
-    ]);
-    assert!(db.execute_batch(script).unwrap_err().is_unique_violation());
-    db.execute("DELETE FROM t", params![]).unwrap();
-    drop(db);
-    assert_eq!(server.join().unwrap(), vec!["OPTION 0", script, "OPTION 1", "ROLLBACK", "DELETE FROM t"]);
+    for half in halves() {
+        let script = "BEGIN; INSERT INTO t VALUES (1); INSERT INTO t VALUES (1); COMMIT";
+        let more = 0x8;
+        let (db, server) = pool_over(&half, vec![
+            Answer::at_once(fake::ok(IDLE)),
+            Answer { after: Duration::ZERO, packets: vec![fake::ok(OPEN | more), fake::ok(OPEN | more), fake::err(1062, "Duplicate entry")] },
+            // An EOF as servers before CLIENT_DEPRECATE_EOF send it: the header, warnings and the status.
+            Answer::at_once(vec![0xfe, 0, 0, OPEN as u8, 0]),
+            Answer::at_once(fake::ok(IDLE)),
+            Answer::at_once(fake::ok(IDLE)),
+        ]);
+        assert!(db.execute_batch(script).unwrap_err().is_unique_violation());
+        db.execute("DELETE FROM t", params![]).unwrap();
+        drop(db);
+        assert_eq!(server.join().unwrap(), vec!["OPTION 0", script, "OPTION 1", "ROLLBACK", "DELETE FROM t"]);
+    }
 }
 
 #[test]
 fn only_an_error_that_may_have_changed_the_transaction_asks_the_server() {
-    let (db, server) = pool_over(vec![
-        // A refused change of rows opens no transaction, so nothing is asked.
-        Answer::at_once(fake::err(1062, "Duplicate entry")),
-        Answer::at_once(fake::err(1146, "no such table")),
-        // A procedure may have started one before it failed, and the error doesn't say.
-        Answer::at_once(fake::err(1644, "signalled")),
-        Answer::at_once(fake::ok(OPEN)),
-        Answer::at_once(fake::ok(IDLE)),
-        Answer::at_once(fake::err(1644, "signalled")),
-        Answer::at_once(fake::ok(IDLE)),
-        Answer::at_once(fake::ok(IDLE)),
-    ]);
-    assert!(db.execute("INSERT INTO t VALUES (1)", params![]).is_err());
-    assert!(db.query(" select * from missing", params![]).is_err());
-    assert!(db.execute("CALL opens()", params![]).is_err());
-    assert!(db.execute("CALL fails()", params![]).is_err());
-    db.execute("DELETE FROM t", params![]).unwrap();
-    drop(db);
-    let expected = vec!["INSERT INTO t VALUES (1)", " select * from missing", "CALL opens()", "PING", "ROLLBACK", "CALL fails()", "PING", "DELETE FROM t"];
-    assert_eq!(server.join().unwrap(), expected);
+    for half in halves() {
+        let (db, server) = pool_over(&half, vec![
+            // A refused change of rows opens no transaction, so nothing is asked.
+            Answer::at_once(fake::err(1062, "Duplicate entry")),
+            Answer::at_once(fake::err(1146, "no such table")),
+            // A procedure may have started one before it failed, and the error doesn't say.
+            Answer::at_once(fake::err(1644, "signalled")),
+            Answer::at_once(fake::ok(OPEN)),
+            Answer::at_once(fake::ok(IDLE)),
+            Answer::at_once(fake::err(1644, "signalled")),
+            Answer::at_once(fake::ok(IDLE)),
+            Answer::at_once(fake::ok(IDLE)),
+        ]);
+        assert!(db.execute("INSERT INTO t VALUES (1)", params![]).is_err());
+        assert!(db.query(" select * from missing", params![]).is_err());
+        assert!(db.execute("CALL opens()", params![]).is_err());
+        assert!(db.execute("CALL fails()", params![]).is_err());
+        db.execute("DELETE FROM t", params![]).unwrap();
+        drop(db);
+        let expected = vec!["INSERT INTO t VALUES (1)", " select * from missing", "CALL opens()", "PING", "ROLLBACK", "CALL fails()", "PING", "DELETE FROM t"];
+        assert_eq!(server.join().unwrap(), expected);
+    }
 }
 
 #[test]
 fn a_late_reply_is_not_read_as_the_next_statements() {
-    let mut late = fake::ok(OPEN);
-    late[1] = 5; // rows changed
-    let answers = vec![Answer::at_once(fake::ok(OPEN)), Answer { after: Duration::from_millis(300), packets: vec![late] }];
-    let (db, server) = pool_with(answers, |options| options.read_timeout(Duration::from_millis(100)));
-    let mut second = None;
-    let outcome: Result<(), DbError> = db.transaction(|tx| {
-        let late = tx.execute("UPDATE a", params![]).unwrap_err();
-        assert_eq!(late.kind(), ErrorKind::Connection);
-        assert!(late.message().contains("for 100 ms (read_timeout)"), "{}", late);
-        // By now the reply to the first UPDATE has come, and is all that there is to read.
-        std::thread::sleep(Duration::from_millis(500));
-        second = Some(tx.execute("UPDATE b", params![]));
-        Ok(())
-    });
-    assert_eq!(second.unwrap().unwrap_err().kind(), ErrorKind::Connection);
-    assert_eq!(outcome.unwrap_err().kind(), ErrorKind::Connection);
-    drop(db);
-    assert_eq!(server.join().unwrap(), vec!["START TRANSACTION", "UPDATE a"]);
+    for half in halves() {
+        let mut late = fake::ok(OPEN);
+        late[1] = 5; // rows changed
+        let answers = vec![Answer::at_once(fake::ok(OPEN)), Answer { after: Duration::from_millis(300), packets: vec![late] }];
+        let (db, server) = pool_with(&half, answers, |options| options.read_timeout(Duration::from_millis(100)));
+        let mut second = None;
+        let outcome: Result<(), DbError> = db.transaction(|tx| {
+            let late = tx.execute("UPDATE a", params![]).unwrap_err();
+            assert_eq!(late.kind(), ErrorKind::Connection);
+            assert!(late.message().contains("for 100 ms (read_timeout)"), "{}", late);
+            // By now the reply to the first UPDATE has come, and is all that there is to read.
+            std::thread::sleep(Duration::from_millis(500));
+            second = Some(tx.execute("UPDATE b", params![]));
+            Ok(())
+        });
+        assert_eq!(second.unwrap().unwrap_err().kind(), ErrorKind::Connection);
+        assert_eq!(outcome.unwrap_err().kind(), ErrorKind::Connection);
+        drop(db);
+        assert_eq!(server.join().unwrap(), vec!["START TRANSACTION", "UPDATE a"]);
+    }
 }
 
 #[test]
 fn after_a_deadlock_the_transaction_runs_nothing_more() {
-    let (db, server) = pool_over(vec![
-        Answer::at_once(fake::ok(OPEN)),
-        // A duplicate key undoes its statement alone, which the driver knows without asking.
-        Answer::at_once(fake::err(1062, "Duplicate entry")),
-        Answer::at_once(fake::ok(OPEN)),
-        // A lock wait that ran out may or may not have ended the transaction; here it hasn't.
-        Answer::at_once(fake::err(1205, "Lock wait timeout exceeded")),
-        Answer::at_once(fake::ok(OPEN)),
-        Answer::at_once(fake::ok(OPEN)),
-        Answer::at_once(fake::err(1213, "Deadlock found")),
-        Answer::at_once(fake::ok(IDLE)),
-        Answer::at_once(fake::ok(IDLE)),
-    ]);
-    let outcome: Result<(), DbError> = db.transaction(|tx| {
-        assert!(tx.execute("INSERT a", params![]).unwrap_err().is_unique_violation());
-        tx.execute("INSERT b", params![])?;
-        assert_eq!(tx.execute("UPDATE c", params![]).unwrap_err().code(), Some(1205));
-        tx.execute("INSERT d", params![])?;
-        assert_eq!(tx.execute("UPDATE e", params![]).unwrap_err().code(), Some(1213));
-        assert!(tx.execute("INSERT f", params![]).is_err());
-        Ok(())
-    });
-    assert!(outcome.unwrap_err().is_concurrency_failure());
-    drop(db);
-    let expected = vec!["START TRANSACTION", "INSERT a", "INSERT b", "UPDATE c", "PING", "INSERT d", "UPDATE e", "PING", "ROLLBACK"];
-    assert_eq!(server.join().unwrap(), expected);
+    for half in halves() {
+        let (db, server) = pool_over(&half, vec![
+            Answer::at_once(fake::ok(OPEN)),
+            // A duplicate key undoes its statement alone, which the driver knows without asking.
+            Answer::at_once(fake::err(1062, "Duplicate entry")),
+            Answer::at_once(fake::ok(OPEN)),
+            // A lock wait that ran out may or may not have ended the transaction; here it hasn't.
+            Answer::at_once(fake::err(1205, "Lock wait timeout exceeded")),
+            Answer::at_once(fake::ok(OPEN)),
+            Answer::at_once(fake::ok(OPEN)),
+            Answer::at_once(fake::err(1213, "Deadlock found")),
+            Answer::at_once(fake::ok(IDLE)),
+            Answer::at_once(fake::ok(IDLE)),
+        ]);
+        let outcome: Result<(), DbError> = db.transaction(|tx| {
+            assert!(tx.execute("INSERT a", params![]).unwrap_err().is_unique_violation());
+            tx.execute("INSERT b", params![])?;
+            assert_eq!(tx.execute("UPDATE c", params![]).unwrap_err().code(), Some(1205));
+            tx.execute("INSERT d", params![])?;
+            assert_eq!(tx.execute("UPDATE e", params![]).unwrap_err().code(), Some(1213));
+            assert!(tx.execute("INSERT f", params![]).is_err());
+            Ok(())
+        });
+        assert!(outcome.unwrap_err().is_concurrency_failure());
+        drop(db);
+        let expected = vec!["START TRANSACTION", "INSERT a", "INSERT b", "UPDATE c", "PING", "INSERT d", "UPDATE e", "PING", "ROLLBACK"];
+        assert_eq!(server.join().unwrap(), expected);
+    }
 }
 
 /// A pool of one that checks its connection at every use, over a server that answers one statement and then says
@@ -738,15 +809,18 @@ fn a_check_leaves_the_statements_their_own_timeout() {
 
 #[test]
 fn connecting_ends_within_its_timeout_to_the_last_answer() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    // The login passes, and SELECT @@max_prepared_stmt_count, which the statement cache asks, gets no answer for 3 s.
-    let _server = fake::converse(listener, vec![Answer { after: Duration::from_secs(3), packets: Vec::new() }]);
-    let started = Instant::now();
-    let failed = MySqlOptions::new("127.0.0.1", port, "app", "").connect_timeout(Duration::from_millis(200)).open().err().unwrap();
-    assert_eq!(failed.kind(), ErrorKind::Connection);
-    assert_eq!(failed.message(), "the MySQL server sent nothing for 200 ms (connect_timeout)");
-    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    for half in halves() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // The login passes, and SELECT @@max_prepared_stmt_count, which the statement cache asks, gets no answer for 3 s.
+        let _server = fake::converse(listener, vec![Answer { after: Duration::from_secs(3), packets: Vec::new() }]);
+        let started = Instant::now();
+        let options = MySqlOptions::new("127.0.0.1", port, "app", "").connect_timeout(Duration::from_millis(200));
+        let failed = half.connect(&options).err().unwrap();
+        assert_eq!(failed.kind(), ErrorKind::Connection);
+        assert_eq!(failed.message(), "the MySQL server sent nothing for 200 ms (connect_timeout)");
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    }
 }
 
 #[test]
@@ -772,38 +846,42 @@ fn urls_set_the_timeouts() {
 
 #[test]
 fn a_read_timeout_in_the_url_ends_the_wait_for_a_silent_server() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    // The login passes, and the statement gets no answer.
-    let server = fake::converse(listener, Vec::new());
-    let url = format!("mysql://app@127.0.0.1:{}/todo?statement_cache=0&read_timeout=1", port);
-    let db = Drivers::new().with(MySqlDriver).open(&url, PoolConfig::default()).unwrap();
-    let started = Instant::now();
-    let silent = db.execute("DELETE FROM t", params![]).unwrap_err();
-    assert_eq!(silent.kind(), ErrorKind::Connection);
-    assert_eq!(silent.message(), "the MySQL server sent nothing for 1 s (read_timeout), and may still finish the statement");
-    let took = started.elapsed();
-    assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(5), "{:?}", took);
-    // The connection is closed and not kept, which ends the server's side.
-    assert_eq!(server.join().unwrap(), vec!["DELETE FROM t"]);
-    assert_eq!(db.state().idle, 0);
+    for half in halves() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // The login passes, and the statement gets no answer.
+        let server = fake::converse(listener, Vec::new());
+        let url = format!("mysql://app@127.0.0.1:{}/todo?statement_cache=0&read_timeout=1", port);
+        let db = half.open(&Drivers::new().with(MySqlDriver), &url, PoolConfig::default()).unwrap();
+        let started = Instant::now();
+        let silent = db.execute("DELETE FROM t", params![]).unwrap_err();
+        assert_eq!(silent.kind(), ErrorKind::Connection);
+        assert_eq!(silent.message(), "the MySQL server sent nothing for 1 s (read_timeout), and may still finish the statement");
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(5), "{:?}", took);
+        // The connection is closed and not kept, which ends the server's side.
+        assert_eq!(server.join().unwrap(), vec!["DELETE FROM t"]);
+        assert_eq!(db.state().idle, 0);
+    }
 }
 
 #[test]
 fn a_connect_timeout_in_the_url_ends_the_wait_for_a_greeting() {
-    // The system takes the connection, and nobody greets it.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("mysql://app@127.0.0.1:{}/todo?connect_timeout=1", listener.local_addr().unwrap().port());
-    let started = Instant::now();
-    let silent = MySqlOptions::from_url(&url).unwrap().open().err().unwrap();
-    assert_eq!(silent.kind(), ErrorKind::Connection);
-    assert_eq!(silent.message(), "the MySQL server sent nothing for 1 s (connect_timeout)");
-    let took = started.elapsed();
-    assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(5), "{:?}", took);
+    for half in halves() {
+        // The system takes the connection, and nobody greets it.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("mysql://app@127.0.0.1:{}/todo?connect_timeout=1", listener.local_addr().unwrap().port());
+        let started = Instant::now();
+        let silent = half.connect(&MySqlOptions::from_url(&url).unwrap()).err().unwrap();
+        assert_eq!(silent.kind(), ErrorKind::Connection);
+        assert_eq!(silent.message(), "the MySQL server sent nothing for 1 s (connect_timeout)");
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(5), "{:?}", took);
+    }
 }
 
 /// A pool of one over `fake::deaf`, over TLS or not, whose statements have `limit` for each wait.
-fn pool_that_goes_deaf(over_tls: bool, limit: Duration) -> (Database, JoinHandle<usize>) {
+fn pool_that_goes_deaf(half: &Half, over_tls: bool, limit: Duration) -> (Db, JoinHandle<usize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = fake::deaf(listener, over_tls);
@@ -811,35 +889,37 @@ fn pool_that_goes_deaf(over_tls: bool, limit: Duration) -> (Database, JoinHandle
     if over_tls {
         options = with_the_fakes_ca(options);
     }
-    (Database::new(options, PoolConfig { max_connections: 1, ..PoolConfig::default() }), server)
+    (half.pool(options, PoolConfig { max_connections: 1, ..PoolConfig::default() }), server)
 }
 
 fn with_the_fakes_ca(options: MySqlOptions) -> MySqlOptions {
     let base = std::env::var("TEST_TMPDIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
     let path = format!("{}/keratine-ca-{}.pem", base, std::process::id());
-    std::fs::write(&path, fake::CA_PEM).unwrap();
+    std::fs::write(&path, certificate::CA_PEM).unwrap();
     options.tls(TlsMode::Required).tls_ca_file(&path)
 }
 
 #[test]
 fn a_silent_server_is_named_with_the_limit_over_tls_too() {
-    let (db, server) = pool_that_goes_deaf(true, Duration::from_millis(500));
-    let silent = db.execute("DELETE FROM t", params![]).unwrap_err();
-    assert_eq!(silent.kind(), ErrorKind::Connection);
-    assert_eq!(silent.message(), "the MySQL server sent nothing for 500 ms (read_timeout), and may still finish the statement");
-    db.execute("DELETE FROM t", params![]).unwrap();
-    drop(db);
-    assert_eq!(server.join().unwrap(), 1);
+    for half in halves() {
+        let (db, server) = pool_that_goes_deaf(&half, true, Duration::from_millis(500));
+        let silent = db.execute("DELETE FROM t", params![]).unwrap_err();
+        assert_eq!(silent.kind(), ErrorKind::Connection);
+        assert_eq!(silent.message(), "the MySQL server sent nothing for 500 ms (read_timeout), and may still finish the statement");
+        db.execute("DELETE FROM t", params![]).unwrap();
+        drop(db);
+        assert_eq!(server.join().unwrap(), 1);
 
-    // Silent in the TLS handshake, which `connect_timeout` bounds.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let options = MySqlOptions::new("127.0.0.1", listener.local_addr().unwrap().port(), "app", "").connect_timeout(Duration::from_millis(200));
-    let server = fake::silent_before_tls(listener);
-    let silent = with_the_fakes_ca(options).open().err().unwrap();
-    assert_eq!(silent.kind(), ErrorKind::Connection);
-    assert!(silent.message().contains("the MySQL server sent nothing for 200 ms (connect_timeout)"), "{}", silent);
-    assert!(!silent.message().contains("os error"), "{}", silent);
-    server.join().unwrap();
+        // Silent in the TLS handshake, which `connect_timeout` bounds.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let options = MySqlOptions::new("127.0.0.1", listener.local_addr().unwrap().port(), "app", "").connect_timeout(Duration::from_millis(200));
+        let server = fake::silent_before_tls(listener);
+        let silent = half.connect(&with_the_fakes_ca(options)).err().unwrap();
+        assert_eq!(silent.kind(), ErrorKind::Connection);
+        assert!(silent.message().contains("the MySQL server sent nothing for 200 ms (connect_timeout)"), "{}", silent);
+        assert!(!silent.message().contains("os error"), "{}", silent);
+        server.join().unwrap();
+    }
 }
 
 /// More than both sockets hold: Linux lets one hold 4 MiB to send and 32 MiB that nobody has read, by default at most.
@@ -847,54 +927,60 @@ const TOO_MUCH: usize = 40 << 20;
 
 #[test]
 fn a_server_that_takes_no_more_bytes_is_given_up_within_the_limit() {
-    for over_tls in [false, true] {
-        let (db, server) = pool_that_goes_deaf(over_tls, Duration::from_secs(2));
-        let large = [Value::Blob(vec![7u8; TOO_MUCH])];
-        let started = Instant::now();
-        let stuck = db.execute("INSERT INTO t VALUES (?)", &large[..]).unwrap_err();
-        let took = started.elapsed();
-        assert_eq!(stuck.kind(), ErrorKind::Connection, "{}", stuck);
-        assert_eq!(stuck.message(), "the MySQL server took nothing more for 2 s (read_timeout)");
-        // One wait, however little room the buffers had left.
-        assert!(took >= Duration::from_millis(1900) && took < Duration::from_millis(3800), "{:?}", took);
-        assert_eq!(db.state().idle, 0);
-        db.execute("DELETE FROM t", params![]).unwrap();
-        drop(db);
-        assert_eq!(server.join().unwrap(), 1);
+    for half in halves() {
+        for over_tls in [false, true] {
+            let (db, server) = pool_that_goes_deaf(&half, over_tls, Duration::from_secs(2));
+            let large = [Value::Blob(vec![7u8; TOO_MUCH])];
+            let started = Instant::now();
+            let stuck = db.execute("INSERT INTO t VALUES (?)", &large[..]).unwrap_err();
+            let took = started.elapsed();
+            assert_eq!(stuck.kind(), ErrorKind::Connection, "{}", stuck);
+            assert_eq!(stuck.message(), "the MySQL server took nothing more for 2 s (read_timeout)");
+            // One wait, however little room the buffers had left.
+            assert!(took >= Duration::from_millis(1900) && took < Duration::from_millis(3800), "{:?}", took);
+            assert_eq!(db.state().idle, 0);
+            db.execute("DELETE FROM t", params![]).unwrap();
+            drop(db);
+            assert_eq!(server.join().unwrap(), 1);
+        }
     }
 }
 
 #[test]
 fn a_login_that_the_server_takes_no_more_of_ends_within_connect_timeout() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let _server = fake::greet(listener);
-    let options = MySqlOptions::new("127.0.0.1", port, &"x".repeat(TOO_MUCH), "").connect_timeout(Duration::from_secs(1));
-    let started = Instant::now();
-    let stuck = options.open().err().unwrap();
-    assert_eq!(stuck.message(), "the MySQL server took nothing more for 1 s (connect_timeout)");
-    assert!(started.elapsed() < Duration::from_millis(1900), "{:?}", started.elapsed());
+    for half in halves() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _server = fake::greet(listener);
+        let options = MySqlOptions::new("127.0.0.1", port, &"x".repeat(TOO_MUCH), "").connect_timeout(Duration::from_secs(1));
+        let started = Instant::now();
+        let stuck = half.connect(&options).err().unwrap();
+        assert_eq!(stuck.message(), "the MySQL server took nothing more for 1 s (connect_timeout)");
+        assert!(started.elapsed() < Duration::from_millis(1900), "{:?}", started.elapsed());
+    }
 }
 
 #[test]
 fn after_a_write_that_ran_out_a_connection_sends_nothing_more() {
-    // No pool stands before the driver here: a second statement would go into the middle of the first one's parameter.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let _server = fake::deaf(listener, false);
-    let mut one = MySqlOptions::new("127.0.0.1", port, "app", "").statement_cache(0).read_timeout(Duration::from_secs(1)).open().unwrap();
-    let stuck = one.execute("INSERT INTO t VALUES (?)", &[Value::Blob(vec![7u8; TOO_MUCH])]).unwrap_err();
-    let started = Instant::now();
-    let refused = one.execute("DELETE FROM t", &[]).unwrap_err();
-    assert_eq!((refused.kind(), refused.message()), (ErrorKind::Connection, stuck.message()));
-    assert!(!one.is_alive(Duration::from_secs(1)));
-    drop(one);
-    assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+    for half in halves() {
+        // No pool stands before the driver here: a second statement would go into the middle of the first one's parameter.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _server = fake::deaf(listener, false);
+        let mut one = half.connect(&MySqlOptions::new("127.0.0.1", port, "app", "").statement_cache(0).read_timeout(Duration::from_secs(1))).unwrap();
+        let stuck = one.execute("INSERT INTO t VALUES (?)", &[Value::Blob(vec![7u8; TOO_MUCH])]).unwrap_err();
+        let started = Instant::now();
+        let refused = one.execute("DELETE FROM t", &[]).unwrap_err();
+        assert_eq!((refused.kind(), refused.message()), (ErrorKind::Connection, stuck.message()));
+        assert!(!one.is_alive(Duration::from_secs(1)));
+        drop(one);
+        assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+    }
 }
 
 #[test]
 fn a_locks_name_is_the_databases_too_and_fits_the_server() {
-    use crate::connection::lock_name;
+    use crate::session::lock_name;
 
     let name = lock_name("Todo", "keratine_migrate");
     // MySQL refuses a name of over 64 characters.
@@ -907,27 +993,193 @@ fn a_locks_name_is_the_databases_too_and_fits_the_server() {
 
 #[test]
 fn a_lock_is_what_get_lock_says() {
-    // What the server says to the statement's preparation, with one column and one parameter, and to its execution.
-    let says = |value: Option<i64>| {
-        let mut row = vec![0x00, if value.is_none() { 0x04 } else { 0x00 }];
-        if let Some(value) = value {
-            row.extend_from_slice(&value.to_le_bytes());
-        }
-        let prepared = vec![vec![0x00, 1, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0], fake::column("?", 253), fake::column("GET_LOCK(?, 0)", 8)];
-        let ran = vec![vec![1], fake::column("GET_LOCK(?, 0)", 8), row, vec![0xfe, 0, 0, IDLE as u8, 0, 0, 0]];
-        [Answer { after: Duration::ZERO, packets: prepared }, Answer { after: Duration::ZERO, packets: ran }]
-    };
-    let answers = [says(Some(0)), says(Some(1)), says(None), says(Some(1)), says(Some(0))].into_iter().flatten().collect::<Vec<Answer>>();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    for half in halves() {
+        // What the server says to the statement's preparation, with one column and one parameter, and to its execution.
+        let says = |value: Option<i64>| {
+            let mut row = vec![0x00, if value.is_none() { 0x04 } else { 0x00 }];
+            if let Some(value) = value {
+                row.extend_from_slice(&value.to_le_bytes());
+            }
+            let prepared = vec![vec![0x00, 1, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0], fake::column("?", 253), fake::column("GET_LOCK(?, 0)", 8)];
+            let ran = vec![vec![1], fake::column("GET_LOCK(?, 0)", 8), row, vec![0xfe, 0, 0, IDLE as u8, 0, 0, 0]];
+            [Answer { after: Duration::ZERO, packets: prepared }, Answer { after: Duration::ZERO, packets: ran }]
+        };
+        let answers = [says(Some(0)), says(Some(1)), says(None), says(Some(1)), says(Some(0))].into_iter().flatten().collect::<Vec<Answer>>();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = fake::converse(listener, answers);
+        let mut one = half.connect(&MySqlOptions::new("127.0.0.1", port, "app", "").statement_cache(0)).unwrap();
+        assert_eq!(one.lock("nightly").unwrap(), Lock::Busy);
+        assert_eq!(one.lock("nightly").unwrap(), Lock::Held);
+        assert_eq!(one.lock("nightly").unwrap_err().kind(), ErrorKind::Statement);
+        one.unlock("nightly").unwrap();
+        assert_eq!(one.unlock("nightly").unwrap_err().message(), "this MySQL session no longer held the lock nightly");
+        drop(one);
+        server.join().unwrap();
+    }
+}
+
+/// Options for a server of `fake::serve_all`, which it has started.
+fn slow_server(over_tls: bool, after: Duration) -> (MySqlOptions, Arc<Mutex<fake::Sessions>>) {
+    slow_server_at("127.0.0.1", over_tls, after)
+}
+
+/// The same at `host`; the certificate names 127.0.0.1 alone.
+fn slow_server_at(host: &str, over_tls: bool, after: Duration) -> (MySqlOptions, Arc<Mutex<fake::Sessions>>) {
+    let listener = TcpListener::bind((host, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
-    let server = fake::converse(listener, answers);
-    let mut one = MySqlOptions::new("127.0.0.1", port, "app", "").statement_cache(0).open().unwrap();
-    let limit = Duration::from_secs(60);
-    assert_eq!(one.lock("nightly", limit).unwrap(), Lock::Busy);
-    assert_eq!(one.lock("nightly", limit).unwrap(), Lock::Held);
-    assert_eq!(one.lock("nightly", limit).unwrap_err().kind(), ErrorKind::Statement);
-    one.unlock("nightly").unwrap();
-    assert_eq!(one.unlock("nightly").unwrap_err().message(), "this MySQL session no longer held the lock nightly");
-    drop(one);
-    server.join().unwrap();
+    let options = MySqlOptions::new(host, port, "app", "").statement_cache(0).read_timeout(Duration::from_secs(20));
+    let seen = fake::serve_all(listener, over_tls, after);
+    (if over_tls { with_the_fakes_ca(options) } else { options }, seen)
+}
+
+/// Waits until the server has `count` sessions, which it learns of a little after the client.
+fn await_sessions(seen: &Mutex<fake::Sessions>, count: usize) {
+    let started = Instant::now();
+    while seen.lock().unwrap().open != count {
+        assert!(started.elapsed() < Duration::from_secs(20), "{} sessions, not {}", seen.lock().unwrap().open, count);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_statement_or_a_transaction_dropped_at_any_wait_leaves_no_connection_behind() {
+    type Work = fn(&AsyncDatabase, usize) -> Option<Result<(), DbError>>;
+    // What each does, and how many waits it has at least.
+    let works: [(&str, usize, Work); 6] = [
+        ("a query", 5, |db, wait| drop_at(async { db.query("SELECT 1", params![]).await.map(|_| ()) }, wait)),
+        ("a prepared statement", 10, |db, wait| drop_at(async { db.query("SELECT ?", params![1]).await.map(|_| ()) }, wait)),
+        ("a cursor", 20, |db, wait| {
+            let db = db.with_fetch(Fetch::Cursor(1));
+            drop_at(async { db.query_each("SELECT ?", params![1], |_| Ok(())).await.map(|count| assert_eq!(count, 2)) }, wait)
+        }),
+        ("a script", 15, |db, wait| drop_at(db.execute_batch("UPDATE a; UPDATE b"), wait)),
+        // Its error doesn't say whether a transaction is open, so the pool asks.
+        ("a call that fails", 10, |db, wait| {
+            drop_at(async { db.execute("CALL fails()", params![]).await }, wait).map(|failed| {
+                assert_eq!(failed.unwrap_err().code(), Some(1644));
+                Ok(())
+            })
+        }),
+        ("a transaction", 30, |db, wait| {
+            let work = db.transaction(|tx| {
+                Box::pin(async move {
+                    tx.execute("UPDATE a", params![]).await?;
+                    tx.query("SELECT ?", params![1]).await?;
+                    Ok::<(), DbError>(())
+                })
+            });
+            drop_at(work, wait)
+        }),
+    ];
+    let mut next = 1000;
+    for over_tls in [false, true] {
+        let (options, seen) = slow_server(over_tls, Duration::ZERO);
+        let reactor = Reactor::start().unwrap();
+        let db = AsyncDatabase::new(options, &reactor, PoolConfig { max_connections: 1, ..PoolConfig::default() });
+        for (label, least, work) in &works {
+            block_on(db.query("SELECT 0", params![])).unwrap();
+            let mut dropped = 0;
+            for wait in 1.. {
+                let done = work(&db, wait);
+                let state = db.state();
+                assert_eq!((state.used, state.idle), (0, done.is_some() as usize), "{} dropped at wait {}", label, wait);
+                assert_eq!((reactor.waits().sockets, reactor.waits().timers), (0, 0), "{} dropped at wait {}", label, wait);
+                // The next caller gets the answer to its own question, and is in nobody's transaction.
+                next += 1;
+                let rows = block_on(db.query(&format!("SELECT {}", next), params![])).unwrap();
+                assert_eq!(rows[0].get::<i64>("n").unwrap(), next);
+                // Not the last that the server saw, which may be the other connection's goodbye.
+                let expected = format!("I SELECT {}", next);
+                assert!(seen.lock().unwrap().commands.contains(&expected), "{} dropped at wait {}", label, wait);
+                await_sessions(&seen, 1);
+                match done {
+                    None => dropped += 1,
+                    // A reply that comes in five pieces is waited for that often, unless this thread was late for some.
+                    Some(done) => {
+                        done.unwrap();
+                        if wait > *least {
+                            break;
+                        }
+                    }
+                }
+            }
+            assert!(dropped > 0, "{} never waited", label);
+        }
+        drop(db);
+        await_sessions(&seen, 0);
+    }
+}
+
+#[test]
+fn a_login_dropped_at_any_wait_closes_what_it_opened() {
+    for over_tls in [false, true] {
+        let (options, seen) = slow_server(over_tls, Duration::ZERO);
+        // With a cache, the login asks for max_prepared_stmt_count too.
+        let options = options.statement_cache(8);
+        let reactor = Reactor::start().unwrap();
+        for wait in 1.. {
+            let opened = drop_at(options.open_async(&reactor), wait);
+            if let Some(opened) = opened {
+                let connection = opened.unwrap();
+                assert_eq!(connection.tls_cipher_suite().is_some(), over_tls);
+                assert!(wait > 1, "it never waited");
+                drop(connection);
+                await_sessions(&seen, 0);
+                break;
+            }
+            let waits = reactor.waits();
+            assert_eq!((waits.sockets, waits.timers), (0, 0), "dropped at wait {}", wait);
+            await_sessions(&seen, 0);
+        }
+        // Those that were let in may have asked that and said goodbye, and none said anything else.
+        let commands = &seen.lock().unwrap().commands;
+        assert!(commands.iter().any(|command| command == "I X"), "{:?}", commands);
+        assert!(commands.iter().all(|command| command == "I X" || command == "I SELECT @@max_prepared_stmt_count"), "{:?}", commands);
+    }
+}
+
+#[test]
+fn a_statement_dropped_while_it_is_sent_leaves_no_connection_behind() {
+    for over_tls in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = fake::deaf(listener, over_tls);
+        let options = MySqlOptions::new("127.0.0.1", port, "app", "").statement_cache(0);
+        let reactor = Reactor::start().unwrap();
+        let db = AsyncDatabase::new(if over_tls { with_the_fakes_ca(options) } else { options }, &reactor, PoolConfig { max_connections: 1, ..PoolConfig::default() });
+        drop(block_on(db.connection()).unwrap());
+        // The server reads no more than the start of the statement, which is all text, so the wait is for room.
+        let large = format!("INSERT INTO t VALUES ('{}')", "x".repeat(TOO_MUCH));
+        assert!(drop_at(db.execute(&large, params![]), 1).is_none());
+        assert_eq!((db.state().used, db.state().idle), (0, 0));
+        block_on(db.execute("DELETE FROM t", params![])).unwrap();
+        drop(db);
+        assert_eq!(server.join().unwrap(), 1);
+    }
+}
+
+#[test]
+fn statements_that_wait_hold_no_thread() {
+    // Twenty connections log in and wait 300 ms each for their answers, all on this thread.
+    let (options, seen) = slow_server(false, Duration::from_millis(300));
+    let reactor = Reactor::start().unwrap();
+    let db = AsyncDatabase::new(options, &reactor, PoolConfig { max_connections: 20, ..PoolConfig::default() });
+    let started = Instant::now();
+    let texts: Vec<String> = (0..20).map(|n| format!("SELECT {}", n)).collect();
+    let mut asked: Vec<_> = texts.iter().map(|sql| Box::pin(db.query(sql, params![]))).collect();
+    let mut answers: Vec<Option<i64>> = vec![None; asked.len()];
+    block_on(poll_fn(|context| {
+        for (future, answer) in asked.iter_mut().zip(answers.iter_mut()) {
+            if answer.is_none() {
+                if let Poll::Ready(rows) = future.as_mut().poll(context) {
+                    *answer = Some(rows.unwrap()[0].get::<i64>("n").unwrap());
+                }
+            }
+        }
+        if answers.iter().all(|answer| answer.is_some()) { Poll::Ready(()) } else { Poll::Pending }
+    }));
+    assert_eq!(answers, (0..20).map(Some).collect::<Vec<Option<i64>>>());
+    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    assert_eq!(seen.lock().unwrap().open, 20);
 }

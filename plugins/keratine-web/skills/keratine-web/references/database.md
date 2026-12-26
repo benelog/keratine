@@ -403,16 +403,16 @@ let db = drivers.open(&url, config)?;
 ## In an async handler
 
 An `AsyncDatabase` has the methods of a `Database` as futures, for an async handler (`app.get_async`, [web.md](web.md#an-async-handler)).
-**The drivers of PostgreSQL, libSQL and SQLite have it**; `drivers.open_async(&url, &reactor, config)` is a `Usage` error with MySQL's.
+**All four drivers have it**, by `drivers.open_async(&url, &reactor, config)`, which is a `Usage` error only with a driver of another's that has no async half.
 
-- **A `Database` blocks, whatever its driver.** An async handler that queries one holds its worker for the length of the query, as a plain one does, so on MySQL a route whose waiting is its query is a plain handler.
+- **A `Database` blocks, whatever its driver.** An async handler that queries one holds its worker for the length of the query, as a plain one does.
 - **The URL and its options are the same**, and so are the SQL, `params!`, the rows, the errors and `PoolConfig`. In code, the driver's options go into `AsyncDatabase::new(options, &reactor, config)`.
 - **The closure of `transaction` boxes its future**, `|tx| Box::pin(async move { … })`, and says its error type, as `Ok::<i64, DbError>(id)`. It may borrow what is around it.
 - **A future that is dropped while it waits closes its connection**, as when the client leaves or `reactor.timeout(limit, db.query(…))` runs out. An open transaction is rolled back, and a single statement, or a COMMIT, may have been done all the same. The next caller gets another connection.
 - **It is a pool of its own.** A program with a `Database` beside it, for its plain handlers or for `keratine_migrate`, adds both `max_connections` up against what the server allows. The pool bounds how many queries run at once, so more handlers that wait don't make the database faster.
 - `query_each`'s callback is no future and runs between two waits, so it may not block. `db.connection().await?` lends one connection for several statements, and `with_lock` on it takes a lock by name.
 
-**Over PostgreSQL**, a handler holds no worker while the server works on its query:
+**Over PostgreSQL**, a handler holds no worker while the server works on its query, and **over MySQL and MariaDB** neither, with `keratine_mysql::MySqlDriver` and a `mysql://` URL in the same program:
 
 ```rust
 // BUILD.bazel: deps = [..., "@keratine//keratine-postgres:keratine_postgres", "@keratine//kera-async:kera_async"]
