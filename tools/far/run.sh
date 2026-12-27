@@ -9,7 +9,9 @@
 # /whole-sha256 takes one of up to 10 MiB whole. Each answer is compared with `sha256sum`. $AT_ONCE uploads go at
 # once, 1 by default, over HTTP/2 as streams of one connection and over HTTP/1.1 on a connection each; the rate is that of
 # all of them together, with the connection's opening. $RATE limits the line each way, as `100mbit`; without it only the
-# windows do. The containers, the network and the image with curl and tc are removed at the end.
+# windows do. $RMEM sets the server's tcp_rmem, as `4096 16777216 33554432`, and WATCH=1 prints for how much of each upload
+# the client waited for the server's TCP window, and how large that grew, by `ss` every 50 ms. The containers, the
+# network and the image with curl and tc are removed at the end.
 set -euo pipefail
 
 binary=$(realpath "$1")
@@ -32,7 +34,7 @@ FROM ubuntu:24.04
 RUN apt-get update -q && apt-get install -qy --no-install-recommends curl iproute2
 IMAGE
 docker network create "$name" >/dev/null
-docker run -d --name "$name-server" --network "$name" --cap-add NET_ADMIN --init -v "$binary:/stream:ro" --entrypoint /stream "$name" 0.0.0.0:8080 >/dev/null
+docker run -d ${RMEM:+--sysctl "net.ipv4.tcp_rmem=$RMEM"} --name "$name-server" --network "$name" --cap-add NET_ADMIN --init -v "$binary:/stream:ro" --entrypoint /stream "$name" 0.0.0.0:8080 >/dev/null
 docker run -d --name "$name-client" --network "$name" --cap-add NET_ADMIN --init "$name" sleep infinity >/dev/null
 for side in server client; do
     # netem holds 1,000 packets by default, which a fast upload fills.
@@ -47,12 +49,22 @@ for run in $(seq "$runs"); do
         docker exec "$name-client" bash -c '
             put=()
             for each in $(seq '"$at_once"'); do put+=(-T /file "http://'"$name-server"':8080'"$target"'"); done
+            if [ -n "'"${WATCH:-}"'" ]; then
+                while :; do ss -tinH state established; sleep 0.05; done > /windows &
+                watching=$!
+            fi
             began=$(date +%s%N)
             curl -sS -Z --'"$protocol"' "${put[@]}" > /answers
             took=$((($(date +%s%N) - began) / 1000000))
+            if [ -n "${watching:-}" ]; then
+                kill "$watching"
+                limited=$(grep -o "rwnd_limited:[0-9]*ms([0-9.]*%)" /windows | tail -n 1)
+                window=$(grep -o "snd_wnd:[0-9]*" /windows | cut -d: -f2 | sort -n | tail -n 1)
+                seen="  ${limited:-rwnd_limited:0ms}, the server'"'"'s window up to $((${window:-0} / 1024)) KiB"
+            fi
             right=$(grep -c "^'"$hash"'$" /answers || true)
             [ "$right" = '"$at_once"' ] || { echo "$right of '"$at_once"' answers are right:" >&2; cat /answers >&2; exit 1; }
-            printf "%-22s %6d ms %8d KB/s\n" '"$protocol"' "$took" "$(('"$at_once * $mib"' * 1048576 / took))"'
+            printf "%-22s %6d ms %8d KB/s%s\n" '"$protocol"' "$took" "$(('"$at_once * $mib"' * 1048576 / took))" "${seen:-}"'
     done
     peak=$(docker exec "$name-server" sh -c "cat /proc/[0-9]*/status" | sed -n "/^Name:.stream$/,/^VmHWM/s/^VmHWM:[^0-9]*//p")
     echo "  the server's peak memory: $peak"

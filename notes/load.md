@@ -1461,7 +1461,7 @@ The time has the connection's opening in it, and every answer was `sha256sum`'s 
 | HTTP/2 | 637, 641, 636 and 641 KB/s | 18.2, 18.3, 18.3 and 19.0 MB/s |
 
 Before, HTTP/2 moved one window of 65,535 bytes a round trip, as calculated.
-Nothing changed over HTTP/1.1, whose rate is the kernel's and curl's; in a few of the runs below it took two to six times as long as in the others, which wasn't looked into.
+Nothing changed over HTTP/1.1, whose rate is the kernel's and curl's; in a few of the runs below it took two to six times as long as in the others, which #200 looked into ("What holds some uploads from far away back (#200)" below).
 
 How large the window may grow, and the connection's, with 64 MiB, five runs of each at a round trip of 100 ms, from a build that read both sizes from its environment:
 
@@ -1492,7 +1492,7 @@ The time has the connection's opening in it.
 
 Before was slower than the 640 KB/s that one window of 65,535 bytes a round trip gives, probably since a whole body's window went back a half at a time, and so less than all of it in each round trip.
 That wasn't looked into.
-Nothing changed over HTTP/1.1, whose spread is #200's.
+Nothing changed over HTTP/1.1, whose spread is the kernel's ("What holds some uploads from far away back (#200)" below).
 The server's peak memory was 21 MB after the first pair of runs and 25 MB after the fifth, before and after.
 
 Four bodies at once, with `AT_ONCE=4`, on one connection over HTTP/2 and on four over HTTP/1.1:
@@ -1517,7 +1517,7 @@ How the window opens, 10 MiB over HTTP/2 at 100 ms, from builds that differ in t
 | 64 KiB and four times as much as has come | 1.4 to 1.9 s in 20 of 26 runs, and 2.1 to 6.1 |
 
 In the slow runs of the first, `ss -ti` in the client's container said `rwnd_limited` for up to 96% of the time: the server's kernel advertised a TCP window of 59 to 117 KB for seconds, where in the fast ones it grew to 13 MB and more; `tc -s qdisc` had dropped nothing.
-So HTTP/2's window no longer held the client back, but Linux's receive buffer, which didn't grow; why it does or doesn't wasn't found, and is left to #200, whose slow runs over HTTP/1.1 look the same from outside.
+So HTTP/2's window no longer held the client back, but Linux's receive buffer, which didn't grow; #200 found the same in the slow runs over HTTP/1.1, against nginx too ("What holds some uploads from far away back (#200)" below).
 
 ## Memory over many uploads (#199)
 
@@ -1818,3 +1818,38 @@ Cells are the median and the range, and the last column is the mean over the rou
   With one connection at a time, where the noise is least, it takes about a hundredth less.
 - The gain with 50 at once is larger than its noise, but the ranges overlap over nearly their whole length, so no figure is claimed for it.
 - Against real hosts the two differ by less than either does from one connection to the next.
+||||||| parent of 1784d65 (Find that Linux's receive buffer holds the slow uploads from far away back, against nginx too)
+
+## What holds some uploads from far away back (#200)
+
+Measured on 27 December 2026 from 21:58 to 22:04 on the 8-core laptop of #193, Linux 7.0, on mains power, with no build beside it and `example-stream` of `98fe61d` at `--config=release`.
+The containers, `tc netem` and curl are those of `tools/far/run.sh`, at a round trip of 100 ms over HTTP/1.1, 24 runs of each row one after the other, and `ss -tinm` read both ends of the connection every 50 ms.
+nginx of Ubuntu 24.04 took the same PUT in the same container, with `dav_methods PUT`.
+The time is curl's `time_total`, in seconds.
+
+| Upload | Server | `tcp_rmem`'s default | Fastest | Quartiles | Slowest | The client waited for the server's TCP window, in the fastest and the slowest run |
+|---|---|---|---|---|---|---|
+| 32 MiB to `/sha256` | Keratine | 128 KiB, Linux's | 2.21 | 2.21, 2.22, 2.32 | 2.63 and 3.02 | 20% and 38% of the time |
+| 10 MiB to `/whole-sha256` | Keratine | 128 KiB | 1.33 | 1.35, 1.43, 1.53 | 1.64 and 1.84 | 8% and 66% |
+| 10 MiB | nginx | 128 KiB | 1.31 | 1.41, 1.42, 1.51 | 4.74 and 6.62 | 16% and 92% |
+| 10 MiB to `/whole-sha256` | Keratine, beside eight busy loops | 128 KiB | 1.38 | 1.48, 1.53, 2.05 | 2.87 and 3.65 | 8% and 86% |
+| 10 MiB to `/whole-sha256` | Keratine | 16 MiB | 1.33 | 1.34, 1.34, 1.34 | 1.35 and 1.45 | none, in all 24 |
+| 10 MiB | nginx | 16 MiB | 1.31 | 1.31, 1.31, 1.31 | 1.34 and 1.41 | none, in all 24 |
+
+- **Linux's receive buffer holds the slow ones back, not Keratine.**
+  A connection begins with a buffer of `tcp_rmem`'s default, 128 KiB, and a window of about 64 KiB, and the kernel makes both larger as the program reads (`tcp_moderate_rcvbuf`, tcp(7)).
+  In most runs that begins after two or three round trips, and in the slow ones later: in the one of 3.02 s the window stayed at 54 to 117 KiB for the first 1.3 s, 0.9 s longer than in one of 2.21 s, and then grew as fast as there.
+- **nginx has them too, and slower ones,** 2 of 24 at 3.6 and 5 times the fastest, so it isn't how Keratine reads.
+  While the window stayed small in the slow run of 3.02 s, no byte waited in the server's socket to be read, so no worker was late.
+- **With a buffer that starts at 16 MiB there are none,** for either server, and the client never waited for the window.
+- **Nothing was lost.**
+  No segment was sent again and `tc -s qdisc` counted no drop, so `netem` dropped nothing; whether its way of holding packets back makes the kernel's growth stall more often than a real line does wasn't tried.
+- **A loaded machine makes them common,** 7 of 24 over 2 s beside eight busy loops, which is why #196's runs, at a load average of 2 to 11, had so many.
+- Why the kernel's growth stalls in one run and not in the next, on the same machine, wasn't looked into further.
+
+To repeat it, `WATCH=1` prints the share of the time and the largest window beside each upload, and `RMEM` sets the server's `tcp_rmem`:
+
+```sh
+WATCH=1 TARGET=/whole-sha256 tools/far/run.sh bazel-bin/example-stream/stream 100 10 24
+WATCH=1 TARGET=/whole-sha256 RMEM='4096 16777216 33554432' tools/far/run.sh bazel-bin/example-stream/stream 100 10 24
+```

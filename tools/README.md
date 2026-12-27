@@ -78,6 +78,8 @@ It needs `docker`, and the network once, for `curl` and `iproute2` in an image o
 The server and the client are two containers on a network that it makes, and `tc netem` delays what each sends inside its own network namespace, so nothing of the host's interfaces changes; containers, network and image are removed at the end.
 `TARGET=/whole-sha256` sends to a route that takes its body whole, of 10 MiB at most ("A body taken whole from far away (#198)" in the same file).
 `AT_ONCE=4` sends four at once, on one connection over HTTP/2, and `RATE=100mbit` bounds the line.
+**A few runs take up to several times as long as the rest, against nginx too:** Linux is late to grow the server's receive buffer in those, more often on a loaded machine, so take many runs on a quiet one and compare their medians.
+`WATCH=1` prints for how much of each upload the client waited for the server's TCP window, and `RMEM='4096 16777216 33554432'` has the server's buffers start at 16 MiB, with which no run was slow ("What holds some uploads from far away back (#200)" in the same file).
 
 `tools/far/memory.sh STREAM_BINARY [WORKERS] [UPLOADS] [MIB] [ROUND_TRIP_MS]` makes the same containers and sends one upload after another, a hundred by default, and prints the server's resident memory and its peak on the way, to see whether it levels off ("Memory over many uploads (#199)" in the same file).
 A hundred of 64 MiB at a round trip of 100 ms take five minutes, and at 0 one.
