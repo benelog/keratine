@@ -36,9 +36,11 @@
 //!
 //! The crate depends on std, the other `kera_*` crates and the Rust-dialect ports of rustls-webpki and
 //! rustls-pki-types under `third_party/`. `TrustAnchors` reads a PEM bundle with pki-types' PEM reader and
-//! webpki's `anchor_from_trusted_cert`, so webpki's is the only X.509 parser on the way.
+//! webpki's `anchor_from_trusted_cert`, so webpki's is the only X.509 parser on the way. `CaFile` gives those of a file as it
+//! is now, for a program that connects for months, and reads it again only once it has changed.
 
 mod anchors;
+mod ca_file;
 mod cipher;
 mod client;
 mod client_hello;
@@ -55,6 +57,7 @@ mod stream;
 mod times;
 
 pub use anchors::{AnchorsError, TrustAnchors, SYSTEM_BUNDLE};
+pub use ca_file::CaFile;
 pub use cipher::CipherSuite;
 pub use client::ClientConnection;
 pub use config::TlsConfig;
@@ -67,6 +70,8 @@ pub use times::HandshakeTimes;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_ca_file;
 #[cfg(test)]
 mod tests_client;
 #[cfg(test)]

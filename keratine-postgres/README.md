@@ -44,6 +44,7 @@ It passed over both halves that day against the same server, in plain TCP, after
 It passed once more over both halves that day, against PostgreSQL 17.12 with `hostssl` alone, over TLS 1.3 with `sslmode=verify-full` and `prefer`, after the CA's file came to be read once and again when it changes (#218); another CA's file and the system bundle were refused as `UnknownIssuer`, and a file that doesn't exist with `cannot read the certificates to trust`.
 The check of a deadlock came to have each transaction wait until the other holds its row, since over TLS one was done before the other had logged in.
 It passed again over both halves that day, against PostgreSQL 17.12 in plain TCP, after the message that names a limit came to be made in one place for both (#223).
+It passed once more over both halves that day, against PostgreSQL 17.12 in plain TCP, and over TLS 1.3 with `hostssl` alone and `sslmode=verify-full`, after the CA's file moved to `kera_tls::CaFile` (#229); another CA's file, the system bundle, a file that doesn't exist and plain TCP were refused as before.
 
 | Path | URL's query | Result |
 |---|---|---|

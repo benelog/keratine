@@ -83,6 +83,7 @@ The crypto crates' constant time, and that their secrets are wiped, are not prov
   - `TlsStream::handshake_times` gives how long a handshake's key exchange, chain, CertificateVerify and key schedule took, which the live check prints; `notes/load.md` has them against an RSA chain and an ECDSA one.
   - Its server answers RFC 8448's ClientHello with the trace's ServerHello and handshake keys, and serves its own client over each suite and both groups.
   - The server also serves `curl --tlsv1.3` and `openssl s_client -tls1_3`, which reports the ALPN protocol that it chose.
+  - Whoever checks a server follows the file of the CAs that it trusts, by `CaFile`: tests of `keratine-client`, `kera-otlp` and the MySQL, PostgreSQL and libSQL drivers add a CA to the file and take it out again, and the next new connection to a TLS server follows each time.
 - **HTTPS in the server, `keratine-tls`:**
   - `example-todo` with a certificate serves its API over HTTPS to `curl --cacert`, over HTTP/2 by ALPN and over HTTP/1.1 with `--http1.1`, and to `keratine-client` in its tests.
   - A client that stalls in the handshake is closed at `head_timeout` while others are served.

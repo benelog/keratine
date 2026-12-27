@@ -38,7 +38,7 @@ The limit was 300 lines until 21 December 2026, set when one file of 1,094 lines
 - `decisions/gzip.md`, compression: "gzip: `kera-gzip` (#51)", "Compression where no proxy compresses: `keratine-gzip` (#53)".
 - `decisions/time.md`, dates and time: "Dates and time: `kera-time` (#54)", "Zones: fixed offsets now, the zone database later (#54)", "The calendar elsewhere".
 - `decisions/tls.md`, TLS: "`kera-tls`", "A handshake's cost, and why it is neither cached nor resumed (#48)", "The server's side (#38)", "The client as a state machine (#206)".
-- `decisions/certificates.md`, certificates: "`kera-x509`", "rustls-webpki in place of kera-x509 (#25)".
+- `decisions/certificates.md`, certificates: "`kera-x509`", "rustls-webpki in place of kera-x509 (#25)", "A file of certificates to trust, followed by whoever connects (#229)".
 
 ## Rattle's Rust dialect first, contracts where they pay
 

@@ -126,6 +126,8 @@ let sink = HttpSink::new(Endpoint::base("https://collector.example.com:4318")?)
 An `https://` endpoint is reached over TLS 1.3 with `kera-tls`.
 The collector's chain is checked against the system's bundle, or the PEM file that `ca_file` names, and its certificate against the endpoint's host.
 The certificates are read at the first batch, so a missing bundle is reported by the exporter and doesn't stop the program.
+They are read again at the next batch after their file has changed, so a rotated CA takes no restart.
+While the file is missing, isn't PEM or has no certificate, batches are dropped as they are while the collector is down; nothing is sent by the certificates read before.
 There is no way to turn the check off and no client certificate.
 
 ## Headers, such as a collector's credentials

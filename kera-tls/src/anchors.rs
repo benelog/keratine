@@ -86,10 +86,12 @@ impl TrustAnchors {
 pub enum AnchorsError {
     /// A file could not be read.
     Io(String),
-    /// The text is not PEM; the message says where it breaks.
+    /// The text is not PEM; the message says where it breaks, and a `CaFile`'s names the file.
     Pem(String),
     /// webpki can't read the certificate given to `TrustAnchors::add`.
     Certificate(webpki::Error),
+    /// The file of a `CaFile`, which this names, has no certificate that webpki can read.
+    Empty(String),
 }
 
 impl fmt::Display for AnchorsError {
@@ -98,6 +100,7 @@ impl fmt::Display for AnchorsError {
             AnchorsError::Io(message) => write!(f, "{}", message),
             AnchorsError::Pem(message) => write!(f, "not a PEM text: {}", message),
             AnchorsError::Certificate(error) => write!(f, "not a certificate to trust: {}", error),
+            AnchorsError::Empty(path) => write!(f, "no certificate in {}", path),
         }
     }
 }

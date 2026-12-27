@@ -169,7 +169,7 @@ kera_wipe::wipe(&mut secret_bytes);
 
 // kera_tls: a blocking TLS 1.3 client over any Read + Write.
 use std::sync::Arc;
-let anchors = Arc::new(kera_tls::TrustAnchors::system()?);
+let anchors = Arc::new(kera_tls::TrustAnchors::system()?);   // or a kera_tls::CaFile, which follows its file
 let config = kera_tls::TlsConfig::new(host, anchors).alpn_protocols(&[b"http/1.1"]);
 let mut tls = kera_tls::connect(std::net::TcpStream::connect((host, 443))?, &config)?;
 // The same client fed bytes, for an async socket: kera_tls::ClientConnection::new(&config)?.
@@ -254,6 +254,7 @@ It needs `template_sources` in `BUILD.bazel` and two changed attributes on the b
 | `mod templates;` finds no file | The binary is still built from `src/`: set `srcs = [":NAME"]` and `root = "NAME/main.rs"` to the `template_sources` target |
 | A template's `${...}` is refused as not closed | A value or directive has to close on the line where it opens, and JavaScript's own `${...}` goes between `@raw` and `@endraw` |
 | Every TLS handshake fails with `UnknownIssuer` | The trust anchors are empty or the wrong bundle. `TrustAnchors::system()` reads Debian's path; pass another to `from_pem_file` |
+| A CA that was added to the file, or taken out of it, changes nothing until a restart | The program keeps `TrustAnchors`. Keep a `kera_tls::CaFile` and call `anchors()` for each connection |
 | A TLS read fails with `UnexpectedEof` at the end | The server closed without close_notify. `read` returns `Ok(0)` only after close_notify |
 | `open` returns `AeadError::Forged` | The tag does not match: the message, its associated data or its nonce was changed, or the key is wrong. There is no partial plaintext to use |
 | Spans do not arrive | The endpoint's URL has no port, which means 80 or 443 and not 4318; or the collector takes only gRPC. `kera-otlp` speaks OTLP/HTTP in JSON |

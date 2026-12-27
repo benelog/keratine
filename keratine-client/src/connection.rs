@@ -755,7 +755,8 @@ pub(crate) struct Target<'a> {
     pub(crate) url: &'a Url,
     pub(crate) origin: Origin,
     pub(crate) config: &'a ClientConfig,
-    pub(crate) anchors: Option<&'a Arc<TrustAnchors>>,
+    /// What the server's chain has to lead to; there for `https`.
+    pub(crate) anchors: Option<Arc<TrustAnchors>>,
     /// Whether ALPN offers `h2` before `http/1.1`.
     pub(crate) offers_h2: bool,
 }
@@ -785,13 +786,6 @@ impl Failures {
 }
 
 impl Target<'_> {
-    fn check(&self) -> Result<(), ClientError> {
-        if self.url.is_https && self.anchors.is_none() {
-            return Err(ClientError::NoTrustAnchors);
-        }
-        Ok(())
-    }
-
     fn unresolved(&self, error: io::Error) -> ClientError {
         ClientError::Connect(format!("cannot resolve {}: {}", self.url.host_name(), error))
     }
@@ -815,7 +809,7 @@ impl Target<'_> {
             // ALPN names what this client speaks; a server that chose anything else would be refused by kera-tls, since it
             // wasn't offered, and one that chose nothing gets HTTP/1.1 (RFC 9113, 3.2).
             let protocols: &[&[u8]] = if self.offers_h2 { &[kera_h2::ALPN, b"http/1.1"] } else { &[b"http/1.1"] };
-            let config = TlsConfig::new(self.url.host_name(), anchors.clone()).alpn_protocols(protocols);
+            let config = TlsConfig::new(self.url.host_name(), anchors).alpn_protocols(protocols);
             connection.tls = Some(Box::new(ClientConnection::new(&config).map_err(ClientError::Tls)?));
             connection.take_tls_output();
         }
@@ -907,7 +901,6 @@ fn stream_error(error: io::Error) -> TlsError {
 /// Connects to the URL's host, trying each of its addresses in turn, and runs the TLS handshake for `https`, all
 /// within `connect_timeout`.
 pub(crate) fn connect(target: Target<'_>) -> Result<Connection, ClientError> {
-    target.check()?;
     let deadline = Instant::now() + target.config.connect_timeout;
     let addresses: Vec<SocketAddr> = match (target.url.host_name(), target.url.port).to_socket_addrs() {
         Ok(addresses) => addresses.collect(),
@@ -938,7 +931,6 @@ pub(crate) fn connect(target: Target<'_>) -> Result<Connection, ClientError> {
 /// Connects as `connect` does, as a future. Looking up the host's name is within `connect_timeout` too, since a future can
 /// give up on it. Dropped, it closes the socket that it has begun with.
 pub(crate) async fn connect_async(reactor: &Reactor, target: Target<'_>) -> Result<Connection, ClientError> {
-    target.check()?;
     let deadline = Instant::now() + target.config.connect_timeout;
     let limit = |now: Instant| Some(Limit::new("connect_timeout", deadline.saturating_duration_since(now)));
     let addresses = match reactor.look_up(target.url.host_name(), target.url.port, limit(Instant::now())).await {

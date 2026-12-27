@@ -73,7 +73,7 @@ The message is now `the PostgreSQL server sent nothing for 30 s (read_timeout), 
 ## A CA's file is read once, until it changes (#218)
 
 Both drivers read the file that `sslrootcert` or `tls_ca` names, or the system's bundle, and parsed every certificate in it at each login over TLS, on the thread that logged in, which in an async handler is a worker of the server.
-Now `CaFile` in `keratine-db-wire` reads it at the first login that needs it and keeps what it read, and the options' clones share it, a pool's among them.
+Now `CaFile`, which is in `kera-tls` since #229, reads it at the first login that needs it and keeps what it read, and the options' clones share it, a pool's among them.
 At each later login it asks the file system for the file's device, inode, size and times, and reads it again if one of them is another.
 
 **A file that is replaced while the program runs is seen by the next login, as it was before.**
@@ -99,17 +99,17 @@ What is missed is a file written twice, in place, to the same length and within 
 - A read at startup doesn't settle it either, since each login looks again.
 - So a wrong file is found where a wrong password or host is, at the first connection, and a program that wants to stop at startup for any of them runs a statement there, as one that migrates its schema does.
 
-libSQL's `tls_ca` is read as the URL is, since its options hold a `keratine_client::Client`, which is built with its anchors; it isn't read again.
+libSQL's `tls_ca` is looked at as the URL is read, and followed from then on by the HTTP client under the driver; "A file of certificates to trust, followed by whoever connects (#229)" in `certificates.md` says why it differs.
 
-`CaFile` is in `keratine-db-wire` because both drivers did the same in the same words and a third would too.
-*Putting it into `kera-tls`*, beside `TrustAnchors`, was rejected for now: its errors are a `DbError`'s, and a public type of a crate that stands alone waits for a second user, which `keratine-client` or `kera-otlp` may be.
+`CaFile` was in `keratine-db-wire` at first, since its errors were a `DbError`'s and nobody else used it; #229 gave it the HTTP client, libSQL's driver and `kera-otlp` as users, and moved it beside `TrustAnchors`.
+`anchors_of` in `keratine-db-wire` is what is left there: it makes the `DbError` of kind `Connection`, for both drivers and a third.
 
 Its lock is held while the file is read, so callers that come at once read it once and the rest wait for the one that does, for about what each of them would have taken; no future waits while it is held.
 It is dialect code, proved memory safe with no contract; that a changed file is seen is shown by tests, each of which was seen to fail:
 
 | Planted | Fails |
 |---|---|
-| The file is never looked at again | `a_ca_file_is_read_again_once_it_has_changed`, and `the_next_login_sees_a_ca_file_that_was_replaced` in both drivers |
+| The file is never looked at again | `a_ca_file_is_read_again_once_it_has_changed` in `kera-tls`, and `the_next_login_sees_a_ca_file_that_was_replaced` in both drivers |
 | It is read at each login | `a_ca_file_is_read_once_by_all_who_share_it`, and `many_logins_over_tls_read_the_ca_file_once` in both drivers |
 | The time of the inode's change is left out | `a_ca_file_with_its_old_size_and_time_is_still_told_apart` |
 | A file that has gone leaves the last one in force | `a_ca_file_that_cannot_be_used_is_an_error_until_it_can`, and `the_next_login_sees_a_ca_file_that_was_replaced` in both drivers |

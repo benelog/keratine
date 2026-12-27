@@ -45,11 +45,12 @@ A run before those two failed at the batch of 2,500 rows over the futures, with 
 It passed again that day against the same server, after the requests of a batch outside a transaction came to be sized by the time that the last one took (#225): at a load average of up to 131 on 8 processors the 2,500 rows took 55.5 s by calls that block and 6.9 s by futures, none of which outlasted the client's wait.
 It passed once more that day against the same server, over plain HTTP with no token, after an answer that doesn't come was told from a server that isn't there (#227).
 It passed that day too with `?read_timeout=60` and without it, after that option came (#228): the INSERT that a `read_timeout` of one second gave up took 4.7 to 7.9 s where it was waited for, and `keratine-migrate`'s live check passed with the option in its URL.
+It passed over TLS for the first time that day, against the same `sqld` behind a small TLS 1.3 proxy on the loopback, with a CA made for the run in `tls_ca`, after the driver came to follow that file (#229): 13 handshakes for the whole check. With another CA's file every statement was refused with `cannot reach the libSQL server at https://localhost:18099: TLS: the server's certificate: UnknownIssuer`, and a file that doesn't exist with the URL; plain HTTP passed again too.
 On the second server of 25 December a token that may only read got `the libSQL server refused this with 403: Authorization forbidden: …` for the check's first write, and an expired one `the libSQL server answered 401 Unauthorized: …`.
 `execute_many` took 2,500 rows in 3.4 to 4.6 s on its own, since each step commits by itself, and in 76 to 88 ms in a transaction; 200 statements one at a time took 0.85 to 1.0 s.
 The example served its API on the same server that day: a todo added, changed, listed by `done`, deleted, and the page rendered.
 
-What has not been checked here against a live server: Turso over `libsql://` or `https://` with a token, `tls_ca`, and a server that names a `base_url` for a stream.
+What has not been checked here against a live server: Turso over `libsql://` or `https://` with a token, and a server that names a `base_url` for a stream.
 
 ## Left out
 

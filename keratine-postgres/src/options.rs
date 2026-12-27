@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use kera_async::Reactor;
+use kera_tls::CaFile;
 use keratine_db::{AsyncConnect, AsyncConnection, Connect, Connection, Database, DbError, DbTarget, DbUrl, Driver, Limit, PoolConfig, Waiting};
-use keratine_db_wire::CaFile;
 
 use crate::{AsyncPostgresConnection, PostgresConnection};
 

@@ -81,7 +81,8 @@ In a checkout of Keratine, `bazel run //kera-tls:live_check -- www.google.com 44
 `CipherSuite` is `Aes128GcmSha256`, `ChaCha20Poly1305Sha256` or `Aes256GcmSha384`, offered in that order by default, with `name()`, `code()` and `from_code(u16)`.
 
 A configuration belongs to one server name and has no setter for it.
-`new` takes the anchors as they are, so read the bundle once into an `Arc<TrustAnchors>`, build one `TlsConfig` for each host from clones of that `Arc`, and `clone()` the configuration for further connections.
+`new` takes the anchors as they are, so a program that ends soon reads the bundle once into an `Arc<TrustAnchors>`, builds one `TlsConfig` for each host from clones of that `Arc`, and calls `clone()` on the configuration for further connections.
+One that runs for long keeps a [`CaFile`](#a-file-that-changes) and makes a `TlsConfig` for each connection from its `anchors()?`, so that a rotated CA takes no restart.
 
 ## TlsStream
 
@@ -194,7 +195,7 @@ let certificate = CertificateDer::from_pem_slice(server_pem.as_bytes()).map_err(
 pinned.add(&certificate)?;                                   // one certificate, given in DER
 ```
 
-- Each returns `Result<_, AnchorsError>`, which is a `std::error::Error`: `Io` for a file that can't be read, `Pem` for a text that isn't PEM, and `Certificate` for one that `add` was given and webpki can't read.
+- Each returns `Result<_, AnchorsError>`, which is a `std::error::Error`: `Io` for a file that can't be read, `Pem` for a text that isn't PEM, and `Certificate` for one that `add` was given and webpki can't read; `Empty` comes from a `CaFile` alone.
 - `add` takes a `&CertificateDer`, so code that calls it lists `@keratine//third_party/rustls-pki-types:pki_types` in `deps`. The other constructors need `kera_tls` alone.
 - `SYSTEM_BUNDLE` is `/etc/ssl/certs/ca-certificates.crt`, where Debian and Ubuntu keep it.
   On another distribution pass the path to `from_pem_file`, such as `/etc/pki/tls/certs/ca-bundle.crt`.
@@ -203,6 +204,28 @@ pinned.add(&certificate)?;                                   // one certificate,
   An empty set is not an error, and every handshake against it fails with `UnknownIssuer`, so check `config.trust_anchor_count()` at startup.
 - An anchor's own dates and signature are not checked, as RFC 5280 treats anchors.
 - There is no bundle compiled into the binary, so a container image needs its `ca-certificates`.
+
+### A file that changes
+
+`TrustAnchors` are what was read, for ever.
+`kera_tls::CaFile` is the file, and gives the certificates that it has now:
+
+```rust
+use kera_tls::{connect, CaFile, TlsConfig};
+
+let ca = CaFile::named("/etc/app/ca.pem");       // or CaFile::system(); nothing is read yet
+
+// for each connection
+let config = TlsConfig::new(host, ca.anchors()?);
+let tls = connect(tcp, &config)?;
+```
+
+- `anchors()` returns `Result<Arc<TrustAnchors>, AnchorsError>`.
+  The first call reads the file, and each later one asks the file system whether it has changed and reads it again only then, so a CA that is added is trusted by the next connection and one that is taken out by none.
+  A connection that is open stays so.
+- A file that has gone, isn't PEM (`Pem`) or has no certificate (`Empty`) is an error that names it, also after a good one was read, until there is a good one again. There is no falling back on what was read before.
+- Clones share what was read, so keep one for the program; it can be used from several threads.
+- Put a new file in its place by a rename, so that no connection meets one that is half written.
 
 ## Serving
 

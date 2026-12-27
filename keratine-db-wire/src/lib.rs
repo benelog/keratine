@@ -23,22 +23,31 @@
 //! The limits are `keratine_db::Limit`s, each wait is held to the one in force, and one that runs out is told in the same
 //! words by both kinds.
 //!
-//! A `CaFile` in the driver's options gives each login over TLS the certificates to check the server against, which it reads
-//! once, and again when their file has changed.
+//! A `kera_tls::CaFile` in the driver's options holds the certificates to check the server against, which it reads once, and
+//! again when their file has changed; `anchors_of` gives them to each login over TLS.
 //!
 //! The crate knows no database, only that there is a server that messages name. `notes/decisions/async-drivers.md` ("The
 //! PostgreSQL driver's async half (#208)") in Keratine's repository says why it is built this way.
 
 #![targets("x86_64-linux")]
 
-mod ca_file;
 mod now;
 mod socket;
 mod wire;
 
-pub use ca_file::CaFile;
+use std::sync::Arc;
+
+use kera_tls::{CaFile, TrustAnchors};
+use keratine_db::DbError;
+
 pub use now::now;
 pub use wire::Wire;
+
+/// The certificates in `ca`'s file as it is now, for one login's `TlsConfig`. A file that can't be used is an error of kind
+/// `Connection`.
+pub fn anchors_of(ca: &CaFile) -> Result<Arc<TrustAnchors>, DbError> {
+    ca.anchors().map_err(|error| DbError::connection(&format!("cannot read the certificates to trust: {}", error)))
+}
 
 #[cfg(test)]
 mod tests;

@@ -72,3 +72,5 @@ pub use options::{LibsqlDriver, LibsqlOptions};
 mod async_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod trust_tests;

@@ -1126,7 +1126,7 @@ fn refuses_an_alpn_answer_that_breaks_the_rules() {
 // ---- Trust anchors from PEM
 
 /// The P-384 root that `P384_LEAF`'s intermediate chains to, from `kera-webpki-algs/chains`' tests.
-const P384_ROOT: &str = "\
+pub(crate) const P384_ROOT: &str = "\
 -----BEGIN CERTIFICATE-----\n\
 MIICETCCAZigAwIBAgIUJQzWqingsXhxnRJBk8EV4/BcORQwCgYIKoZIzj0EAwMw\n\
 NzEWMBQGA1UECgwNS2VyYXRpbmUgVGVzdDEdMBsGA1UEAwwUS2VyYSBUZXN0IFAt\n\

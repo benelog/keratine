@@ -8,7 +8,7 @@ use std::sync::Arc;
 use kera_async::Reactor;
 use kera_tls::TlsConfig;
 use keratine_db::{DbError, ErrorKind, Fetch, Limit, Lock, Row, TransactionOptions, Value};
-use keratine_db_wire::Wire;
+use keratine_db_wire::{anchors_of, Wire};
 
 use crate::auth::{self, CACHING_SHA2};
 use crate::batch;
@@ -672,7 +672,7 @@ async fn start_tls(channel: &mut Channel, options: &MySqlOptions, capabilities: 
     request.extend_from_slice(&[0u8; 23]);
     channel.write_packet(&request).await?;
 
-    let config = TlsConfig::new(&options.host, options.tls_ca.anchors()?).verify_host_name(options.tls_verify_host);
+    let config = TlsConfig::new(&options.host, anchors_of(&options.tls_ca)?).verify_host_name(options.tls_verify_host);
     channel.start_tls(&config).await
 }
 

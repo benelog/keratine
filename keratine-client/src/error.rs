@@ -3,7 +3,7 @@
 use std::fmt;
 
 use kera_h2::H2Error;
-use kera_tls::TlsError;
+use kera_tls::{AnchorsError, TlsError};
 
 /// The part of an exchange whose time ran out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +43,9 @@ pub enum ClientError {
     Connect(String),
     /// An `https` request was made by a client that has no trust anchors.
     NoTrustAnchors,
+    /// The file of the certificates to trust, or the system's bundle, can't be read or has none as it is now. No connection
+    /// was made.
+    CaFile(AnchorsError),
     /// The TLS handshake failed.
     Tls(TlsError),
     /// The time for a part of the exchange ran out.
@@ -72,6 +75,7 @@ impl fmt::Display for ClientError {
             ClientError::RequestBody(reason) => write!(f, "the request's body failed: {}", reason),
             ClientError::Connect(reason) => write!(f, "cannot connect: {}", reason),
             ClientError::NoTrustAnchors => write!(f, "an https request needs trust anchors, which this client has none of"),
+            ClientError::CaFile(error) => write!(f, "cannot read the certificates to trust: {}", error),
             ClientError::Tls(error) => write!(f, "{}", error),
             ClientError::TimedOut(phase) => write!(f, "timed out {}", phase.name()),
             ClientError::Io(reason) => write!(f, "{}", reason),

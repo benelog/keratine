@@ -17,7 +17,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use kera_async::{Reactor, Sleep};
-use kera_tls::TrustAnchors;
+use kera_tls::{CaFile, TrustAnchors};
 use keratine::head::{is_token, lists_token, Field};
 use keratine::wire::{head_bytes, is_clean, Chunk, Inbox};
 
@@ -503,9 +503,15 @@ impl Response {
 /// A `Client` can be shared between threads; each request takes a connection of its own from the pool, or opens one.
 /// `send`, `get` and `send_streaming` hold their thread until they are done; `send_async`, `get_async` and
 /// `send_streaming_async` are futures, over the same connections.
+///
+/// **A client of `with_system_anchors` or `with_ca_file` follows its file.** Each new connection for `https` looks whether the
+/// file has changed, and reads it again if it has, on the thread that connects: a CA that was added is trusted from then on,
+/// and one that was taken out no longer is. A file that has gone or gone wrong fails each new connection with
+/// `ClientError::CaFile` until there is a good one again. Connections that are open stay in use, kept ones too, since their
+/// server was checked when they were made; `close_idle` closes those that no request holds.
 pub struct Client {
     config: ClientConfig,
-    anchors: Option<Arc<TrustAnchors>>,
+    trust: Trust,
     /// In an `Arc`, so that a body read by `send_streaming` gives its connection back after the call has returned, and a
     /// `Weak` to it finds the pool gone once the client is.
     idle: Arc<Mutex<Vec<Idle>>>,
@@ -517,6 +523,16 @@ pub struct Client {
     opened: Condvar,
     /// HTTP/2 over plain TCP without asking, for the tests' servers; never set otherwise.
     prior_knowledge: bool,
+}
+
+/// What a server's chain has to lead to, over `https`.
+enum Trust {
+    /// Nothing: the client is for `http` alone.
+    Nothing,
+    /// The same certificates for as long as the client is there.
+    Given(Arc<TrustAnchors>),
+    /// Those in a file, as it is at each new connection.
+    File(CaFile),
 }
 
 /// How many origins that chose HTTP/1.1 a client remembers, the latest.
@@ -813,11 +829,16 @@ pub(crate) struct Opened {
 }
 
 impl Client {
-    /// A client for `http` URLs. An `https` request needs trust anchors, from `with_anchors` or `with_system_anchors`.
+    /// A client for `http` URLs. An `https` request needs trust anchors, from `with_system_anchors`, `with_ca_file` or
+    /// `with_anchors`.
     pub fn new() -> Client {
+        Client::trusting(Trust::Nothing)
+    }
+
+    fn trusting(trust: Trust) -> Client {
         Client {
             config: ClientConfig::default(),
-            anchors: None,
+            trust,
             idle: Arc::new(Mutex::new(Vec::new())),
             h2: Mutex::new(Vec::new()),
             openings: Mutex::new(Openings::default()),
@@ -826,22 +847,23 @@ impl Client {
         }
     }
 
-    /// A client that trusts the certificates of the system's CA bundle.
+    /// A client that trusts the certificates of the system's CA bundle, as it is at each new connection. A bundle that can't
+    /// be read now, or has no certificate, is an error at once.
     pub fn with_system_anchors() -> Result<Client, ClientError> {
-        let anchors = TrustAnchors::system().map_err(|error| ClientError::Io(format!("the system's trust anchors: {}", error)))?;
-        Ok(Client::with_anchors(Arc::new(anchors)))
+        let bundle = CaFile::system();
+        bundle.anchors().map_err(ClientError::CaFile)?;
+        Ok(Client::with_ca_file(bundle))
     }
 
+    /// A client that trusts the certificates in `ca`'s file, as it is at each new connection. The file isn't looked at here;
+    /// `ca.anchors()` finds one that can't be used before the first request does.
+    pub fn with_ca_file(ca: CaFile) -> Client {
+        Client::trusting(Trust::File(ca))
+    }
+
+    /// A client that trusts `anchors` for as long as it is there: a file that they were read from isn't looked at again.
     pub fn with_anchors(anchors: Arc<TrustAnchors>) -> Client {
-        Client {
-            config: ClientConfig::default(),
-            anchors: Some(anchors),
-            idle: Arc::new(Mutex::new(Vec::new())),
-            h2: Mutex::new(Vec::new()),
-            openings: Mutex::new(Openings::default()),
-            opened: Condvar::new(),
-            prior_knowledge: false,
-        }
+        Client::trusting(Trust::Given(anchors))
     }
 
     /// Speaks HTTP/2 over plain TCP without asking, as RFC 9113 (3.3) allows with prior knowledge; for the tests'
@@ -997,7 +1019,7 @@ impl Client {
                 Begin::Alone => break,
             }
         }
-        let mut connection = connect(self.target(request, origin, offers_h2)).map_err(Failure::Other)?;
+        let mut connection = self.target(request, origin, offers_h2).and_then(connect).map_err(Failure::Other)?;
         self.has_connected(request, &mut connection, &mut opening, may_share);
         if connection.is_h2 {
             let shared = H2Connection::start(connection, &self.config).map_err(Failure::Other)?;
@@ -1018,8 +1040,16 @@ impl Client {
         A::over_http1(self, connection, outgoing)
     }
 
-    fn target<'a>(&'a self, request: &'a Request, origin: Origin, offers_h2: bool) -> Target<'a> {
-        Target { url: &request.url, origin, config: &self.config, anchors: self.anchors.as_ref(), offers_h2 }
+    /// What a new connection for `request` needs: for `https`, with the certificates to trust as they are now, which are read
+    /// before connecting, so that a file that can't be used costs no connection.
+    fn target<'a>(&'a self, request: &'a Request, origin: Origin, offers_h2: bool) -> Result<Target<'a>, ClientError> {
+        let anchors = match &self.trust {
+            _ if !request.url.is_https => None,
+            Trust::Nothing => return Err(ClientError::NoTrustAnchors),
+            Trust::Given(anchors) => Some(anchors.clone()),
+            Trust::File(ca) => Some(ca.anchors().map_err(ClientError::CaFile)?),
+        };
+        Ok(Target { url: &request.url, origin, config: &self.config, anchors, offers_h2 })
     }
 
     /// Notes which protocol a connection that has just been opened for `request` speaks.
@@ -1129,7 +1159,8 @@ impl Client {
                 Begin::Alone => break,
             }
         }
-        let mut connection = connect_async(reactor, self.target(request, origin, offers_h2)).await.map_err(Failure::Other)?;
+        let target = self.target(request, origin, offers_h2).map_err(Failure::Other)?;
+        let mut connection = connect_async(reactor, target).await.map_err(Failure::Other)?;
         self.has_connected(request, &mut connection, &mut opening, may_share);
         if connection.is_h2 {
             let shared = H2Connection::start(connection, &self.config).map_err(Failure::Other)?;

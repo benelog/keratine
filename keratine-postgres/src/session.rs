@@ -8,7 +8,7 @@ use std::sync::Arc;
 use kera_async::Reactor;
 use kera_tls::TlsConfig;
 use keratine_db::{DbError, ErrorKind, Fetch, Limit, Lock, Row, TransactionOptions, Value};
-use keratine_db_wire::Wire;
+use keratine_db_wire::{anchors_of, Wire};
 
 use crate::channel::Channel;
 use crate::message::{broken, Fields, Message, Writer};
@@ -301,7 +301,7 @@ async fn negotiate_tls(channel: &mut Channel, options: &PostgresOptions) -> Resu
         b'N' => return Err(DbError::connection("TLS is required, and the PostgreSQL server doesn't offer it")),
         _ => return Err(broken("the PostgreSQL server answered SSLRequest with neither S nor N")),
     }
-    let config = TlsConfig::new(&options.host, options.ssl_root_cert.anchors()?).verify_host_name(options.ssl_mode != SslMode::VerifyCa);
+    let config = TlsConfig::new(&options.host, anchors_of(&options.ssl_root_cert)?).verify_host_name(options.ssl_mode != SslMode::VerifyCa);
     channel.start_tls(&config).await
 }
 

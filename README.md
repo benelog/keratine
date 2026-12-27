@@ -229,6 +229,7 @@ let response = client.upload(&Request::put("https://files.example.com/backup.tar
 ```
 
 Each call has an `async` one beside it, which holds no thread while it waits.
+A CA that is added to the system's bundle, or taken out of it, counts from the next connection on, with no restart.
 [The client's guide][client] has downloads of any size, uploads of a form, time limits and what is sent again.
 
 ### Static files

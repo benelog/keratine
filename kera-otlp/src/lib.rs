@@ -50,3 +50,5 @@ pub use span::{Event, Resource, Scope, Span, SpanKind, SpanStatus, Value};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod trust_tests;

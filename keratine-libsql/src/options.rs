@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kera_async::Reactor;
-use kera_tls::TrustAnchors;
+use kera_tls::CaFile;
 use keratine_client::{Client, ClientConfig};
 use keratine_db::{AsyncConnect, AsyncConnection, AsyncDatabase, Connect, Connection, Database, DbError, DbTarget, DbUrl, Driver, PoolConfig, Waiting};
 
@@ -24,8 +24,8 @@ pub struct LibsqlOptions {
     pub(crate) host: String,
     pub(crate) port: Option<u16>,
     pub(crate) token: Option<String>,
-    /// What a server's chain has to lead to, over `https://`; kept for the client that `read_timeout` makes.
-    pub(crate) anchors: Option<Arc<TrustAnchors>>,
+    /// The file of what a server's chain has to lead to, over `https://`; kept for the client that `read_timeout` makes.
+    pub(crate) ca: Option<CaFile>,
     pub(crate) client: Arc<Client>,
     /// The transactions that dropped futures left behind.
     pub(crate) endings: Arc<Endings>,
@@ -44,9 +44,9 @@ const READ_TIMEOUT_SECONDS: u64 = 20;
 /// The longest wait there is, in seconds, and what no limit comes to: 136 years, which a clock can still add to now.
 const NO_LIMIT_SECONDS: u64 = u32::MAX as u64;
 
-fn client(anchors: Option<Arc<TrustAnchors>>, read_timeout: Duration) -> Arc<Client> {
-    let client = match anchors {
-        Some(anchors) => Client::with_anchors(anchors),
+fn client(ca: Option<&CaFile>, read_timeout: Duration) -> Arc<Client> {
+    let client = match ca {
+        Some(ca) => Client::with_ca_file(ca.clone()),
         None => Client::new(),
     };
     Arc::new(client.with_config(client_config(read_timeout)))
@@ -88,6 +88,10 @@ impl LibsqlOptions {
     /// - `http://host:port`, in plain text, as `sqld` serves by default, where `tls_ca` is an error;
     /// - `wss://` and `ws://`, which libSQL's own clients use for WebSocket, read as `https://` and `http://`, since this
     ///   driver speaks Hrana over HTTP alone.
+    ///
+    /// The file of `tls_ca`, or the system's bundle, is read here, where one that can't be used is an error of kind `Usage`, and
+    /// again at the next new HTTP connection after it has changed, so a rotated CA takes no restart. One that has gone or gone
+    /// wrong by then is an error of kind `Connection`, and nothing was run. A connection that is open stays.
     ///
     /// `?authToken=…` gives the token, as libSQL's own clients read it, and `auth_token` sets it without putting it in a
     /// URL. A token goes as `Authorization: Bearer`, and only over TLS or to this machine, since it is a password.
@@ -138,13 +142,14 @@ impl LibsqlOptions {
             Some(port) => format!("{}:{}", host, port),
             None => host,
         };
-        let anchors = if is_https {
-            let anchors = match parsed.option("tls_ca") {
-                Some(path) => TrustAnchors::from_pem_file(path),
-                None => TrustAnchors::system(),
+        let ca = if is_https {
+            let ca = match parsed.option("tls_ca") {
+                Some(path) => CaFile::named(path),
+                None => CaFile::system(),
             };
-            let anchors = anchors.map_err(|error| DbError::usage(&format!("cannot read the certificates to trust: {}", error)))?;
-            Some(Arc::new(anchors))
+            // Looked at here, so that a wrong path is found as the URL is read.
+            ca.anchors().map_err(|error| DbError::usage(&format!("cannot read the certificates to trust: {}", error)))?;
+            Some(ca)
         } else {
             None
         };
@@ -153,8 +158,8 @@ impl LibsqlOptions {
             host: parsed.host.clone(),
             port: parsed.port,
             token: None,
-            client: client(anchors.clone(), Duration::from_secs(READ_TIMEOUT_SECONDS)),
-            anchors,
+            client: client(ca.as_ref(), Duration::from_secs(READ_TIMEOUT_SECONDS)),
+            ca,
             endings: Arc::new(Endings::default()),
         };
         let options = match read_timeout {
@@ -194,7 +199,7 @@ impl LibsqlOptions {
     /// with a clone that was made before.
     pub fn read_timeout(mut self, timeout: Duration) -> LibsqlOptions {
         let longest = Duration::from_secs(NO_LIMIT_SECONDS);
-        self.client = client(self.anchors.clone(), if timeout.is_zero() { longest } else { timeout.min(longest) });
+        self.client = client(self.ca.as_ref(), if timeout.is_zero() { longest } else { timeout.min(longest) });
         self
     }
 

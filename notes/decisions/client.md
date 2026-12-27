@@ -75,6 +75,11 @@ The line between them is also where the logger comes to be, so the first kind go
 An error type of the program's own, with a variant for each status, was rejected: both functions meet a `String`, so `?` would need a `From` that chose one variant for it, and every step would name its own.
 Each step still puts what it was doing before the error, as `cannot open the database: `, with a `map_err` to a `String`, since `?` adds no context.
 
+### Which certificates it trusts (#229)
+
+A client of `with_system_anchors` or `with_ca_file` asks its file at each new connection, so a CA that is added or taken out while the program runs counts from the next one on, and kept connections stay.
+"A file of certificates to trust, followed by whoever connects (#229)" in `certificates.md` has the reasons, and why a file that can't be read is a variant of `ClientError` of its own.
+
 ### Trailers (#43)
 
 `Response::trailers()` gives the fields that come after the body, as pairs of strings like `headers()`, and `trailer(name)` the first of a name; gRPC sends its status there (`grpc-status`, `grpc-message`).

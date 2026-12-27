@@ -142,3 +142,52 @@ The leaf under it is refused through the first with `IssuerNotCertSigner`, as up
 With the check turned off in `check_key_usage_cert_sign`, that test alone failed, with `Ok(())` where `IssuerNotCertSigner` was expected.
 Two leaves of the same PKI check `EndEntityCertHasCertSignKeyUsage` and `KeyUsageMissingDigitalSignature`, and `kera-tls`'s tests refuse a good CertificateVerify signature by the second with bad_certificate and take the same key's from a leaf that allows digitalSignature; and `test_signature_algorithms`, new in `alg_tests.rs`, checks the identifiers of every algorithm of `kera-webpki-algs`.
 The live checks passed again on 20 December 2026: `kera-tls`'s against `www.google.com`, `github.com`, `example.com` and `www.rfc-editor.org`, `keratine-client`'s against `example.com` and `www.google.com`, and `keratine-mysql`'s over TLS 1.3 against MySQL 8.4.11 with the container's CA, whose certificates carry no KeyUsage.
+
+## A file of certificates to trust, followed by whoever connects (#229)
+
+Since #218 the MySQL and PostgreSQL drivers notice that the file of the certificates that they trust has changed, and the three others that check a server didn't: `keratine-client` and libSQL's driver kept what they had read when they were built, and `kera-otlp`'s sink what it had read at its first batch.
+A CA whose key had leaked was trusted by them until a restart.
+Now all five ask one type, `kera_tls::CaFile`, at each new connection, and it reads the file only if it has changed since; "A CA's file is read once, until it changes (#218)" in `network-drivers.md` says how it tells, and what was rejected there holds here too.
+
+- **`CaFile` is in `kera-tls`, beside `TrustAnchors`.**
+  `kera-otlp` stands alone and can't take it from a crate for databases, and `kera-tls` is what every user of it has already.
+  Its errors are `AnchorsError`'s, with `Empty` for a file that has no certificate, and each names the file, since whoever reads it in a log months after the start didn't just write the path.
+  `TrustAnchors::from_pem_file` stays as it was: it reads once, and gives an empty set for an empty file.
+- **`Client::with_ca_file` takes a `CaFile`, and not a path, and doesn't fail.**
+  libSQL's `read_timeout` makes a second client and has no error to give, and by a clone of the `CaFile` the two share what was read.
+  `ca.anchors()?` before it finds a wrong path at startup, for a program that wants that.
+- **`Client::with_system_anchors` looks at once, and at each new connection again.**
+  A missing bundle is found at startup, as before, and so is an empty one, with which every handshake failed as `UnknownIssuer` until now.
+- **A client that was given anchors keeps them,** since nobody knows where they came from.
+- **`ClientError::CaFile` is a variant of its own.**
+  `with_system_anchors` gave `Io`, which for a request means that the server may have run it, and libSQL's driver tells its caller so (`is_unsent`); a file that can't be read is found before anything connects, so nothing was sent.
+- **libSQL's driver reads the file with the URL, too,** where the other two wait for the first login, since `from_url` did so before, has an error to give, and has no `sslmode=prefer` that might never need the file.
+  It is a `Usage` error there and a `Connection` error later.
+
+**A file that has gone or gone wrong fails each new connection, for all of them.**
+It was asked whether that is right for telemetry and for a client of many hosts, and it is:
+
+- *Going on with what was read last* would send a collector's credentials, and the SQL and URLs in the spans, to whoever holds a key of the CA that was just taken away.
+  What it costs is the batches until the file is back, which are dropped as they are while the collector is down, are said once on standard error, and never stop the program.
+- For a client of many hosts one file is what all of `https` hangs on, so all of it fails, each request with an error that names the file; `http` goes on, and so do the connections that are open.
+  A fallback would hide the mistake until the next restart, when it would stop the program.
+- The usual way to change the bundle leaves no gap: Debian's `update-ca-certificates` writes a new file beside it and renames it.
+
+**Connections that are open stay, kept ones too.**
+Their server was checked when they were made, and a CA that is taken out later doesn't make it another server.
+*Closing the kept ones once the file has changed* was rejected: it would take a look at the file for each request, not each connection, and an HTTP/2 connection with requests on it couldn't be closed by it anyway.
+So a busy HTTP/2 connection can outlast the change by as long as its server keeps it; `Client::close_idle` closes those that no request holds, and a program that has to be sure makes a new client.
+`kera-otlp` opens a connection for each batch and has none to keep.
+
+The look and the reading hold the thread that connects, as in the drivers: for a future that is a worker of the server, for one system call at a new connection and a few milliseconds once a bundle has changed.
+They aren't counted into `connect_timeout`.
+
+**What the tests say**, each over a real handshake with a server whose CA is added to the file and taken out again while the client lives, and then with the file gone and back: `a_new_connection_of_a_thread_sees_a_ca_file_that_was_replaced` and its twin for a future, in `keratine-client` and in `keratine-libsql`, and `the_next_batch_sees_a_ca_file_that_was_replaced` in `kera-otlp`.
+Bugs were planted one at a time with the crates unproved:
+
+| Planted | Fails |
+|---|---|
+| The file is never looked at again | those five, `the_next_login_sees_a_ca_file_that_was_replaced` in the MySQL and PostgreSQL drivers, and three of `kera-tls`'s own |
+| A file that has gone leaves the last one in force | the same, but for two of `kera-tls`'s own, which take no file away |
+| libSQL's `read_timeout` makes a client with no certificates | `a_client_with_another_wait_trusts_the_same_certificates` and the two of its driver |
+| libSQL's driver takes `ClientError::CaFile` for a request that was sent | `the_failures_after_which_nothing_was_run_are_told_from_the_others` and the two of its driver |

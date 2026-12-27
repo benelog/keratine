@@ -58,3 +58,5 @@ mod budget_tests;
 mod upload_tests;
 #[cfg(test)]
 mod continue_tests;
+#[cfg(test)]
+mod trust_tests;

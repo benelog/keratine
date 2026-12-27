@@ -54,6 +54,7 @@ Each offers an observer trait instead, `RequestObserver` with `App::observe` and
 - **A remote collector is reached over TLS 1.3.**
   An `https://` endpoint goes through `kera-tls`, with the chain checked against the system's bundle, or the PEM file that `OTEL_EXPORTER_OTLP_CERTIFICATE` names, and the certificate against the endpoint's host, as the MySQL driver checks its server.
   The certificates are read at the first batch, not at startup, so a missing bundle is said by the exporter once, as a collector that is down is, and doesn't stop the application.
+  They are read again at the next batch after their file has changed; while it is missing, batches are dropped and nothing is sent by the certificates read before ("A file of certificates to trust, followed by whoever connects (#229)" in `certificates.md`).
   `bazel run //kera-otlp:live_check -- URL [CA_FILE]` posts one span; on 20 December 2026 it was taken by a local TLS 1.3 server with a private P-256 CA, by host name and by IP address, and refused with the system's bundle alone.
 - **A collector that asks for credentials gets headers.**
   `kera_otlp::Headers` goes on every request that an `HttpSink` makes, with `Headers::basic_auth` for RFC 7617's `Authorization: Basic`, and `Otel::from_env` reads `OTEL_EXPORTER_OTLP_HEADERS` and each signal's own `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `..._METRICS_HEADERS` and `..._LOGS_HEADERS`, whose headers go in place of the common ones of the same name, as the specification says.

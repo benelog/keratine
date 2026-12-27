@@ -1,9 +1,8 @@
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
 use std::time::Duration;
 
-use kera_tls::{TlsConfig, TrustAnchors};
+use kera_tls::{CaFile, TlsConfig};
 
 use crate::headers::Headers;
 
@@ -110,19 +109,19 @@ impl Endpoint {
 /// it leaves no idle connection for the collector to close under it.
 /// Over `https://`, the collector's certificate is checked against the system's bundle (`kera_tls::SYSTEM_BUNDLE`),
 /// or the PEM file that `ca_file` names, and against the endpoint's host.
+/// The file is read at the first batch, and again at the next one after it has changed, so a rotated CA takes no restart.
+/// While it is missing or has no certificate, batches fail as they do while the collector is down.
 /// `headers` adds headers to every request, such as the `Authorization` of a collector that asks for one.
 pub struct HttpSink {
     endpoint: Endpoint,
     headers: Headers,
     timeout: Duration,
-    ca_file: Option<String>,
-    /// The certificates to trust, read at the first batch and kept once read.
-    anchors: Option<Arc<TrustAnchors>>,
+    pub(crate) ca: CaFile,
 }
 
 impl HttpSink {
     pub fn new(endpoint: Endpoint) -> HttpSink {
-        HttpSink { endpoint, headers: Headers::new(), timeout: Duration::from_secs(5), ca_file: None, anchors: None }
+        HttpSink { endpoint, headers: Headers::new(), timeout: Duration::from_secs(5), ca: CaFile::system() }
     }
 
     /// Headers for every request, in place of those given before.
@@ -134,26 +133,8 @@ impl HttpSink {
     /// The PEM file of the certificates that an `https://` collector's chain has to lead to, in place of the
     /// system's bundle, as for a private CA.
     pub fn ca_file(mut self, path: &str) -> HttpSink {
-        self.ca_file = Some(path.to_string());
-        self.anchors = None;
+        self.ca = CaFile::named(path);
         self
-    }
-
-    fn anchors(&mut self) -> Result<Arc<TrustAnchors>, String> {
-        if let Some(anchors) = &self.anchors {
-            return Ok(anchors.clone());
-        }
-        let path = match &self.ca_file {
-            Some(path) => path.clone(),
-            None => kera_tls::SYSTEM_BUNDLE.to_string(),
-        };
-        let anchors = TrustAnchors::from_pem_file(&path).map_err(|e| format!("cannot read the certificates in {}: {}", path, e))?;
-        if anchors.is_empty() {
-            return Err(format!("no certificate to trust in {}", path));
-        }
-        let anchors = Arc::new(anchors);
-        self.anchors = Some(anchors.clone());
-        Ok(anchors)
     }
 
     /// How long a connection, a write or a read may take before the batch is given up.
@@ -231,8 +212,12 @@ fn exchange<S: Read + Write>(stream: &mut S, endpoint: &Endpoint, headers: &Head
 
 impl Sink for HttpSink {
     fn send(&mut self, body: &str) -> Result<(), String> {
-        // The certificates are read before connecting, so a missing bundle costs no connection.
-        let anchors = if self.endpoint.tls { Some(self.anchors()?) } else { None };
+        // Before connecting, so a missing bundle costs no connection.
+        let anchors = if self.endpoint.tls {
+            Some(self.ca.anchors().map_err(|e| format!("cannot read the certificates to trust: {}", e))?)
+        } else {
+            None
+        };
         let mut stream = self.connect()?;
         let _ = stream.set_nodelay(true);
         stream.set_read_timeout(Some(self.timeout)).map_err(|e| e.to_string())?;

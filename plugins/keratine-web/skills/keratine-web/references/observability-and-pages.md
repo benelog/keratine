@@ -128,7 +128,7 @@ if let Some(otel) = &otel {
 
   So tracing starts before the logger is built.
 - **Joining traces.** A request with a `traceparent` header joins its caller's trace. `Otel::traceparent()` gives the header for a call that the handler makes to another service, and is `None` outside a request.
-- **The environment.** `from_env` reads OpenTelemetry's own variables: `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `..._METRICS_ENDPOINT`, `..._LOGS_ENDPOINT`), `OTEL_SERVICE_NAME`, `OTEL_SDK_DISABLED=true`, `OTEL_METRICS_EXPORTER=none`, `OTEL_LOGS_EXPORTER=none`, `OTEL_METRIC_EXPORT_INTERVAL`, `OTEL_EXPORTER_OTLP_CERTIFICATE` for the PEM file to trust at an `https://` endpoint, and `OTEL_EXPORTER_OTLP_HEADERS` (or `..._TRACES_HEADERS`, `..._METRICS_HEADERS`, `..._LOGS_HEADERS`) for headers such as `Authorization=Basic%20<base64 of user:password>`.
+- **The environment.** `from_env` reads OpenTelemetry's own variables: `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `..._METRICS_ENDPOINT`, `..._LOGS_ENDPOINT`), `OTEL_SERVICE_NAME`, `OTEL_SDK_DISABLED=true`, `OTEL_METRICS_EXPORTER=none`, `OTEL_LOGS_EXPORTER=none`, `OTEL_METRIC_EXPORT_INTERVAL`, `OTEL_EXPORTER_OTLP_CERTIFICATE` for the PEM file to trust at an `https://` endpoint, which the next batch reads again once it has changed, and `OTEL_EXPORTER_OTLP_HEADERS` (or `..._TRACES_HEADERS`, `..._METRICS_HEADERS`, `..._LOGS_HEADERS`) for headers such as `Authorization=Basic%20<base64 of user:password>`.
 - **A URL from the program's own configuration** takes the place of the environment:
 
   ```rust

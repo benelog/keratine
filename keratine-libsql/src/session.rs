@@ -46,7 +46,8 @@ fn is_unanswered(error: &ClientError) -> bool {
 /// it. The server has run nothing. After any other failure it may have run all of the request, and may still be at it.
 pub fn is_unsent(error: &ClientError) -> bool {
     match error {
-        ClientError::Connect(_) | ClientError::TimedOut(Phase::Connect) | ClientError::Tls(_) | ClientError::NoTrustAnchors => true,
+        ClientError::Connect(_) | ClientError::TimedOut(Phase::Connect) | ClientError::Tls(_) => true,
+        ClientError::NoTrustAnchors | ClientError::CaFile(_) => true,
         ClientError::Url(_) | ClientError::Request(_) => true,
         ClientError::Http2(error) => error.is_retryable(),
         _ => false,

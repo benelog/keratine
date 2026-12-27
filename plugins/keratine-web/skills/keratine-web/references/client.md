@@ -30,8 +30,9 @@ fn place(order: &Order, token: &str) -> Result<u16, ClientError> {
 | Build | |
 |---|---|
 | `Client::new()` | For `http` alone. An `https` request fails with `ClientError::NoTrustAnchors` |
-| `Client::with_system_anchors()?` | Trusts `/etc/ssl/certs/ca-certificates.crt`, where Debian and Ubuntu keep the bundle |
-| `Client::with_anchors(Arc<TrustAnchors>)` | Trusts a private CA: `Arc::new(kera_tls::TrustAnchors::from_pem_file(path)?)`, with `@keratine//kera-tls:kera_tls` in `deps` |
+| `Client::with_system_anchors()?` | Trusts `/etc/ssl/certs/ca-certificates.crt`, where Debian and Ubuntu keep the bundle, [as it is at each new connection](#which-certificates-it-trusts). One that can't be read or is empty is an error at once |
+| `Client::with_ca_file(CaFile)` | Trusts a private CA: `kera_tls::CaFile::named("/etc/app/ca.pem")`, with `@keratine//kera-tls:kera_tls` in `deps`, also as it is at each new connection |
+| `Client::with_anchors(Arc<TrustAnchors>)` | Trusts certificates that the program has read itself, and the same for as long as the client is there |
 | `.with_config(ClientConfig { .. })` | Timeouts and limits, below |
 
 | `Request` | |
@@ -329,6 +330,25 @@ A request waits within `head_timeout` for a free stream if the server's `SETTING
 An HTTP/2 connection is idle, for `idle_timeout`, `idle_connections()` and `close_idle()`, only while no request holds a stream of it, so a body from `send_streaming` that has fully come but not been read keeps its connection.
 Over HTTP/2, the request's `Host` becomes `:authority`, names go in lower case, and `Keep-Alive`, `Proxy-Connection`, `Upgrade`, and `TE` other than `trailers` are left out, since they belong to HTTP/1.1's connections.
 
+## Which certificates it trusts
+
+```rust
+use kera_tls::CaFile;
+
+let ca = CaFile::named("/etc/app/ca.pem");
+ca.anchors()?;                                   // finds a wrong path at startup; without it, the first https request does
+let client = Client::with_ca_file(ca);
+```
+
+A client of `with_system_anchors` or `with_ca_file` looks at its file each time that it opens a connection for `https`, and reads it again if it has changed.
+So a CA that is added is trusted from the next new connection on, and one that is taken out no longer is, with no restart.
+
+- **Connections that are open stay in use**, kept ones and a shared HTTP/2 connection too, since their server was checked when they were made.
+  `client.close_idle()` closes those that no request holds; to be rid of all of them, make a new client.
+- **A file that has gone, isn't PEM or has no certificate fails each new `https` connection** with `ClientError::CaFile`, before anything is sent, until there is a good one again. `http` requests go on.
+- Put a new file in its place by a rename, as `mv` in one directory and Debian's `update-ca-certificates` do, so that no connection meets one that is half written.
+- The reading holds the thread that connects, also in the `async` calls.
+
 ## Errors
 
 `ClientError` is an enum and a `std::error::Error`, and it prints a message with `{}`.
@@ -340,6 +360,7 @@ Over HTTP/2, the request's `Host` becomes `:authority`, names go in lower case, 
 | `RequestBody(String)` | The source of an `upload`'s body failed, or gave more or fewer bytes than were said. The server didn't get it whole |
 | `Connect(String)` | The name did not resolve, or no address took the connection. `failed to lookup address information: no name server answered` on Cloud Run's first generation means the program needs the second (see [setup.md](setup.md#building-and-running)) |
 | `NoTrustAnchors` | An `https` request from a client built with `Client::new()` |
+| `CaFile(AnchorsError)` | The file of the certificates to trust, or the system's bundle, can't be read or has none as it is now. Nothing was sent. `with_system_anchors` gives it too |
 | `Tls(TlsError)` | The handshake failed, as for a certificate that does not name the host |
 | `TimedOut(Phase)` | `Phase::Connect`, `Write`, `Head` or `Body` ran out of time |
 | `Io(String)` | Reading or writing failed, or the connection ended before the head was whole |
@@ -359,7 +380,7 @@ Do not write calls for these from memory of reqwest or `HttpClient`; each is the
 - **No JSON helper.** Set `Content-Type` and pass text, and parse the body with `Json::parse`.
 - **`Content-Length`, `Transfer-Encoding` and `Connection` are the client's own.** A request that sets one is refused when it is sent, as is a header name that is not a token or a value with a CR, an LF or a NUL.
 - **A URL with `user:password@` is refused**, since sending it leaks it, and so is a byte that is not visible ASCII: percent-encode the path and the query with `keratine::percent_encode`.
-- **TLS is 1.3 only**, with the server's chain and host name always checked. There is no switch to turn the check off; a private CA goes in through `with_anchors`.
-- **The system bundle's path is Debian's.** On another distribution, or in a container without `ca-certificates`, `with_system_anchors` fails or trusts nothing: use `with_anchors` with the bundle's path.
+- **TLS is 1.3 only**, with the server's chain and host name always checked. There is no switch to turn the check off; a private CA goes in through `with_ca_file`.
+- **The system bundle's path is Debian's.** On another distribution, or in a container without `ca-certificates`, `with_system_anchors` fails: use `with_ca_file` with the bundle's path.
 
 `bazel run @keratine//keratine-client:live_check -- URL...` fetches each URL twice and prints the version, the status, the framing and whether the second fetch reused the connection, then fetches each `https` URL four times at once, which is a quick check of a server the client is to call.

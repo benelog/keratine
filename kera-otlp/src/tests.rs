@@ -303,7 +303,7 @@ fn a_missing_ca_file_is_an_error_before_connecting() {
     let endpoint = Endpoint::base("https://127.0.0.1:1").unwrap();
     let mut sink = HttpSink::new(endpoint).ca_file("/nonexistent/ca.pem");
     let error = sink.send("{}").unwrap_err();
-    assert!(error.starts_with("cannot read the certificates in /nonexistent/ca.pem"), "{}", error);
+    assert!(error.starts_with("cannot read the certificates to trust: cannot read /nonexistent/ca.pem: "), "{}", error);
 }
 
 #[test]

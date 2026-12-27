@@ -30,7 +30,7 @@ pub(crate) fn serve(parts: &[&'static [u8]], hold: Duration) -> (u16, JoinHandle
     (port, handle)
 }
 
-fn find(bytes: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find(bytes: &[u8], needle: &[u8]) -> Option<usize> {
     if bytes.len() < needle.len() {
         return None;
     }

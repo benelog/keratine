@@ -108,7 +108,7 @@ The driver speaks Hrana over HTTP through `keratine_client`, with no C, and its 
 | Option | Meaning |
 |---|---|
 | `authToken=TOKEN` | The token, sent as `Authorization: Bearer`; `LibsqlOptions::auth_token(&token)` sets it without a URL. It goes only over TLS, or over `http://` to this machine |
-| `tls_ca=PATH` | A PEM file of the certificates to trust; the system's bundle by default. Needs `https://` or `libsql://` |
+| `tls_ca=PATH` | A PEM file of the certificates to trust; the system's bundle by default. Needs `https://` or `libsql://`. [Read again when it changes](#a-cas-file) |
 | `read_timeout=SECONDS` | How long a statement waits for the server; 20 by default, and for ever with 0. A statement that takes longer fails, as [below](#a-server-that-goes-silent) |
 
 What differs from SQLite's driver:
@@ -134,7 +134,9 @@ Put a new file in its place by a rename, as `mv` in one directory does, since a 
 A file that is missing, isn't PEM or has no certificate fails the login with an error of kind `Connection`, such as `cannot read the certificates to trust: cannot read /etc/ca.pem: ...`, also after an earlier one was read, and not where the options or the pool are made.
 To find it at startup, run a statement there, which finds a wrong password or host as well.
 
-libSQL's `tls_ca` is read once, when the URL is, where a file that can't be read is a `Usage` error, and a change to it takes a restart.
+libSQL's driver reads the file when it reads the URL, where one that can't be used is a `Usage` error, and again at the next HTTP connection that it opens after the file has changed.
+A kept connection stays trusted, and is closed once it has rested for 3 seconds, so on a busy application one may outlast the change.
+A file that has gone by then fails the statement with an error of kind `Connection` that starts with `cannot reach the libSQL server at`, and the server has run nothing.
 
 ### A server that goes silent
 

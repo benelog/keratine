@@ -10,7 +10,7 @@ use keratine_client::{ClientError, Phase};
 use keratine_db::{params, AsyncConnect, AsyncConnection, Connect, Connection, Database, DbError, Drivers, ErrorKind, Lock, PoolConfig, Row, TransactionOptions, Value};
 
 use crate::session::{is_unsent, next_rows, rows_time};
-use crate::{wire, LibsqlConnection, LibsqlDriver, LibsqlOptions};
+use crate::{trust_tests, wire, LibsqlConnection, LibsqlDriver, LibsqlOptions};
 
 #[test]
 fn a_pipeline_carries_each_kind_of_argument() {
@@ -301,9 +301,11 @@ fn a_client_with_another_wait_trusts_the_same_certificates() {
     server.join().unwrap();
     let mut over_tls = options(port);
     over_tls.base = format!("https://127.0.0.1:{}", port);
-    over_tls.anchors = Some(Arc::new(kera_tls::TrustAnchors::new()));
+    let ca = kera_tls::CaFile::named(&trust_tests::replace_file("another-wait", keratine_db_testing::certificate::CA_PEM));
+    over_tls.ca = Some(ca.clone());
     let refused = over_tls.read_timeout(Duration::from_secs(1)).open().execute(INSERT, &[]).unwrap_err();
     assert!(refused.message().contains(": cannot connect: "), "{}", refused);
+    assert_eq!(ca.reads(), 1);
 }
 
 /// Secrets with what means something in a URL left unescaped, as in `keratine-db`'s tests; `leaks` knows every piece.
@@ -395,7 +397,7 @@ fn serve_http(replies: Vec<(&'static str, &'static str)>) -> (u16, JoinHandle<Ve
     (port, handle)
 }
 
-fn find(bytes: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find(bytes: &[u8], needle: &[u8]) -> Option<usize> {
     if bytes.len() < needle.len() {
         return None;
     }
@@ -522,7 +524,7 @@ impl Connection for Awaited {
 const BEGUN: &str = "{\"baton\":\"b1\",\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":\
     {\"cols\":[],\"rows\":[],\"affected_row_count\":0,\"last_insert_rowid\":null}}},\
     {\"type\":\"ok\",\"response\":{\"type\":\"get_autocommit\",\"is_autocommit\":false}}]}";
-const INSERTED: &str = "{\"baton\":\"b2\",\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":\
+pub(crate) const INSERTED: &str = "{\"baton\":\"b2\",\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":\
     {\"cols\":[],\"rows\":[],\"affected_row_count\":1,\"last_insert_rowid\":\"7\"}}}]}";
 /// The same inside a transaction, where the driver asks whether it is still open.
 const INSERTED_IN_IT: &str = "{\"baton\":\"b2\",\"base_url\":null,\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":\
@@ -948,11 +950,11 @@ fn serve_and(todo: Vec<Does>) -> (u16, JoinHandle<()>) {
 
 type Opening = fn(LibsqlOptions) -> Box<dyn Connection>;
 
-fn opened_blocking(options: LibsqlOptions) -> Box<dyn Connection> {
+pub(crate) fn opened_blocking(options: LibsqlOptions) -> Box<dyn Connection> {
     Box::new(options.open())
 }
 
-fn opened_awaited(options: LibsqlOptions) -> Box<dyn Connection> {
+pub(crate) fn opened_awaited(options: LibsqlOptions) -> Box<dyn Connection> {
     Awaiting::new(options).connect().unwrap()
 }
 
@@ -966,7 +968,7 @@ fn hasty(port: u16) -> LibsqlOptions {
 }
 
 const SCRIPT: &str = "INSERT INTO t (a) VALUES (1); COMMIT";
-const INSERT: &str = "INSERT INTO t (a) VALUES (1)";
+pub(crate) const INSERT: &str = "INSERT INTO t (a) VALUES (1)";
 
 type Call = fn(&mut dyn Connection) -> Result<(), DbError>;
 
@@ -1120,6 +1122,7 @@ fn the_failures_after_which_nothing_was_run_are_told_from_the_others() {
         (ClientError::TimedOut(Phase::Connect), true),
         (ClientError::Tls(kera_tls::TlsError::Io(String::from("cut"))), true),
         (ClientError::NoTrustAnchors, true),
+        (ClientError::CaFile(kera_tls::AnchorsError::Empty(String::from("/ca.pem"))), true),
         (ClientError::Http2(kera_h2::H2Error::Refused), true),
         (ClientError::Http2(kera_h2::H2Error::Reset(code)), false),
         (ClientError::Http2(kera_h2::H2Error::GoAway { code, last_stream: 1 }), false),
