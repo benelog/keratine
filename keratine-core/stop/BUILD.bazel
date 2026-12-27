@@ -1,7 +1,7 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
-# A server that stops on SIGTERM and SIGINT, with `stop_timeout` from its argument, for the test below.
+# A server that stops on SIGTERM and SIGINT, with `stop_timeout` from its argument, for the tests below.
 rattle_binary(
     name = "serve",
     root = "main.rs",
@@ -15,7 +15,8 @@ rattle_binary(
 # Signals go to a child process, never to the test runner.
 sh_test(
     name = "stop_test",
-    size = "small",
+    # 3 seconds alone, and about a minute each with 64 at once on one processor, where "small" allows 60 (#224).
+    size = "medium",
     srcs = ["stop_test.sh"],
     args = ["$(rootpath :serve)"],
     data = [":serve"],

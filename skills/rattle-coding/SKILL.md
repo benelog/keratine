@@ -317,6 +317,12 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   A test that slept 200 ms for the server to have begun its answer failed 40 runs of 96 with 24 harnesses at once and ten busy loops on one processor, where 60 runs with 8 and three had all passed (#217), so raise the load before calling a failure not reproducible.
   Wait for the thing itself: the response's first bytes, or for what the peer has read, `/proc/net/tcp`, whose fifth field has the bytes sent and not acknowledged and those received and not read.
   A failure that has gone is half of it: the same test, repaired, passed 20 runs of 20 with its bug planted, since what it tests for was seldom there to meet.
+- **"At once" is told by the distance to a long timeout, and every other timeout of the server is longer too.**
+  `keratine-core/stop:stop_test` held a stop to 1 second where `stop_timeout` was 5, and a loaded machine took longer; with 60 seconds to wait out and a limit of 20 it passed under any load tried (#224).
+  A second GOAWAY that a planted bug left out then came all the same, from `idle_timeout`'s default of 10 seconds, within the limit, until the test's server set that to 60 too.
+- **A shell test holds a handler with files, not with a sleep.**
+  A handler that makes one file once it has the request and answers once there is another lets the test put a signal, a refused connection or an HTTP/2 frame before the answer, however slow the machine is (#224).
+- **SIGINT to a child that a shell script started with `&` does nothing if the program doesn't take it,** since a shell without job control starts such a child with SIGINT ignored, so a missing subscription shows as a server that goes on, not as status 130 (#224).
 - **Several planted bugs take one proved build, chosen by an environment variable.**
   `std::env::var("PLANT")` in the code under test, in a build that is thrown away, ran two bugs and none over the same harness (#217), where a build for each takes minutes when the bug is in a crate far below the test.
 - **`FIONREAD` tells whether a socket holds unread bytes, without reading them.**

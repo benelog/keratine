@@ -75,7 +75,7 @@ The three shell tests of `example-todo` share `running.sh`, which finds the port
 `keratine-core/src/tests.rs` and `h2_tests.rs` call `stop` in the test's process: a request in hand gets its whole response with `Connection: close` while a new connection is refused and an idle one is closed; a handler past `stop_timeout` is cut, with `cut` at 1; an idle server with a silent client and a half head stops at once; and an HTTP/2 response of 200,000 bytes against the client's first window of 65,535 finishes after GOAWAY once the client gives windows back, and is cut at the deadline if it never does.
 SIGTERM can't go to the test's own process without ending the runner, and Rattle's library can't start a process, so `keratine-core/stop:stop_test` is a shell test that starts `keratine-core/stop:serve` and talks to it over bash's `/dev/tcp`.
 Idle, it exits 0 within about 30 ms on SIGTERM and on SIGINT; with a request in hand, the response comes whole, a new connection is refused meanwhile, and it exits 0; with a handler past a `stop_timeout` of 500 ms, it exits 0 at about 530 ms with no response; and a second SIGTERM ends it at once with 143.
-The listeners left open, planted in the poller, failed it at "a new connection was taken while stopping".
+The listeners left open, planted in the poller, failed it where a new connection is to be refused.
 
 Checked by hand on 20 December 2026, with Rattle at 3237c1496: `example-todo` started with `bazel run` exited 0 between 27 and 48 ms after `kill -TERM` when idle; a POST whose body was half sent at the signal got its whole 201 with `Connection: close` once the rest came, while a new connection was refused, and the program exited 0 at 365 ms; and an idle HTTPS connection got close_notify, which `openssl s_client -msg` printed.
 With Docker 29.10.1 and the binary mounted into `ubuntu:24.04`, as in `decisions/client.md` ("Names on Cloud Run's first generation (#49)"), `docker stop` took 231 ms under runc, where the program is PID 1, and 246 ms under runsc release-20261214.0, and the container's exit code was 0 under both, where #49 saw 137 and 143.
@@ -113,9 +113,34 @@ Ending the process at the second was rejected: Ctrl-C twice on a developer's mac
 **Tests.**
 `keratine-core/src/tests.rs` and `h2_tests.rs` drain in the test's process through `Server::stop_after`, which is `stop_on` with no signal: a new connection during the drain is served with `Connection: close`, as are a kept-alive connection's next request and a request in hand at its start, and after it the port is refused; `stop_timeout` runs from the drain's end; and over HTTP/2 a stream in hand gets the first GOAWAY before its answer, a connection opened during the drain gets it after its first answer, and both get the second, naming stream 1, when the drain ends.
 `kera-h2`'s `server_tests.rs` checks that `go_away_soon` names 2^31 - 1 once, takes a stream on its way, doesn't finish the connection, and leaves `go_away` to name the last stream.
-`keratine-core/stop:stop_test` sends the signals to a child: with a drain of 1.5 seconds, a new connection is answered with `Connection: close`, a connection after the drain is refused, and the server exits 0 after it; HTTP/2 frames written with `printf` and read with `od` show the first GOAWAY, the whole answer, then the second; a second SIGINT ends a drain of 10 seconds at once with 0, and a third SIGTERM ends a stop with 143.
-#56's runs, with no drain, are as they were.
-With `begin_draining` left out of the drain, which then only waited, the shell test failed at `draining: the answers took 1522 ms`, the kept-alive connection held open until the stop, and both drain tests in the test's process failed.
+`keratine-core/stop:stop_test` sends the signals to a child: while it drains, a new connection and a request in hand are answered with `Connection: close`; a drain of 1.5 seconds refuses a connection no sooner than that, and the server exits 0 after it; HTTP/2 frames written with `printf` and read with `od` show the first GOAWAY, the whole answer, the answer to a stream opened after the GOAWAY, then the second GOAWAY, which names that stream; a second signal ends a drain of a minute at once with 0, and a third ends a stop with 143.
+#56's runs, with no drain, check what they did.
+With `begin_draining` left out of the drain, which then only waited, the shell test failed as it then was, and so did both drain tests in the test's process.
+
+**What `stop_test` waits for (#224).**
+Until 27 December 2026 the test slept for 0.1 to 0.3 seconds before each signal and held each step to an upper limit of 1 to 2.5 seconds, and a loaded machine failed it with nothing wrong in the server.
+With 24 runs at once and 10 busy loops on one processor it failed 48 runs of 48, 47 at `draining: the answers took` and one at `draining: took`; with 64 at once and 30 loops, six of its eight steps were run by themselves, and each failed in most of 128 runs, four on their upper limits.
+In the other two the request had been answered before the server acted on the signal: the request in hand without `Connection: close`, and over HTTP/2 with the answer before the first GOAWAY, the failure that a full run of the tests had met.
+The order over HTTP/2 was the test's timing, not the server's: with the time of each printed by the server, in 400 runs of that step, 40 at once with 10 and with 20 loops, all 135 that failed had the handler return before `stop_on` had taken the signal, by 0.2 to 249 ms, and in all 265 that passed it returned after.
+The server can still send an answer ahead of the first GOAWAY, if a worker writes it between the drain's beginning and that connection's turn to be told, but the GOAWAY is then queued right behind it, as on a connection that opens during the drain, so no answer leaves a draining server without one.
+
+Now no step counts on what the server has done by a certain time:
+
+- **A handler holds its request until the test lets it go.**
+  `/held` makes a file once it has the request and answers once the test has made another, so the signal finds a request in hand, and its answer comes after what has to come before it: the refused connection, or the GOAWAY in the frames read so far.
+- **`/state` says when the drain has begun,** by `App::draining`, which is set after what makes the responses say `Connection: close`.
+  The server's log was not waited for: its line comes before the drain begins, and a thread can lose its processor between the two.
+- **A refused connection says that the stop has begun,** and so that the first signal was taken; two SIGTERMs sent before the first is read are one.
+- **"At once" is told from a timeout or a drain of 60 seconds, by a limit of 20.**
+  A stop that waits one out fails, and a machine has to hold the test up for 20 seconds to fail it wrongly.
+  The server's `idle_timeout` and `head_timeout` are 60 seconds too, since at their default of 10 they closed what a planted bug had left open, within the limit, and the test passed.
+- **A `stop_timeout` of 500 ms is held to 500 to 4,000 ms by the server's own count,** `Stopped::took`, which has none of the test's delays; the default, 5 seconds, is what a server that ignored the setting would take.
+- **The lower limit on a drain holds on any machine,** but a slow one may see the refusal late, and so miss a drain that ended too soon.
+
+It takes 3 seconds in place of 10, and passed 96 runs of 96 with 24 at once and 10 loops, and 128 of 128 with 64 at once and 30 loops.
+Under the second load a run took about a minute, so its size is `medium`, since Bazel ends a `small` test after 60 seconds.
+Bugs planted in the server were refused in every run, 4 or 16 of each, with 48 at once on one processor or two: a stop that waits for `stop_timeout` with nothing in hand, one that cuts a request in hand, never cuts, or takes half or the default of `stop_timeout`, a port left open, a response without `Connection: close` while it stops or drains, a second signal ignored or ending the process with another status, a drain that refuses connections at once, ends early, never ends or ends the process at the second signal, and over HTTP/2 a first GOAWAY that is missing or comes with the answer, a second that is missing, and a connection that ends with its first answer.
+`descriptors_test`, which starts the same server, counts on time only for the start, which it gives 10 seconds, and passed 128 runs of 128 with 64 at once and 30 loops.
 
 Checked by hand on 20 December 2026, with Rattle at 3237c1496 and curl 8.18.0: `example-todo` with `--drain 3` answered `curl -i` with `200 OK` and `Connection: close` 0.5 and 2.5 seconds after `kill -TERM`, and `curl --http2-prior-knowledge` with a 200 over HTTP/2; at 3.26 seconds curl's connection was refused (exit 7), and the program exited 0 at 3.27; with `--drain 30`, a second SIGINT 0.3 seconds after the first ended the drain, and the program exited 0 at 0.34.
 
