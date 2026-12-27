@@ -40,6 +40,7 @@ It passed over TLS 1.3 for the first time on 25 December 2026, against PostgreSQ
 
 It passed over both halves on 26 December 2026, against PostgreSQL 17.12, when the driver got its async one (#208), in plain TCP and over TLS 1.3, by each row that passes in the table below, and by `password` in `pg_hba.conf`, where the password goes in clear over TLS.
 It passed again over both halves on 27 December 2026, against PostgreSQL 17.12 in plain TCP, after the blocking socket moved from `keratine-db` into `keratine-db-wire` (#219).
+It passed once more over both halves that day, against PostgreSQL 17.12 with `hostssl` alone, over TLS 1.3 with `sslmode=verify-full` and `prefer`, after the CA's file came to be read once and again when it changes (#218); another CA's file and the system bundle were refused as `UnknownIssuer`, and a file that doesn't exist with `cannot read the certificates to trust`.
 The check of a deadlock came to have each transaction wait until the other holds its row, since over TLS one was done before the other had logged in.
 
 | Path | URL's query | Result |

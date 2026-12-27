@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use kera_async::Reactor;
-use kera_tls::{TlsConfig, TrustAnchors};
+use kera_tls::TlsConfig;
 use keratine_db::{DbError, ErrorKind, Fetch, Limit, Lock, Row, TransactionOptions, Value};
 use keratine_db_wire::Wire;
 
@@ -672,15 +672,7 @@ async fn start_tls(channel: &mut Channel, options: &MySqlOptions, capabilities: 
     request.extend_from_slice(&[0u8; 23]);
     channel.write_packet(&request).await?;
 
-    let anchors = match &options.tls_ca {
-        Some(path) => TrustAnchors::from_pem_file(path),
-        None => TrustAnchors::system(),
-    };
-    let anchors = anchors.map_err(|e| DbError::connection(&format!("cannot read the certificates to trust: {}", e)))?;
-    if anchors.is_empty() {
-        return Err(DbError::connection("no certificate to trust was read"));
-    }
-    let config = TlsConfig::new(&options.host, Arc::new(anchors)).verify_host_name(options.tls_verify_host);
+    let config = TlsConfig::new(&options.host, options.tls_ca.anchors()?).verify_host_name(options.tls_verify_host);
     channel.start_tls(&config).await
 }
 

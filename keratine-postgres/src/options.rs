@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use kera_async::Reactor;
 use keratine_db::{AsyncConnect, AsyncConnection, Connect, Connection, Database, DbError, DbTarget, DbUrl, Driver, Limit, PoolConfig, Waiting};
+use keratine_db_wire::CaFile;
 
 use crate::{AsyncPostgresConnection, PostgresConnection};
 
@@ -36,7 +37,7 @@ pub struct PostgresOptions {
     pub(crate) connect_timeout: Duration,
     pub(crate) read_timeout: Option<Duration>,
     pub(crate) ssl_mode: SslMode,
-    pub(crate) ssl_root_cert: Option<String>,
+    pub(crate) ssl_root_cert: CaFile,
     pub(crate) statement_cache: usize,
     pub(crate) fetch_size: Option<u32>,
     pub(crate) rewrite_batched_inserts: bool,
@@ -77,7 +78,7 @@ impl PostgresOptions {
             connect_timeout: Duration::from_secs(10),
             read_timeout: None,
             ssl_mode: SslMode::Disable,
-            ssl_root_cert: None,
+            ssl_root_cert: CaFile::system(),
             statement_cache: 64,
             fetch_size: None,
             rewrite_batched_inserts: false,
@@ -131,7 +132,7 @@ impl PostgresOptions {
                         _ => return Err(bad_option(key, "disable, prefer, require, verify-ca or verify-full")),
                     }
                 }
-                "sslrootcert" => options.ssl_root_cert = Some(value.clone()),
+                "sslrootcert" => options.ssl_root_cert = CaFile::named(value),
                 "application_name" => options.application_name = value.clone(),
                 "connect_timeout" => options.connect_timeout = Duration::from_secs(seconds(key, value)?.max(1)),
                 "read_timeout" => options = options.read_timeout(Duration::from_secs(seconds(key, value)?)),
@@ -150,7 +151,7 @@ impl PostgresOptions {
             }
         }
         // After them all, since the mode may come behind the file (#161).
-        if options.ssl_root_cert.is_some() && options.ssl_mode == SslMode::Disable {
+        if options.ssl_root_cert.path().is_some() && options.ssl_mode == SslMode::Disable {
             return Err(DbError::usage("sslrootcert in a PostgreSQL URL needs an sslmode that uses TLS, such as sslmode=verify-full"));
         }
         Ok(options)
@@ -197,8 +198,12 @@ impl PostgresOptions {
 
     /// A PEM file of the certificates that the server's chain has to lead to. Without one, the system's bundle is used.
     /// With one and no `ssl_mode` that uses TLS, `open` is an error of kind `Usage`.
+    ///
+    /// The file is read at the first login over TLS, and again at the next one after it has changed, so a rotated CA takes no
+    /// restart; the options' clones, a pool's among them, share what was read. A file that is missing or wrong fails the
+    /// login, with an error of kind `Connection`.
     pub fn ssl_root_cert(mut self, path: &str) -> PostgresOptions {
-        self.ssl_root_cert = Some(String::from(path));
+        self.ssl_root_cert = CaFile::named(path);
         self
     }
 
@@ -241,7 +246,7 @@ impl PostgresOptions {
     }
 
     fn check(&self) -> Result<(), DbError> {
-        if self.ssl_root_cert.is_some() && self.ssl_mode == SslMode::Disable {
+        if self.ssl_root_cert.path().is_some() && self.ssl_mode == SslMode::Disable {
             return Err(DbError::usage("ssl_root_cert needs an ssl_mode that uses TLS, such as SslMode::VerifyFull"));
         }
         Ok(())

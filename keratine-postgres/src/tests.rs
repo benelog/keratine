@@ -317,7 +317,7 @@ fn urls_become_options() {
     assert_eq!((options.host.as_str(), options.port, options.user.as_str(), options.password.as_str()), ("db.local", 5433, "kera", "p@ss"));
     assert_eq!(options.database, Some("todo".to_string()));
     assert_eq!(options.ssl_mode, SslMode::VerifyCa);
-    assert_eq!(options.ssl_root_cert, Some("/etc/ca.pem".to_string()));
+    assert_eq!(options.ssl_root_cert.path(), Some("/etc/ca.pem"));
     assert_eq!(options.statement_cache, 0);
     assert_eq!(options.application_name, "todo");
     assert!(!format!("{:?}", options).contains("p@ss"));
@@ -415,7 +415,7 @@ fn a_tls_option_with_no_tls_is_refused() {
     for mode in ["prefer", "require", "verify-ca", "verify-full"] {
         for query in [format!("sslmode={}&sslrootcert=/ca.pem", mode), format!("sslrootcert=/ca.pem&sslmode={}", mode)] {
             let options = PostgresOptions::from_url(&format!("postgres://app@db.local/todo?{}", query)).unwrap();
-            assert_eq!(options.ssl_root_cert.as_deref(), Some("/ca.pem"), "{}", query);
+            assert_eq!(options.ssl_root_cert.path(), Some("/ca.pem"), "{}", query);
         }
     }
     assert!(PostgresOptions::from_url("postgres://app@db.local/todo?sslmode=disable").is_ok());
@@ -964,4 +964,59 @@ fn statements_that_wait_hold_no_thread() {
     assert_eq!(answers, (0..20).map(Some).collect::<Vec<Option<i64>>>());
     assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
     assert_eq!(seen.lock().unwrap().open, 20);
+}
+
+/// A file of this test's own, with `text`, and in place of the one that was there, if any.
+fn replace_file(name: &str, text: &str) -> String {
+    let base = std::env::var("TEST_TMPDIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
+    let path = format!("{}/keratine-postgres-{}-{}.pem", base, name, std::process::id());
+    std::fs::write(format!("{}.new", path), text).unwrap();
+    std::fs::rename(format!("{}.new", path), &path).unwrap();
+    path
+}
+
+#[test]
+fn many_logins_over_tls_read_the_ca_file_once() {
+    let (options, _seen) = slow_server(true, Duration::ZERO);
+    let options = options.ssl_root_cert(&replace_file("once", certificate::CA_PEM));
+    assert_eq!(options.ssl_root_cert.reads(), 0);
+    for half in halves() {
+        // Three at a time, by a pool's own clone of the options.
+        let db = half.pool(options.clone(), PoolConfig { max_connections: 3, ..PoolConfig::default() });
+        let opened: Result<(), DbError> = db.held(|_| db.held(|_| db.held(|_| Ok(assert_eq!(db.state().used, 3)))));
+        opened.unwrap();
+        assert_eq!(options.ssl_root_cert.reads(), 1, "{}", half);
+        for _ in 0..3 {
+            half.connect(&options).unwrap();
+        }
+        assert_eq!(options.ssl_root_cert.reads(), 1, "{}", half);
+    }
+}
+
+#[test]
+fn the_next_login_sees_a_ca_file_that_was_replaced() {
+    for half in halves() {
+        let (options, _seen) = slow_server(true, Duration::ZERO);
+        let path = replace_file("rotated", certificate::OTHER_CA_PEM);
+        let options = options.ssl_root_cert(&path);
+        let refused = |why: &str| {
+            let refused = half.connect(&options).err().unwrap();
+            assert_eq!(refused.kind(), ErrorKind::Connection);
+            assert!(refused.message().contains(why), "{}: {}", half, refused);
+        };
+        refused("UnknownIssuer");
+        // The server's CA is added, and later taken out.
+        replace_file("rotated", &format!("{}{}", certificate::OTHER_CA_PEM, certificate::CA_PEM));
+        half.connect(&options).unwrap();
+        half.connect(&options).unwrap();
+        assert_eq!(options.ssl_root_cert.reads(), 2);
+        replace_file("rotated", certificate::OTHER_CA_PEM);
+        refused("UnknownIssuer");
+        // A file that has gone is said, whatever was read before, until there is one again.
+        std::fs::remove_file(&path).unwrap();
+        refused("cannot read the certificates to trust");
+        replace_file("rotated", certificate::CA_PEM);
+        half.connect(&options).unwrap();
+        assert_eq!(options.ssl_root_cert.reads(), 5);
+    }
 }

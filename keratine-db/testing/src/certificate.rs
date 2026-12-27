@@ -1,6 +1,7 @@
-//! A certificate for `localhost` and `127.0.0.1`, for a server that a test runs itself, its key, and the CA that signed it.
+//! A certificate for `localhost` and `127.0.0.1`, for a server that a test runs itself, its key, the CA that signed it, and one
+//! that didn't.
 //!
-//! They are those of `kera-tls/src/tests_server.rs`, which says how OpenSSL made them, and are valid from 20 December 2026
+//! The first three are those of `kera-tls/src/tests_server.rs`, which says how OpenSSL made them, and are valid from 20 December 2026
 //! for ten years.
 
 pub const CA_PEM: &str = "\
@@ -39,4 +40,19 @@ MHcCAQEEINYnv9F/H/YkZIsQ4FMwdctx3NnTB0Rt3djDy1BpvaFJoAoGCCqGSM49
 AwEHoUQDQgAEfy2cU8in8PWEGH8A6ULLSiOX6P9erqy4RHs/A+yXsu0bfAR09ro8
 4PPf/Qa849b7HSZy/VRIicLFVwgmPZkq0w==
 -----END EC PRIVATE KEY-----
+";
+
+/// Another CA, which signed none of these, made on 27 December 2026 for ten years, for a server that is not to be trusted.
+pub const OTHER_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBqDCCAU2gAwIBAgIUdAC3lXgYnWGVV0XDhUYJR+hrgogwCgYIKoZIzj0EAwIw
+ITEfMB0GA1UEAwwWS2VyYXRpbmUgT3RoZXIgVGVzdCBDQTAeFw0yNjEyMjcwNjU1
+MzRaFw0zNjEyMjQwNjU1MzRaMCExHzAdBgNVBAMMFktlcmF0aW5lIE90aGVyIFRl
+c3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASjsA/qS8A1bNT6N2Zgprst
+HchKqC2kRp/LXLtHkV8k/eqdUOqlzKSHGl7plJH4laptJHfi9IyOxcEUdjP/Zwwj
+o2MwYTAdBgNVHQ4EFgQUX6M9pE6RY7FSFu4vG4T/srqmZ2UwHwYDVR0jBBgwFoAU
+X6M9pE6RY7FSFu4vG4T/srqmZ2UwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8E
+BAMCAQYwCgYIKoZIzj0EAwIDSQAwRgIhAOxGE5jfmd8gi0tyOVDC2jS90lcsEO1M
+YWdeHFfA8hobAiEA1lWyoFnvMKv8iF3y/Vjj2FiyYrjJk62THrXUKHhzpis=
+-----END CERTIFICATE-----
 ";

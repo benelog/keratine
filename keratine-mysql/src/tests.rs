@@ -256,11 +256,11 @@ fn reads_urls() {
 fn reads_tls_options_from_urls() {
     let plain = MySqlOptions::from_url("mysql://app@db.local/todo").unwrap();
     assert_eq!(plain.tls, TlsMode::Off);
-    assert_eq!(plain.tls_ca, None);
+    assert_eq!(plain.tls_ca.path(), None);
     assert!(plain.tls_verify_host);
     let options = MySqlOptions::from_url("mysql://app@db.local/todo?tls=required&tls_ca=%2Fetc%2Fmysql%2Fca.pem&tls_verify_host=false").unwrap();
     assert_eq!(options.tls, TlsMode::Required);
-    assert_eq!(options.tls_ca, Some("/etc/mysql/ca.pem".to_string()));
+    assert_eq!(options.tls_ca.path(), Some("/etc/mysql/ca.pem"));
     assert!(!options.tls_verify_host);
     assert_eq!(MySqlOptions::from_url("mysql://app@db.local?tls=preferred").unwrap().tls, TlsMode::Preferred);
     assert!(MySqlOptions::from_url("mysql://app@db.local?tls=yes").is_err());
@@ -350,7 +350,7 @@ fn a_tls_option_with_no_tls_is_refused() {
     for mode in ["preferred", "required"] {
         for query in [format!("tls={}&tls_ca=/ca.pem&tls_verify_host=false", mode), format!("tls_verify_host=false&tls_ca=/ca.pem&tls={}", mode)] {
             let options = MySqlOptions::from_url(&format!("mysql://app@db.local/todo?{}", query)).unwrap();
-            assert_eq!((options.tls_ca.as_deref(), options.tls_verify_host), (Some("/ca.pem"), false), "{}", query);
+            assert_eq!((options.tls_ca.path(), options.tls_verify_host), (Some("/ca.pem"), false), "{}", query);
         }
     }
     assert!(MySqlOptions::from_url("mysql://app@db.local/todo?tls=off").is_ok());
@@ -1182,4 +1182,59 @@ fn statements_that_wait_hold_no_thread() {
     assert_eq!(answers, (0..20).map(Some).collect::<Vec<Option<i64>>>());
     assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
     assert_eq!(seen.lock().unwrap().open, 20);
+}
+
+/// A file of this test's own, with `text`, and in place of the one that was there, if any.
+fn replace_file(name: &str, text: &str) -> String {
+    let base = std::env::var("TEST_TMPDIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
+    let path = format!("{}/keratine-mysql-{}-{}.pem", base, name, std::process::id());
+    std::fs::write(format!("{}.new", path), text).unwrap();
+    std::fs::rename(format!("{}.new", path), &path).unwrap();
+    path
+}
+
+#[test]
+fn many_logins_over_tls_read_the_ca_file_once() {
+    let (options, _seen) = slow_server(true, Duration::ZERO);
+    let options = options.tls_ca_file(&replace_file("once", certificate::CA_PEM));
+    assert_eq!(options.tls_ca.reads(), 0);
+    for half in halves() {
+        // Three at a time, by a pool's own clone of the options.
+        let db = half.pool(options.clone(), PoolConfig { max_connections: 3, ..PoolConfig::default() });
+        let opened: Result<(), DbError> = db.held(|_| db.held(|_| db.held(|_| Ok(assert_eq!(db.state().used, 3)))));
+        opened.unwrap();
+        assert_eq!(options.tls_ca.reads(), 1, "{}", half);
+        for _ in 0..3 {
+            half.connect(&options).unwrap();
+        }
+        assert_eq!(options.tls_ca.reads(), 1, "{}", half);
+    }
+}
+
+#[test]
+fn the_next_login_sees_a_ca_file_that_was_replaced() {
+    for half in halves() {
+        let (options, _seen) = slow_server(true, Duration::ZERO);
+        let path = replace_file("rotated", certificate::OTHER_CA_PEM);
+        let options = options.tls_ca_file(&path);
+        let refused = |why: &str| {
+            let refused = half.connect(&options).err().unwrap();
+            assert_eq!(refused.kind(), ErrorKind::Connection);
+            assert!(refused.message().contains(why), "{}: {}", half, refused);
+        };
+        refused("UnknownIssuer");
+        // The server's CA is added, and later taken out.
+        replace_file("rotated", &format!("{}{}", certificate::OTHER_CA_PEM, certificate::CA_PEM));
+        half.connect(&options).unwrap();
+        half.connect(&options).unwrap();
+        assert_eq!(options.tls_ca.reads(), 2);
+        replace_file("rotated", certificate::OTHER_CA_PEM);
+        refused("UnknownIssuer");
+        // A file that has gone is said, whatever was read before, until there is one again.
+        std::fs::remove_file(&path).unwrap();
+        refused("cannot read the certificates to trust");
+        replace_file("rotated", certificate::CA_PEM);
+        half.connect(&options).unwrap();
+        assert_eq!(options.tls_ca.reads(), 5);
+    }
 }

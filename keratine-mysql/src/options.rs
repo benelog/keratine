@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use kera_async::Reactor;
 use keratine_db::{split_options, AsyncConnect, AsyncConnection, Connect, Connection, Database, DbError, DbTarget, Driver, Limit, PoolConfig, Waiting};
+use keratine_db_wire::CaFile;
 
 use crate::{AsyncMySqlConnection, MySqlConnection};
 
@@ -30,7 +31,7 @@ pub struct MySqlOptions {
     pub(crate) server_public_key: Option<String>,
     pub(crate) allow_public_key_retrieval: bool,
     pub(crate) tls: TlsMode,
-    pub(crate) tls_ca: Option<String>,
+    pub(crate) tls_ca: CaFile,
     pub(crate) tls_verify_host: bool,
     pub(crate) statement_cache: usize,
     pub(crate) fetch_size: Option<u32>,
@@ -61,7 +62,7 @@ impl MySqlOptions {
             server_public_key: None,
             allow_public_key_retrieval: false,
             tls: TlsMode::Off,
-            tls_ca: None,
+            tls_ca: CaFile::system(),
             tls_verify_host: true,
             statement_cache: 64,
             fetch_size: None,
@@ -138,7 +139,7 @@ impl MySqlOptions {
                 "connect_timeout" => options.connect_timeout = Duration::from_secs(seconds(key, value)?.max(1)),
                 "read_timeout" => options = options.read_timeout(Duration::from_secs(seconds(key, value)?)),
                 "tls_ca" => {
-                    options.tls_ca = Some(decode(value)?);
+                    options.tls_ca = CaFile::named(&decode(value)?);
                     needs_tls = Some(key);
                 }
                 "tls_verify_host" => {
@@ -216,8 +217,12 @@ impl MySqlOptions {
     /// A PEM file of the certificates that the server's chain has to lead to, such as the `ca.pem` that MySQL makes
     /// for itself. Without one, the system's bundle (`kera_tls::SYSTEM_BUNDLE`) is used. With one and
     /// `TlsMode::Off`, the default, `open` is an error of kind `Usage`.
+    ///
+    /// The file is read at the first login over TLS, and again at the next one after it has changed, so a rotated CA takes no
+    /// restart; the options' clones, a pool's among them, share what was read. A file that is missing or wrong fails the
+    /// login, with an error of kind `Connection`.
     pub fn tls_ca_file(mut self, path: &str) -> MySqlOptions {
-        self.tls_ca = Some(String::from(path));
+        self.tls_ca = CaFile::named(path);
         self
     }
 
@@ -267,7 +272,7 @@ impl MySqlOptions {
     }
 
     fn check(&self) -> Result<(), DbError> {
-        if self.tls_ca.is_some() && self.tls == TlsMode::Off {
+        if self.tls_ca.path().is_some() && self.tls == TlsMode::Off {
             return Err(DbError::usage("tls_ca_file needs TLS, as tls(TlsMode::Required)"));
         }
         Ok(())

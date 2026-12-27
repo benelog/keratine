@@ -72,7 +72,7 @@ Reads don't wait, outside a transaction or in a read-only one, so a transaction 
 | Option | Meaning |
 |---|---|
 | `tls=off`, `preferred`, `required` | Whether to use TLS 1.3; `off` by default |
-| `tls_ca=PATH` | A PEM file of the certificates to trust; the system's bundle by default. Needs `tls` |
+| `tls_ca=PATH` | A PEM file of the certificates to trust; the system's bundle by default. Needs `tls`. [Read once, and again when it changes](#a-cas-file) |
 | `tls_verify_host=false` | Check the chain but not the host name. Needs `tls`. MySQL's self-generated certificates name no host |
 | `allow_public_key_retrieval=true` | Without TLS, ask the server for its RSA key to send the password under. It trusts whoever answers, so it is for a local container |
 | `connect_timeout=SECONDS` | How long to wait for the server each time while connecting and logging in; 10 by default, and 0 is read as 1 |
@@ -90,7 +90,7 @@ Without TLS the driver needs the server's RSA key, from `MySqlOptions::server_pu
 | Option | Meaning |
 |---|---|
 | `sslmode=disable`, `prefer`, `require`, `verify-ca`, `verify-full` | Whether to use TLS 1.3; `disable` by default. Every mode that uses TLS checks the chain, and all but `verify-ca` check the host name too |
-| `sslrootcert=PATH` | A PEM file of the certificates to trust; the system's bundle by default. Needs an `sslmode` that uses TLS |
+| `sslrootcert=PATH` | A PEM file of the certificates to trust; the system's bundle by default. Needs an `sslmode` that uses TLS. [Read once, and again when it changes](#a-cas-file) |
 | `application_name=NAME` | What `pg_stat_activity` shows; `keratine` by default |
 | `connect_timeout=SECONDS` | How long to wait for the server each time while connecting and logging in; 10 by default, and 0 is read as 1 |
 | `read_timeout=SECONDS` | How long a statement waits for the server each time it reads or writes; for ever by default and with 0. A web application should set it, as [below](#a-server-that-goes-silent) |
@@ -100,7 +100,7 @@ Without TLS the driver needs the server's RSA key, from `MySqlOptions::server_pu
 
 Authentication is SCRAM-SHA-256, PostgreSQL's default since version 14.
 md5 is refused, and a password in clear is sent only over TLS.
-As of 20 December 2026 the driver's live check has passed over plain TCP; `sslmode` has not been run against a live server yet, so check it against the user's server before relying on it.
+As of 27 December 2026 the driver's live check has passed against PostgreSQL 17, over plain TCP and over TLS 1.3.
 
 **libSQL.**
 The driver speaks Hrana over HTTP through `keratine_client`, with no C, and its target's `system` is `sqlite`, since the SQL is SQLite's: write SQLite's SQL, and a table's definition for SQLite serves it.
@@ -119,6 +119,18 @@ What differs from SQLite's driver:
 - `query_each` reads the whole result first, up to 16 MiB, and `Fetch` changes nothing.
 - `execute_many` sends a thousand rows for each exchange, and each commits by itself outside a transaction, so a large batch is much faster inside one.
 - A NaN binds as NULL, as it does on SQLite, and an infinite float is refused.
+
+### A CA's file
+
+The MySQL and PostgreSQL drivers read the file of `tls_ca` or `sslrootcert`, or the system's bundle, at the first login over TLS, and keep what they read for every login after it, of a `Database` and of an `AsyncDatabase`.
+Each login looks whether the file has changed and reads it again if it has, so a rotated CA takes no restart: the next connection that the pool opens trusts what was added to the file and no longer what was taken out.
+Connections that are open stay.
+Put a new file in its place by a rename, as `mv` in one directory does, since a login may meet one that is being written half done.
+
+A file that is missing, isn't PEM or has no certificate fails the login with an error of kind `Connection`, such as `cannot read the certificates to trust: cannot read /etc/ca.pem: ...`, also after an earlier one was read, and not where the options or the pool are made.
+To find it at startup, run a statement there, which finds a wrong password or host as well.
+
+libSQL's `tls_ca` is read once, when the URL is, where a file that can't be read is a `Usage` error, and a change to it takes a restart.
 
 ### A server that goes silent
 

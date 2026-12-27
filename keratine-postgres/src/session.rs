@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use kera_async::Reactor;
-use kera_tls::{TlsConfig, TrustAnchors};
+use kera_tls::TlsConfig;
 use keratine_db::{DbError, ErrorKind, Fetch, Limit, Lock, Row, TransactionOptions, Value};
 use keratine_db_wire::Wire;
 
@@ -301,15 +301,7 @@ async fn negotiate_tls(channel: &mut Channel, options: &PostgresOptions) -> Resu
         b'N' => return Err(DbError::connection("TLS is required, and the PostgreSQL server doesn't offer it")),
         _ => return Err(broken("the PostgreSQL server answered SSLRequest with neither S nor N")),
     }
-    let anchors = match &options.ssl_root_cert {
-        Some(path) => TrustAnchors::from_pem_file(path),
-        None => TrustAnchors::system(),
-    };
-    let anchors = anchors.map_err(|e| DbError::connection(&format!("cannot read the certificates to trust: {}", e)))?;
-    if anchors.is_empty() {
-        return Err(DbError::connection("no certificate to trust was read"));
-    }
-    let config = TlsConfig::new(&options.host, Arc::new(anchors)).verify_host_name(options.ssl_mode != SslMode::VerifyCa);
+    let config = TlsConfig::new(&options.host, options.ssl_root_cert.anchors()?).verify_host_name(options.ssl_mode != SslMode::VerifyCa);
     channel.start_tls(&config).await
 }
 

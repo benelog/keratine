@@ -23,15 +23,20 @@
 //! The limits are `keratine_db::Limit`s, each wait is held to the one in force, and one that runs out is told in the same
 //! words by both kinds.
 //!
+//! A `CaFile` in the driver's options gives each login over TLS the certificates to check the server against, which it reads
+//! once, and again when their file has changed.
+//!
 //! The crate knows no database, only that there is a server that messages name. `notes/decisions/async-drivers.md` ("The
 //! PostgreSQL driver's async half (#208)") in Keratine's repository says why it is built this way.
 
 #![targets("x86_64-linux")]
 
+mod ca_file;
 mod now;
 mod socket;
 mod wire;
 
+pub use ca_file::CaFile;
 pub use now::now;
 pub use wire::Wire;
 

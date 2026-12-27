@@ -48,7 +48,7 @@ It is no part of `keratine-db`, which would then bring TLS to a program with SQL
 - **`goodbye` on a reactor is one `try_write`**, since a drop can't wait.
 - **The limits' messages come from `keratine_db::Limit`**, so both halves say `the PostgreSQL server sent nothing for 30 s (read_timeout), and may still finish the statement`.
 - **A result whose bytes are there faster than they are read holds its thread** until they are not, since a read that finds bytes doesn't wait: 1 MB from a server on the same machine came with a single wait.
-- **Reading a CA's file blocks** in both halves, at each login over TLS: a local file has nothing that `epoll` could wait for.
+- **Reading a CA's file blocks** in both halves, since a local file has nothing that `epoll` could wait for: at the first login over TLS and at the first after the file has changed ("A CA's file is read once, until it changes (#218)" in `network-drivers.md`).
   The handshake and SCRAM's PBKDF2 hold their thread too, since they are work and no wait.
 
 ### A future dropped at a wait

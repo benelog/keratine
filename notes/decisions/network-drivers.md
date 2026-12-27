@@ -65,6 +65,52 @@ The message is now `the PostgreSQL server sent nothing for 30 s (read_timeout), 
 - **That the server may still finish the statement is in the message,** and only in `read_timeout`'s, since it is what someone who reads the log has to know before running the statement again, and the documentation is a step further away.
 - **`cannot connect to …: connection timed out`** is left as it was: it comes from connecting, says what happened, and names no error number.
 
+## A CA's file is read once, until it changes (#218)
+
+Both drivers read the file that `sslrootcert` or `tls_ca` names, or the system's bundle, and parsed every certificate in it at each login over TLS, on the thread that logged in, which in an async handler is a worker of the server.
+Now `CaFile` in `keratine-db-wire` reads it at the first login that needs it and keeps what it read, and the options' clones share it, a pool's among them.
+At each later login it asks the file system for the file's device, inode, size and times, and reads it again if one of them is another.
+
+**A file that is replaced while the program runs is seen by the next login, as it was before.**
+That holds for a CA that is added to the file and for one that is taken out, and a login after a file has gone or gone wrong is refused until there is a good one again.
+Connections that are open stay so, as they did, since the certificate was checked when they were made.
+
+- *Reading it again when a login is refused for an unknown issuer* was rejected: it finds a CA that was added and never one that was taken out, so a CA whose key had leaked would be trusted until a restart, which is the rotation that matters most.
+  It would also need a second connection for the login, and whoever answers with a certificate of their own could have the file read each time.
+- *A restart*, said in the documentation, was rejected for the same reason: an operator who rotates a CA has the next login take it today, and a pool that opens its next connection an hour later would be the first to tell them otherwise.
+- *Keeping the old certificates while the new file can't be read* was rejected: it hides a mistake until the next restart, and trusts by a file that isn't there.
+  A file that is written in place can be met half written, as before; a rename puts it there whole.
+- *Looking only every so many seconds* was rejected, since asking the file system is one system call beside a handshake, and a test or an operator would have to know the number.
+
+The time of the inode's last change is among what is compared because a program can't set it, so `cp -p`, or a tool that gives each file the same time, is noticed.
+A symbolic link is followed, so a Kubernetes secret that is mounted as a volume, whose link moves to another directory, is another file.
+What was opened is what the marks are of, taken before the first byte is read, so a file that is written to or replaced during the read is read again at the next login.
+What is missed is a file written twice, in place, to the same length and within one tick of the clock that Linux stamps files by, with a login between the two.
+
+**It is read at the first login, and not as the options are made.**
+
+- `PostgresOptions::ssl_root_cert` and `MySqlOptions::tls_ca_file` give the options back and have no error to give, so only a URL's file could have been found wrong early, and the same mistake would show at two different times.
+- `sslmode=prefer` and `tls=preferred` never need the file where the server has no TLS, and options may be made and not used, so an early read refuses programs that work.
+- A read at startup doesn't settle it either, since each login looks again.
+- So a wrong file is found where a wrong password or host is, at the first connection, and a program that wants to stop at startup for any of them runs a statement there, as one that migrates its schema does.
+
+libSQL's `tls_ca` is read as the URL is, since its options hold a `keratine_client::Client`, which is built with its anchors; it isn't read again.
+
+`CaFile` is in `keratine-db-wire` because both drivers did the same in the same words and a third would too.
+*Putting it into `kera-tls`*, beside `TrustAnchors`, was rejected for now: its errors are a `DbError`'s, and a public type of a crate that stands alone waits for a second user, which `keratine-client` or `kera-otlp` may be.
+
+Its lock is held while the file is read, so callers that come at once read it once and the rest wait for the one that does, for about what each of them would have taken; no future waits while it is held.
+It is dialect code, proved memory safe with no contract; that a changed file is seen is shown by tests, each of which was seen to fail:
+
+| Planted | Fails |
+|---|---|
+| The file is never looked at again | `a_ca_file_is_read_again_once_it_has_changed`, and `the_next_login_sees_a_ca_file_that_was_replaced` in both drivers |
+| It is read at each login | `a_ca_file_is_read_once_by_all_who_share_it`, and `many_logins_over_tls_read_the_ca_file_once` in both drivers |
+| The time of the inode's change is left out | `a_ca_file_with_its_old_size_and_time_is_still_told_apart` |
+| A file that has gone leaves the last one in force | `a_ca_file_that_cannot_be_used_is_an_error_until_it_can`, and `the_next_login_sees_a_ca_file_that_was_replaced` in both drivers |
+| A clone reads for itself | `a_ca_file_is_read_once_by_all_who_share_it`, and `many_logins_over_tls_read_the_ca_file_once` in both drivers |
+| A driver reads the file past its options | `many_logins_over_tls_read_the_ca_file_once` in both drivers |
+
 ## MySQL details
 
 - **What a connection sends and reads is written once, as `async fn`s in `session.rs`, for the plain half and the async one** (#209).
