@@ -121,7 +121,7 @@ impl<'a> Upload<'a> {
                     if left.is_zero() {
                         return Err(ClientError::TimedOut(Phase::Write));
                     }
-                    connection.send_within(left.min(Duration::from_millis(SLICE_MS)), self.config.write_timeout)?;
+                    connection.send_within(left.min(Duration::from_millis(SLICE_MS)))?;
                 }
                 Turn::Continue(until) => {
                     connection.tcp().wait_readable(until.saturating_duration_since(Instant::now()));

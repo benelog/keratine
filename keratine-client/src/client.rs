@@ -38,8 +38,9 @@ pub struct ClientConfig {
     /// For connecting and the TLS handshake. Looking up the host's name has no timeout of its own, but for the futures of
     /// `send_async` and its like, for which this bounds it too.
     pub connect_timeout: Duration,
-    /// For each write of the request, and over HTTP/2, and for `upload`, for each wait for the server to take more of its
-    /// body.
+    /// How long the server may take nothing of the request, from when it last took some, so that a large body on a slow
+    /// network goes on. A call that blocks looks ten times in that time, or each second if that is more often, and may so fail
+    /// two of those looks later.
     pub write_timeout: Duration,
     /// For the response's head, from the end of the request.
     pub head_timeout: Duration,

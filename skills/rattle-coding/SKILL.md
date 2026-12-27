@@ -310,6 +310,9 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **A `write_all` under `set_write_timeout` can take several times the limit.**
   Linux gives a write that ran out of time as a short one, `Ok` with a smaller count, if a part of it went into the buffers first, and `write_all` then writes the rest with the whole limit again: 40 MiB to a server that read nothing, in writes of 64 KiB, took 6.3 s under a limit of 2 s (#163).
   `Socket` in `keratine-db-wire` takes a short write after the limit's length for the timeout that it is.
+  A client that took a short write for the timeout gave up a server that takes little, since Linux wakes a writer only once a third of its buffer is free; `Tcp::write_waiting` in `keratine-client` waits in slices of the limit instead, and asks whether any of them got something (#230).
+- **A full socket has room for a little more a fifth of a second later, though nobody reads.**
+  Linux probes the window then and sends what still fits, 47,164 bytes on the loopback, so a write that finds room at the end of a limit doesn't show that the server took anything in it (#230).
 - **A test that needs a little room in a full socket is tried against the bug first, many times.**
   To have the server write 24 bytes into a socket that Linux doesn't call writable yet (#145), the client reads a part of what waits, and with buffers near the loopback's segments of 64 KiB that made room in 4 runs of 12, while 512 KiB to send, 128 KiB to receive and a read of 128 KiB made it in every run.
   One read of 1 KiB before the response had filled the sockets took the catch from 10 runs of 10 to none, and `keratine-core`'s `sweep` fills the room again within 250 ms, so the write under test has to follow the read at once.

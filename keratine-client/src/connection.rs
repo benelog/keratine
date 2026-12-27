@@ -63,6 +63,8 @@ pub(crate) struct Tcp {
     /// A second handle of the socket, in the set of the reactor of the first future that waited for it. It is only waited
     /// for: its own reads and writes would need the socket not to block.
     watched: OnceLock<kera_async::TcpStream>,
+    /// How long the server may take nothing of what a thread writes, for which the thread waits in slices.
+    write_timeout: Duration,
 }
 
 fn answer(answer: isize) -> io::Result<usize> {
@@ -73,14 +75,32 @@ fn answer(answer: isize) -> io::Result<usize> {
     Ok(answer as usize)
 }
 
+/// How many slices a thread's wait of `write_timeout` has at least, and how many milliseconds one of them has at most.
+const WRITE_SLICES: u32 = 10;
+const WRITE_SLICE_MS: u64 = 1000;
+
 /// Whether a call that must not wait found nothing to do, or one that may waited for as long as its timeout.
 fn is_not_yet(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock || error.kind() == io::ErrorKind::TimedOut
 }
 
 impl Tcp {
-    fn new(stream: TcpStream) -> Tcp {
-        Tcp { stream, watched: OnceLock::new() }
+    /// `stream`, whose writes have no timeout until `set_write_timeout`.
+    pub(crate) fn new(stream: TcpStream) -> Tcp {
+        Tcp { stream, watched: OnceLock::new(), write_timeout: Duration::MAX }
+    }
+
+    pub(crate) fn set_write_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.write_timeout = timeout;
+        self.wait_in_slices()
+    }
+
+    /// Has the socket's own timeout for a write be a slice of `write_timeout`.
+    fn wait_in_slices(&self) -> io::Result<()> {
+        let slice = (self.write_timeout / WRITE_SLICES).min(Duration::from_millis(WRITE_SLICE_MS));
+        // No time at all is refused, as it is for the whole.
+        let slice = if self.write_timeout.is_zero() { slice } else { slice.max(Duration::from_millis(1)) };
+        self.stream.set_write_timeout(Some(slice))
     }
 
     /// Takes a socket that `kera_async` has connected, and makes it block.
@@ -149,17 +169,30 @@ impl Tcp {
         }
     }
 
-    /// Writes all of `bytes`, waiting up to `timeout` for each part of them, for a thread that holds no lock.
-    pub(crate) fn write_blocking(&self, bytes: &[u8], timeout: Duration) -> io::Result<()> {
-        let mut rest = bytes;
-        while !rest.is_empty() {
+    /// Writes all of `bytes`, for which the thread waits, and fails with `TimedOut` once the server has taken nothing for
+    /// `write_timeout`, give or take two slices. `gone` counts what has gone, also when the rest hasn't.
+    ///
+    /// Linux ends a write that ran out of time as a short one, with no error, if any of it had gone into the socket's
+    /// buffer, however long ago in that write. A slice keeps that time short, so what a write took counts from its end. And
+    /// Linux wakes a writer only once a third of the buffer is free, while a new write takes any room there is, so one that
+    /// began after the time was over and got nothing says that the server has taken nothing.
+    pub(crate) fn write_waiting(&self, bytes: &[u8], gone: &mut usize) -> io::Result<()> {
+        let mut since = Instant::now();
+        while *gone < bytes.len() {
             let began = Instant::now();
-            match (&self.stream).write(rest) {
+            match (&self.stream).write(&bytes[*gone..]) {
                 Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "the socket took no byte")),
-                Ok(count) => rest = rest.get(count..).unwrap_or(&[]),
+                Ok(count) => {
+                    *gone += count.min(bytes.len() - *gone);
+                    since = Instant::now();
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                // `watch` has the socket not block for a moment, in which another thread's write may give up at once.
-                Err(error) if is_not_yet(&error) && began.elapsed() < timeout / 2 => {}
+                // At once, too, in the moment for which `watch` has the socket not block.
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if began.saturating_duration_since(since) >= self.write_timeout {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "the server took no more"));
+                    }
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -407,18 +440,13 @@ impl Connection {
 
     /// Sends the outbox, waiting for the server to take it, for a thread that has the connection to itself.
     fn send_waiting(&mut self) -> io::Result<()> {
-        while self.unsent() > 0 {
-            match (&self.socket.tcp.stream).write(&self.outbox[self.gone..]) {
-                Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "the socket took no byte")),
-                Ok(count) => self.sent(count),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => {
-                    self.socket.timed_out = is_not_yet(&error);
-                    return Err(error);
-                }
-            }
-        }
-        Ok(())
+        let mut count = 0;
+        let written = self.socket.tcp.write_waiting(&self.outbox[self.gone..], &mut count);
+        self.sent(count);
+        written.map_err(|error| {
+            self.socket.timed_out = is_not_yet(&error);
+            error
+        })
     }
 
     /// Sends the outbox, waiting up to `timeout` whenever the server takes no more. Dropped, it leaves the rest there.
@@ -453,13 +481,13 @@ impl Connection {
         self.try_send().map(|_| ()).map_err(|error| self.write_failure(error))
     }
 
-    /// Sends some of the outbox, for which the thread waits for up to `slice`, a part of the `write_timeout` that the
-    /// socket has otherwise.
-    pub(crate) fn send_within(&mut self, slice: Duration, write_timeout: Duration) -> Result<(), ClientError> {
+    /// Sends some of the outbox, for which the thread waits for up to `slice`, in place of the slice that the socket has
+    /// otherwise.
+    pub(crate) fn send_within(&mut self, slice: Duration) -> Result<(), ClientError> {
         let tcp = self.socket.tcp.clone();
         // A zero timeout would mean no timeout at all.
         let written = tcp.stream.set_write_timeout(Some(slice.max(Duration::from_millis(1)))).and_then(|()| (&tcp.stream).write(&self.outbox[self.gone..]));
-        let restored = tcp.stream.set_write_timeout(Some(write_timeout));
+        let restored = tcp.wait_in_slices();
         match written {
             Ok(0) => return Err(self.write_failure(io::Error::new(io::ErrorKind::WriteZero, "the socket took no byte"))),
             Ok(count) => self.sent(count),
@@ -796,11 +824,12 @@ impl Target<'_> {
 
     /// The connection over a socket that has just been connected, with the ClientHello in its outbox for `https`.
     fn begin(self, tcp: Tcp, deadline: Instant) -> Result<Connection, ClientError> {
+        let mut tcp = tcp;
         // What is written is whole parts of requests, of which the last may be a few bytes, such as the end of a chunked body:
         // Nagle's algorithm would hold that back until the server has acknowledged the part before, which it may put off.
         let _ = tcp.stream.set_nodelay(true);
         // Set for futures too, since a thread may share the connection later.
-        if let Err(error) = tcp.stream.set_write_timeout(Some(self.config.write_timeout)) {
+        if let Err(error) = tcp.set_write_timeout(self.config.write_timeout) {
             return Err(ClientError::Connect(format!("cannot set a timeout: {}", error)));
         }
         let mut connection = Connection::new(tcp, self.origin, deadline);

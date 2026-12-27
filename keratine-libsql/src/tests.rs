@@ -1072,14 +1072,20 @@ fn a_slow_statement_passes_with_a_longer_wait_alone(open: Opening) {
     }
 }
 
-/// A request larger than the sockets hold, to a server that reads none of it.
+/// A request larger than the sockets hold, to a server that reads none of it. The wait is longer than elsewhere, since what
+/// a busy machine adds to it must not look like a second one.
 fn a_server_that_takes_no_more_of_a_request_is_given_up_too(open: Opening) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let large = Value::Text("x".repeat(40 << 20));
-    let error = open(hasty(port)).execute("INSERT INTO t (a) VALUES (?)", &[large]).unwrap_err();
+    let large = Value::Text("x".repeat(16 << 20));
+    let wait = Duration::from_secs(5);
+    let mut connection = open(options(port).read_timeout(wait));
+    let started = Instant::now();
+    let error = connection.execute("INSERT INTO t (a) VALUES (?)", &[large]).unwrap_err();
+    let took = started.elapsed();
     drop(listener);
-    let said = format!("the libSQL server at http://127.0.0.1:{} took nothing more for 2 s (read_timeout), and may have run the statement or may still finish it", port);
+    assert!(took >= wait && took < wait * 9 / 5, "{:?}", took);
+    let said = format!("the libSQL server at http://127.0.0.1:{} took nothing more for 5 s (read_timeout), and may have run the statement or may still finish it", port);
     assert_eq!((error.kind(), error.message()), (ErrorKind::Connection, said.as_str()));
 }
 

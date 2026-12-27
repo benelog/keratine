@@ -56,7 +56,7 @@ A thread that waits for its stream takes the reader's turn if no other thread ha
 That read never waits (#45): it takes what has come, at most 16 reads of 16 KiB, and stops at `WouldBlock`.
 Over TLS, part of a record that has come stays in `kera-tls`, which goes on from it at the next read, so the rest of a slow record is waited for with `peek` like any other bytes, and a NewSessionTicket that gives the streams nothing ends the read instead of making it wait under the lock for the record after it.
 Part of a record that waits longer than `head_timeout` for the rest fails the connection, as a read that stopped halfway did before.
-Writing is the same: what is sent goes to the socket as far as that has room, without waiting, and a thread that leaves something in the outbox takes the writer's turn, and writes it, waiting up to `write_timeout` for each part, without the lock.
+Writing is the same: what is sent goes to the socket as far as that has room, without waiting, and a thread that leaves something in the outbox takes the writer's turn, and writes it without the lock, until the server has taken nothing for `write_timeout` ("A server that stops taking a request (#230)" in `decisions/client.md`).
 Until #210 it wrote with the lock held, and every other request on the connection waited for it.
 After each read every waiting thread is woken, looks at its own stream, and takes the reader's turn if it is free; the reader gives it up once its own response is whole.
 A thread that waits without the turn looks again every 50 ms at most, for what changes without a read, such as a stream that another thread released.

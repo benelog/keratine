@@ -369,7 +369,5 @@ What was rejected:
 - *An option for a statement*, since `keratine_db`'s calls have no place for one, and two pools do it.
 - *`statement_timeout` or another name*, since the server isn't told and may go on.
 
-**What the tests say**, over both halves: a statement that the server answers after 3 s fails after 2 with `read_timeout=2` in the URL, and passes with 60 and with 0; a request of 40 MiB is given up by a server that reads none of it; and a batch with a wait of 600 s has requests of two seconds.
+**What the tests say**, over both halves: a statement that the server answers after 3 s fails after 2 with `read_timeout=2` in the URL, and passes with 60 and with 0; a request that is larger than the sockets hold is given up, by both halves well before twice the wait (#230), if the server reads none of it; and a batch with a wait of 600 s has requests of two seconds.
 Five bugs were planted, one at a time with the crate unproved, and a test refused each: rows by a tenth of any wait, the trusted certificates left out of the new client, a write that keeps the client's limit, a head that keeps its 20 s, and a zero that is no time at all.
-
-**What is left:** by calls that block, a request that the server takes no more of is given up only after about three times the limit, 6.3 s for 2 s in that test, since `keratine-client` takes a short write that ran out of time for progress, which #163 mended in `keratine-db-wire`; a future gives up on time.

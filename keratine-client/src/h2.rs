@@ -56,7 +56,6 @@ pub(crate) struct H2Connection {
     changed: Condvar,
     /// The socket, on which the reader and the writer wait without holding the lock, and each future for itself.
     tcp: Arc<Tcp>,
-    write_timeout: Duration,
 }
 
 struct Shared {
@@ -380,7 +379,6 @@ impl H2Connection {
             shared: Mutex::new(shared),
             changed: Condvar::new(),
             tcp,
-            write_timeout: config.write_timeout,
         }))
     }
 
@@ -441,7 +439,7 @@ impl H2Connection {
             }
             let lent = shared.connection.lend();
             self.leave(shared);
-            let written = self.tcp.write_blocking(&lent, self.write_timeout);
+            let written = self.tcp.write_waiting(&lent, &mut 0);
             shared = self.lock()?;
             shared.connection.take_back();
             shared.stuck_since = None;

@@ -307,7 +307,7 @@ let client = Client::with_system_anchors()?.with_config(ClientConfig {
 | Field | Default | Bounds |
 |---|---|---|
 | `connect_timeout` | 10 s | Connecting and the TLS handshake. Looking up the host's name has no timeout, but in the `async` calls, where this bounds it |
-| `write_timeout` | 30 s | Each write of the request; over HTTP/2, and for `upload`, each wait for the server to take more of its body |
+| `write_timeout` | 30 s | How long the server may take nothing of the request; it starts again each time the server takes some, so a large body on a slow network goes on. A call that blocks may fail up to a fifth later, 2 s at most |
 | `head_timeout` | 30 s | The whole response head, from the end of the request |
 | `continue_timeout` | 1 s | How long a body waits for the 100 that `Expect: 100-continue` asks for, before it goes all the same; 0 doesn't wait |
 | `body_timeout` | 60 s | The whole body, from the end of its head, or of the request if that is later; for `send_streaming`, each wait for more of it |

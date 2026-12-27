@@ -60,3 +60,5 @@ mod upload_tests;
 mod continue_tests;
 #[cfg(test)]
 mod trust_tests;
+#[cfg(test)]
+mod stall_tests;
