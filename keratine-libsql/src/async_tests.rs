@@ -14,6 +14,7 @@ use kera_json::Json;
 use keratine_db::{params, AsyncConnect, AsyncConnection, AsyncDatabase, DbError, ErrorKind, PoolConfig, TransactionOptions, Value, Waiting};
 
 use crate::endings::MOST;
+use crate::session::first_rows;
 use crate::tests::{options, read_body};
 use crate::LibsqlOptions;
 
@@ -554,6 +555,57 @@ fn a_long_wait_makes_the_requests_of_a_batch_no_larger() {
     let (changed, sent) = batch(false, &reactor, 0..320, 600, |kept| kept.a_row_takes = Duration::from_millis(10));
     assert_eq!(changed.unwrap(), 320);
     assert!(sent[0] == 100 && sent.iter().all(|rows| *rows <= 200), "{:?}", sent);
+}
+
+// How many rows the first request of a batch has (#231)
+
+/// `execute_many` of rows that each take the server `a_row_takes`, over a pool of either half whose options are the default
+/// ones, but for a wait of `read_timeout` seconds if there is one; and how many rows each request ran.
+fn sized_by_the_wait(is_awaited: bool, read_timeout: Option<u64>, rows: i64, a_row_takes: Duration) -> (Result<u64, DbError>, Vec<usize>) {
+    let reactor = Reactor::start().unwrap();
+    let (_, kept, options) = made(&reactor);
+    let options = match read_timeout {
+        Some(seconds) => options.read_timeout(Duration::from_secs(seconds)),
+        None => options,
+    };
+    kept.lock().unwrap().a_row_takes = a_row_takes;
+    let rows: Vec<Vec<Value>> = (0..rows).map(|n| vec![Value::Int(n)]).collect();
+    let changed = if is_awaited { block_on(options.async_pool(&reactor, 1).execute_many("INSERT A", &rows)) } else { options.pool(1).execute_many("INSERT A", &rows) };
+    let ran = kept.lock().unwrap().streams.iter().map(|stream| stream.ran.len()).collect();
+    (changed, ran)
+}
+
+/// A hundred rows take the server four seconds, and the client waits two for an answer.
+#[test]
+fn a_batch_passes_whose_first_hundred_rows_would_outlast_a_short_wait() {
+    let both = [false, true].map(|is_awaited| {
+        thread::spawn(move || {
+            let (changed, sent) = sized_by_the_wait(is_awaited, Some(2), 110, Duration::from_millis(40));
+            assert_eq!(changed.unwrap(), 110, "{:?}", sent);
+            assert!(sent[0] == 10 && sent.iter().sum::<usize>() == 110, "{:?}", sent);
+        })
+    });
+    for one in both {
+        one.join().unwrap();
+    }
+}
+
+#[test]
+fn the_first_request_of_a_batch_has_a_hundred_rows_by_default_and_with_a_longer_wait() {
+    for is_awaited in [false, true] {
+        for read_timeout in [None, Some(600), Some(0)] {
+            let (changed, sent) = sized_by_the_wait(is_awaited, read_timeout, 101, Duration::ZERO);
+            assert_eq!((changed.unwrap(), sent), (101, vec![100, 1]), "{:?}", read_timeout);
+        }
+    }
+}
+
+#[test]
+fn a_row_of_the_first_request_has_a_fifth_of_a_second_of_the_wait() {
+    for (millis, rows) in [(20_000, 100), (19_999, 99), (600_000, 100), (10_000, 50), (2000, 10), (1000, 5), (399, 1), (1, 1), (0, 1)] {
+        assert_eq!(first_rows(Duration::from_millis(millis)), rows, "{} ms", millis);
+    }
+    assert_eq!(first_rows(Duration::MAX), 100);
 }
 
 #[test]

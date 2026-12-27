@@ -120,7 +120,8 @@ What differs from SQLite's driver:
 - `query_each` reads the whole result first, up to 16 MiB, and `Fetch` changes nothing.
 - `execute_many` sends a thousand rows for each exchange in a transaction.
   Outside one each row commits by itself, so a large batch is much slower there; an exchange then has a hundred rows at first and later as many as take the server about two seconds, so that a slow disk doesn't outlast the driver's wait.
-  A `read_timeout` below 20 makes that a tenth of it, but not the first hundred, so keep it longer than a hundred rows take.
+  A `read_timeout` below 20 makes both smaller: a row at first for each 200 ms of it, and later as many as take a tenth of it.
+  One row that takes longer than `read_timeout` still fails, and so do a thousand together in a transaction, so keep it longer than either takes.
   An error says how many rows are kept, as in `(150 of the 300 rows of this execute_many are done and kept; the one after them failed, and no other was run)`; if the answer was lost, it says of how many more that isn't known, and the server may still be running them, so look before running those again.
 - A NaN binds as NULL, as it does on SQLite, and an infinite float is refused.
 

@@ -245,7 +245,7 @@ libSQL's server answers a `batch` once all its steps are done, and the driver's 
 Outside a transaction each step is a commit, so a thousand rows took 1.2, 10.6 and 12.9 s in three runs on a disk that other builds loaded, and at times more than 20 s: a batch that was going well failed with `Connection`, and nothing said how many of its rows were kept.
 
 **The requests are sized by the time that the last one took.**
-Outside a transaction the first request has 100 rows, and each one after it as many as take the server a tenth of the wait, 2 s, at the speed of the one before: ten times as many as before at most, a thousand at most, and one at least (`next_rows` in `keratine-libsql/src/session.rs`).
+Outside a transaction the first request has 100 rows, or fewer with a shorter wait than the default ("The first request, by the wait (#231)" below), and each one after it as many as take the server a tenth of the wait, 2 s, at the speed of the one before: ten times as many as before at most, a thousand at most, and one at least (`next_rows` in `keratine-libsql/src/session.rs`).
 A server may so become ten times slower from one request to the next, and the first request passes at up to 200 ms a row, where a thousand rows failed at 20 ms.
 Every row still commits by itself, so nothing else changes: the rows before an error are kept, those after it are not run, and other writers get in between.
 A quick server gets 2,500 rows in four requests, where it got them in three, and a batch of up to a hundred in one.
@@ -350,7 +350,7 @@ Now `read_timeout=SECONDS` in the URL and `LibsqlOptions::read_timeout` set the 
   A clone from before keeps its wait and its connections, so a program can have a pool with a long wait for its reports beside the one for its requests.
 - **A longer wait makes the requests of `execute_many` no larger** (`rows_time`).
   A tenth of 600 s would be a minute's rows in one request, which saves nothing but round trips that are lost in two seconds of work, and leaves a minute's rows in doubt if the answer is lost.
-  A shorter wait makes them smaller, a tenth of it, but the first request has its hundred rows still: a wait shorter than those take fails a batch that would pass with the default.
+  A shorter wait makes them smaller, a tenth of it, and the first request too ("The first request, by the wait (#231)" below).
 - **A transaction gets no longer by it.**
   The server ends one that has held the write lock for five seconds once another writer waits, whatever the client would wait for.
   While nobody waits it lets it be.
@@ -371,3 +371,37 @@ What was rejected:
 
 **What the tests say**, over both halves: a statement that the server answers after 3 s fails after 2 with `read_timeout=2` in the URL, and passes with 60 and with 0; a request that is larger than the sockets hold is given up, by both halves well before twice the wait (#230), if the server reads none of it; and a batch with a wait of 600 s has requests of two seconds.
 Five bugs were planted, one at a time with the crate unproved, and a test refused each: rows by a tenth of any wait, the trusted certificates left out of the new client, a write that keeps the client's limit, a head that keeps its 20 s, and a zero that is no time at all.
+
+## The first request, by the wait (#231)
+
+Outside a transaction each request of `execute_many` is sized by the time that the one before took (#225), and the first has none before it.
+It had 100 rows whatever the wait was, so with `read_timeout=2` a batch failed at its first request once a row took 20 ms, where the default passed it at 200.
+
+**The first request has a row for each 200 ms of the wait**, a hundred at most and one at least (`first_rows` in `keratine-libsql/src/session.rs`).
+That is what the default comes to, 100 rows in 20 s, so the default is as it was, and a batch now begins at up to 200 ms a row with any wait: 10 rows with 2 s, 5 with 1 s.
+Below 200 ms one row goes, which can take longer than the wait all the same.
+
+- **A quick server pays a round trip or two for a short wait.**
+  The later requests grow by ten times at most, so with 2 s a batch goes as 10, 100 and then up to 1,000 rows, one request more than by default, and with 1 s as 5, 50, 500 and 1,000.
+  Only who has set a short wait pays it.
+- **A longer wait leaves the first request at its hundred,** as #228 decided for the later ones: more rows would only leave more in doubt if the answer is lost.
+
+What was rejected:
+
+- *A smaller first request for everybody*, such as 10 rows.
+  A batch of 11 to 100 rows would take two requests where it takes one, for a wait that few set; and 10 rows are too many still for a wait of a second at 200 ms a row.
+- *Fewer rows by default too*, for the disk of #225 on which twenty rows once took 16.7 s.
+  At 22 ms a row, which was that disk's usual speed under load, a hundred take 2.2 s of the 20.
+  A stall of many seconds is no speed: it can hit one row as well as twenty, and no size of the first request helps against it.
+- *One row first, as a measure*, with any wait: a round trip for each batch, and the time of one row says little about the next hundred.
+
+**In a transaction a request keeps its thousand rows, however short the wait.**
+They share one commit, so what a disk takes for it counts once, and a thousand plain rows took 17 to 56 ms on a loaded one (#225), where the shortest wait that a URL can set is a second.
+Fewer in a request would be more round trips with the write lock held.
+What can outlast a short wait there is a statement that is slow by itself, from a millisecond a row with a wait of 1 s: the batch fails, but nothing of it is kept or in doubt, since the transaction is rolled back, and it passes with a longer wait.
+
+**What is left:** one row that takes longer than the wait fails in either case, for which `read_timeout` has to be longer than the slowest row takes.
+
+**What the tests say**, over both halves: with a wait of 2 s, a server that takes 40 ms for each row gets 10 rows first, and all of 110 whose first hundred would have taken 4 s; and the first request has 100 rows by default, with 600 s and with no limit.
+Four bugs were planted, one at a time with the crate unproved, and refused in each half: a hundred rows with any wait, ten with any wait, more than a hundred with a longer one, and none with a wait below 200 ms, which only the test of `first_rows` itself sees.
+The live check has a batch of 120 rows that each compute for about 27 ms, with a wait of 2 s, and it passed against `sqld` 0.24.33 on 27 December 2026, in 3.1 to 4.1 s; a transaction of 1,500 plain rows passed with that wait too.

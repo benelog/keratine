@@ -18,9 +18,16 @@ use crate::wire;
 /// How many rows of `execute_many` go in one exchange at most, as the steps of one `batch` request.
 pub const BATCH_ROWS: usize = 1000;
 
-/// How many go in the first exchange outside a transaction, where the server commits each row by itself and nothing says
-/// yet how long it takes for one.
-pub const FIRST_ROWS: usize = 100;
+/// How many go in the first exchange outside a transaction at most, where the server commits each row by itself and nothing
+/// says yet how long it takes for one; and how many milliseconds of the wait for an answer each of them has at least.
+const FIRST_ROWS: usize = 100;
+const FIRST_ROW_MS: u128 = 200;
+
+/// How many rows the first exchange outside a transaction has, if its answer is waited for that long: a hundred by default,
+/// and one at least.
+pub fn first_rows(wait: Duration) -> usize {
+    ((wait.as_millis() / FIRST_ROW_MS).min(FIRST_ROWS as u128) as usize).max(1)
+}
 
 /// How long the server should take for the next rows, whose answer is waited for that long at most: a tenth of the wait,
 /// and two seconds at most, since more rows in a request only save a round trip, and leave more in doubt if its answer is
@@ -162,7 +169,7 @@ pub struct Ending {
 ///
 /// The server answers once it has done all the rows of a request, and the client waits for that for its `head_timeout`.
 /// So outside a transaction, where each row takes a commit of its own, a request has as many rows as take `rows_time` at the
-/// speed of the request before.
+/// speed of the request before, and the first has `first_rows`.
 pub struct Batch<'a> {
     sql: &'a str,
     rows: &'a [Vec<Value>],
@@ -497,7 +504,7 @@ impl Session {
 
     /// `sql` once for each of `rows`.
     pub fn batch<'a>(&self, sql: &'a str, rows: &'a [Vec<Value>]) -> Batch<'a> {
-        let next = if self.in_transaction { BATCH_ROWS } else { FIRST_ROWS };
+        let next = if self.in_transaction { BATCH_ROWS } else { first_rows(self.client().config().head_timeout) };
         Batch { sql, rows, done: 0, sent: 0, sent_at: Instant::now(), next, affected: 0, is_in_transaction: self.in_transaction }
     }
 

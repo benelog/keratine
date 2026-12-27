@@ -327,6 +327,21 @@ fn read_timeouts(db: &Database, hasty: &Database) -> Result<(), DbError> {
     check("nothing of the transaction is there", named("rolled back")? + named("rolled back too")? == 0)
 }
 
+/// A batch whose first hundred rows would take the server longer than `brief`'s `read_timeout` of two seconds, since each
+/// computes for a while, and rows enough for more than one request in a transaction, which are quick.
+fn batches_with_a_short_wait(db: &Database, brief: &Database) -> Result<(), DbError> {
+    let before = count(db)?;
+    let slow = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 180000) INSERT INTO keratine_check (name, big) SELECT ?, MAX(i) FROM n";
+    let rows: Vec<Vec<Value>> = (0..120i64).map(|n| vec![Value::Text(format!("slow {}", n))]).collect();
+    let started = Instant::now();
+    let added = brief.execute_many(slow, &rows)?;
+    println!("read_timeout=2: execute_many: {} slow rows in {} ms", added, started.elapsed().as_millis());
+    check("a batch of slow rows passes with a short read_timeout", added == 120 && count(db)? == before + 120)?;
+    let quick: Vec<Vec<Value>> = (0..1500i64).map(|n| vec![Value::Text(format!("quick {}", n))]).collect();
+    let added = brief.transaction(|tx| tx.execute_many("INSERT INTO keratine_check (name) VALUES (?)", &quick))?;
+    check("and one of quick rows in a transaction", added == 1500 && count(db)? == before + 1620)
+}
+
 fn large(db: &Database) -> Result<(), DbError> {
     db.execute_batch("DELETE FROM keratine_check")?;
     let rows: Vec<Vec<Value>> = (0..2500i64).map(|n| vec![Value::Text(format!("row {}", n)), Value::Int(n)]).collect();
@@ -517,8 +532,8 @@ fn dropped(db: &AsyncDatabase, reactor: &Reactor) -> Result<(), DbError> {
     check(&format!("after a transaction dropped in a slow statement, the next writers took {} ms", took.as_millis()), dropped.is_err() && started.elapsed() < Duration::from_millis(1100))
 }
 
-/// `hasty` is a pool over the same server with a `read_timeout` of a second.
-fn checks(db: &Database, hasty: &Database) -> Result<(), DbError> {
+/// `hasty` and `brief` are pools over the same server with a `read_timeout` of one second and of two.
+fn checks(db: &Database, hasty: &Database, brief: &Database) -> Result<(), DbError> {
     values(db)?;
     inserts(db)?;
     inserts_without_rowid(db)?;
@@ -526,6 +541,7 @@ fn checks(db: &Database, hasty: &Database) -> Result<(), DbError> {
     transactions_rolled_back(db)?;
     concurrency(db)?;
     read_timeouts(db, hasty)?;
+    batches_with_a_short_wait(db, brief)?;
     large(db)
 }
 
@@ -544,9 +560,11 @@ fn run(url: &str, token: &str) -> Result<(), DbError> {
     println!("target {:?}", db.target());
     println!("---- calls that block");
     let hasty = options.clone().read_timeout(Duration::from_secs(1));
-    checks(&db, &hasty.clone().pool(1))?;
+    let brief = options.clone().read_timeout(Duration::from_secs(2));
+    checks(&db, &hasty.clone().pool(1), &brief.clone().pool(1))?;
     println!("---- futures, each awaited at once");
-    checks(&Database::new(Awaiting::new(options, &reactor), config.clone()), &Database::new(Awaiting::new(hasty, &reactor), config))?;
+    let awaiting = |options: LibsqlOptions| Database::new(Awaiting::new(options, &reactor), config.clone());
+    checks(&awaiting(options), &awaiting(hasty), &awaiting(brief))?;
     println!("---- futures");
     futures(&async_db)?;
     dropped(&async_db, &reactor)?;
