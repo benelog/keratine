@@ -246,6 +246,8 @@ if let Some(traceparent) = keratine_otel::Otel::traceparent() {
 
 ## In an async handler
 
+Use these where many requests wait at once for a slow service, or where it mustn't hold up other routes; up to about 1,000 waits, plain calls on more workers answer as many ([When to use one](web.md#when-to-use-one)).
+
 `get_async`, `send_async` and `send_streaming_async` are the same calls as futures, which hold no thread while they wait.
 They take a `kera_async::Reactor` first, which `main` starts after `Shutdown::subscribe`, and share the client's configuration and its connections with the plain calls:
 

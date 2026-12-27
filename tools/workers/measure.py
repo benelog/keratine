@@ -5,15 +5,17 @@
 
   measure.py '/wait?ms=100' 10 1000 0-3 4-7 .../bench/load '.../bench/waiting 18203 {}' 32 256 1024
 
-LOAD is //keratine-core/bench:load. The server's command takes each VALUE in place of {}, its port has to be 18203, or $PORT,
-and it has to log `listening on` once it serves. A line has the rate, p50 and p99 in ms that LOAD prints, the server's
+LOAD is //keratine-core/bench:load. The server's command takes each VALUE in place of {}, and its port has to be 18203, or
+$PORT. A line has the rate, p50 and p99 in ms that LOAD prints, the server's
 processor time a request, how many processors everything else on the machine took, which should be near 0, and the
 server's resident memory before and after the load. Repeat it with the values in another order, since a laptop's
-processors slow down as they get warm. A line of JSON for each run goes to the end of $RESULTS, if it is set.
+processors slow down as they get warm. $WARM seconds of the same load go first, uncounted, for a server whose pools fill as
+they are used. A VALUE may hold several arguments, as '32 256'. A line of JSON for each run goes to the end of $RESULTS, if it is set.
 """
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -38,15 +40,20 @@ def busy_seconds():
 
 
 for value in sys.argv[8:]:
-    server = subprocess.Popen(["taskset", "-c", server_cpus, *command.replace("{}", value).split()], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    server = subprocess.Popen(["taskset", "-c", server_cpus, *command.replace("{}", value).split()], stdout=subprocess.DEVNULL)
     try:
-        for line in server.stdout:
-            if "listening on" in line:
+        while True:
+            if server.poll() is not None:
+                sys.exit("the server ended")
+            try:
+                socket.create_connection(("127.0.0.1", int(port))).close()
                 break
-        else:
-            sys.exit("the server ended")
+            except ConnectionRefusedError:
+                time.sleep(0.05)
         time.sleep(1)
         idle = status(server.pid)
+        if "WARM" in os.environ:
+            subprocess.run(["taskset", "-c", client_cpus, load, f"127.0.0.1:{port}", path, os.environ["WARM"], connections, "0"], capture_output=True)
         used, busy, own, began = processor_seconds(server.pid), busy_seconds(), sum(os.times()[2:4]), time.time()
         out = subprocess.run(["taskset", "-c", client_cpus, load, f"127.0.0.1:{port}", path, seconds, connections, "0"], capture_output=True, text=True).stdout
         used = processor_seconds(server.pid) - used

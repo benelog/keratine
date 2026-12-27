@@ -2,6 +2,7 @@
 
 Rattle has `async fn`, `.await`, `Future`, `Waker` and `std::task::Wake`, and its std has nothing that wakes a future.
 `kera-async` has a reactor, one thread over Linux's `epoll`, with timers, TCP sockets and name lookups to wait for, and `block_on` to run a future.
+It pays where more waits run at once than a program wants threads for: a wait that is short costs more as a future than as a blocked thread.
 It isn't tokio: there is no `spawn`, no task, no `select!`, no channel, no listener and no global runtime.
 
 ```rust

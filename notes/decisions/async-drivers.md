@@ -91,7 +91,7 @@ That says nothing of what is sent or left unread, so bugs were planted, one at a
 The tests that run over both halves met the bugs in `session.rs` in either.
 Every test of the two crates ran 10 times, eight harnesses at once, without a failure.
 
-**Not measured:** what the plain half pays for going through a future, and what the async one gains or costs beside it, which is for #213.
+**Measured since:** the plain half takes about 2% more processor time a request than before it went through a future, and the async one 2 to 4 times as much as the plain for a query of well under a millisecond ("What async handlers gain, with a database and without (#213)" in `async.md`).
 
 ## The MySQL driver's async half (#209)
 
@@ -147,7 +147,7 @@ Bugs were planted for the rest, one at a time with the crate unproved, and a tes
 The tests that run over both halves met the bugs in `session.rs` in either.
 Every test of the crate ran 10 times, eight harnesses at once, without a failure.
 
-**Not measured:** what an `AsyncDatabase` over MySQL gains or costs beside a `Database`, and what the plain half pays for going through a future, which are for #213.
+**Measured since:** as over PostgreSQL, about 2% more processor time for the plain half, and more than twice the plain's for the async one on a quick query ("What async handlers gain, with a database and without (#213)" in `async.md`).
 
 ## libSQL's async half (#211)
 
@@ -203,7 +203,7 @@ Ten bugs were planted, one at a time with the crate unproved, and a test failed 
 The futures' own tests and the one of what goes again ran 25 times each beside other builds, at a load average of 23 to 38 on 8 processors, without a failure.
 Two of them passed at first, the one that sends everything again and the last, and a test was sharpened and one written for them.
 
-**Not measured:** what an `AsyncDatabase` over libSQL gains or costs beside a `Database` (#213).
+**Measured since:** it answers as many quick queries as a `Database`, since the server is the limit, for half as much processor time again ("What async handlers gain, with a database and without (#213)" in `async.md`).
 
 ## A dropped transaction is ended by a thread (#216)
 
@@ -376,4 +376,4 @@ Bugs were planted, one at a time with the crate unproved, and a test failed for 
 One more change made no bug: without the line of `patiently` that gives the turn back after each try, `run_statement` has done so already.
 The line is for a try that ends before that, as when SQLite has no memory left to prepare the statement, which no test brings about.
 
-**Not measured:** a long query beside short ones, and what an application gains by an `AsyncDatabase` over SQLite in all, which is for #213.
+**Not measured:** a long query beside short ones over SQLite; #213 measured the other databases, and over SQLite only that a server of one worker answers while transactions wait for each other ("What async handlers gain, with a database and without (#213)" in `async.md`).

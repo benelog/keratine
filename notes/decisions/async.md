@@ -7,7 +7,7 @@ One part of the decisions; `notes/decisions.md` lists the others, and `async-dri
 A handler is a plain function on a worker, so one that waits 100 ms for another service holds its worker for 100 ms.
 #193 tried `async fn` handlers beside the plain ones, to see whether Rattle can run them, what they cost to build and what they gain.
 The code of this section is on the branch `async-handlers-experiment`, at `88b4ab2`, whose server is as it was measured at `3625664`, with more tests since.
-It recommended to wait, and on 25 December 2026 it was decided to go on all the same: "What a future waits for: `kera-async` (#204)" below is the first part, "`async fn` handlers beside the plain ones (#205)" has the handlers as they are on `main`, and #193 lists the others.
+It recommended to wait, and on 25 December 2026 it was decided to go on all the same: "What a future waits for: `kera-async` (#204)" below is the first part, "`async fn` handlers beside the plain ones (#205)" has the handlers as they are on `main`, #193 lists the others, and "What async handlers gain, with a database and without (#213)" says what came of it.
 
 **In short.**
 
@@ -379,7 +379,7 @@ Each of the 21 new tests ran 40 times without a failure, ten at once on 8 proces
 A look at whether the route's handler is a future, and over HTTP/2 a look at an empty list; no lock, no allocation and no system call.
 `/health` took -1.8% of processor time a request over HTTP/1.1, and +1.2% over both protocols, each with a standard error of about 1%, so none was seen (`notes/load.md`, "`/health` beside async handlers (#205)").
 
-What an async handler gains with a database is for #213 to measure.
+What an async handler gains with a database is in "What async handlers gain, with a database and without (#213)" below.
 
 ## `keratine-db`'s async half (#207)
 
@@ -515,7 +515,7 @@ Two of the bugs passed the tests as they were first written, and the tests were 
 `many_callers_over_few_connections_all_get_one_or_give_up` has 16 threads and three connections, with every third caller dropped after up to 200 µs, wherever it is then.
 Every test of the crate ran 30 times without a failure.
 
-**Not measured:** what an `AsyncDatabase` gains or costs beside a `Database`, which is for #213 with real drivers.
+What an `AsyncDatabase` gains and costs beside a `Database` is in "What async handlers gain, with a database and without (#213)" below.
 
 ## The HTTP client's futures (#210)
 
@@ -598,7 +598,8 @@ That is 16 reads of the drivers' and the client's buffers, as many as an HTTP/2 
 - *Bytes alone*: a peer that sends one byte at a time would have 262,144 system calls for its budget.
 - *Time*, such as a millisecond: it would bound a slow callback too, but asks for a clock at each read, and a test couldn't say when a pause comes.
 - **The number wasn't measured.**
-  It has to be small enough that other requests don't wait long for the thread and large enough that a turn of the server's ring is little beside it; what it costs a large result is for #213.
+  It has to be small enough that other requests don't wait long for the thread and large enough that a turn of the server's ring is little beside it.
+  #213 measured a result of 100,000 rows with it against a plain handler's: 9% fewer requests over PostgreSQL and 3% over MySQL, which has the cost of the future in it too.
 
 **It counts since the last wait, and not since the poll began**, which is where Tokio's begins again.
 Tokio's runtime sets the count as it polls a task; here the server's workers poll, and `keratine-core` doesn't depend on `kera-async`, so nothing tells a socket that a poll has begun.
@@ -652,3 +653,43 @@ Bugs were planted, one at a time with the crates unproved:
 
 The last of them in the HTTP client makes no test fail: it costs a pause that wasn't needed, and nothing else.
 `only_a_connection_on_a_reactor_gives_its_thread_back_while_bytes_come` has a `Wire` that blocks read 4 MiB by one `now`, which would take a pause for an error.
+
+## What async handlers gain, with a database and without (#213)
+
+#193's experiment recommended to wait, and the work went on: the reactor (#204), the handlers (#205), `keratine-db`'s async half (#207), the drivers (#208, #209, #211, #212), the TLS client (#206) and the HTTP client (#210) are on `main`.
+This is what it gained, measured by `//keratine-db/bench:handlers`, which has each handler as a plain one and as an `async fn` (`notes/load.md`, "Async handlers with a database (#213)").
+
+**What it gained.**
+
+- **Waits past the threads.**
+  4,000 connections whose handlers call a service of 100 ms had 38,703 answers a second from 32 workers, where plain handlers on 1,024 had 9,971, with a p99 of 6.3 s.
+- **The same rate for less memory up to there.**
+  At 1,000 connections the two are level, about 9,700 a second and a p99 of 115 ms, in 29 MiB against 108.
+- **A server that answers whatever its handlers wait for.**
+  With one worker, over PostgreSQL, MySQL, MariaDB, libSQL and SQLite, `/health` was answered within a millisecond while four queries, or four transactions, of 300 ms ran, and only after all four with plain handlers.
+
+**What it didn't gain.**
+
+- **Nothing for quick queries, and it costs them.**
+  A query by key over PostgreSQL had 22% fewer answers at 50 connections and 31% fewer at 1,000, at 2.3 and 3.8 times the processor time a request; over MySQL 21% to 22% fewer at 2.4 times.
+  Each wait goes through the reactor's one thread and back to a worker, where a blocked thread is woken by the kernel at once.
+- **Nothing for slow queries until the pool is larger**, as #193 expected: with 32 connections and queries of 100 ms, 309 a second in every arrangement.
+  With as many connections as requests, plain handlers on 1,024 workers and async ones on 32 are level.
+
+**When plain handlers with more workers are the better choice:** for anything that computes or queries quickly, and for waits up to about 1,000 at once in a program that has the memory, since the rate is the same, the code is simpler, and nothing is dropped halfway.
+So plain handlers stay the first that the guides show, and `README.md`, `web.md` ("When to use one") and `database.md` ("Plain or async") say when to change.
+
+**What the plain halves pay.**
+The plain drivers run the async ones' code by `now` since #208 and #209.
+`example-todo`'s `/api/todos` takes 1.7% ± 0.4% more processor time a request over PostgreSQL than before #204, and 2.0% ± 0.5% over MySQL, with no loss of rate that shows; `/health`, which has no database, took 1.8% ± 1.5% more, so a part of that may come from elsewhere.
+
+**A client that leaves in the middle of a transaction**, over each of the five servers: its connection was closed within a millisecond, nothing of the transaction was kept, and the next writer of its row went on.
+Over PostgreSQL, MySQL and MariaDB that writer waited until the statement that was running had ended, 2 s for one of 3 s of which 1 had passed: the server looks at its connection only then.
+Sending a cancel, as PostgreSQL's protocol and MySQL's `KILL QUERY` have it, would need a second connection from a future that is being dropped, and isn't done.
+libSQL let the writer in after half a second and SQLite at once.
+
+**Left out.**
+
+- *`async` filters, an `async` `BodySink::take` and a limit on waits*, as "`async fn` handlers beside the plain ones (#205)" says.
+- *Making the async half cheaper for quick queries*, such as by trying a socket for some microseconds before a wait: it wasn't tried, since a plain handler has the better figures there already.
+- *One handler that takes both*, so that an application needn't choose: the compiler refuses it for closures (#193).

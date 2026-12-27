@@ -1853,3 +1853,121 @@ To repeat it, `WATCH=1` prints the share of the time and the largest window besi
 WATCH=1 TARGET=/whole-sha256 tools/far/run.sh bazel-bin/example-stream/stream 100 10 24
 WATCH=1 TARGET=/whole-sha256 RMEM='4096 16777216 33554432' tools/far/run.sh bazel-bin/example-stream/stream 100 10 24
 ```
+
+## Async handlers with a database (#213)
+
+Measured on 27 December 2026 from 22:07 to 22:36 on the 8-core laptop of #193, on mains power with its `balanced` profile and no build beside it, at `--config=release`, over HTTP/1.1 and with no request log.
+`//keratine-db/bench:handlers` has each handler as a plain one, over a `Database` and `Client::get`, and as an `async fn`, over an `AsyncDatabase` and `Client::get_async`, and `//keratine-core/bench:load` loaded a new server for each run.
+The server ran on processors 0 to 3, so in 4 shards, and the client, the databases in Docker and the service that `call` asks on 4 to 7.
+The databases were PostgreSQL 17 with `max_connections=2200`, MySQL 8.4 and libSQL's server.
+The settings took turns in three rounds, the second in the opposite order, each run 6 s after 3 s that weren't counted; no request failed.
+Cells are the median, and the lowest and highest.
+
+A query of 100 ms, `pg_sleep(0.1)`, over PostgreSQL, 1,000 connections:
+
+| Handler | Requests/s | p50 | p99 | Processor time a request | Threads | Peak memory |
+|---|---|---|---|---|---|---|
+| Plain, 32 workers, a pool of 32 | 309 (309 to 309) | 1.1 s | 9.1 s | 108 (98 to 112) µs | 35 | 10 MiB |
+| Plain, 32 workers, a pool of 256 | 309 (309 to 309) | 1.1 s | 9.1 s | 105 (102 to 112) µs | 35 | 10 MiB |
+| Plain, 256 workers, a pool of 32 | 309 (309 to 309) | 1.4 s | 8.9 s | 133 (126 to 137) µs | 259 | 29 MiB |
+| Plain, 256 workers, a pool of 256 | 2,475 (2,475 to 2,494) | 184 ms | 6.3 s | 71 (57 to 74) µs | 259 | 35 MiB |
+| Plain, 1,024 workers, a pool of 256 | 2,475 (2,475 to 2,484) | 404 ms | 1.0 s | 94 (67 to 107) µs | 1,027 | 98 MiB |
+| Plain, 1,024 workers, a pool of 1,000 | 9,684 (9,683 to 9,688) | 102 ms | 117 ms | 70 (69 to 72) µs | 1,027 | 117 MiB |
+| Async, 32 workers, a pool of 32 | 309 (309 to 309) | 3.4 s | 3.8 s | 161 (154 to 165) µs | 35 | 15 MiB |
+| Async, 32 workers, a pool of 256 | 2,475 (2,475 to 2,475) | 423 ms | 509 ms | 120 (119 to 121) µs | 35 | 23 MiB |
+| Async, 32 workers, a pool of 1,000 | 9,682 (9,682 to 9,684) | 102 ms | 114 ms | 83 (80 to 83) µs | 35 | 35 MiB |
+
+A query by key over PostgreSQL, 1,000 connections; PostgreSQL itself took about four processors in these runs:
+
+| Handler | Requests/s | p50 | p99 | Processor time a request | Threads | Peak memory |
+|---|---|---|---|---|---|---|
+| Plain, 32 workers, a pool of 32 | 78,875 (60,205 to 79,022) | 12.6 ms | 13.8 ms | 13 (13 to 23) µs | 35 | 10 MiB |
+| Plain, 256 workers, a pool of 32 | 76,283 (61,566 to 76,701) | 12.8 ms | 22.5 ms | 21 (21 to 31) µs | 259 | 30 MiB |
+| Plain, 256 workers, a pool of 256 | 48,892 (48,273 to 53,364) | 20.2 ms | 27.1 ms | 28 (22 to 28) µs | 259 | 35 MiB |
+| Plain, 1,024 workers, a pool of 32 | 58,003 (56,472 to 76,770) | 14.7 ms | 93.3 ms | 47 (25 to 50) µs | 1,027 | 96 MiB |
+| Async, 32 workers, a pool of 32 | 54,767 (48,308 to 55,246) | 1.1 ms | 44.0 ms | 50 (49 to 56) µs | 35 | 17 MiB |
+| Async, 32 workers, a pool of 256 | 49,903 (42,734 to 50,002) | 6.1 ms | 64.5 ms | 54 (54 to 61) µs | 35 | 23 MiB |
+
+The same, 50 connections:
+
+| Handler | Requests/s | p50 | p99 | Processor time a request | Threads | Peak memory |
+|---|---|---|---|---|---|---|
+| Plain, 32 workers, a pool of 32 | 77,533 (67,546 to 77,752) | 0.6 ms | 1.2 ms | 19 (19 to 22) µs | 35 | 9 MiB |
+| Async, 32 workers, a pool of 32 | 60,448 (53,510 to 60,777) | 0.7 ms | 2.3 ms | 44 (44 to 49) µs | 35 | 11 MiB |
+
+A request to a service that answers after 100 ms, 1,000 connections:
+
+| Handler | Requests/s | p50 | p99 | Processor time a request | Threads | Peak memory |
+|---|---|---|---|---|---|---|
+| Plain, 32 workers | 315 (315 to 315) | 1.1 s | 9.1 s | 173 (145 to 180) µs | 35 | 10 MiB |
+| Plain, 256 workers | 2,475 (2,475 to 2,511) | 189 ms | 6.3 s | 85 (80 to 88) µs | 259 | 32 MiB |
+| Plain, 1,024 workers | 9,732 (9,725 to 9,734) | 101 ms | 115 ms | 118 (118 to 120) µs | 1,027 | 108 MiB |
+| Async, 32 workers | 9,727 (9,721 to 9,730) | 101 ms | 116 ms | 119 (117 to 120) µs | 35 | 29 MiB |
+
+The same, 4,000 connections:
+
+| Handler | Requests/s | p50 | p99 | Processor time a request | Threads | Peak memory |
+|---|---|---|---|---|---|---|
+| Plain, 1,024 workers | 9,971 (9,955 to 9,975) | 135 ms | 6.3 s | 104 (102 to 106) µs | 1,027 | 111 MiB |
+| Async, 32 workers | 38,703 (38,495 to 38,731) | 101 ms | 151 ms | 62 (62 to 63) µs | 35 | 59 MiB |
+
+The other databases, and a result of 100,000 rows read by `query_each`, 32 workers and a pool of 32, three runs of 4 s each:
+
+| Database, handler and connections | Requests/s | p50 | p99 | Processor time a request | Threads | Peak memory |
+|---|---|---|---|---|---|---|
+| libSQL, a query by key, plain, 50 | 3,822 (3,815 to 3,830) | 12.7 ms | 21.9 ms | 28 (28 to 31) µs | 35 | 14 MiB |
+| libSQL, a query by key, async, 50 | 3,864 (3,819 to 3,885) | 12.6 ms | 21.4 ms | 42 (42 to 44) µs | 35 | 18 MiB |
+| MySQL, a query by key, plain, 1,000 | 61,880 (60,992 to 79,328) | 16.6 ms | 18.4 ms | 23 (15 to 24) µs | 35 | 10 MiB |
+| MySQL, a query by key, async, 1,000 | 48,903 (47,176 to 49,071) | 1.3 ms | 52.0 ms | 56 (55 to 57) µs | 35 | 16 MiB |
+| MySQL, a query by key, plain, 50 | 71,692 (69,520 to 93,853) | 0.7 ms | 1.4 ms | 20 (12 to 21) µs | 35 | 9 MiB |
+| MySQL, a query by key, async, 50 | 56,197 (54,366 to 60,916) | 0.8 ms | 2.5 ms | 47 (43 to 49) µs | 35 | 11 MiB |
+| MySQL, 100,000 rows, plain, 8 | 148 (146 to 177) | 54.7 ms | 82.9 ms | 26,717 (22,287 to 27,254) µs | 35 | 13 MiB |
+| MySQL, 100,000 rows, async, 8 | 143 (139 to 143) | 55.5 ms | 78.2 ms | 26,983 (26,948 to 27,748) µs | 35 | 20 MiB |
+| PostgreSQL, 100,000 rows, plain, 8 | 238 (204 to 258) | 34.7 ms | 50.0 ms | 9,667 (8,992 to 11,667) µs | 35 | 9 MiB |
+| PostgreSQL, 100,000 rows, async, 8 | 216 (210 to 218) | 37.6 ms | 49.7 ms | 11,911 (11,850 to 12,193) µs | 35 | 10 MiB |
+
+**On a server of one worker**, `handlers check URL` sends four requests at once, each of which takes 300 ms in the database, over a pool of 4, and asks for `/health` every 2 ms meanwhile:
+
+| Database | `/plain/slow`: all four, and the slowest `/health` | `/async/slow` | `/plain/transaction` | `/async/transaction` |
+|---|---|---|---|---|
+| PostgreSQL 17 | 1,206 ms, 1,183 ms | 303 ms, under 1 ms | 1,212 ms, 1,190 ms | 304 ms, under 1 ms |
+| MySQL 8.4 | 1,204 ms, 1,182 ms | 302 ms, under 1 ms | 1,216 ms, 1,193 ms | 305 ms, under 1 ms |
+| MariaDB 11 | 1,205 ms, 1,182 ms | 302 ms, under 1 ms | 1,216 ms, 1,193 ms | 305 ms, under 1 ms |
+| libSQL | 1,153 ms, 1,130 ms | 325 ms, under 1 ms | 1,118 ms, 1,095 ms | 1,152 ms, under 1 ms |
+| SQLite | 1,203 ms, 1,180 ms | 301 ms, under 1 ms | 1,203 ms, 1,180 ms | 1,203 ms, under 1 ms |
+
+libSQL and SQLite have one writer at a time, so their transactions follow each other.
+SQLite works on the thread that asks, so what takes the 300 ms there is a timer, in the transaction that the others wait for.
+
+It then leaves in the middle of a transaction, a third of the way into its slow statement:
+
+| Database | The connection closed after | The next writer of the row done after, with a statement of 300 ms, and of 3 s |
+|---|---|---|
+| PostgreSQL 17 | 1 ms | 203 ms and 2,003 ms |
+| MySQL 8.4 | 1 ms | 204 ms and 2,005 ms |
+| MariaDB 11 | 1 ms | 201 ms and 2,003 ms |
+| libSQL | 1 ms | 180 ms and 505 ms |
+| SQLite | 1 ms | 1 ms and 1 ms |
+
+**Before the first part of #193 and after the last,** `example-todo` of `85625e0` and of `98fe61d`, 50 connections, 8 rounds of 4 s in turns; the last column is the mean over the rounds with its standard error:
+
+| | | Before | After | After against before |
+|---|---|---|---|---|
+| `/health` | requests a second | 260,554 (252,081 to 309,302) | 259,033 (257,398 to 308,798) | -1.0% ± 1.4% |
+| | processor time a request | 14.6 µs (12.3 to 15.1) | 14.8 µs (12.5 to 14.9) | +1.8% ± 1.5% |
+| `/api/todos` over PostgreSQL | requests a second | 75,028 (73,647 to 88,058) | 75,794 (73,931 to 87,273) | +0.2% ± 0.4% |
+| | processor time a request | 21.1 µs (18.3 to 21.7) | 21.2 µs (18.8 to 22.0) | +1.7% ± 0.4% |
+| `/api/todos` over MySQL | requests a second | 62,416 (60,573 to 71,944) | 62,130 (58,625 to 72,000) | -1.0% ± 0.6% |
+| | processor time a request | 23.0 µs (20.1 to 23.8) | 23.4 µs (20.3 to 24.2) | +2.0% ± 0.5% |
+
+What follows from all of it is in `decisions/async.md` ("What async handlers gain, with a database and without (#213)").
+
+To repeat it, with `HANDLERS` and `LOAD` the paths of the two programs and `URL` a scratch database, whose tables `kera_bench_row` and `kera_bench_counter` it makes again:
+
+```sh
+bazel build --config=release //keratine-db/bench:handlers //keratine-core/bench:load
+docker run -d -e POSTGRES_USER=kera -e POSTGRES_PASSWORD=kerapw -e POSTGRES_DB=keratine -p 127.0.0.1:5434:5432 postgres:17 -c max_connections=2200
+HANDLERS check URL
+taskset -c 4-7 HANDLERS service 18214 &
+WARM=3 tools/workers/measure.py '/async/call?ms=100' 6 1000 0-3 4-7 LOAD 'HANDLERS serve 18203 {} URL http://127.0.0.1:18214' '32 4' '1024 4'
+```

@@ -74,6 +74,7 @@ The extra ones are for plain handlers that wait, such as on a database.
 Where many wait at once, set `ServerConfig::workers` to the requests a second times the seconds that each waits, and add the default for the rest: 200 a second that wait half a second are 100, so 132 on 8 processors.
 [The web guide][web-workers] says what more workers cost.
 A handler that waits long for something else can be an [`async fn`][web-async], which gives its worker back meanwhile.
+Use one where more than about 1,000 requests wait at once, or where slow calls mustn't hold up fast routes; for quick queries a plain handler answers more and takes less than half the processor time ([When to use one][web-when-async]).
 
 ## Using Keratine in your project
 
@@ -477,6 +478,7 @@ The crates ported under `third_party/` keep the licenses they came with, each in
 [setup]: plugins/keratine-web/skills/keratine-web/references/setup.md
 [web]: plugins/keratine-web/skills/keratine-web/references/web.md
 [web-async]: plugins/keratine-web/skills/keratine-web/references/web.md#an-async-handler
+[web-when-async]: plugins/keratine-web/skills/keratine-web/references/web.md#when-to-use-one
 [web-workers]: plugins/keratine-web/skills/keratine-web/references/web.md#how-many-workers
 [web-request]: plugins/keratine-web/skills/keratine-web/references/web.md#request
 [web-upload]: plugins/keratine-web/skills/keratine-web/references/web.md#a-body-taken-as-it-comes

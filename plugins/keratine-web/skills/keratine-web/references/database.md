@@ -443,6 +443,33 @@ An `AsyncDatabase` has the methods of a `Database` as futures, for an async hand
 - **It is a pool of its own.** A program with a `Database` beside it, for its plain handlers or for `keratine_migrate`, adds both `max_connections` up against what the server allows. The pool bounds how many queries run at once, so more handlers that wait don't make the database faster.
 - `query_each`'s callback is no future and runs between two waits, so it may not block. Over PostgreSQL and MySQL the worker is given back once in 256 KiB of a result, however fast the rows come. `db.connection().await?` lends one connection for several statements, and `with_lock` on it takes a lock by name.
 
+### Plain or async
+
+**For quick queries keep the plain `Database`.**
+With queries of well under a millisecond on PostgreSQL, 32 workers and 32 connections, plain handlers answered 77,500 to 78,900 requests a second, and async ones 54,800 to 60,400 at 2 to 4 times the processor time.
+
+**For slow queries raise the pool before anything else.**
+With queries of 100 ms, a pool of 32 connections gives 320 a second, with any number of workers, plain or async:
+
+| 1,000 clients, queries of 100 ms | A pool of 32 | A pool of 256 | A pool of 1,000 |
+|---|---|---|---|
+| Plain, as many workers as connections (1,024 for 1,000) | 309/s | 2,475/s | 9,684/s |
+| Async, 32 workers | 309/s | 2,475/s | 9,682/s |
+
+Raise it for slow queries alone: with quick ones a pool of 256 answered a third fewer requests than one of 32, on 256 workers.
+A plain handler needs a worker for each connection of the pool, or the connections go unused: 32 workers over a pool of 256 still gave 309.
+An async one needs none, and gives other routes a free worker meanwhile: on a server of one worker, `/health` was answered within a millisecond while four queries of 300 ms ran, and over a `Database` only after all four.
+So use an `AsyncDatabase` where slow queries run beside fast routes, or where a handler waits for a database and for other services too.
+
+```rust
+// Beside each other in one App: the quick query plain, the slow report async.
+app.get("/todos/{id}", with(&db, |db: &Database, req: &Request| find(db, req)));
+app.get_async("/report", with_async(&reports, |reports, req| Box::pin(report(reports, req))));
+```
+
+**A client that leaves an async handler ends its transaction, though not the statement that runs.**
+Its connection is closed at once and nothing of it is kept, but PostgreSQL and MySQL notice only once the statement is done, and hold the transaction's locks until then: after a client left 1 s into a query of 3 s, the next writer of the same row waited 2 s.
+
 **Over PostgreSQL**, a handler holds no worker while the server works on its query, and **over MySQL and MariaDB** neither, with `keratine_mysql::MySqlDriver` and a `mysql://` URL in the same program:
 
 ```rust

@@ -1,0 +1,32 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Plain and `async fn` handlers that wait for a database or another service, side by side (#213):
+# `bazel run --config=release //keratine-db/bench:handlers -- check URL`, and `serve` and `service` for
+# `//keratine-core/bench:load`. `notes/load.md` ("Async handlers with a database (#213)") has the numbers.
+rattle_binary(
+    name = "handlers",
+    o3 = select({
+        "//:release_build": True,
+        "//conditions:default": False,
+    }),
+    root = "main.rs",
+    srcs = [
+        "check.rs",
+        "main.rs",
+    ],
+    cc_deps = ["//keratine-sqlite:sqlite_shim"],
+    axioms = ["keratine_sqlite"],
+    foreign_stack = 1048576,
+    deps = [
+        "//kera-async:kera_async",
+        "//kera-log:kera_log",
+        "//keratine-client:keratine_client",
+        "//keratine-core:keratine",
+        "//keratine-db:keratine_db",
+        "//keratine-libsql:keratine_libsql",
+        "//keratine-mysql:keratine_mysql",
+        "//keratine-postgres:keratine_postgres",
+        "//keratine-sqlite:keratine_sqlite",
+        "@rattle//library/std",
+    ],
+)

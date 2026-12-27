@@ -173,6 +173,21 @@ fn main() {
 - Start the `Reactor` after `Shutdown::subscribe()`, which refuses once any thread has started, and hand out clones by constructors.
 - `app.handle` and `keratine_test` run it without a server, on the caller's thread, which sleeps while the future waits.
 
+### When to use one
+
+Measured with 1,000 connections and handlers that wait 100 ms, an async handler on 32 workers answers as many requests as a plain one on 1,024, about 9,700 a second, and it goes on where the threads end: with 4,000 connections 38,700 against 10,000.
+It costs more where there is little to wait for.
+
+| The handler | Use |
+|---|---|
+| Computes, or runs queries of a millisecond or so | A plain one. Over PostgreSQL the async one answered 22 to 31% fewer requests, and took 2 to 4 times the processor time for each |
+| Waits long, with up to about 1,000 waiting at once | A plain one, with [`workers`](#how-many-workers) to match: the same rate and the same times. It takes some 80 MiB more memory with 1,024 workers |
+| Waits long, with more than that at once, or for something that may hang, beside routes that have to stay fast | An async one: its waits hold no worker, so nothing else is late, however many there are |
+| Waits long for a database | Whichever, with a pool that is large enough: the pool bounds the queries that run at once, and an `async fn` doesn't change that ([database.md](database.md#plain-or-async)) |
+
+An application mixes both, one route at a time.
+Each has its own way to wait, so give an async handler an `AsyncDatabase` and `get_async`, and a plain one a `Database` and `get`.
+
 ## Request
 
 The body has been read in full before the handler runs, but on a route of `app.upload` ([A body taken as it comes](#a-body-taken-as-it-comes)), where `body()` is empty.
