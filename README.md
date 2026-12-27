@@ -87,7 +87,7 @@ A handler that waits long for something else can be an [`async fn`][web-async], 
 
 ### Start from a copy
 
-Rattle has no package registry: a program is a [Bazel](https://bazel.build) module, and it takes Keratine as another one.
+Rattle has no package registry of its own: a program is a [Bazel](https://bazel.build) module, and it takes Keratine as another one.
 The quickest start is a copy of one of the two in `starter/`:
 
 | Starter | What it has |
@@ -374,6 +374,7 @@ A module's label is `@keratine//MODULE:CRATE`, as `@keratine//keratine-core:kera
 
 These need nothing of the framework.
 [Their own guide][foundation] shows each in use.
+`kera-multipart` is also in [RattleRack](https://rattlerack.com/cans/kera_multipart), a community's registry of Rattle crates, for a program that takes nothing else of Keratine.
 
 | Module | Crate | What it is |
 |---|---|---|

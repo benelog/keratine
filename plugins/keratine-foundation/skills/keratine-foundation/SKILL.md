@@ -26,7 +26,7 @@ The `kera-*` crates of <https://github.com/benelog/keratine> are the libraries t
 Each depends on nothing but Rattle's std, the other `kera-*` crates, and the crates ported under `third_party/`, so a Rattle program that is not a web application takes any of them alone.
 They are written in [Rattle](https://github.com/anthropics/rattle), a Rust-like language whose compiler proves every program memory safe, and every one of them is proved so, with no C underneath.
 
-They have no releases: a project takes a commit of Keratine's `main`.
+They have no releases, but for a version of `kera-multipart` in a community's registry: a project takes a commit of Keratine's `main`.
 This skill describes `main` as of 25 December 2026.
 When it and the source disagree, the source wins, and the source is on the machine: in a checkout, or under `$(bazel info output_base)/external/` in the directory whose name starts with `keratine`.
 Before relying on a function that this skill does not show, find it there with `grep -rn "pub fn name"`.
@@ -62,7 +62,8 @@ An HTTP client is `keratine_client` and a server is `keratine`, both part of the
 ## First-run setup
 
 Rattle runs on x86-64 Linux with AVX2 only.
-It has no releases and no package registry: the compiler is built from a checkout, and a program is a Bazel module that takes Keratine as another Bazel module, whatever part of it the program uses.
+It has no releases and no package registry of its own: the compiler is built from a checkout, and a program is a Bazel module that takes Keratine as another Bazel module, whatever part of it the program uses.
+The one exception is `kera-multipart`, which is also in RattleRack, a community's registry with a tool of its own, `rack`; [references/multipart.md](references/multipart.md) says when to take it from there.
 
 `MODULE.bazel`:
 

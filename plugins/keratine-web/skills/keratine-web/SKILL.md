@@ -58,7 +58,7 @@ Before relying on a method that this skill does not show, find it there with `gr
 ## First-run setup
 
 Rattle runs on x86-64 Linux with AVX2 only (WSL2 on Windows, a Linux virtual machine on macOS).
-It has no releases and no package registry: the compiler is built from a checkout (`cd rattle/rattle && ./bootstrap.sh`, several hours), and a program is a Bazel module that takes Keratine as another Bazel module.
+It has no releases and no package registry of its own (RattleRack, a community's, has `kera-multipart` alone, which a program with Keratine must not take from there too): the compiler is built from a checkout (`cd rattle/rattle && ./bootstrap.sh`, several hours), and a program is a Bazel module that takes Keratine as another Bazel module.
 Check for `rattle/rattle/build/rattle` before starting a bootstrap, and ask the user where their Rattle checkout is rather than cloning another.
 
 **Start a new project from a copy** of `starter/web` in Keratine's checkout, or of `starter/sqlite` for SQLite, and fill in `KERATINE_COMMIT` and `RATTLE` at the top of its `MODULE.bazel` ([references/setup.md](references/setup.md)).

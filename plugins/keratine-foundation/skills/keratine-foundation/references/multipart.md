@@ -4,7 +4,8 @@
 `parse` takes a body that is in memory whole, and its parts are slices of it; `FormReader` takes one in pieces, for files that may not fit in memory.
 `Form` writes a body whole, and `FormOutline` with its `FormWriter` one in pieces.
 In a Keratine application, `req.multipart()?` calls the first and `Upload::form` the second, and the keratine-web skill covers them.
-A program that takes Keratine takes this crate from there too, by the label below, and never from a package registry as well: `keratine` uses it, and a program with both stops at ``… are both crates named `kera_multipart`, so rename one``.
+A program that takes nothing else of Keratine, and is built with [`rack`](https://rattlerack.com/install), can take it from [RattleRack](https://rattlerack.com/cans/kera_multipart), a community's registry of Rattle crates, by `rack add kera_multipart`; its version 0.1.0 is Keratine's commit `6862332` of 27 December 2026.
+A program that takes Keratine takes this crate from there too, by the label below, and never from the registry as well: `keratine` uses it, and a program with both stops at ``… are both crates named `kera_multipart`, so rename one``.
 
 ```rust
 // BUILD.bazel: deps = ["@keratine//kera-multipart:kera_multipart", "@rattle//library/std"]

@@ -176,7 +176,7 @@ A new application was put together from the pieces in `README.md`, and nothing b
 Its author offered to put `kera-multipart` there (#214), and a program that wants that crate alone would then need nothing else of Keratine.
 Keratine takes part by a **recipe**: a `rack.toml` that lies in the registry's index, [rattlerack/cans](https://github.com/rattlerack/cans), as `recipes/kera_multipart/VERSION.toml`, beside the crate's entry, `cans/kera_multipart.toml`.
 `rack` reads the crate's sources from a commit of this repository and makes the two Bazel files that a crate of its own has.
-Nothing was published as of 27 December 2026; the recipe and what `rack` makes of it had been checked by then.
+Version 0.1.0 was [published](https://rattlerack.com/cans/kera_multipart) on 27 December 2026, from commit `6862332`, by [rattlerack/cans#67](https://github.com/rattlerack/cans/pull/67).
 
 Rejected:
 
@@ -211,8 +211,7 @@ What a new version takes:
    ```
 
    The first says which files go in, and the second builds them with every proof checked, runs the tests, and writes `DIR/version.toml`.
-   They need `rack` 0.211 or later, and the one released by 27 December 2026 was 0.172.6357, which has no `--recipe`.
-   One built from [its source](https://github.com/rattlerack/rack) reaches the registry if the build is given its address, id and public key, in the variables that its `README.md` names; the released program has all three in it, in plain text.
+   They need `rack` 0.211 or later; 0.214.7317, [released](https://rattlerack.com/install) on 27 December 2026, is one.
    It installs nothing outside the user's home, where the toolchain takes 4.4 GiB, or under another `HOME`.
 4. A pull request to rattlerack/cans with the recipe and, at the end of `cans/kera_multipart.toml`, the table from `version.toml`, which names the recipe by its SHA-256.
 
@@ -225,3 +224,4 @@ A crate is known by its target's name alone, and `keratine` uses this one.
 A module that took the archive's crate and `@keratine//keratine-core:keratine` stopped at analysis with ``… are both crates named `kera_multipart`, so rename one``, where the archive's crate alone built, proved, and read the forms that it wrote.
 
 **Checked** on 27 December 2026 with `rack` 0.214.7317, built from its source in a container: `rack can prepare --recipe` made version 0.1.0 of the crate from a commit of this work, 28 files with `LICENSE` from the repository's root, with every proof checked and its 28 tests passed, and `rack registry plan` took the entry and the recipe in a copy of the index.
+The archive that the registry then published has the SHA-256 that the entry names, and its sources, specifications, proofs, `README.md` and `LICENSE` are those of the commit, byte for byte; `BUILD.bazel`, `MODULE.bazel` and `rack.toml` are `rack`'s.
