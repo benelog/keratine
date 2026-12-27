@@ -31,7 +31,7 @@ fn millis(count: u64) -> Duration {
 }
 
 /// Waits until `is_so`, which another thread makes so.
-fn until<F: FnMut() -> bool>(what: &str, mut is_so: F) {
+pub(crate) fn until<F: FnMut() -> bool>(what: &str, mut is_so: F) {
     let started = Instant::now();
     while !is_so() {
         assert!(started.elapsed() < Duration::from_secs(20), "it never came to be so: {}", what);
@@ -130,11 +130,11 @@ fn at_once<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
     running.into_iter().filter_map(|(_, output)| output).collect()
 }
 
-fn secure_client(config: ClientConfig) -> Client {
+pub(crate) fn secure_client(config: ClientConfig) -> Client {
     Client::with_anchors(Arc::new(kera_tls::TrustAnchors::from_pem(CA_PEM).unwrap())).with_config(config)
 }
 
-fn tls_config() -> Arc<kera_tls::ServerConfig> {
+pub(crate) fn tls_config() -> Arc<kera_tls::ServerConfig> {
     Arc::new(kera_tls::ServerConfig::from_pem(LEAF_PEM.as_bytes(), LEAF_KEY_PEM.as_bytes()).unwrap())
 }
 
@@ -234,7 +234,7 @@ impl Drop for Paced {
     }
 }
 
-fn patient_config() -> ClientConfig {
+pub(crate) fn patient_config() -> ClientConfig {
     ClientConfig { head_timeout: Duration::from_secs(10), body_timeout: Duration::from_secs(10), http2: false, ..ClientConfig::default() }
 }
 
@@ -1135,10 +1135,10 @@ fn the_heads_time_begins_once_the_request_has_gone() {
 // ---- TLS, whose records may hold more than the client asked the socket for
 
 /// A stream that keeps what is written while `holds`, to be sent in one piece.
-struct Held {
+pub(crate) struct Held {
     stream: TcpStream,
     kept: Vec<u8>,
-    holds: bool,
+    pub(crate) holds: bool,
 }
 
 impl Read for Held {
@@ -1163,13 +1163,13 @@ impl Write for Held {
 }
 
 impl Held {
-    fn accept(listener: &TcpListener) -> Held {
+    pub(crate) fn accept(listener: &TcpListener) -> Held {
         let stream = listener.accept().unwrap().0;
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         Held { stream, kept: Vec::new(), holds: false }
     }
 
-    fn release(&mut self) {
+    pub(crate) fn release(&mut self) {
         self.holds = false;
         let kept = std::mem::take(&mut self.kept);
         self.stream.write_all(&kept).unwrap();

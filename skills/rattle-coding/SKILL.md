@@ -337,6 +337,9 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **A test for a lost wake says how long it may take, and wakes nothing itself.**
   Four of #210's planted bugs passed at first: a time limit polled the future again and it found what it had missed, an alarm that had rung before the test began was taken for the wake, or a server that went on talking woke it.
   So give the future a waker of its own once all is quiet, have the server say nothing more, and assert that the answer came well before the limit.
+- **A future that never waits is tested with a reader slower than its peer.**
+  A read on the loopback finds its socket empty now and then, however fast the other side writes, and a test of what happens when it never does (#215) then passes with its bug.
+  `thread::sleep(1 ms)` after each 16 KiB, in the future itself, keeps bytes in the socket, and the bug held the one worker of a server until the test's client gave up.
 - **No signal can be set to ignored, and no limit can be set.**
   `std::os::linux` has no `rt_sigaction`, its `rt_sigprocmask_block` is private to `Signals::new`, and `Signal` names `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, `SIGTERM` and `SIGWINCH` alone, so `SIGXFSZ` keeps its default action and ends a process that writes a file at `ulimit -f` (#77).
   `prlimit64` reads a limit, but its `may_pass` wants the new limit's pointer to be 0, so a test can't lower one; a shell test sets it with `ulimit` before it starts the program.

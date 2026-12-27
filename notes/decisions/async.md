@@ -579,3 +579,74 @@ The client follows no redirect, for futures either.
 It doesn't say that a future is woken, or that a connection isn't left half read, so the tests drop a request at its first wait, the next at its second, and so on until one gets through: over HTTP/1.1, over it and TLS, with a body of 24 MiB that the server is slow to take, and over HTTP/2 beside another request on the same connection, by a future and by a thread.
 Twenty-one bugs were planted, one at a time with the crate unproved, such as a reader that wakes nobody whose stream it read, a dropped stream that isn't reset, a future that leaves the socket non-blocking and a POST that goes again.
 Each made at least one test fail; five passed at first, and the tests were sharpened for them.
+
+## Bytes that are always there: a budget for reads (#215)
+
+A read on a reactor tries the socket first and waits only if it finds nothing.
+So a future whose peer sends faster than it reads never waited, and held the thread that polled it until the bytes stopped: a handler with a large result held its worker as a plain one does.
+Now a read that would be the next after 256 KiB without a wait has the future wake itself, and gives the thread back first.
+`kera_async::Budget` is that count, and one for each connection.
+
+### What is counted, and how much
+
+**A read costs the bytes that it found, and at least 16 KiB; the budget is 256 KiB.**
+That is 16 reads of the drivers' and the client's buffers, as many as an HTTP/2 connection takes in one turn (`READS_AT_ONCE`).
+
+- *Reads alone*, as Tokio counts operations: 128 for each poll of a task, a number that its source calls "chosen somewhat arbitrarily".
+  A read there and here takes as much as its buffer holds, and MySQL's grows with the packet that it waits for, so 16 reads could be many megabytes.
+- *Bytes alone*: a peer that sends one byte at a time would have 262,144 system calls for its budget.
+- *Time*, such as a millisecond: it would bound a slow callback too, but asks for a clock at each read, and a test couldn't say when a pause comes.
+- **The number wasn't measured.**
+  It has to be small enough that other requests don't wait long for the thread and large enough that a turn of the server's ring is little beside it; what it costs a large result is for #213.
+
+**It counts since the last wait, and not since the poll began**, which is where Tokio's begins again.
+Tokio's runtime sets the count as it polls a task; here the server's workers poll, and `keratine-core` doesn't depend on `kera-async`, so nothing tells a socket that a poll has begun.
+A wait gives the thread back, so the count begins again there.
+A future that waited for something else in between, such as a timer, may pause once though it needn't have, and one that reads from several connections in one poll has the budget of each.
+
+**The future pauses before a read and not after one**, so one that is dropped there has read nothing, as at any other wait, and a result that ends with its budget pauses for nothing.
+The time limits don't count a pause, since nobody waits for the peer, but `Reactor::timeout` looks at its time in one: before, it couldn't end a loop of reads that never waited.
+The server also hears at a pause that its client has gone, and drops the future.
+
+**It wakes itself**, by its waker before it says that it isn't ready.
+The server's ring puts it behind the turns that wait, and a worker takes one turn and then looks at its sockets, so a request that comes meanwhile is next.
+*A wait for the socket in place of a wake* would do as well where bytes are there, and was left: it takes two `epoll_ctl`s and a wake by the reactor's thread, and its time limit would begin.
+
+### Where it is
+
+- **In `TcpStream::read`, where every user has it**, and with it both drivers over a `Wire`.
+  `Wire` doesn't know more of a unit of work than that: under TLS, what is decrypted and not yet read is at most what one read of 16 KiB brought, with the part of a record before it, so a count of what came from the socket bounds it.
+  `query_each`'s callback runs for the rows of about 256 KiB at most between two pauses; how long that takes is the program's.
+- **A `Wire` that blocks reads a socket of its own**, which has no budget, so `now` never meets a pause.
+- **The HTTP client keeps one for its socket**, since it reads by calls of its own (`MSG_DONTWAIT`), and over HTTP/1.1 pauses as `TcpStream::read` does.
+  Over TLS one read of the client's may take many of the socket's, since a record may hold no data, as a KeyUpdate or an empty one does, and `kera-tls` sets no limit on how many come.
+  So that loop stops once the budget is spent, for HTTP/2's reads too, which hold the connection's lock.
+- **HTTP/2's own bound is enough for a future that reads for itself**: one turn is 16 reads, and the wait for the next begins with a look at the socket by `epoll`, which gives the thread back even if bytes are there.
+  It isn't for one whose stream another reads for, a thread or a future on another worker, as its data is then there without a wait.
+  A streamed body therefore has a budget for what it fetched so.
+  A whole response has none: it only copies, and at most `max_body_bytes`.
+- **`TcpStream::write` has none.**
+  What it writes is in memory already, so it ends; a loop that makes what it writes, for a peer that takes it as fast, would hold its thread.
+
+### What the proof says, and what the tests have to
+
+The crates and their tests are proved memory safe as before, with no contract, no answer by hand, no `unproved` and no `axioms`.
+That a future gives its thread back is for the tests.
+In `keratine-postgres`, in cleartext and over TLS, and in `keratine-client`, over HTTP/1.1 with chunks and without, TLS and HTTP/2, a server of one worker has a handler read a result that never ends and that it is slower to read than the peer to send, and answers `/health` five times meanwhile; then the client leaves, and the future is dropped.
+The driver's test takes `keratine-core` by `test_deps`, so the driver itself still knows no web tier.
+Bugs were planted, one at a time with the crates unproved:
+
+| Bug | Refused by |
+|---|---|
+| `TcpStream::read` doesn't pause | `a_result_that_never_stops_coming_holds_no_worker` and three more |
+| The client doesn't pause before a read into the caller's buffer | `a_body_that_never_stops_coming_holds_no_worker` and two more |
+| It doesn't before one of a chunk | `a_chunked_body_that_never_stops_coming_holds_no_worker` |
+| It reads TLS records without data for as long as they come | `tls_records_without_data_hold_no_thread` |
+| A body over HTTP/2 whose data others read doesn't pause | `a_future_whose_http2_stream_a_thread_reads_for_gives_its_thread_back` |
+| A pause wakes nobody | nine tests, four of which wait for ever |
+| A pause leaves the budget spent | `a_read_that_never_waits_gives_its_thread_back` and two more |
+| A small read costs its bytes alone, or a large one 16 KiB (two bugs) | `a_read_that_never_waits_gives_its_thread_back` |
+| A wait on a `TcpStream` leaves the budget as it was | `a_read_that_had_to_wait_begins_a_new_budget` |
+
+The last of them in the HTTP client makes no test fail: it costs a pause that wasn't needed, and nothing else.
+`only_a_connection_on_a_reactor_gives_its_thread_back_while_bytes_come` has a `Wire` that blocks read 4 MiB by one `now`, which would take a pause for an error.

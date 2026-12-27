@@ -72,10 +72,11 @@ Start it after `std::signal::Signals::new` or Keratine's `Shutdown::subscribe`, 
 | `stream.write_all(bytes, limit).await` | Writes all |
 | `stream.try_read(&mut buffer)`, `stream.try_write(bytes)` | The same without waiting: `ErrorKind::WouldBlock` |
 | `stream.wait(Interest::Read, limit).await` | Waits until a try is worth it; also `Interest::Write` and `Interest::Either` |
+| `Budget::new()`, `budget.pause().await`, `budget.spend(bytes)`, `budget.renew()` | For a loop over `try_read`: `pause` before each try, `spend` what it found, `renew` after a `wait` |
 | `stream.get_ref()` | The `std::net::TcpStream`, for `set_nodelay`, `peer_addr` and `shutdown`; leave it non-blocking |
 
 - All of them take `&self`, so one future may read while another writes, and several may wait at once, each woken for itself.
-- **TLS, or any layer that takes and gives bytes,** goes on top by `try_read`, `try_write` and `wait`; `kera_tls::ClientConnection` is TLS in that shape ([tls.md](tls.md#clientconnection)), where `kera_tls::connect` needs a stream that blocks.
+- **TLS, or any layer that takes and gives bytes,** goes on top by `read` and `write`, or by `try_read`, `try_write` and `wait`; `kera_tls::ClientConnection` is TLS in that shape ([tls.md](tls.md#clientconnection)), where `kera_tls::connect` needs a stream that blocks.
 - **A `Limit` is a name and a length**, `Limit::new("read_timeout", Duration::from_secs(30))`, or `None` to wait as long as the kernel does.
   It holds one wait for the peer, and begins again when a byte gets through; `timeout` holds the whole of a future.
 - **`ran_out(&error)`** says that it was a `Limit`, and not the kernel's `ETIMEDOUT`, whose kind is `TimedOut` too.
@@ -85,6 +86,7 @@ Start it after `std::signal::Signals::new` or Keratine's `Shutdown::subscribe`, 
 - **Any `.await` may be the last**: a future that is dropped, by `timeout` or by its owner, ends there. What has to happen after one belongs in a `Drop`.
 - **A dropped wait leaves nothing behind.** A `read` or a `write` that was dropped while it waited has moved no byte. A `write_all` may have written a part, so close that connection.
 - **A lookup that is dropped lets its thread finish**, which takes as long as the resolver tries.
+- **A `read` that always finds bytes gives its thread back once in 256 KiB**, as if it had waited, so a peer that sends faster than its bytes are read holds no worker, and `timeout` can end such a loop. A loop over `try_read` keeps a `Budget` for that. `write` has none.
 - **A blocking call in a future holds the thread that polls it**, as a `std::thread::sleep` or a query by a plain driver does.
 - **A `Waker` of one's own runs on the reactor's thread**: it hands the task on, and neither blocks nor polls there, since every other wait is held up meanwhile. So never call `block_on` in one.
 - Every future here is `Send`. A `MutexGuard` held over an `.await` makes a future that isn't, and the compiler says so where it has to be.

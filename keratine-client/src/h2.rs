@@ -13,7 +13,8 @@
 //! **Futures take none.** One that waits is in `Shared::sleepers`, with its waker and what it waits for, and also waits
 //! for the socket by itself, unless a thread has the turn for that. The first to be polled after bytes came reads them
 //! for all, and wakes those whose streams they concern. So a future that is dropped, or that its owner doesn't poll,
-//! holds nobody up, and there is no turn to pass on.
+//! holds nobody up, and there is no turn to pass on. A turn ends after `READS_AT_ONCE`, and the future then waits for the
+//! socket again, which gives its thread back; one that finds its data read by others never waits, and has a `Budget`.
 //!
 //! Everyone leaves the lock by `H2Connection::leave`, which wakes the sleepers whom the changes concern, those among
 //! them who now have to wait for the socket themselves since a thread gave its turn up.
@@ -27,7 +28,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use kera_async::{Interest, Reactor, Sleep, Wait};
+use kera_async::{Budget, Interest, Reactor, Sleep, Wait};
 use kera_h2::{Field, H2Error};
 
 use crate::client::{Answered, Failure, Origin, Request, Response};
@@ -159,6 +160,8 @@ impl Shared {
     /// frames. What TLS has decrypted is all taken, since the socket doesn't tell of that.
     fn read_once(&mut self) {
         self.has_news = true;
+        // For TLS records that hold no data; those that do are held to `READS_AT_ONCE`.
+        self.connection.renew_budget();
         let mut buffer = [0u8; 16384];
         let mut failure = None;
         let mut reads = 0;
@@ -500,9 +503,9 @@ impl H2Connection {
         }
     }
 
-    /// Has a future wait as `wait` has a thread.
+    /// Has a future wait as `wait` has a thread, and gives whether it did: what others have read is there without a wait.
     fn changes<'a>(&'a self, reactor: &'a Reactor, deadline: Option<Instant>, phase: Phase, waits_for: WaitsFor) -> Changes<'a> {
-        Changes { connection: self, reactor, deadline, phase, waits_for, key: None, socket: None, sleep: None, has_waited: false }
+        Changes { connection: self, reactor, deadline, phase, waits_for, key: None, socket: None, sleep: None, has_waited: false, has_paused: false }
     }
 
     /// Reads whatever has come while the connection was idle, such as a GOAWAY, and says whether a new request may
@@ -710,6 +713,8 @@ struct Changes<'a> {
     sleep: Option<(Instant, Sleep)>,
     /// It has begun to wait, so what wakes it may be the socket.
     has_waited: bool,
+    /// It has given its thread back.
+    has_paused: bool,
 }
 
 /// What a look at the connection gives to a future that waits.
@@ -782,14 +787,14 @@ impl Changes<'_> {
 }
 
 impl Future for Changes<'_> {
-    type Output = Result<(), ClientError>;
+    type Output = Result<bool, ClientError>;
 
-    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Result<(), ClientError>> {
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Result<bool, ClientError>> {
         // The wait that woke it is over before the look, or it would be found over after that, for a second look.
         self.has_heard(context)?;
         loop {
             let (interest, until) = match self.look(context.waker().clone()) {
-                Look::Done(result) => return Poll::Ready(result),
+                Look::Done(result) => return Poll::Ready(result.map(|()| self.has_paused)),
                 Look::Sleeps { interest, until } => (interest, until),
             };
             // The socket tells of what came or went since the look, as it does of what comes later, and whoever takes that
@@ -815,6 +820,7 @@ impl Future for Changes<'_> {
                     continue;
                 }
             }
+            self.has_paused = true;
             return Poll::Pending;
         }
     }
@@ -1050,6 +1056,7 @@ impl Unattached {
             max_head_bytes: config.max_head_bytes,
             body_timeout: config.body_timeout,
             failure: None,
+            budget: Budget::new(),
         };
         (response, body)
     }
@@ -1092,6 +1099,8 @@ pub(crate) struct H2Body {
     max_head_bytes: usize,
     body_timeout: Duration,
     failure: Option<ClientError>,
+    /// What a future has fetched without a wait, since others read the connection too.
+    budget: Budget,
 }
 
 impl H2Body {
@@ -1200,9 +1209,13 @@ impl H2Body {
             connection.leave(shared);
         }
         while !self.has_fetched() {
+            self.budget.pause().await;
             let deadline = Instant::now() + self.body_timeout;
-            connection.changes(reactor, Some(deadline), Phase::Body, self.waits_for()).await?;
+            if connection.changes(reactor, Some(deadline), Phase::Body, self.waits_for()).await? {
+                self.budget.renew();
+            }
             self.take_from(&connection)?;
+            self.budget.spend(self.data.len());
         }
         Ok(())
     }

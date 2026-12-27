@@ -3,7 +3,11 @@ load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test
 # A keratine_db driver that speaks PostgreSQL's frontend/backend protocol itself, over a TCP socket.
 rattle_library(
     name = "keratine_postgres",
-    test_deps = ["//keratine-db/testing:keratine_db_testing"],
+    # The driver knows no web tier: a test has a server's worker read a result that doesn't end.
+    test_deps = [
+        "//keratine-core:keratine",
+        "//keratine-db/testing:keratine_db_testing",
+    ],
     deps = [
         "//kera-async:kera_async",
         "//kera-rsa:kera_rsa",

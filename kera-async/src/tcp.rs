@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use crate::budget::Budget;
 use crate::limit::{ran_out, Limit};
 use crate::reactor::{Ends, Reactor};
 use crate::system::begin_to_connect;
@@ -19,12 +20,14 @@ use crate::timer::Sleep;
 /// A `limit` holds each wait for the peer by itself, and begins again with every byte that gets through; `Reactor::timeout`
 /// holds several together. With `None`, a wait lasts for as long as the kernel keeps the connection.
 ///
-/// TLS and the like go over it by `try_read`, `try_write` and `wait`: try what the layer above wants, and wait for the
-/// socket when it says `WouldBlock`.
+/// TLS and the like go over it by `read` and `write`, or by `try_read`, `try_write` and `wait`: try what the layer above
+/// wants, and wait for the socket when it says `WouldBlock`, with a `Budget` for what never says it.
 pub struct TcpStream {
     stream: std::net::TcpStream,
     ends: Arc<Ends>,
     token: u64,
+    /// What `read` has read since it last waited.
+    budget: Budget,
 }
 
 /// What to wait for. An error, or the end of the connection, ends every wait.
@@ -67,7 +70,7 @@ impl TcpStream {
 
     fn register(reactor: &Reactor, stream: std::net::TcpStream) -> io::Result<TcpStream> {
         let token = reactor.ends.core.add_socket(stream.as_raw_fd())?;
-        Ok(TcpStream { stream, ends: reactor.ends.clone(), token })
+        Ok(TcpStream { stream, ends: reactor.ends.clone(), token, budget: Budget::new() })
     }
 
     /// The socket, for its addresses and options, and for `shutdown`. It has to stay non-blocking.
@@ -77,13 +80,22 @@ impl TcpStream {
 
     /// Reads up to `buffer.len()` bytes, waiting for the first, and gives their number: 0 once the peer has ended its side.
     /// Dropped while it waits, it has read nothing.
+    ///
+    /// Reads that find their bytes there have a `Budget` together, and the one after it is spent gives the thread back
+    /// first, which `limit` doesn't count, since nobody waits for the peer.
     pub async fn read(&self, buffer: &mut [u8], limit: Option<Limit>) -> io::Result<usize> {
         loop {
+            self.budget.pause().await;
             match self.try_read(buffer) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                read => return read,
+                Ok(count) => {
+                    self.budget.spend(count);
+                    return Ok(count);
+                }
+                Err(error) => return Err(error),
             }
             self.wait(Interest::Read, limit).await?;
+            self.budget.renew();
         }
     }
 

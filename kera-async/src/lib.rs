@@ -23,6 +23,8 @@
 //!   on which one was dropped is of no use to a protocol.
 //! - **A waker runs on the reactor's thread,** and holds every other wait up while it does: it hands its task on, and
 //!   neither polls it there nor blocks.
+//! - **A read that never has to wait gives its thread back all the same,** after 256 KiB, so a peer that sends faster than
+//!   its bytes are read holds no server's worker; see `Budget`.
 //! - **A time limit has a name,** such as the setting that it came from, and the error says it: `nothing came for 30 s
 //!   (read_timeout)`.
 //!
@@ -33,6 +35,7 @@
 #![targets("x86_64-linux")]
 
 mod block_on;
+mod budget;
 mod limit;
 mod names;
 mod reactor;
@@ -44,6 +47,7 @@ mod timer;
 mod tests;
 
 pub use block_on::block_on;
+pub use budget::Budget;
 pub use limit::{ran_out, Elapsed, Limit};
 pub use reactor::{Reactor, ReactorConfig, Waits};
 pub use tcp::{Interest, TcpStream, Wait};

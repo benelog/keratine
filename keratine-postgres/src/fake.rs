@@ -45,7 +45,7 @@ pub(crate) fn error(state: &str) -> Vec<u8> {
 }
 
 /// The next message, or `None` when the client has gone; a StartupMessage has no type, and comes as type 0.
-fn read(stream: &mut impl Read, has_type: bool) -> Option<(u8, Vec<u8>)> {
+pub(crate) fn read(stream: &mut impl Read, has_type: bool) -> Option<(u8, Vec<u8>)> {
     let mut kind = [0u8; 1];
     if has_type {
         stream.read_exact(&mut kind).ok()?;
@@ -142,13 +142,13 @@ pub(crate) fn converse(listener: TcpListener, answers: Vec<Answer>) -> JoinHandl
 }
 
 /// `stream` once a client's TLS handshake over it has passed.
-fn secured(stream: TcpStream) -> ServerStream<TcpStream> {
+pub(crate) fn secured(stream: TcpStream) -> ServerStream<TcpStream> {
     let config = Arc::new(ServerConfig::from_pem(LEAF_PEM.as_bytes(), LEAF_KEY_PEM.as_bytes()).unwrap());
     kera_tls::accept(stream, &config).unwrap()
 }
 
 /// Takes one client's SSLRequest and agrees to it.
-fn agree_to_tls(listener: &TcpListener) -> TcpStream {
+pub(crate) fn agree_to_tls(listener: &TcpListener) -> TcpStream {
     let (mut stream, _) = listener.accept().unwrap();
     read(&mut stream, false).unwrap();
     stream.write_all(b"S").unwrap();

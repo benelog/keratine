@@ -1,6 +1,8 @@
+use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
+use std::task::Context;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -372,4 +374,40 @@ fn a_ca_file_that_cannot_be_used_is_an_error_until_it_can() {
     assert_eq!(ca.anchors().unwrap_err().message(), "no certificate to trust was read");
     file("broken", certificate::CA_PEM);
     assert!(trusts_the_server(&ca));
+}
+
+#[test]
+fn only_a_connection_on_a_reactor_gives_its_thread_back_while_bytes_come() {
+    // `now` takes a future that isn't ready for a bug, so a blocking read that paused would be an error here.
+    over_both(|reactor| {
+        for over_tls in [false, true] {
+            let (port, served) = server(move |stream| {
+                let bytes = vec![7u8; 4 << 20];
+                if over_tls { secured(stream).write_all(&bytes).unwrap() } else { { stream }.write_all(&bytes).unwrap() }
+            });
+            let mut wire = run(reactor, connect(reactor, port, over_tls)).unwrap();
+            let mut pauses = 0;
+            let mut reading = Box::pin(async {
+                let mut buffer = vec![0u8; 16384];
+                let mut left = 4usize << 20;
+                while left > 0 {
+                    let count = wire.read(&mut buffer).await?;
+                    assert!(count > 0, "the end with {} bytes left", left);
+                    left -= count;
+                    // Slower than they come.
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            });
+            let counted = std::future::poll_fn(|context: &mut Context<'_>| {
+                let polled = reading.as_mut().poll(context);
+                pauses += usize::from(polled.is_pending());
+                polled
+            });
+            run(reactor, counted).unwrap();
+            // Once in 256 KiB, and a read's worth more.
+            assert!(if reactor.is_some() { pauses >= 14 } else { pauses == 0 }, "{} pauses", pauses);
+            served.join().unwrap();
+        }
+    });
 }

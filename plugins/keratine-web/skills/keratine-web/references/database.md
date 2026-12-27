@@ -424,7 +424,7 @@ An `AsyncDatabase` has the methods of a `Database` as futures, for an async hand
 - **The closure of `transaction` boxes its future**, `|tx| Box::pin(async move { … })`, and says its error type, as `Ok::<i64, DbError>(id)`. It may borrow what is around it.
 - **A future that is dropped while it waits closes its connection**, as when the client leaves or `reactor.timeout(limit, db.query(…))` runs out. An open transaction is rolled back, and a single statement, or a COMMIT, may have been done all the same. The next caller gets another connection.
 - **It is a pool of its own.** A program with a `Database` beside it, for its plain handlers or for `keratine_migrate`, adds both `max_connections` up against what the server allows. The pool bounds how many queries run at once, so more handlers that wait don't make the database faster.
-- `query_each`'s callback is no future and runs between two waits, so it may not block. `db.connection().await?` lends one connection for several statements, and `with_lock` on it takes a lock by name.
+- `query_each`'s callback is no future and runs between two waits, so it may not block. Over PostgreSQL and MySQL the worker is given back once in 256 KiB of a result, however fast the rows come. `db.connection().await?` lends one connection for several statements, and `with_lock` on it takes a lock by name.
 
 **Over PostgreSQL**, a handler holds no worker while the server works on its query, and **over MySQL and MariaDB** neither, with `keratine_mysql::MySqlDriver` and a `mysql://` URL in the same program:
 

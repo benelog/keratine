@@ -199,6 +199,7 @@ pub fn build(upstream: Upstream) -> App {
 
 - **The limits, the errors and what is sent again are those of the plain calls**, and `connect_timeout` bounds the lookup of the host's name too.
 - **A request that is dropped is given up**, as when the handler's client leaves or `reactor.timeout(limit, future)` runs out: over HTTP/1.1 its connection is closed, and over HTTP/2 its stream is reset with `CANCEL` and the others on the connection go on. The server may have acted on it.
+- **A body that comes faster than it is read holds no worker**: `read_body_async` gives it back once in 256 KiB, though the next bytes are there.
 - **A `read_body_async` that is dropped has read nothing**, and the response can be read on; dropping the response gives it up.
 - Several at once on one thread need a future that polls them all, such as one by `poll_fn`; `kera_async` has no `join`.
 - The client keeps connections that its reactor watches, so the reactor's thread ends once the client has gone too.

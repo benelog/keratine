@@ -17,7 +17,7 @@ use std::os::linux;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use kera_async::{ran_out, Interest, Limit, Reactor};
+use kera_async::{ran_out, Budget, Interest, Limit, Reactor};
 use kera_tls::{ClientConnection, TlsConfig, TlsError, TrustAnchors};
 use keratine::wire::Inbox;
 
@@ -223,11 +223,16 @@ struct Socket {
     deadline: Option<Instant>,
     timed_out: bool,
     ended: bool,
+    /// What has been read without a wait, by calls that must not wait.
+    budget: Budget,
 }
 
 impl Socket {
     fn read(&mut self, buffer: &mut [u8], blocking: Blocking) -> io::Result<usize> {
         let count = if blocking == Blocking::Never { self.tcp.try_read(buffer)? } else { self.read_waiting(buffer)? };
+        if blocking == Blocking::Never {
+            self.budget.spend(count);
+        }
         if count == 0 && !buffer.is_empty() {
             self.ended = true;
         }
@@ -287,7 +292,7 @@ pub(crate) struct Connection {
 impl Connection {
     fn new(tcp: Tcp, origin: Origin, deadline: Instant) -> Connection {
         Connection {
-            socket: Socket { tcp: Arc::new(tcp), deadline: Some(deadline), timed_out: false, ended: false },
+            socket: Socket { tcp: Arc::new(tcp), deadline: Some(deadline), timed_out: false, ended: false, budget: Budget::new() },
             tls: None,
             outbox: Vec::new(),
             gone: 0,
@@ -504,7 +509,8 @@ impl Connection {
     }
 
     /// Reads what has come, without waiting: `Ok(None)` once nothing more has, which over TLS includes part of a record,
-    /// kept until the rest comes.
+    /// kept until the rest comes. Over TLS it is also `Ok(None)` once the budget is spent on records that hold no data, of
+    /// which a server may send any number, and the socket still says that there is more.
     pub(crate) fn read_ready(&mut self, buffer: &mut [u8]) -> Result<Option<usize>, ReadFailure> {
         self.read_by(buffer, Blocking::Never)
     }
@@ -547,6 +553,9 @@ impl Connection {
             if tls.received_close() {
                 return Ok(Some(0));
             }
+            if blocking == Blocking::Never && self.socket.budget.is_spent() {
+                return Ok(None);
+            }
             let count = match self.socket.read(&mut incoming, blocking) {
                 Ok(count) => count.min(incoming.len()),
                 Err(error) => return self.no_bytes(error, blocking),
@@ -588,6 +597,7 @@ impl Connection {
             }
             Err(error) => return Err(ReadFailure::Failed(format!("{}", error))),
         }
+        self.socket.budget.renew();
         if self.try_send().is_err() {
             // The next read says what has become of the connection, after what came before that.
             self.outbox = Vec::new();
@@ -596,23 +606,35 @@ impl Connection {
         Ok(())
     }
 
+    /// Begins a budget for reads that don't wait, for a caller that counts its turns by itself.
+    pub(crate) fn renew_budget(&self) {
+        self.socket.budget.renew();
+    }
+
     /// Reads as `read_some` does, as a future. Dropped while it waits, it has taken nothing that a later read doesn't give.
+    /// With the budget spent it gives its thread back first, so a server that never stops sending doesn't hold it.
     pub(crate) async fn read_some_async(&mut self, reactor: &Reactor, buffer: &mut [u8]) -> Result<usize, ReadFailure> {
         loop {
+            self.socket.budget.pause().await;
             if let Some(count) = self.read_ready(buffer)? {
                 return Ok(count);
             }
-            self.wait_to_read(reactor).await?;
+            if !self.socket.budget.is_spent() {
+                self.wait_to_read(reactor).await?;
+            }
         }
     }
 
     /// Reads once into `inbox`, as `read_more` does, as a future.
     pub(crate) async fn read_more_async(&mut self, reactor: &Reactor, inbox: &mut Inbox) -> Result<usize, ReadFailure> {
         loop {
+            self.socket.budget.pause().await;
             if let Some(count) = self.read_more_ready(inbox)? {
                 return Ok(count);
             }
-            self.wait_to_read(reactor).await?;
+            if !self.socket.budget.is_spent() {
+                self.wait_to_read(reactor).await?;
+            }
         }
     }
 
@@ -809,6 +831,7 @@ impl Connection {
             if is_sent && !self.is_handshaking() {
                 return Ok(());
             }
+            self.socket.budget.pause().await;
             if self.is_handshaking() && self.read_handshake(Blocking::Never)? {
                 continue;
             }
@@ -821,6 +844,7 @@ impl Connection {
             if !tcp.wait_until(reactor, interest, self.socket.deadline).await.map_err(stream_error)? {
                 return Err(stream_error(io::Error::new(io::ErrorKind::TimedOut, "the deadline passed")));
             }
+            self.socket.budget.renew();
         }
     }
 

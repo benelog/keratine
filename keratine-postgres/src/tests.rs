@@ -709,7 +709,7 @@ fn pool_that_goes_deaf(half: &Half, over_tls: bool, limit: Duration) -> (Db, Joi
     (half.pool(options, PoolConfig { max_connections: 1, ..PoolConfig::default() }), server)
 }
 
-fn with_the_fakes_ca(options: PostgresOptions) -> PostgresOptions {
+pub(crate) fn with_the_fakes_ca(options: PostgresOptions) -> PostgresOptions {
     let base = std::env::var("TEST_TMPDIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
     let path = format!("{}/keratine-ca-{}.pem", base, std::process::id());
     std::fs::write(&path, certificate::CA_PEM).unwrap();

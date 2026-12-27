@@ -247,6 +247,7 @@ What differs:
 
 - **A method never blocks its thread.**
   Sockets are `kera_async::TcpStream`s on the reactor that `connect_async` is given, names are looked up with `Reactor::look_up`, and TLS is `kera_tls::ClientConnection` over them; a `Wire` is all of it.
+  A result that comes faster than it is read gives the thread back as well, by `TcpStream::read`; what reads by `try_read` keeps a `kera_async::Budget`.
 - **A future may be dropped at any of its waits, and the driver has nothing to undo.**
   The pool marks a connection as broken before each call and clears the mark when the call is done, so after a call that was dropped it calls no method again and drops the connection.
   A driver may therefore keep half a message in its buffer over a wait, and needs no state that tells how far it got.

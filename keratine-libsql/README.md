@@ -58,5 +58,6 @@ What has not been checked here against a live server: Turso over `libsql://` or 
   `wss://` and `ws://` URLs are read as `https://` and `http://`.
 - **An end for a transaction whose program ends with it.**
   A transaction whose future was dropped is rolled back by a thread of the driver's, which a program that exits right after takes with it; the server then ends the transaction by its own limits ("A dropped transaction is ended by a thread (#216)" in `notes/decisions/async-drivers.md`).
+It passed once more that day against the same `sqld`, over plain HTTP with no token, after a future's reads came to have a budget (#215).
 - **Contracts.**
   The crate is proved memory safe with no contracts; the reader of the server's JSON (`src/wire.rs`) is where one would go.

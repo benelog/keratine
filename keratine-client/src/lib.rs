@@ -46,3 +46,5 @@ mod tests;
 mod server_tests;
 #[cfg(test)]
 mod tests_async;
+#[cfg(test)]
+mod budget_tests;

@@ -569,6 +569,97 @@ fn a_timeout_drops_its_future_where_it_was() {
     });
 }
 
+// Reads that never have to wait.
+
+/// Waits until `count` bytes are there to be read.
+fn until_there(stream: &TcpStream, count: usize) {
+    let mut buffer = vec![0u8; count];
+    until(|| matches!(stream.get_ref().peek(&mut buffer), Ok(there) if there == count));
+}
+
+#[test]
+fn a_read_that_never_waits_gives_its_thread_back() {
+    patiently(|| {
+        let reactor = Reactor::start().unwrap();
+        // How many bytes each read takes, and how many of them are the budget: small ones count for 16 KiB each.
+        for (size, most) in [(1, 16), (40 << 10, 7)] {
+            let (stream, mut peer) = pair(&reactor);
+            let (count, waker) = counting();
+            let mut next = 0u8;
+            for turn in 0..3 {
+                for _ in 0..most {
+                    let sent = vec![next; size];
+                    peer.write_all(&sent).unwrap();
+                    until_there(&stream, size);
+                    let mut buffer = vec![0u8; size];
+                    assert!(matches!(poll_once(&mut Box::pin(stream.read(&mut buffer, None)), &waker), Poll::Ready(Ok(got)) if got == size));
+                    assert!(buffer == sent);
+                    next = next.wrapping_add(1);
+                }
+                assert_eq!(count.get(), turn);
+                peer.write_all(&vec![next; size]).unwrap();
+                until_there(&stream, size);
+                let mut buffer = vec![0u8; size];
+                {
+                    let mut read = Box::pin(stream.read(&mut buffer, None));
+                    assert!(poll_once(&mut read, &waker).is_pending());
+                    // It has woken itself, and waits for nothing.
+                    assert_eq!(count.get(), turn + 1);
+                    assert_eq!(reactor.waits(), NOTHING);
+                }
+                // Dropped there, it has read nothing.
+                until_there(&stream, size);
+                assert_eq!(stream.try_read(&mut buffer).unwrap(), size);
+                assert!(buffer == vec![next; size]);
+                next = next.wrapping_add(1);
+            }
+        }
+    });
+}
+
+#[test]
+fn a_read_that_had_to_wait_begins_a_new_budget() {
+    patiently(|| {
+        let reactor = Reactor::start().unwrap();
+        let (stream, mut peer) = pair(&reactor);
+        let (count, waker) = counting();
+        let mut buffer = [0u8; 1];
+        for turn in 1..4 {
+            for _ in 0..14 {
+                peer.write_all(b"a").unwrap();
+                until_there(&stream, 1);
+                assert!(poll_once(&mut Box::pin(stream.read(&mut buffer, None)), &waker).is_ready());
+            }
+            let mut read = Box::pin(stream.read(&mut buffer, None));
+            assert!(poll_once(&mut read, &waker).is_pending());
+            assert_eq!((count.get(), reactor.waits().sockets), (turn - 1, 1));
+            peer.write_all(b"b").unwrap();
+            until(|| count.get() == turn);
+            assert!(poll_once(&mut read, &waker).is_ready());
+        }
+    });
+}
+
+#[test]
+fn a_time_limit_ends_reads_that_never_wait() {
+    patiently(|| {
+        let reactor = Reactor::start().unwrap();
+        let (stream, mut peer) = pair(&reactor);
+        let flood = thread::spawn(move || while peer.write_all(&[7u8; 65536]).is_ok() {});
+        let read = async {
+            let mut buffer = vec![0u8; 16384];
+            loop {
+                stream.read(&mut buffer, None).await.unwrap();
+                // Slower than the peer sends, so that there is always more.
+                thread::sleep(millis(1));
+            }
+        };
+        assert!(block_on(reactor.timeout(Limit::new("patience", millis(300)), read)).is_err());
+        drop(stream);
+        flood.join().unwrap();
+    });
+}
+
 // Several waits on one socket.
 
 #[test]
