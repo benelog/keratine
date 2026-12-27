@@ -39,6 +39,7 @@ It passed again against PostgreSQL 17.12 on 25 December 2026, after the driver g
 It passed over TLS 1.3 for the first time on 25 December 2026, against PostgreSQL 17.12 with `ssl=on`, `hostssl` alone in `pg_hba.conf`, and a P-256 certificate for `localhost` and `127.0.0.1`, made as `kera-tls/README.md` says, after `kera-tls`'s client became a state machine (#206); the plain run passed again that day too.
 
 It passed over both halves on 26 December 2026, against PostgreSQL 17.12, when the driver got its async one (#208), in plain TCP and over TLS 1.3, by each row that passes in the table below, and by `password` in `pg_hba.conf`, where the password goes in clear over TLS.
+It passed again over both halves on 27 December 2026, against PostgreSQL 17.12 in plain TCP, after the blocking socket moved from `keratine-db` into `keratine-db-wire` (#219).
 The check of a deadlock came to have each transaction wait until the other holds its row, since over TLS one was done before the other had logged in.
 
 | Path | URL's query | Result |

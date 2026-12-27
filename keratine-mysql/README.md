@@ -54,6 +54,7 @@ The pool keeps no such connection, the next statement gets its own row, no trans
 Every check passed over both halves on 26 December 2026, against MySQL 8.4.11 and MariaDB 11.8.10, when the driver got its async one (#209).
 Every row of the tables below gave its result over each half by itself that day, those over TLS, with `require_secure_transport=ON` and with `mysql_native_password` too, all over TLS 1.3 with `TLS_AES_128_GCM_SHA256` where they use it.
 So did MariaDB 11.8.10 over TLS, with `tls=required`, the host checked, a certificate for `localhost` from a CA made for the run and `--require-secure-transport=ON`: each half passed over TLS 1.3, and a login without TLS was refused with 3159.
+Every check passed again over both halves on 27 December 2026, after the blocking socket moved from `keratine-db` into `keratine-db-wire` (#219): against MySQL 8.4.11 in plain TCP and with `tls=required` over TLS 1.3, and against MariaDB 11.8.10 in plain TCP.
 
 It also prints the session's `Ssl_version` and `Ssl_cipher`, which are empty on a plain connection, and checks on one connection, by the session's `Com_stmt_prepare`, that a statement used twice is prepared once, and twice with `statement_cache=0`.
 

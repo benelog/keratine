@@ -29,6 +29,7 @@
 #![targets("x86_64-linux")]
 
 mod now;
+mod socket;
 mod wire;
 
 pub use now::now;

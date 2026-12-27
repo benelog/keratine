@@ -200,7 +200,7 @@ Say in the docs whether a batch that fails part way keeps the rows before the er
 - `is_alive` is the cheapest round trip that runs nothing: MySQL's COM_PING, PostgreSQL's Sync alone, Oracle's ping (OCI's `OCIPing`, or the TTC ping).
   The pool calls it only for a connection that has rested longer than `PoolConfig::validation_interval`, and gives it a limit, which the driver sets on its socket for the check alone.
 - `Connect::connect_within` is `connect` with no more time than a limit, for a caller that has just found a connection dead; a driver that waits for a server lowers its own timeout to it.
-- A driver that speaks its protocol over TCP puts a `keratine_db_wire::Wire` under it, which has a `keratine_db::Socket` in it for the plain half and TLS over either, and tells it with `set_limit` which limit is in force: `connect_timeout`, what was left of `acquire_timeout`, the check's, or `read_timeout`; `Socket::failure` then turns a failed read or write into the error that names the limit (#162).
+- A driver that speaks its protocol over TCP puts a `keratine_db_wire::Wire` under it, for the plain half and the async one, over TCP or TLS, and tells it with `set_limit` which `keratine_db::Limit` is in force: `connect_timeout`, what was left of `acquire_timeout`, the check's, or `read_timeout`; a read or a write that fails then gives the error that names the limit (#162).
   After a failed write the driver sends nothing more, not even its goodbye, since a part of a statement may have gone out (#163).
 - `Connect::target` names the database as OpenTelemetry's semantic conventions do, with `system` as their `db.system.name` (`oracle.db` for Oracle), `namespace` as the database or service name, and the host and port; never the password.
   `keratine-otel` needs no change for a new database.
@@ -239,7 +239,7 @@ A database that runs in the process, as SQLite, has no socket to wait for, and i
 Everything above holds for it: the placeholders, the values, the errors and their kinds, `insert`'s key, the transactions' SQL and the URL's options.
 **Write what a connection sends and reads once, as `async fn`s over a `keratine_db_wire::Wire`, for both halves**, as `keratine-postgres/src/session.rs` and `keratine-mysql/src/session.rs` do.
 A `Wire` that was connected with a reactor waits there, and one that was connected without blocks inside the poll, so `Connection`'s methods are `now(self.session.query(sql, params))` and `AsyncConnection`'s `Box::pin(self.session.query(sql, params))`.
-It has TCP and TLS, the limits and their messages, and the goodbye, so a driver in Rattle needs neither `Socket` nor `kera_tls::ClientConnection` itself.
+It has TCP and TLS, the limits and their messages, and the goodbye, so a driver in Rattle needs neither a socket nor `kera_tls::ClientConnection` itself.
 The shared part waits for nothing but its `Wire`, or the plain half's `now` gives an error.
 "The PostgreSQL driver's async half (#208)" in `notes/decisions/async-drivers.md` says why, and "The MySQL driver's async half (#209)" there what a protocol whose errors don't say the transaction's status adds.
 What differs:

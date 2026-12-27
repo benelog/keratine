@@ -57,7 +57,9 @@ The message is now `the PostgreSQL server sent nothing for 30 s (read_timeout), 
   `connect_timeout` holds until the login is over, `read_timeout` from then on, and the pool's check of a resting connection sets its own for one round trip.
   The fourth is what was left of `acquire_timeout`, where the pool opens a connection in place of a dead one: naming `connect_timeout` there would give a length that nobody had set.
   `keratine_db::Limit` has the four, and a driver sets one where it used to set a bare duration.
-- **`keratine_db::Socket` does it for both drivers,** since the rule was the same text in each, and a third driver would have to find it out again; it takes the server's name for its messages and knows no database.
+- **`Socket` in `keratine-db-wire` does it for both drivers,** since the rule was the same text in each, and a third driver would have to find it out again; it takes the server's name for its messages and knows no database.
+  It is private there, under a `Wire` that blocks, which is its one user since #208 and #209; it was a public type of `keratine-db` until #219, where a program with SQLite or libSQL alone had it and used it for nothing.
+  `Limit` stayed in `keratine-db`, since `Connect::connect_within` and `Connection::is_alive` are where two of the four come from, and the drivers name them all by it.
 - **It keeps the message beside giving it as the read's error,** because `kera-tls` puts an error of its own in the socket's place, `no whole TLS record has come yet`; the driver asks the socket after a failure, as `keratine-client` does.
   In the TLS handshake the socket is gone with the failure, and there `kera-tls` quotes the socket's error, so the message comes through behind `the TLS handshake with the MySQL server failed`.
 - **That the server may still finish the statement is in the message,** and only in `read_timeout`'s, since it is what someone who reads the log has to know before running the statement again, and the documentation is a step further away.

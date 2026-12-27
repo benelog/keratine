@@ -5,9 +5,10 @@ use std::net::ToSocketAddrs;
 
 use kera_async::{ran_out, Reactor, TcpStream};
 use kera_tls::{ClientConnection, TlsConfig, TlsError};
-use keratine_db::{DbError, Limit, Socket};
+use keratine_db::{DbError, Limit};
 
 use crate::now;
+use crate::socket::Socket;
 
 /// How much is sealed into TLS records at a time, and sent before the next.
 const PIECE: usize = 65536;
