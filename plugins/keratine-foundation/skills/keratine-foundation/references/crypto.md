@@ -121,7 +121,7 @@ match cipher.open(&nonce, aad, &sealed) {                  // nonce, associated 
 - Nothing makes or counts nonces.
   Use a counter per key, as TLS does, or 12 random bytes if a key seals few messages.
 - The key types are `Clone` and wipe their expanded key on drop; the `[u8; 32]` passed in is the caller's.
-- `equal_in_constant_time(a, b)` compares two byte strings in time that depends only on their lengths, for any tag or MAC.
+- `equal_in_constant_time(a, b)` compares two byte strings in time that depends only on their lengths, for any tag, MAC or token.
 
 ## kera-ecc
 

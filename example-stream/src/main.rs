@@ -26,18 +26,26 @@
 //! sent any of the body:
 //!
 //! ```sh
-//! openssl rand -hex 32 > token                   # keep it out of the repository
-//! head -c 8M /dev/urandom > big
-//! bazel run //example-stream:stream -- 8080 --token-file $PWD/token
-//! curl -v -T big http://127.0.0.1:8080/whole-sha256                                         # 401, no 100, nothing sent
-//! curl -v -T big -H "Authorization: Bearer $(cat token)" http://127.0.0.1:8080/whole-sha256  # 100 Continue, then 200
+//! # Outside the repository, and for their owner alone. No program's arguments hold the token, which others could read.
+//! (umask 077; openssl rand -hex 32 > ~/stream-token)
+//! (umask 077; printf 'Authorization: Bearer %s\n' "$(cat ~/stream-token)" > ~/stream-header)   # `printf` is the shell's own
+//! head -c 8M /dev/urandom > /tmp/big
+//! bazel run //example-stream:stream -- 8080 --token-file ~/stream-token
+//! curl -v -T /tmp/big http://127.0.0.1:8080/whole-sha256                              # 401, no 100, nothing sent
+//! curl -v -T /tmp/big -H @"$HOME/stream-header" http://127.0.0.1:8080/whole-sha256    # 100 Continue, then 200
 //! ```
 //!
-//! Over HTTP/2, `curl` doesn't ask by itself: give it `-H 'Expect: 100-continue'`, or it sends the body and then reads its 401.
+//! Over HTTP/2, `curl` doesn't ask by itself: give it `-H 'Expect: 100-continue'`, or it sends the body and then reads its
+//! 401. A body longer than the server's `max_body_bytes` of 10 MiB is a 413 to `/whole-sha256` before any filter, with the
+//! token or without it.
 //!
 //! It is the check of one token that every client shares, and no more: core has no sessions, so there is no login page, no
 //! user, no expiry and no logout. A browser can't send the field on its own, so `/` and `/events` are refused to it while a
-//! token is asked for. A token goes over a network by HTTPS alone, with `--cert` and `--key`.
+//! token is asked for.
+//!
+//! A token goes over a network by HTTPS alone, which the program doesn't see to: plain HTTP is served beside HTTPS and takes
+//! the token too. So leave its port on the loopback and open the other one:
+//! `8080 --token-file FILE --cert CHAIN_PEM --key KEY_PEM --https-port 0.0.0.0:8443`.
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -48,7 +56,7 @@ use kera_aead::equal_in_constant_time;
 use kera_sha::{to_hex, Sha256};
 use keratine::{
     event_stream, with, App, BeforeResult, BodySource, BodyWaker, Event, EventSender, FormPiece, HandlerResult, HttpError, Method, Piece, Request,
-    Response, Listen, ServerConfig, Shutdown, Upload,
+    Response, Listen, Server, ServerConfig, Shutdown, Upload,
 };
 use keratine_tls::Tls;
 
@@ -312,13 +320,18 @@ fn settings(args: Vec<String>) -> Result<Settings, String> {
     Ok(Settings { listens, workers, token })
 }
 
-fn run() -> std::io::Result<()> {
-    let shutdown = Shutdown::subscribe()?;
-    let Settings { listens, workers, token } = settings(std::env::args().skip(1).collect()).map_err(std::io::Error::other)?;
+/// Serves as the command line says, and says on standard error whether a login is asked for.
+fn start(args: Vec<String>, listeners: &Listeners) -> std::io::Result<Server> {
+    let Settings { listens, workers, token } = settings(args).map_err(std::io::Error::other)?;
     let login = if token.is_some() { "every request needs the token of --token-file" } else { "no --token-file, so no login is asked for" };
     let _ = writeln!(std::io::stderr(), "stream: {}", login);
+    app(listeners, workers, token).serve(listens)
+}
+
+fn run() -> std::io::Result<()> {
+    let shutdown = Shutdown::subscribe()?;
     let listeners = Listeners::new(unix_seconds());
-    let server = app(&listeners, workers, token).serve(listens)?;
+    let server = start(std::env::args().skip(1).collect(), &listeners)?;
     thread::spawn(move || loop {
         thread::sleep(Duration::from_millis(200));
         if let Err(error) = listeners.tell(unix_seconds()) {
@@ -372,13 +385,16 @@ mod tests {
         let put = || Request::new(Method::Put, "/whole-sha256").with_body("abc");
         let missing = app.handle(put());
         assert_eq!((missing.status().code(), missing.header("WWW-Authenticate")), (401, Some(r#"Bearer realm="stream""#)));
-        for field in ["Bearer s3creT", "Bearer s3cre", "Bearer s3cret1", "Bearer "] {
+        for field in ["Bearer s3creT", "Bearer s3cre", "Bearer s3cret1"] {
             let wrong = app.handle(put().with_header("Authorization", field));
             let challenge = Some(r#"Bearer realm="stream", error="invalid_token""#);
             assert_eq!((wrong.status().code(), wrong.header("WWW-Authenticate")), (401, challenge), "{}", field);
         }
-        // Another scheme is no token at all.
-        assert_eq!(app.handle(put().with_header("Authorization", "Basic s3cret")).status().code(), 401);
+        // Another scheme, or the scheme alone, is no token at all.
+        for field in ["Basic s3cret", "Bearer"] {
+            let none = app.handle(put().with_header("Authorization", field));
+            assert_eq!((none.status().code(), none.header("WWW-Authenticate")), (401, Some(r#"Bearer realm="stream""#)), "{}", field);
+        }
         for field in ["Bearer s3cret", "bearer  s3cret"] {
             let hash = app.handle(put().with_header("Authorization", field)).body_text();
             assert_eq!(hash, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n", "{}", field);
@@ -389,11 +405,14 @@ mod tests {
         }
     }
 
-    /// Over the network, since `handle` can't tell a filter of `before_body` from one of `before`.
+    /// Over the network, since `handle` can't tell a filter of `before_body` from one of `before`, and started from a command
+    /// line, so that the option is seen to reach the filter.
     #[test]
     fn refuses_a_client_that_waits_before_it_sends_its_body() {
-        let app = app(&Listeners::new(0), None, Some(String::from("s3cret")));
-        let server = app.serve(vec![Listen::plain("127.0.0.1:0")]).unwrap();
+        let file = format!("{}/token-served", std::env::var("TEST_TMPDIR").unwrap());
+        std::fs::write(&file, "s3cret\n").unwrap();
+        let args = vec![String::from("127.0.0.1:0"), String::from("--token-file"), file];
+        let server = start(args, &Listeners::new(0)).unwrap();
         for (login, status) in [("", "HTTP/1.1 401 "), ("Authorization: Bearer s3cret\r\n", "HTTP/1.1 100 ")] {
             let mut client = TcpStream::connect(server.address()).unwrap();
             client.set_read_timeout(Some(Duration::from_secs(30))).unwrap();

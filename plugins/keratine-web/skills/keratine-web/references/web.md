@@ -622,17 +622,32 @@ A 5xx is logged whether or not `on_error` is set.
 ## Filters
 
 ```rust
-// Before routing, for every request. Ok(None) goes on, and an error answers as a handler's does.
-app.before(|req: &Request| {
-    if req.header("X-Api-Key") == Some("secret") { Ok(None) } else { Err(HttpError::unauthorized("no key")) }
+// A filter that needs nothing of the body, as a login check does: a client that waits to send it hears of a refusal first.
+// Ok(None) goes on, and an error answers as a handler's does. `token` is a String read at startup, from a file or the
+// environment, and `equal_in_constant_time` is @keratine//kera-aead:kera_aead's: `==` would tell a client, by its time,
+// how much of a guess was right.
+app.before_body(move |req: &Request| match req.header("Authorization").and_then(|field| field.strip_prefix("Bearer ")) {
+    Some(given) if equal_in_constant_time(given.as_bytes(), token.as_bytes()) => Ok(None),
+    _ => Err(HttpError::unauthorized("log in first").with_header("WWW-Authenticate", "Bearer")),
 });
 
-// The same for a filter that needs nothing of the body: a client that waits to send it hears of a refusal first.
-app.before_body(|req: &Request| if req.header("Authorization").is_some() { Ok(None) } else { Err(HttpError::unauthorized("log in first")) });
+// `before` is for a filter that reads the body, as a check of a sender's signature over it does.
+// `hmac_sha256` and `to_hex` are @keratine//kera-sha:kera_sha's.
+app.path("/hooks", |hooks| {
+    hooks.before(move |req: &Request| {
+        let expected = to_hex(&hmac_sha256(&key, req.body()));
+        match req.header("X-Signature") {
+            Some(given) if equal_in_constant_time(given.as_bytes(), expected.as_bytes()) => Ok(None),
+            _ => Err(HttpError::unauthorized("bad signature").with_header("WWW-Authenticate", "Signature")),
+        }
+    });
+    hooks.post("/payments", payment);
+});
 
 // In a group, for its prefix and every path under it. Ok(Some(response)) answers in place of the handler.
+// This only sends a browser with no cookie to log in; whose session it is, `guarded` below checks.
 app.path("/admin", |admin| {
-    admin.before(|req: &Request| match req.cookie("session") {
+    admin.before_body(|req: &Request| match req.cookie("session") {
         Some(_) => Ok(None),
         None => Ok(Some(Response::redirect("/login"))),
     });

@@ -227,7 +227,7 @@ No handler takes the user from `guarded`, since there is none to take.
 
 **Tests.**
 One asks the app without a network for the 401s, with their `WWW-Authenticate`, and for the answer with the token.
-Another serves it on the loopback and reads the first line of the answer to a head with `Expect: 100-continue`, a 401 without the token and a 100 with it; with the filter registered by `before` instead, it failed and the other passed.
+Another starts it from a command line with `--token-file`, on the loopback, and reads the first line of the answer to a head with `Expect: 100-continue`, a 401 without the token and a 100 with it; with the filter registered by `before` instead, it failed and the other passed.
 
 On 28 December 2026 `curl` 8.18.0 sent a file of 8 MiB with `-T` to `/whole-sha256`.
 Over HTTP/1.1 it asked for the 100 by itself: without the token it read the 401 with no 100 and 0 bytes sent, and with it the 100, the 200 and the file's `sha256sum`.
