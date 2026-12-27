@@ -73,6 +73,9 @@ pub struct Progress {
     /// The trailers, in the order they came, in the poll that first gives `ended`; empty when there are none, and in
     /// every other poll. They have no pseudo-field and only the fields that HTTP/2 allows (8.1).
     pub trailers: Vec<Field>,
+    /// An interim 100 (Continue) came before the head, by which the peer says that it wants the content of a request with
+    /// `expect: 100-continue` (RFC 9110, 10.1.1). Other interim heads are skipped.
+    pub continues: bool,
 }
 
 /// One of this side's streams.
@@ -88,6 +91,8 @@ struct Stream {
     /// The final head has come.
     has_head: bool,
     head: Option<Head>,
+    /// A 100 has come that `poll` hasn't given.
+    has_continued: bool,
     /// The response has no content whatever its fields say: it answers HEAD, or its status is 204 or 304.
     bodiless: bool,
     content_length: Option<u64>,
@@ -290,6 +295,7 @@ impl Connection {
             is_head_request: method == b"HEAD",
             has_head: false,
             head: None,
+            has_continued: false,
             bodiless: false,
             content_length: None,
             received: 0,
@@ -374,13 +380,13 @@ impl Connection {
         Ok(sent)
     }
 
-    /// Whether `poll` would give something new on the stream: its head, data, its end, or an error. A stream that
+    /// Whether `poll` would give something new on the stream: a 100, its head, data, its end, or an error. A stream that
     /// isn't open gives its error.
     pub fn has_progress(&self, id: u32) -> bool {
         match self.find(id) {
             Lookup::Found(at) => {
                 let stream = &self.streams[at];
-                stream.failure.is_some() || stream.head.is_some() || !stream.data.is_empty() || stream.state.peer_ended()
+                stream.failure.is_some() || stream.head.is_some() || stream.has_continued || !stream.data.is_empty() || stream.state.peer_ended()
             }
             _ => true,
         }
@@ -405,13 +411,14 @@ impl Connection {
         }
         let stream = &mut self.streams[at];
         let head = stream.head.take();
+        let continues = std::mem::take(&mut stream.has_continued);
         let data = std::mem::take(&mut stream.data);
         if stream.failure.is_some() {
-            return Ok(Progress { head, data, ended: false, trailers: Vec::new() });
+            return Ok(Progress { head, data, ended: false, trailers: Vec::new(), continues });
         }
         let ended = stream.state.peer_ended();
         let trailers = std::mem::take(&mut stream.trailers);
-        Ok(Progress { head, data, ended, trailers })
+        Ok(Progress { head, data, ended, trailers, continues })
     }
 
     /// Gives back `count` bytes of data that `poll_held` took on the stream and that the caller has used, at most what
@@ -771,11 +778,12 @@ impl Connection {
                 self.malformed(at, reason);
                 Ok(())
             }
-            Ok(Block::Interim) => {
+            Ok(Block::Interim(status)) => {
                 if block.end_stream {
                     self.malformed(at, "an interim response ends the stream");
                     return Ok(());
                 }
+                self.streams[at].has_continued |= status == 100;
                 self.idle()
             }
             Ok(Block::Final(head)) => {

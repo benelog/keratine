@@ -26,7 +26,7 @@ use crate::connection::{connect, connect_async, read_more, Connection, Target};
 pub(crate) use crate::connection::{ReadFailure, Source};
 use crate::h2::{self, H2Connection};
 use crate::streaming::StreamingResponse;
-use crate::upload::Upload;
+use crate::upload::{Hold, Upload};
 use crate::response_head::{framing, parse_response_head, parse_trailers, Framing, HeadError, ResponseHead};
 use crate::url::Url;
 use crate::{ClientError, Phase};
@@ -43,6 +43,9 @@ pub struct ClientConfig {
     pub write_timeout: Duration,
     /// For the response's head, from the end of the request.
     pub head_timeout: Duration,
+    /// How long a request with `Expect: 100-continue` holds its body back for the server's 100, from when its head has gone.
+    /// Then the body goes all the same, since a server may not know the field. 0 sends the field and doesn't wait.
+    pub continue_timeout: Duration,
     /// For the response's body, from the end of its head, or of the request if that is later, as it may be over HTTP/2;
     /// for a body read by `send_streaming`, for each wait for more of it, since such a body may never end.
     pub body_timeout: Duration,
@@ -70,6 +73,8 @@ impl Default for ClientConfig {
             connect_timeout: Duration::from_secs(10),
             write_timeout: Duration::from_secs(30),
             head_timeout: Duration::from_secs(30),
+            // What curl and Go wait.
+            continue_timeout: Duration::from_secs(1),
             body_timeout: Duration::from_secs(60),
             max_head_bytes: 64 * 1024,
             max_body_bytes: 16 * 1024 * 1024,
@@ -117,6 +122,10 @@ impl Request {
 
     /// Adds a header field. `Content-Length`, `Transfer-Encoding` and `Connection` are the client's own, and a request
     /// that sets one is refused when it is sent, as is a name that isn't a token or a value with a CR, an LF or a NUL.
+    ///
+    /// **`Expect: 100-continue`** has the body wait until the server says that it wants it, for `continue_timeout` at most, so
+    /// that a server which refuses the request by its head gets none of it, and the source of an `upload` isn't asked. A 417
+    /// has the request go again without the field, which a request with no body never carries.
     pub fn header(mut self, name: &str, value: &str) -> Request {
         self.headers.push((name.to_string(), value.to_string()));
         self
@@ -154,8 +163,14 @@ impl Request {
     }
 
     /// The request's field list for HTTP/2, after the same checks as `head_bytes` makes.
-    pub(crate) fn h2_fields(&self, user_agent: &str, length: BodyLength) -> Result<Vec<kera_h2::Field>, ClientError> {
-        h2::request_fields(self, user_agent, length)
+    pub(crate) fn h2_fields(&self, user_agent: &str, length: BodyLength, expects: bool) -> Result<Vec<kera_h2::Field>, ClientError> {
+        h2::request_fields(self, user_agent, length, expects)
+    }
+
+    /// Whether the caller asks for a 100 before the body, for a body of that length: one with no content mustn't ask
+    /// (RFC 9110, 10.1.1).
+    fn expects_continue(&self, length: BodyLength) -> bool {
+        !matches!(length, BodyLength::Nothing | BodyLength::Known(0)) && self.headers.iter().any(|(name, value)| is_expectation(name, value))
     }
 
     /// Whether the method is idempotent (RFC 9110, 9.2.2): GET, HEAD, OPTIONS, TRACE, PUT or DELETE. Only such a
@@ -165,8 +180,8 @@ impl Request {
     }
 
     /// The request line and the header fields, through the empty line. `Connection: close` is sent unless the
-    /// connection is to be kept.
-    pub(crate) fn head_bytes(&self, user_agent: &str, length: BodyLength, keeps_alive: bool) -> Result<Vec<u8>, ClientError> {
+    /// connection is to be kept, and `Expect: 100-continue` is left out unless the request `expects` that.
+    pub(crate) fn head_bytes(&self, user_agent: &str, length: BodyLength, keeps_alive: bool, expects: bool) -> Result<Vec<u8>, ClientError> {
         if !is_token(self.method.as_bytes()) {
             return Err(ClientError::Request(format!("the method {:?} is not a token", self.method)));
         }
@@ -195,7 +210,9 @@ impl Request {
             lines.push(format!("User-Agent: {}", user_agent).into_bytes());
         }
         for (name, value) in &self.headers {
-            lines.push(format!("{}: {}", name, value.trim()).into_bytes());
+            if expects || !is_expectation(name, value) {
+                lines.push(format!("{}: {}", name, value.trim()).into_bytes());
+            }
         }
         match length {
             BodyLength::Known(length) => lines.push(format!("Content-Length: {}", length).into_bytes()),
@@ -211,6 +228,15 @@ impl Request {
     }
 }
 
+/// Whether a field is `Expect: 100-continue`, as servers read it. One that expects something else, too, is sent as it is,
+/// and nothing waits for it.
+pub(crate) fn is_expectation(name: &str, value: &str) -> bool {
+    name.eq_ignore_ascii_case("expect") && value.trim().eq_ignore_ascii_case("100-continue")
+}
+
+/// The answer that says that a server on the way doesn't do what `Expect` asks for.
+const EXPECTATION_FAILED: u16 = 417;
+
 /// A request as a call sends it, once or again: with the body that it holds, or with one that is made as it is sent.
 pub(crate) struct Outgoing<'a> {
     pub(crate) request: &'a Request,
@@ -219,6 +245,8 @@ pub(crate) struct Outgoing<'a> {
     /// The request's head over HTTP/1.1.
     head: Vec<u8>,
     keeps_alive: bool,
+    /// It asks the server to say by a 100 that it wants the body.
+    pub(crate) expects: bool,
 }
 
 impl Outgoing<'_> {
@@ -229,9 +257,33 @@ impl Outgoing<'_> {
         }
     }
 
+    /// Writes its head, and checks it.
+    fn write_head(&mut self, user_agent: &str) -> Result<(), ClientError> {
+        self.head = self.request.head_bytes(user_agent, self.length(), self.keeps_alive, self.expects)?;
+        Ok(())
+    }
+
     /// Whether the whole of it is still here to be sent: what a source gave is gone.
     fn is_untouched(&self) -> bool {
-        self.made.as_ref().is_none_or(|body| body.is_untouched())
+        is_untouched(&self.made)
+    }
+
+    /// What holds its body back, if it asks for a 100.
+    pub(crate) fn hold(&self, config: &ClientConfig) -> Hold {
+        Hold::new(self.expects, config.continue_timeout)
+    }
+
+    /// The body that the request holds, for one that has to wait for a 100: it goes as one that is made does.
+    fn whole_as_made(&self) -> Option<RequestBody> {
+        if !self.expects || self.made.is_some() {
+            return None;
+        }
+        Some(RequestBody::reader(Some(self.request.body.len() as u64), std::io::Cursor::new(self.request.body.clone())))
+    }
+
+    /// Whether an answer with this status is none to the request but to its expectation, without which it may go again.
+    fn is_unmet(&self, status: u16) -> bool {
+        is_unmet(self.expects, status, &self.made)
     }
 
     /// Whether it may go again after a connection that ended before it answered.
@@ -242,6 +294,16 @@ impl Outgoing<'_> {
     fn answers_head(&self) -> bool {
         self.request.method == "HEAD"
     }
+}
+
+/// Whether nothing has been taken from a request's source, if it has one.
+fn is_untouched(made: &Option<RequestBody>) -> bool {
+    made.as_ref().is_none_or(|body| body.is_untouched())
+}
+
+/// `Outgoing::is_unmet`, for one that has been taken apart.
+pub(crate) fn is_unmet(expects: bool, status: u16, made: &Option<RequestBody>) -> bool {
+    expects && status == EXPECTATION_FAILED && is_untouched(made)
 }
 
 /// A response whose body has been read whole.
@@ -627,6 +689,8 @@ pub(crate) enum Failure {
     /// The server didn't act on the request: HTTP/2's REFUSED_STREAM, or a GOAWAY below its stream. It may go again
     /// on another connection, whatever its method.
     Refused(ClientError),
+    /// The server answered 417 to a request that asked for a 100, all of which is still here. It goes again without asking.
+    Unmet,
     Other(ClientError),
 }
 
@@ -634,6 +698,8 @@ impl Failure {
     pub(crate) fn into_error(self) -> ClientError {
         match self {
             Failure::Unanswered(error) | Failure::Refused(error) | Failure::Other(error) => error,
+            // Not reached: the request goes again without what this is about.
+            Failure::Unmet => ClientError::Io(String::from("the server doesn't do what `Expect` asks for")),
         }
     }
 }
@@ -808,6 +874,9 @@ impl Client {
     ///
     /// Over HTTP/2, a request takes a stream of the origin's connection; one that the server refused, by
     /// REFUSED_STREAM or a GOAWAY below its stream, is sent again over a new connection, whatever its method.
+    ///
+    /// With `Expect: 100-continue` its body waits for the server's 100 (`Request::header`), and from then on an early
+    /// answer ends it as it ends one that `upload` sends.
     pub fn send(&self, request: &Request) -> Result<Response, ClientError> {
         self.dispatch(request, None)
     }
@@ -820,7 +889,8 @@ impl Client {
     ///
     /// **An early answer** ends the request if its status is 300 or more, as a 413's: the rest of the body isn't sent, and
     /// the source isn't asked again. After any other, which may be made of the body, the body goes on; over HTTP/2 until the
-    /// answer has ended.
+    /// answer has ended. A server that refuses by the head alone does so before the source is asked if the request has
+    /// `Expect: 100-continue` (`Request::header`).
     ///
     /// **It goes again** where `send` would send it again, but only while nothing has been taken from the source. After that
     /// it fails, and a caller that can make the body anew calls again.
@@ -861,14 +931,27 @@ impl Client {
             return Err(ClientError::Request(String::from("the request holds a body, and is to be sent with another")));
         }
         let keeps_alive = self.config.max_idle_per_origin > 0;
-        let mut outgoing = Outgoing { request, made, head: Vec::new(), keeps_alive };
-        outgoing.head = request.head_bytes(&self.config.user_agent, outgoing.length(), keeps_alive)?;
+        let mut outgoing = Outgoing { request, made, head: Vec::new(), keeps_alive, expects: false };
+        outgoing.expects = request.expects_continue(outgoing.length());
+        outgoing.write_head(&self.config.user_agent)?;
         Ok(outgoing)
     }
 
-    /// Finds a connection for `request`, or opens one, and gives it the request, for the plain calls.
+    /// Sends `request` for the plain calls, and once more without its expectation if the server can't meet that.
     fn dispatch<A: Answer>(&self, request: &Request, made: Option<RequestBody>) -> Result<A, ClientError> {
         let mut outgoing = self.outgoing(request, made)?;
+        let mut answered = self.dispatch_once(&mut outgoing);
+        if matches!(answered, Err(Failure::Unmet)) {
+            outgoing.expects = false;
+            outgoing.write_head(&self.config.user_agent)?;
+            answered = self.dispatch_once(&mut outgoing);
+        }
+        answered.map_err(Failure::into_error)
+    }
+
+    /// Finds a connection for the request, or opens one, and gives it the request.
+    fn dispatch_once<A: Answer>(&self, outgoing: &mut Outgoing<'_>) -> Result<A, Failure> {
+        let request = outgoing.request;
         let keeps_alive = outgoing.keeps_alive;
         let origin = Origin::of(&request.url);
         let offers_h2 = self.config.http2 || self.prior_knowledge;
@@ -881,24 +964,24 @@ impl Client {
         let mut refused = false;
         loop {
             if let Some(shared) = self.take_h2(&origin) {
-                match A::over_http2(&shared, &mut outgoing, &self.config) {
+                match A::over_http2(&shared, outgoing, &self.config) {
                     Ok(mut response) => {
                         response.set_reused();
                         return Ok(response);
                     }
                     Err(Failure::Refused(_)) if outgoing.is_untouched() => refused = true,
                     Err(Failure::Unanswered(_)) if outgoing.may_repeat() => refused = true,
-                    Err(failure) => return Err(failure.into_error()),
+                    Err(failure) => return Err(failure),
                 }
             }
             if let Some(connection) = self.take_idle(&origin) {
-                match A::over_http1(self, connection, &mut outgoing) {
+                match A::over_http1(self, connection, outgoing) {
                     Ok(mut response) => {
                         response.set_reused();
                         return Ok(response);
                     }
                     Err(Failure::Unanswered(_)) if outgoing.may_repeat() => {}
-                    Err(failure) => return Err(failure.into_error()),
+                    Err(failure) => return Err(failure),
                 }
             }
             if !may_share || refused {
@@ -914,25 +997,25 @@ impl Client {
                 Begin::Alone => break,
             }
         }
-        let mut connection = connect(self.target(request, origin, offers_h2))?;
+        let mut connection = connect(self.target(request, origin, offers_h2)).map_err(Failure::Other)?;
         self.has_connected(request, &mut connection, &mut opening, may_share);
         if connection.is_h2 {
-            let shared = H2Connection::start(connection, &self.config)?;
+            let shared = H2Connection::start(connection, &self.config).map_err(Failure::Other)?;
             if keeps_alive {
                 self.put_h2(shared.clone());
             }
             // The connection is in the pool, so those that waited for it find it.
             drop(opening);
-            let result = A::over_http2(&shared, &mut outgoing, &self.config);
+            let result = A::over_http2(&shared, outgoing, &self.config);
             // A streamed body that holds its stream holds the connection too, and closes it once the stream ends.
             if !keeps_alive && Arc::strong_count(&shared) == 1 {
                 shared.close();
             }
-            return result.map_err(Failure::into_error);
+            return result;
         }
         // HTTP/1.1 takes a connection each, so those that waited open their own.
         drop(opening);
-        A::over_http1(self, connection, &mut outgoing).map_err(Failure::into_error)
+        A::over_http1(self, connection, outgoing)
     }
 
     fn target<'a>(&'a self, request: &'a Request, origin: Origin, offers_h2: bool) -> Target<'a> {
@@ -996,6 +1079,18 @@ impl Client {
     /// `dispatch`, as a future.
     async fn dispatch_async(&self, reactor: &Reactor, request: &Request, made: Option<RequestBody>, streaming: bool) -> Result<Answered, ClientError> {
         let mut outgoing = self.outgoing(request, made)?;
+        let mut answered = self.dispatch_once_async(reactor, &mut outgoing, streaming).await;
+        if matches!(answered, Err(Failure::Unmet)) {
+            outgoing.expects = false;
+            outgoing.write_head(&self.config.user_agent)?;
+            answered = self.dispatch_once_async(reactor, &mut outgoing, streaming).await;
+        }
+        answered.map_err(Failure::into_error)
+    }
+
+    /// `dispatch_once`, as a future.
+    async fn dispatch_once_async(&self, reactor: &Reactor, outgoing: &mut Outgoing<'_>, streaming: bool) -> Result<Answered, Failure> {
+        let request = outgoing.request;
         let keeps_alive = outgoing.keeps_alive;
         let origin = Origin::of(&request.url);
         let offers_h2 = self.config.http2 || self.prior_knowledge;
@@ -1005,18 +1100,18 @@ impl Client {
         let mut refused = false;
         loop {
             if let Some(shared) = self.take_h2(&origin) {
-                match H2Connection::send_async(&shared, reactor, &mut outgoing, &self.config, streaming).await {
+                match H2Connection::send_async(&shared, reactor, outgoing, &self.config, streaming).await {
                     Ok(answered) => return Ok(answered.reused()),
                     Err(Failure::Refused(_)) if outgoing.is_untouched() => refused = true,
                     Err(Failure::Unanswered(_)) if outgoing.may_repeat() => refused = true,
-                    Err(failure) => return Err(failure.into_error()),
+                    Err(failure) => return Err(failure),
                 }
             }
             if let Some(connection) = self.take_idle(&origin) {
-                match self.exchange_async(reactor, connection, &mut outgoing, streaming).await {
+                match self.exchange_async(reactor, connection, outgoing, streaming).await {
                     Ok(answered) => return Ok(answered.reused()),
                     Err(Failure::Unanswered(_)) if outgoing.may_repeat() => {}
-                    Err(failure) => return Err(failure.into_error()),
+                    Err(failure) => return Err(failure),
                 }
             }
             if !may_share || refused {
@@ -1034,22 +1129,22 @@ impl Client {
                 Begin::Alone => break,
             }
         }
-        let mut connection = connect_async(reactor, self.target(request, origin, offers_h2)).await?;
+        let mut connection = connect_async(reactor, self.target(request, origin, offers_h2)).await.map_err(Failure::Other)?;
         self.has_connected(request, &mut connection, &mut opening, may_share);
         if connection.is_h2 {
-            let shared = H2Connection::start(connection, &self.config)?;
+            let shared = H2Connection::start(connection, &self.config).map_err(Failure::Other)?;
             if keeps_alive {
                 self.put_h2(shared.clone());
             }
             drop(opening);
-            let result = H2Connection::send_async(&shared, reactor, &mut outgoing, &self.config, streaming).await;
+            let result = H2Connection::send_async(&shared, reactor, outgoing, &self.config, streaming).await;
             if !keeps_alive && Arc::strong_count(&shared) == 1 {
                 shared.close();
             }
-            return result.map_err(Failure::into_error);
+            return result;
         }
         drop(opening);
-        self.exchange_async(reactor, connection, &mut outgoing, streaming).await.map_err(Failure::into_error)
+        self.exchange_async(reactor, connection, outgoing, streaming).await
     }
 
     /// Sends the request over `connection`, and reads its response whole, or with `streaming` its head. Dropped, it closes
@@ -1063,9 +1158,11 @@ impl Client {
     ) -> Result<Answered, Failure> {
         let answers_head = outgoing.answers_head();
         let mut inbox = Inbox::new();
-        let (sent, early) = match &mut outgoing.made {
+        let hold = outgoing.hold(&self.config);
+        let mut whole = outgoing.whole_as_made();
+        let (sent, early) = match outgoing.made.as_mut().or(whole.as_mut()) {
             Some(body) => {
-                let mut upload = Upload::new(body, answers_head, &self.config);
+                let mut upload = Upload::new(body, hold, answers_head, &self.config);
                 let sent = upload.send_async(reactor, &mut connection, &mut inbox, &outgoing.head).await;
                 (sent, upload.into_early())
             }
@@ -1081,7 +1178,7 @@ impl Client {
             }
             Err(error) => Err(error),
         };
-        let mut opened = opened(connection, inbox, result, outgoing.keeps_alive)?;
+        let mut opened = opened(connection, inbox, result, outgoing)?;
         if streaming {
             return Ok(Answered::Streaming(self.streaming(opened)));
         }
@@ -1240,9 +1337,11 @@ impl Client {
     pub(crate) fn exchange_head(&self, mut connection: Connection, outgoing: &mut Outgoing<'_>) -> Result<Opened, Failure> {
         let answers_head = outgoing.answers_head();
         let mut inbox = Inbox::new();
-        let (sent, early) = match &mut outgoing.made {
+        let hold = outgoing.hold(&self.config);
+        let mut whole = outgoing.whole_as_made();
+        let (sent, early) = match outgoing.made.as_mut().or(whole.as_mut()) {
             Some(body) => {
-                let mut upload = Upload::new(body, answers_head, &self.config);
+                let mut upload = Upload::new(body, hold, answers_head, &self.config);
                 let sent = upload.send(&mut connection, &mut inbox, &outgoing.head);
                 (sent, upload.into_early())
             }
@@ -1258,7 +1357,7 @@ impl Client {
             }
             Err(error) => Err(error),
         };
-        opened(connection, inbox, result, outgoing.keeps_alive)
+        opened(connection, inbox, result, outgoing)
     }
 
     /// The idle connection to `origin` that was used last, if one is still open; those that expired or that the
@@ -1356,10 +1455,14 @@ fn told(sent: Result<(), ClientError>, read: Result<MessageHead, ClientError>) -
 }
 
 /// The connection of a request whose response's head was read, or wasn't, as `result` says.
-fn opened(mut connection: Connection, inbox: Inbox, result: Result<MessageHead, ClientError>, keeps_alive: bool) -> Result<Opened, Failure> {
+fn opened(mut connection: Connection, inbox: Inbox, result: Result<MessageHead, ClientError>, outgoing: &Outgoing<'_>) -> Result<Opened, Failure> {
     match result {
+        Ok(message) if outgoing.is_unmet(message.head.status) => {
+            connection.close();
+            Err(Failure::Unmet)
+        }
         Ok(MessageHead { head, framing, stays_open, max_trailers }) => {
-            Ok(Opened { connection, inbox, head, framing, keeps: keeps_alive && stays_open, max_trailers })
+            Ok(Opened { connection, inbox, head, framing, keeps: outgoing.keeps_alive && stays_open, max_trailers })
         }
         Err(error) => {
             connection.close();
@@ -1444,7 +1547,7 @@ pub(crate) struct MessageHead {
 fn read_message_head<S: Source>(source: &mut S, inbox: &mut Inbox, answers_head: bool, config: &ClientConfig) -> Result<MessageHead, ClientError> {
     source.set_deadline(Instant::now() + config.head_timeout);
     loop {
-        if let Some(message) = take_message_head(inbox, answers_head, config)? {
+        if let Some(message) = take_message_head(inbox, answers_head, config, &mut false)? {
             return Ok(message);
         }
         head_came(read_more(source, inbox), inbox)?;
@@ -1461,15 +1564,16 @@ async fn read_message_head_async(
 ) -> Result<MessageHead, ClientError> {
     connection.set_deadline(Instant::now() + config.head_timeout);
     loop {
-        if let Some(message) = take_message_head(inbox, answers_head, config)? {
+        if let Some(message) = take_message_head(inbox, answers_head, config, &mut false)? {
             return Ok(message);
         }
         head_came(connection.read_more_async(reactor, inbox).await, inbox)?;
     }
 }
 
-/// Takes the final head from what has come, and the interim ones before it; `None` if it isn't whole yet.
-pub(crate) fn take_message_head(inbox: &mut Inbox, answers_head: bool, config: &ClientConfig) -> Result<Option<MessageHead>, ClientError> {
+/// Takes the final head from what has come, and the interim ones before it; `None` if it isn't whole yet. `continues` is
+/// set if a 100 was among those.
+pub(crate) fn take_message_head(inbox: &mut Inbox, answers_head: bool, config: &ClientConfig, continues: &mut bool) -> Result<Option<MessageHead>, ClientError> {
     let mut head_length = 0;
     let head = loop {
         let Some(raw) = take_head(inbox, config.max_head_bytes)? else { return Ok(None) };
@@ -1486,6 +1590,7 @@ pub(crate) fn take_message_head(inbox: &mut Inbox, answers_head: bool, config: &
         if head.status >= 200 {
             break head;
         }
+        *continues |= head.status == 100;
     };
     let framing = framing(&head, answers_head);
     let stays_open = !head.is_http10 && !lists_token(&head.fields, b"connection", b"close") && framing != Framing::UntilClose;

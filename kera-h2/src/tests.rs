@@ -219,6 +219,25 @@ fn skips_interim_heads_and_reads_trailers() {
 }
 
 #[test]
+fn a_100_is_told_once_and_other_interim_heads_are_not() {
+    let (mut h2, mut peer) = open();
+    h2.receive(&peer.headers(1, &[(":status", "103"), ("link", "</a.css>")], false)).unwrap();
+    assert!(!h2.has_progress(1) && !h2.poll(1).unwrap().continues);
+    h2.receive(&peer.headers(1, &[(":status", "100")], false)).unwrap();
+    assert!(h2.has_progress(1));
+    let progress = h2.poll(1).unwrap();
+    assert!(progress.continues && progress.head.is_none() && progress.data.is_empty() && !progress.ended);
+    assert!(!h2.has_progress(1) && !h2.poll(1).unwrap().continues);
+    // With the head that follows it, if nobody asked between the two.
+    let mut bytes = peer.headers(1, &[(":status", "100")], false);
+    bytes.extend_from_slice(&peer.headers(1, &[(":status", "200")], true));
+    h2.receive(&bytes).unwrap();
+    let progress = h2.poll(1).unwrap();
+    assert!(progress.continues && progress.ended);
+    assert_eq!(progress.head.unwrap().status, 200);
+}
+
+#[test]
 fn a_response_without_trailers_gives_none() {
     let (mut h2, mut peer) = open();
     let mut bytes = peer.headers(1, &[(":status", "200")], false);

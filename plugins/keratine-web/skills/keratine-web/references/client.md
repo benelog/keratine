@@ -173,9 +173,27 @@ let response = client.upload(&request, body)?;
 - **A body that goes wrong never looks whole to the server.** If the source fails, or gives more or fewer bytes than were said, the call fails with `ClientError::RequestBody`, and the server sees the connection close, or over HTTP/2 the stream reset, before the body's end.
 - **It is sent again only while the source has given nothing**, where `send` would send it again. After that make a new body and call again, if the request may go twice.
 - **An early answer is returned.** One with a status of 300 or more, such as a 413 or a redirect, ends the body there; after any other the body goes on. Over HTTP/1.1 the body has gone before the rest of the answer is read, so a server that sends its answer as it reads, such as a transformer, needs HTTP/2.
+- **`.header("Expect", "100-continue")` has the body wait until the server wants it**, below, so that a refusal by the head leaves the source untouched.
 - **With `upload_streaming` over HTTP/2, reading the response sends the rest of the body**, so read it to its end.
 - **No timeout counts while the source has nothing.** A plain call waits for it; a future can be dropped, which cuts the body.
 - The source is dropped when the call is over, or with the `StreamingResponse` that has it.
+
+### Asking before the body goes
+
+A request with `Expect: 100-continue` sends its head alone, and its body once the server answers 100 (Continue).
+A server that refuses it by the head, as with a 401, a 403 or a 413, then gets none of the body, and the source isn't asked:
+
+```rust
+let request = Request::put(url)?.header("Authorization", &token).header("Expect", "100-continue");
+let response = client.upload(&request, RequestBody::reader(Some(length), file))?;
+```
+
+- **The caller asks, for each request**; the client never does so by itself. Ask where a refusal is likely, or the body is large or can't be made twice. It costs a round trip.
+- **A server that doesn't know the field says nothing**, and the body goes after `continue_timeout`, 1 second by default. For such a server leave the field out.
+- A 417 has the request go again without the field, once and whatever its method. A redirect is a refusal as any other, whose `Location` the caller can send the same request to with a new body.
+- `send` and its like take the field too, and then hold back and end a body in memory as `upload` does. Over HTTP/1.1 they keep a second copy of it meanwhile.
+- A request with no body goes without the field.
+- Keratine's server says 100 once the request's head is accepted, over both protocols, and refuses without one where an `App::upload` handler or its limit does.
 
 JSON goes out as text and comes back through `Json::parse`:
 
@@ -290,6 +308,7 @@ let client = Client::with_system_anchors()?.with_config(ClientConfig {
 | `connect_timeout` | 10 s | Connecting and the TLS handshake. Looking up the host's name has no timeout, but in the `async` calls, where this bounds it |
 | `write_timeout` | 30 s | Each write of the request; over HTTP/2, and for `upload`, each wait for the server to take more of its body |
 | `head_timeout` | 30 s | The whole response head, from the end of the request |
+| `continue_timeout` | 1 s | How long a body waits for the 100 that `Expect: 100-continue` asks for, before it goes all the same; 0 doesn't wait |
 | `body_timeout` | 60 s | The whole body, from the end of its head, or of the request if that is later; for `send_streaming`, each wait for more of it |
 | `max_head_bytes` | 64 KiB | The response's head and its trailers together |
 | `max_body_bytes` | 16 MiB | The response's body; for `send_streaming`, each chunk of a chunked HTTP/1.1 body |
@@ -338,7 +357,6 @@ Do not write calls for these from memory of reqwest or `HttpClient`; each is the
 - **No h2c, no server push, no HTTP/3.** HTTP/2 is over TLS only, by ALPN.
 - **No gRPC framing.** `trailers()` gives gRPC's status, but the length-prefixed messages in the body and their protobuf are the caller's.
 - **No JSON helper.** Set `Content-Type` and pass text, and parse the body with `Json::parse`.
-- **No `Expect: 100-continue`.** The client doesn't wait for a 100 before the body, though it stops at an early refusal.
 - **`Content-Length`, `Transfer-Encoding` and `Connection` are the client's own.** A request that sets one is refused when it is sent, as is a header name that is not a token or a value with a CR, an LF or a NUL.
 - **A URL with `user:password@` is refused**, since sending it leaks it, and so is a byte that is not visible ASCII: percent-encode the path and the query with `keratine::percent_encode`.
 - **TLS is 1.3 only**, with the server's chain and host name always checked. There is no switch to turn the check off; a private CA goes in through `with_anchors`.

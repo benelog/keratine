@@ -22,8 +22,53 @@ const SLICE_MS: u64 = 50;
 /// or the address of another place to send it to.
 pub(crate) const REFUSES_FROM: u16 = 300;
 
+/// What holds a request's body back until the server says by a 100 that it wants it, over either protocol (RFC 9110,
+/// 10.1.1), or until `continue_timeout` has passed since the request's head went.
+pub(crate) struct Hold {
+    is_on: bool,
+    timeout: Duration,
+    /// When it ends by itself, once the head has gone.
+    until: Option<Instant>,
+}
+
+impl Hold {
+    pub(crate) fn new(is_on: bool, timeout: Duration) -> Hold {
+        Hold { is_on, timeout, until: None }
+    }
+
+    /// The head has gone, so the time runs from here, if it doesn't already.
+    pub(crate) fn head_has_gone(&mut self) {
+        if self.is_on && self.until.is_none() {
+            let now = Instant::now();
+            // As good as no limit, for one that no clock reaches.
+            let at = now.checked_add(self.timeout).unwrap_or(now + Duration::from_secs(365 * 24 * 60 * 60));
+            self.until = Some(at);
+        }
+    }
+
+    /// The server wants the body, or has answered.
+    pub(crate) fn end(&mut self) {
+        self.is_on = false;
+    }
+
+    pub(crate) fn is_on(&self) -> bool {
+        self.is_on
+    }
+
+    /// Whether it is on, and has been for as long as it may be.
+    pub(crate) fn is_over(&self) -> bool {
+        self.until().is_some_and(|until| Instant::now() >= until)
+    }
+
+    /// Until when it is on at most, if it is and the head has gone.
+    pub(crate) fn until(&self) -> Option<Instant> {
+        self.until.filter(|_| self.is_on)
+    }
+}
+
 pub(crate) struct Upload<'a> {
     body: &'a mut RequestBody,
+    hold: Hold,
     config: &'a ClientConfig,
     answers_head: bool,
     /// All of the request is in the outbox.
@@ -44,13 +89,15 @@ enum Turn {
     Pause,
     /// The server, to take more or to answer.
     Server,
+    /// The server, to say that it wants the body or to answer, until then.
+    Continue(Instant),
     /// The source, or the server's answer.
     Source,
 }
 
 impl<'a> Upload<'a> {
-    pub(crate) fn new(body: &'a mut RequestBody, answers_head: bool, config: &'a ClientConfig) -> Upload<'a> {
-        Upload { body, config, answers_head, is_whole: false, early: None, stuck: None, budget: Budget::new() }
+    pub(crate) fn new(body: &'a mut RequestBody, hold: Hold, answers_head: bool, config: &'a ClientConfig) -> Upload<'a> {
+        Upload { body, hold, config, answers_head, is_whole: false, early: None, stuck: None, budget: Budget::new() }
     }
 
     /// The answer that came before the request had gone. Its connection is of no more use unless the request went whole:
@@ -76,6 +123,9 @@ impl<'a> Upload<'a> {
                     }
                     connection.send_within(left.min(Duration::from_millis(SLICE_MS)), self.config.write_timeout)?;
                 }
+                Turn::Continue(until) => {
+                    connection.tcp().wait_readable(until.saturating_duration_since(Instant::now()));
+                }
                 Turn::Source => wait_for_source(),
             }
         }
@@ -99,6 +149,10 @@ impl<'a> Upload<'a> {
                     if !tcp.wait_until(reactor, interest, Some(until)).await.map_err(|error| cannot_wait(&error))? {
                         return Err(ClientError::TimedOut(Phase::Write));
                     }
+                }
+                Turn::Continue(until) => {
+                    // The next turn finds that the time is over, if it is.
+                    tcp.wait_until(reactor, Interest::Read, Some(until)).await.map_err(|error| cannot_wait(&error))?;
                 }
                 Turn::Source if is_answered => {
                     woken_or(pending::<()>()).await;
@@ -135,6 +189,13 @@ impl<'a> Upload<'a> {
                     connection.queue_request(head.to_vec())?;
                     continue;
                 }
+            }
+            self.hold.head_has_gone();
+            if self.hold.is_over() {
+                self.hold.end();
+            }
+            if let Some(until) = self.hold.until() {
+                return Ok(Turn::Continue(until));
             }
             if self.budget.is_spent() {
                 return Ok(Turn::Pause);
@@ -181,7 +242,13 @@ impl<'a> Upload<'a> {
         connection.renew_budget();
         let mut has_read = false;
         loop {
-            if let Some(message) = take_message_head(inbox, self.answers_head, self.config)? {
+            let mut continues = false;
+            let taken = take_message_head(inbox, self.answers_head, self.config, &mut continues)?;
+            // Any other answer than a refusal ends the hold as a 100 does: the server may read the body for the rest of it.
+            if continues || taken.is_some() {
+                self.hold.end();
+            }
+            if let Some(message) = taken {
                 let refuses = message.head.status >= REFUSES_FROM;
                 self.early = Some(message);
                 return Ok(refuses);

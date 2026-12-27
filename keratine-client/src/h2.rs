@@ -33,11 +33,11 @@ use kera_async::{Budget, Interest, Reactor, Sleep, Wait};
 use kera_h2::{Field, H2Error};
 
 use crate::body::{thread_waker, wait_for_source, woken_or, BodyLength, RequestBody};
-use crate::client::{Answered, Failure, Origin, Outgoing, Request, Response};
+use crate::client::{is_expectation, is_unmet, Answered, Failure, Origin, Outgoing, Request, Response};
 use crate::connection::{Connection, ReadFailure, Tcp};
 use crate::response_head::Framing;
 use crate::streaming::StreamingResponse;
-use crate::upload::REFUSES_FROM;
+use crate::upload::{Hold, REFUSES_FROM};
 use crate::{ClientConfig, ClientError, Phase};
 
 /// How many milliseconds a waiting thread sleeps at most before it looks again, for what changes without a read,
@@ -578,7 +578,7 @@ impl H2Connection {
     }
 
     fn send_on_stream(&self, outgoing: &mut Outgoing<'_>, config: &ClientConfig, streaming: bool) -> Result<Exchanged, Failure> {
-        let fields = outgoing.request.h2_fields(&config.user_agent, outgoing.length()).map_err(Failure::Other)?;
+        let fields = outgoing.request.h2_fields(&config.user_agent, outgoing.length(), outgoing.expects).map_err(Failure::Other)?;
         let waker = thread_waker();
         let shared = self.lock().map_err(Failure::Other)?;
         let mut shared = self
@@ -606,11 +606,12 @@ impl H2Connection {
                 }
                 continue;
             }
-            let answered = exchange.head.is_some();
-            let shared = self
-                .wait(shared, exchange.deadline, exchange.phase(), exchange.waits_for())
-                .map_err(|error| connection_failure(error, answered))?;
-            self.leave(shared);
+            match self.wait(shared, exchange.waits_until(), exchange.phase(), exchange.waits_for()) {
+                Ok(shared) => self.leave(shared),
+                // The body goes now; if the connection has failed too, the next turn says so.
+                Err(_) if exchange.ends_hold() => {}
+                Err(error) => return Err(connection_failure(error, exchange.head.is_some())),
+            }
         }
     }
 
@@ -623,7 +624,7 @@ impl H2Connection {
         config: &ClientConfig,
         streaming: bool,
     ) -> Result<Answered, Failure> {
-        let fields = outgoing.request.h2_fields(&config.user_agent, outgoing.length()).map_err(Failure::Other)?;
+        let fields = outgoing.request.h2_fields(&config.user_agent, outgoing.length(), outgoing.expects).map_err(Failure::Other)?;
         let deadline = Instant::now() + config.head_timeout;
         let id = loop {
             // Another may take the room between the wait's end and here, and then this waits again.
@@ -653,9 +654,13 @@ impl H2Connection {
                 }
                 Step::Wait => {
                     // Until what was sent has gone, only the outbox's own limit counts.
-                    let deadline = if exchange.sent_mark.is_some() { None } else { Some(exchange.deadline) };
+                    let deadline = if exchange.sent_mark.is_some() { None } else { Some(exchange.waits_until()) };
                     let changes = this.changes(reactor, deadline, exchange.phase(), exchange.waits_for());
-                    changes.await.map_err(|error| connection_failure(error, answered))?
+                    match changes.await {
+                        Ok(has_waited) => has_waited,
+                        Err(_) if exchange.ends_hold() => true,
+                        Err(error) => return Err(connection_failure(error, answered)),
+                    }
                 }
             };
             if has_waited {
@@ -970,6 +975,9 @@ struct Exchange<'a> {
     config: &'a ClientConfig,
     streaming: bool,
     body: Sending<'a>,
+    /// The request asks for a 100, and until that comes, or another answer, or its time is over, the body is held back.
+    expects: bool,
+    hold: Hold,
     /// What makes the body, if it is made as it is sent.
     source: &'a mut Option<RequestBody>,
     /// How much the outbox has to have sent before the deadline of what comes next begins.
@@ -992,6 +1000,8 @@ impl<'a> Exchange<'a> {
             config,
             streaming,
             body,
+            expects: outgoing.expects,
+            hold: outgoing.hold(config),
             source: &mut outgoing.made,
             sent_mark: None,
             deadline,
@@ -1008,7 +1018,9 @@ impl<'a> Exchange<'a> {
             if self.take(shared)? {
                 return Ok(true);
             }
-            let moved = self.body.give(shared, self.id);
+            self.ends_hold();
+            let is_held = self.hold.is_on();
+            let moved = !is_held && self.body.give(shared, self.id);
             // The body that the windows took, and what the data that was taken gives back to them.
             if let Err(error) = shared.flush() {
                 // The answer to a request whose rest couldn't be sent, if one came.
@@ -1018,10 +1030,11 @@ impl<'a> Exchange<'a> {
                 }
                 return Err(connection_failure(error, self.head.is_some()));
             }
-            if moved {
+            // The head that a held body waits behind is in the outbox now, and its time runs from when that has gone.
+            if moved || is_held && self.hold.until().is_none() && self.sent_mark.is_none() {
                 self.sent_mark = Some(shared.connection.queued());
             }
-            if self.body.is_empty_handed() {
+            if !is_held && self.body.is_empty_handed() {
                 // Before the source is asked, since the windows may let a body be made for long, with no wait in which the
                 // server would be heard that refuses it.
                 shared.listen();
@@ -1034,9 +1047,15 @@ impl<'a> Exchange<'a> {
     fn take(&mut self, shared: &mut Shared) -> Result<bool, Failure> {
         let polled = if self.streaming { shared.h2.poll_held(self.id) } else { shared.h2.poll(self.id) };
         let progress = polled.map_err(|error| stream_failure(error, self.head.is_some()))?;
+        if progress.continues || progress.head.is_some() {
+            self.release_body();
+        }
         if let Some(head) = progress.head {
+            if is_unmet(self.expects, head.status, self.source) {
+                return Err(Failure::Unmet);
+            }
             // The server won't have the rest, as over HTTP/1.1.
-            if self.source.is_some() && head.status >= REFUSES_FROM {
+            if (self.expects || self.source.is_some()) && head.status >= REFUSES_FROM {
                 self.body.is_done = true;
             }
             self.head = Some(head);
@@ -1063,8 +1082,30 @@ impl<'a> Exchange<'a> {
         Ok(self.streaming && self.head.is_some())
     }
 
+    /// The body may go, so the time for sending it begins, if it was held back.
+    fn release_body(&mut self) {
+        if self.hold.is_on() {
+            self.hold.end();
+            self.deadline = Instant::now() + self.config.write_timeout;
+        }
+    }
+
+    /// Lets the body go if it was held back for as long as it may be, and says whether that was so.
+    fn ends_hold(&mut self) -> bool {
+        let is_over = self.hold.is_over();
+        if is_over {
+            self.release_body();
+        }
+        is_over
+    }
+
+    /// When the wait for what `waits_for` says is over.
+    fn waits_until(&self) -> Instant {
+        self.hold.until().unwrap_or(self.deadline)
+    }
+
     fn is_hungry(&self, shared: &Shared) -> bool {
-        self.body.is_hungry(shared, self.id, self.sent_mark)
+        !self.hold.is_on() && self.body.is_hungry(shared, self.id, self.sent_mark)
     }
 
     /// Asks the source for more of the body, and gives whether there is any. The source's own time isn't the server's.
@@ -1077,6 +1118,7 @@ impl<'a> Exchange<'a> {
     /// What was put on the stream has gone, so the time for what comes next begins.
     fn has_gone(&mut self) {
         if self.sent_mark.take().is_some() {
+            self.hold.head_has_gone();
             self.deadline = Instant::now()
                 + if !self.body.is_done {
                     self.config.write_timeout
@@ -1101,7 +1143,7 @@ impl<'a> Exchange<'a> {
     fn waits_for(&self) -> WaitsFor {
         match self.sent_mark {
             Some(count) => WaitsFor::Sent { id: self.id, count },
-            None => WaitsFor::Stream { id: self.id, sends: !self.body.is_done },
+            None => WaitsFor::Stream { id: self.id, sends: !self.body.is_done && !self.hold.is_on() },
         }
     }
 
@@ -1501,9 +1543,9 @@ fn list_size(fields: &[Field]) -> usize {
 
 /// The field list of `request` for HTTP/2: the pseudo-fields, then the request's own fields in lower case, without
 /// those of HTTP/1.1's connections.
-pub(crate) fn request_fields(request: &Request, user_agent: &str, length: BodyLength) -> Result<Vec<Field>, ClientError> {
+pub(crate) fn request_fields(request: &Request, user_agent: &str, length: BodyLength, expects: bool) -> Result<Vec<Field>, ClientError> {
     // The same checks as for HTTP/1.1, so a request is refused or sent alike over both.
-    request.head_bytes(user_agent, length, true)?;
+    request.head_bytes(user_agent, length, true, expects)?;
     let url = request.url();
     let mut authority = url.authority();
     for (name, value) in request.headers() {
@@ -1522,6 +1564,9 @@ pub(crate) fn request_fields(request: &Request, user_agent: &str, length: BodyLe
         let lower = name.to_ascii_lowercase();
         let value = value.trim();
         if lower == "host" || kera_h2::is_connection_specific(lower.as_bytes()) {
+            continue;
+        }
+        if !expects && is_expectation(name, value) {
             continue;
         }
         if lower == "te" && !value.eq_ignore_ascii_case("trailers") {

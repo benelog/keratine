@@ -110,3 +110,4 @@ The crypto crates' constant time, and that their secrets are wiped, are not prov
     A body dropped before its end leaves the next fetch a new connection over HTTP/1.1 and the same one over HTTP/2.
   - `bazel run //keratine-client:upload` sends a form with a file of 64 MiB, made as it is sent, to `example-stream` over HTTP/1.1 and over HTTP/2 with TLS, in a control group of 16 MiB, and gets the file's hash; `notes/load.md` has the runs.
     It also gets nginx 1.31.11's 413 for such a form without sending the rest, over both, and a form that nginx takes arrives whole.
+    With `--expect`, nginx's 413 and a 401 of Go 1.27.5's server come before anything is read of the file, over both, and a server that says nothing gets the form after a second; "A body that waits until it is wanted (#226)" in `notes/decisions/client.md` lists the runs.

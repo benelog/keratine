@@ -45,12 +45,13 @@ Over plain TCP the end of the stream is the end of such a body, as RFC 9112 says
 
 A timeout and an end without close_notify are told apart by a `Socket` around the TCP stream, which remembers which happened and is asked when a read fails.
 The timeouts are those of the server: `connect_timeout` (10 seconds) for connecting, to the host's addresses in turn, and for the TLS handshake, `head_timeout` (30 seconds) for the whole head after the request is sent, and `body_timeout` (60 seconds) for the whole body, each a deadline that every read's timeout is cut to, not a timeout per read.
+`continue_timeout` (1 second) is no such limit, and only says how long a body is held back for a 100 ("A body that waits until it is wanted (#226)").
 `write_timeout` (30 seconds) bounds each write, and name lookup has no timeout of its own, since std's `to_socket_addrs` takes none, but for `send_async` and its like, which give up on a lookup at `connect_timeout`.
 A body read as it comes is the exception: its `body_timeout` bounds each wait for more of it ("A body as a reader").
 
 A request's method has to be a token, its header names tokens and its values free of CR, LF and NUL, or it is refused before anything is sent; `Content-Length`, `Transfer-Encoding` and `Connection` are the client's own.
 A URL with user information is refused rather than sent in the clear, and so is one with a byte that isn't visible ASCII, which the caller percent-encodes.
-Interim 1xx responses are read and skipped, and 101 is refused, since the client never asks to switch protocols.
+Interim 1xx responses are read and skipped, but for a 100 that a request asked for, and 101 is refused, since the client never asks to switch protocols.
 
 Rejected, for the first version: redirects, cookies, compression and proxies, each of which a caller can add above `send`; and reading `Transfer-Encoding` codings other than `chunked`, which the client doesn't ask for.
 
@@ -293,7 +294,113 @@ On the same day it sent that form to nginx 1.31.11 in Docker, over HTTP/1.1 and 
 Where `client_max_body_size` was 1 MiB, it got nginx's 413 within 12 ms each time, by the length at the head and by the bytes that came of a body with none; where nginx answers 307 at once it got that; and where nginx passed the body on, all of its 67,109,192 bytes had come, by nginx's own count.
 `bazel run //keratine-client:live_check` and those of `keratine-libsql` and `keratine-migrate` against `sqld`, which use the client, still passed.
 
-Left for later: `Expect: 100-continue`, by which a server refuses before any of the body is sent.
+A server that refuses by the head alone can do so before any of the body is sent, if the request asks: "A body that waits until it is wanted (#226)".
+
+## A body that waits until it is wanted (#226)
+
+A request with `Expect: 100-continue` sends its head alone, and its body once the server has said 100 (Continue), or once `ClientConfig::continue_timeout`, 1 second, has passed (RFC 9110, 10.1.1).
+So a server that refuses at the head, as with a 401 or a 413, gets none of the body, and the source of an `upload` isn't asked and could be sent again.
+Until #226 the field was sent as any other, and nothing waited.
+
+### Who asks
+
+**The caller, by the field on the request**, as with Go's `net/http`.
+Whoever builds the request knows whether it may be refused, such as the first one with a token, and what its body costs to make; the client knows only how long the body is.
+
+- *The client by itself, for a long body or one of unknown length*, was rejected.
+  curl 8.18.0 does so, for over 1 MiB (`EXPECT_100_THRESHOLD`, `lib/http.h`) or an unknown length, and over HTTP/1.1 alone (`addexpect`, `lib/http.c`).
+  Each `upload` to a server that doesn't know the field would then take a second longer, and any other a round trip, with nothing in the program to say why, and it would need a switch to turn it off.
+- *A method or an option of its own beside the field* was rejected: it would say the same thing twice, and what the field alone does would still have to be settled.
+- **`100-continue` in any case, and nothing else in the field**, is what counts, as Keratine's server reads it.
+  Another expectation is sent as it is, and nothing waits.
+- **A request with no content doesn't carry the field**, though the caller put it there: a client must not expect a 100 for one (RFC 9110, 10.1.1), and Keratine's server says none, so the wait would be for nothing.
+  That is a request with no body, and an `upload` whose length is said to be 0.
+
+**`send` takes part**, though nothing of a body in memory is used up: the field would otherwise mean one thing in `upload` and another in `send`, and the bytes are saved.
+Nothing but the field has a request wait, so those that `keratine-libsql` and `kera-otlp` send are as they were.
+From the field on, `send` treats the body as `upload` does, so an answer of 300 or more ends it later, too; without the field `send` is as it was.
+Over HTTP/1.1 it hands its body to the code that sends a made one, as a copy, since a source owns what it gives: such a request holds its body twice while it is sent.
+
+### How long
+
+**1 second, from when the head has gone to the socket.**
+Both clients that servers meet most wait that long, and count from there: curl by `CURLOPT_EXPECT_100_TIMEOUT_MS`, 1000 by default, and Go by `DefaultTransport`'s `ExpectContinueTimeout` (`net/http/transport.go`, Go 1.27.5).
+It is several round trips to the far side of the world, so a server that knows the field answers in time unless it is slow to decide, and one that doesn't costs its caller a second.
+
+- *Waiting for as long as `head_timeout`* was rejected: RFC 9110 has a client not wait indefinitely, since an HTTP/1.0 server on the way can't pass a 100 on, and half a minute for each upload to such a server is as good as that.
+- *Remembering which origins said nothing* was rejected for now, as state that one slow answer would set wrong, for a caller that can leave the field out.
+- 0 sends the field and doesn't wait, as in Go.
+- None of the other limits counts meanwhile: `write_timeout` begins when the body may go.
+
+### What ends the wait
+
+| What comes | What happens |
+|---|---|
+| 100 | The body goes |
+| Another interim answer, such as 103 | The wait goes on, as it says nothing of the body |
+| 300 or more | The body is over, with nothing taken from its source ("An early answer") |
+| 417 | The request goes again without the field, once |
+| 200 to 299 | The body goes, at once |
+| The connection's end, or HTTP/2's refusal of the stream | The request goes again where `send`'s would, since its source is untouched ("When it goes again") |
+| Nothing | The body goes at the limit |
+
+- **A 417 is no answer to the request**, but says that a server on the way doesn't do what the field asks for (RFC 9110, 10.1.1 and 15.5.18), so the request goes again whatever its method, as curl has it.
+  Go gives the 417 to the caller.
+  One that comes once something was taken from the source is the caller's, and so is one to the request without the field.
+- **A 2xx in place of the 100 lets the body go.**
+  By the RFC it says that the head was enough.
+  But a server that answers and then reads the body sends no 100 after its answer, as Go's over HTTP/2 doesn't (`internal/http2/server.go`: "Don't send a 100-continue response if we've already sent headers"), and to end the body there would give the caller a 200 for an upload that was cut.
+  A body that wasn't wanted costs its bytes alone, and it is what #221 does with such an answer at any other time.
+- A 100 that nobody asked for, or that comes once the body has begun, changes nothing.
+- **Over HTTP/1.1 the connection is closed after a refusal**, as after every request that didn't go whole: the head announced a body, and the server may take what comes next for it.
+  Over HTTP/2 the stream is reset and the connection goes on.
+
+`kera-h2` skipped every interim head, so `Progress::continues` is new there: a poll says once that a 100 has come.
+The rest is `Hold` in `upload.rs`, which both protocols ask whether the body may go; a thread and a future wait for the socket as they do for anything else, and a waiting future leaves its thread free.
+No error is new: a wait that ran out isn't one, so `ClientError` and `Phase` are as they were.
+
+### What the tests look for
+
+`continue_tests.rs` asks by a thread and by a future over both protocols, with a body that is made and one in memory, and all of it is proved memory safe with no contract and no answer by hand.
+A client that would wait for 40 seconds shows what ended a wait, and one that waits for 300 ms that the wait's own end does.
+Bugs were planted, one at a time with the crate unproved:
+
+| Bug | Refused by |
+|---|---|
+| The body isn't held back, over HTTP/1.1 or HTTP/2 (two bugs) | `a_source_is_not_asked_when_the_server_refuses_at_the_head` and nine more, or ten |
+| Over HTTP/1.1 a body in memory isn't | `a_body_in_memory_is_not_sent_when_the_server_refuses_at_the_head` and three more |
+| The 100 ends no wait, over either (two bugs) | `a_source_is_asked_once_the_server_says_100_and_not_before` and three more |
+| A 103 ends it, over either (two bugs) | the same, and `a_wait_of_nothing_asks_and_a_wait_without_end_ends_by_the_100` |
+| Its limit ends no wait, over either (two bugs) | `a_source_is_asked_after_the_limit_when_the_server_says_nothing` and four more |
+| A 200 ends no wait, over either (two bugs) | `an_answer_that_is_no_refusal_lets_the_body_go_without_a_100` |
+| A thread, or a future, waits for the time alone over HTTP/1.1 (two bugs) | `a_source_is_not_asked_when_the_server_refuses_at_the_head` |
+| `kera-h2` doesn't count a 100 as something new | `a_source_is_asked_once_the_server_says_100_and_not_before` and three more |
+| A future over HTTP/2 waits for a window that is open already | `a_future_that_waits_has_its_thread_free` and nine more |
+| A 417 is the answer, over either (two bugs) | `a_417_has_the_request_go_again_without_the_field` and one more |
+| The request goes again after a 417 though its source has begun | `a_417_that_comes_after_the_source_was_asked_is_the_answer` |
+| It goes again with the field | `a_417_has_the_request_go_again_without_the_field` and one more |
+| A request with no content has the field | `a_request_with_no_content_or_no_such_field_waits_for_nothing` |
+| Over HTTP/2 a refusal ends no body that is in memory | `a_body_in_memory_is_not_sent_when_the_server_refuses_at_the_head` |
+
+The last of them passed at first, since the test's server took no note of what came after its refusal.
+`continue_tests.rs` and `upload_tests.rs` ran six times with 24 tests at once on two processors beside eight busy loops, without a failure.
+
+Over Keratine's own server, a handler's 403 and a route's 413 leave the source unasked.
+Its 404 doesn't: the server says 100 for a path that has no route, and answers once the body has come.
+
+**Against real servers**, on 27 December 2026, `//keratine-client:upload` with `--expect` sent a form with a file of 64 MiB, by a thread and by a future:
+
+| Server | What came |
+|---|---|
+| nginx 1.31.11 with `client_max_body_size` at 1 MiB, over HTTP/1.1, and over HTTP/2 and TLS | Its 413 with 0 bytes read of the file, where 64 KiB to 2.6 MiB had been read without the field |
+| Go 1.27.5's `net/http` with a handler that answers 401, over both | The 401 with 0 bytes read, where 64 to 192 KiB had been |
+| nginx passing the body on, and Go reading it, over both | All 67,109,190 bytes, after their 100 |
+| Go answering 200 before it reads, over HTTP/2 | All of it, with no 100 |
+| The same over HTTP/1.1 | Go's 200, and its connection's end: once it has answered without a 100, it reads no body there |
+| A server that says nothing, over HTTP/1.1 | All of it, the first byte 1,001 and 1,045 ms after the head; curl's came after 1,001 |
+| `example-stream`, over both | The file's hash; and on a path with no route its 413 for a body past `max_body_bytes`, with 0 bytes read |
+
+`bazel run //keratine-client:live_check` passed, and so did those of `keratine-libsql` and `keratine-migrate` against `sqld` 0.24.33, which use the client.
 
 ## Names on Cloud Run's first generation (#49)
 

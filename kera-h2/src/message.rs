@@ -17,8 +17,8 @@ pub(crate) struct ResponseHead {
 
 /// What a field block on a stream turned out to be.
 pub(crate) enum Block {
-    /// An interim response, 1xx but 101 (8.1), which is skipped.
-    Interim,
+    /// An interim response with this status, 1xx but 101 (8.1), whose fields are skipped.
+    Interim(u16),
     /// The final response's head.
     Final(ResponseHead),
 }
@@ -114,7 +114,7 @@ pub(crate) fn response_block(mut fields: Vec<Field>) -> Result<Block, &'static s
         }
     }
     if status < 200 {
-        return Ok(Block::Interim);
+        return Ok(Block::Interim(status));
     }
     Ok(Block::Final(ResponseHead { status, fields, content_length }))
 }

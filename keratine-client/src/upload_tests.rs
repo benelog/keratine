@@ -21,16 +21,16 @@ use crate::tests::{h2_client, pattern, serve_echo, url, H2Peer};
 use crate::tests_async::{at_once, secure_client, tls_config, until, up_to};
 use crate::*;
 
-const NOTHING: Waits = Waits { sockets: 0, timers: 0, names: 0 };
+pub(crate) const NOTHING: Waits = Waits { sockets: 0, timers: 0, names: 0 };
 
 /// How a test asks.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Way {
-    is_h2: bool,
-    by_future: bool,
+pub(crate) struct Way {
+    pub(crate) is_h2: bool,
+    pub(crate) by_future: bool,
 }
 
-const WAYS: [Way; 4] = [
+pub(crate) const WAYS: [Way; 4] = [
     Way { is_h2: false, by_future: false },
     Way { is_h2: false, by_future: true },
     Way { is_h2: true, by_future: false },
@@ -39,12 +39,12 @@ const WAYS: [Way; 4] = [
 
 impl Way {
     /// A client whose limits no test reaches unless it means to.
-    fn client(&self) -> Client {
+    pub(crate) fn client(&self) -> Client {
         let config = ClientConfig { write_timeout: Duration::from_secs(20), head_timeout: Duration::from_secs(20), body_timeout: Duration::from_secs(20), ..ClientConfig::default() };
         if self.is_h2 { h2_client() } else { Client::new() }.with_config(config)
     }
 
-    fn upload(&self, client: &Client, request: &Request, body: RequestBody) -> Result<Response, ClientError> {
+    pub(crate) fn upload(&self, client: &Client, request: &Request, body: RequestBody) -> Result<Response, ClientError> {
         if self.by_future {
             let reactor = Reactor::start().unwrap();
             let response = block_on(client.upload_async(&reactor, request, body));
@@ -56,7 +56,7 @@ impl Way {
         }
     }
 
-    fn upload_streaming(&self, client: &Client, request: &Request, body: RequestBody) -> Result<StreamingResponse, ClientError> {
+    pub(crate) fn upload_streaming(&self, client: &Client, request: &Request, body: RequestBody) -> Result<StreamingResponse, ClientError> {
         if self.by_future {
             block_on(client.upload_streaming_async(&Reactor::start().unwrap(), request, body))
         } else {
@@ -68,7 +68,7 @@ impl Way {
         if self.by_future { block_on(response.read_body_async(&Reactor::start().unwrap(), buffer)) } else { response.read_body(buffer) }
     }
 
-    fn read_all(&self, response: &mut StreamingResponse) -> Result<Vec<u8>, ClientError> {
+    pub(crate) fn read_all(&self, response: &mut StreamingResponse) -> Result<Vec<u8>, ClientError> {
         let mut body = Vec::new();
         let mut buffer = vec![0u8; 10_000];
         loop {
@@ -83,7 +83,7 @@ impl Way {
 // ---- Sources
 
 /// A body of these pieces, which then ends.
-fn pieces(length: Option<u64>, pieces: Vec<Vec<u8>>) -> RequestBody {
+pub(crate) fn pieces(length: Option<u64>, pieces: Vec<Vec<u8>>) -> RequestBody {
     let mut pieces = pieces.into_iter();
     RequestBody::stream(length, move || Ok(pieces.next()))
 }
@@ -99,16 +99,16 @@ fn failing(length: Option<u64>, pieces: Vec<Vec<u8>>) -> RequestBody {
 
 /// What a test does to a `Told` source.
 #[derive(Default)]
-struct Telling {
+pub(crate) struct Telling {
     pieces: Mutex<(Vec<Option<Vec<u8>>>, Option<Waker>)>,
     /// How often it was asked.
-    asked: AtomicUsize,
-    is_dropped: AtomicBool,
+    pub(crate) asked: AtomicUsize,
+    pub(crate) is_dropped: AtomicBool,
 }
 
 impl Telling {
     /// Gives the source a piece, or its end, from another thread.
-    fn tell(&self, piece: Option<Vec<u8>>) {
+    pub(crate) fn tell(&self, piece: Option<Vec<u8>>) {
         let waker = {
             let mut pieces = self.pieces.lock().unwrap();
             pieces.0.push(piece);
@@ -121,10 +121,10 @@ impl Telling {
 }
 
 /// A source that has nothing until it is told.
-struct Told(Arc<Telling>);
+pub(crate) struct Told(Arc<Telling>);
 
 impl Told {
-    fn body(length: Option<u64>) -> (Arc<Telling>, RequestBody) {
+    pub(crate) fn body(length: Option<u64>) -> (Arc<Telling>, RequestBody) {
         let telling = Arc::new(Telling::default());
         (telling.clone(), RequestBody::from_source(length, Told(telling)))
     }
@@ -152,15 +152,15 @@ impl Drop for Told {
 
 /// A request as it came: its head, what came of its body, and whether that was all of it.
 #[derive(Clone, Debug)]
-struct Heard {
-    head: String,
-    body: Vec<u8>,
-    is_whole: bool,
-    connection: usize,
+pub(crate) struct Heard {
+    pub(crate) head: String,
+    pub(crate) body: Vec<u8>,
+    pub(crate) is_whole: bool,
+    pub(crate) connection: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Manner {
+pub(crate) enum Manner {
     /// Answers `ok` once the request is whole.
     Patient,
     /// Answers `ok` as soon as the head has come, and then reads the body.
@@ -170,17 +170,28 @@ enum Manner {
     /// Answers the first request; ends the connection of the second once this much of its body has come, or over HTTP/2
     /// refuses its stream; and answers all that come later.
     Leaves(usize),
+    /// Sends a 103 at once, a 100 once nothing has come for this many milliseconds, another 100 once some of the body has, and
+    /// `ok` once the request is whole.
+    Continues(u64),
+    /// Answers 417 to a request that expects something, or with `always` to any, once this much of its body has come, and reads
+    /// no more of it; and `ok` to any other once it is whole.
+    Unmet { after: usize, always: bool },
 }
 
-struct Hearing {
+pub(crate) struct Hearing {
     port: u16,
     manner: Manner,
+    /// A `Continues` has said that it wants a body.
+    pub(crate) is_wanted: AtomicBool,
+    /// How many bytes of bodies came over HTTP/2 after their requests were answered for good.
+    pub(crate) late: AtomicUsize,
     heard: Mutex<Vec<Heard>>,
-    connections: AtomicUsize,
+    pub(crate) connections: AtomicUsize,
     requests: AtomicUsize,
 }
 
 const OK_ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+const UNMET_ANSWER: &[u8] = b"HTTP/1.1 417 Expectation Failed\r\nContent-Length: 2\r\n\r\nno";
 const REFUSAL: &[u8] = b"HTTP/1.1 413 Too Large\r\nContent-Length: 2\r\n\r\nno";
 
 /// The body in what followed a head, and whether it is whole.
@@ -208,10 +219,10 @@ fn unframed(head: &str, raw: &[u8]) -> (Vec<u8>, bool) {
 }
 
 impl Hearing {
-    fn start(is_h2: bool, manner: Manner) -> Arc<Hearing> {
+    pub(crate) fn start(is_h2: bool, manner: Manner) -> Arc<Hearing> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let hearing = Arc::new(Hearing { port, manner, heard: Mutex::new(Vec::new()), connections: AtomicUsize::new(0), requests: AtomicUsize::new(0) });
+        let hearing = Arc::new(Hearing { port, manner, is_wanted: AtomicBool::new(false), late: AtomicUsize::new(0), heard: Mutex::new(Vec::new()), connections: AtomicUsize::new(0), requests: AtomicUsize::new(0) });
         let given = hearing.clone();
         // It goes with the test's process.
         thread::spawn(move || loop {
@@ -234,6 +245,11 @@ impl Hearing {
     /// Whether the request has come far enough for the server to do what its manner says, `came` of its body being here.
     fn leaves(&self, nth: usize, came: usize) -> bool {
         matches!(self.manner, Manner::Leaves(after) if nth == 1 && came >= after)
+    }
+
+    /// Whether the request gets a 417 now, `came` of its body being here.
+    fn is_unmet(&self, head: &str, came: usize) -> bool {
+        matches!(self.manner, Manner::Unmet { after, always } if came >= after && (always || head.to_ascii_lowercase().contains("expect: ")))
     }
 
     fn hear_http1(&self, stream: TcpStream) {
@@ -259,6 +275,17 @@ impl Hearing {
             if self.manner == Manner::Hasty {
                 stream.write_all(OK_ANSWER).unwrap();
             }
+            if let Manner::Continues(quiet) = self.manner {
+                stream.write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n").unwrap();
+                stream.set_read_timeout(Some(Duration::from_millis(quiet))).unwrap();
+                assert!(raw.is_empty() && stream.read(&mut buffer).is_err(), "the body came before it was wanted");
+                stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+                self.is_wanted.store(true, Ordering::SeqCst);
+                stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+                let count = stream.read(&mut buffer).unwrap();
+                raw.extend_from_slice(&buffer[..count]);
+                stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+            }
             loop {
                 let (body, is_whole) = unframed(&head, &raw);
                 if self.leaves(nth, body.len()) {
@@ -268,6 +295,12 @@ impl Hearing {
                     stream.write_all(REFUSAL).unwrap();
                     self.keep(connection, &head, body, is_whole);
                     // It stays, and takes nothing.
+                    thread::sleep(Duration::from_secs(60));
+                    return;
+                }
+                if self.is_unmet(&head, body.len()) {
+                    stream.write_all(UNMET_ANSWER).unwrap();
+                    self.keep(connection, &head, body, is_whole);
                     thread::sleep(Duration::from_secs(60));
                     return;
                 }
@@ -312,11 +345,24 @@ impl Hearing {
                     if self.manner == Manner::Hasty {
                         peer.head(header.stream, &[(":status", "200")], false);
                     }
+                    if let Manner::Continues(quiet) = self.manner {
+                        peer.head(header.stream, &[(":status", "103"), ("link", "</a.css>")], false);
+                        peer.stream.set_read_timeout(Some(Duration::from_millis(quiet))).unwrap();
+                        while let Some((header, _)) = peer.frame() {
+                            assert_ne!(header.kind, frame::DATA, "the body came before it was wanted");
+                        }
+                        peer.stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+                        self.is_wanted.store(true, Ordering::SeqCst);
+                        peer.head(header.stream, &[(":status", "100")], false);
+                    }
                     coming = Some((header.stream, head, Vec::new(), self.requests.fetch_add(1, Ordering::SeqCst)));
                 }
                 frame::DATA => {
                     if let Some((id, _, body, _)) = &mut coming {
                         assert_eq!(*id, header.stream);
+                        if body.is_empty() && matches!(self.manner, Manner::Continues(_)) {
+                            peer.head(header.stream, &[(":status", "100")], false);
+                        }
                         body.extend_from_slice(&payload);
                         if !payload.is_empty() && !matches!(self.manner, Manner::Refuses(_)) {
                             let mut out = Vec::new();
@@ -324,6 +370,8 @@ impl Hearing {
                             write::window_update(&mut out, header.stream, payload.len() as u32);
                             peer.write(&out);
                         }
+                    } else {
+                        self.late.fetch_add(payload.len(), Ordering::SeqCst);
                     }
                 }
                 frame::RST_STREAM => {
@@ -345,6 +393,10 @@ impl Hearing {
                 // The rest of the answer comes later, and the client has nothing to say meanwhile.
                 thread::sleep(Duration::from_millis(50));
                 peer.data(id, b"no", true);
+            } else if self.is_unmet(&head, body.len()) {
+                self.keep(connection, &head, body, is_whole);
+                peer.head(id, &[(":status", "417")], false);
+                peer.data(id, b"no", true);
             } else if is_whole {
                 self.keep(connection, &head, body, true);
                 if self.manner != Manner::Hasty {
@@ -360,19 +412,19 @@ impl Hearing {
         }
     }
 
-    fn url(&self) -> String {
+    pub(crate) fn url(&self) -> String {
         url(self.port, "/upload")
     }
 
     /// The requests that came, once there are so many.
-    fn heard(&self, count: usize) -> Vec<Heard> {
+    pub(crate) fn heard(&self, count: usize) -> Vec<Heard> {
         until("the server has heard the requests", || self.heard.lock().unwrap().len() >= count);
         let heard = self.heard.lock().unwrap().clone();
         assert_eq!(heard.len(), count);
         heard
     }
 
-    fn is_heard(&self, count: usize) -> bool {
+    pub(crate) fn is_heard(&self, count: usize) -> bool {
         self.requests.load(Ordering::SeqCst) >= count
     }
 }
@@ -1059,7 +1111,7 @@ fn an_upload_dropped_at_any_wait_never_looks_whole_over_http2() {
 // ---- Keratine's own server
 
 /// Gives back what it is sent, as it had it, and makes a body of any length.
-fn mirror() -> keratine::Server {
+pub(crate) fn mirror() -> keratine::Server {
     let mut app = App::new();
     app.upload(keratine::Method::Post, "/mirror", 1 << 30, |_: &keratine::Request| {
         let keep = |kept: &mut Vec<u8>, piece: &[u8]| {

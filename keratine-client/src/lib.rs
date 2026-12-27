@@ -19,7 +19,7 @@
 //! reads it as it comes, past `max_body_bytes`.
 //!
 //! `Client::upload` sends a `RequestBody`, which a closure, a reader or a `BodySource` makes as it is sent, in place of one
-//! that is in memory.
+//! that is in memory. With `Expect: 100-continue` a request's body waits until the server says that it wants it.
 //!
 //! A body is read by its `Content-Length`, as chunks, or until the connection closes. Over TLS, an end without
 //! close_notify is not a clean end, so a body that only the end frames is reported as `ClientError::BodyCut` then,
@@ -56,3 +56,5 @@ mod tests_async;
 mod budget_tests;
 #[cfg(test)]
 mod upload_tests;
+#[cfg(test)]
+mod continue_tests;
