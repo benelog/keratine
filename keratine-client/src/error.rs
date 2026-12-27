@@ -36,6 +36,9 @@ pub enum ClientError {
     Url(String),
     /// The request has a method, a header or a body that can't be sent as it is.
     Request(String),
+    /// The source of a `RequestBody` failed, or gave more or fewer bytes than were said. The request wasn't sent whole, and
+    /// the server can tell.
+    RequestBody(String),
     /// The host's name didn't resolve, or no address took the connection.
     Connect(String),
     /// An `https` request was made by a client that has no trust anchors.
@@ -66,6 +69,7 @@ impl fmt::Display for ClientError {
         match self {
             ClientError::Url(reason) => write!(f, "bad URL: {}", reason),
             ClientError::Request(reason) => write!(f, "bad request: {}", reason),
+            ClientError::RequestBody(reason) => write!(f, "the request's body failed: {}", reason),
             ClientError::Connect(reason) => write!(f, "cannot connect: {}", reason),
             ClientError::NoTrustAnchors => write!(f, "an https request needs trust anchors, which this client has none of"),
             ClientError::Tls(error) => write!(f, "{}", error),

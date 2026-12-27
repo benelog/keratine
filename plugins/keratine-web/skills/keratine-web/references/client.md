@@ -39,7 +39,7 @@ fn place(order: &Order, token: &str) -> Result<u16, ClientError> {
 | `Request::get(url)?`, `head`, `post`, `put`, `delete` | Each parses the URL, so each is a `Result` |
 | `Request::new("PATCH", url)?` | Any method that is a token |
 | `.header(name, value)` | Adds a field |
-| `.body(Vec<u8>)`, `.text(&str)` | The body; the client writes `Content-Length` |
+| `.body(Vec<u8>)`, `.text(&str)` | The body, held in memory; the client writes `Content-Length`. One that is made as it is sent goes by [`client.upload`](#a-body-as-it-is-made) |
 | `method()`, `url()`, `headers()` | What it holds |
 
 | `Response` | |
@@ -110,6 +110,72 @@ fn download(client: &Client, url: &str, file: &mut std::fs::File) -> Result<u64,
 - **A chunk of a chunked HTTP/1.1 body is held whole until it ends**, so one chunk is held to `max_body_bytes`; servers send chunks of a few KiB.
 - **A body that the server cuts gives what came of it first, and then the failure**: `BodyCut` over HTTP/1.1, and `Http2` over HTTP/2, where the server resets the stream. So a caller that acts on each piece as it comes has to be able to undo it, or wait for the end.
 - After a failure, every later read gives it again.
+
+## A body as it is made
+
+`client.upload(&request, body)?` sends a `RequestBody` in place of the request's own, and reads the whole response as `send` does.
+The body is made as the server takes it, a piece at a time, so a file of any size goes in the memory of a piece or two.
+
+```rust
+use std::fs::File;
+use keratine_client::{Client, Request, RequestBody};
+
+fn back_up(client: &Client, path: &str, url: &str) -> Result<u16, Box<dyn std::error::Error>> {
+    let file = File::open(path)?;
+    let length = file.metadata()?.len();
+    let body = RequestBody::reader(Some(length), file);     // file.take(length) for one that may grow meanwhile
+    Ok(client.upload(&Request::put(url)?, body)?.status())
+}
+```
+
+A form with a large file is `kera_multipart`'s `FormOutline` and its `FormWriter`, as a closure (`@keratine//kera-multipart:kera_multipart` in `deps`):
+
+```rust
+use std::io::Read;
+use kera_multipart::{FormOutline, FormStep};
+
+let mut file = File::open("backup.tar")?;
+let form = FormOutline::new()?
+    .with_text("title", "a backup")
+    .with_file("file", "backup.tar", "application/x-tar", Some(file.metadata()?.len()));
+let request = Request::post("https://files.example.com/")?.header("Content-Type", &form.content_type());
+let length: Option<u64> = form.length();
+let mut writer = form.into_writer();
+let body = RequestBody::stream(length, move || {
+    Ok(match writer.next()? {
+        None => None,                                       // the body is whole
+        Some(FormStep::Bytes(bytes)) => Some(bytes.to_vec()),
+        Some(FormStep::File(_)) => {
+            let mut piece = vec![0; 64 * 1024];
+            let count = file.read(&mut piece)?;
+            if count == 0 { writer.end_file()? } else { writer.content(count)? }
+            piece.truncate(count);                          // no bytes at the file's end, which is no end of the body
+            Some(piece)
+        }
+    })
+});
+let response = client.upload(&request, body)?;
+```
+
+| `RequestBody` | |
+|---|---|
+| `RequestBody::stream(length, \|\| ...)` | The next bytes at each call, as `Result<Option<Vec<u8>>, SourceError>`: `None` once the body is whole. `?` takes any `std::error::Error`, and `Err("...".into())` a text |
+| `RequestBody::reader(length, reader)` | What an `io::Read` gives until its end |
+| `RequestBody::from_source(length, source)` | A `BodySource`, whose `poll_piece(&mut self, context) -> Poll<Result<Option<Vec<u8>>, SourceError>>` can say `Poll::Pending` and wake `context`'s waker later: for what waits for a queue, or for another response |
+
+| Call | |
+|---|---|
+| `client.upload(&request, body)?` | `Response` |
+| `client.upload_streaming(&request, body)?` | `StreamingResponse`, once the head has come |
+| `client.upload_async(&reactor, &request, body).await?`, `upload_streaming_async` | The same as futures |
+
+- **The length is an `Option<u64>`**: `Some` sends `Content-Length`, and `None` sends chunks over HTTP/1.1. A server may answer 411 to a body with none.
+- **A body that goes wrong never looks whole to the server.** If the source fails, or gives more or fewer bytes than were said, the call fails with `ClientError::RequestBody`, and the server sees the connection close, or over HTTP/2 the stream reset, before the body's end.
+- **It is sent again only while the source has given nothing**, where `send` would send it again. After that make a new body and call again, if the request may go twice.
+- **An early answer is returned.** One with a status of 300 or more, such as a 413 or a redirect, ends the body there; after any other the body goes on. Over HTTP/1.1 the body has gone before the rest of the answer is read, so a server that sends its answer as it reads, such as a transformer, needs HTTP/2.
+- **With `upload_streaming` over HTTP/2, reading the response sends the rest of the body**, so read it to its end.
+- **No timeout counts while the source has nothing.** A plain call waits for it; a future can be dropped, which cuts the body.
+- The source is dropped when the call is over, or with the `StreamingResponse` that has it.
 
 JSON goes out as text and comes back through `Json::parse`:
 
@@ -195,11 +261,13 @@ pub fn build(upstream: Upstream) -> App {
 | `client.get_async(&reactor, url).await` | `Result<Response, ClientError>` |
 | `client.send_async(&reactor, &request).await` | The same |
 | `client.send_streaming_async(&reactor, &request).await` | `Result<StreamingResponse, ClientError>`, once the head has come |
+| `client.upload_async(&reactor, &request, body).await`, `upload_streaming_async` | As above, with [a body that is made as it is sent](#a-body-as-it-is-made) |
 | `response.read_body_async(&reactor, &mut buffer).await` | `Result<usize, ClientError>`, on a `StreamingResponse` from either call; `read_body` works on both too, and waits with its thread |
 
 - **The limits, the errors and what is sent again are those of the plain calls**, and `connect_timeout` bounds the lookup of the host's name too.
 - **A request that is dropped is given up**, as when the handler's client leaves or `reactor.timeout(limit, future)` runs out: over HTTP/1.1 its connection is closed, and over HTTP/2 its stream is reset with `CANCEL` and the others on the connection go on. The server may have acted on it.
 - **A body that comes faster than it is read holds no worker**: `read_body_async` gives it back once in 256 KiB, though the next bytes are there.
+- **A body that is made faster than it is waited for holds no worker either**, but a source that blocks does for as long as it blocks: a file's read is short, and what waits longer is a `BodySource` that says `Poll::Pending`.
 - **A `read_body_async` that is dropped has read nothing**, and the response can be read on; dropping the response gives it up.
 - Several at once on one thread need a future that polls them all, such as one by `poll_fn`; `kera_async` has no `join`.
 - The client keeps connections that its reactor watches, so the reactor's thread ends once the client has gone too.
@@ -220,7 +288,7 @@ let client = Client::with_system_anchors()?.with_config(ClientConfig {
 | Field | Default | Bounds |
 |---|---|---|
 | `connect_timeout` | 10 s | Connecting and the TLS handshake. Looking up the host's name has no timeout, but in the `async` calls, where this bounds it |
-| `write_timeout` | 30 s | Each write of the request; over HTTP/2, each wait for the server to take more of its body |
+| `write_timeout` | 30 s | Each write of the request; over HTTP/2, and for `upload`, each wait for the server to take more of its body |
 | `head_timeout` | 30 s | The whole response head, from the end of the request |
 | `body_timeout` | 60 s | The whole body, from the end of its head, or of the request if that is later; for `send_streaming`, each wait for more of it |
 | `max_head_bytes` | 64 KiB | The response's head and its trailers together |
@@ -250,6 +318,7 @@ Over HTTP/2, the request's `Host` becomes `:authority`, names go in lower case, 
 |---|---|
 | `Url(String)` | Not an absolute `http` or `https` URL that the client can use |
 | `Request(String)` | A method, header or body that cannot be sent as it is |
+| `RequestBody(String)` | The source of an `upload`'s body failed, or gave more or fewer bytes than were said. The server didn't get it whole |
 | `Connect(String)` | The name did not resolve, or no address took the connection. `failed to lookup address information: no name server answered` on Cloud Run's first generation means the program needs the second (see [setup.md](setup.md#building-and-running)) |
 | `NoTrustAnchors` | An `https` request from a client built with `Client::new()` |
 | `Tls(TlsError)` | The handshake failed, as for a certificate that does not name the host |
@@ -269,7 +338,7 @@ Do not write calls for these from memory of reqwest or `HttpClient`; each is the
 - **No h2c, no server push, no HTTP/3.** HTTP/2 is over TLS only, by ALPN.
 - **No gRPC framing.** `trailers()` gives gRPC's status, but the length-prefixed messages in the body and their protobuf are the caller's.
 - **No JSON helper.** Set `Content-Type` and pass text, and parse the body with `Json::parse`.
-- **No streamed request body.** A request's body is a `Vec<u8>`; only a response's body can be read as it comes, by `send_streaming`.
+- **No `Expect: 100-continue`.** The client doesn't wait for a 100 before the body, though it stops at an early refusal.
 - **`Content-Length`, `Transfer-Encoding` and `Connection` are the client's own.** A request that sets one is refused when it is sent, as is a header name that is not a token or a value with a CR, an LF or a NUL.
 - **A URL with `user:password@` is refused**, since sending it leaks it, and so is a byte that is not visible ASCII: percent-encode the path and the query with `keratine::percent_encode`.
 - **TLS is 1.3 only**, with the server's chain and host name always checked. There is no switch to turn the check off; a private CA goes in through `with_anchors`.

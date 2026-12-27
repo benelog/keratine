@@ -141,7 +141,7 @@ fn a_body_that_never_stops_coming_holds_no_worker_over_http2() {
 }
 
 /// Runs `future` to its end and gives how often it gave its thread back.
-fn pauses<F: Future>(future: F) -> (F::Output, usize) {
+pub(crate) fn pauses<F: Future>(future: F) -> (F::Output, usize) {
     let mut future = Box::pin(future);
     let mut count = 0;
     let output = block_on(std::future::poll_fn(|context: &mut Context<'_>| {

@@ -325,6 +325,10 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **SIGINT to a child that a shell script started with `&` does nothing if the program doesn't take it,** since a shell without job control starts such a child with SIGINT ignored, so a missing subscription shows as a server that goes on, not as status 130 (#224).
 - **Several planted bugs take one proved build, chosen by an environment variable.**
   `std::env::var("PLANT")` in the code under test, in a build that is thrown away, ran two bugs and none over the same harness (#217), where a build for each takes minutes when the bug is in a crate far below the test.
+- **A script that plants bugs leaves the last one in `bazel-bin`.**
+  It puts the source back and not the harness, so tests run from `bazel-bin` after it met `TCP_NODELAY` still missing, in 6 runs of 8 of the test for it, which looked like a failure of the code under load (#221); build again before anything else is run from there.
+- **A `Box<dyn T>` that is only `Send` can sit in a type that is `Sync`.**
+  In a `Mutex` that is never locked, `get_mut` reaches it through `&mut self`, and that proved with no answer (#221): `StreamingResponse` would otherwise have stopped being `Sync`, and an `async fn` that holds a `&StreamingResponse` over a wait being `Send`.
 - **`FIONREAD` tells whether a socket holds unread bytes, without reading them.**
   `std::os::linux::ioctl_fionread(fd, 0x541b, &mut count)` with a `[u8; 4]` proved in `keratine-core` with no answer (#201); it gives 0 for the end of what the peer sends, which a peek can't tell from bytes when some wait before it either.
 - **A test that several workers are held is run on one processor beside others too.**

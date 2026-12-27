@@ -54,7 +54,7 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 
 - **One database API over four databases.** A URL picks the driver, and the MySQL, PostgreSQL and libSQL ones are written in Rattle.
 - **Schema migrations** that run once each, also when several instances start together.
-- **An HTTP client** with connection reuse, HTTP/2 and TLS 1.3, by plain calls and by `async` ones.
+- **An HTTP client** with connection reuse, HTTP/2 and TLS 1.3, by plain calls and by `async` ones, that sends and reads bodies of any size.
 - **OpenTelemetry** traces, metrics and logs, with a request and its SQL in one trace.
 
 ## How it fits together
@@ -213,6 +213,23 @@ A template is a file in `templates/` with typed parameters, and the build turns 
 
 A handler calls `templates::index(&todos)`, which escapes every value, and a misspelt field is a compile error.
 [The template guide][template] has the syntax and the lines for `BUILD.bazel`.
+
+### Calling another service
+
+```rust
+use keratine_client::{Client, Request, RequestBody};
+
+let client = Client::with_system_anchors()?;    // one for the program, which keeps its connections
+let rates = client.get("https://api.example.com/rates")?.text()?.to_string();
+
+// A file of any size, read as it is sent.
+let file = File::open("backup.tar")?;
+let body = RequestBody::reader(Some(file.metadata()?.len()), file);
+let response = client.upload(&Request::put("https://files.example.com/backup.tar")?, body)?;
+```
+
+Each call has an `async` one beside it, which holds no thread while it waits.
+[The client's guide][client] has downloads of any size, uploads of a form, time limits and what is sent again.
 
 ### Static files
 
@@ -384,7 +401,7 @@ These need nothing of the framework.
 | Module | What it shows |
 |---|---|
 | `example-todo` | A JSON API and a page, on any of the four databases |
-| `example-stream` | An export, server-sent events, and uploads of any size |
+| `example-stream` | An export, server-sent events, and uploads of any size, over HTTPS too |
 | `starter/web`, `starter/sqlite` | Applications to copy as the start of a new one |
 
 ## AI coding agents
@@ -466,6 +483,7 @@ The crates ported under `third_party/` keep the licenses they came with, each in
 [web-server]: plugins/keratine-web/skills/keratine-web/references/web.md#the-server
 [web-stopping]: plugins/keratine-web/skills/keratine-web/references/web.md#stopping
 [web-static]: plugins/keratine-web/skills/keratine-web/references/web.md#static-files
+[client]: plugins/keratine-web/skills/keratine-web/references/client.md
 [database]: plugins/keratine-web/skills/keratine-web/references/database.md
 [db-urls]: plugins/keratine-web/skills/keratine-web/references/database.md#urls-and-their-options
 [db-transactions]: plugins/keratine-web/skills/keratine-web/references/database.md#transactions

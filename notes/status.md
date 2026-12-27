@@ -108,3 +108,5 @@ The crypto crates' constant time, and that their secrets are wiped, are not prov
   - Futures on one thread do all of it again, over the connections that the plain calls left, and four at once share one HTTP/2 connection.
   - Each page is then read as it comes, to its end and once dropped after its first piece.
     A body dropped before its end leaves the next fetch a new connection over HTTP/1.1 and the same one over HTTP/2.
+  - `bazel run //keratine-client:upload` sends a form with a file of 64 MiB, made as it is sent, to `example-stream` over HTTP/1.1 and over HTTP/2 with TLS, in a control group of 16 MiB, and gets the file's hash; `notes/load.md` has the runs.
+    It also gets nginx 1.31.11's 413 for such a form without sending the rest, over both, and a form that nginx takes arrives whole.

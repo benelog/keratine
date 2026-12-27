@@ -94,6 +94,7 @@ A caller that reads to the end therefore sends all that the server takes, with o
 A caller that drops the response, or doesn't read it, leaves the body unsent; the stream is reset with `CANCEL`, as a dropped body's is anyway.
 Sending the body whole before returning was rejected: the response's data would have to be held meanwhile without a bound, since `max_body_bytes` doesn't bound a streamed body, or be left to hold the window, which is the wait of both sides again.
 A thread that sends the rest was rejected as a reader thread was, below.
+A body that is made as it is sent (#221) goes the same way, with its source in the `H2Body` in place of the rest; "A request's body as it is made (#221)" in `client.md` says when that is asked.
 
 A body read as it comes, by `send_streaming` (#44), keeps its stream after the call returns, in an `H2Body` that holds the `Arc<H2Connection>` and the stream's identifier.
 Each read that finds nothing left of what came takes the lock, gives back what the caller has read, waits as any thread does, taking the reader's turn if it is free, takes what came with `poll_held`, and lets the lock go; the lock is never held between reads, so a caller that reads slowly holds nothing of the connection but its stream's window, and the other streams go on.

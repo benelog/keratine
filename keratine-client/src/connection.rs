@@ -187,7 +187,7 @@ impl Tcp {
     }
 
     /// Waits for the socket until `deadline`, and says whether it is worth a try.
-    async fn wait_until(&self, reactor: &Reactor, interest: Interest, deadline: Option<Instant>) -> io::Result<bool> {
+    pub(crate) async fn wait_until(&self, reactor: &Reactor, interest: Interest, deadline: Option<Instant>) -> io::Result<bool> {
         let limit = match deadline {
             Some(deadline) => {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -436,6 +436,39 @@ impl Connection {
         }
     }
 
+    // For a request whose body is made as it is sent.
+
+    /// How many of the bytes that were ever put into the outbox have gone to the socket.
+    pub(crate) fn gone_in_all(&self) -> u64 {
+        self.queued.saturating_sub(self.unsent() as u64)
+    }
+
+    /// Puts a part of a request into the outbox.
+    pub(crate) fn queue_request(&mut self, part: Vec<u8>) -> Result<(), ClientError> {
+        self.queue(part).map_err(|error| self.write_failure(error))
+    }
+
+    /// Sends what the socket has room for.
+    pub(crate) fn send_ready(&mut self) -> Result<(), ClientError> {
+        self.try_send().map(|_| ()).map_err(|error| self.write_failure(error))
+    }
+
+    /// Sends some of the outbox, for which the thread waits for up to `slice`, a part of the `write_timeout` that the
+    /// socket has otherwise.
+    pub(crate) fn send_within(&mut self, slice: Duration, write_timeout: Duration) -> Result<(), ClientError> {
+        let tcp = self.socket.tcp.clone();
+        // A zero timeout would mean no timeout at all.
+        let written = tcp.stream.set_write_timeout(Some(slice.max(Duration::from_millis(1)))).and_then(|()| (&tcp.stream).write(&self.outbox[self.gone..]));
+        let restored = tcp.stream.set_write_timeout(Some(write_timeout));
+        match written {
+            Ok(0) => return Err(self.write_failure(io::Error::new(io::ErrorKind::WriteZero, "the socket took no byte"))),
+            Ok(count) => self.sent(count),
+            Err(error) if is_not_yet(&error) || error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(self.write_failure(error)),
+        }
+        restored.map_err(|error| self.write_failure(error))
+    }
+
     fn write_failure(&self, error: io::Error) -> ClientError {
         if self.socket.timed_out {
             ClientError::TimedOut(Phase::Write)
@@ -516,7 +549,7 @@ impl Connection {
     }
 
     /// Reads into `inbox` as `read_ready` does.
-    fn read_more_ready(&mut self, inbox: &mut Inbox) -> Result<Option<usize>, ReadFailure> {
+    pub(crate) fn read_more_ready(&mut self, inbox: &mut Inbox) -> Result<Option<usize>, ReadFailure> {
         let mut buffer = [0u8; 16384];
         let Some(count) = self.read_ready(&mut buffer)? else { return Ok(None) };
         let count = count.min(buffer.len());
@@ -769,6 +802,9 @@ impl Target<'_> {
 
     /// The connection over a socket that has just been connected, with the ClientHello in its outbox for `https`.
     fn begin(self, tcp: Tcp, deadline: Instant) -> Result<Connection, ClientError> {
+        // What is written is whole parts of requests, of which the last may be a few bytes, such as the end of a chunked body:
+        // Nagle's algorithm would hold that back until the server has acknowledged the part before, which it may put off.
+        let _ = tcp.stream.set_nodelay(true);
         // Set for futures too, since a thread may share the connection later.
         if let Err(error) = tcp.stream.set_write_timeout(Some(self.config.write_timeout)) {
             return Err(ClientError::Connect(format!("cannot set a timeout: {}", error)));

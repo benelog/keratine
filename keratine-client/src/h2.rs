@@ -22,7 +22,8 @@
 //! This is dialect code, checked by its tests; what the server's bytes mean is `kera_h2`'s, whose frame parser is
 //! proved.
 
-use std::future::Future;
+use std::borrow::Cow;
+use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
@@ -31,10 +32,12 @@ use std::time::{Duration, Instant};
 use kera_async::{Budget, Interest, Reactor, Sleep, Wait};
 use kera_h2::{Field, H2Error};
 
-use crate::client::{Answered, Failure, Origin, Request, Response};
+use crate::body::{thread_waker, wait_for_source, woken_or, BodyLength, RequestBody};
+use crate::client::{Answered, Failure, Origin, Outgoing, Request, Response};
 use crate::connection::{Connection, ReadFailure, Tcp};
 use crate::response_head::Framing;
 use crate::streaming::StreamingResponse;
+use crate::upload::REFUSES_FROM;
 use crate::{ClientConfig, ClientError, Phase};
 
 /// How many milliseconds a waiting thread sleeps at most before it looks again, for what changes without a read,
@@ -214,25 +217,20 @@ impl Shared {
         self.h2.send_window(id).map(|window| window > 0).unwrap_or(true)
     }
 
-    /// Puts as much of `unsent`, a request's body from `sent` on, on stream `id` as the windows allow, and empties it
-    /// once all of it has gone.
-    fn send_rest(&mut self, id: u32, unsent: &mut Vec<u8>, sent: &mut usize) {
-        match self.h2.send_data(id, &unsent[*sent..], true) {
-            Ok(count) => *sent += count,
-            // A failed stream gives its error when it is polled.
-            Err(_) => *sent = unsent.len(),
+    /// Reads what has come, unless a thread does, for a caller that has something else to wait for than the connection.
+    fn listen(&mut self) {
+        if !self.reading && self.failure.is_none() {
+            self.read_once();
         }
-        if *sent == unsent.len() {
-            *unsent = Vec::new();
-            *sent = 0;
-        }
+        self.check_stall();
     }
 
     /// Whether what `waits_for` says has come.
     fn has_come(&self, waits_for: WaitsFor) -> bool {
         match waits_for {
             WaitsFor::Room => self.h2.can_open_stream() || !self.h2.is_open(),
-            WaitsFor::Stream { id, sends } => self.h2.has_progress(id) || sends && self.may_send(id),
+            // A connection that has failed takes nothing more, whatever its windows say.
+            WaitsFor::Stream { id, sends } => self.h2.has_progress(id) || sends && self.failure.is_none() && self.may_send(id),
             WaitsFor::Sent { id, count } => self.connection.has_sent(count) || self.h2.has_progress(id),
         }
     }
@@ -556,8 +554,8 @@ impl H2Connection {
     }
 
     /// Sends `request` on a new stream and reads its whole response.
-    pub(crate) fn send(&self, request: &Request, config: &ClientConfig) -> Result<Response, Failure> {
-        match self.send_on_stream(request, config, false)? {
+    pub(crate) fn send(&self, outgoing: &mut Outgoing<'_>, config: &ClientConfig) -> Result<Response, Failure> {
+        match self.send_on_stream(outgoing, config, false)? {
             Exchanged::Whole(response) => Ok(response),
             // Not reached: only a streamed exchange gives its head alone.
             Exchanged::Streamed(unattached) => {
@@ -569,8 +567,8 @@ impl H2Connection {
 
     /// Sends `request` on a new stream and returns once the response's head has come, with a body that reads the
     /// stream as it comes, sending what is left of the request's body, and holds the stream until it ends or is dropped.
-    pub(crate) fn open(this: &Arc<H2Connection>, request: &Request, config: &ClientConfig) -> Result<StreamingResponse, Failure> {
-        match this.send_on_stream(request, config, true)? {
+    pub(crate) fn open(this: &Arc<H2Connection>, outgoing: &mut Outgoing<'_>, config: &ClientConfig) -> Result<StreamingResponse, Failure> {
+        match this.send_on_stream(outgoing, config, true)? {
             Exchanged::Whole(response) => Ok(StreamingResponse::whole(response)),
             Exchanged::Streamed(body) => {
                 let (response, body) = body.attach(this.clone(), config);
@@ -579,16 +577,17 @@ impl H2Connection {
         }
     }
 
-    fn send_on_stream(&self, request: &Request, config: &ClientConfig, streaming: bool) -> Result<Exchanged, Failure> {
-        let fields = request.h2_fields(&config.user_agent).map_err(Failure::Other)?;
+    fn send_on_stream(&self, outgoing: &mut Outgoing<'_>, config: &ClientConfig, streaming: bool) -> Result<Exchanged, Failure> {
+        let fields = outgoing.request.h2_fields(&config.user_agent, outgoing.length()).map_err(Failure::Other)?;
+        let waker = thread_waker();
         let shared = self.lock().map_err(Failure::Other)?;
         let mut shared = self
             .wait(shared, Instant::now() + config.head_timeout, Phase::Head, WaitsFor::Room)
             .map_err(|error| connection_failure(error, false))?;
-        let opened = open_stream(&mut shared, &fields, request);
+        let opened = open_stream(&mut shared, &fields, outgoing);
         self.leave(shared);
         let stream = OpenStream { connection: self, id: opened? };
-        let mut exchange = Exchange::new(stream.id, request, config, streaming);
+        let mut exchange = Exchange::new(stream.id, outgoing, config, streaming);
         loop {
             let mut shared = self.lock().map_err(Failure::Other)?;
             let turn = exchange.turn(&mut shared);
@@ -600,6 +599,13 @@ impl H2Connection {
             // The deadline that comes with what was sent counts from when it has gone.
             shared = self.write_rest(shared).map_err(Failure::Other)?;
             exchange.has_gone();
+            if exchange.is_hungry(&shared) {
+                self.leave(shared);
+                if !exchange.feed(&mut Context::from_waker(&waker))? {
+                    wait_for_source();
+                }
+                continue;
+            }
             let answered = exchange.head.is_some();
             let shared = self
                 .wait(shared, exchange.deadline, exchange.phase(), exchange.waits_for())
@@ -613,26 +619,48 @@ impl H2Connection {
     pub(crate) async fn send_async(
         this: &Arc<H2Connection>,
         reactor: &Reactor,
-        request: &Request,
+        outgoing: &mut Outgoing<'_>,
         config: &ClientConfig,
         streaming: bool,
     ) -> Result<Answered, Failure> {
-        let fields = request.h2_fields(&config.user_agent).map_err(Failure::Other)?;
+        let fields = outgoing.request.h2_fields(&config.user_agent, outgoing.length()).map_err(Failure::Other)?;
         let deadline = Instant::now() + config.head_timeout;
         let id = loop {
             // Another may take the room between the wait's end and here, and then this waits again.
-            if let Some(opened) = this.try_open(&fields, request).map_err(Failure::Other)? {
+            if let Some(opened) = this.try_open(&fields, outgoing).map_err(Failure::Other)? {
                 break opened?;
             }
             this.changes(reactor, Some(deadline), Phase::Head, WaitsFor::Room).await.map_err(|error| connection_failure(error, false))?;
         };
         let stream = OpenStream { connection: &**this, id };
-        let mut exchange = Exchange::new(id, request, config, streaming);
-        while !this.turn_of(&mut exchange)? {
+        let mut exchange = Exchange::new(id, outgoing, config, streaming);
+        loop {
+            exchange.body.budget.pause().await;
+            let step = this.turn_of(&mut exchange)?;
             let answered = exchange.head.is_some();
-            // Until what was sent has gone, only the outbox's own limit counts.
-            let deadline = if exchange.sent_mark.is_some() { None } else { Some(exchange.deadline) };
-            this.changes(reactor, deadline, exchange.phase(), exchange.waits_for()).await.map_err(|error| connection_failure(error, answered))?;
+            let has_waited = match step {
+                Step::Over => break,
+                Step::Feed => {
+                    if poll_fn(|context: &mut Context<'_>| Poll::Ready(exchange.feed(context))).await? {
+                        continue;
+                    }
+                    // The source has this future's waker, and so has the connection, for an answer that comes meanwhile.
+                    let changes = this.changes(reactor, None, exchange.phase(), WaitsFor::Stream { id, sends: false });
+                    if let Some(changed) = woken_or(changes).await {
+                        changed.map_err(|error| connection_failure(error, answered))?;
+                    }
+                    true
+                }
+                Step::Wait => {
+                    // Until what was sent has gone, only the outbox's own limit counts.
+                    let deadline = if exchange.sent_mark.is_some() { None } else { Some(exchange.deadline) };
+                    let changes = this.changes(reactor, deadline, exchange.phase(), exchange.waits_for());
+                    changes.await.map_err(|error| connection_failure(error, answered))?
+                }
+            };
+            if has_waited {
+                exchange.body.budget.renew();
+            }
         }
         Ok(match exchange.finish(stream)? {
             Exchanged::Whole(response) => Answered::Whole(response),
@@ -643,23 +671,28 @@ impl H2Connection {
         })
     }
 
-    /// Opens a stream for `request` if there is room for one, or if none can be any more, which fails.
-    fn try_open(&self, fields: &[Field], request: &Request) -> Result<Option<Result<u32, Failure>>, ClientError> {
+    /// Opens a stream for a request if there is room for one, or if none can be any more, which fails.
+    fn try_open(&self, fields: &[Field], outgoing: &Outgoing<'_>) -> Result<Option<Result<u32, Failure>>, ClientError> {
         let mut shared = self.lock()?;
-        let opened = if shared.has_come(WaitsFor::Room) { Some(open_stream(&mut shared, fields, request)) } else { None };
+        let opened = if shared.has_come(WaitsFor::Room) { Some(open_stream(&mut shared, fields, outgoing)) } else { None };
         self.leave(shared);
         Ok(opened)
     }
 
-    /// One turn of an exchange that a future makes: whether it is over.
-    fn turn_of(&self, exchange: &mut Exchange<'_>) -> Result<bool, Failure> {
+    /// One turn of an exchange that a future makes, and what comes next.
+    fn turn_of(&self, exchange: &mut Exchange<'_>) -> Result<Step, Failure> {
         let mut shared = self.lock().map_err(Failure::Other)?;
         let turn = exchange.turn(&mut shared);
         if matches!(turn, Ok(false)) && exchange.sent_mark.is_some_and(|mark| shared.connection.has_sent(mark)) {
             exchange.has_gone();
         }
+        let is_hungry = exchange.is_hungry(&shared);
         self.leave(shared);
-        turn
+        Ok(match turn? {
+            true => Step::Over,
+            false if is_hungry => Step::Feed,
+            false => Step::Wait,
+        })
     }
 
     /// Gives back `held` bytes of the stream's data that were taken and not given back, and releases the stream,
@@ -676,8 +709,17 @@ impl H2Connection {
     }
 }
 
-fn open_stream(shared: &mut Shared, fields: &[Field], request: &Request) -> Result<u32, Failure> {
-    match shared.h2.open_stream(fields, request.body.is_empty()) {
+/// What a future's exchange does next.
+enum Step {
+    Over,
+    /// The source is asked for more of the body.
+    Feed,
+    Wait,
+}
+
+fn open_stream(shared: &mut Shared, fields: &[Field], outgoing: &Outgoing<'_>) -> Result<u32, Failure> {
+    // A body that is made ends its stream itself, one of no bytes too.
+    match shared.h2.open_stream(fields, outgoing.made.is_none() && outgoing.request.body.is_empty()) {
         Ok(id) => Ok(id),
         Err(H2Error::Request(reason)) => Err(Failure::Other(ClientError::Request(reason.to_string()))),
         Err(error) => Err(stream_failure(error, false)),
@@ -836,6 +878,85 @@ impl Drop for Changes<'_> {
     }
 }
 
+/// A request's body on its stream: what is here of it and hasn't gone, and whether there is more to come from its source,
+/// which whoever has this has beside it.
+struct Sending<'a> {
+    /// What is here, from `at`: all of a body that was in memory, or the piece that a source gave last.
+    bytes: Cow<'a, [u8]>,
+    at: usize,
+    /// The body ends with `bytes`.
+    is_last: bool,
+    /// Nothing more goes: the body has gone whole, or the rest of it isn't wanted.
+    is_done: bool,
+    /// What a source gave a future without a wait.
+    budget: Budget,
+}
+
+impl<'a> Sending<'a> {
+    fn new(outgoing: &Outgoing<'a>) -> Sending<'a> {
+        let is_made = outgoing.made.is_some();
+        // The stream was opened with its end if there is no body.
+        let is_done = !is_made && outgoing.request.body.is_empty();
+        let bytes: &'a [u8] = if is_made { &[] } else { &outgoing.request.body };
+        Sending { bytes: Cow::Borrowed(bytes), at: 0, is_last: !is_made, is_done, budget: Budget::new() }
+    }
+
+    /// What is left of it, for a body that outlives the request.
+    fn into_rest(self) -> Sending<'static> {
+        let Sending { bytes, at, is_last, is_done, budget } = self;
+        let rest = if is_done { Vec::new() } else { bytes[at..].to_vec() };
+        Sending { bytes: Cow::Owned(rest), at: 0, is_last, is_done, budget }
+    }
+
+    /// Whether all that is here has gone, and there is more to come.
+    fn is_empty_handed(&self) -> bool {
+        !self.is_done && !self.is_last && self.at == self.bytes.len()
+    }
+
+    /// Whether the source is to be asked now: what it gave has gone to the socket, which `sent_mark` says, the windows have room
+    /// for more, and the server has said nothing that is to be looked at first.
+    fn is_hungry(&self, shared: &Shared, id: u32, sent_mark: Option<u64>) -> bool {
+        self.is_empty_handed() && sent_mark.is_none() && shared.failure.is_none() && shared.may_send(id) && !shared.h2.has_progress(id)
+    }
+
+    /// Asks the source for more, with no lock held, since that is the program's code. It gives whether there is any.
+    fn feed(&mut self, source: &mut Option<RequestBody>, context: &mut Context<'_>) -> Result<bool, ClientError> {
+        // Not reached: a body that has more to come has its source.
+        let Some(source) = source else { return Err(ClientError::RequestBody(String::from("its source has gone"))) };
+        let made = match source.make(context) {
+            Poll::Pending => return Ok(false),
+            Poll::Ready(made) => made?,
+        };
+        self.budget.spend(made.bytes.len());
+        (self.bytes, self.at, self.is_last) = (Cow::Owned(made.bytes), 0, made.is_last);
+        Ok(true)
+    }
+
+    /// Puts what is here on stream `id`, as far as the windows allow, and says whether any of it went.
+    fn give(&mut self, shared: &mut Shared, id: u32) -> bool {
+        if self.is_done || self.is_empty_handed() {
+            return false;
+        }
+        match shared.h2.send_data(id, &self.bytes[self.at..], self.is_last) {
+            Ok(count) => {
+                self.at += count;
+                let is_gone = self.at == self.bytes.len();
+                if is_gone {
+                    self.bytes = Cow::Borrowed(&[]);
+                    self.at = 0;
+                    self.is_done = self.is_last;
+                }
+                count > 0 || is_gone
+            }
+            // A failed stream gives its error when it is polled.
+            Err(_) => {
+                self.is_done = true;
+                false
+            }
+        }
+    }
+}
+
 /// A request on its stream, from when it is opened until its response has come, or its head if it is streamed: what a thread
 /// and a future do between two waits.
 ///
@@ -848,9 +969,9 @@ struct Exchange<'a> {
     request: &'a Request,
     config: &'a ClientConfig,
     streaming: bool,
-    /// How much of the request's body has been put on the stream, and whether more is to be.
-    sent: usize,
-    sending: bool,
+    body: Sending<'a>,
+    /// What makes the body, if it is made as it is sent.
+    source: &'a mut Option<RequestBody>,
     /// How much the outbox has to have sent before the deadline of what comes next begins.
     sent_mark: Option<u64>,
     /// While the body is being sent, only sending more of it puts the deadline off, so a response that drips doesn't.
@@ -862,17 +983,18 @@ struct Exchange<'a> {
 }
 
 impl<'a> Exchange<'a> {
-    fn new(id: u32, request: &'a Request, config: &'a ClientConfig, streaming: bool) -> Exchange<'a> {
-        let sending = !request.body.is_empty();
+    fn new(id: u32, outgoing: &'a mut Outgoing<'_>, config: &'a ClientConfig, streaming: bool) -> Exchange<'a> {
+        let body = Sending::new(outgoing);
+        let deadline = Instant::now() + if body.is_done { config.head_timeout } else { config.write_timeout };
         Exchange {
             id,
-            request,
+            request: outgoing.request,
             config,
             streaming,
-            sent: 0,
-            sending,
+            body,
+            source: &mut outgoing.made,
             sent_mark: None,
-            deadline: Instant::now() + if sending { config.write_timeout } else { config.head_timeout },
+            deadline,
             head: None,
             data: Vec::new(),
             trailers: Vec::new(),
@@ -886,18 +1008,23 @@ impl<'a> Exchange<'a> {
             if self.take(shared)? {
                 return Ok(true);
             }
-            let moved = self.give(shared);
+            let moved = self.body.give(shared, self.id);
             // The body that the windows took, and what the data that was taken gives back to them.
             if let Err(error) = shared.flush() {
                 // The answer to a request whose rest couldn't be sent, if one came.
                 if shared.h2.has_progress(self.id) {
-                    self.sending = false;
+                    self.body.is_done = true;
                     continue;
                 }
                 return Err(connection_failure(error, self.head.is_some()));
             }
             if moved {
                 self.sent_mark = Some(shared.connection.queued());
+            }
+            if self.body.is_empty_handed() {
+                // Before the source is asked, since the windows may let a body be made for long, with no wait in which the
+                // server would be heard that refuses it.
+                shared.listen();
             }
             return Ok(false);
         }
@@ -908,8 +1035,12 @@ impl<'a> Exchange<'a> {
         let polled = if self.streaming { shared.h2.poll_held(self.id) } else { shared.h2.poll(self.id) };
         let progress = polled.map_err(|error| stream_failure(error, self.head.is_some()))?;
         if let Some(head) = progress.head {
+            // The server won't have the rest, as over HTTP/1.1.
+            if self.source.is_some() && head.status >= REFUSES_FROM {
+                self.body.is_done = true;
+            }
             self.head = Some(head);
-            if !self.sending {
+            if self.body.is_done {
                 self.deadline = Instant::now() + self.config.body_timeout;
             }
         }
@@ -932,30 +1063,22 @@ impl<'a> Exchange<'a> {
         Ok(self.streaming && self.head.is_some())
     }
 
-    /// Puts more of the request's body on the stream, as the windows allow, and says whether any went.
-    fn give(&mut self, shared: &mut Shared) -> bool {
-        if !self.sending {
-            return false;
-        }
-        match shared.h2.send_data(self.id, &self.request.body[self.sent..], true) {
-            Ok(count) => {
-                self.sent += count;
-                self.sending = self.sent < self.request.body.len();
-                count > 0
-            }
-            // A failed stream gives its error when it is polled.
-            Err(_) => {
-                self.sending = false;
-                false
-            }
-        }
+    fn is_hungry(&self, shared: &Shared) -> bool {
+        self.body.is_hungry(shared, self.id, self.sent_mark)
+    }
+
+    /// Asks the source for more of the body, and gives whether there is any. The source's own time isn't the server's.
+    fn feed(&mut self, context: &mut Context<'_>) -> Result<bool, Failure> {
+        let is_fed = self.body.feed(self.source, context).map_err(Failure::Other)?;
+        self.deadline = Instant::now() + self.config.write_timeout;
+        Ok(is_fed)
     }
 
     /// What was put on the stream has gone, so the time for what comes next begins.
     fn has_gone(&mut self) {
         if self.sent_mark.take().is_some() {
             self.deadline = Instant::now()
-                + if self.sending {
+                + if !self.body.is_done {
                     self.config.write_timeout
                 } else if self.head.is_some() {
                     self.config.body_timeout
@@ -966,7 +1089,7 @@ impl<'a> Exchange<'a> {
     }
 
     fn phase(&self) -> Phase {
-        if self.sending || self.sent_mark.is_some() {
+        if !self.body.is_done || self.sent_mark.is_some() {
             Phase::Write
         } else if self.head.is_some() {
             Phase::Body
@@ -978,14 +1101,14 @@ impl<'a> Exchange<'a> {
     fn waits_for(&self) -> WaitsFor {
         match self.sent_mark {
             Some(count) => WaitsFor::Sent { id: self.id, count },
-            None => WaitsFor::Stream { id: self.id, sends: self.sending },
+            None => WaitsFor::Stream { id: self.id, sends: !self.body.is_done },
         }
     }
 
     /// What the exchange gives, once `turn` has said that it is over. A streamed body keeps `stream` until it ends; any other
     /// is done with it.
     fn finish(self, stream: OpenStream<'_>) -> Result<Exchanged, Failure> {
-        let Exchange { id, request, config, sent, sending, head, data, trailers, ended, .. } = self;
+        let Exchange { id, request, config, body, source, head, data, trailers, ended, .. } = self;
         let Some(head) = head else {
             return Err(Failure::Other(ClientError::BadResponse("the stream ended without a response")));
         };
@@ -996,10 +1119,10 @@ impl<'a> Exchange<'a> {
         }
         let bodiless = request.method == "HEAD" || head.status == 204 || head.status == 304;
         if !ended {
-            let unsent = if sending { request.body[sent..].to_vec() } else { Vec::new() };
+            let source = if body.is_done { None } else { source.take() };
             // The body that this becomes ends the stream from now on.
             std::mem::forget(stream);
-            return Ok(Exchanged::Streamed(Unattached { id, head, bodiless, data, unsent }));
+            return Ok(Exchanged::Streamed(Unattached { id, head, bodiless, data, sending: body.into_rest(), source }));
         }
         let framing = if bodiless { Framing::Empty } else { Framing::Length(data.len()) };
         Ok(Exchanged::Whole(Response::from_h2(head.status, head.fields, framing, data, trailers)))
@@ -1021,13 +1144,14 @@ struct Unattached {
     head: kera_h2::Head,
     bodiless: bool,
     data: Vec<u8>,
-    unsent: Vec<u8>,
+    sending: Sending<'static>,
+    source: Option<RequestBody>,
 }
 
 impl Unattached {
     /// The response's head, and its body as a reader of the stream.
     fn attach(self, connection: Arc<H2Connection>, config: &ClientConfig) -> (Response, H2Body) {
-        let Unattached { id, head, bodiless, data, unsent } = self;
+        let Unattached { id, head, bodiless, data, sending, source } = self;
         let head_size = list_size(&head.fields);
         // The stream frames the body; a `content-length` that it carries says how long the body is to be, which
         // `kera_h2` holds the DATA to.
@@ -1047,8 +1171,9 @@ impl Unattached {
             data,
             at: 0,
             held,
-            unsent,
-            sent: 0,
+            sending,
+            source,
+            sent_mark: None,
             open: true,
             ended: false,
             trailers: Vec::new(),
@@ -1086,10 +1211,12 @@ pub(crate) struct H2Body {
     /// Bytes taken from the stream and not given back to the windows: what the caller has read since the last give
     /// back, and what it hasn't read.
     held: usize,
-    /// What was left of the request's body when the response's head came, sent from `sent` as the caller reads; empty
-    /// once it has gone.
-    unsent: Vec<u8>,
-    sent: usize,
+    /// What was left of the request's body when the response's head came, which goes as the caller reads, and what makes the
+    /// rest of it, if something does.
+    sending: Sending<'static>,
+    source: Option<RequestBody>,
+    /// How much the outbox has to have sent before the source is asked again.
+    sent_mark: Option<u64>,
     /// The stream hasn't been released.
     open: bool,
     /// The stream has ended; what is left is in `data`.
@@ -1188,8 +1315,18 @@ impl H2Body {
         let connection = self.connection.clone();
         let mut shared = connection.lock()?;
         self.give_back_all(&mut shared);
+        let waker = thread_waker();
         while !self.has_fetched() {
             shared = connection.write_rest(shared)?;
+            if self.sending.is_hungry(&shared, self.id, self.sent_mark) {
+                connection.leave(shared);
+                if !self.sending.feed(&mut self.source, &mut Context::from_waker(&waker))? {
+                    wait_for_source();
+                }
+                self.take_from(&connection)?;
+                shared = connection.lock()?;
+                continue;
+            }
             shared = connection.wait(shared, Instant::now() + self.body_timeout, Phase::Body, self.waits_for())?;
             let taken = self.take(&mut shared);
             if taken.is_err() {
@@ -1210,14 +1347,34 @@ impl H2Body {
         }
         while !self.has_fetched() {
             self.budget.pause().await;
+            self.sending.budget.pause().await;
+            if self.is_hungry(&connection)? {
+                if !poll_fn(|context: &mut Context<'_>| Poll::Ready(self.sending.feed(&mut self.source, context))).await? {
+                    let changes = connection.changes(reactor, None, Phase::Body, WaitsFor::Stream { id: self.id, sends: false });
+                    if let Some(changed) = woken_or(changes).await {
+                        changed?;
+                    }
+                    self.sending.budget.renew();
+                }
+                self.take_from(&connection)?;
+                continue;
+            }
             let deadline = Instant::now() + self.body_timeout;
             if connection.changes(reactor, Some(deadline), Phase::Body, self.waits_for()).await? {
                 self.budget.renew();
+                self.sending.budget.renew();
             }
             self.take_from(&connection)?;
             self.budget.spend(self.data.len());
         }
         Ok(())
+    }
+
+    fn is_hungry(&self, connection: &H2Connection) -> Result<bool, ClientError> {
+        let shared = connection.lock()?;
+        let is_hungry = self.sending.is_hungry(&shared, self.id, self.sent_mark);
+        connection.leave(shared);
+        Ok(is_hungry)
     }
 
     fn take_from(&mut self, connection: &H2Connection) -> Result<(), ClientError> {
@@ -1233,7 +1390,10 @@ impl H2Body {
     }
 
     fn waits_for(&self) -> WaitsFor {
-        WaitsFor::Stream { id: self.id, sends: !self.unsent.is_empty() }
+        match self.sent_mark {
+            Some(count) if self.sending.is_empty_handed() => WaitsFor::Sent { id: self.id, count },
+            _ => WaitsFor::Stream { id: self.id, sends: !self.sending.is_done },
+        }
     }
 
     fn give_back_all(&mut self, shared: &mut Shared) {
@@ -1257,13 +1417,22 @@ impl H2Body {
             self.held = 0;
             shared.release(id);
             self.open = false;
-            self.unsent = Vec::new();
-        } else if !self.unsent.is_empty() {
-            // Sent also when data came, or a server that never stops sending would keep the body from going.
-            shared.send_rest(id, &mut self.unsent, &mut self.sent);
+            self.sending.is_done = true;
         }
+        // Sent also when data came, or a server that never stops sending would keep the body from going.
+        let moved = self.sending.give(shared, id);
         // A failure is kept in the connection, and the next wait gives it once the stream has nothing more.
         let _ = shared.flush();
+        if moved {
+            self.sent_mark = Some(shared.connection.queued());
+        }
+        if self.sent_mark.is_some_and(|mark| shared.connection.has_sent(mark)) {
+            self.sent_mark = None;
+        }
+        if self.sending.is_empty_handed() {
+            // As before each question to the source of an `Exchange`.
+            shared.listen();
+        }
         Ok(())
     }
 
@@ -1271,6 +1440,10 @@ impl H2Body {
     fn fetched(&mut self, fetched: Result<(), ClientError>) -> Result<(), ClientError> {
         if let Err(error) = fetched {
             return Err(self.fail(error));
+        }
+        if self.sending.is_done {
+            // With no lock held, since that may run the program's code.
+            self.source = None;
         }
         if self.ended {
             self.close_if_alone();
@@ -1286,7 +1459,8 @@ impl H2Body {
         self.failure = Some(error.clone());
         self.data = Vec::new();
         self.at = 0;
-        self.unsent = Vec::new();
+        self.sending.is_done = true;
+        self.source = None;
         if self.open {
             self.open = false;
             self.connection.end_stream(self.id, self.held);
@@ -1327,9 +1501,9 @@ fn list_size(fields: &[Field]) -> usize {
 
 /// The field list of `request` for HTTP/2: the pseudo-fields, then the request's own fields in lower case, without
 /// those of HTTP/1.1's connections.
-pub(crate) fn request_fields(request: &Request, user_agent: &str) -> Result<Vec<Field>, ClientError> {
+pub(crate) fn request_fields(request: &Request, user_agent: &str, length: BodyLength) -> Result<Vec<Field>, ClientError> {
     // The same checks as for HTTP/1.1, so a request is refused or sent alike over both.
-    request.head_bytes(user_agent, true)?;
+    request.head_bytes(user_agent, length, true)?;
     let url = request.url();
     let mut authority = url.authority();
     for (name, value) in request.headers() {
@@ -1359,8 +1533,8 @@ pub(crate) fn request_fields(request: &Request, user_agent: &str) -> Result<Vec<
     if !has_agent && !user_agent.is_empty() {
         fields.push(Field::new("user-agent", user_agent));
     }
-    if request.sends_length() {
-        fields.push(Field::new("content-length", &request.body.len().to_string()));
+    if let BodyLength::Known(length) = length {
+        fields.push(Field::new("content-length", &length.to_string()));
     }
     Ok(fields)
 }

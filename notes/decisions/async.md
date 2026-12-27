@@ -627,6 +627,7 @@ The server's ring puts it behind the turns that wait, and a worker takes one tur
   A whole response has none: it only copies, and at most `max_body_bytes`.
 - **`TcpStream::write` has none.**
   What it writes is in memory already, so it ends; a loop that makes what it writes, for a peer that takes it as fast, would hold its thread.
+  The HTTP client's uploads are such a loop, and keep a `Budget` for each body ("A request's body as it is made (#221)" in `client.md`).
 
 ### What the proof says, and what the tests have to
 

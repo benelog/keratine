@@ -108,12 +108,12 @@ fn beside<A: Future, B: Future>(other: A, dropped: B, waits: usize) -> (A::Outpu
 }
 
 /// What `future` gives, unless it waits `waits` times, and is then dropped.
-fn up_to<F: Future>(waits: usize, future: F) -> Option<F::Output> {
+pub(crate) fn up_to<F: Future>(waits: usize, future: F) -> Option<F::Output> {
     beside(async {}, future, waits).1
 }
 
 /// Runs futures at once, on this thread.
-fn at_once<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
+pub(crate) fn at_once<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
     let mut running: Vec<(Pin<Box<F>>, Option<F::Output>)> = futures.into_iter().map(|future| (Box::pin(future), None)).collect();
     block_on(poll_fn(|context: &mut Context<'_>| {
         let mut are_done = true;

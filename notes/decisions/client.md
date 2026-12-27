@@ -5,6 +5,7 @@ One part of the decisions; `notes/decisions.md` lists the others.
 ## An HTTP client: `keratine-client`
 
 `keratine-client` sends HTTP/1.1 requests over TCP, and over `kera-tls` for `https`, and reads whole responses, or gives a body as a reader as it comes ("A body as a reader").
+A request's body may be made as it is sent too ("A request's body as it is made (#221)").
 It is a crate of its own beside `keratine-core`, so that `keratine-core` doesn't take TLS, which the server gets only through `keratine-tls` (#39), and it depends on `keratine-core` for the framing and the field parsing that are already proved there.
 A connection whose response leaves it open waits in a pool for the next request to the same origin ("Kept-alive connections").
 Over TLS, the client offers `h2` and then `http/1.1` by ALPN, and speaks HTTP/2 to a server that chooses it, as "HTTP/2 in the client" in `decisions/http2.md` says; "HTTP/2, in steps" below says why it came last.
@@ -172,6 +173,127 @@ HTTP/2 (RFC 9113) is what a client is asked about first, and it came last, in #2
 So it went in steps: kept-alive connections and ALPN; HPACK as `kera-hpack`, a crate of its own whose decoder is proved, in #28; then frames, streams and flow control as `kera-h2`, whose frame parser is proved, in #29.
 Streams from several threads share a connection through one lock and a reader's turn that the waiting threads pass among them, with no `Arc<dyn T>` (`decisions/http2.md`, "Streams from several threads").
 HTTP/3 needs QUIC, a transport of its own over UDP, and is not planned.
+
+## A request's body as it is made (#221)
+
+`Request` holds its body, so an upload had to fit in memory.
+`Client::upload(&request, body)` sends one that is made as it goes: a `RequestBody`, from a closure (`stream`), a reader (`reader`) or a `BodySource` (`from_source`), with its length if that is known.
+`upload_streaming`, `upload_async` and `upload_streaming_async` are to it what `send`'s variants are to `send`.
+`body.rs` has the source and what holds it to its length, `upload.rs` sends over HTTP/1.1 and `h2.rs` over HTTP/2.
+
+### The call and the source
+
+**The body goes with the call, and not into the `Request`.**
+A `Request` is sent by reference, any number of times, and can be cloned, and a source is used up.
+
+- *`Request::body_from(source)`* was rejected: the source would sit in a lock, and sending the request twice, or its clone, would be an error at run time, where a body that is moved into the call doesn't compile.
+- *One `send` that takes either, by a trait*, was rejected: it saves four names, and each caller reads a bound in place of a signature.
+- A `Request` that holds a body too is refused before anything is sent.
+
+**One source for threads and futures, asked with a `Context`.**
+`poll_piece` gives `Poll::Pending` when it has nothing yet, and wakes the waker once it has.
+
+- *A source for each kind* was rejected, since over HTTP/2 the source goes into the `StreamingResponse`, which a thread may read though a future asked for it, and the other way round.
+- *`keratine`'s own `BodySource`* is within reach, as the client takes `keratine-core` for its framing.
+  It was left: its error is an `HttpError`, a server's answer, and its `BodyWaker` is there because the server's workers poll no future, where a source of the client's often waits for one, such as the read of another response, and polls it with the `Context` that it is given.
+- **It gives a piece, as the server's does, and doesn't fill a buffer**, since a `FormWriter` gives bytes of its own size, and a source would have to keep what doesn't fit.
+  A piece of no bytes is no end but a turn that gave nothing, so a form's loop needn't go round for the step after a file's last read.
+- **An error is any `std::error::Error`**, by `?`, and comes to the caller as the text of `ClientError::RequestBody`, since a `ClientError` can be cloned and compared.
+- `reader` holds the thread for as long as a read takes, under a future too, which is right for a file and wrong for a socket.
+
+### The length
+
+It is the constructors' first argument, an `Option<u64>`, so that nobody leaves it out unawares: with one the request has a `Content-Length`, and without one it is chunked over HTTP/1.1 (RFC 9112, 7.1), and over HTTP/2 the end of the stream is its end.
+
+**The bytes that complete the length are kept until the source says that they were the last.**
+Over HTTP/1.1 a request is whole with its last byte, so once they had gone, a source that then failed, or had more to give, could no longer take it back.
+So the piece that makes up the length waits for the source's `None`, and what the server has until then is short of it, or lacks its last chunk or the stream's end.
+A length of 0 is complete with the head, so there the head waits.
+
+- *Cutting what is too much, or filling up what is short*, was rejected as it was for `FormWriter`: the server would take another body than was meant for the right one.
+- It costs one question more to the source before the last piece goes, and a source that gives its last bytes and is slow to end holds them up.
+
+**What the server sees of a body that went wrong**, by its source, its length, a time limit or a future that was dropped: over HTTP/1.1 the connection's end before the body's, and the connection is closed and never in the pool; over HTTP/2 `RST_STREAM` with `CANCEL`, and the connection goes on, since its streams are framed apart and no other can be read as the rest of this one.
+Over TLS a close_notify goes first, which says that nobody on the way cut it, and the body lacks its end all the same.
+
+### When it goes again
+
+As a whole request does ("Kept-alive connections"), but **only while the source has given nothing**.
+After that the request fails, a `PUT` too, with the error of the connection, or `H2Error::Refused`, of which `is_retryable()` still says that the server didn't act on it.
+
+- *Never* was rejected, since a server that refuses the stream at its head, or has closed a kept connection, often says so before a slow source has given anything.
+- *A source that can start over* was rejected: whoever can open the file again can call again, with one line, and a trait for it would have the client decide how often a gigabyte goes.
+- *Keeping the first piece*, to send it again, was rejected: it would help a body of one piece alone, which fits in memory.
+
+**So the head goes first, and the source is asked once it has gone**, and once the client has looked whether the server said something.
+A slow source's server knows what is coming meanwhile, and can refuse it.
+It costs a packet, and with it Nagle's algorithm would have held the next small part until the server had acknowledged the head, so the client's sockets have `TCP_NODELAY` now, for every request: each write is a whole part already.
+
+### An early answer
+
+A server may answer before it has the body, as with a 413, a 401 or a redirect.
+The client listens as it sends, before each question to the source and while it waits for the source or for room in the socket, and the answer reaches the caller.
+
+- **A status of 300 or more ends the body.**
+  The source isn't asked again, and the answer is read.
+  RFC 9112 (9.5) has a client stop at an answer that says the server doesn't want the body; curl stops at 300, and Go's HTTP/2 client above 299.
+- **After any other the body goes on**, since a server may answer from what it has read so far.
+  Over HTTP/2 the answer is taken meanwhile, as for a whole body ("Streams from several threads" in `http2.md`), and an answer that has ended ends the body too.
+  Over HTTP/1.1 only its head is, and the rest waits until the body has gone, so a server that sends back all that it reads runs into `write_timeout` there once the sockets are full; it does with `send` too, and such a server is met over HTTP/2.
+- **The connection** of a request that didn't go whole is closed over HTTP/1.1 once the answer has been read, since the server would take the next request for the rest of the body.
+  If the body had gone whole, it is kept as any other.
+  Over HTTP/2 the stream is reset, and the connection goes on.
+
+*Reading the answer to its end only after the body has gone*, as `send` does over HTTP/1.1, was rejected for a source: it may have no end, or be far slower than the refusal.
+`send` is as it was.
+
+### Time, memory and threads
+
+- **`write_timeout` bounds each wait for the server to take more**, and nothing bounds a source, whose time is the program's own: a plain call waits for as long as its source has nothing, and a future can be dropped.
+  Such a wait ends by itself if the server answers or its connection ends.
+- **A source is asked once its last piece has gone to the socket, and over HTTP/2 once the windows have room**, so a body takes the memory of a piece or two and of the connection.
+- **A source is called with no lock held**, and dropped with none, since that is the program's code, which may read another stream of the same connection.
+- **A future whose source always has more gives its thread back** once in 256 KiB, by a `kera_async::Budget` of the body's own (`async.md`, "Bytes that are always there: a budget for reads (#215)"), whether the server takes the bytes as fast or the pieces are empty.
+- **A thread that waits for a source looks at the server each 50 ms**, as those that wait on an HTTP/2 connection do, since std has no wait for a socket and a waker at once; the source's waker ends the wait at once.
+  One that waits for room in an HTTP/1.1 socket does the same, by a shorter timeout for that write.
+
+### What the tests look for
+
+All of it is proved memory safe, with no contract, no answer by hand, no `unproved` and no `axioms`, and `upload_tests.rs` asks by a thread and by a future over both protocols, of servers that tell what they got: what was sent and how it was framed, each way in which a body goes wrong, when the source is asked, when a request goes again, early answers, and a future dropped at each of its waits.
+`keratine-tls` has a body of 12 MB, and one that fails, over TLS and in cleartext, to `App::upload`'s sinks.
+Bugs were planted, one at a time with the crate unproved:
+
+| Bug | Refused by |
+|---|---|
+| The piece that completes the length goes at once | `a_body_whose_source_fails_never_looks_whole` and two more |
+| A head that says there is no body goes at once | the same, and `a_body_of_another_length_than_was_said_never_looks_whole` |
+| A shorter body, or a longer one, is taken for whole (two bugs) | `a_body_of_another_length_than_was_said_never_looks_whole` |
+| A piece of no bytes is a chunk | `a_body_goes_with_the_length_that_was_said_or_without`, `keratines_server_takes_what_is_made` |
+| A request goes again though its source has begun, or never does (two bugs) | `a_request_goes_again_only_while_its_source_is_untouched` |
+| The connection of a request that didn't go whole is kept | `a_refusal_that_comes_early_is_returned_and_ends_the_body`, `a_refusal_is_heard_while_the_source_has_nothing` |
+| Over HTTP/1.1 nobody listens until the body has gone | the same two and four more |
+| A future over HTTP/1.1 waits for room, or for its source, and not for an answer (two bugs) | `a_refusal_that_comes_early_is_returned_and_ends_the_body` for the first, `a_refusal_is_heard_while_the_source_has_nothing` and three more for the second |
+| Over HTTP/2 nobody listens before a question to the source, or none does once the answer's head has come (two bugs) | `a_connection_that_ends_ends_an_upload_whose_source_has_nothing`, `a_body_and_an_answer_made_of_it_go_at_once_over_http2`, and four more for the first |
+| No status ends a body, or 200 does (two bugs) | `a_refusal_that_comes_early_is_returned_and_ends_the_body` and two more for the first, `an_answer_that_is_no_refusal_lets_the_body_go_on` and three more for the second |
+| A source is asked at a shut window | `a_source_is_asked_only_when_the_windows_have_room` |
+| A source's waker isn't the future's, over either protocol (two bugs) | `a_source_that_has_nothing_yet_is_waited_for` and four more |
+| A future counts nothing that its source made, over either protocol (two bugs) | `a_source_that_never_waits_gives_a_futures_thread_back` |
+| `write_timeout` begins again at each look | `a_server_that_takes_nothing_ends_the_request_at_write_timeout`, which waits for ever |
+| A source outlives its body, or is dropped with the connection's lock held (two bugs) | `a_body_and_an_answer_made_of_it_go_at_once_over_http2` for the first, `a_source_that_holds_another_stream_of_the_connection_is_dropped_with_no_lock_held` for the second |
+| Nagle's algorithm is on | `small_parts_dont_wait_until_the_server_has_acknowledged_the_last` |
+
+One makes no test fail: the time that a source took counts against `write_timeout` for its next piece, which shows only if another stream takes the connection's window in between.
+Two bugs of the first draft were found by reading it, and got a test each, which failed before the repair: a future that spun while another request's bytes filled the socket (`a_full_socket_that_another_request_filled_is_waited_for_with_the_thread_free`), and one that never ended once its connection had failed (`a_connection_that_ends_ends_an_upload_whose_source_has_nothing`).
+`upload_tests.rs` ran ten times with 16 tests at once, and twice on two processors beside three busy loops, without a failure.
+
+**Measured** on 27 December 2026: `bazel run //keratine-client:upload` sent a form with a file of 64 MiB to `example-stream`'s `/form-sha256` in a control group of 16 MiB, by a thread and by a future, with a length and without: over HTTP/1.1 with at most 1.4 MB resident, and over HTTP/2 and TLS with at most 4.2 MB, and each answer was the file's hash ("A form larger than the client's memory, sent as it is made (#221)" in `load.md`).
+`example-stream` serves HTTPS for it, with `--cert` and `--key`, since the client speaks HTTP/2 over TLS alone.
+
+On the same day it sent that form to nginx 1.31.11 in Docker, over HTTP/1.1 and over HTTP/2 and TLS, in the same four ways.
+Where `client_max_body_size` was 1 MiB, it got nginx's 413 within 12 ms each time, by the length at the head and by the bytes that came of a body with none; where nginx answers 307 at once it got that; and where nginx passed the body on, all of its 67,109,192 bytes had come, by nginx's own count.
+`bazel run //keratine-client:live_check` and those of `keratine-libsql` and `keratine-migrate` against `sqld`, which use the client, still passed.
+
+Left for later: `Expect: 100-continue`, by which a server refuses before any of the body is sent.
 
 ## Names on Cloud Run's first generation (#49)
 

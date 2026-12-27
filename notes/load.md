@@ -1699,3 +1699,20 @@ The other two runs, at a load average of 49 to 62 and of 42 to 65, had the same 
 - **Whether `turn` writes as many rows as the others isn't settled.**
   With 8 writers on 2 workers it was level twice and wrote 95 a second against 163 and 189 in the third run, whose quartiles (66 to 119 against 107 to 315 and 127 to 251) hardly overlap `plain`'s; the disk's sync, which other builds shared, sets that rate.
 - `/health`'s p99 beside writers was a little shorter with `thread` in five of the six pairs with `turn`, since a commit's sync holds a worker there.
+
+## A form larger than the client's memory, sent as it is made (#221)
+
+Measured on 27 December 2026 on the 8-core laptop, a Core Ultra 7 258V with Linux 7.0, at a load average of 7, with `example-stream` and `//keratine-client:upload` at `--config=release`.
+The client sent a form of a text and a file of 67,108,864 random bytes to `/form-sha256`, in a control group of its own that lets it have 16 MiB and no swap (`systemd-run --user --scope -p MemoryMax=16M -p MemorySwapMax=0`).
+Its peak is its `VmHWM`, which it prints.
+Every answer was `sha256sum`'s hash of the file.
+
+| One run of each | HTTP/1.1, in cleartext | HTTP/2, over TLS |
+|---|---|---|
+| By a thread, with a length | 1.2 MB | 4.1 MB |
+| By a thread, without one | 1.3 MB | 4.1 MB |
+| By a future, with a length | 1.3 MB | 2.2 MB |
+| By a future, without one | 1.4 MB | 4.2 MB |
+
+The one server that took all eight stood at 11.3 MB at its highest.
+How fast they went wasn't looked at.

@@ -7,7 +7,8 @@ use std::thread;
 use std::time::Duration;
 
 use keratine::{body_channel, event_stream, App, Event, HttpError, Listen, Method, Request, Response, Server, ServerConfig, Upload};
-use keratine_client::{ClientError, StreamingResponse};
+use kera_async::{block_on, Reactor};
+use keratine_client::{ClientError, RequestBody, StreamingResponse};
 
 use crate::tests::{client, tls, tls_port};
 
@@ -120,6 +121,67 @@ fn a_body_larger_than_the_limit_of_any_other_goes_to_its_handler_in_pieces() {
     }
     // A record of TLS holds 16 KiB, and a turn ends with the one that fills its room.
     assert!(longest.load(Ordering::SeqCst) <= 96 * 1024, "{:?}", longest);
+    server.stop();
+}
+
+/// Says when the sink that has it is dropped, without its end if it is short.
+struct Counted(Arc<Mutex<Vec<(usize, bool)>>>, usize, bool);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().push((self.1, self.2));
+    }
+}
+
+#[test]
+fn a_body_is_made_at_one_end_and_taken_at_the_other_as_it_goes() {
+    let taken = Arc::new(Mutex::new(Vec::new()));
+    let counts = taken.clone();
+    let mut app = App::new();
+    app.upload(Method::Post, "/count", 1 << 30, move |_: &Request| {
+        let piece = |counted: &mut Counted, piece: &[u8]| {
+            counted.1 += piece.len();
+            Ok(())
+        };
+        let end = |counted: Counted| {
+            let mut counted = counted;
+            counted.2 = true;
+            Ok(Response::text(format!("{}", counted.1)))
+        };
+        Ok(Upload::fold(Counted(counts.clone(), 0, false), piece, end))
+    });
+    let server = serve(app);
+    let reactor = Reactor::start().unwrap();
+    for (http2, origin) in ways(&server) {
+        let client = client(http2);
+        let request = keratine_client::Request::post(&format!("{}/count", origin)).unwrap();
+        for by_future in [false, true] {
+            let send = |body: RequestBody| if by_future { block_on(client.upload_async(&reactor, &request, body)) } else { client.upload(&request, body) };
+            for length in [Some(12_000_000), None] {
+                let mut left = 120;
+                let response = send(RequestBody::stream(length, move || {
+                    left -= 1;
+                    Ok(if left >= 0 { Some(vec![left as u8; PIECE]) } else { None })
+                }));
+                assert_eq!(response.unwrap().text().unwrap(), "12000000", "over {}", origin);
+                // One whose source fails is cut to the server, and the next goes on.
+                let mut left = 3;
+                let failed = send(RequestBody::stream(length, move || {
+                    left -= 1;
+                    if left >= 0 { Ok(Some(vec![0; PIECE])) } else { Err("the disk is gone".into()) }
+                }));
+                assert_eq!(failed.unwrap_err(), ClientError::RequestBody(String::from("the disk is gone")));
+            }
+        }
+    }
+    // Each sink was given its end or dropped without it; the last one's connection may have only just ended.
+    let started = std::time::Instant::now();
+    while taken.lock().unwrap().len() < 24 && started.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let taken = taken.lock().unwrap().clone();
+    assert_eq!(taken.iter().filter(|(count, is_whole)| *is_whole && *count == 12_000_000).count(), 12, "{:?}", taken);
+    assert_eq!(taken.iter().filter(|(count, is_whole)| !*is_whole && *count <= 3 * PIECE).count(), 12, "{:?}", taken);
     server.stop();
 }
 

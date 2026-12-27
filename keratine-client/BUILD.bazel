@@ -35,3 +35,22 @@ rattle_binary(
         "@rattle//library/std",
     ],
 )
+
+# Sends a file of any size in a form, made as it is sent, and prints the answer and the most memory that it had, such as to
+# example-stream: `bazel run //keratine-client:upload -- http://127.0.0.1:8080/form-sha256 $PWD/FILE`.
+rattle_binary(
+    name = "upload",
+    root = "live/upload.rs",
+    srcs = ["live/upload.rs"],
+    o3 = select({
+        "//:release_build": True,
+        "//conditions:default": False,
+    }),
+    deps = [
+        ":keratine_client",
+        "//kera-async:kera_async",
+        "//kera-multipart:kera_multipart",
+        "//kera-tls:kera_tls",
+        "@rattle//library/std",
+    ],
+)

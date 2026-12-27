@@ -165,7 +165,7 @@ A `content` or an `end_file` where no file's content goes is a bug of the caller
 **Checked** on 27 December 2026: the loop of the documentation, in a scratch program, wrote a form with a text and a file of 1 GiB to a disk with 472 KB resident at its highest, and the body had the length that was said.
 Python 3's `email` parser, which is no code of ours, read such a form with a file of 9,000,000 random bytes and gave the file's `sha256sum`.
 The body of 1 GiB, posted from that disk by curl to `example-stream`'s `/form-sha256` over HTTP/1.1 and HTTP/2, gave the file's `sha256sum` too.
-Nothing sends such a body as it is made yet: `keratine-client` takes a request's body whole (#221).
+`keratine-client` sends such a body as it is made since #221, with the step of that loop as the closure of a `RequestBody` ("A request's body as it is made (#221)" in `client.md`).
 `keratine` doesn't pass these types on as it does `Form` and `FormReader`, since an application reads forms and its tests write small ones.
 
 ## A request's body as it comes (#188)

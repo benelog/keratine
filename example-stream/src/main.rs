@@ -2,7 +2,8 @@
 //!
 //! `bazel run //example-stream:stream -- [PORT] [WORKERS]` serves on the loopback, on 8080 by default, over HTTP/1.1 and over
 //! HTTP/2 with prior knowledge; an address with its port, as `0.0.0.0:8080`, serves there instead. WORKERS is the server's
-//! default if it isn't given:
+//! default if it isn't given. With `--cert CHAIN_PEM --key KEY_PEM` after them it serves HTTPS too, on 8443 or on
+//! `--https-port`, with HTTP/2 by ALPN:
 //!
 //! - `/export?rows=5&delay=500` is a CSV file, one row at a time, each made once the client has taken the last, after a
 //!   delay that stands for a query. The server pulls it, so it needs no thread of its own.
@@ -27,8 +28,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use kera_sha::{to_hex, Sha256};
 use keratine::{
     event_stream, with, App, BodySource, BodyWaker, Event, EventSender, FormPiece, HandlerResult, HttpError, Method, Piece, Request, Response,
-    ServerConfig, Shutdown, Upload,
+    Listen, ServerConfig, Shutdown, Upload,
 };
+use keratine_tls::Tls;
 
 /// The most seconds that a client which comes back is told of.
 const MOST_MISSED: u64 = 60;
@@ -222,16 +224,40 @@ fn app(listeners: &Listeners, workers: Option<usize>) -> App {
     app
 }
 
+/// Where to listen, and with how many workers, as the command line says.
+fn settings(args: Vec<String>) -> Result<(Vec<Listen>, Option<usize>), String> {
+    let (mut port, mut workers) = (None, None);
+    let (mut cert, mut key, mut https_port) = (None, None, String::from("8443"));
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--cert" => cert = Some(args.next().ok_or("--cert needs a file")?),
+            "--key" => key = Some(args.next().ok_or("--key needs a file")?),
+            "--https-port" => https_port = args.next().ok_or("--https-port needs a port")?,
+            option if option.starts_with("--") => return Err(format!("unknown option: {}", option)),
+            _ if port.is_none() => port = Some(arg),
+            _ if workers.is_none() => workers = Some(arg.parse::<usize>().map_err(|error| format!("the workers `{}`: {}", arg, error))?),
+            _ => return Err(format!("one argument too many: {}", arg)),
+        }
+    }
+    let at = |port: &str| if port.contains(':') { String::from(port) } else { format!("127.0.0.1:{}", port) };
+    let mut listens = vec![Listen::plain(&at(&port.unwrap_or_else(|| String::from("8080"))))];
+    match (cert, key) {
+        (Some(cert), Some(key)) => {
+            let tls = Tls::from_pem_files(&cert, &key).map_err(|error| error.to_string())?;
+            listens.push(Listen::tls(&at(&https_port), tls));
+        }
+        (None, None) => {}
+        _ => return Err(String::from("--cert and --key go together")),
+    }
+    Ok((listens, workers))
+}
+
 fn run() -> std::io::Result<()> {
     let shutdown = Shutdown::subscribe()?;
-    let port = std::env::args().nth(1).unwrap_or_else(|| String::from("8080"));
-    let address = if port.contains(':') { port } else { format!("127.0.0.1:{}", port) };
+    let (listens, workers) = settings(std::env::args().skip(1).collect()).map_err(std::io::Error::other)?;
     let listeners = Listeners::new(unix_seconds());
-    let workers = match std::env::args().nth(2) {
-        Some(count) => Some(count.parse::<usize>().map_err(|error| std::io::Error::other(format!("the workers `{}`: {}", count, error)))?),
-        None => None,
-    };
-    let server = app(&listeners, workers).start_at(&address)?;
+    let server = app(&listeners, workers).serve(listens)?;
     thread::spawn(move || loop {
         thread::sleep(Duration::from_millis(200));
         if let Err(error) = listeners.tell(unix_seconds()) {
@@ -254,6 +280,18 @@ mod tests {
     use super::*;
     use keratine::Form;
     use keratine_test::{TestClient, TestResponse};
+
+    #[test]
+    fn listens_where_the_command_line_says() {
+        let args = |line: &str| line.split_whitespace().map(String::from).collect::<Vec<String>>();
+        for (line, workers) in [("", None), ("0.0.0.0:80", None), ("80 4", Some(4))] {
+            let (listens, given) = settings(args(line)).unwrap();
+            assert_eq!((listens.len(), given), (1, workers));
+        }
+        for line in ["80 four", "80 4 5", "--cert chain.pem", "--key", "--verbose", "--cert missing.pem --key missing.key"] {
+            assert!(settings(args(line)).is_err(), "{}", line);
+        }
+    }
 
     #[test]
     fn exports_every_row() {

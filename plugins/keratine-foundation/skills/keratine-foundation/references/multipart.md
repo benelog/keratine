@@ -109,5 +109,6 @@ while let Some(step) = writer.next()? {                                         
 - An error is final, and the body then lacks its end. So does one whose caller stopped because a file couldn't be read: don't send either as a whole body.
 - The boundary is random, so one outline is for one form; clone it to send the same form again.
 - The writer does no I/O, so an `async fn` can use it too.
+- To send it with `keratine_client`, make the loop's step the closure of a `RequestBody::stream(length, ...)` for `client.upload`, which the keratine-web skill shows in its `client.md`.
 
 The parser is proved to be total, so no body can panic it, and the parts to be the body between its boundaries with nothing left out, wherever the body was cut into pieces.

@@ -18,6 +18,9 @@
 //! `Client::send_streaming` returns once the head has come, with a `StreamingResponse` whose body is an `io::Read` that
 //! reads it as it comes, past `max_body_bytes`.
 //!
+//! `Client::upload` sends a `RequestBody`, which a closure, a reader or a `BodySource` makes as it is sent, in place of one
+//! that is in memory.
+//!
 //! A body is read by its `Content-Length`, as chunks, or until the connection closes. Over TLS, an end without
 //! close_notify is not a clean end, so a body that only the end frames is reported as `ClientError::BodyCut` then,
 //! as is any body that ends before its length or its last chunk.
@@ -26,14 +29,17 @@
 
 #![targets("x86_64-linux")]
 
+mod body;
 mod client;
 mod connection;
 mod error;
 mod h2;
 mod response_head;
 mod streaming;
+mod upload;
 mod url;
 
+pub use body::{BodySource, RequestBody, SourceError};
 pub use client::{Client, ClientConfig, Request, Response};
 pub use error::{ClientError, Phase};
 pub use response_head::{framing, parse_response_head, Framing, HeadError, ResponseHead};
@@ -48,3 +54,5 @@ mod server_tests;
 mod tests_async;
 #[cfg(test)]
 mod budget_tests;
+#[cfg(test)]
+mod upload_tests;

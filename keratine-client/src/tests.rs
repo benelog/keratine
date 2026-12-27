@@ -1157,7 +1157,7 @@ fn http2_fields_follow_the_request() {
         .header("TE", "gzip")
         .header("Accept", " text/html ")
         .header("User-Agent", "mine");
-    let fields = request.h2_fields("keratine-client").unwrap();
+    let fields = request.h2_fields("keratine-client", request.body_length()).unwrap();
     let pairs: Vec<(String, String)> = fields
         .iter()
         .map(|field| (String::from_utf8_lossy(&field.name).to_string(), String::from_utf8_lossy(&field.value).to_string()))
@@ -1174,7 +1174,7 @@ fn http2_fields_follow_the_request() {
     .map(|(name, value)| (name.to_string(), value.to_string()))
     .collect();
     assert_eq!(pairs, expected);
-    assert!(Request::get("https://a/").unwrap().header("Connection", "close").h2_fields("x").is_err());
+    assert!(Request::get("https://a/").unwrap().header("Connection", "close").h2_fields("x", crate::body::BodyLength::Nothing).is_err());
 }
 
 // ---- Bodies read as they come (#44)
