@@ -201,6 +201,38 @@ On 28 December 2026 `curl` 8.18.0 sent a file of 32 MiB with `Expect: 100-contin
 Without the login the first read its 401 with 0 bytes sent and no 100, and the second sent all 33,554,432; with it, each had its 100 and its 200.
 Over HTTP/1.1 `curl` asks for the 100 by itself for a file of that size.
 
+## The example's login: `example-stream --token-file` (#237)
+
+`bazel run //example-stream:stream -- 8080 --token-file FILE` asks every request for `Authorization: Bearer` and the token that FILE holds, by a filter of `before_body`.
+The commands that show it with `curl` are at the head of `example-stream/src/main.rs`.
+A login filter is what most applications write first, and what an example has is copied.
+
+**It is in `example-stream`,** whose `/whole-sha256` takes its body whole, so that the method is what makes the difference: with `before`, the same run sends the body before the 401.
+
+- *`example-todo`* looks more like an application, but its page, the commands in `README.md`, `tools/rollout` and the runs of `load.md` call `/api/todos` with no login, and its page would need somewhere to take a token and keep it.
+- *A starter* is copied by people who don't need it ("Modules to copy: `starter/` (#185)" in `building.md`), and a third one would need a reason of its own.
+
+**It is off unless a file is named,** so that every command that the example had still runs, and the server says at its start which of the two holds.
+A file that is named and can't be read, or holds no word of visible ASCII, stops the start: the login that was asked for is never left off.
+
+- *A token on the command line* was rejected, since every user of the machine reads it in the list of processes.
+- *A variable of the environment* would do as well; a file was taken as `--cert` and `--key` are.
+
+**It is for every path,** by `app.before_body` and not by a group: the example's routes share no prefix, and a route that is added later is behind the login without anyone's remembering it.
+The price is that `/` and `/events` are refused to a browser, which can't send the field by itself.
+
+**It is a check of one shared token, and no session,** since core has none: no user, no expiry, no logout.
+The token is compared by `kera_aead::equal_in_constant_time`, whose time tells the lengths alone.
+No handler takes the user from `guarded`, since there is none to take.
+
+**Tests.**
+One asks the app without a network for the 401s, with their `WWW-Authenticate`, and for the answer with the token.
+Another serves it on the loopback and reads the first line of the answer to a head with `Expect: 100-continue`, a 401 without the token and a 100 with it; with the filter registered by `before` instead, it failed and the other passed.
+
+On 28 December 2026 `curl` 8.18.0 sent a file of 8 MiB with `-T` to `/whole-sha256`.
+Over HTTP/1.1 it asked for the 100 by itself: without the token it read the 401 with no 100 and 0 bytes sent, and with it the 100, the 200 and the file's `sha256sum`.
+Over HTTP/2 it asks for no 100 by itself, and sent all 8,388,608 bytes before its 401; with `-H 'Expect: 100-continue'` it sent 0.
+
 ## Two routes of the same shape (#153)
 
 Two routes of one method with the same shape panic as the second is registered (#153).

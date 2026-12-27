@@ -647,6 +647,7 @@ app.after(|_: &Request, response: Response| {
 ```
 
 - **`before_body` is for a filter that needs the head alone, as a login check does, and `before` for one that may read the body**, as a check of a signature over it.
+  `example-stream` in Keratine's repository has a login filter of a bearer token, behind `--token-file`, with the `curl` runs that show the 401 with no 100.
   Each is registered on `app` or in a group, for the same paths, and returns the same.
 - Every `before_body` filter runs before any `before` filter, an inner group's before the application's own too. Each kind runs from the outside in.
   So a `before_body` filter can't count on a `before` having let the request through; move the outer check to `before_body` as well.

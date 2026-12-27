@@ -406,7 +406,7 @@ These need nothing of the framework.
 | Module | What it shows |
 |---|---|
 | `example-todo` | A JSON API and a page, on any of the four databases |
-| `example-stream` | An export, server-sent events, and uploads of any size, over HTTPS too |
+| `example-stream` | An export, server-sent events, and uploads of any size, over HTTPS too, and behind a login if asked for |
 | `starter/web`, `starter/sqlite` | Applications to copy as the start of a new one |
 
 ## AI coding agents

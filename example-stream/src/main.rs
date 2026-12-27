@@ -19,16 +19,36 @@
 //! - `/form-sha256` hashes each file of a form (`multipart/form-data`), as a page or `curl -F file=@FILE` sends it, up to
 //!   8 GiB in all, of which it holds no more either.
 //! - `/` is a page that shows them, with the browser's `EventSource`, and sends such a form.
+//!
+//! **A login, off unless it is asked for.** With `--token-file FILE` every request needs `Authorization: Bearer TOKEN`,
+//! where TOKEN is what FILE holds, without the whitespace around it. The check is a filter of `before_body`, so a client that
+//! waits with `Expect: 100-continue`, as curl does by itself over HTTP/1.1 for a large file, hears of its 401 before it has
+//! sent any of the body:
+//!
+//! ```sh
+//! openssl rand -hex 32 > token                   # keep it out of the repository
+//! head -c 8M /dev/urandom > big
+//! bazel run //example-stream:stream -- 8080 --token-file $PWD/token
+//! curl -v -T big http://127.0.0.1:8080/whole-sha256                                         # 401, no 100, nothing sent
+//! curl -v -T big -H "Authorization: Bearer $(cat token)" http://127.0.0.1:8080/whole-sha256  # 100 Continue, then 200
+//! ```
+//!
+//! Over HTTP/2, `curl` doesn't ask by itself: give it `-H 'Expect: 100-continue'`, or it sends the body and then reads its 401.
+//!
+//! It is the check of one token that every client shares, and no more: core has no sessions, so there is no login page, no
+//! user, no expiry and no logout. A browser can't send the field on its own, so `/` and `/events` are refused to it while a
+//! token is asked for. A token goes over a network by HTTPS alone, with `--cert` and `--key`.
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use kera_aead::equal_in_constant_time;
 use kera_sha::{to_hex, Sha256};
 use keratine::{
-    event_stream, with, App, BodySource, BodyWaker, Event, EventSender, FormPiece, HandlerResult, HttpError, Method, Piece, Request, Response,
-    Listen, ServerConfig, Shutdown, Upload,
+    event_stream, with, App, BeforeResult, BodySource, BodyWaker, Event, EventSender, FormPiece, HandlerResult, HttpError, Method, Piece, Request,
+    Response, Listen, ServerConfig, Shutdown, Upload,
 };
 use keratine_tls::Tls;
 
@@ -63,6 +83,33 @@ events.addEventListener("welcome", event => add("welcome: " + event.data));
 events.onmessage = event => add(event.lastEventId + ": " + event.data);
 </script>
 "#;
+
+/// Lets a request through if it has the token, and needs nothing of its body to tell.
+fn logged_in(token: &str, req: &Request) -> BeforeResult {
+    // The scheme's name is in either case (RFC 9110, 11.1).
+    let given = req.header("Authorization").and_then(|field| field.split_once(' ')).filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"));
+    let (refusal, challenge) = match given {
+        // `==` would stop at the first byte that differs, and its time would tell a client how far it got. The time of
+        // this one depends on the lengths alone, so it tells the token's length, which is no secret here.
+        Some((_, given)) if equal_in_constant_time(given.trim_start_matches(' ').as_bytes(), token.as_bytes()) => return Ok(None),
+        // RFC 6750, section 3.1, names the error of a token that was given.
+        Some(_) => ("that is not the token", r#"Bearer realm="stream", error="invalid_token""#),
+        None => ("log in first", r#"Bearer realm="stream""#),
+    };
+    // A 401 has to say how to log in (RFC 9110, 11.6.1).
+    Err(HttpError::unauthorized(refusal).with_header("WWW-Authenticate", challenge))
+}
+
+/// The token that a file holds. A file that can't be read, or holds nothing that a header field can carry as one word,
+/// stops the start, so that a login which was asked for is never left off.
+fn read_token(file: &str) -> Result<String, String> {
+    let text = std::fs::read_to_string(file).map_err(|error| format!("the token file {}: {}", file, error))?;
+    let token = text.trim();
+    if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(format!("the token file {} has to hold one word of visible ASCII", file));
+    }
+    Ok(String::from(token))
+}
 
 fn export(req: &Request) -> HandlerResult {
     let rows = req.param("rows").and_then(|rows| rows.parse::<u64>().ok()).unwrap_or(5);
@@ -206,9 +253,13 @@ fn unix_seconds() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
-/// With as many workers as `ServerConfig` has by default if `workers` says nothing.
-fn app(listeners: &Listeners, workers: Option<usize>) -> App {
+/// With as many workers as `ServerConfig` has by default if `workers` says nothing, and with no login if `token` does.
+fn app(listeners: &Listeners, workers: Option<usize>, token: Option<String>) -> App {
     let mut app = App::new();
+    if let Some(token) = token {
+        // For every path, one with no route too. `before` would refuse as well, but only once the body had come.
+        app.before_body(move |req: &Request| logged_in(&token, req));
+    }
     app.get("/export", export);
     app.upload(Method::Put, "/sha256", MOST_HASHED, sha256);
     app.put("/whole-sha256", whole_sha256);
@@ -224,9 +275,16 @@ fn app(listeners: &Listeners, workers: Option<usize>) -> App {
     app
 }
 
-/// Where to listen, and with how many workers, as the command line says.
-fn settings(args: Vec<String>) -> Result<(Vec<Listen>, Option<usize>), String> {
-    let (mut port, mut workers) = (None, None);
+/// What the command line says.
+struct Settings {
+    listens: Vec<Listen>,
+    workers: Option<usize>,
+    /// What every request has to have, if a login was asked for.
+    token: Option<String>,
+}
+
+fn settings(args: Vec<String>) -> Result<Settings, String> {
+    let (mut port, mut workers, mut token) = (None, None, None);
     let (mut cert, mut key, mut https_port) = (None, None, String::from("8443"));
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -234,6 +292,7 @@ fn settings(args: Vec<String>) -> Result<(Vec<Listen>, Option<usize>), String> {
             "--cert" => cert = Some(args.next().ok_or("--cert needs a file")?),
             "--key" => key = Some(args.next().ok_or("--key needs a file")?),
             "--https-port" => https_port = args.next().ok_or("--https-port needs a port")?,
+            "--token-file" => token = Some(read_token(&args.next().ok_or("--token-file needs a file")?)?),
             option if option.starts_with("--") => return Err(format!("unknown option: {}", option)),
             _ if port.is_none() => port = Some(arg),
             _ if workers.is_none() => workers = Some(arg.parse::<usize>().map_err(|error| format!("the workers `{}`: {}", arg, error))?),
@@ -250,14 +309,16 @@ fn settings(args: Vec<String>) -> Result<(Vec<Listen>, Option<usize>), String> {
         (None, None) => {}
         _ => return Err(String::from("--cert and --key go together")),
     }
-    Ok((listens, workers))
+    Ok(Settings { listens, workers, token })
 }
 
 fn run() -> std::io::Result<()> {
     let shutdown = Shutdown::subscribe()?;
-    let (listens, workers) = settings(std::env::args().skip(1).collect()).map_err(std::io::Error::other)?;
+    let Settings { listens, workers, token } = settings(std::env::args().skip(1).collect()).map_err(std::io::Error::other)?;
+    let login = if token.is_some() { "every request needs the token of --token-file" } else { "no --token-file, so no login is asked for" };
+    let _ = writeln!(std::io::stderr(), "stream: {}", login);
     let listeners = Listeners::new(unix_seconds());
-    let server = app(&listeners, workers).serve(listens)?;
+    let server = app(&listeners, workers, token).serve(listens)?;
     thread::spawn(move || loop {
         thread::sleep(Duration::from_millis(200));
         if let Err(error) = listeners.tell(unix_seconds()) {
@@ -280,22 +341,74 @@ mod tests {
     use super::*;
     use keratine::Form;
     use keratine_test::{TestClient, TestResponse};
+    use std::io::Read;
+    use std::net::TcpStream;
 
     #[test]
     fn listens_where_the_command_line_says() {
         let args = |line: &str| line.split_whitespace().map(String::from).collect::<Vec<String>>();
         for (line, workers) in [("", None), ("0.0.0.0:80", None), ("80 4", Some(4))] {
-            let (listens, given) = settings(args(line)).unwrap();
-            assert_eq!((listens.len(), given), (1, workers));
+            let given = settings(args(line)).unwrap();
+            assert_eq!((given.listens.len(), given.workers, given.token), (1, workers, None));
         }
-        for line in ["80 four", "80 4 5", "--cert chain.pem", "--key", "--verbose", "--cert missing.pem --key missing.key"] {
+        for line in ["80 four", "80 4 5", "--cert chain.pem", "--key", "--verbose", "--cert missing.pem --key missing.key", "--token-file", "--token-file missing"] {
             assert!(settings(args(line)).is_err(), "{}", line);
         }
     }
 
     #[test]
+    fn reads_the_token_of_its_file() {
+        let file = format!("{}/token", std::env::var("TEST_TMPDIR").unwrap());
+        for (text, token) in [("s3cret\n", Some("s3cret")), ("", None), (" \n", None), ("two words", None), ("é", None)] {
+            std::fs::write(&file, text).unwrap();
+            let given = settings(vec![String::from("--token-file"), file.clone()]).map(|given| given.token);
+            assert_eq!(given.ok(), token.map(|token| Some(String::from(token))), "{:?}", text);
+        }
+    }
+
+    #[test]
+    fn refuses_a_request_without_the_login_and_answers_one_with_it() {
+        let app = app(&Listeners::new(0), None, Some(String::from("s3cret")));
+        let put = || Request::new(Method::Put, "/whole-sha256").with_body("abc");
+        let missing = app.handle(put());
+        assert_eq!((missing.status().code(), missing.header("WWW-Authenticate")), (401, Some(r#"Bearer realm="stream""#)));
+        for field in ["Bearer s3creT", "Bearer s3cre", "Bearer s3cret1", "Bearer "] {
+            let wrong = app.handle(put().with_header("Authorization", field));
+            let challenge = Some(r#"Bearer realm="stream", error="invalid_token""#);
+            assert_eq!((wrong.status().code(), wrong.header("WWW-Authenticate")), (401, challenge), "{}", field);
+        }
+        // Another scheme is no token at all.
+        assert_eq!(app.handle(put().with_header("Authorization", "Basic s3cret")).status().code(), 401);
+        for field in ["Bearer s3cret", "bearer  s3cret"] {
+            let hash = app.handle(put().with_header("Authorization", field)).body_text();
+            assert_eq!(hash, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n", "{}", field);
+        }
+        // The upload routes, the page and a path with no route are behind it too.
+        for request in [Request::new(Method::Put, "/sha256"), Request::new(Method::Get, "/"), Request::new(Method::Get, "/nothing")] {
+            assert_eq!(app.handle(request).status().code(), 401);
+        }
+    }
+
+    /// Over the network, since `handle` can't tell a filter of `before_body` from one of `before`.
+    #[test]
+    fn refuses_a_client_that_waits_before_it_sends_its_body() {
+        let app = app(&Listeners::new(0), None, Some(String::from("s3cret")));
+        let server = app.serve(vec![Listen::plain("127.0.0.1:0")]).unwrap();
+        for (login, status) in [("", "HTTP/1.1 401 "), ("Authorization: Bearer s3cret\r\n", "HTTP/1.1 100 ")] {
+            let mut client = TcpStream::connect(server.address()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+            let head = format!("PUT /whole-sha256 HTTP/1.1\r\nHost: test\r\n{}Content-Length: 3\r\nExpect: 100-continue\r\n\r\n", login);
+            client.write_all(head.as_bytes()).unwrap();
+            let mut answer = [0; 13];
+            client.read_exact(&mut answer).unwrap();
+            assert_eq!(String::from_utf8_lossy(&answer), status);
+        }
+        server.stop();
+    }
+
+    #[test]
     fn exports_every_row() {
-        let app = app(&Listeners::new(0), None);
+        let app = app(&Listeners::new(0), None, None);
         let mut client = TestClient::new(&app);
         let export = client.get("/export?rows=3&delay=0");
         export.assert_status(200).assert_header("Content-Type", "text/csv; charset=utf-8");
@@ -304,13 +417,13 @@ mod tests {
 
     #[test]
     fn says_a_line_and_is_quiet() {
-        let app = app(&Listeners::new(0), None);
+        let app = app(&Listeners::new(0), None, None);
         assert_eq!(next(&TestClient::new(&app).get("/quiet")), "nothing yet\n");
     }
 
     #[test]
     fn hashes_what_is_sent() {
-        let app = app(&Listeners::new(0), None);
+        let app = app(&Listeners::new(0), None, None);
         // FIPS 180-4's examples: https://csrc.nist.gov/projects/cryptographic-standards-and-guidelines/example-values
         for target in ["/sha256", "/whole-sha256"] {
             let hash = app.handle(Request::new(Method::Put, target).with_body("abc")).body_text();
@@ -320,7 +433,7 @@ mod tests {
 
     #[test]
     fn hashes_the_files_of_a_form() {
-        let app = app(&Listeners::new(0), None);
+        let app = app(&Listeners::new(0), None, None);
         let form = Form::new().with_text("title", "abc").with_file("file", "abc.txt", "text/plain", "abc").with_file("file", "", "", Vec::new());
         let text = String::from(TestClient::new(&app).post_multipart("/form-sha256", &form).text());
         let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -335,7 +448,7 @@ mod tests {
     #[test]
     fn tells_those_that_listen() {
         let listeners = Listeners::new(100);
-        let app = app(&listeners, None);
+        let app = app(&listeners, None, None);
         let mut client = TestClient::new(&app).with_header("Accept-Encoding", "gzip");
         let events = client.get("/events");
         events.assert_status(200).assert_header("Content-Type", "text/event-stream").assert_header("Cache-Control", "no-cache");
@@ -352,7 +465,7 @@ mod tests {
     #[test]
     fn tells_a_client_that_comes_back_what_it_missed() {
         let listeners = Listeners::new(100);
-        let app = app(&listeners, None);
+        let app = app(&listeners, None, None);
         let mut back = TestClient::new(&app).with_header("Last-Event-ID", "98");
         let events = back.get("/events");
         assert_eq!(
