@@ -51,10 +51,10 @@ app.path("/api", |api| {
 });
 ```
 
-The closure gets a `&mut Routes`, which has `route`, `get`, `post`, `put`, `patch`, `delete`, `upload`, `path`, `before` and `after`, each under the prefix, and nothing that sets the application, such as `config` or `on_error`.
+The closure gets a `&mut Routes`, which has `route`, `get`, `post`, `put`, `patch`, `delete`, `upload`, `path`, `before_body`, `before` and `after`, each under the prefix, and nothing that sets the application, such as `config` or `on_error`.
 So a module can take its group as `pub fn routes(api: &mut Routes, todos: TodoRepository)`.
 Inside a group, the pattern `"/"` is the prefix itself.
-Its `before` and `after` are for the paths under the prefix alone ([Filters](#filters)).
+Its `before_body`, `before` and `after` are for the paths under the prefix alone ([Filters](#filters)).
 
 ## Handlers and state
 
@@ -302,7 +302,7 @@ app.upload(Method::Put, "/files/{name}", 8 << 30, with(&files, |files: &Files, r
 ```
 
 - `max_bytes` is this route's own limit, a `u64`, in place of `max_body_bytes`: 413 before the handler runs when `Content-Length` says more, and in the middle when a body without one passes it.
-- The handler, the `before` filters and `guarded` see the head alone, so a request that they refuse is refused before its body is sent, and a client that waits for `100 Continue` gets it only once the handler has returned a sink. `guarded(guard, handler)` and `with(&state, handler)` work as for any handler.
+- The handler, the `before_body` and `before` filters and `guarded` see the head alone, so a request that they refuse is refused before its body is sent, and a client that waits for `100 Continue` gets it only once the handler has returned a sink. `guarded(guard, handler)` and `with(&state, handler)` work as for any handler.
 - A piece is what has come: at most some 64 KiB, never empty, cut anywhere (in the middle of a line or of a UTF-8 character), and borrowed for the call alone.
 - A worker is held only while a piece is handled, so uploads don't use up `workers`. The next piece is read when the last has been taken, so a slow handler holds its client back.
 - The state is dropped without the end when the client leaves halfway, stops sending for `body_timeout` (408), passes the limit, or a piece fails. Undo there, in the state's `Drop`, what only a whole body should leave, as `Draft` above removes its file unless `keep` was called; the drop runs on a worker, or, once `stop_timeout` has run out, before `stop` returns, which waits up to 250 ms for one that a worker has in hand.
@@ -627,6 +627,9 @@ app.before(|req: &Request| {
     if req.header("X-Api-Key") == Some("secret") { Ok(None) } else { Err(HttpError::unauthorized("no key")) }
 });
 
+// The same for a filter that needs nothing of the body: a client that waits to send it hears of a refusal first.
+app.before_body(|req: &Request| if req.header("Authorization").is_some() { Ok(None) } else { Err(HttpError::unauthorized("log in first")) });
+
 // In a group, for its prefix and every path under it. Ok(Some(response)) answers in place of the handler.
 app.path("/admin", |admin| {
     admin.before(|req: &Request| match req.cookie("session") {
@@ -643,15 +646,27 @@ app.after(|_: &Request, response: Response| {
 });
 ```
 
+- **`before_body` is for a filter that needs the head alone, as a login check does, and `before` for one that may read the body**, as a check of a signature over it.
+  Each is registered on `app` or in a group, for the same paths, and returns the same.
+- Every `before_body` filter runs before any `before` filter, an inner group's before the application's own too. Each kind runs from the outside in.
+  So a `before_body` filter can't count on a `before` having let the request through; move the outer check to `before_body` as well.
+- A `before_body` filter runs once for each request, whatever its route: also for one of `app.upload`, for an async handler, for a path with no route, and for a request with no body.
+  `req.body()` is always empty in it, and so are `form_param` and the form's part of `param`, even where the body has come, so that its first test shows that it needs the body.
+- What it gains is for a client that sends `Expect: 100-continue` and waits, as `curl` does by itself over HTTP/1.1 with a large file: it gets the filter's 401 with nothing of its body sent, and is told to send it once every `before_body` filter has let the request through.
+  Any other client's body is on its way already; it is read whole first, up to `max_body_bytes`, and then the filters run, so an HTTP/1.1 connection is kept after a refusal.
+  An `app.upload` route runs its filters and its handler on the head whether or not the client waits.
+- For a client that waits, the 413 for its `Content-Length` and the 503 for want of room come before the filter, and nothing of the request has begun then.
+  Once the filter has let it through, a body that then turns out too long, too late (408), malformed or without room is answered through `on_error` and the `after` filters, and an observer hears of it as `finished` with that error, as on an `app.upload` route. `elapsed` and the request log's time have the wait for the body in them.
+- What a `before_body` filter leaves in a thread-local doesn't reach the handler if the client waited, since that may run on another worker.
 - `before` filters run from the outside in: those of `app`, then an outer group's, then an inner one's, wherever each was registered.
   `after` filters run from the inside out, so those of `app` see the response last.
   Filters of one prefix run in the order they were registered, `before` and `after` alike.
 - A `before` filter returns `Result<Option<Response>, HttpError>`, which `BeforeResult` names.
   Its error goes where a handler's goes: to `on_error`, or the default page, then through the `after` filters, and to an observer as `Outcome::error`; a `DbError` passed on with `?` is a 500 whose message is in the log alone.
   So a filter passes on a function that checks the session with `?`, and builds a `Response` only for what is no error, such as a redirect to a login page.
-- A `before` filter runs before the router looks, so it guards a path with no route too, and it cannot read path parameters.
-- A `before` filter finds the whole body in `req.body()`, but for two kinds of request, whose body it finds empty: one for an `app.upload` route, and one with `Expect: 100-continue` whose path has no route, or none for its method. That client waits to hear whether to send its body, and gets the filter's answer, the 404 or the 405 (or an `OPTIONS`' 204) in place of the `100`. An `after` filter, `on_error` and an observer find it empty there too. So give a path whose answer needs the body a route, and don't answer it from a `before` filter. With a route, or without the field, or over HTTP/1.1 with some of the body sent along with the head, the body is there as ever.
-- If a `before` filter answers, the ones after it don't run, and every `after` that is for the path does.
+- A filter of either kind runs before the router looks, so it guards a path with no route too, and it cannot read path parameters.
+- A `before` filter runs once the body has come, and finds the whole of it in `req.body()`, but for two kinds of request, whose body it finds empty: one for an `app.upload` route, and one with `Expect: 100-continue` whose path has no route, or none for its method. That client waits to hear whether to send its body, and gets the filter's answer, the 404 or the 405 (or an `OPTIONS`' 204) in place of the `100`. An `after` filter, `on_error` and an observer find it empty there too. So give a path whose answer needs the body a route, and don't answer it from a `before` filter. With a route, or without the field, or over HTTP/1.1 with some of the body sent along with the head, the body is there as ever.
+- If a filter of either kind answers, the ones after it don't run, and every `after` that is for the path does.
 - A group's filter goes by the path and not by where a route was registered: `/admin`, `/admin/`, `/admin/users`, a path under `/admin` with no route, and a route that `app.get("/admin/x", ...)` added are all its, and `/administrators` is not.
   A path is decoded first, so `/%61dmin/users` is under `/admin`, and so is `/admin%2Fusers`, which a wildcard route beside the group would give its handler as `admin/users`.
 - A group may hold filters alone, to guard paths whose routes are elsewhere: `app.path("/files/private", |files| { files.before(guard); })`.
@@ -678,8 +693,8 @@ app.post("/items/{id}", guarded(with(&users, current_user), with(&items, rename)
 
 - The session is looked up once for each request, and the handler can't be registered without a guard that gives its `User`.
 - The guard's error answers as the handler's own does, through `on_error`, and the handler does not run.
-- The guard is part of its route: it can read path parameters, an observer sees the route's pattern with its error, and it guards no other path. A path with no route is a 404 without it.
-  To refuse every path under a prefix, use a group's `before`; with both on one route, the session is looked up twice, so give a group whose routes are all guarded no such filter.
+- The guard is part of its route: it runs once the body has come (but on an `app.upload` route), can read path parameters, an observer sees the route's pattern with its error, and it guards no other path. A path with no route is a 404 without it.
+  To refuse every path under a prefix, or before a waiting client sends its body, use a group's `before_body`; with both on one route, the session is looked up twice, so give a group whose routes are all guarded no such filter.
 - `T` is owned: it can't borrow from the request.
 - Two guards for one route are one function that calls both and returns a tuple, where the second can use what the first found, and the handler takes the tuple apart:
 
@@ -720,7 +735,7 @@ app.path("/open", |open| {
 - An origin is written as a browser sends it: scheme, host and a port that isn't the scheme's own, in lowercase, with no slash at the end and no `*` in it.
   `https://app.example.com/`, `https://app.example.com:443`, `https://*.example.com` and `null` panic at startup, and so do `any()` with `credentials()`, and `*` among the headers with `credentials()`.
 - A preflight (an `OPTIONS` with `Origin` and `Access-Control-Request-Method`) gets a 204 under every path that the call covers, a path with no route included, and also where a login check of the application or of a group runs first.
-  Call `add_to` before the other `before` filters to spare them the preflights.
+  Call `add_to` before the other `before` filters to spare them the preflights. A `before_body` filter sees each preflight all the same, and what it answers is replaced by the 204.
   Any other `OPTIONS` still gets its `Allow`.
 - Every response has the headers, a 401, a 404 and a 500 included, but for those that the server sends before a request is whole, such as a 413, which pass no filter and look like a network failure to the page.
 - With a list, every response says `Vary: Origin`; with `any()`, `Access-Control-Allow-Origin` is `*` for every request and nothing varies.
@@ -794,11 +809,11 @@ server.join();                            // waits for it; server.stop() ends it
 - A connection to which nothing is sent, as while a streamed body is quiet, is covered too: Linux probes it (`SO_KEEPALIVE`) after 30 quiet seconds, and ends it once its client hasn't been heard of for those 61 s, or some 10 s more; a shorter `write_timeout` shortens both, and with one of more than about 7 minutes it takes about 70 s. A client that is alive answers by its kernel, even if its program is suspended, and keeps a quiet body for as long as it likes; one whose machine sleeps, or is off the network for longer than that, loses it. Behind a proxy it is the proxy that answers.
 - Port 0 picks a free port, which `server.port()` tells and the log shows; a test that needs a real socket uses it.
 - `stop` stops the server within `stop_timeout`; see [Stopping](#stopping).
-- With `http2` on, a connection that opens with HTTP/2's preface (`curl --http2-prior-knowledge`) is served over HTTP/2, and others over HTTP/1.1 as before. Handlers, filters and observers see the same `Request`: `:authority` arrives as `Host`, split `cookie` fields as one. A malformed HTTP/2 head is reset with `PROTOCOL_ERROR`; what HTTP/1.1 answers with 400, 408, 413 or 501 is answered alike, and a client that waits with `Expect: 100-continue` gets the interim `100` over both, or, if its head is refused (400, 413, 501, 503) or no route takes it (404, 405, or a `before` filter's answer), that answer alone, before it sends its body; an HTTP/1.1 connection closes after it.
+- With `http2` on, a connection that opens with HTTP/2's preface (`curl --http2-prior-knowledge`) is served over HTTP/2, and others over HTTP/1.1 as before. Handlers, filters and observers see the same `Request`: `:authority` arrives as `Host`, split `cookie` fields as one. A malformed HTTP/2 head is reset with `PROTOCOL_ERROR`; what HTTP/1.1 answers with 400, 408, 413 or 501 is answered alike, and a client that waits with `Expect: 100-continue` gets the interim `100` over both, or, if its head is refused (400, 413, 501, 503) or a `before_body` filter refuses it, or no route takes it (404, 405, or a `before` filter's answer), that answer alone, before it sends its body; an HTTP/1.1 connection closes after it.
 - HTTPS comes from `keratine-tls` (`@keratine//keratine-tls:keratine_tls`), a crate beside core, with a P-256 certificate and its chain in PEM; see [HTTPS](#https).
 - A plain handler blocks its worker, so `workers` is also the most of them running at once, and one that waits on a slow service holds one for that long ([How many workers](#how-many-workers)). An [async handler](#an-async-handler) holds one only while it runs, and not while it waits.
 - When every worker is held, what a client sends waits unread, and its response comes late, once a worker is free. If its time (`head_timeout`, `body_timeout`, or `idle_timeout` and `head_timeout` on a kept-alive connection) runs out meanwhile, it waits up to `body_timeout` more, 70 s in all for a new connection by default, and then gets 503 with `Retry-After: 1`, over HTTP/1.1 and HTTP/2, with no handler run; observers hear of that one as `Refused`. Only a client whose TLS handshake no worker got to is closed without a response. A client that sent nothing, or stopped halfway, is closed or answered 408 on time as ever. The log has a `WARN` with their counts to `keratine.server`, a line a second at most, as `keratine: no worker read what clients had sent before their time ran out: …`: raise `workers`, or bound what the handlers wait for. For a 503 sooner, lower `body_timeout`.
-- A 503 for `max_buffered_bytes`, `max_queued_requests` or a wait for a worker is refused before any filter or handler runs, and observers hear of it as `Refused`, as of a 413; over HTTP/1.1 the connection closes after it.
+- A 503 for `max_buffered_bytes`, `max_queued_requests` or a wait for a worker is refused before any filter or handler runs, and observers hear of it as `Refused`, as of a 413, unless a `before_body` filter let the request through before its body came; over HTTP/1.1 the connection closes after it.
 - Over HTTP/1.1, a client that sends its whole body before it reads still sees a refusal (400, 408, 413, 431, 503): the server answers, ends its side, and drops what still comes until the client closes, sends nothing for a second, or `body_timeout` is up. Such a connection counts against `max_connections`, holds no worker and no `max_buffered_bytes`, and `stop` doesn't wait for it. Nor does an HTTP/2 connection that broke the protocol hold any, but for the bodies that handlers have in hand.
 - An address that can't be opened comes back from `start`, `start_at` and `serve` as an `io::Error` that names it, as `cannot listen on 0.0.0.0:8080: Address already in use (os error 98)`. Its `kind()` is the cause's, such as `AddrInUse` or `PermissionDenied`, and its `raw_os_error()` is `None`.
 - The parser refuses what two HTTP implementations could read two ways: `Content-Length` with `Transfer-Encoding`, conflicting lengths, whitespace before a header's colon, folded lines, two `Host` fields (over HTTP/2 too), HTTP/1.1 without one, and an absolute-form target (`GET http://a/x`) whose authority has no host or has user information. Those get a 400 before any filter runs.
@@ -905,9 +920,9 @@ app.observe(Slow);
 `Outcome` has `response`, `route` (the pattern that ran, such as `/api/todos/{id}`, or `None`), `error` and `elapsed`, which for a body made as it is sent is the time to its head.
 `started(&self, &Request)` and `refused(&self, &Refused)` have empty defaults; `refused` is called for a request that the server answered before it was whole.
 `Refused` has `status`, `method` and `target` (`None` if the head couldn't be read), `peer`, `is_secure`, with `scheme()` over it as `Request` has, and `elapsed`.
-`started` and `finished` come on the thread that runs the request, with nothing else on it in between, but on a route of `app.upload`, whose pieces go to whichever worker is free, and on one of an async handler, whose future any worker polls.
+`started` and `finished` come on the thread that runs the request, with nothing else on it in between, but on a route of `app.upload`, whose pieces go to whichever worker is free, on one of an async handler, whose future any worker polls, and between a `before_body` filter and the rest for a client that waited to send its body.
 There the server calls `set_aside(&self) -> Option<Box<dyn Any + Send>>` as it lets go of the request on a thread, and `take_up(&self, kept)` with what it gave on the next, so an observer that keeps something in a thread-local moves it with them; both do nothing by default.
-An upload whose client left halfway, or an async handler whose client left while it waited, has no `finished`.
+An upload whose client left halfway, an async handler whose client left while it waited, and a request whose client left once a `before_body` filter had let it through, before its body was whole, have no `finished`.
 An observer must not panic.
 
 ## Compression

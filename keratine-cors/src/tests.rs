@@ -152,7 +152,12 @@ fn a_preflight_passes_a_login_check_wherever_it_stands() {
         api.before(refuse);
     });
 
-    for mut app in [after_it, before_it, in_a_group, around_a_group] {
+    // One of the head alone runs before every filter of `before`, `Cors`' own too (#234).
+    let mut of_the_head = App::new();
+    listed().add_to(&mut of_the_head);
+    of_the_head.before_body(refuse);
+
+    for mut app in [after_it, before_it, in_a_group, around_a_group, of_the_head] {
         add_routes(&mut app);
         assert_preflight_passes(&app.handle(preflight(PAGE, "/api/todos/1")));
         // The request that follows it is checked, and the page can read why it was refused.

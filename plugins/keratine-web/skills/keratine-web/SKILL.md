@@ -181,10 +181,10 @@ app.path("/api", |api| {
 });
 
 // Filters: a `before` goes on with Ok(None), answers in place of the handler with Ok(Some(response)), or fails with
-// `?` as a handler does, and an `after` sees every response.
+// `?` as a handler does, and an `after` sees every response. A `before_body` is a `before` that needs the head alone.
 // In a group they are for the paths under its prefix, and on `app` for every request.
 app.path("/admin", |admin| {
-    admin.before(|req: &Request| match req.cookie("session") {     // /admin, /admin/ and everything below
+    admin.before_body(|req: &Request| match req.cookie("session") {     // /admin, /admin/ and everything below
         Some(_) => Ok(None),
         None => Ok(Some(Response::redirect("/login"))),
     });
@@ -269,7 +269,8 @@ The keratine-foundation skill has the rest of `kera_json`.
 - HEAD is answered by the GET route, unless the path has a HEAD route. A path that matches under other methods answers 405 with `Allow`, and OPTIONS on it answers 204 with `Allow`.
 - `before` filters run before routing, so they guard paths with no route too. A `before` or an `after` of a group is for the group's prefix and every path under it, by segment (`/admin` covers `/admin/x` and not `/administrators`) and however the path is percent-encoded, also for routes that were registered outside the group. There is no `before_path`: a filter for some paths goes in a group.
 - `app`'s `before` filters run first, then an outer group's, then an inner one's; `after` filters run the other way round, `app`'s last. Within one prefix, both run in the order they were registered.
-- A `before` filter returns `Result<Option<Response>, HttpError>`, and its error is answered, logged and observed as a handler's is: through `on_error` if there is one, and a 5xx with its message in the log alone.
+- A check that needs nothing of the body, as a login check, goes in `before_body`, on `app` or in a group: a client that waits with `Expect: 100-continue` is refused before it sends its body. It finds `req.body()` empty always, and all such filters run before every `before`. One that reads the body, as a signature's check, goes in `before`.
+- A `before` or `before_body` filter returns `Result<Option<Response>, HttpError>`, and its error is answered, logged and observed as a handler's is: through `on_error` if there is one, and a 5xx with its message in the log alone.
 - A filter can't hand a handler anything. `guarded(guard, handler)` does: the guard's value is the handler's second argument, its error answers as the handler's own does, and the handler can't be registered without it. Two guards are one closure that returns a tuple; [references/web.md](references/web.md#filters) shows both.
 - `app.after` sees every response that `App::handle` makes: a handler's, a `before` filter's, an error page's. It has to return a response.
 - `Response` is a value: each `with_` method returns the changed response, so a call whose result is dropped changes nothing.

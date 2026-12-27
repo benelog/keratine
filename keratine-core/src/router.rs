@@ -182,8 +182,8 @@ pub(crate) struct PathSegments<'r> {
 }
 
 impl<'r> PathSegments<'r> {
-    pub(crate) fn of(request: &'r Request) -> PathSegments<'r> {
-        let raw = split_path(request.raw_path());
+    pub(crate) fn of(raw_path: &'r str) -> PathSegments<'r> {
+        let raw = split_path(raw_path);
         let mut segments = Vec::with_capacity(raw.len());
         let mut has_encoded_slash = false;
         for segment in &raw {

@@ -112,6 +112,10 @@ impl Request {
         std::mem::take(&mut self.body)
     }
 
+    pub(crate) fn put_body(&mut self, body: Vec<u8>) {
+        self.body = body;
+    }
+
     pub(crate) fn set_path_params(&mut self, params: Vec<(String, String)>) {
         self.path_params = params;
     }

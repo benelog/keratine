@@ -20,7 +20,9 @@
 //! oldest one, if its head says how long it is, grows with what has come (`grant_windows`). A client that holds its body
 //! back with `expect: 100-continue` is told to send it by an interim 100, once the head is accepted, by the caller's
 //! `HeadCheck` too if it set one, and the body has its room; or it isn't, where the `HeadCheck` says that the answer
-//! needs no body (`wants_body`).
+//! needs no body (`wants_body`). Where it says that the caller looks at the head first (`looks_first`), the head is given
+//! out as `Event::Check`, the caller answers it or says `accept_body`, and only then does the client get its 100; the body
+//! follows whole, as `Event::Body`.
 //!
 //! A body needn't fit in memory: a request whose head the caller's `HeadCheck` says to give in pieces is given out as
 //! `Event::Head` before its body, and the caller takes that with `take_body` as it comes. What it hasn't taken is held to
@@ -122,6 +124,14 @@ pub enum Event {
     /// Or one whose client waits for a 100 and whose body the `HeadCheck` said that nobody wants: the caller answers it
     /// without the body, as `accept_body` and `take_body` find none, and what comes of it is dropped.
     Head { stream: u32, head: RequestHead },
+    /// The head of a request whose client waits for a 100, whose body the caller takes whole, and which the `HeadCheck` said
+    /// that the caller looks at first. Its body has its room. The caller answers it without the body, whose rest is dropped
+    /// then, or says that it wants the body with `accept_body`, after which it comes as `Event::Body`. The client's time for
+    /// the body runs from `accept_body` on.
+    Check { stream: u32, head: RequestHead },
+    /// The body of a request that came as `Check` and that the caller accepted, for it to answer with `respond`: whole, or
+    /// why it never will be, in which case what more comes of it is dropped, as for `TooLarge`.
+    Body { stream: u32, body: Result<Vec<u8>, Shortfall> },
     /// A request whose body is longer than `max_body_bytes`, or whose `content-length` says it will be; the rest of
     /// it is dropped, and once the response has ended the stream is reset with `NO_ERROR` (8.1).
     TooLarge { stream: u32, head: RequestHead },
@@ -141,12 +151,25 @@ impl Event {
         match self {
             Event::Request { stream, .. }
             | Event::Head { stream, .. }
+            | Event::Check { stream, .. }
+            | Event::Body { stream, .. }
             | Event::TooLarge { stream, .. }
             | Event::TimedOut { stream, .. }
             | Event::Busy { stream, .. }
             | Event::Refused { stream, .. } => *stream,
         }
     }
+}
+
+/// Why the body of a request that came as `Event::Check` never comes whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shortfall {
+    /// It is longer than `max_body_bytes`.
+    TooLarge,
+    /// It didn't come whole within `body_timeout`.
+    TimedOut,
+    /// The connection's `Room` had none for more of it.
+    Busy,
 }
 
 /// What a program asks of a request's head beyond what HTTP/2 does (`set_head_check`), such as a `host` or a method
@@ -171,6 +194,13 @@ pub trait HeadCheck: Send + Sync {
     /// its head alone.
     fn wants_body(&self, _head: &RequestHead) -> bool {
         true
+    }
+
+    /// Whether the caller looks at the head of a request whose client waits for a 100 before that is told to send the body,
+    /// which the caller takes whole. Asked of each such head whose body `wants_body` wants and `takes_pieces` leaves whole.
+    /// If so, and the body's length and its `Room` allow it, the request is given out as `Event::Check`.
+    fn looks_first(&self, _head: &RequestHead) -> bool {
+        false
     }
 }
 
@@ -244,6 +274,16 @@ enum Early {
     Unwanted,
 }
 
+/// Whether the caller looks at a request's head before the client is told to send the body, which it takes whole.
+#[derive(Clone, Copy)]
+enum Look {
+    None,
+    /// It is looking: the head is in its hands. With what ended the body meanwhile, if the client sent it all the same.
+    Now(Option<Shortfall>),
+    /// It wants the body.
+    Done,
+}
+
 /// One of the client's streams.
 struct Stream {
     id: u32,
@@ -285,6 +325,7 @@ struct Stream {
     max_body: u64,
     /// Its body as the caller takes it, if it does so in pieces, and then `body` stays empty.
     pieces: Option<Pieces>,
+    look: Look,
 }
 
 /// How far the caller has taken a body in pieces.
@@ -382,7 +423,8 @@ impl Stream {
 
     /// Whether the client is still sending the request's body, and the server is still taking it.
     fn is_receiving(&self) -> bool {
-        !self.reset && !self.in_hand && !self.refusing && !rules::remote_ended(self.state) && self.head.is_some()
+        let is_ours = self.head.is_some() || matches!(self.look, Look::Done);
+        !self.reset && !self.in_hand && !self.refusing && !rules::remote_ended(self.state) && is_ours
     }
 
     /// Whether the caller takes the request's body in pieces and more of it may come.
@@ -446,14 +488,15 @@ impl Stream {
         std::mem::take(&mut self.body).len()
     }
 
-    /// The response has been handed in: what more comes of a body in pieces is dropped.
-    fn let_request_go(&mut self) {
+    /// The response has been handed in: what more comes of a body in pieces is dropped, and of one that the caller never
+    /// asked for. Gives what `drop_body` does.
+    fn let_request_go(&mut self) -> usize {
         self.in_hand = false;
         self.room = 0;
-        if let Some(pieces) = &mut self.pieces {
-            pieces.arrived.clear();
+        if self.pieces.is_some() || matches!(self.look, Look::Now(_)) {
             self.refusing |= !rules::remote_ended(self.state);
         }
+        self.drop_body()
     }
 
     fn is_done(&self) -> bool {
@@ -827,7 +870,8 @@ impl ServerConnection {
         let Some(at) = self.streams.iter().position(|stream| stream.id == id && stream.in_hand) else {
             return Err(H2Error::UnknownStream);
         };
-        self.streams[at].let_request_go();
+        let held = self.streams[at].let_request_go();
+        self.buffered = self.buffered.saturating_sub(held);
         if self.streams[at].reset {
             self.tidy(now);
             self.settle_room();
@@ -864,7 +908,7 @@ impl ServerConnection {
             return Err(H2Error::UnknownStream);
         };
         let stream = &mut self.streams[at];
-        stream.let_request_go();
+        self.buffered = self.buffered.saturating_sub(stream.let_request_go());
         let result = if stream.reset {
             Err(stream.why_stopped())
         } else {
@@ -880,10 +924,20 @@ impl ServerConnection {
     /// Says that the caller wants the body of a stream that came as `Event::Head`: a client that waits for a 100 is told
     /// to send it, and from now on it may let the caller wait for no more than `body_timeout` at a time.
     ///
+    /// Of one that came as `Event::Check`, it says so too, once: the client is told, has `body_timeout` for the whole of the
+    /// body from now on, and `Event::Body` says what came of it, which `take_events` may have at once if the client didn't
+    /// wait.
+    ///
     /// An error, here and from `take_body`, says that the client reset the stream or that the connection is over. The
     /// caller then lets go of what took the body, and says so with `refuse`, which sends nothing more; until it does, the
     /// stream counts against `max_concurrent_streams`.
     pub fn accept_body(&mut self, id: u32, now: Instant) -> Result<(), H2Error> {
+        let looked_at = |stream: &Stream| stream.id == id && stream.in_hand && matches!(stream.look, Look::Now(_));
+        if self.failure.is_none() {
+            if let Some(at) = self.streams.iter().position(looked_at) {
+                return self.accept_whole(at, now);
+            }
+        }
         let at = self.find_in_pieces(id)?;
         let stream = &mut self.streams[at];
         stream.since = now;
@@ -899,6 +953,32 @@ impl ServerConnection {
         // Once some of the body has come, the client isn't waiting (RFC 9110, 10.1.1).
         if is_awaited && !has_begun {
             self.send_head(id, 100, &[], false);
+        }
+        Ok(())
+    }
+
+    /// The caller has looked at the head of the stream at `at`, and wants its body whole.
+    fn accept_whole(&mut self, at: usize, now: Instant) -> Result<(), H2Error> {
+        let stream = &mut self.streams[at];
+        if stream.reset {
+            return Err(stream.why_stopped());
+        }
+        let Look::Now(shortfall) = std::mem::replace(&mut stream.look, Look::Done) else { return Ok(()) };
+        let id = stream.id;
+        if let Some(why) = shortfall {
+            self.events.push(Event::Body { stream: id, body: Err(why) });
+            return Ok(());
+        }
+        stream.in_hand = false;
+        stream.since = now;
+        if rules::remote_ended(stream.state) {
+            self.give_out(at);
+        } else if stream.received == 0 {
+            // Once some of the body has come, the client isn't waiting (RFC 9110, 10.1.1).
+            self.send_head(id, 100, &[], false);
+        } else {
+            // Its window wasn't given back while the caller looked.
+            self.grant_windows(now);
         }
         Ok(())
     }
@@ -938,6 +1018,12 @@ impl ServerConnection {
     /// that the caller's work on it still has someone to answer.
     pub fn is_in_hand(&self, id: u32) -> bool {
         self.failure.is_none() && self.streams.iter().any(|stream| stream.id == id && stream.in_hand && !stream.reset)
+    }
+
+    /// Whether the stream is still there and neither side has reset it, so that an accepted body (`accept_body`) may still
+    /// come of it, or has.
+    pub fn is_alive(&self, id: u32) -> bool {
+        self.failure.is_none() && self.streams.iter().any(|stream| stream.id == id && !stream.reset)
     }
 
     /// Whether `take_body` has something to say of the stream other than `Waiting`: a piece, a failure, or that it is
@@ -1060,7 +1146,8 @@ impl ServerConnection {
             return;
         }
         if let Some(at) = self.streams.iter().position(|stream| stream.id == id && stream.in_hand) {
-            self.streams[at].let_request_go();
+            let held = self.streams[at].let_request_go();
+            self.buffered = self.buffered.saturating_sub(held);
             self.reset_stream(at, ErrorCode::REFUSED_STREAM);
             self.tidy(now);
         }
@@ -1566,6 +1653,10 @@ impl ServerConnection {
             (Some(check), None) if !block.end_stream => (!is_awaited || check.wants_body(&head), check.takes_pieces(&head)),
             _ => (true, None),
         };
+        let looks_first = match &self.head_check {
+            Some(check) if is_awaited && refusal.is_none() && !block.end_stream && is_wanted && in_pieces.is_none() => check.looks_first(&head),
+            _ => false,
+        };
         let max_body = in_pieces.unwrap_or(self.config.max_body_bytes as u64);
         // What is held of a body in pieces is no more than the stream's window lets the client send.
         let wanted_room = match in_pieces {
@@ -1596,6 +1687,7 @@ impl ServerConnection {
             room: 0,
             max_body,
             pieces: None,
+            look: Look::None,
         });
         let at = self.streams.len() - 1;
         if let Some(status) = refusal {
@@ -1611,6 +1703,8 @@ impl ServerConnection {
             self.give_out_early(at, Early::Busy);
         } else if in_pieces.is_some() {
             self.give_out_head(at, is_awaited, now);
+        } else if looks_first {
+            self.give_out_check(at);
         } else if is_awaited {
             // The client holds the body back until it hears that it is wanted (RFC 9110, 10.1.1). There is one such
             // answer for a stream at most, so `max_concurrent_streams` and `max_resets` bound them as they do streams.
@@ -1749,11 +1843,28 @@ impl ServerConnection {
     /// Gives a whole request out.
     fn give_out(&mut self, at: usize) {
         let stream = &mut self.streams[at];
-        let Some(head) = stream.head.take() else { return };
+        // Of one whose head the caller still looks at, `accept_body` gives the body out.
+        let is_accepted = matches!(stream.look, Look::Done);
+        if stream.head.is_none() && !is_accepted {
+            return;
+        }
         let body = std::mem::take(&mut stream.body);
         self.buffered = self.buffered.saturating_sub(body.len());
         stream.in_hand = true;
-        self.events.push(Event::Request { stream: stream.id, head, body });
+        let id = stream.id;
+        self.events.push(match stream.head.take() {
+            Some(head) => Event::Request { stream: id, head, body },
+            None => Event::Body { stream: id, body: Ok(body) },
+        });
+    }
+
+    /// Gives a request's head out, for a caller that looks at it before the client is told to send the body.
+    fn give_out_check(&mut self, at: usize) {
+        let stream = &mut self.streams[at];
+        let Some(head) = stream.head.take() else { return };
+        stream.look = Look::Now(None);
+        stream.in_hand = true;
+        self.events.push(Event::Check { stream: stream.id, head });
     }
 
     /// Gives a request's head out, for a caller that takes the body in pieces.
@@ -1786,13 +1897,29 @@ impl ServerConnection {
             stream.refusing = true;
             return;
         }
-        let Some(head) = stream.head.take() else { return };
+        let head = stream.head.take();
+        if head.is_none() && matches!(stream.look, Look::None) {
+            return;
+        }
         let held = std::mem::take(&mut stream.body).len();
         self.buffered = self.buffered.saturating_sub(held);
         stream.in_hand = true;
         stream.refusing = true;
         stream.room = 0;
         let id = stream.id;
+        let Some(head) = head else {
+            let shortfall = match why {
+                Early::TimedOut => Shortfall::TimedOut,
+                Early::Busy => Shortfall::Busy,
+                _ => Shortfall::TooLarge,
+            };
+            match &mut stream.look {
+                // `accept_body` says it.
+                Look::Now(ended) => *ended = Some(shortfall),
+                _ => self.events.push(Event::Body { stream: id, body: Err(shortfall) }),
+            }
+            return;
+        };
         self.events.push(match why {
             Early::TooLarge => Event::TooLarge { stream: id, head },
             Early::TimedOut => Event::TimedOut { stream: id, head },

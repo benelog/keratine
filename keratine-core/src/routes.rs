@@ -24,11 +24,11 @@ impl<F> Scoped<F> {
         }
     }
 
-    /// Whether the filter is for `request`, whose path is split at the first filter that has a prefix and kept in
+    /// Whether the filter is for a request of `raw_path`, which is split at the first filter that has a prefix and kept in
     /// `path` for the next.
-    fn is_for<'r>(&self, request: &'r Request, path: &mut Option<PathSegments<'r>>) -> bool {
+    fn is_for<'r>(&self, raw_path: &'r str, path: &mut Option<PathSegments<'r>>) -> bool {
         match &self.prefix {
-            Some(prefix) => path.get_or_insert_with(|| PathSegments::of(request)).is_under(prefix),
+            Some(prefix) => path.get_or_insert_with(|| PathSegments::of(raw_path)).is_under(prefix),
             None => true,
         }
     }
@@ -47,7 +47,10 @@ impl<F> Scoped<F> {
 pub struct Routes {
     /// Every route of the application, whichever group added it, so that one registered twice is found.
     router: Router,
-    /// In the order they run: from the shortest prefix to the longest.
+    /// Those of `before_body`, which all run before any of `befores`. In the order they run: from the shortest prefix to the
+    /// longest.
+    head_filters: Vec<Scoped<Before>>,
+    /// In the order they run, as `head_filters`.
     befores: Vec<Scoped<Before>>,
     /// In the order they run: from the longest prefix to the shortest.
     afters: Vec<Scoped<After>>,
@@ -57,7 +60,7 @@ pub struct Routes {
 
 impl Routes {
     pub(crate) fn new() -> Routes {
-        Routes { router: Router::default(), befores: Vec::new(), afters: Vec::new(), prefix: String::new() }
+        Routes { router: Router::default(), head_filters: Vec::new(), befores: Vec::new(), afters: Vec::new(), prefix: String::new() }
     }
 
     /// `App::route`, under the group's prefix.
@@ -169,17 +172,28 @@ impl Routes {
         self
     }
 
+    /// `App::before_body`, for every path under the group's prefix and the prefix itself, as `before` is. An outer group's
+    /// run before an inner one's, those of one prefix in the order they were added, and all of them, an inner group's too,
+    /// before any filter of `before`.
+    pub fn before_body<F>(&mut self, filter: F) -> &mut Routes
+    where
+        F: Fn(&Request) -> BeforeResult + Send + Sync + 'static,
+    {
+        let scope = self.scope();
+        insert_before(&mut self.head_filters, Scoped { prefix: scope, filter: Box::new(filter) });
+        self
+    }
+
     /// A filter that runs before routing, for every path under the group's prefix and the prefix itself, whether or not
     /// a route is there and wherever it was registered. An outer group's run before an inner one's, and those of one
-    /// prefix in the order they were added. `App::before` says when it finds the request's body empty.
+    /// prefix in the order they were added. `App::before` says when it finds the request's body empty,
+    /// and `before_body` is for one that needs none of it, as a login check.
     pub fn before<F>(&mut self, filter: F) -> &mut Routes
     where
         F: Fn(&Request) -> BeforeResult + Send + Sync + 'static,
     {
-        let added: Scoped<Before> = Scoped { prefix: self.scope(), filter: Box::new(filter) };
-        let depth = added.depth();
-        let at = self.befores.iter().position(|other| other.depth() > depth).unwrap_or(self.befores.len());
-        self.befores.insert(at, added);
+        let scope = self.scope();
+        insert_before(&mut self.befores, Scoped { prefix: scope, filter: Box::new(filter) });
         self
     }
 
@@ -213,17 +227,20 @@ impl Routes {
         }
     }
 
+    /// Runs the filters of `before_body` that are for `request`, until one answers or fails.
+    pub(crate) fn run_head_filters(&self, request: &Request) -> BeforeResult {
+        run(&self.head_filters, request)
+    }
+
+    /// Whether a filter of `before_body` is for a request of this path.
+    pub(crate) fn has_head_filter(&self, raw_path: &str) -> bool {
+        let mut path = None;
+        self.head_filters.iter().any(|filter| filter.is_for(raw_path, &mut path))
+    }
+
     /// Runs the `before` filters that are for `request`, until one answers or fails.
     pub(crate) fn run_befores(&self, request: &Request) -> BeforeResult {
-        let mut path = None;
-        for before in &self.befores {
-            if before.is_for(request, &mut path) {
-                if let Some(response) = (before.filter)(request)? {
-                    return Ok(Some(response));
-                }
-            }
-        }
-        Ok(None)
+        run(&self.befores, request)
     }
 
     /// Runs the `after` filters that are for `request` over `response`.
@@ -231,7 +248,7 @@ impl Routes {
         let mut path = None;
         let mut response = response;
         for after in &self.afters {
-            if after.is_for(request, &mut path) {
+            if after.is_for(request.raw_path(), &mut path) {
                 response = (after.filter)(request, response);
             }
         }
@@ -254,4 +271,24 @@ impl Routes {
     pub(crate) fn pieces_limit(&self, method: Method, raw_path: &str) -> Option<u64> {
         self.router.pieces_limit(method, raw_path)
     }
+}
+
+/// Puts a filter that runs before the handler among those of its kind: behind those of its depth and of the shallower ones.
+fn insert_before(filters: &mut Vec<Scoped<Before>>, added: Scoped<Before>) {
+    let depth = added.depth();
+    let at = filters.iter().position(|other| other.depth() > depth).unwrap_or(filters.len());
+    filters.insert(at, added);
+}
+
+/// Runs those of `filters` that are for `request`, until one answers or fails.
+fn run(filters: &[Scoped<Before>], request: &Request) -> BeforeResult {
+    let mut path = None;
+    for before in filters {
+        if before.is_for(request.raw_path(), &mut path) {
+            if let Some(response) = (before.filter)(request)? {
+                return Ok(Some(response));
+            }
+        }
+    }
+    Ok(None)
 }

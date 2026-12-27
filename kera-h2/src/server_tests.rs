@@ -1612,6 +1612,157 @@ fn a_body_that_the_caller_does_not_want_is_not_asked_for() {
     assert_eq!(requests(&mut server).len(), 1);
 }
 
+/// A `HeadCheck` whose program looks at each head that waits before it asks for the body.
+struct Looking;
+
+impl HeadCheck for Looking {
+    fn refusal(&self, _: &RequestHead) -> Option<u16> {
+        None
+    }
+
+    fn takes_pieces(&self, head: &RequestHead) -> Option<u64> {
+        if head.path == b"/pieces" { Some(100) } else { None }
+    }
+
+    fn looks_first(&self, _: &RequestHead) -> bool {
+        true
+    }
+}
+
+/// The body of the one event that came of an accepted stream.
+fn accepted(server: &mut ServerConnection, stream: u32) -> Result<Vec<u8>, Shortfall> {
+    let mut events = server.take_events();
+    assert_eq!(events.len(), 1);
+    match events.remove(0) {
+        Event::Body { stream: given, body } if given == stream => body,
+        _ => panic!("no body of stream {}", stream),
+    }
+}
+
+#[test]
+fn a_head_is_looked_at_before_the_body_is_asked_for() {
+    let config = ServerConfig { max_body_bytes: 100, body_timeout: Duration::from_secs(2), ..ServerConfig::default() };
+    let (mut server, mut client, now) = start(config);
+    let room = std::sync::Arc::new(FixedRoom { held: std::sync::Mutex::new(0), limit: 60 });
+    server.set_room(room.clone());
+    server.set_head_check(std::sync::Arc::new(Looking));
+    let head = |client: &mut Client, stream: u32, path: &str, length: Option<&str>, waits: bool| {
+        let mut fields = vec![(":method", "POST"), (":scheme", "http"), (":path", path)];
+        fields.extend(length.map(|length| ("content-length", length)));
+        fields.extend([("expect", "100-continue")].into_iter().filter(|_| waits));
+        client.headers(stream, &fields, false)
+    };
+    let looked_at = |server: &mut ServerConnection, stream: u32| {
+        assert!(matches!(server.take_events().as_slice(), [Event::Check { stream: given, .. }] if *given == stream));
+    };
+
+    // The body has its room, and the client no 100 until the caller has looked, however long that takes.
+    server.receive(&head(&mut client, 1, "/up", Some("5"), true), now).unwrap();
+    looked_at(&mut server, 1);
+    assert_eq!((server.has_output(), held(&room), server.in_hand()), (false, 5, 1));
+    let later = now + Duration::from_secs(5);
+    assert!(!server.is_overdue(later));
+    server.expire(later);
+    assert!(server.take_events().is_empty() && server.is_alive(1));
+    server.accept_body(1, later).unwrap();
+    assert_eq!(statuses(&mut server, &mut client), [seen(1, "100", false)]);
+    // Once, and from then on the client's time runs.
+    assert!(server.accept_body(1, later).is_err());
+    assert_eq!((server.has_output(), server.in_hand()), (false, 0));
+    assert!(!server.is_overdue(later + Duration::from_secs(1)) && server.is_overdue(later + Duration::from_secs(2)));
+    server.receive(&data(1, b"hello", true), later).unwrap();
+    assert_eq!(accepted(&mut server, 1), Ok(b"hello".to_vec()));
+    assert_eq!((held(&room), server.in_hand()), (5, 1));
+    server.respond(1, 200, &[], Vec::new(), later).unwrap();
+    assert_eq!((held(&room), server.open_streams()), (0, 0));
+    server.take_output();
+
+    // An answer in the 100's place stops the stream with no error, and what came meanwhile is dropped.
+    server.receive(&head(&mut client, 3, "/up", None, true), later).unwrap();
+    looked_at(&mut server, 3);
+    server.receive(&data(3, b"on it", false), later).unwrap();
+    assert_eq!(held(&room), 5);
+    server.respond(3, 401, &[], Vec::new(), later).unwrap();
+    let out = server.take_output();
+    assert_eq!((rst_code(&out, 3), client.heads(&out).len(), held(&room)), (Some(ErrorCode::NO_ERROR.0), 1, 0));
+    server.receive(&data(3, b"late", true), later).unwrap();
+    assert!(server.take_events().is_empty());
+
+    // Also while the answer waits for the client's window: nothing of the body is kept, nor given out.
+    server.receive(&head(&mut client, 5, "/up", None, true), later).unwrap();
+    looked_at(&mut server, 5);
+    server.respond(5, 401, &[], vec![b'x'; 70_000], later).unwrap();
+    server.receive(&data(5, b"late", false), later).unwrap();
+    assert_eq!((held(&room), server.open_streams()), (0, 1));
+    server.receive(&data(5, b"r", true), later).unwrap();
+    assert!(server.take_events().is_empty());
+    server.receive(&rst(5, ErrorCode::CANCEL), later).unwrap();
+    server.take_output();
+
+    // A client that didn't wait gets no 100, whether its body came whole while the caller looked or in part.
+    server.receive(&head(&mut client, 7, "/up", None, true), later).unwrap();
+    server.receive(&head(&mut client, 9, "/up", Some("10"), true), later).unwrap();
+    assert_eq!(server.take_events().len(), 2);
+    server.receive(&[data(7, b"whole", true), data(9, b"first", false)].concat(), later).unwrap();
+    assert!(server.take_events().is_empty());
+    server.accept_body(7, later).unwrap();
+    assert_eq!(accepted(&mut server, 7), Ok(b"whole".to_vec()));
+    server.accept_body(9, later).unwrap();
+    server.receive(&data(9, b"-then", true), later).unwrap();
+    assert_eq!(accepted(&mut server, 9), Ok(b"first-then".to_vec()));
+    assert!(!server.has_output());
+    for stream in [7, 9] {
+        server.respond(stream, 200, &[], Vec::new(), later).unwrap();
+    }
+
+    // What ends a body before its end is told once the caller asks for it, or as it happens after that.
+    for (stream, count, why) in [(11, 101, Shortfall::TooLarge), (13, 61, Shortfall::Busy)] {
+        server.receive(&head(&mut client, stream, "/up", None, true), later).unwrap();
+        looked_at(&mut server, stream);
+        server.receive(&data(stream, &vec![b'x'; count], false), later).unwrap();
+        assert!(server.take_events().is_empty());
+        server.accept_body(stream, later).unwrap();
+        assert_eq!(accepted(&mut server, stream), Err(why));
+        server.respond(stream, 413, &[], Vec::new(), later).unwrap();
+    }
+    for (stream, count) in [(15, 101), (17, 61), (19, 0)] {
+        server.receive(&head(&mut client, stream, "/up", None, true), later).unwrap();
+        looked_at(&mut server, stream);
+        server.accept_body(stream, later).unwrap();
+        server.receive(&data(stream, &vec![b'x'; count], false), later).unwrap();
+        server.expire(later + Duration::from_secs(2));
+        let why = if count == 101 { Shortfall::TooLarge } else if count == 61 { Shortfall::Busy } else { Shortfall::TimedOut };
+        assert_eq!(accepted(&mut server, stream), Err(why));
+        server.respond(stream, 413, &[], Vec::new(), later).unwrap();
+    }
+    assert_eq!((held(&room), server.open_streams()), (0, 0));
+
+    // A client that resets while the caller looks, and one that does after.
+    for (stream, is_early) in [(21, true), (23, false)] {
+        server.receive(&head(&mut client, stream, "/up", Some("5"), true), later).unwrap();
+        looked_at(&mut server, stream);
+        if !is_early {
+            server.accept_body(stream, later).unwrap();
+            assert!(server.is_alive(stream));
+        }
+        server.receive(&rst(stream, ErrorCode::CANCEL), later).unwrap();
+        assert!(!server.is_alive(stream) && server.accept_body(stream, later).is_err());
+        server.refuse(stream, later);
+        assert_eq!((held(&room), server.open_streams()), (0, 0));
+    }
+
+    // Its length and its room come first, and one that doesn't wait, or whose body goes in pieces, isn't looked at.
+    server.receive(&head(&mut client, 25, "/up", Some("101"), true), later).unwrap();
+    server.receive(&head(&mut client, 27, "/up", Some("61"), true), later).unwrap();
+    server.receive(&head(&mut client, 29, "/pieces", Some("5"), true), later).unwrap();
+    server.receive(&[head(&mut client, 31, "/up", Some("5"), false), data(31, b"hello", true)].concat(), later).unwrap();
+    let events = server.take_events();
+    assert!(matches!(
+        events.as_slice(),
+        [Event::TooLarge { stream: 25, .. }, Event::Busy { stream: 27, .. }, Event::Head { stream: 29, .. }, Event::Request { stream: 31, .. }]
+    ));
+}
+
 #[test]
 fn interim_answers_are_bounded_as_the_streams_are() {
     // A client that asks and resets at once, over and over, without ever reading.

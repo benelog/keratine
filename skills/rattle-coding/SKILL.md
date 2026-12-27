@@ -335,6 +335,9 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   `std::env::var("PLANT")` in the code under test, in a build that is thrown away, ran two bugs and none over the same harness (#217), where a build for each takes minutes when the bug is in a crate far below the test.
 - **A script that plants bugs leaves the last one in `bazel-bin`.**
   It puts the source back and not the harness, so tests run from `bazel-bin` after it met `TCP_NODELAY` still missing, in 6 runs of 8 of the test for it, which looked like a failure of the code under load (#221); build again before anything else is run from there.
+- **A script that plants bugs gives each test a limit of its own.**
+  A bug may leave a test waiting for ever, and `timeout 200` around the script that ran them all ended that script and not the test, which held its pipe open, so the caller waited on (#234); `timeout -k 2 30` before each run of the harness ends it, with 124 for a failure.
+- **The unproved loop of `keratine_client_test` over a change to `keratine-core` takes `proved = False` in four packages,** `keratine-core`, `keratine-cors`, `keratine-test` and `keratine-client`, since its tests take `keratine_cors`, whose tests take `keratine_test`.
 - **A `Box<dyn T>` that is only `Send` can sit in a type that is `Sync`.**
   In a `Mutex` that is never locked, `get_mut` reaches it through `&mut self`, and that proved with no answer (#221): `StreamingResponse` would otherwise have stopped being `Sync`, and an `async fn` that holds a `&StreamingResponse` over a wait being `Send`.
 - **`FIONREAD` tells whether a socket holds unread bytes, without reading them.**

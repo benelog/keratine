@@ -8,6 +8,7 @@ use std::time::Instant;
 use kera_json::Json;
 use kera_log::{info, warn, Level, Logger};
 
+use crate::halfway::Halfway;
 use crate::later::{Answering, Later};
 use crate::observe::{Outcome, Refused, RequestObserver};
 use crate::router::{Handler, Lookup};
@@ -19,8 +20,8 @@ use crate::{HttpError, Method, Request, Response, Status};
 /// What a handler returns.
 pub type HandlerResult = Result<Response, HttpError>;
 
-/// What a `before` filter returns: `Ok(None)` lets the request go on, `Ok(Some(response))` answers it in place of the
-/// handler, and `Err(error)` answers it with the error's page, as a handler's error does.
+/// What a filter of `before` or `before_body` returns: `Ok(None)` lets the request go on, `Ok(Some(response))` answers it in
+/// place of the handler, and `Err(error)` answers it with the error's page, as a handler's error does.
 pub type BeforeResult = Result<Option<Response>, HttpError>;
 
 type ErrorPage = Box<dyn Fn(&Request, &HttpError) -> Response + Send + Sync>;
@@ -31,6 +32,9 @@ struct Dispatched<'s> {
     route: Option<&'s str>,
     error: Option<HttpError>,
 }
+
+/// The response that a filter gave in the handler's place, or the page of its error, and that error.
+type Filtered = (Response, Option<HttpError>);
 
 impl Dispatched<'_> {
     fn answered(response: Response) -> Dispatched<'static> {
@@ -273,13 +277,36 @@ impl App {
         self
     }
 
+    /// A filter that needs a request's head alone, as a login check does: `app.before_body(signed_in)`. It is a filter as
+    /// `before`'s is, for every request, or in a group for the paths under its prefix, and answers or fails as one, but for
+    /// two things.
+    ///
+    /// **`body()` is always empty in it**, whether or not the request has a body and whether or not that has come, and so is a
+    /// form's `param`. One that reads the body, as a check of a signature over it, belongs in `before`.
+    ///
+    /// **It runs before every filter of `before`**, an inner group's before the application's own too, once for each request.
+    /// A client that sends its head with `Expect: 100-continue` and waits gets what it answers before it has sent any of the
+    /// body, and is told to send that only once each of these filters has let the request through. Any other client's body is
+    /// on its way already, and is read whole first, as for `before`, unless the route is one of `App::upload`.
+    ///
+    /// For a client that waits, what follows may run on another thread, so what it leaves in a thread-local doesn't reach the
+    /// handler.
+    pub fn before_body<F>(&mut self, filter: F) -> &mut App
+    where
+        F: Fn(&Request) -> BeforeResult + Send + Sync + 'static,
+    {
+        self.routes.before_body(filter);
+        self
+    }
+
     /// A filter that runs before routing, for every request, and before those of any group. A response that it returns
     /// is sent in place of the handler's, as a login check's redirect is, and an error is answered, logged and observed
     /// as a handler's is. One for some paths alone goes in a group: `app.path("/admin", |admin| { admin.before(..); })`.
     ///
     /// It finds the request's body whole, but for two kinds of request, whose `body()` is empty: one for a route of
     /// `App::upload`, whose body comes later, and one with `Expect: 100-continue` that no route takes, whose client waits
-    /// to be told whether to send the body, and gets the answer without sending it.
+    /// to be told whether to send the body, and gets the answer without sending it. With a route such a client sends its body
+    /// before this filter runs; one that needs none of it, and is to refuse before then, goes in `before_body`.
     pub fn before<F>(&mut self, filter: F) -> &mut App
     where
         F: Fn(&Request) -> BeforeResult + Send + Sync + 'static,
@@ -393,6 +420,12 @@ impl App {
         self.routes.has_route(method, raw_path)
     }
 
+    /// Whether a filter of `before_body` is for a request of this path, so that a client that waits for a 100 gets it from
+    /// `begin_head` alone.
+    pub(crate) fn has_head_filter(&self, raw_path: &str) -> bool {
+        self.routes.has_head_filter(raw_path)
+    }
+
     /// Whether any route takes its body in pieces.
     pub(crate) fn has_pieces(&self) -> bool {
         self.routes.has_pieces()
@@ -403,13 +436,36 @@ impl App {
         self.routes.pieces_limit(method, raw_path)
     }
 
-    /// Runs the `before` filters and the handler on a request, and what follows them if that makes its response.
+    /// Runs the filters and the handler on a request, and what follows them if that makes its response.
     pub(crate) fn begin(&self, request: Request) -> Begun {
-        let started = Instant::now();
+        let started = self.tell_started(&request);
         let mut request = request;
-        for observer in &self.observers {
-            observer.started(&request);
+        // Empty for these filters whatever the client did, so that one that reads it is found by its first test.
+        let body = request.take_body();
+        let refused = self.check_head(&request);
+        request.put_body(body);
+        match refused {
+            Some(refused) => {
+                let (response, request) = self.answer_filtered(request, refused, started);
+                Begun::Answered(response, request)
+            }
+            None => self.go_on(request, started),
         }
+    }
+
+    /// The first half of `begin`, for a request whose body its client holds back: the filters of the head alone. If they let
+    /// it through, `Halfway::finish` has the second, once the body has come; if not, this gives the response, as `run` does.
+    pub(crate) fn begin_head(&self, request: Request) -> Result<Box<Halfway>, (Response, Request)> {
+        let started = self.tell_started(&request);
+        match self.check_head(&request) {
+            Some(refused) => Err(self.answer_filtered(request, refused, started)),
+            None => Ok(Box::new(Halfway::new(request, started, self.set_aside()))),
+        }
+    }
+
+    /// The second half of `begin`: the `before` filters and the handler.
+    pub(crate) fn go_on(&self, request: Request, started: Instant) -> Begun {
+        let mut request = request;
         let Dispatched { to, route, error } = self.dispatch(&mut request);
         match to {
             Destination::Answer(response) => {
@@ -428,6 +484,22 @@ impl App {
                 Begun::Later(Box::new(Later::new(handler, request, route, started, kept, Counted::new(&self.unfinished))))
             }
         }
+    }
+
+    fn tell_started(&self, request: &Request) -> Instant {
+        let started = Instant::now();
+        for observer in &self.observers {
+            observer.started(request);
+        }
+        started
+    }
+
+    /// What follows a filter of the head alone that answered or failed: the response, and the request without its body.
+    fn answer_filtered(&self, request: Request, (response, error): Filtered, started: Instant) -> (Response, Request) {
+        let mut request = request;
+        let response = self.end(&request, response, None, error.as_ref(), started);
+        request.drop_body();
+        (response, request)
     }
 
     /// Takes what each observer keeps on this thread for the request that leaves it.
@@ -508,14 +580,24 @@ impl App {
         }
     }
 
+    /// Runs the filters of the head alone; `None` if they let the request through.
+    fn check_head(&self, request: &Request) -> Option<Filtered> {
+        self.filtered(request, self.routes.run_head_filters(request))
+    }
+
+    /// The response if a filter gave one or failed.
+    fn filtered(&self, request: &Request, result: BeforeResult) -> Option<Filtered> {
+        match result {
+            Ok(None) => None,
+            Ok(Some(response)) => Some((response, None)),
+            Err(error) => Some((self.error_response(request, &error), Some(error))),
+        }
+    }
+
+    /// Runs the `before` filters, and the handler if they let the request through.
     fn dispatch(&self, request: &mut Request) -> Dispatched<'_> {
-        match self.routes.run_befores(request) {
-            Ok(None) => {}
-            Ok(Some(response)) => return Dispatched::answered(response),
-            Err(error) => {
-                let response = self.error_response(request, &error);
-                return Dispatched::failed(response, None, error);
-            }
+        if let Some((response, error)) = self.filtered(request, self.routes.run_befores(request)) {
+            return Dispatched { to: Destination::Answer(response), route: None, error };
         }
         let method = request.method();
         let found = match self.routes.find(method, request.raw_path()) {

@@ -204,7 +204,7 @@ Every other route is as it was, with its body in memory whole within `max_body_b
 The 413 for a `Content-Length` past the route's limit and the 503 for want of room come first, as for any body, before a filter runs.
 Then `before` filters, `guarded` and the handler run, with an empty `body()`, so a client with no right to upload is refused before it has sent anything.
 `100 Continue` goes out only once the handler has given a sink, over both protocols, so a client that waits for it never sends a body that nobody takes.
-For a body in memory the 100 comes before the filters, since they run once it has come, unless no route takes the body ("A body that no route takes (#232)" below).
+For a body in memory the 100 comes before the `before` filters, since they run once it has come, unless no route takes the body ("A body that no route takes (#232)" below), and after those of `before_body` ("A filter of the head alone: `before_body` (#234)" in `routes.md`).
 A request with no body goes the way of every other, and its sink gets `finish` with no piece before it.
 
 **A handler that answers before the body has come**, or fails, or a body that passes the limit midway, leaves bytes on their way.
@@ -390,8 +390,8 @@ Rejected:
 - *`takes_pieces` giving such a head a limit without end*, with nothing new in `kera-h2`: a body in pieces takes room for its window, so the 404 would be a 503 when there is none, and always for a body longer than the whole of `max_buffered_bytes`, where that is less than a window.
 
 **A route that takes its body whole, and whose `before` filter answers 401, isn't served by this.**
-The filters would have to run before the 100 and the handler after the body, and a filter that checks a signature over the body, as a webhook's does, would find it empty on a path that has a route, where this leaves it whole.
-So it needs what was rejected above, a filter that says whether it needs the body, and `begin` in two halves, with an observer's `set_aside` between them; a route that has to refuse before the body comes can be an `App::upload` meanwhile.
+A filter that checks a signature over the body, as a webhook's does, would find it empty on a path that has a route, where this leaves it whole.
+A filter that needs the head alone says so instead, by `before_body`, and runs before the 100 there too ("A filter of the head alone: `before_body` (#234)" in `routes.md`).
 
 **Tests.**
 `keratine-core/src/unrouted_tests.rs` asks over both protocols with a client that sends its head and reads.

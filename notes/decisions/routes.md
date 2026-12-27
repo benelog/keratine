@@ -24,7 +24,7 @@ Refusing such a prefix with an `assert!` was rejected, since `/` as "no prefix" 
 
 A group is a `Routes`, whose filters are for the paths under its prefix (#156).
 The closure of `App::path` got the `App` itself until then, so `api.before(…)` read as the group's and ran for every request, and `api.config(…)` set the whole application from inside a group.
-`Routes` has the methods that add routes, `path`, `before` and `after`, and no other, so those that set the application don't compile there.
+`Routes` has the methods that add routes, `path`, `before_body`, `before` and `after`, and no other, so those that set the application don't compile there.
 There is one `Routes`, at the root of the `App`, which every group's closure gets in turn with its own prefix in force; so the router still sees every route of the application, and the check of #153 finds a route that two groups register.
 `App` keeps `get`, `before` and the rest as methods that hand on to it, since `app.get(…)` is how an application is written.
 
@@ -58,7 +58,7 @@ A handler gets what a check found from `guarded(guard, handler)` (#157).
 A filter gets a `&Request` and can't add to it, so a route behind a login filter looked its session up a second time in the handler, and a handler that left the lookup out compiled.
 Now the handler names the `User` that it takes, so it can't be registered without a guard that gives one, and the session is looked up once.
 The guard runs as part of its route, after the router: its error is answered as the handler's own, an observer sees it with the route's pattern, and it can read path parameters.
-So it isn't a way to close a prefix, which stays a group's `before`: a path with no route answers 404 without asking it.
+So it isn't a way to close a prefix, which stays a group's `before`, or its `before_body` (#234): a path with no route answers 404 without asking it.
 It is a function that returns `impl Fn(&Request) -> HandlerResult`, in `guard.rs`; Rattle infers the closures' types from its bounds and proves it with no answer, so neither a method on `App` nor a boxed struct was needed.
 
 - **Attributes on the request, as a servlet has.**
@@ -92,6 +92,114 @@ The price is that a closure under `with` writes the types of its parameters, sin
   Rejected: every function that takes a `Routes` would name the type, and all routes would share one state, or need a way to take a part of it.
 - **A method on `Routes` for each, such as `get_with`.**
   Rejected: it doubles the methods, and doesn't reach `guarded`.
+
+## A filter of the head alone: `before_body` (#234)
+
+`app.before_body(signed_in)`, or `admin.before_body(…)` in a group, registers a filter that needs a request's head and nothing of its body, as a login check does.
+A client that sends `Expect: 100-continue` and waits hears of its refusal before it has sent any of the body, on every route.
+Until #234 only a route of `App::upload` and a path with no route did that ("A body that no route takes (#232)" in `requests.md`): any other route's client got its 100, sent up to `max_body_bytes`, and only then the 401.
+
+**The filter says so, by a method of its own.**
+Decided by the user on 27 December 2026, on the issue: a filter registered with `before` stays as it is, and runs once the body has come, and a login filter gains by being moved.
+
+- *A filter that says that it needs the body, where every other runs on the head* was rejected: each filter that reads the body and doesn't say so would find it empty, with nothing to tell the program, and a signature's check has to fail then and not pass.
+- *Leaving it to the guide*, which would have said that such a route is an `App::upload`, was rejected too.
+
+The rest was left to whoever did the work, and decided by what surprises a program least.
+
+**Its name is `before_body`.**
+It stands beside `before` wherever that is, and says when the filter runs.
+It can be misread as a `before` that gets the body, and the filter then finds the body empty in its first test, which is a mistake that shows.
+`on_head` was rejected, since it reads as a filter for `HEAD` requests beside `get` and `put`, and `before_head`, since the head has come.
+A marker around the filter, `before(on_head(filter))`, was rejected: one word in the argument would move the filter ahead of its neighbours, where a method stands in a list of its own.
+
+**All of them run before any `before` filter,** an inner group's before the application's own, and each kind from the outside in as ever.
+The order is the same for each request, whether its client waited, or its body had come, or it has none.
+Two others were rejected:
+
+- *In one order with the `before` filters, on the head only as far as the first of those*: a login filter in a group would lose what it was moved for by any `before` on the application, a line in another file, with nothing to say so.
+- *In one order with them for a request that doesn't wait, and ahead of them for one that does*: a client could choose by a field which of two filters it meets first.
+
+The price is that an inner `before_body` can't count on an outer `before` having run, which the guide says; the outer check is moved as well.
+
+**`body()` is always empty in it,** also where the body has come with its head or before it.
+Showing the body where it is there was rejected: a signature's check in the wrong method would pass every test whose client doesn't wait, and refuse or, worse, pass the first that does.
+
+**It runs early only for a client that waits,** as #232 has it, and for any other once the body has come, as `before` does.
+
+- *At the head of every request with a body* was rejected.
+  The body is on its way then, so a refusal would close an HTTP/1.1 connection that is kept now, or read the body all the same to keep it; a browser that posts a form after its session ran out would connect again each time, and one that sends before it reads may see the close and not the 401.
+  It would save the room of a refused body in `max_buffered_bytes`, and every other request with a body longer than one read would pass from worker to worker for it.
+- One whose body came with its head, over HTTP/1.1, isn't waiting, and its connection is kept; over HTTP/2 the head is judged alone, as in #232.
+
+So it isn't a bound on what a client without a login makes the server read; `max_body_bytes` and `max_buffered_bytes` are.
+
+**The 413 and the 503 come first, and the body's room is held while the filter runs.**
+It runs where the 100 goes out, after a `Content-Length` past `max_body_bytes` and a body that finds no room in `max_buffered_bytes` have been refused, as on a route of `App::upload`.
+So those two are what they were, `refused` to an observer with nothing begun, whether the client waits or not, and a client that was let through isn't told afterwards that there is no room for a body of the length that it gave.
+The room goes back with the refusal.
+Rejected: the filter first, as for a path with no route, whose answer needs no room since no body ever comes; here a request that had begun would then end by a 413 which its head had said already.
+The price is that a client without a login learns `max_body_bytes`, as it does without the field.
+
+**The two halves.**
+`App::begin_head` tells the observers that the request has started and runs these filters, and gives the answer or a `Halfway` (`halfway.rs`): the head, when it started, and what each observer keeps for it.
+`Halfway::finish` takes the body and runs the rest, `before` filters, router, handler, in `App::go_on`, which is what `App::begin` runs behind the same filters for every other request.
+So no way into a handler leaves them out, and a filter that has run isn't run again, by what the types have: `finish` is all that can be done with a `Halfway` whose body has come.
+Between the two the request is on no thread, so `set_aside` and `take_up` surround it, as they do an upload (`observers.md`).
+What a filter leaves in a thread-local doesn't come along, which holds for async handlers and uploads already.
+
+Over HTTP/1.1 the `Halfway` is a part of the connection's `Phase::Body`.
+Over HTTP/2 `kera-h2` asks its caller's `HeadCheck` by a fourth method, `looks_first`, and gives the head out as `Event::Check` with the body's room taken; `accept_body` sends the 100 and starts the body's time, and `Event::Body` has the body or why it never came whole.
+The body stays in `kera-h2` meanwhile, under the windows and the limits of any body that is taken whole.
+*A sink of the server's own that gathers the body, over what an upload has already* was rejected: it needs nothing new in `kera-h2`, but a body in pieces has its room for a window, so what it gathers would be counted a second time, and it passes the bound on what one connection holds of whole bodies.
+
+**A body that fails after that ends a request that has begun.**
+A chunked body past the limit (413), one that is framed wrong (400), that comes too late (408) or that finds no room (503) was `refused` to an observer, and still is where no such filter is for the path.
+Where one has let the request through, the observers have seen it start, so it ends as an upload does whose body fails: by `on_error` and the `after` filters, and in `finished`, with the error and no route.
+A client that leaves in between has no `finished`, and what the observers kept is dropped.
+Telling the observers of the start only once the body has come was rejected: a tracer's span would then not be there for the filter's own lookup of a session.
+`Outcome::elapsed` and the request log's time have the wait for the body in them, as an upload's have.
+
+**A guard still refuses after the body.**
+A guard is a part of its route's handler, and may read the body or the path's parameters.
+Having it take part was rejected: the server would have to find the route on the head and tell a guarded handler from another, and a guard that reads the body would find it empty.
+A check that is to refuse before the body is a `before_body` in a group, or the route is an `App::upload`, whose guard runs on the head.
+
+**`keratine-cors` stays on `before`.**
+A preflight meets a login filter of `before_body` first now, wherever `add_to` stands, and its `after` makes the 204 of the refusal, as it does for a login check that runs ahead of it.
+
+**Tests.**
+`keratine-core/src/before_body_tests.rs` has a login filter of the head and an observer that follows each request from thread to thread.
+Over both protocols it sends a `PUT` with no body, with one at once, with one that waits for the 100 and with one that asks for it and doesn't wait, each but the first with its length and without, to a plain route, the same percent-encoded, one two groups deep, an async one, one of `App::upload` and a path with none, with the login and without: 168 requests, of each of which it reads all that it passed.
+The filter ran once in each, before all else and with an empty body, a client without the login got its 401 with no 100 and came to no `before` filter and no handler, and one with it found the whole request in its handler.
+The others hold the order, a signature's check over 40,000 bytes, the 100 that goes out only after the filter, what comes of a body that fails after it and of a client that leaves, and the 413 and the 503 before it.
+`keratine-client` has its source unasked, by a thread and by a future over both protocols, `keratine-cors` a preflight that such a filter refuses, and `kera-h2` the protocol's side.
+
+Bugs were planted, one at a time with the crates unproved; the first two were tried against `keratine-client`'s test too, which failed:
+
+| Bug | What failed |
+|---|---|
+| The 100 goes out before the filter (one for each protocol) | six and nine of the tests here, `no_request_comes_to_a_handler_around_it_and_it_runs_once_for_each` among them |
+| What the filter answers is ignored before the 100, or no filter of the head runs for a request that has come whole | the same one, and two or six more |
+| The second half runs the filter again | the same one, `those_of_the_head_all_run_first_and_each_kind_from_the_outside_in` and one more |
+| The filter finds the body | the same one and `it_is_the_same_without_a_network` |
+| The body is lost between the halves, or behind the filter of a whole request | the same one; `a_filter_that_checks_a_signature_over_the_body_finds_the_whole_of_it` for the first, and `unrouted_tests.rs` for the second |
+| The order of registration alone, or the `before` filters first | `those_of_the_head_all_run_first_and_each_kind_from_the_outside_in` |
+| The observers don't set the request aside | six of the tests |
+| The length and the room are looked at after the filter, over HTTP/1.1 | `its_length_and_its_room_come_before_it` |
+| A body that fails is `refused`, as if nothing had begun (one for a chunk, one for the time) | `a_body_that_fails_once_it_is_let_through_ends_a_request_that_has_begun` |
+| The body's time runs on while the filter does (one for each) | `the_client_is_told_to_send_its_body_only_once_it_is_let_through`, and `kera-h2`'s |
+| A path that the filter isn't for is looked at too | `a_path_that_has_none_is_as_it_was` |
+| What is kept for a client that left over HTTP/2 stays | `a_client_that_leaves_once_it_is_let_through_leaves_nothing` and `kera-h2`'s |
+| Over HTTP/2, a body that finds no place in the queue, one that no worker read in time, or one that came while the filter ran is forgotten or served | the test of each |
+| An HTTP/1.1 connection goes on after a refusal whose body hasn't come | `a_connection_goes_on_after_its_refusal_where_the_body_has_come` |
+| A 100 to a client that didn't wait, or a refused body that is kept while its answer waits, over HTTP/2 | `kera-h2`'s |
+
+The tests here ran fifty times, 24 at once on two processors beside eight busy loops, 650 runs without a failure.
+
+On 28 December 2026 `curl` 8.18.0 sent a file of 32 MiB with `Expect: 100-continue` to a scratch application with the filter in one group by `before_body` and in another by `before`, over HTTP/1.1 and with `--http2-prior-knowledge`.
+Without the login the first read its 401 with 0 bytes sent and no 100, and the second sent all 33,554,432; with it, each had its 100 and its 200.
+Over HTTP/1.1 `curl` asks for the 100 by itself for a file of that size.
 
 ## Two routes of the same shape (#153)
 

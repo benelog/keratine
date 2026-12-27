@@ -24,6 +24,7 @@ Each offers an observer trait instead, `RequestObserver` with `App::observe` and
   Passing it through `Request` was rejected, since `Database` is called from code that holds no request, as a repository is.
   `RequestObserver`'s documentation states the thread rule, since a server that one day serves requests on readiness I/O would break it.
   A request whose handler takes its body as it comes (#188) goes from worker to worker, and other requests run on each in between, so the server calls `set_aside` as it lets go of the request on one thread, keeps what each observer gives, and hands it back with `take_up` on the next, before the sink, the `after` filters or `finished` run there.
+  So does a request whose filters of `before_body` ran before its body was asked for (#234), between those filters and the rest.
   `keratine-otel` gives its current span, so that a sink's statements are children of their request's span; an observer that keeps nothing on the thread leaves both as they are.
   Finding the request's span by a request's id was rejected: a statement's observer has no request to ask.
   A body made as it is sent (#180) is made after `finished`, on any worker, so its source's statements get traces of their own.

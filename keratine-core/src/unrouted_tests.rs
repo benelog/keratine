@@ -17,7 +17,7 @@ use crate::stream_tests::{config, read_to, send, start, wait_for};
 use crate::*;
 
 /// What the filters, the error page and the observers were asked, in turn.
-type Notes = Arc<Mutex<Vec<String>>>;
+pub(crate) type Notes = Arc<Mutex<Vec<String>>>;
 
 struct Noting(Notes);
 
@@ -70,25 +70,25 @@ fn app() -> (App, Notes) {
     (app, notes)
 }
 
-fn taken(notes: &Notes) -> Vec<String> {
+pub(crate) fn taken(notes: &Notes) -> Vec<String> {
     std::mem::take(&mut *notes.lock().unwrap())
 }
 
 /// An answer over either protocol.
-struct Told {
-    status: String,
+pub(crate) struct Told {
+    pub(crate) status: String,
     allow: Option<String>,
-    has_passed_after: bool,
-    text: String,
+    pub(crate) has_passed_after: bool,
+    pub(crate) text: String,
 }
 
-fn told(answer: &Answer) -> Told {
+pub(crate) fn told(answer: &Answer) -> Told {
     let text = String::from_utf8(answer.body.clone()).unwrap();
     Told { status: answer.status.clone(), allow: answer.field("allow"), has_passed_after: answer.field("x-after").is_some(), text }
 }
 
 /// Reads the next answer over HTTP/1.1, an interim one if that is what comes: its head too.
-fn read_answer(stream: &mut TcpStream) -> (Told, String) {
+pub(crate) fn read_answer(stream: &mut TcpStream) -> (Told, String) {
     let head = read_to(stream, "\r\n\r\n");
     let field = |name: &str| head.lines().find_map(|line| line.strip_prefix(name)).map(String::from);
     let mut body = vec![0u8; field("Content-Length: ").map(|length| length.parse::<usize>().unwrap()).unwrap_or(0)];
@@ -98,20 +98,20 @@ fn read_answer(stream: &mut TcpStream) -> (Told, String) {
     (told, head)
 }
 
-fn connect(port: u16, request: &str) -> TcpStream {
+pub(crate) fn connect(port: u16, request: &str) -> TcpStream {
     let stream = send(port, request);
     stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     stream
 }
 
-fn connect_h2(port: u16) -> H2Client {
+pub(crate) fn connect_h2(port: u16) -> H2Client {
     let client = H2Client::connect(port, &[]);
     client.stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     client
 }
 
 /// A head with these fields, `length` among them if there is one, or else chunked.
-fn head(method: &str, path: &str, length: Option<usize>, more: &str) -> String {
+pub(crate) fn head(method: &str, path: &str, length: Option<usize>, more: &str) -> String {
     let framing = match length {
         Some(length) => format!("Content-Length: {}", length),
         None => String::from("Transfer-Encoding: chunked"),
@@ -119,7 +119,7 @@ fn head(method: &str, path: &str, length: Option<usize>, more: &str) -> String {
     format!("{} {} HTTP/1.1\r\nHost: x\r\n{}\r\n{}\r\n", method, path, framing, more)
 }
 
-fn h2_head(client: &mut H2Client, id: u32, method: &str, path: &str, length: Option<usize>, more: &[(&str, &str)]) {
+pub(crate) fn h2_head(client: &mut H2Client, id: u32, method: &str, path: &str, length: Option<usize>, more: &[(&str, &str)]) {
     let length = length.map(|length| length.to_string());
     let mut fields = vec![(":method", method), (":scheme", "http"), (":authority", "x"), (":path", path)];
     if let Some(length) = &length {
@@ -129,8 +129,8 @@ fn h2_head(client: &mut H2Client, id: u32, method: &str, path: &str, length: Opt
     client.headers(id, &fields, false);
 }
 
-const WAITS: &str = "Expect: 100-continue\r\n";
-const WAITS_H2: (&str, &str) = ("expect", "100-continue");
+pub(crate) const WAITS: &str = "Expect: 100-continue\r\n";
+pub(crate) const WAITS_H2: (&str, &str) = ("expect", "100-continue");
 const NEXT: &str = "GET /kept HTTP/1.1\r\nHost: x\r\n\r\n";
 
 /// Asks with a head whose client waits for a 100, over both protocols, and gives the final answer that came in the 100's

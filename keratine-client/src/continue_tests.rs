@@ -426,6 +426,47 @@ fn the_filters_answer_a_request_that_waits_where_no_route_takes_it() {
 }
 
 #[test]
+fn a_filter_of_the_head_refuses_before_the_source_is_asked_where_a_route_takes_the_body_whole() {
+    let mut app = keratine::App::new();
+    let signed_in = |req: &keratine::Request| if req.header("Authorization").is_some() { Ok(None) } else { Err(keratine::HttpError::unauthorized("log in first")) };
+    app.path("/early", |early: &mut keratine::Routes| {
+        early.before_body(signed_in);
+    });
+    app.path("/late", |late: &mut keratine::Routes| {
+        late.before(signed_in);
+    });
+    for path in ["/early/mirror", "/late/mirror"] {
+        app.post(path, |req: &keratine::Request| Ok(keratine::Response::bytes("application/octet-stream", req.body().to_vec())));
+    }
+    app.config(keratine::ServerConfig { http2: true, workers: 4, ..keratine::ServerConfig::default() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let whole = pattern(300_000);
+    for way in WAYS {
+        let client = client(way, Duration::from_secs(LONG));
+        let started = Instant::now();
+        // The filter that runs once the body has come, to tell the two apart.
+        for (path, is_early) in [("/early/mirror", true), ("/late/mirror", false)] {
+            for length in [Some(5), None] {
+                let (telling, body) = Told::body(length);
+                telling.tell(Some(b"hello".to_vec()));
+                telling.tell(None);
+                let response = way.upload(&client, &asking("POST", &url(server.port(), path)), body).unwrap();
+                assert_eq!((response.status(), response.text().unwrap()), (401, "log in first"), "{:?}: {} {:?}", way, path, length);
+                assert_eq!(telling.asked.load(Ordering::SeqCst) == 0, is_early, "{:?}: {} {:?}", way, path, length);
+            }
+            for length in [Some(300_000), None] {
+                let chunks = whole.chunks(65_536).map(|chunk| chunk.to_vec()).collect();
+                let request = asking("POST", &url(server.port(), path)).header("Authorization", "x");
+                assert!(way.upload(&client, &request, pieces(length, chunks)).unwrap().body() == whole.as_slice(), "{:?}: {} {:?}", way, path, length);
+            }
+        }
+        // None of them waited for `continue_timeout` to run out.
+        assert!(is_brief(started), "{:?}: {:?}", way, started.elapsed());
+    }
+    server.stop();
+}
+
+#[test]
 fn a_request_that_waits_holds_up_no_other_of_its_connection() {
     for by_future in [false, true] {
         let way = Way { is_h2: true, by_future };

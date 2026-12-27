@@ -44,9 +44,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use kera_h2::{BodyPart, ErrorCode, Event, Field, HeadCheck, RequestHead, Room, ServerConnection};
+use kera_h2::{BodyPart, ErrorCode, Event, Field, HeadCheck, RequestHead, Room, ServerConnection, Shortfall};
 
 use crate::app::Begun;
+use crate::halfway::Halfway;
 use crate::date::http_date_now;
 use crate::head;
 use crate::later::Later;
@@ -168,6 +169,8 @@ struct State {
     deferred: Vec<Deferred>,
     /// The requests whose bodies go to sinks.
     uploads: Vec<Uploading>,
+    /// The requests whose filters of the head alone have let them through, and whose bodies are to come (#234).
+    halfway: Vec<(u32, Box<Halfway>)>,
     /// Who writes outside the lock, shared with that worker, which looks at it without the lock; while one does, no
     /// one else writes, and what is added to `unsent` is its to send.
     writer: Arc<Writer>,
@@ -317,6 +320,7 @@ impl H2Conn {
             in_writer: 0,
             bodies: Vec::new(),
             uploads: Vec::new(),
+            halfway: Vec::new(),
             deferred: Vec::new(),
             writer: writer.clone(),
             stalled_since: None,
@@ -434,6 +438,15 @@ fn stopped(state: &mut State) -> Vec<Leftover> {
     for (id, _) in state.proto.take_stopped() {
         if let Some(at) = state.bodies.iter().position(|body| body.id == id) {
             gone.extend(state.bodies.remove(at).flow.map(Leftover::Source));
+        }
+    }
+    // One whose client reset the stream or left. A worker that has its body takes it off the list first.
+    let mut at = 0;
+    while let Some((id, _)) = state.halfway.get(at) {
+        if !state.is_closed && state.proto.is_alive(*id) {
+            at += 1;
+        } else {
+            gone.push(Leftover::Halfway(state.halfway.remove(at).1));
         }
     }
     if state.is_closed {
@@ -981,8 +994,8 @@ fn take_or_refuse(shared: &Shared, conn: &Arc<H2Conn>, events: Vec<Event>) {
     }
     let (admitted, refused) = admit(shared, events);
     for event in refused {
-        if let Event::Request { stream, head, .. } | Event::Head { stream, head } = event {
-            answer(shared, conn.clone(), Event::Busy { stream, head });
+        if let Some(event) = busy(event) {
+            answer(shared, conn.clone(), event);
         }
     }
     if admitted.is_empty() {
@@ -990,6 +1003,16 @@ fn take_or_refuse(shared: &Shared, conn: &Arc<H2Conn>, events: Vec<Event>) {
     }
     if let Some(work) = take_turn(shared, conn, admitted.into_iter().map(Task::Answer).collect()) {
         do_work(shared, work);
+    }
+}
+
+/// The refusal in the place of what a filter or a handler was to run for, of a request that the server has no place for; `None`
+/// for what is a refusal already.
+fn busy(event: Event) -> Option<Event> {
+    match event {
+        Event::Request { stream, head, .. } | Event::Head { stream, head } | Event::Check { stream, head } => Some(Event::Busy { stream, head }),
+        Event::Body { stream, body: Ok(_) } => Some(Event::Body { stream, body: Err(Shortfall::Busy) }),
+        _ => None,
     }
 }
 
@@ -1026,8 +1049,12 @@ fn turn_away(shared: &Shared, conn: &Arc<H2Conn>, events: Vec<Event>) {
     let mut answers = Vec::new();
     let mut rest = Vec::new();
     for event in events {
-        let (Event::Request { stream, head, .. } | Event::Head { stream, head }) = event else {
-            rest.push(Task::Answer(event));
+        let (Event::Request { stream, head, .. } | Event::Head { stream, head } | Event::Check { stream, head }) = event else {
+            // One whose filters have let it through is refused by the program's error page, which a worker asks.
+            rest.push(Task::Answer(match event {
+                Event::Body { stream, .. } => Event::Body { stream, body: Err(Shortfall::Busy) },
+                event => event,
+            }));
             continue;
         };
         let (method, target) = asked(&head);
@@ -1076,10 +1103,13 @@ fn answer(shared: &Shared, conn: Arc<H2Conn>, event: Event) {
     let head_only = match &event {
         Event::Request { head, .. }
         | Event::Head { head, .. }
+        | Event::Check { head, .. }
         | Event::TooLarge { head, .. }
         | Event::TimedOut { head, .. }
         | Event::Busy { head, .. }
         | Event::Refused { head, .. } => head.method.as_slice() == b"HEAD",
+        // Its request says it, below.
+        Event::Body { .. } => false,
     };
     let mut served = None;
     let (id, response) = match event {
@@ -1108,6 +1138,15 @@ fn answer(shared: &Shared, conn: Arc<H2Conn>, event: Event) {
             Some(Begun::Later(later)) => return let_go(shared, &conn, stream, Leftover::Later(later)),
             None => (stream, refusal(shared, &conn, Status::BAD_REQUEST, None, None, started)),
         },
+        Event::Check { stream, head } => match request_of(head, Vec::new(), &conn.peer, conn.is_secure).map(|request| shared.app.begin_head(request)) {
+            Some(Ok(halfway)) => return await_body(shared, &conn, stream, halfway),
+            Some(Err((response, request))) => {
+                served = Some(request);
+                (stream, response)
+            }
+            None => (stream, refusal(shared, &conn, Status::BAD_REQUEST, None, None, started)),
+        },
+        Event::Body { stream, body } => return go_on(shared, &conn, stream, body),
         Event::Refused { stream, head, status } => {
             // A method that no route can name is reported without its target, as over HTTP/1.1.
             let (method, target) = asked(&head);
@@ -1171,6 +1210,54 @@ fn reply(shared: &Shared, conn: Arc<H2Conn>, id: u32, response: Response, served
         state.proto.go_away_soon();
     }
     send_out(shared, &conn, state, now);
+}
+
+/// The filters of the head alone have let stream `id`'s request through: the client is told to send the body, which comes as
+/// an `Event::Body`.
+fn await_body(shared: &Shared, conn: &Arc<H2Conn>, id: u32, halfway: Box<Halfway>) {
+    let now = Instant::now();
+    let mut state = conn.state.lock().unwrap();
+    if state.is_closed || state.proto.accept_body(id, now).is_err() {
+        drop(state);
+        return let_go(shared, conn, id, Leftover::Halfway(halfway));
+    }
+    state.halfway.push((id, halfway));
+    // The body of a client that didn't wait may have come whole, or failed, while the filters ran.
+    let events = state.proto.take_events();
+    send_out(shared, conn, state, now);
+    if events.is_empty() {
+        return;
+    }
+    let (admitted, refused) = admit(shared, events);
+    let refused = refused.into_iter().filter_map(busy);
+    queue_jobs(shared, conn, admitted.into_iter().chain(refused).map(Task::Answer).collect());
+}
+
+/// The body of a request whose filters of the head alone have let it through has come, or never will: runs the rest of what
+/// it passes, or answers what became of it.
+fn go_on(shared: &Shared, conn: &Arc<H2Conn>, id: u32, body: Result<Vec<u8>, Shortfall>) {
+    let halfway = {
+        let mut state = conn.state.lock().unwrap();
+        let at = state.halfway.iter().position(|(halfway, _)| *halfway == id);
+        at.map(|at| state.halfway.remove(at).1)
+    };
+    // Its client has gone meanwhile, and it went with its stream. Nothing of it is run again.
+    let Some(halfway) = halfway else { return release(shared, conn, id) };
+    let begun = match body {
+        Ok(body) => halfway.finish(&shared.app, body),
+        Err(Shortfall::TooLarge) => refused(halfway.refuse(&shared.app, Status::PAYLOAD_TOO_LARGE)),
+        Err(Shortfall::TimedOut) => refused(halfway.refuse(&shared.app, Status::REQUEST_TIMEOUT)),
+        Err(Shortfall::Busy) => refused(halfway.refuse(&shared.app, Status::SERVICE_UNAVAILABLE)),
+    };
+    match begun {
+        Begun::Answered(response, request) => {
+            let head_only = request.method() == Method::Head;
+            reply(shared, conn.clone(), id, response, Some(request), head_only)
+        }
+        Begun::Later(later) => poll_first(shared, conn, id, later),
+        // A route whose body goes to a sink is given its head by `Event::Head`.
+        Begun::Taking(taking) => let_go(shared, conn, id, Leftover::Sink(taking)),
+    }
 }
 
 /// The handler of stream `id`'s request gave a sink: the client is told to send the body if it waits for that, and what has
@@ -1252,6 +1339,11 @@ fn poll_again(shared: &Shared, conn: &Arc<H2Conn>, id: u32) {
 /// gives the stream's place and its room back.
 fn let_go(shared: &Shared, conn: &Arc<H2Conn>, id: u32, leftover: Leftover) {
     drop(leftover);
+    release(shared, conn, id);
+}
+
+/// Gives back the place and the room of stream `id`, whose request no one is to answer.
+fn release(shared: &Shared, conn: &Arc<H2Conn>, id: u32) {
     let now = Instant::now();
     let mut state = conn.state.lock().unwrap();
     state.proto.refuse(id, now);
@@ -1442,7 +1534,8 @@ fn asked(head: &RequestHead) -> (Option<Method>, Option<String>) {
 /// What the HTTP/1.1 path refuses in a head that HTTP/2 allows, which `kera_h2` asks as the head comes, so that the
 /// refusal goes before the client is told to send the body and before the body takes its room (#140): a method that no
 /// route can name (501), a target that is no path, text that isn't UTF-8, no host, two `host` fields, and one that
-/// differs from `:authority` (400). It also says which bodies a route takes in pieces, and which no route takes (#232).
+/// differs from `:authority` (400). It also says which bodies a route takes in pieces, which no route takes (#232), and which heads have filters to pass before
+/// the client is told to send the body (#234).
 struct HeadRules {
     /// For its routes, which say whose bodies go in pieces.
     shared: Weak<Shared>,
@@ -1465,6 +1558,11 @@ impl HeadCheck for HeadRules {
         // `refusal` has let the head through, so it has both, and a server that has gone answers nothing.
         let (Some((method, raw_path)), Some(shared)) = (route_of(head), self.shared.upgrade()) else { return true };
         shared.app.has_route(method, raw_path)
+    }
+
+    fn looks_first(&self, head: &RequestHead) -> bool {
+        let (Some((_, raw_path)), Some(shared)) = (route_of(head), self.shared.upgrade()) else { return false };
+        shared.app.has_head_filter(raw_path)
     }
 
     fn refusal(&self, head: &RequestHead) -> Option<u16> {
