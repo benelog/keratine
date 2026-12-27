@@ -2225,6 +2225,125 @@ fn a_shard_whose_workers_are_all_held_is_helped_by_the_others() {
     server.stop();
 }
 
+#[test]
+fn the_shards_of_a_held_server_share_its_workers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Twelve workers wait in three shards of four, and the connections go to the shards in turn. With two shards the
+    // workers of each would help the other alone, in whatever order.
+    const SHARDS: usize = 3;
+    const ANSWERS: usize = 480;
+    if kera_cgroup::available_parallelism().map_or(1, |cores| cores.get()) < SHARDS {
+        return;
+    }
+    let mut app = App::new();
+    app.get("/wait", |_: &Request| {
+        std::thread::sleep(Duration::from_millis(50));
+        Ok(Response::text("waited"))
+    });
+    app.config(ServerConfig { workers: 4 * SHARDS, ..ServerConfig::default() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    // Twenty connections of each shard ask again and again, five times as many as there are workers, until all of them
+    // together have had 480 answers, 40 for each worker, which takes 2 seconds.
+    let conns: Vec<TcpStream> = (0..20 * SHARDS).map(|_| TcpStream::connect(("127.0.0.1", server.port())).unwrap()).collect();
+    let answers: Arc<Vec<AtomicUsize>> = Arc::new((0..SHARDS).map(|_| AtomicUsize::new(0)).collect());
+    let total = Arc::new(AtomicUsize::new(0));
+    let mut clients = Vec::new();
+    for (index, mut conn) in conns.into_iter().enumerate() {
+        let (answers, total) = (answers.clone(), total.clone());
+        clients.push(std::thread::spawn(move || {
+            conn.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            while total.load(Ordering::SeqCst) < ANSWERS {
+                conn.write_all(b"GET /wait HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+                assert!(read_response(&mut conn).ends_with("waited"));
+                if total.fetch_add(1, Ordering::SeqCst) < ANSWERS {
+                    answers[index % SHARDS].fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }));
+    }
+    for client in clients {
+        client.join().unwrap();
+    }
+    let answers: Vec<usize> = answers.iter().map(|count| count.load(Ordering::SeqCst)).collect();
+    // A third each, where the workers of every shard once went to the first stuck one for up to 64 events, and the last
+    // shard had next to nothing (#235).
+    assert!(answers.iter().all(|&count| count >= ANSWERS / 5), "answers of each shard: {:?}", answers);
+    server.stop();
+}
+
+#[test]
+fn a_shard_that_is_never_without_requests_helps_a_held_one() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    // Two shards of four workers. The first's are held, and the second has forty connections that ask again at once for
+    // what takes a millisecond, so its set is never empty (#235).
+    if kera_cgroup::available_parallelism().map_or(1, |cores| cores.get()) < 2 {
+        return;
+    }
+    let running = Arc::new(AtomicUsize::new(0));
+    let is_open = Arc::new(AtomicBool::new(false));
+    let mut app = hello_app();
+    let (held_running, held_open) = (running.clone(), is_open.clone());
+    app.get("/held", move |_: &Request| {
+        held_running.fetch_add(1, Ordering::SeqCst);
+        let started = Instant::now();
+        while !held_open.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(Response::text("held"))
+    });
+    app.get("/short", |_: &Request| {
+        std::thread::sleep(Duration::from_millis(1));
+        Ok(Response::text("short"))
+    });
+    app.config(ServerConfig { workers: 8, ..ServerConfig::default() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    let (mut firsts, mut seconds) = (Vec::new(), Vec::new());
+    for index in 0..80 {
+        let conn = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        if index % 2 == 0 { firsts.push(conn) } else { seconds.push(conn) }
+    }
+    for conn in &mut firsts[..4] {
+        conn.write_all(b"GET /held HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    }
+    let waited = Instant::now();
+    while running.load(Ordering::SeqCst) < 4 && waited.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(running.load(Ordering::SeqCst), 4);
+    let is_over = Arc::new(AtomicBool::new(false));
+    let mut clients = Vec::new();
+    for mut conn in seconds {
+        let is_over = is_over.clone();
+        clients.push(std::thread::spawn(move || {
+            while !is_over.load(Ordering::SeqCst) {
+                conn.write_all(b"GET /short HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+                assert!(read_response(&mut conn).ends_with("short"));
+            }
+        }));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    // While the four are held, for 10 seconds if nothing lets them go, the others of their shard are answered.
+    let started = Instant::now();
+    for conn in &mut firsts[4..] {
+        conn.write_all(b"GET /hello/late HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    }
+    for conn in &mut firsts[4..] {
+        assert!(read_response(conn).ends_with("Hello, late"));
+    }
+    let took = started.elapsed();
+    is_open.store(true, Ordering::SeqCst);
+    is_over.store(true, Ordering::SeqCst);
+    for client in clients {
+        client.join().unwrap();
+    }
+    for conn in &mut firsts[..4] {
+        assert!(read_response(conn).ends_with("held"));
+    }
+    assert!(took < Duration::from_secs(5), "took {:?}", took);
+    server.stop();
+}
+
 /// The body of `/large`: more than the socket's buffers on both sides hold, so a client that reads none of it stops it.
 fn large_body() -> Vec<u8> {
     (0..32 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect()

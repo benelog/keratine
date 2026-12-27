@@ -819,7 +819,7 @@ app.config(ServerConfig { workers: 132, ..ServerConfig::default() });
 ```
 
 - **What more cost:** about 72 KiB of memory for each worker that has served, so 256 take about 20 MiB and 1,024 about 75, and more if the handlers use more stack. On 8 processors a fast route took about a tenth more processor time a request with 256 workers than with 32, and a quarter more with 1,024.
-- **With too few,** requests queue, and those that wait past their time and `body_timeout` more get a 503 ("When every worker is held" above). A few clients may wait far longer than the rest, so look at the slowest answers and not at the middle one.
+- **With too few,** requests queue, each connection waits its turn, and those that wait past their time and `body_timeout` more get a 503 ("When every worker is held" above). 1,000 connections on 32 workers whose handlers wait 100 ms get an answer every 3.2 s or so.
 - **`workers_per_connection` follows `workers`**, so one HTTP/2 connection, such as a proxy's, may have three quarters of them.
 - **A database's pool doesn't follow it.** Handlers that wait for one of its connections gain nothing past `PoolConfig::max_connections`, so raise both.
 - For more than about 1,000 requests that wait at once, or where the wait has no bound that is known, use an [async handler](#an-async-handler).

@@ -1778,7 +1778,7 @@ Resident memory, medians, with handlers that hold nothing, which was the peak to
 | 15 s, three runs | 3,531 to 3,532, 1,192 to 1,194, 24 and 24 | 0, 0, 226 and 226 |
 | 40 s | 9,443, 3,185, 56 and 56 | 0, 0, 194 and 194 |
 
-So the first shard gets 74% of the answers and the last two 1% together, which is where the long p99 at 4 shards comes from; `workers.md` ("How many workers for handlers that wait (#203)") says why.
+So the first shard gets 74% of the answers and the last two 1% together, which is where the long p99 at 4 shards comes from, here and in the first table; since #235 they share evenly ("The shards of a held server share its workers (#235)" below).
 
 To repeat it, with `WAITING` and `LOAD` the paths of the two programs under `bazel-bin/keratine-core/bench`:
 
@@ -1985,3 +1985,52 @@ The processor time is that of all threads of the program, from `/proc/self/task/
 | 10,000 | 30 s | 10,000 | 93 to 108 ms | 9 to 11 µs |
 
 A try is a timer that ends, a wake of the reactor's thread and one of the polling thread, a `sendto` that finds no room, and two `epoll_ctl`; with ten times as many the wakes are shared.
+
+## The shards of a held server share its workers (#235)
+
+Measured on 27 December 2026 from 22:54 to 23:57 on the 8-core laptop of #193, on mains power with its `balanced` profile, at `--config=release`: before, `8577020`, and after, the same with #235's change.
+Each run started a new `//keratine-core/bench:waiting` with 32 workers on processors 0 to 3, so in 4 shards, with the client on 4 to 7; the two took turns.
+Other work ran beside most of it, so each table says how much.
+
+`tools/workers/shards.py`, 1,000 connections that ask for `/wait?ms=100`, 250 in each shard; everything else took about 1.5 processors, which a server that sleeps doesn't feel:
+
+| | Answers of each shard | Connections of each shard with no answer at all |
+|---|---|---|
+| Before, 15 s, four runs | 3,529 to 3,534, 1,192 to 1,195, 24 and 24 | 0, 0, 226 and 226 |
+| After, 15 s, four runs | 1,192 to 1,194 each | 0 |
+| Before, 40 s | 9,466, 3,194, 56 and 56 | 0, 0, 194 and 194 |
+| After, 40 s | 3,192, 3,192, 3,194 and 3,192 | 0 |
+
+The same load by `measure.py`, 10 s, three runs each, none of whose requests failed:
+
+| | Requests/s | p50 | p99 |
+|---|---|---|---|
+| Before | 317 | 1.10 s | 13.0 s (12.9 to 13.0) |
+| After | 317 | 3.11 s | 3.21 s (3.21 to 3.21) |
+
+The middle one waits longer, since the first shard's connections no longer have three quarters of the workers; 1,000 connections at 317 a second is a turn every 3.2 s.
+
+`/health`, 12 runs of 5 s each, the order turned round each round; the last column is the mean over the rounds of a run after against the round's run before, with its standard error, and other work took from none to 2 processors:
+
+| | | Before | After | After against before |
+|---|---|---|---|---|
+| 50 connections, 4 shards | requests a second | 264,500 (189,500 to 330,200) | 247,600 (195,500 to 329,300) | -2.4% ± 2.7 |
+| | processor time a request | 12.4 µs | 12.5 µs | +0.1% ± 2.9 |
+| 500 connections, 4 shards | requests a second | 201,800 (183,500 to 225,100) | 207,400 (185,100 to 218,700) | +0.7% ± 1.1 |
+| | processor time a request | 14.7 µs | 14.6 µs | -0.2% ± 1.9 |
+| 50 connections, 8 shards, server and client on all 8 processors | requests a second | 376,200 (335,500 to 430,100) | 385,000 (346,300 to 430,500) | +2.6% ± 1.4 |
+| | processor time a request | 10.8 µs | 10.5 µs | -2.4% ± 1.2 |
+
+In the two rounds at 50 connections and 4 shards where everything else took under a tenth of a processor, it was 330,041 and 328,045 before, and 329,268 and 325,940 after.
+So `/health` is no slower within the noise.
+
+250 connections that ask for `/wait?ms=100` beside 48 that ask for `/health`, from a script that isn't kept, six runs of 10 s each; the slow handlers alone would take every worker:
+
+| | `/wait`: requests/s, p50 | `/health`: requests/s, p50 | The longest that a connection had waited at the end |
+|---|---|---|---|
+| Both spread over the shards, before | 317, 0.30 s | 77 to 85, 0.20 s | 10 s, so with no answer, in five runs, and 3 s in one |
+| After | 317, 0.80 s | 66 to 67, 0.70 s | 0.9 s |
+| The 250 on one shard and the 48 on the others, before | 314 to 317, 0.80 s | 2,300 (1,265 to 2,722), p99 0.10 s | 0.8 s |
+| After | 317 to 318, 0.80 s | 960 (884 to 1,969), p99 0.10 s | 0.8 s |
+
+The last pair moved with the machine's other work, and most in the runs before.

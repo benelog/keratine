@@ -27,7 +27,7 @@ At 64 workers, one shard answered 91,476/s, as one set did before, two 129,602/s
 **A shard whose workers are all held.**
 A connection that stays in one shard can wait while that shard's workers are all in handlers that wait, such as on a slow query, though other shards' workers are free; with one set, any free worker took it.
 So each shard counts its workers that wait and how often they come back from waiting, and the poller, which looks every 20 ms while some shard has no worker waiting, marks a shard stuck when none of its workers waits and none has come back since its last look, and arms a nudge in the set of the shard with the most workers waiting.
-A worker, before it waits on its own set, takes the events of a stuck shard without waiting, up to 64 a turn, until one of the shard's own workers comes back; the poller unmarks the shard at its next look.
+A worker of another shard, before it waits on its own set, takes an event of a stuck shard without waiting, and goes on between the two while either has one ("What a worker does first while a shard is held (#235)" below); the poller unmarks the shard at its first look after one of the shard's own workers has come back.
 So a connection whose shard is stuck waits for two looks of the poller, 20 to 40 ms, not for a handler to finish; with the poller's marking left out, a request on such a shard took 2.9 seconds in #59's test.
 A shard that is merely busy keeps coming back from its waits, so it is never marked, and the help costs a worker's turn three atomic counts and a load.
 
@@ -161,9 +161,47 @@ A plain handler that waits holds its worker, and nothing that a user reads said 
 - **The default stays at four for each processor.**
   A larger one would serve handlers that wait for longer, and cost little here; but the pool's default follows it, and with it the connections that a database has to allow, so it is a decision of its own.
 
-**A held server's shards share unevenly.**
-With every worker in a handler that waits, all shards are marked stuck, and `help` goes through them from the first, up to `HELPS_PER_TURN`, 64, events before the worker looks at its own set.
-Each event is then a handler of 100 ms, so the workers of every shard serve the first one for as long as it has requests, and the last ones only by chance.
-With 1,000 connections in 4 shards the first had 74% of the answers, the second 25%, and the last two half a percent each; of the 500 connections in those, 388 had no answer in 40 seconds.
-Read from the code first, this was then shown by `tools/workers/shards.py`.
-A server with workers enough never comes to it, which is what the rule is for; a fix is left to an issue of its own, since how workers wait is no part of #203.
+**A held server's shards shared unevenly.**
+With 1,000 connections in 4 shards and every worker held, the first shard had 74% of the answers, the second 25%, and the last two half a percent each, which `tools/workers/shards.py` showed.
+A server with workers enough never comes to it, which is what the rule is for; #235 mended it ("What a worker does first while a shard is held (#235)" below).
+
+## What a worker does first while a shard is held (#235)
+
+With every worker in a handler that waits, all shards are marked stuck.
+A worker that came back then went through the stuck shards from the first, and took up to 64 events of them before it looked at its own set.
+Each event was a handler of 100 ms, so the workers of every shard but the first served the first, and those of the first the second, for as long as they had requests.
+Of 1,000 connections, 452 had no answer in 15 seconds, where a fair turn comes every 3.1.
+
+**Chosen: its own shard first, and one event of another at a time.**
+While some shard is stuck, a worker looks at its own set without waiting, and takes an event of a stuck shard only once its own has none, or after 16 of its own in a row (`OWN_PER_HELP`).
+After that one event it looks at its own again.
+It remembers where it helped last and looks from the shard after that one, so the stuck shards take turns.
+It sleeps on its own set, as before, once neither has anything.
+
+- **On a held server each shard has its own workers,** so each gets a quarter of the answers, and every connection its turn in 3.2 s at p99, as on one shard, where it was 13 s (`notes/load.md`, "The shards of a held server share its workers (#235)").
+  `the_shards_of_a_held_server_share_its_workers` holds three shards and wants a fifth of the answers for each; the code before gave 316, 160 and 4 of 480.
+  It takes three shards: with two, the workers of each helped the other, and the shares came out even.
+- **A held shard is helped as soon as before.**
+  A worker with nothing of its own goes to the stuck shard at once, and stays with it while its own set is empty.
+- **After 16 of its own, since a busy shard would otherwise never help.**
+  Without the count, a shard whose set always has a request left the others of a held shard waiting for 9.8 seconds in `a_shard_that_is_never_without_requests_helps_a_held_one`, until the held handlers ended.
+  16 fast requests are over within a millisecond or so, and of slow ones a shard gives away one in 17 at most.
+  With 1 and with 4 in its place the shares of the held server were as even, in two runs each, so the number isn't a fine one.
+- **It costs nothing while no shard is stuck,** the same load of one counter; while one is, a worker that finds its own set empty makes one system call more before it sleeps.
+
+**Weighed.**
+
+- *Begin at the shard after the worker's own, and keep the 64.*
+  Every shard would have its helpers, but a worker would still be away from its own for 6.4 s at a time with handlers of 100 ms.
+- *One event of a stuck shard, then one of its own, always.*
+  Fair as well when every shard is stuck; but a held server's shard isn't marked at every look, and one that isn't gets no help while its workers give away half of their time.
+  This was reasoned, and the runs with 1 didn't show it.
+- *No help from a worker whose own shard is stuck.*
+  Its shard may have no request left while another has hundreds, and it would sleep until the poller had unmarked its shard and nudged it, a look or two later.
+  Its own shard first gives the same shares and leaves no worker idle.
+
+**What it doesn't do.**
+A slow route still takes the workers of fast ones: with 250 connections that ask for `/wait?ms=100` and 48 for `/health`, spread over 4 shards of 8 workers, every request waited its turn of 0.8 s, where before most took 0.2 to 0.3 s and some had no answer in the 10 seconds.
+With all of the 250 on one shard, which the poller's turns make unlikely, `/health` on the others got about 1,000 answers a second where it had 1,300 to 2,700, at the same p99 of 100 ms (`notes/load.md`).
+The slow shard's own workers no longer go to the others first, and theirs are away for a whole handler each time they help.
+Workers enough, or an async handler, are the remedy, as in the section above; a worker that each shard keeps from helping might be another, and wasn't tried.

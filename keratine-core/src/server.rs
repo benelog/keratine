@@ -292,8 +292,12 @@ const HEAD_REQUEST: &[u8] = b"HEAD ";
 /// How long a connection whose request was refused may stay silent before it is closed, while the server drops what its
 /// client still sends, so that closing it doesn't reset the connection before the client has read the refusal (#131).
 const LINGER_MILLIS: u64 = 1000;
-/// The most events of a stuck shard that a worker takes before it looks at its own shard again.
-const HELPS_PER_TURN: usize = 64;
+/// How many events of its own shard a worker takes while another is stuck, before it takes one of a stuck shard though its
+/// own has more (#235).
+const OWN_PER_HELP: usize = 16;
+/// The longest that a worker waits on its shard's set. The quit signal wakes every worker, so this only guards against a
+/// lost wakeup.
+const LONGEST_WORKER_WAIT_SECONDS: u64 = 10;
 
 pub(crate) struct Shared {
     /// Itself, for what outlives a call and mustn't keep it, as a body's waker does.
@@ -2600,6 +2604,9 @@ fn work(shared: &Shared, shard: usize) {
     let config = shared.app.server_config();
     let Some(mine) = shared.shards.get(shard) else { return };
     let mut tokens = Vec::new();
+    // While a shard is stuck: how many events of its own shard it takes before it helps, and where it looks first then.
+    let mut own_left = 0;
+    let mut next_stuck = shard + 1;
     // Workers go on while the server stops, for the requests in hand, until it quits.
     while !shared.quitting.load(Ordering::SeqCst) {
         // A turn of an HTTP/2 connection that waits, whatever shard was woken for it, and then the sockets: one each
@@ -2607,12 +2614,26 @@ fn work(shared: &Shared, shard: usize) {
         if let Some(work) = take_waiting_job(shared) {
             do_work(shared, work);
         }
-        if shared.stuck.load(Ordering::SeqCst) > 0 && !help(shared, config, shard, &mut tokens) {
-            return;
+        // While a shard is stuck, its own shard comes first, looked at without waiting; it helps with one event once its
+        // own has none, or after `OWN_PER_HELP` of them, and then looks at its own again (#235).
+        let mut patience = Duration::from_secs(LONGEST_WORKER_WAIT_SECONDS);
+        if shared.stuck.load(Ordering::SeqCst) > 0 {
+            if own_left > 0 {
+                patience = Duration::ZERO;
+            } else {
+                own_left = OWN_PER_HELP;
+                if take_of_stuck(shared, shard, &mut next_stuck, &mut tokens) {
+                    patience = Duration::ZERO;
+                    for &token in &tokens {
+                        if !dispatch(shared, config, token) {
+                            return;
+                        }
+                    }
+                }
+            }
         }
         mine.idle.fetch_add(1, Ordering::SeqCst);
-        // The quit signal wakes every worker, so the timeout only guards against a lost wakeup.
-        let waited = mine.waiting.wait(&mut tokens, Duration::from_secs(10), true);
+        let waited = mine.waiting.wait(&mut tokens, patience, true);
         let was_waiting = mine.idle.fetch_sub(1, Ordering::SeqCst);
         mine.woken.fetch_add(1, Ordering::SeqCst);
         // The shard's last waiting worker: the poller, if it isn't looking already, starts looking whether the shard is
@@ -2625,6 +2646,7 @@ fn work(shared: &Shared, shard: usize) {
             thread::sleep(Duration::from_millis(50));
             continue;
         }
+        own_left = if tokens.is_empty() { 0 } else { own_left.saturating_sub(1) };
         for &token in &tokens {
             if !dispatch(shared, config, token) {
                 return;
@@ -2689,24 +2711,22 @@ fn dispatch(shared: &Shared, config: &ServerConfig, token: u64) -> bool {
     true
 }
 
-/// Takes the events of the stuck shards, other than `own`, without waiting, while they stay stuck, up to
-/// `HELPS_PER_TURN`; `false` once the server quits.
-fn help(shared: &Shared, config: &ServerConfig, own: usize, tokens: &mut Vec<u64>) -> bool {
-    let mut helps = 0;
-    for (index, shard) in shared.shards.iter().enumerate() {
-        while index != own && helps < HELPS_PER_TURN && shard.is_stuck.load(Ordering::SeqCst) {
-            if shard.waiting.wait(tokens, Duration::ZERO, true).is_err() || tokens.is_empty() {
-                break;
-            }
-            helps += 1;
-            for &token in tokens.iter() {
-                if !dispatch(shared, config, token) {
-                    return false;
-                }
-            }
+/// Takes an event of a stuck shard other than `own` into `tokens`, without waiting; `false` if none has one. It looks from
+/// the shard at `next` on, and leaves the one after the shard that had it there, so that the stuck shards take turns.
+fn take_of_stuck(shared: &Shared, own: usize, next: &mut usize, tokens: &mut Vec<u64>) -> bool {
+    let count = shared.shards.len();
+    let first = *next;
+    for index in (first..count).chain(0..first.min(count)) {
+        let Some(shard) = shared.shards.get(index) else { continue };
+        if index == own || !shard.is_stuck.load(Ordering::SeqCst) {
+            continue;
+        }
+        if shard.waiting.wait(tokens, Duration::ZERO, true).is_ok() && !tokens.is_empty() {
+            *next = index + 1;
+            return true;
         }
     }
-    true
+    false
 }
 
 /// What a connection has for the worker that holds it.

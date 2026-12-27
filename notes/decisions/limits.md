@@ -393,8 +393,8 @@ The poller now drops them itself, 64 KiB a second at most, which is enough for a
 
 **What it doesn't do.**
 A client that has given up while it waited is still served when a worker comes to it, as one in HTTP/2's queue is, since the server can't see that it left.
-Nor does it make the wait fair: in the run above, connections waited more than 10 seconds on a server that comes round to each in 3.
-With one shard of 32 workers none was late, so it comes of the shards, and probably of how they help each other, which was read in the code and not shown ("Shards of workers, and how many (#59)" in `workers.md`); under a load that lasted 82 seconds, 324 of them got their 503.
+Nor did it make the wait fair: in the run above, connections waited more than 10 seconds on a server that comes round to each in 3, and under a load that lasted 82 seconds, 324 of them got their 503.
+That came of how the shards helped each other, and #235 ended it ("What a worker does first while a shard is held (#235)" in `workers.md`).
 
 **Tests**, in `keratine-core/src/late_tests.rs`, hold every worker in a handler.
 `a_client_that_has_sent_its_request_is_answered_however_long_every_worker_is_held` has a new connection, a kept one and one whose client ended its side answered with 200 after 1.5 seconds under a `head_timeout` of 0.5, half a head answered 408 after that, and a silent client closed on time meanwhile.
