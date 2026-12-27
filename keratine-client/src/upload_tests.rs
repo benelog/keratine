@@ -292,15 +292,16 @@ impl Hearing {
                     return self.keep(connection, &head, body, is_whole);
                 }
                 if matches!(self.manner, Manner::Refuses(after) if body.len() >= after) {
-                    stream.write_all(REFUSAL).unwrap();
                     self.keep(connection, &head, body, is_whole);
+                    stream.write_all(REFUSAL).unwrap();
                     // It stays, and takes nothing.
                     thread::sleep(Duration::from_secs(60));
                     return;
                 }
                 if self.is_unmet(&head, body.len()) {
-                    stream.write_all(UNMET_ANSWER).unwrap();
+                    // First, since the client may ask again before this thread goes on.
                     self.keep(connection, &head, body, is_whole);
+                    stream.write_all(UNMET_ANSWER).unwrap();
                     thread::sleep(Duration::from_secs(60));
                     return;
                 }
