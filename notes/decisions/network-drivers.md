@@ -213,9 +213,10 @@ til wrote it first, as `til_libsql`, to move from Go to Keratine, and it moved h
 - **A server that speaks only Hrana 2 is refused, with no way back.**
   `sqld` 0.24.33 refuses `get_autocommit` over `/v2/pipeline`, "only supported in protocol version hrana3 and higher", so a driver that fell back would lose the check in silence; a 404 from `/v3/pipeline` gives an error that names Hrana 3 instead.
   Turso's service was not asked: its HTTP reference documents `/v2/pipeline` alone, but its own clients, the JavaScript driver in `serverless/javascript` of `tursodatabase/turso` and the Rust crate `libsql` 0.10.0, send to `/v3/pipeline`, the first with `get_autocommit` in its pipelines (read on 22 December 2026).
-- **`execute_many` is one `batch` request for each thousand rows,** whose every step runs only if the one before it succeeded, so it stops at the first error and keeps the rows before it, as SQLite's does.
+- **`execute_many` is a `batch` request for up to a thousand rows,** whose every step runs only if the one before it succeeded, so it stops at the first error and keeps the rows before it, as SQLite's does.
   Several `execute` requests in one pipeline were rejected, since the server runs every request of a pipeline even after one fails.
   Each step commits by itself outside a transaction, so 2,500 rows took 3.4 to 4.6 s against 76 to 88 ms inside one (`notes/load.md`); a job that writes many rows runs its batch in `transaction`.
+  How many rows a request has outside one is "A batch that outlasts the wait for its answer (#225)" below.
 - **Values.**
   An integer travels as text both ways, since a JSON number may be a double elsewhere, and a blob as base64 by `kera-rsa`, which the server writes without padding and reads with it.
   A NaN goes as NULL, as SQLite binds it, and an infinite float is refused with `Usage`, since JSON has no number for it.
@@ -232,3 +233,58 @@ til wrote it first, as `til_libsql`, to move from Go to Keratine, and it moved h
   So two never run the same work and none is half done, which is what the lock is for, and the driver takes it rather than refuse.
   But the server and not the caller's limit decides how long the wait is, and work of more than 5 seconds is undone if somebody waits: a long migration there is run by one program alone.
   A lock row with a time it expires at was rejected, since a holder that is slow and not dead would be taken for dead.
+
+## A batch that outlasts the wait for its answer (#225)
+
+libSQL's server answers a `batch` once all its steps are done, and the driver's client waits 20 seconds for the head of an answer.
+Outside a transaction each step is a commit, so a thousand rows took 1.2, 10.6 and 12.9 s in three runs on a disk that other builds loaded, and at times more than 20 s: a batch that was going well failed with `Connection`, and nothing said how many of its rows were kept.
+
+**The requests are sized by the time that the last one took.**
+Outside a transaction the first request has 100 rows, and each one after it as many as take the server a tenth of the wait, 2 s, at the speed of the one before: ten times as many as before at most, a thousand at most, and one at least (`next_rows` in `keratine-libsql/src/session.rs`).
+A server may so become ten times slower from one request to the next, and the first request passes at up to 200 ms a row, where a thousand rows failed at 20 ms.
+Every row still commits by itself, so nothing else changes: the rows before an error are kept, those after it are not run, and other writers get in between.
+A quick server gets 2,500 rows in four requests, where it got them in three, and a batch of up to a hundred in one.
+In a transaction a request keeps its thousand: the server commits once, a thousand rows took it 17 to 56 ms on the same loaded disk, and each round trip more would hold the write lock longer.
+
+What was rejected:
+
+- *A smaller number of rows for every request*, such as 100, which is the smallest change.
+  It is a round trip for each hundred rows however quick the server is, so 98,000 rows at 100 ms to the server would spend 98 s on the way, where about a hundred requests spend 10 s; and it fails at 200 ms a row all through, where the measured size goes down to one row.
+- *A transaction around each request's rows*, `BEGIN`, the rows and a `COMMIT` that runs whatever became of them.
+  It is by far the quickest, and `sqld` does take a COMMIT among a batch's steps, with a condition of `not is_autocommit`: after a duplicate it committed the two rows before it, as wanted.
+  But it isn't the same as rows that commit by themselves.
+  An `INSERT OR ROLLBACK`, or a trigger's `RAISE(ROLLBACK)`, took the rows before it along, and none was kept where two are now; a deferred foreign key was refused at the COMMIT, with none kept and nothing to say which row it was, and would pass if a later row mended it.
+  Each of these would need its rows run again the old way.
+  It would hold the write lock for all of a request, which the server takes away after five seconds if another writer waits, so that a batch that passes today would fail with `Concurrency`; and rows that are slow by themselves, not by their commit, would outlast the wait all the same.
+  Whoever wants this has it by one word, `transaction`.
+- *An option for how long to wait.*
+  It helps whoever knows to set it, and a longer wait for everything is a longer wait for a server that has gone silent, by a worker of the web server.
+- *The documentation alone*, since the batch does nothing wrong that its caller could see.
+
+**What the server does with a batch whose client has gone**, by `sqld` 0.24.33 on 27 December 2026, over connections closed 0.4 to 0.7 s after the request:
+
+| The batch | What was kept |
+|---|---|
+| 1,000 plain INSERTs, gone at 0.05 to 0.6 s, six times | All 1,000: the server went on for seconds to the last row |
+| 150 or 1,000 INSERTs that each compute for 1 to 20 ms, five times | 19 to 171 rows, and no more later: the server ended the statement that was computing, and the steps after it didn't run |
+
+So after an answer that is lost nothing is known of that request's rows, not even that the server is done with them, and asking for a count right after would mislead.
+
+**What the error says**, outside a transaction, behind the server's or the client's own message and with its kind:
+
+- A row that failed: `(150 of the 300 rows of this execute_many are done and kept; the one after them failed, and no other was run)`, so it was the 151st.
+- A request that was refused whole, with 401 or 403, one that didn't reach the server, or a value that can't be sent: `(100 of the 300 rows of this execute_many are done and kept, and none after them was run)`.
+- Anything else, such as an answer that didn't come in time: `(100 of the 2500 rows of this execute_many are done and kept; of the 1000 after them the server may have run any number, and may go on)`.
+  Smaller requests make that doubt smaller too.
+
+In a transaction the error stays as it was, since what was done stays or goes with the transaction.
+A number to read by code, on `DbError`, was left out: no caller has asked for it, and it would be a promise for every driver.
+
+A float that is infinite can't be sent, and used to end the batch with the rows before it in the same request not run; now they are run first, as `execute_many` says of the rows before an error, since where a request ends is the driver's own affair.
+
+**What the tests say**, over both halves: a made server that takes 3 ms a row, with a client that waits 2 s, takes 1,000 rows, which failed before; a batch goes from a hundred rows to more, and by thousands in a transaction; an error in the second request keeps 150 rows and says so; and a lost answer names what isn't known.
+Seven bugs were planted, one at a time with the crate unproved, and a test refused each: a thousand rows always, growth that doesn't look at the time, no growth, a hundred in a transaction, a lost answer taken for none run, a refusal taken for unknown, and the rows before an error left out of the count.
+Against `sqld`, 1,000 rows of an INSERT that computes for about 20 ms, at a load average of over 70 on 8 processors, failed after 20.5 s with 382 kept when all went in one request, and passed in 48.7 s with the requests sized.
+In the live check, at a load average of up to 131, 2,500 plain rows took 55.5 s, 22 ms each, and passed too.
+
+**What is left:** one statement that takes more than 20 s still fails, by itself or as one row of a batch, and the disk was once seen to hold 20 rows up for 16.7 s.

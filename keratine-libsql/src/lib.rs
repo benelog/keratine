@@ -28,7 +28,9 @@
 //!   `execute_batch` is its `sequence`, a script with no parameters.
 //! - **Batches:** `execute_many` is Hrana's `batch`, up to a thousand rows for each exchange, whose every step runs
 //!   only if the one before it succeeded, so it stops at the first error and keeps the rows before it, as SQLite's
-//!   batch does outside a transaction.
+//!   batch does outside a transaction. There the server commits each row by itself, so an exchange has only as many rows
+//!   as take it about two of the 20 seconds that the driver waits for an answer, from a hundred in the first. The error
+//!   says how many rows are kept, and if an answer was lost, how many more may be.
 //! - **`insert`** returns the `last_insert_rowid` that the server reports with the INSERT, as the SQLite driver does, and the
 //!   key that `RETURNING` gives for an INSERT that may update a row, `ON CONFLICT … DO UPDATE`,
 //!   or whose table is `WITHOUT ROWID`; the second is known by the server's refusal to return its rowid.

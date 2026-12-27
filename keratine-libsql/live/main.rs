@@ -307,7 +307,7 @@ fn large(db: &Database) -> Result<(), DbError> {
     let rows: Vec<Vec<Value>> = (0..2500i64).map(|n| vec![Value::Text(format!("row {}", n)), Value::Int(n)]).collect();
     let started = Instant::now();
     let added = db.execute_many("INSERT INTO keratine_check (name, big) VALUES (?, ?)", &rows)?;
-    println!("execute_many: {} rows in {} ms, in batches of a thousand", added, started.elapsed().as_millis());
+    println!("execute_many: {} rows in {} ms, in as many requests as keep each to about two seconds", added, started.elapsed().as_millis());
     check("execute_many adds every row", added == 2500 && count(db)? == 2500)?;
     let more: Vec<Vec<Value>> = (0..2500i64).map(|n| vec![Value::Text(format!("more {}", n)), Value::Int(n)]).collect();
     let started = Instant::now();
@@ -331,6 +331,16 @@ fn large(db: &Database) -> Result<(), DbError> {
     check(
         "a batch stops at its first error and keeps the rows before it",
         kind_of(&broken) == Some(ErrorKind::UniqueViolation) && kept.len() == 1 && kept[0].get::<String>("name")? == "before",
+    )?;
+    // The same in the second request, which follows one of a hundred rows.
+    let mut later: Vec<Vec<Value>> = (0..300i64).map(|n| vec![Value::Text(format!("later {}", n)), Value::Int(n)]).collect();
+    later[150] = vec![Value::Text("row 7".to_string()), Value::Int(150)];
+    let broken = db.execute_many("INSERT INTO keratine_check (name, big) VALUES (?, ?)", &later);
+    let told = broken.as_ref().err().map(|error| error.message().contains("150 of the 300 rows of this execute_many are done and kept"));
+    let kept = db.execute("DELETE FROM keratine_check WHERE name LIKE 'later %'", params![])?;
+    check(
+        "a batch of several requests keeps the rows before its error, and says how many",
+        kind_of(&broken) == Some(ErrorKind::UniqueViolation) && kept == 150 && told == Some(true),
     )?;
     let undone: Result<u64, DbError> = db.transaction(|tx| tx.execute_many("INSERT INTO keratine_check (name, big) VALUES (?, ?)", &failing));
     check("in a transaction the failed batch is undone whole", undone.is_err() && count(db)? == 2701)?;

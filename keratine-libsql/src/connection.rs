@@ -7,7 +7,7 @@ use keratine_db::{Connection, DbError, Lock, Row, TransactionOptions, Value};
 use keratine_sqlite_sql::{returning_integer, returning_rowid};
 
 use crate::options::LibsqlOptions;
-use crate::session::{done, keyed, outcome, returned_key, rowid_of, Exchange, Keyed, Session, BATCH_ROWS};
+use crate::session::{done, keyed, outcome, returned_key, rowid_of, Exchange, Keyed, Session};
 use crate::wire;
 
 /// One connection, which is a stream on the server while a transaction is open and nothing in between.
@@ -78,17 +78,20 @@ impl Connection for LibsqlConnection {
         returned_key(self.query(&returning_integer(sql, key), params), key)
     }
 
-    /// Each thousand rows go as one `batch` request, whose steps run one after another, each only if the one before
-    /// it succeeded. Outside a transaction each step commits by itself, so the rows before an error stay, as they do
-    /// on SQLite.
+    /// The rows go as `batch` requests, whose steps run one after another, each only if the one before it succeeded.
+    /// Outside a transaction each step commits by itself, so the rows before an error stay, as they do on SQLite, and
+    /// the error says how many those are, or which of them it isn't known of.
+    ///
+    /// The server answers a request once all its rows are done, for which this waits 20 seconds. In a transaction, a
+    /// request has a thousand rows. Outside one the first has a hundred, and each after it as many as take the server two
+    /// seconds at the speed of the one before, up to a thousand (#225).
     fn execute_many(&mut self, sql: &str, batch: &[Vec<Value>]) -> Result<u64, DbError> {
-        let mut total = 0u64;
-        for rows in batch.chunks(BATCH_ROWS) {
-            let exchange = self.session.batch(sql, rows)?;
-            let results = self.exchange(&exchange)?;
-            total = total.saturating_add(self.session.batched(results, rows.len())?);
+        let mut batch = self.session.batch(sql, batch);
+        while let Some(exchange) = self.session.next_part(&mut batch)? {
+            let answered = self.exchange(&exchange);
+            self.session.part_answered(&mut batch, answered)?;
         }
-        Ok(total)
+        Ok(batch.affected)
     }
 
     /// SQLite runs every transaction as serializable, so each isolation level is already met. A read-only one is

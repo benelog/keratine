@@ -7,7 +7,7 @@ use keratine_sqlite_sql::{returning_integer, returning_rowid};
 
 use crate::endings::{hand_over, Sending};
 use crate::options::LibsqlOptions;
-use crate::session::{done, keyed, outcome, returned_key, rowid_of, Exchange, Keyed, Session, BATCH_ROWS};
+use crate::session::{done, keyed, outcome, returned_key, rowid_of, Exchange, Keyed, Session};
 use crate::wire;
 
 /// `LibsqlConnection` with futures in place of calls that block; its documentation holds for this one.
@@ -93,13 +93,12 @@ impl AsyncConnection for AsyncLibsqlConnection {
 
     fn execute_many<'a>(&'a mut self, sql: &'a str, batch: &'a [Vec<Value>]) -> Waiting<'a, u64> {
         Box::pin(async move {
-            let mut total = 0u64;
-            for rows in batch.chunks(BATCH_ROWS) {
-                let exchange = self.session.batch(sql, rows)?;
-                let results = self.exchange(exchange).await?;
-                total = total.saturating_add(self.session.batched(results, rows.len())?);
+            let mut batch = self.session.batch(sql, batch);
+            while let Some(exchange) = self.session.next_part(&mut batch)? {
+                let answered = self.exchange(exchange).await;
+                self.session.part_answered(&mut batch, answered)?;
             }
-            Ok(total)
+            Ok(batch.affected)
         })
     }
 

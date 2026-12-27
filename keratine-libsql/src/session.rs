@@ -3,9 +3,10 @@
 //! that block, and `async_connection.rs` with futures.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use kera_json::Json;
-use keratine_client::{Client, ClientError, Request, Response};
+use keratine_client::{Client, ClientError, Phase, Request, Response};
 use keratine_db::{DbError, ErrorKind, Lock, Row, TransactionOptions, Value};
 use keratine_sqlite_sql::{may_update, refused_key, starts_with_keyword};
 
@@ -13,8 +14,20 @@ use crate::endings::Endings;
 use crate::options::LibsqlOptions;
 use crate::wire;
 
-/// How many rows of `execute_many` go in one exchange, as the steps of one `batch` request.
+/// How many rows of `execute_many` go in one exchange at most, as the steps of one `batch` request.
 pub const BATCH_ROWS: usize = 1000;
+
+/// How many go in the first exchange outside a transaction, where the server commits each row by itself and nothing says
+/// yet how long it takes for one.
+pub const FIRST_ROWS: usize = 100;
+
+/// How many rows to send next, once `sent` of them `took` that long: as many as take the server `aim` at that speed, but
+/// no more than ten times as many as before, since a few rows say little about many.
+pub fn next_rows(sent: usize, took: Duration, aim: Duration) -> usize {
+    let most = BATCH_ROWS.min(sent.saturating_mul(10));
+    let in_time = (sent as u128).saturating_mul(aim.as_micros()) / took.as_micros().max(1);
+    (in_time.min(most as u128) as usize).max(1)
+}
 
 /// A failure before anything of a response came: the kept connection was closed, or none could be made.
 fn is_unanswered(error: &ClientError) -> bool {
@@ -84,6 +97,57 @@ pub struct Ending {
     pub exchange: Option<Exchange>,
     /// What the transaction's end comes to, if that is known before the exchange, whose answer then doesn't matter.
     known: Option<Result<(), DbError>>,
+}
+
+/// An `execute_many` under way, whose rows go in one exchange after another: `Session::next_part` makes each, and
+/// `Session::part_answered` takes what came of it.
+///
+/// The server answers once it has done all the rows of a request, and the client waits for that for its `head_timeout`.
+/// So outside a transaction, where each row takes a commit of its own, a request has as many rows as take a tenth of that
+/// time at the speed of the request before.
+pub struct Batch<'a> {
+    sql: &'a str,
+    rows: &'a [Vec<Value>],
+    /// How many rows are done.
+    done: usize,
+    /// How many are in the exchange under way, and since when.
+    sent: usize,
+    sent_at: Instant,
+    /// How many may go in the next one.
+    next: usize,
+    /// How many rows of the database the statements changed.
+    pub affected: u64,
+    is_in_transaction: bool,
+}
+
+/// What is known of the rows after those that are done.
+enum Rest {
+    /// The first of them failed, which ended the batch.
+    OneFailed,
+    /// The server ran none of them.
+    NoneRan,
+    /// It may have run some or all, or be about to: it goes on with a batch whose client is gone.
+    Unknown,
+}
+
+impl Batch<'_> {
+    /// `error`, which ended the batch, with what is known of its rows. In a transaction it stays as it is, since what was
+    /// done goes or stays with the transaction.
+    fn ended_by(&self, error: DbError, rest: Rest) -> DbError {
+        if self.is_in_transaction {
+            return error;
+        }
+        let all = self.rows.len();
+        let told = match rest {
+            Rest::OneFailed => format!("{} of the {} rows of this execute_many are done and kept; the one after them failed, and no other was run", self.done, all),
+            Rest::NoneRan => format!("{} of the {} rows of this execute_many are done and kept, and none after them was run", self.done, all),
+            Rest::Unknown => format!(
+                "{} of the {} rows of this execute_many are done and kept; of the {} after them the server may have run any number, and may go on",
+                self.done, all, self.sent
+            ),
+        };
+        DbError::new(error.kind(), &format!("{} ({})", error.message(), told))
+    }
 }
 
 /// How an INSERT's key is asked for.
@@ -160,11 +224,13 @@ pub struct Session {
     baton: Option<String>,
     /// Where the open stream's next request goes, if the server named another base URL for it.
     stream_base: Option<String>,
+    /// Whether the last exchange failed before the server ran any of it: it wasn't reached, or let nobody in.
+    ran_nothing: bool,
 }
 
 impl Session {
     pub fn new(options: LibsqlOptions) -> Session {
-        Session { options, in_transaction: false, ended: None, baton: None, stream_base: None }
+        Session { options, in_transaction: false, ended: None, baton: None, stream_base: None, ran_nothing: false }
     }
 
     pub fn client(&self) -> &Client {
@@ -259,10 +325,15 @@ impl Session {
     /// The server's result for each request of `exchange`, from what came of sending it.
     pub fn answered(&mut self, exchange: &Exchange, answered: Result<Response, ClientError>) -> Result<Vec<Json>, DbError> {
         let asked = exchange.asked;
+        self.ran_nothing = match &answered {
+            Ok(response) => response.status() == 401,
+            Err(error) => matches!(error, ClientError::Connect(_) | ClientError::TimedOut(Phase::Connect)),
+        };
         let reply = match self.text_of(answered).and_then(|text| wire::reply(&text)) {
             Ok(reply) => reply,
             Err(error) => {
                 // Every other failure of an exchange is a `Connection` error.
+                self.ran_nothing |= error.kind() == ErrorKind::Statement;
                 self.lose_stream(if error.kind() == ErrorKind::Statement { Ended::Refused } else { Ended::StreamLost });
                 return Err(error);
             }
@@ -348,23 +419,45 @@ impl Session {
         self.ask(vec![wire::sequence(sql)], false)
     }
 
-    /// `sql` once for each of `rows`, whose answer `batched` reads.
-    pub fn batch(&mut self, sql: &str, rows: &[Vec<Value>]) -> Result<Exchange, DbError> {
-        self.ask(vec![wire::batch(sql, rows)?], false)
+    /// `sql` once for each of `rows`.
+    pub fn batch<'a>(&self, sql: &'a str, rows: &'a [Vec<Value>]) -> Batch<'a> {
+        let next = if self.in_transaction { BATCH_ROWS } else { FIRST_ROWS };
+        Batch { sql, rows, done: 0, sent: 0, sent_at: Instant::now(), next, affected: 0, is_in_transaction: self.in_transaction }
     }
 
-    /// How many rows a batch of `steps` steps changed, or the error of the first step that failed.
-    pub fn batched(&mut self, results: Vec<Json>, steps: usize) -> Result<u64, DbError> {
-        let outcome = wire::batch_outcome(wire::response_of(&only(results)?)?, steps)?;
-        match outcome.failed {
-            Some(error) => {
-                if outcome.ends_transaction && self.in_transaction {
-                    self.ended = Some(Ended::TimedOut);
-                }
-                Err(error)
-            }
-            None => Ok(outcome.affected),
+    /// The exchange for the next rows of `batch`, or `None` if all are done.
+    pub fn next_part(&mut self, batch: &mut Batch<'_>) -> Result<Option<Exchange>, DbError> {
+        let rest = batch.rows.get(batch.done..).unwrap_or(&[]);
+        if rest.is_empty() {
+            return Ok(None);
         }
+        let made = wire::batch(batch.sql, rest.get(..batch.next).unwrap_or(rest)).and_then(|(request, count)| Ok((self.ask(vec![request], false)?, count)));
+        let (exchange, count) = made.map_err(|error| batch.ended_by(error, Rest::NoneRan))?;
+        batch.sent = count;
+        batch.sent_at = Instant::now();
+        Ok(Some(exchange))
+    }
+
+    /// Takes the answer to the last `next_part`: the rows that it changed, or the error that ended the batch.
+    pub fn part_answered(&mut self, batch: &mut Batch<'_>, answered: Result<Vec<Json>, DbError>) -> Result<(), DbError> {
+        let results = match answered {
+            Ok(results) => results,
+            Err(error) => return Err(batch.ended_by(error, if self.ran_nothing { Rest::NoneRan } else { Rest::Unknown })),
+        };
+        let outcome = only(results).and_then(|result| wire::batch_outcome(wire::response_of(&result)?, batch.sent));
+        let outcome = outcome.map_err(|error| batch.ended_by(error, Rest::Unknown))?;
+        batch.done = batch.done.saturating_add(outcome.ran);
+        batch.affected = batch.affected.saturating_add(outcome.affected);
+        if let Some(error) = outcome.failed {
+            if outcome.ends_transaction && self.in_transaction {
+                self.ended = Some(Ended::TimedOut);
+            }
+            return Err(batch.ended_by(error, Rest::OneFailed));
+        }
+        if !batch.is_in_transaction {
+            batch.next = next_rows(batch.sent, batch.sent_at.elapsed(), self.client().config().head_timeout / 10);
+        }
+        Ok(())
     }
 
     /// Opens a transaction as `options` ask, on a stream that stays open until it ends; `begun` reads the answer.

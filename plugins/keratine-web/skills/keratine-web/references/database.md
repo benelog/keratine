@@ -117,7 +117,9 @@ What differs from SQLite's driver:
 - A read-only transaction is refused with a `Usage` error, since the server doesn't enforce one.
 - A transaction that holds the write lock while another statement waits is ended by the server after about five seconds; its next statement and its commit fail with `Concurrency`, and it runs again.
 - `query_each` reads the whole result first, up to 16 MiB, and `Fetch` changes nothing.
-- `execute_many` sends a thousand rows for each exchange, and each commits by itself outside a transaction, so a large batch is much faster inside one.
+- `execute_many` sends a thousand rows for each exchange in a transaction.
+  Outside one each row commits by itself, so a large batch is much slower there; an exchange then has a hundred rows at first and later as many as take the server about two seconds, so that a slow disk doesn't outlast the driver's wait.
+  An error says how many rows are kept, as in `(150 of the 300 rows of this execute_many are done and kept; the one after them failed, and no other was run)`; if the answer was lost, it says of how many more that isn't known, and the server may still be running them, so look before running those again.
 - A NaN binds as NULL, as it does on SQLite, and an infinite float is refused.
 
 ### A CA's file
@@ -152,7 +154,7 @@ There is no `write_timeout` to set beside it.
 The error is of kind `Connection` as well, such as `the PostgreSQL server took nothing more for 30 s (read_timeout)`, and the server doesn't run that statement, since it never got the whole of it; earlier rows of an `execute_many` on MySQL, outside a transaction, stay.
 
 `MySqlOptions::read_timeout(Duration)` and `PostgresOptions::read_timeout(Duration)` set the same without a URL.
-libSQL's driver waits 20 seconds for an answer and has no option for it, and SQLite runs in the process.
+libSQL's driver waits 20 seconds for an answer and has no option for it, so one statement that takes longer fails, and SQLite runs in the process.
 
 ## Statements
 

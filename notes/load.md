@@ -620,7 +620,7 @@ Measured on 20 December 2026 for #50, on the same machine, shared with other bui
 | 2,500, `execute_many`, outside a transaction | 3.4 to 4.6 s |
 | 2,500, `execute_many`, in one transaction | 76 to 88 ms |
 
-`execute_many` sends a thousand rows as the steps of one Hrana `batch`, and outside a transaction each step commits by itself, which is where its time goes: the same rows took a fortieth of it in a transaction, so a job that writes many rows runs its batch in one.
+`execute_many` sent a thousand rows as the steps of one Hrana `batch`, as it still does in a transaction (#225), and outside a transaction each step commits by itself, which is where its time goes: the same rows took a fortieth of it in a transaction, so a job that writes many rows runs its batch in one.
 
 ## Request logging from a thread of its own (#58)
 

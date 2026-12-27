@@ -7,6 +7,7 @@ use kera_async::{block_on, Reactor};
 use kera_json::Json;
 use keratine_db::{params, AsyncConnect, AsyncConnection, Connect, Connection, Database, DbError, Drivers, ErrorKind, Lock, PoolConfig, Row, TransactionOptions, Value};
 
+use crate::session::next_rows;
 use crate::{wire, LibsqlConnection, LibsqlDriver, LibsqlOptions};
 
 #[test]
@@ -29,12 +30,15 @@ fn a_nan_goes_as_null_and_an_infinity_is_refused() {
     assert!(nan.contains("\"args\":[{\"type\":\"null\"}]"), "{}", nan);
     let refused = wire::execute("SELECT ?", &[Value::Float(f64::INFINITY)], true).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::Usage);
-    assert!(wire::batch("SELECT ?", &[vec![Value::Int(1)], vec![Value::Float(f64::NEG_INFINITY)]]).is_err());
+    // In a batch it ends what is sent, so that the rows before it are run.
+    let (body, count) = wire::batch("SELECT ?", &[vec![Value::Int(1)], vec![Value::Float(f64::NEG_INFINITY)], vec![Value::Int(2)]]).unwrap();
+    assert!(count == 1 && body.to_compact().matches("\"stmt\"").count() == 1, "{}", body.to_compact());
+    assert!(wire::batch("SELECT ?", &[vec![Value::Float(f64::NEG_INFINITY)]]).is_err());
 }
 
 #[test]
 fn a_batch_runs_each_step_only_after_the_one_before() {
-    let body = wire::batch("INSERT INTO t (a) VALUES (?)", &[vec![Value::Int(1)], vec![Value::Int(2)], vec![Value::Int(3)]]).unwrap().to_compact();
+    let body = wire::batch("INSERT INTO t (a) VALUES (?)", &[vec![Value::Int(1)], vec![Value::Int(2)], vec![Value::Int(3)]]).unwrap().0.to_compact();
     assert_eq!(
         body,
         "{\"type\":\"batch\",\"batch\":{\"steps\":[\
@@ -54,7 +58,7 @@ const BATCH_REPLY: &str = "{\"type\":\"batch\",\"result\":{\"step_results\":[{\"
 fn a_batch_stops_at_its_first_error() {
     let response = Json::parse(BATCH_REPLY).unwrap();
     let outcome = wire::batch_outcome(&response, 3).unwrap();
-    assert_eq!(outcome.affected, 1);
+    assert_eq!((outcome.affected, outcome.ran), (1, 1));
     assert_eq!(outcome.failed.unwrap().kind(), ErrorKind::UniqueViolation);
     assert!(!outcome.ends_transaction);
     // A batch result for another number of steps than were sent is not believed.
@@ -64,10 +68,35 @@ fn a_batch_stops_at_its_first_error() {
     )
     .unwrap();
     let outcome = wire::batch_outcome(&whole, 2).unwrap();
-    assert_eq!(outcome.affected, 3);
+    assert_eq!((outcome.affected, outcome.ran), (3, 2));
     assert!(outcome.failed.is_none());
     let skipped = Json::parse("{\"result\":{\"step_results\":[null],\"step_errors\":[null]}}").unwrap();
     assert!(wire::batch_outcome(&skipped, 1).is_err());
+}
+
+#[test]
+fn a_request_has_the_rows_that_the_one_before_says_fit() {
+    let aim = Duration::from_secs(2);
+    for (sent, millis, next) in [
+        // The speed at which a thousand rows took all of the 20 s, and one of a server at rest.
+        (100, 2000, 100),
+        (100, 140, 1000),
+        (1000, 1400, 1000),
+        // A server that slows down, and one that is faster again.
+        (1000, 10_000, 200),
+        (200, 100, 1000),
+        // A few rows say little about many.
+        (1, 1, 10),
+        (10, 0, 100),
+        // One row goes at least, however long it takes.
+        (100, 1_000_000, 1),
+        (1, 19_000, 1),
+        (2, 3000, 1),
+    ] {
+        assert_eq!(next_rows(sent, Duration::from_millis(millis), aim), next, "{} rows in {} ms", sent, millis);
+    }
+    assert_eq!(next_rows(1000, Duration::MAX, aim), 1);
+    assert_eq!(next_rows(1000, Duration::ZERO, Duration::MAX), 1000);
 }
 
 // What Turso answered to a SELECT, shortened.
@@ -553,6 +582,28 @@ fn a_right_that_the_token_lacks_is_a_statement_error(pool: Pooling) {
     assert_eq!(server.join().unwrap().len(), 2);
 }
 
+fn a_batch_that_the_server_ran_none_of_says_so(connect: Connecting) {
+    let rows = [vec![Value::Int(1)], vec![Value::Int(2)]];
+    for (status, body, kind) in [("403 Forbidden", FORBIDDEN, ErrorKind::Statement), ("401 Unauthorized", EXPIRED, ErrorKind::Connection)] {
+        let (port, server) = serve_http(vec![(status, body)]);
+        let refused = connect(port).execute_many("INSERT INTO t (a) VALUES (?)", &rows).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(refused.kind(), kind);
+        assert!(refused.message().contains(&status[..3]) && refused.message().ends_with("(0 of the 2 rows of this execute_many are done and kept, and none after them was run)"), "{}", refused);
+    }
+    // The port of a server that is gone.
+    let (port, server) = serve(vec![]);
+    server.join().unwrap();
+    let unreached = connect(port).execute_many("INSERT INTO t (a) VALUES (?)", &rows).unwrap_err();
+    assert_eq!(unreached.kind(), ErrorKind::Connection);
+    assert!(unreached.message().ends_with("none after them was run)"), "{}", unreached);
+    // An answer that says neither.
+    let (port, server) = serve_http(vec![("502 Bad Gateway", "")]);
+    let unknown = connect(port).execute_many("INSERT INTO t (a) VALUES (?)", &rows).unwrap_err();
+    server.join().unwrap();
+    assert!(unknown.message().ends_with("of the 2 after them the server may have run any number, and may go on)"), "{}", unknown);
+}
+
 fn a_refused_right_ends_the_transaction_and_its_stream(connect: Connecting) {
     let (port, server) = serve_http(vec![("200 OK", BEGUN), ("403 Forbidden", FORBIDDEN), ("200 OK", INSERTED)]);
     let mut connection = connect(port);
@@ -819,6 +870,7 @@ in_both_halves!(
     a_transaction_that_or_rollback_ended_refuses_what_follows,
     a_reply_in_a_transaction_that_says_nothing_of_it_loses_the_transaction,
     a_server_without_hrana_3_is_told_apart,
+    a_batch_that_the_server_ran_none_of_says_so,
     a_refused_right_ends_the_transaction_and_its_stream,
     a_rollback_after_the_server_ended_the_transaction_passes,
     a_transaction_whose_stream_closed_runs_nothing_more_and_cannot_commit,

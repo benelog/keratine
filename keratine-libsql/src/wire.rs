@@ -23,17 +23,23 @@ pub fn execute(sql: &str, params: &[Value], want_rows: bool) -> Result<Json, DbE
 }
 
 /// One `batch` request that runs `sql` once for each list of parameters, each step only if the one before it
-/// succeeded, so that it stops at the first error.
-pub fn batch(sql: &str, rows: &[Vec<Value>]) -> Result<Json, DbError> {
+/// succeeded, so that it stops at the first error; and how many steps it has. They end before the first list with a
+/// value that can't be sent, and if that is the very first, its error is the result.
+pub fn batch(sql: &str, rows: &[Vec<Value>]) -> Result<(Json, usize), DbError> {
     let mut steps = Vec::with_capacity(rows.len());
     for (index, params) in rows.iter().enumerate() {
         let mut step = Json::object();
         if index > 0 {
             step = step.with("condition", Json::object().with("type", "ok").with("step", index - 1));
         }
-        steps.push(step.with("stmt", statement(sql, params, false)?));
+        match statement(sql, params, false) {
+            Ok(statement) => steps.push(step.with("stmt", statement)),
+            Err(error) if index == 0 => return Err(error),
+            Err(_) => break,
+        }
     }
-    Ok(Json::object().with("type", "batch").with("batch", Json::object().with("steps", Json::Array(steps))))
+    let count = steps.len();
+    Ok((Json::object().with("type", "batch").with("batch", Json::object().with("steps", Json::Array(steps))), count))
 }
 
 /// One `sequence` request: a script of statements with no arguments, whose rows are dropped.
@@ -229,6 +235,8 @@ fn statement_result(result: &Json) -> Result<Outcome, DbError> {
 /// What a `batch` request did: the rows that its steps changed until the first that failed, and that step's error.
 pub struct BatchOutcome {
     pub affected: u64,
+    /// How many steps ran before the one that failed, or all of them.
+    pub ran: usize,
     pub failed: Option<DbError>,
     /// Whether the failure ended the transaction, as `TRANSACTION_TIMEOUT` does.
     pub ends_transaction: bool,
@@ -243,17 +251,17 @@ pub fn batch_outcome(response: &Json, steps: usize) -> Result<BatchOutcome, DbEr
         return Err(malformed("a batch result has another number of steps than were sent"));
     }
     let mut affected = 0u64;
-    for (step, error) in results.iter().zip(errors.iter()) {
+    for (ran, (step, error)) in results.iter().zip(errors.iter()).enumerate() {
         if !error.is_null() {
             let code = error.get("code").and_then(|code| code.as_str()).unwrap_or("");
-            return Ok(BatchOutcome { affected, failed: Some(server_error(Some(error))), ends_transaction: ends_transaction(code) });
+            return Ok(BatchOutcome { affected, ran, failed: Some(server_error(Some(error))), ends_transaction: ends_transaction(code) });
         }
         if step.is_null() {
             return Err(malformed("a batch step has neither a result nor an error"));
         }
         affected = affected.saturating_add(statement_result(step)?.affected);
     }
-    Ok(BatchOutcome { affected, failed: None, ends_transaction: false })
+    Ok(BatchOutcome { affected, ran: steps, failed: None, ends_transaction: false })
 }
 
 /// An integer that came as a JSON number or as text.

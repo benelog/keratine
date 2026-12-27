@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use kera_async::{block_on, Reactor};
 use kera_json::Json;
+use keratine_client::{Client, ClientConfig};
 use keratine_db::{params, AsyncConnect, AsyncConnection, AsyncDatabase, DbError, ErrorKind, PoolConfig, TransactionOptions, Value, Waiting};
 
 use crate::endings::MOST;
@@ -38,6 +39,12 @@ struct Kept {
     refused: usize,
     /// How many requests to run `HANG`, which is never answered, the client has given up.
     given_up: usize,
+    /// How long each row of a batch takes.
+    a_row_takes: Duration,
+    /// The key that a row of a batch is refused for, if one is.
+    taken: Option<i64>,
+    /// How many requests are answered; those after them are run, and their connection closed.
+    answers: Option<usize>,
 }
 
 type Shared = Arc<Mutex<Kept>>;
@@ -61,6 +68,8 @@ impl Stream {
 }
 
 const RESULT: &str = "{\"cols\":[{\"name\":\"id\"}],\"rows\":[[{\"type\":\"integer\",\"value\":\"7\"}]],\"affected_row_count\":1,\"last_insert_rowid\":\"7\"}";
+
+const TAKEN: &str = "{\"message\":\"SQLite error: UNIQUE constraint failed: t.a\",\"code\":\"SQLITE_CONSTRAINT\"}";
 
 fn ok(kind: &str, more: &str) -> String {
     format!("{{\"type\":\"ok\",\"response\":{{\"type\":\"{}\"{}}}}}", kind, more)
@@ -102,11 +111,23 @@ fn reply(kept: &mut Kept, body: &str) -> Option<String> {
             }
             "batch" => {
                 let steps = request.get("batch").and_then(|batch| batch.get("steps")).and_then(|steps| steps.as_array()).unwrap();
+                let mut results: Vec<Option<bool>> = Vec::new();
                 for step in steps {
-                    stream.run(&sql_of(step.get("stmt")), &mut kept.written);
+                    let after = step.get("condition").and_then(|condition| condition.get("step")).and_then(|step| step.as_i64());
+                    if after.is_some_and(|after| results[after as usize] != Some(true)) {
+                        results.push(None);
+                        continue;
+                    }
+                    let args = step.get("stmt").and_then(|statement| statement.get("args")).and_then(|args| args.as_array());
+                    let key = args.and_then(|args| args.first()).and_then(|arg| arg.get("value")).and_then(|value| value.as_str()).and_then(|value| value.parse::<i64>().ok());
+                    let is_refused = key.is_some() && key == kept.taken;
+                    if !is_refused {
+                        stream.run(&sql_of(step.get("stmt")), &mut kept.written);
+                    }
+                    results.push(Some(!is_refused));
                 }
-                let results = vec![RESULT; steps.len()].join(",");
-                let errors = vec!["null"; steps.len()].join(",");
+                let errors = results.iter().map(|ran| if *ran == Some(false) { TAKEN } else { "null" }).collect::<Vec<&str>>().join(",");
+                let results = results.iter().map(|ran| if *ran == Some(true) { RESULT } else { "null" }).collect::<Vec<&str>>().join(",");
                 ok("batch", &format!(",\"result\":{{\"step_results\":[{}],\"step_errors\":[{}]}}", results, errors))
             }
             "get_autocommit" => ok("get_autocommit", &format!(",\"is_autocommit\":{}", stream.pending.is_none())),
@@ -143,7 +164,19 @@ fn answer(mut socket: TcpStream, kept: Shared) {
         if is_gone {
             return;
         }
-        let answered = reply(&mut kept.lock().unwrap(), &body);
+        let a_row_takes = kept.lock().unwrap().a_row_takes;
+        if body.contains("\"batch\"") {
+            // A batch that has begun is run to its end, whether its client is there or not.
+            thread::sleep(a_row_takes * body.matches("\"stmt\"").count() as u32);
+        }
+        let (answered, is_cut) = {
+            let mut kept = kept.lock().unwrap();
+            let answered = reply(&mut kept, &body);
+            (answered, kept.answers.is_some_and(|answers| kept.streams.len() > answers))
+        };
+        if is_cut {
+            return;
+        }
         let (status, body) = match &answered {
             Some(body) => ("200 OK", body.as_str()),
             None => ("400 Bad Request", "Received a baton that has already been used"),
@@ -462,16 +495,101 @@ fn no_more_transactions_are_ended_at_once_than_a_hundred() {
     until("the end of their requests", || kept.lock().unwrap().given_up >= MOST);
 }
 
+/// `execute_many` of a row for each of `keys` over a pool of either half, and how many rows each request ran.
+fn batch(is_awaited: bool, reactor: &Reactor, keys: std::ops::Range<i64>, head_timeout: u64, set: fn(&mut Kept)) -> (Result<u64, DbError>, Vec<usize>) {
+    let rows: Vec<Vec<Value>> = keys.map(|n| vec![Value::Int(n)]).collect();
+    let (_, kept, mut options) = made(reactor);
+    options.client = Arc::new(Client::new().with_config(ClientConfig { head_timeout: Duration::from_secs(head_timeout), ..ClientConfig::default() }));
+    set(&mut kept.lock().unwrap());
+    let changed = if is_awaited { block_on(options.async_pool(reactor, 1).execute_many("INSERT A", &rows)) } else { options.pool(1).execute_many("INSERT A", &rows) };
+    let ran = kept.lock().unwrap().streams.iter().map(|stream| stream.ran.len()).collect();
+    (changed, ran)
+}
+
+/// As long as the driver's own client waits for an answer, in seconds.
+const TIMEOUT: u64 = 20;
+
 #[test]
-fn a_batch_goes_a_thousand_rows_at_a_time() {
+fn a_batch_grows_from_a_hundred_rows_and_has_a_thousand_in_a_transaction() {
     let reactor = Reactor::start().unwrap();
     let rows: Vec<Vec<Value>> = (0..2001).map(|n| vec![Value::Int(n)]).collect();
     for is_awaited in [false, true] {
+        let (changed, sent) = batch(is_awaited, &reactor, 0..2001, TIMEOUT, |_| {});
+        assert_eq!(changed.unwrap(), 2001);
+        // How far it grows is the machine's to say; a hundred rows in two seconds let it grow.
+        assert!(sent[0] == 100 && sent[1] > 100 && sent.iter().sum::<usize>() == 2001 && sent.iter().all(|rows| *rows <= 1000), "{:?}", sent);
+        let (db, kept, options) = made(&reactor);
+        let changed = if is_awaited {
+            block_on(db.transaction(|tx| Box::pin(async { tx.execute_many("INSERT A", &rows).await })))
+        } else {
+            options.pool(1).transaction(|tx| tx.execute_many("INSERT A", &rows))
+        };
+        assert_eq!(changed.unwrap(), 2001);
+        let kept = kept.lock().unwrap();
+        assert_eq!((kept.streams.len(), kept.streams[0].turn, kept.written.len()), (1, 5, 2001));
+    }
+}
+
+/// A thousand rows take a server three seconds, and the client waits two for an answer.
+fn a_batch_passes_that_takes_longer_than_an_answer_may(is_awaited: bool) {
+    let reactor = Reactor::start().unwrap();
+    let (changed, sent) = batch(is_awaited, &reactor, 0..1000, 2, |kept| kept.a_row_takes = Duration::from_millis(3));
+    assert_eq!(changed.unwrap(), 1000);
+    assert_eq!(sent.iter().sum::<usize>(), 1000);
+}
+
+#[test]
+fn a_batch_passes_that_takes_longer_than_an_answer_may_by_calls_that_block() {
+    a_batch_passes_that_takes_longer_than_an_answer_may(false);
+}
+
+#[test]
+fn a_batch_passes_that_takes_longer_than_an_answer_may_by_futures() {
+    a_batch_passes_that_takes_longer_than_an_answer_may(true);
+}
+
+#[test]
+fn an_error_in_a_batch_keeps_the_rows_before_it_and_says_how_many() {
+    let reactor = Reactor::start().unwrap();
+    for is_awaited in [false, true] {
+        // In the second request, with a third to come.
+        let (changed, ran) = batch(is_awaited, &reactor, 0..3000, TIMEOUT, |kept| kept.taken = Some(150));
+        let error = changed.unwrap_err();
+        assert!(error.is_unique_violation() && ran == [100, 50], "{} {:?}", error, ran);
+        assert_eq!(
+            error.message(),
+            "SQLite error: UNIQUE constraint failed: t.a (SQLITE_CONSTRAINT) (150 of the 3000 rows of this execute_many are done and kept; the one after them failed, and no other was run)"
+        );
+    }
+}
+
+#[test]
+fn a_batch_whose_answer_is_lost_says_which_rows_nothing_is_known_of() {
+    let reactor = Reactor::start().unwrap();
+    for is_awaited in [false, true] {
+        let (changed, ran) = batch(is_awaited, &reactor, 0..150, TIMEOUT, |kept| kept.answers = Some(1));
+        let error = changed.unwrap_err();
+        // The server ran them all, which the driver can't know.
+        assert!(error.kind() == ErrorKind::Connection && ran == [100, 50], "{} {:?}", error, ran);
+        assert!(
+            error.message().ends_with("(100 of the 150 rows of this execute_many are done and kept; of the 50 after them the server may have run any number, and may go on)"),
+            "{}",
+            error
+        );
+    }
+}
+
+#[test]
+fn a_value_that_cannot_be_sent_ends_a_batch_after_the_rows_before_it() {
+    let reactor = Reactor::start().unwrap();
+    let mut rows: Vec<Vec<Value>> = (0..200).map(|n| vec![Value::Int(n)]).collect();
+    rows[120] = vec![Value::Float(f64::INFINITY)];
+    for is_awaited in [false, true] {
         let (db, kept, options) = made(&reactor);
         let changed = if is_awaited { block_on(db.execute_many("INSERT A", &rows)) } else { options.pool(1).execute_many("INSERT A", &rows) };
-        assert_eq!(changed.unwrap(), 2001);
-        let sent: Vec<usize> = kept.lock().unwrap().streams.iter().map(|stream| stream.ran.len()).collect();
-        assert_eq!(sent, [1000, 1000, 1]);
+        let error = changed.unwrap_err();
+        assert_eq!((error.kind(), kept.lock().unwrap().written.len()), (ErrorKind::Usage, 120));
+        assert!(error.message().ends_with("(120 of the 200 rows of this execute_many are done and kept, and none after them was run)"), "{}", error);
     }
 }
 
