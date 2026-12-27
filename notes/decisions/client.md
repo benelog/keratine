@@ -215,6 +215,44 @@ So it went in steps: kept-alive connections and ALPN; HPACK as `kera-hpack`, a c
 Streams from several threads share a connection through one lock and a reader's turn that the waiting threads pass among them, with no `Arc<dyn T>` (`decisions/http2.md`, "Streams from several threads").
 HTTP/3 needs QUIC, a transport of its own over UDP, and is not planned.
 
+### How long its tests wait (#236)
+
+Until 28 December 2026 about twenty tests of `tests.rs` gave an answer 300 ms to come, though only a few were about a timeout, and two failed so while other sessions built.
+With 48 tests at once and 150 busy loops, all on one processor by `taskset`, `a_response_that_closes_is_not_kept` failed 16 runs of 40 and `requests_to_one_origin_share_a_connection` 3 of 40, with `TimedOut(Head)`; with 60 loops neither failed.
+Six more of `tests.rs` failed in 6 runs of each under that load, and so did `futures_have_the_plain_calls_time_limits_and_errors` and `a_request_goes_again_when_its_connection_ends_while_it_waits` in other files, which also expected something within 200 ms.
+
+- **A test that expects an answer waits 30 seconds for it,** `patience`, for each limit of the client and in the test's server.
+  That is half of the 60 seconds after which the harness ends a test, so a test that waits in vain says for what.
+- **A test of a timeout has that one limit short, and the others at 30 seconds.**
+  With the head's and the body's limits both at 300 ms, a client that took one for the other passed.
+- **"At once" is less than 15 seconds,** `is_brief`, where what it is told from takes 30.
+  So a client that kept to a limit of 300 ms only after 10 seconds would pass, which a tighter limit can't refuse without failing on a loaded machine.
+- **A test whose exchange takes longer than its limit as a whole, and in no single wait, runs at a limit that holds.**
+  A body that drips past `body_timeout` needs a limit that is longer than any delay of the machine and shorter than the test, so no one number is right.
+  `at_a_limit_that_holds` starts at 300 ms and, when the exchange times out, runs it again with four times the limit and the server's pauses, up to 4.8 seconds; a client that counts the whole times out at each.
+  It costs nothing on a quiet machine, and hides a client that times out wrongly only now and then.
+- **Four tests waited for a time where they could wait for the thing itself:** the server's end in `/proc/net/tcp`, two requests at a `Barrier`, a window that is spent, and a write that ends because the server goes and not at its limit.
+
+All 67 tests of `tests.rs` then passed 50 runs each under that load, and the five changed in other files 15 each.
+On a quiet machine the crate's 152 tests took 74 seconds in all, where they had taken 79.
+Bugs were planted, with the crate unproved, and each was refused:
+
+| Bug | Refused by |
+|---|---|
+| The head has `body_timeout` | `the_head_times_out`, `futures_have_the_plain_calls_time_limits_and_errors` |
+| A whole body has `head_timeout` | `the_body_times_out`, `futures_have_the_plain_calls_time_limits_and_errors`, `a_streamed_body_times_out_for_each_wait_rather_than_the_whole` |
+| A whole body has its limit for each wait, or a streamed one for the whole (two bugs) | `a_streamed_body_times_out_for_each_wait_rather_than_the_whole` |
+| The answer to a `HEAD` is waited for as if it had a body | `no_body_after_204_or_for_head` |
+| `body_timeout` counts from an early head, while the request's body goes | `a_body_that_takes_longer_than_body_timeout_to_send_isnt_cut_by_an_early_head` |
+| What comes of a response puts `write_timeout` off | `a_body_whose_windows_stay_shut_times_out_though_the_response_drips`, `an_http2_exchange_has_the_plain_ones_limits` |
+| `head_timeout` counts while the request's body goes | `the_heads_time_begins_once_the_request_has_gone` |
+| The source's time counts as the server's | `a_source_that_has_nothing_yet_is_waited_for` |
+| A request that held its body back doesn't go again | `a_request_goes_again_when_its_connection_ends_while_it_waits` |
+
+Tests of other files still fail under that load, as they did before, and are left as they are, since none of them gives an answer 300 ms or less.
+Some count how often a future waits or a timer rings, such as `a_future_dropped_at_any_wait_closes_its_http1_connection_over_tls`, `an_upload_dropped_at_any_wait_never_looks_whole_over_http2` and `a_future_that_waits_has_its_thread_free`.
+The others are `what_a_dropped_future_left_in_the_outbox_is_sent_by_those_who_wait`, `a_future_that_nobody_polls_holds_nobody_up`, `a_dropped_future_says_goodbye_over_tls`, `a_future_that_is_dropped_as_it_opens_a_connection_passes_the_turn_on`, `a_source_that_fails_as_the_answer_is_read_fails_the_read` and `tls_records_without_data_hold_no_thread`, whose causes weren't looked for.
+
 ## A request's body as it is made (#221)
 
 `Request` holds its body, so an upload had to fit in memory.

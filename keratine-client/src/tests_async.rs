@@ -19,8 +19,8 @@ use kera_async::{block_on, Reactor, Waits};
 use kera_h2::{frame, write, ErrorCode};
 
 use crate::tests::{
-    an_early_refusal_is_returned, closing, echo, h2_client, pattern, serve, serve_echo, serve_h2_at_once, serve_plans, serve_without_windows, url,
-    H2Peer, Refusal, CA_PEM, LEAF_KEY_PEM, LEAF_PEM,
+    an_early_refusal_is_returned, at_a_limit_that_holds, closing, echo, h2_client, is_brief, patience, patient_limits, pattern, serve, serve_echo,
+    serve_h2_at_once, serve_plans, serve_without_windows, url, H2Peer, Refusal, CA_PEM, LEAF_KEY_PEM, LEAF_PEM,
 };
 use crate::*;
 
@@ -235,7 +235,7 @@ impl Drop for Paced {
 }
 
 pub(crate) fn patient_config() -> ClientConfig {
-    ClientConfig { head_timeout: Duration::from_secs(10), body_timeout: Duration::from_secs(10), http2: false, ..ClientConfig::default() }
+    ClientConfig { http2: false, ..patient_limits() }
 }
 
 /// Drops a request at its first wait, the next at its second and so on, until one is answered, and gives the number of its
@@ -399,25 +399,28 @@ fn a_streamed_body_dropped_halfway_closes_its_http1_connection() {
 #[test]
 fn futures_have_the_plain_calls_time_limits_and_errors() {
     let reactor = Reactor::start().unwrap();
-    let quick = ClientConfig { head_timeout: millis(200), body_timeout: millis(200), connect_timeout: millis(200), http2: false, ..ClientConfig::default() };
-    let client = secure_client(quick.clone());
-    let fetch = |port: u16| block_on(client.get_async(&reactor, &url(port, "/")));
-    let (port, _server) = serve(&[], millis(600));
-    assert_eq!(fetch(port).unwrap_err(), ClientError::TimedOut(Phase::Head));
-    let (port, _server) = serve(&[b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello"], millis(600));
-    assert_eq!(fetch(port).unwrap_err(), ClientError::TimedOut(Phase::Body));
+    // Each has the one limit short that it is about.
+    let fetch_with = |config: ClientConfig, port: u16| block_on(Client::new().with_config(config).get_async(&reactor, &url(port, "/")));
+    let fetch = |port: u16| fetch_with(patient_config(), port);
+    let started = Instant::now();
+    let (port, _server) = serve(&[], patience());
+    assert_eq!(fetch_with(ClientConfig { head_timeout: millis(200), ..patient_config() }, port).unwrap_err(), ClientError::TimedOut(Phase::Head));
+    let (port, _server) = serve(&[b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello"], patience());
+    assert_eq!(fetch_with(ClientConfig { body_timeout: millis(200), ..patient_config() }, port).unwrap_err(), ClientError::TimedOut(Phase::Body));
     let (port, _server) = serve(&[b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello"], millis(0));
     assert_eq!(fetch(port).unwrap_err(), ClientError::BodyCut { received: 5, expected: Some(11) });
     // A TLS handshake that the server never answers.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let secure = format!("https://127.0.0.1:{}/", port);
+    let client = secure_client(ClientConfig { connect_timeout: millis(200), ..patient_config() });
     assert_eq!(block_on(client.get_async(&reactor, &secure)).unwrap_err(), ClientError::TimedOut(Phase::Connect));
+    assert!(is_brief(started), "{:?}", started.elapsed());
     drop(listener);
     assert!(matches!(fetch(port).unwrap_err(), ClientError::Connect(_)));
     assert_eq!(block_on(Client::new().get_async(&reactor, &secure)).unwrap_err(), ClientError::NoTrustAnchors);
     // A server that reads nothing, over HTTP/1.1 and HTTP/2.
-    let config = ClientConfig { write_timeout: millis(300), head_timeout: Duration::from_secs(10), ..quick };
+    let config = ClientConfig { write_timeout: millis(300), ..patient_config() };
     for is_h2 in [false, true] {
         let (port, keeps, stalled) = serve_and_read_nothing(is_h2);
         let client = if is_h2 { h2_client() } else { Client::new() }.with_config(config.clone());
@@ -963,7 +966,7 @@ fn an_http2_exchange_has_the_plain_ones_limits() {
     let failed = block_on(client.send_async(&reactor, &Request::post(&url(port, "/")).unwrap().body(pattern(200_000))));
     assert_eq!(failed.err(), Some(ClientError::TimedOut(Phase::Write)));
     // The response's bytes, each 50 ms, don't put the end off.
-    assert!(started.elapsed() < millis(1200), "{:?}", started.elapsed());
+    assert!(is_brief(started), "{:?}", started.elapsed());
     drop(client);
     server.join().unwrap();
     // The head, and a room for a stream, which `max_concurrent_streams` of the server's leaves none of.
@@ -985,13 +988,12 @@ fn an_http2_exchange_has_the_plain_ones_limits() {
         peer.drain();
     });
     let client = h2_client();
-    let config = ClientConfig { head_timeout: millis(500), ..client.config().clone() };
-    let client = client.with_config(config);
     let target = url(port, "/");
     // Both are open at once at first, or the second waits for the first's end, as the server's SETTINGS come or not.
     assert_eq!(block_on(client.get_async(&reactor, &target)).unwrap().status(), 200);
     assert_eq!(block_on(client.get_async(&reactor, &target)).unwrap().status(), 201);
     thread::sleep(millis(100));
+    let client = client.with_config(ClientConfig { head_timeout: millis(500), ..patient_limits() });
     assert_eq!(block_on(client.get_async(&reactor, &target)).unwrap_err(), ClientError::TimedOut(Phase::Head));
     assert_eq!(reactor.waits(), NOTHING);
     drop(client);
@@ -1094,7 +1096,7 @@ fn an_early_refusal_is_returned_to_a_future_too() {
 #[test]
 fn the_heads_time_begins_once_the_request_has_gone() {
     // The server opens its windows, so the whole body is on its way at once, and reads it for longer than `head_timeout`.
-    for send in [Client::send, send_by_future] {
+    let exchange = |send: fn(&Client, &Request) -> Result<Response, ClientError>, limit: Duration| {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
@@ -1103,19 +1105,20 @@ fn the_heads_time_begins_once_the_request_has_gone() {
             write::settings(&mut out, false, &[(kera_h2::SETTINGS_INITIAL_WINDOW_SIZE, 0x7fff_ffff)]);
             write::window_update(&mut out, 0, 0x7fff_ffff - 65535);
             peer.write(&out);
-            let warm = peer.requests(1).remove(0);
+            // A client that timed out has gone, and the exchange runs again.
+            let Some(warm) = peer.requests(1).pop() else { return };
             peer.head(warm.id, &[(":status", "200")], true);
             for _ in 0..15 {
-                thread::sleep(millis(100));
+                thread::sleep(limit / 7);
                 let mut read = 0;
                 while read < 1 << 20 {
-                    let (header, _) = peer.frame().unwrap();
+                    let Some((header, _)) = peer.frame() else { return };
                     read += header.length as usize;
                 }
             }
             let mut id = 0;
             while id == 0 {
-                let (header, _) = peer.frame().unwrap();
+                let Some((header, _)) = peer.frame() else { return };
                 if header.kind == frame::DATA && header.flags & frame::END_STREAM != 0 {
                     id = header.stream;
                 }
@@ -1123,12 +1126,16 @@ fn the_heads_time_begins_once_the_request_has_gone() {
             peer.head(id, &[(":status", "201")], true);
             peer.drain();
         });
-        let client = h2_client().with_config(ClientConfig { head_timeout: millis(700), ..ClientConfig::default() });
-        client.get(&url(port, "/")).unwrap();
+        let client = h2_client().with_config(ClientConfig { head_timeout: limit, ..patient_limits() });
+        client.get(&url(port, "/"))?;
         let request = Request::put(&url(port, "/large")).unwrap().body(vec![b'x'; 24 << 20]);
-        assert_eq!(send(&client, &request).unwrap().status(), 201);
+        let response = send(&client, &request)?;
         drop(client);
         server.join().unwrap();
+        Ok(response.status())
+    };
+    for send in [Client::send, send_by_future] {
+        assert_eq!(at_a_limit_that_holds(millis(700), |limit| exchange(send, limit)), 201);
     }
 }
 

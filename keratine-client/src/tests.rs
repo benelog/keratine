@@ -1,10 +1,49 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Barrier};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::client::{read_response, ReadFailure, Source};
+use crate::tests_async::until;
 use crate::*;
+
+// ---- How long a test waits (#236)
+
+/// How long a test waits for what is on its way: longer than a loaded machine takes, and less than the 60 seconds after which
+/// the harness ends a test, so that one that waits in vain says for what.
+pub(crate) fn patience() -> Duration {
+    Duration::from_secs(30)
+}
+
+/// Whether it took less than `patience`, by a margin that a loaded machine keeps too: what a test calls "at once".
+pub(crate) fn is_brief(started: Instant) -> bool {
+    started.elapsed() < patience() / 2
+}
+
+/// The limits of a test that expects an answer. One of a timeout shortens the limit that it is about, and no other.
+pub(crate) fn patient_limits() -> ClientConfig {
+    ClientConfig { connect_timeout: patience(), write_timeout: patience(), head_timeout: patience(), body_timeout: patience(), ..ClientConfig::default() }
+}
+
+/// The limit of a test that waits until it has run out.
+fn short() -> Duration {
+    Duration::from_millis(300)
+}
+
+/// Runs an exchange that takes longer than its limit as a whole, though none of what the limit is for does. A loaded machine
+/// may be late for the limit all the same, so an exchange that timed out runs again with four times the limit, until that is
+/// over 4 seconds; it takes its server's pauses from the limit, so a client that counts the whole times out at each.
+pub(crate) fn at_a_limit_that_holds<T, F: Fn(Duration) -> Result<T, ClientError>>(first: Duration, exchange: F) -> T {
+    let mut limit = first;
+    loop {
+        match exchange(limit) {
+            Ok(value) => return value,
+            Err(ClientError::TimedOut(_)) if limit < Duration::from_secs(4) => limit = limit * 4,
+            Err(error) => panic!("with a limit of {:?}: {:?}", limit, error),
+        }
+    }
+}
 
 // ---- Servers for the tests, each on an ephemeral port of its own
 
@@ -39,7 +78,7 @@ pub(crate) fn find(bytes: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// A request's head, and as much body as its `Content-Length` says.
 pub(crate) fn read_request(stream: &mut TcpStream) -> Vec<u8> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(patience()));
     let mut request = Vec::new();
     let mut buffer = [0u8; 4096];
     loop {
@@ -66,17 +105,13 @@ pub(crate) fn url(port: u16, path: &str) -> String {
     format!("http://127.0.0.1:{}{}", port, path)
 }
 
-fn quick_config() -> ClientConfig {
-    ClientConfig { head_timeout: Duration::from_millis(300), body_timeout: Duration::from_millis(300), ..ClientConfig::default() }
-}
-
-fn quick() -> Client {
-    Client::new().with_config(quick_config())
+fn patient() -> Client {
+    Client::new().with_config(patient_limits())
 }
 
 fn fetch(parts: &[&'static [u8]]) -> Result<Response, ClientError> {
     let (port, _server) = serve(parts, Duration::from_millis(0));
-    quick().get(&url(port, "/"))
+    patient().get(&url(port, "/"))
 }
 
 /// A source that gives its parts, one a read, and then ends as `end` says: `Ok` at a clean end, `Err(Cut)` as a TLS
@@ -272,12 +307,12 @@ fn no_body_after_204_or_for_head() {
     assert_eq!(response.framing(), Framing::Empty);
     assert!(response.body().is_empty());
 
-    let (port, _server) = serve(&[b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"], Duration::from_secs(2));
+    let (port, _server) = serve(&[b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"], patience());
     let started = Instant::now();
-    let response = quick().send(&Request::head(&url(port, "/")).unwrap()).unwrap();
+    let response = patient().send(&Request::head(&url(port, "/")).unwrap()).unwrap();
     assert_eq!(response.framing(), Framing::Empty);
     assert!(response.body().is_empty());
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(is_brief(started));
 }
 
 #[test]
@@ -335,18 +370,20 @@ fn a_connection_closed_before_a_head() {
 
 #[test]
 fn the_head_times_out() {
-    let (port, _server) = serve(&[b"HTTP/1.1 200 OK\r\n"], Duration::from_secs(5));
+    let (port, _server) = serve(&[b"HTTP/1.1 200 OK\r\n"], patience());
+    let client = Client::new().with_config(ClientConfig { head_timeout: short(), ..patient_limits() });
     let started = Instant::now();
-    assert_eq!(quick().get(&url(port, "/")).unwrap_err(), ClientError::TimedOut(Phase::Head));
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(client.get(&url(port, "/")).unwrap_err(), ClientError::TimedOut(Phase::Head));
+    assert!(started.elapsed() >= short() && is_brief(started));
 }
 
 #[test]
 fn the_body_times_out() {
-    let (port, _server) = serve(&[b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"], Duration::from_secs(5));
+    let (port, _server) = serve(&[b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"], patience());
+    let client = Client::new().with_config(ClientConfig { body_timeout: short(), ..patient_limits() });
     let started = Instant::now();
-    assert_eq!(quick().get(&url(port, "/")).unwrap_err(), ClientError::TimedOut(Phase::Body));
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(client.get(&url(port, "/")).unwrap_err(), ClientError::TimedOut(Phase::Body));
+    assert!(started.elapsed() >= short() && is_brief(started));
 }
 
 #[test]
@@ -355,7 +392,7 @@ fn connecting_to_a_closed_port_fails() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
     };
-    assert!(matches!(quick().get(&url(port, "/")), Err(ClientError::Connect(_))));
+    assert!(matches!(patient().get(&url(port, "/")), Err(ClientError::Connect(_))));
 }
 
 #[test]
@@ -384,7 +421,7 @@ fn a_question_mark_puts_a_client_error_in_a_box() {
 fn a_request_has_its_method_headers_and_body() {
     let (port, server) = serve(&[b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n"], Duration::from_millis(0));
     let request = Request::post(&url(port, "/todos?x=1#frag")).unwrap().header("Content-Type", "application/json").text("{\"a\":1}");
-    let response = quick().send(&request).unwrap();
+    let response = patient().send(&request).unwrap();
     assert_eq!(response.status(), 201);
     let sent = String::from_utf8(server.join().unwrap()).unwrap();
     assert_eq!(
@@ -398,7 +435,7 @@ fn a_request_has_its_method_headers_and_body() {
 
 #[test]
 fn a_request_that_could_inject_a_header_is_refused() {
-    let client = quick();
+    let client = patient();
     let request = Request::get("http://127.0.0.1:1/").unwrap().header("X-A", "1\r\nX-B: 2");
     assert!(matches!(client.send(&request), Err(ClientError::Request(_))));
     let request = Request::get("http://127.0.0.1:1/").unwrap().header("X A", "1");
@@ -507,21 +544,21 @@ fn urls() {
 
 // ---- Kept-alive connections
 
-/// What a test server does on one connection: for each step, it reads a request and writes the answer after
-/// `pause`, or with `None` closes without answering; after the last step it reads until the client closes, or
-/// `close` says to close.
+/// What a test server does on one connection: for each step, it reads a request and writes the answer, once as many
+/// connections as `together` is for have a request to answer, or with `None` closes without answering; after the last step
+/// it reads until the client closes, or `close` says to close.
 pub(crate) struct Plan {
     answers: Vec<Option<&'static [u8]>>,
     close: bool,
-    pause: Duration,
+    together: Option<Arc<Barrier>>,
 }
 
 pub(crate) fn keep(answers: &[&'static [u8]]) -> Plan {
-    Plan { answers: answers.iter().map(|answer| Some(*answer)).collect(), close: false, pause: Duration::ZERO }
+    Plan { answers: answers.iter().map(|answer| Some(*answer)).collect(), close: false, together: None }
 }
 
 pub(crate) fn closing(answers: &[Option<&'static [u8]>]) -> Plan {
-    Plan { answers: answers.to_vec(), close: true, pause: Duration::ZERO }
+    Plan { answers: answers.to_vec(), close: true, together: None }
 }
 
 /// Takes one connection for each plan, in turn, and serves it on a thread of its own; the handle gives back the
@@ -543,7 +580,9 @@ pub(crate) fn serve_plans(plans: Vec<Plan>) -> (u16, JoinHandle<Vec<Vec<Vec<u8>>
                     requests.push(request);
                     match answer {
                         Some(bytes) => {
-                            thread::sleep(plan.pause);
+                            if let Some(together) = &plan.together {
+                                together.wait();
+                            }
                             let _ = stream.write_all(bytes);
                             let _ = stream.flush();
                         }
@@ -570,7 +609,7 @@ const CHUNKED_OK: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\
 #[test]
 fn requests_to_one_origin_share_a_connection() {
     let (port, server) = serve_plans(vec![keep(&[OK, CHUNKED_OK, b"HTTP/1.1 204 No Content\r\n\r\n"])]);
-    let client = quick();
+    let client = patient();
     let first = client.get(&url(port, "/a")).unwrap();
     assert!(!first.reused_connection());
     assert_eq!(client.idle_connections(), 1);
@@ -598,7 +637,7 @@ fn a_response_that_closes_is_not_kept() {
         keep(&[b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA"]),
         keep(&[OK]),
     ]);
-    let client = quick();
+    let client = patient();
     for _ in 0..4 {
         let response = client.get(&url(port, "/")).unwrap();
         assert!(!response.reused_connection());
@@ -610,13 +649,23 @@ fn a_response_that_closes_is_not_kept() {
     assert_eq!(connections.iter().map(|requests| requests.len()).collect::<Vec<_>>(), vec![1, 1, 1, 1, 1]);
 }
 
+/// Whether a client's socket has the end of what the server at `port` sends, which Linux calls `CLOSE_WAIT`.
+fn has_ended(port: u16) -> bool {
+    let peer = format!("0100007F:{:04X}", port);
+    let sockets = std::fs::read_to_string("/proc/net/tcp").unwrap();
+    sockets.lines().any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        fields.get(2) == Some(&peer.as_str()) && fields.get(3) == Some(&"08")
+    })
+}
+
 #[test]
 fn a_connection_that_the_server_closed_while_idle_is_not_used() {
     let (port, server) = serve_plans(vec![closing(&[Some(OK)]), keep(&[OK])]);
-    let client = quick();
+    let client = patient();
     client.get(&url(port, "/")).unwrap();
-    // The server's end has come by now, so the pool finds it before it sends anything.
-    thread::sleep(Duration::from_millis(100));
+    // Once the server's end has come, the pool finds it before it sends anything.
+    until("the server's end has come", || has_ended(port));
     let response = client.send(&Request::post(&url(port, "/")).unwrap()).unwrap();
     assert!(!response.reused_connection());
     drop(client);
@@ -626,7 +675,7 @@ fn a_connection_that_the_server_closed_while_idle_is_not_used() {
 #[test]
 fn an_idempotent_request_is_sent_again_when_a_kept_connection_fails_unanswered() {
     let (port, server) = serve_plans(vec![closing(&[Some(OK), None]), keep(&[OK])]);
-    let client = quick();
+    let client = patient();
     client.get(&url(port, "/first")).unwrap();
     let response = client.get(&url(port, "/again")).unwrap();
     assert!(!response.reused_connection());
@@ -640,7 +689,7 @@ fn an_idempotent_request_is_sent_again_when_a_kept_connection_fails_unanswered()
 fn a_post_is_not_sent_again() {
     // Only the first connection is served: a second one would mean the POST was sent twice.
     let (port, _server) = serve_plans(vec![closing(&[Some(OK), None])]);
-    let client = quick();
+    let client = patient();
     client.get(&url(port, "/")).unwrap();
     let error = client.send(&Request::post(&url(port, "/")).unwrap().text("once")).unwrap_err();
     assert!(matches!(error, ClientError::Io(_)), "{:?}", error);
@@ -648,7 +697,7 @@ fn a_post_is_not_sent_again() {
 
 #[test]
 fn connections_expire_and_the_pool_is_bounded() {
-    let config = ClientConfig { idle_timeout: Duration::from_millis(50), ..quick_config() };
+    let config = ClientConfig { idle_timeout: Duration::from_millis(50), ..patient_limits() };
     let (port, server) = serve_plans(vec![keep(&[OK]), keep(&[OK])]);
     let client = Client::new().with_config(config);
     client.get(&url(port, "/")).unwrap();
@@ -657,11 +706,13 @@ fn connections_expire_and_the_pool_is_bounded() {
     drop(client);
     assert_eq!(server.join().unwrap().len(), 2);
 
-    // Two requests at once from two threads open two connections, since each answer waits; a pool of one keeps one.
-    let config = ClientConfig { max_idle_per_origin: 1, ..quick_config() };
-    let slow = || Plan { pause: Duration::from_millis(150), ..keep(&[OK]) };
-    let (port, server) = serve_plans(vec![slow(), slow()]);
-    let client = std::sync::Arc::new(Client::new().with_config(config));
+    // Two requests at once from two threads open two connections, since neither is answered before both have come; a pool of
+    // one keeps one.
+    let config = ClientConfig { max_idle_per_origin: 1, ..patient_limits() };
+    let both = Arc::new(Barrier::new(2));
+    let held = || Plan { together: Some(both.clone()), ..keep(&[OK]) };
+    let (port, server) = serve_plans(vec![held(), held()]);
+    let client = Arc::new(Client::new().with_config(config));
     let threads: Vec<_> = (0..2)
         .map(|_| {
             let client = client.clone();
@@ -681,7 +732,7 @@ fn connections_expire_and_the_pool_is_bounded() {
 
 #[test]
 fn no_pool_sends_connection_close() {
-    let config = ClientConfig { max_idle_per_origin: 0, ..quick_config() };
+    let config = ClientConfig { max_idle_per_origin: 0, ..patient_limits() };
     let (port, server) = serve_plans(vec![keep(&[OK]), keep(&[OK])]);
     let client = Client::new().with_config(config);
     client.get(&url(port, "/")).unwrap();
@@ -731,7 +782,7 @@ impl H2Peer {
     /// Takes a connection, reads the client's preface, and sends this server's SETTINGS.
     pub(crate) fn accept(listener: &TcpListener) -> H2Peer {
         let (stream, _) = listener.accept().unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.set_read_timeout(Some(patience())).unwrap();
         let mut peer = H2Peer { stream, buffer: Vec::new(), decoder: kera_hpack::Decoder::new(), encoder: kera_hpack::Encoder::new() };
         while peer.buffer.len() < kera_h2::PREFACE.len() {
             assert!(peer.fill(), "the client closed before its preface");
@@ -854,8 +905,7 @@ pub(crate) fn echo(request: &H2Request) -> String {
 }
 
 pub(crate) fn h2_client() -> Client {
-    let config = ClientConfig { head_timeout: Duration::from_secs(3), body_timeout: Duration::from_secs(3), ..ClientConfig::default() };
-    Client::new().with_config(config).with_prior_knowledge()
+    patient().with_prior_knowledge()
 }
 
 /// A server that takes one connection, waits until `count` requests have come on it, and only then answers them, the
@@ -892,7 +942,7 @@ pub(crate) fn serve_h2_at_once(count: usize) -> (u16, JoinHandle<(Vec<H2Request>
 #[test]
 fn several_requests_share_one_http2_connection() {
     let (port, server) = serve_h2_at_once(4);
-    let client = std::sync::Arc::new(h2_client());
+    let client = Arc::new(h2_client());
     let threads: Vec<_> = (0..4)
         .map(|i| {
             let client = client.clone();
@@ -1043,7 +1093,7 @@ fn http2_trailers_count_against_the_head_limit() {
         peer.head(request.id, &[("x-tail", &"t".repeat(400))], true);
         peer.drain();
     });
-    let config = ClientConfig { max_head_bytes: 300, head_timeout: Duration::from_secs(3), body_timeout: Duration::from_secs(3), ..ClientConfig::default() };
+    let config = ClientConfig { max_head_bytes: 300, ..patient_limits() };
     let client = Client::new().with_config(config).with_prior_knowledge();
     assert_eq!(client.get(&url(port, "/")).unwrap_err(), ClientError::TooLarge("trailers"));
     let response = client.get(&url(port, "/")).unwrap();
@@ -1090,7 +1140,7 @@ fn a_refused_stream_goes_again_on_a_new_connection() {
 #[test]
 fn a_request_to_another_origin_doesnt_wait_on_a_busy_connection() {
     // The first server lets the client send as much as it likes, and then reads nothing, so the client's write of a
-    // large body blocks, under its connection's lock, until its `write_timeout`.
+    // large body blocks, under its connection's lock, until the server goes.
     let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
     let stalled_port = stalled.local_addr().unwrap().port();
     let (done, finished) = std::sync::mpsc::channel::<()>();
@@ -1100,11 +1150,10 @@ fn a_request_to_another_origin_doesnt_wait_on_a_busy_connection() {
         kera_h2::write::settings(&mut out, false, &[(kera_h2::SETTINGS_INITIAL_WINDOW_SIZE, 0x7fff_ffff)]);
         kera_h2::write::window_update(&mut out, 0, 0x7fff_ffff - 65535);
         peer.write(&out);
-        let _ = finished.recv_timeout(Duration::from_secs(10));
+        let _ = finished.recv_timeout(patience());
     });
     let (port, second) = serve_h2_at_once(1);
-    let config = ClientConfig { write_timeout: Duration::from_secs(3), ..h2_client().config().clone() };
-    let client = std::sync::Arc::new(h2_client().with_config(config));
+    let client = Arc::new(h2_client());
     let writer = {
         let client = client.clone();
         let target = url(stalled_port, "/large");
@@ -1114,11 +1163,10 @@ fn a_request_to_another_origin_doesnt_wait_on_a_busy_connection() {
     thread::sleep(Duration::from_millis(500));
     let started = Instant::now();
     let response = client.get(&url(port, "/other")).unwrap();
-    let took = started.elapsed();
+    assert!(is_brief(started), "the request to another origin took {:?}", started.elapsed());
     assert_eq!(response.text().unwrap(), "GET /other 0");
-    assert!(took < Duration::from_secs(1), "the request to another origin took {:?}", took);
-    assert!(writer.join().unwrap().is_err());
     let _ = done.send(());
+    assert!(writer.join().unwrap().is_err());
     first.join().unwrap();
     drop(client);
     second.join().unwrap();
@@ -1241,7 +1289,7 @@ fn a_body_past_the_limit_is_read_as_it_comes_over_http1() {
     }
     chunked.extend_from_slice(b"0\r\nX-Checksum: done\r\nContent-Length: 5\r\n\r\n");
     let (port, server) = serve_answers(vec![vec![by_length.clone(), chunked, by_length]]);
-    let config = ClientConfig { max_body_bytes: 64 * 1024, ..quick_config() };
+    let config = ClientConfig { max_body_bytes: 64 * 1024, ..patient_limits() };
     let client = Client::new().with_config(config);
 
     let mut response = client.send_streaming(&Request::get(&url(port, "/length")).unwrap()).unwrap();
@@ -1278,7 +1326,7 @@ fn a_body_dropped_halfway_closes_its_http1_connection() {
     let mut large = b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n".to_vec();
     large.extend_from_slice(&pattern(1 << 20));
     let (port, server) = serve_answers(vec![vec![large], vec![OK.to_vec()]]);
-    let client = quick();
+    let client = patient();
     let mut response = client.send_streaming(&Request::get(&url(port, "/")).unwrap()).unwrap();
     let mut start = vec![0u8; 10_000];
     response.read_exact(&mut start).unwrap();
@@ -1295,19 +1343,20 @@ fn a_body_dropped_halfway_closes_its_http1_connection() {
 
 /// Takes `connections` connections, and on each, on a thread of its own, reads a request and writes the head and then
 /// each byte of the body after a pause of `pause`, and closes.
-fn serve_slowly(connections: usize, head: &'static [u8], body: &'static [u8], pause: Duration) -> (u16, JoinHandle<()>) {
+fn serve_slowly(connections: usize, head: &'static [u8], body: Vec<u8>, pause: Duration) -> (u16, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = thread::spawn(move || {
         let mut served = Vec::new();
         for _ in 0..connections {
             let (mut stream, _) = listener.accept().unwrap();
+            let body = body.clone();
             served.push(thread::spawn(move || {
                 read_request(&mut stream);
                 let _ = stream.write_all(head);
                 for byte in body {
                     thread::sleep(pause);
-                    if stream.write_all(&[*byte]).is_err() {
+                    if stream.write_all(&[byte]).is_err() {
                         break;
                     }
                 }
@@ -1322,25 +1371,36 @@ fn serve_slowly(connections: usize, head: &'static [u8], body: &'static [u8], pa
 
 #[test]
 fn a_streamed_body_times_out_for_each_wait_rather_than_the_whole() {
-    // Six bytes, one every 100 ms: the whole takes longer than `body_timeout`, and no wait does.
+    let limited = |limit: Duration| Client::new().with_config(ClientConfig { body_timeout: limit, ..patient_limits() });
+    // Six bytes, one every third of `body_timeout`: the whole takes longer than that, and no wait does.
     let head: &'static [u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n";
-    let (port, server) = serve_slowly(2, head, b"slowly", Duration::from_millis(100));
-    let client = quick();
-    assert_eq!(client.get(&url(port, "/")).unwrap_err(), ClientError::TimedOut(Phase::Body));
-    let mut response = client.send_streaming(&Request::get(&url(port, "/")).unwrap()).unwrap();
-    assert_eq!(read_all(&mut response, 64).unwrap(), b"slowly");
+    let read = at_a_limit_that_holds(short(), |limit| {
+        let (port, server) = serve_slowly(1, head, b"slowly".to_vec(), limit / 3);
+        let started = Instant::now();
+        let read = read_all(&mut limited(limit).send_streaming(&Request::get(&url(port, "/")).unwrap())?, 64)?;
+        assert!(started.elapsed() > limit);
+        server.join().unwrap();
+        Ok(read)
+    });
+    assert_eq!(read, b"slowly");
+
+    // `get` holds the whole to it. The body would go on for `patience`, and the server ends once the client has closed.
+    let head: &'static [u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 400\r\nConnection: close\r\n\r\n";
+    let (port, server) = serve_slowly(1, head, vec![b's'; 400], short() / 3);
+    let started = Instant::now();
+    assert_eq!(limited(short()).get(&url(port, "/")).unwrap_err(), ClientError::TimedOut(Phase::Body));
+    assert!(is_brief(started));
     server.join().unwrap();
 
     // One wait that is longer is a timeout, which every later read gives again.
-    let (port, server) = serve_slowly(1, head, b"s", Duration::from_millis(600));
+    let (port, _server) = serve(&[head], patience());
+    let client = limited(short());
     let mut response = client.send_streaming(&Request::get(&url(port, "/")).unwrap()).unwrap();
     let mut buffer = [0u8; 16];
     assert_eq!(response.read_body(&mut buffer).unwrap_err(), ClientError::TimedOut(Phase::Body));
     let error = response.read(&mut buffer).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     assert_eq!(format!("{}", error), "timed out reading the response's body");
-    drop(response);
-    server.join().unwrap();
 }
 
 #[test]
@@ -1410,7 +1470,7 @@ fn send_windowed(peer: &mut H2Peer, id: u32, body: &[u8], sent: &std::sync::atom
 #[test]
 fn a_slow_reader_holds_the_http2_server_at_the_streams_window() {
     let body = pattern(4 << 20);
-    let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = {
@@ -1436,6 +1496,7 @@ fn a_slow_reader_holds_the_http2_server_at_the_streams_window() {
     let mut first = [0u8; 1];
     assert_eq!(response.read_body(&mut first).unwrap(), 1);
     // What the caller hasn't read holds the stream's whole window, and the server can send no more.
+    until("the window is spent", || sent.load(std::sync::atomic::Ordering::SeqCst) >= 256 * 1024);
     thread::sleep(Duration::from_millis(500));
     assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 256 * 1024);
     let rest = read_all(&mut response, 10_000).unwrap();
@@ -1548,11 +1609,12 @@ fn a_held_stream_keeps_its_connection(end: HeldEnd) {
         HeldEnd::Whole => assert_eq!(read_all(&mut held, 100).unwrap(), b"held"),
         HeldEnd::Reset => assert!(matches!(read_all(&mut held, 100), Err(ClientError::Http2(_)))),
     }
+    // Once nobody holds a stream, `idle_timeout` counts again, so it is long for the last request.
+    let client = client.with_config(patient_limits());
     drop(held);
     let next = client.get(&url(port, "/next")).unwrap();
     assert!(next.reused_connection());
     assert_eq!(next.text().unwrap(), "GET /next 0");
-    assert_eq!(client.http2_connections(), 2);
     drop(client);
     assert_eq!(server.join().unwrap(), 0);
     assert_eq!(other.join().unwrap().1, 0);
@@ -1911,20 +1973,23 @@ fn a_response_that_comes_while_the_body_goes_is_held_to_the_limit() {
 
 #[test]
 fn a_body_that_takes_longer_than_body_timeout_to_send_isnt_cut_by_an_early_head() {
-    // 13 DATA frames at 50 ms each, so the body alone takes twice the 300 ms, which count from its end.
-    let (port, server) = serve_echo(Duration::from_millis(50));
-    let config = ClientConfig { body_timeout: Duration::from_millis(300), ..h2_client().config().clone() };
-    let client = h2_client().with_config(config);
+    // 13 DATA frames at a sixth of `body_timeout` each, so the body alone takes twice that, which counts from its end.
     let body = pattern(200_000);
-    let started = Instant::now();
-    let response = client.send(&Request::post(&url(port, "/echo")).unwrap().body(body.clone())).unwrap();
-    assert!(started.elapsed() > Duration::from_millis(600));
+    let response = at_a_limit_that_holds(short(), |limit| {
+        let (port, server) = serve_echo(limit / 6);
+        let client = h2_client().with_config(ClientConfig { body_timeout: limit, ..patient_limits() });
+        let started = Instant::now();
+        let response = client.send(&Request::post(&url(port, "/echo")).unwrap().body(body.clone()))?;
+        assert!(started.elapsed() > limit * 2);
+        drop(client);
+        server.join().unwrap();
+        Ok(response)
+    });
     assert!(response.body() == body.as_slice());
-    drop(client);
-    server.join().unwrap();
 }
 
-/// A server that sends `200` and then a byte of its body every 50 ms, and never opens the client's windows.
+/// A server that sends `200` and then a byte of its body every 50 ms until the client closes, and never opens the client's
+/// windows.
 pub(crate) fn serve_without_windows() -> (u16, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1932,11 +1997,12 @@ pub(crate) fn serve_without_windows() -> (u16, JoinHandle<()>) {
         let mut peer = H2Peer::accept(&listener);
         let id = read_unanswered(&mut peer, 65535);
         peer.head(id, &[(":status", "200")], false);
-        for _ in 0..20 {
-            peer.data(id, b".", false);
+        let mut drop = Vec::new();
+        kera_h2::write::data(&mut drop, id, b".", false);
+        let started = Instant::now();
+        while started.elapsed() < patience() && peer.stream.write_all(&drop).is_ok() {
             thread::sleep(Duration::from_millis(50));
         }
-        peer.drain();
     });
     (port, handle)
 }
@@ -1950,7 +2016,7 @@ fn a_body_whose_windows_stay_shut_times_out_though_the_response_drips() {
     let failed = client.send(&Request::post(&url(port, "/")).unwrap().body(pattern(200_000)));
     assert_eq!(failed.err(), Some(ClientError::TimedOut(Phase::Write)));
     // The response's bytes, each 50 ms, don't put the end off.
-    assert!(started.elapsed() < Duration::from_millis(900), "{:?}", started.elapsed());
+    assert!(is_brief(started), "{:?}", started.elapsed());
     drop(client);
     server.join().unwrap();
 }
@@ -2012,8 +2078,8 @@ fn until_the_end_over_tls<T>(end: TlsEnd, fetch: fn(&Client, &Request) -> Result
     let server = thread::spawn(move || {
         let config = kera_tls::ServerConfig::from_pem(LEAF_PEM.as_bytes(), LEAF_KEY_PEM.as_bytes()).unwrap();
         let (stream, _) = listener.accept().unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut tls = kera_tls::accept(stream, &std::sync::Arc::new(config)).unwrap();
+        stream.set_read_timeout(Some(patience())).unwrap();
+        let mut tls = kera_tls::accept(stream, &Arc::new(config)).unwrap();
         let mut request = Vec::new();
         let mut buffer = [0u8; 4096];
         while find(&request, b"\r\n\r\n").is_none() {
@@ -2030,11 +2096,7 @@ fn until_the_end_over_tls<T>(end: TlsEnd, fetch: fn(&Client, &Request) -> Result
         while matches!(tls.read(&mut buffer), Ok(count) if count > 0) {}
     });
     let anchors = kera_tls::TrustAnchors::from_pem(CA_PEM).unwrap();
-    let client = Client::with_anchors(std::sync::Arc::new(anchors)).with_config(ClientConfig {
-        head_timeout: Duration::from_secs(5),
-        body_timeout: Duration::from_secs(5),
-        ..ClientConfig::default()
-    });
+    let client = Client::with_anchors(Arc::new(anchors)).with_config(patient_limits());
     let result = fetch(&client, &Request::get(&format!("https://localhost:{}/", port)).unwrap());
     drop(client);
     server.join().unwrap();

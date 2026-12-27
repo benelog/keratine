@@ -328,6 +328,11 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **"At once" is told by the distance to a long timeout, and every other timeout of the server is longer too.**
   `keratine-core/stop:stop_test` held a stop to 1 second where `stop_timeout` was 5, and a loaded machine took longer; with 60 seconds to wait out and a limit of 20 it passed under any load tried (#224).
   A second GOAWAY that a planted bug left out then came all the same, from `idle_timeout`'s default of 10 seconds, within the limit, until the test's server set that to 60 too.
+- **A test that expects an answer gets a long limit, and one of a timeout has only that limit short.**
+  `keratine-client`'s tests shared a client of 300 ms for the head and the body alike, and one of them failed 16 runs of 40 with 48 harnesses at once and 150 busy loops on one processor, where 60 loops failed none (#236); a client that took one limit for the other would have passed.
+  Where a whole exchange has to outlast a limit that no single wait does, run it again with a longer limit and longer pauses when it times out, as `at_a_limit_that_holds` does: a bug times out at every size.
+- **A planted bug that a test passes may be no bug.**
+  A deadline given to a wait whose caller sets it anew at each wake changed nothing (#236), so see what the planted code does before blaming the test.
 - **A shell test holds a handler with files, not with a sleep.**
   A handler that makes one file once it has the request and answers once there is another lets the test put a signal, a refused connection or an HTTP/2 frame before the answer, however slow the machine is (#224).
 - **SIGINT to a child that a shell script started with `&` does nothing if the program doesn't take it,** since a shell without job control starts such a child with SIGINT ignored, so a missing subscription shows as a server that goes on, not as status 130 (#224).

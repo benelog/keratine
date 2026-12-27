@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use kera_async::{block_on, Reactor};
 use kera_h2::frame;
 
-use crate::tests::{pattern, url, H2Peer};
+use crate::tests::{at_a_limit_that_holds, pattern, url, H2Peer};
 use crate::tests_async::{at_once, secure_client, tls_config, up_to};
 use crate::upload_tests::{mirror, pieces, Hearing, Manner, Told, Way, NOTHING, WAYS};
 use crate::*;
@@ -262,15 +262,21 @@ fn a_417_that_comes_after_the_source_was_asked_is_the_answer() {
 fn a_request_goes_again_when_its_connection_ends_while_it_waits() {
     for way in WAYS {
         let method = if way.is_h2 { "POST" } else { "PUT" };
-        let server = Hearing::start(way.is_h2, Manner::Leaves(0));
-        let client = client(way, Duration::from_millis(200));
-        // The first opens the connection, and the server leaves the second at its head.
-        way.upload(&client, &Request::new(method, &server.url()).unwrap(), pieces(None, vec![b"first".to_vec()])).unwrap();
-        let response = way.upload(&client, &asking(method, &server.url()), pieces(None, vec![b"hello".to_vec()])).unwrap();
-        assert!(!response.reused_connection());
-        let heard = server.heard(3);
-        assert!(heard[1].body.is_empty() && expects(&heard[2].head));
-        assert_eq!((heard[2].body.as_slice(), heard[2].connection), (&b"hello"[..], 1));
+        at_a_limit_that_holds(Duration::from_millis(200), |limit| {
+            let server = Hearing::start(way.is_h2, Manner::Leaves(0));
+            let client = client(way, limit);
+            // The first opens the connection, and the server leaves the second at its head.
+            way.upload(&client, &Request::new(method, &server.url()).unwrap(), pieces(None, vec![b"first".to_vec()])).unwrap();
+            // It fails if the source was asked before the server had left, which a loaded machine may be late for.
+            let response = way
+                .upload(&client, &asking(method, &server.url()), pieces(None, vec![b"hello".to_vec()]))
+                .map_err(|_| ClientError::TimedOut(Phase::Head))?;
+            assert!(!response.reused_connection());
+            let heard = server.heard(3);
+            assert!(heard[1].body.is_empty() && expects(&heard[2].head));
+            assert_eq!((heard[2].body.as_slice(), heard[2].connection), (&b"hello"[..], 1));
+            Ok(())
+        });
     }
 }
 

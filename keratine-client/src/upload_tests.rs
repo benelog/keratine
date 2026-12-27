@@ -17,7 +17,7 @@ use kera_h2::{frame, write, ErrorCode, H2Error};
 use keratine::{App, ServerConfig, Upload};
 
 use crate::budget_tests::pauses;
-use crate::tests::{h2_client, pattern, serve_echo, url, H2Peer};
+use crate::tests::{at_a_limit_that_holds, h2_client, patient_limits, pattern, serve_echo, url, H2Peer};
 use crate::tests_async::{at_once, secure_client, tls_config, until, up_to};
 use crate::*;
 
@@ -646,31 +646,36 @@ fn a_source_is_asked_only_when_the_windows_have_room() {
 fn a_source_that_has_nothing_yet_is_waited_for() {
     for way in WAYS {
         for length in [Some(8), None] {
-            let server = Hearing::start(way.is_h2, Manner::Patient);
-            let (telling, body) = Told::body(length);
-            let teller = {
-                let (telling, server) = (telling.clone(), server.clone());
-                thread::spawn(move || {
-                    // The head goes ahead of the source, however slow that is.
-                    until("the head has come", || server.is_heard(1));
-                    for piece in [Some(b"late".to_vec()), Some(b"ness".to_vec()), None] {
-                        thread::sleep(Duration::from_millis(120));
-                        telling.tell(piece);
-                    }
-                })
-            };
-            let started = Instant::now();
-            // The source's time is no limit's, though it is longer than each.
-            let short = Duration::from_millis(80);
-            let config = ClientConfig { write_timeout: short, head_timeout: Duration::from_millis(300), body_timeout: short, ..way.client().config().clone() };
-            let client = way.client().with_config(config);
-            assert_eq!(way.upload(&client, &Request::post(&server.url()).unwrap(), body).unwrap().text().unwrap(), "ok");
-            assert!(started.elapsed() >= Duration::from_millis(360));
-            teller.join().unwrap();
-            assert_eq!((server.heard(1)[0].body.as_slice(), server.heard(1)[0].is_whole), (&b"lateness"[..], true));
-            assert!(telling.is_dropped.load(Ordering::SeqCst));
-            // Once for each wake, by the source or the connection, or each 50 ms for a thread, and not over and over.
-            assert!(telling.asked.load(Ordering::SeqCst) <= 40, "{} times", telling.asked.load(Ordering::SeqCst));
+            at_a_limit_that_holds(Duration::from_millis(80), |limit| {
+                let server = Hearing::start(way.is_h2, Manner::Patient);
+                let (telling, body) = Told::body(length);
+                let teller = {
+                    let (telling, server) = (telling.clone(), server.clone());
+                    thread::spawn(move || {
+                        // The head goes ahead of the source, however slow that is.
+                        until("the head has come", || server.is_heard(1));
+                        for piece in [Some(b"late".to_vec()), Some(b"ness".to_vec()), None] {
+                            thread::sleep(limit * 3 / 2);
+                            telling.tell(piece);
+                        }
+                    })
+                };
+                let started = Instant::now();
+                // The source's time is no limit's, though it is longer than each together.
+                let config = ClientConfig { write_timeout: limit, head_timeout: limit * 4, body_timeout: limit, ..patient_limits() };
+                let client = way.client().with_config(config);
+                let answered = way.upload(&client, &Request::post(&server.url()).unwrap(), body);
+                teller.join().unwrap();
+                assert_eq!(answered?.text().unwrap(), "ok");
+                let took = started.elapsed();
+                assert!(took >= limit * 9 / 2);
+                assert_eq!((server.heard(1)[0].body.as_slice(), server.heard(1)[0].is_whole), (&b"lateness"[..], true));
+                assert!(telling.is_dropped.load(Ordering::SeqCst));
+                // Once for each wake, by the source or the connection, or each 50 ms for a thread, and not over and over.
+                let asked = telling.asked.load(Ordering::SeqCst);
+                assert!(asked as u128 <= 32 + took.as_millis() / 50, "{} times in {:?}", asked, took);
+                Ok(())
+            });
         }
     }
 }
