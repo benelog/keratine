@@ -3,7 +3,7 @@ use std::io::ErrorKind;
 use crate::fixtures::{CAT, NOTES};
 use crate::tests::{in_pieces, whole, Told};
 use crate::writer::{boundary_with, random_boundary};
-use crate::{Form, FormOutline, FormPiece, FormReader, FormStep, FormWriteError, FormWriter, Limits};
+use crate::{Form, FormOutline, FormPiece, FormReader, FormStep, FormWriteError, FormWriter, Limits, Reason};
 
 /// A part to write: its name, its content, and a file's name and content type.
 struct Put {
@@ -139,6 +139,27 @@ fn what_is_written_is_what_a_form_encodes() {
         assert_eq!(form.length(), Some(body.len() as u64));
         for size in [1, 10, 1000] {
             assert_eq!(written(form.clone().into_writer(), &contents(parts), size).as_ref(), Ok(&body));
+        }
+    }
+}
+
+/// HTML has a browser write a NUL as it is ("multipart/form-data encoding"), and a header field may not have one.
+#[test]
+fn a_nul_in_a_name_is_written_as_it_is_and_refused_by_the_readers() {
+    for part in [text("a\0b", "c"), file("a\0b", "c", "", b"d"), file("a", "b\0.txt", "", b"d")] {
+        let written_as = if part.name == "a" { "filename=\"b\0.txt\"" } else { "name=\"a\0b\"" };
+        let parts = [part];
+        let form = match parts[0].file {
+            Some((filename, content_type)) => Form::new().with_file(parts[0].name, filename, content_type, parts[0].content.clone()),
+            None => Form::new().with_text(parts[0].name, "c"),
+        };
+        let outline = outline(FormOutline::new().unwrap(), &parts, true);
+        let outlined = (outline.content_type(), written(outline.into_writer(), &contents(&parts), 1).unwrap());
+        for (content_type, body) in [form.encode(), outlined] {
+            assert!(body.windows(written_as.len()).any(|bytes| bytes == written_as.as_bytes()));
+            let refused = whole(&content_type, &body).unwrap_err();
+            assert_eq!((refused.reason(), refused.part()), (Reason::BadField, Some(1)));
+            assert_eq!(in_pieces(&content_type, &Limits::default(), body.chunks(3)), Err(refused));
         }
     }
 }

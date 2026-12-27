@@ -66,6 +66,11 @@ They aren't in `ServerConfig`, since a handler that needs others calls `kera_mul
 Its boundary is `kera-multipart-` and the first number of ten digits that no part has after those words, found in one pass over the parts, so it needs no randomness and a part can't end early, whatever it holds.
 It holds its files and copies them into the body; the section on `FormOutline` below is the way without either.
 
+A NUL in a name or a file name is written as it is, by `Form` and `FormOutline` alike, and `parse` and `FormReader` refuse such a part with `BadField` (#222).
+The writer does what HTML has a browser do ("multipart/form-data encoding"), and the reader what holds of every header field here, that its value has no CR, LF or NUL (RFC 9110, 5.5, calls them dangerous), since a C program that reads the name after it ends it there.
+The format has no way to say a NUL that a reader would undo: `%00` is no escape of HTML's, so it would arrive as those three characters, in a form that was changed with nobody told.
+An error from `with_text` and `with_file` would end their chain of calls for a character that no file's name can have, so the documentation of both types says it instead.
+
 ## A form read as it comes: `FormReader` (#192)
 
 `parse` takes a body that is in memory, so a file in a browser's form had to fit there, though one sent as the body itself no longer did (#188).

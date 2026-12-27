@@ -4,6 +4,7 @@
 `parse` takes a body that is in memory whole, and its parts are slices of it; `FormReader` takes one in pieces, for files that may not fit in memory.
 `Form` writes a body whole, and `FormOutline` with its `FormWriter` one in pieces.
 In a Keratine application, `req.multipart()?` calls the first and `Upload::form` the second, and the keratine-web skill covers them.
+A program that takes Keratine takes this crate from there too, by the label below, and never from a package registry as well: `keratine` uses it, and a program with both stops at ``… are both crates named `kera_multipart`, so rename one``.
 
 ```rust
 // BUILD.bazel: deps = ["@keratine//kera-multipart:kera_multipart", "@rattle//library/std"]
@@ -73,6 +74,7 @@ let (content_type, body): (String, Vec<u8>) = form.encode();
 
 Its boundary is one that no part has, so `encode` needs no randomness and can't fail, and the same form gives the same bytes.
 It holds the files, and `encode` copies them, so a large file goes by a `FormOutline`.
+Both write a name as a browser does, with `%22`, `%0D` and `%0A` for a quote, a CR and an LF, and nothing else changed, so a name or a file name with a NUL gives a body that `parse` refuses, and other readers may: check a name that comes from outside for `\0` first.
 
 A form whose files are passed on as they are read, and never held:
 

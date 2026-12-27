@@ -31,7 +31,7 @@ pub struct FileHead<'a> {
 }
 
 impl<'a> FileHead<'a> {
-    /// The field's name in the form.
+    /// The field's name in the form, its escapes undone as `Part::name` says.
     pub fn name(&self) -> Cow<'a, str> {
         unescape(self.name)
     }

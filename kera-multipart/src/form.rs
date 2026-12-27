@@ -11,6 +11,10 @@ const DIGITS: usize = 10;
 /// let form = Form::new().with_text("title", "a cat").with_file("photo", "cat.png", "image/png", bytes);
 /// let (content_type, body) = form.encode();
 /// ```
+///
+/// A name is written as a browser writes it: a quote, a CR and an LF as `%22`, `%0D` and `%0A`, and all else as it is. So a
+/// name with a NUL gives a body that `parse` refuses with `Reason::BadField`, as other readers may: no header field may
+/// have one (RFC 9110, 5.5), and the format has no other way to write it.
 #[derive(Clone, Debug, Default)]
 pub struct Form {
     parts: Vec<Written>,
@@ -23,6 +27,7 @@ struct Written {
 }
 
 impl Form {
+    /// A form with nothing in it.
     pub fn new() -> Form {
         Form { parts: Vec::new() }
     }
@@ -127,7 +132,7 @@ pub(crate) fn file_head(name: &str, filename: &str, content_type: &str) -> Strin
 }
 
 /// Adds a name as HTML has a browser write it ("multipart/form-data encoding"): the three characters that would end the
-/// quotes or the line as `%22`, `%0D` and `%0A`, and nothing else.
+/// quotes or the line as `%22`, `%0D` and `%0A`, and nothing else. A NUL stays, though no reader has to take it.
 fn push_escaped(out: &mut String, text: &str) {
     for character in text.chars() {
         match character {

@@ -43,6 +43,8 @@ const HEX: &[u8] = b"0123456789abcdef";
 /// The boundary is random, 128 bits of it, since the contents aren't there to be searched for one that is in none of them.
 /// So it is unknown to whoever made the files, as long as it is used for one form only: a clone, which has the same, is
 /// for sending the same form again.
+///
+/// Names are written as a `Form` writes them, so one with a NUL gives a body that a reader may refuse.
 #[derive(Clone, Debug)]
 pub struct FormOutline {
     boundary: String,

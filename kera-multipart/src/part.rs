@@ -37,7 +37,9 @@ impl<'a> Part<'a> {
         Part { name, filename: None, content_type, content }
     }
 
-    /// The field's name in the form.
+    /// The field's name in the form, with the `%22`, `%0D` and `%0A` that a browser writes for a quote, a CR and an LF undone,
+    /// as in `filename`. A browser writes no other escape and leaves a `%` as it is, so a name that really had one of these
+    /// three in it can't be told from one that had the character.
     pub fn name(&self) -> Cow<'a, str> {
         unescape(self.name)
     }
@@ -77,7 +79,8 @@ impl<'a> Part<'a> {
     }
 }
 
-/// The parts of `body` in the order they came, by the boundary that the request's `Content-Type` gives.
+/// The parts of `body` in the order they came, by the boundary that the request's `Content-Type` gives, within the default
+/// `Limits`. The length of the body is the caller's to bound.
 pub fn parse<'a>(content_type: &str, body: &'a [u8]) -> Result<Vec<Part<'a>>, MultipartError> {
     parse_within(content_type, body, &Limits::default())
 }

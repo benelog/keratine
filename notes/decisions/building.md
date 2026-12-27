@@ -169,3 +169,59 @@ A new application was put together from the pieces in `README.md`, and nothing b
 - It takes Keratine from the working tree by `--override_module`, so uncommitted changes are tested; `git_override` and the commit are written but not fetched, and were checked by hand.
 - It compares `.bazelversion` and the toolchain block with Keratine's first, since a copy that lags behind might still build here.
 - It shares the checkout's disk cache, but a crate of Keratine is `external/keratine+/…` there and has other actions than in Keratine's own build, so the first run after a change to a crate proves that crate a second time.
+
+## A crate in a registry: a recipe, and no files here (#222)
+
+[RattleRack](https://rattlerack.com) is a community's registry of Rattle crates, which it calls cans, with a tool, `rack`, that adds one to a project by name.
+Its author offered to put `kera-multipart` there (#214), and a program that wants that crate alone would then need nothing else of Keratine.
+Keratine takes part by a **recipe**: a `rack.toml` that lies in the registry's index, [rattlerack/cans](https://github.com/rattlerack/cans), as `recipes/kera_multipart/VERSION.toml`, beside the crate's entry, `cans/kera_multipart.toml`.
+`rack` reads the crate's sources from a commit of this repository and makes the two Bazel files that a crate of its own has.
+Nothing was published as of 27 December 2026; the recipe and what `rack` makes of it had been checked by then.
+
+Rejected:
+
+- **Packaging files in `kera-multipart/`, which #214 adds.**
+  `rack` makes a `MODULE.bazel`, a `BUILD.bazel`, a `rack.toml` and a `rack.lock`, and each of the first two costs something here.
+  A `MODULE.bazel` makes the folder a module of its own, so Bazel run in it fails until `rack fetch` has made the link to its toolchain, and with that link `bazel query //...` from the root follows it into Rattle's source and fails to load, unless `.bazelignore` names it.
+  The `BUILD.bazel` is generated, `rack` refuses it once it is edited by hand, and it has no place for `size = "small"` or a comment.
+  The folder would have a copy of `LICENSE` too, which a recipe takes from the root of the repository.
+- **A copy of the recipe here.**
+  `rack` reads the one in the index, and a published version's never changes, so a copy could only differ from it.
+  A `rack.toml` in the crate's folder would also have `rack` refuse the recipe, since it takes the crate for one that packages itself.
+
+`kera-multipart/README.md` is there for the registry: a crate's page shows it first, and only a `README.md` in the crate's own folder goes into the archive.
+It says nothing of the registry, and its links are whole URLs, since it is read far from this repository.
+
+**A version is final.**
+It can be withdrawn (`yanked` or `revoked`), but neither changed nor deleted, and its archive has the README and the documentation comments in it.
+So these are read before each one.
+
+What a new version takes:
+
+1. The change is on `main`, since the entry names a commit that a branch or a tag of this repository has.
+   A push that rewrites `main` before the registry has built the version would take the commit away.
+2. A recipe for it, `recipes/kera_multipart/VERSION.toml`: the last one with the new `version`, and with the `toolchain` that the registry has then.
+   Nothing else here has a version, so the number is the registry's alone.
+   `rack` builds a program with the highest version that anything in it asks for, so a change that breaks a caller reaches those who didn't ask for it; a new variant of `Reason`, `FormPiece` or `FormStep` is one, for whoever matches on it.
+3. In `kera-multipart/`, in a clone of this repository whose `origin` is on GitHub, at that commit, and with DIR outside the clone:
+
+   ```sh
+   rack can list --recipe FILE
+   rack can prepare --recipe FILE --out DIR
+   ```
+
+   The first says which files go in, and the second builds them with every proof checked, runs the tests, and writes `DIR/version.toml`.
+   They need `rack` 0.211 or later, and the one released by 27 December 2026 was 0.172.6357, which has no `--recipe`.
+   One built from [its source](https://github.com/rattlerack/rack) reaches the registry if the build is given its address, id and public key, in the variables that its `README.md` names; the released program has all three in it, in plain text.
+   It installs nothing outside the user's home, where the toolchain takes 4.4 GiB, or under another `HOME`.
+4. A pull request to rattlerack/cans with the recipe and, at the end of `cans/kera_multipart.toml`, the table from `version.toml`, which names the recipe by its SHA-256.
+
+`rack` takes the files from the commit and not from the folder, so what isn't committed is not in the archive, and a comment changed in the recipe changes both digests.
+The registry's toolchain is a build of Rattle that says which commit of Rattle it is: 0.3.58, the only one there was, is `3237c1496`.
+The registry builds every version again with it, so a crate that starts to need a later Rattle waits until the registry has that.
+
+**A program that takes Keratine can't take the crate from the registry as well.**
+A crate is known by its target's name alone, and `keratine` uses this one.
+A module that took the archive's crate and `@keratine//keratine-core:keratine` stopped at analysis with ``… are both crates named `kera_multipart`, so rename one``, where the archive's crate alone built, proved, and read the forms that it wrote.
+
+**Checked** on 27 December 2026 with `rack` 0.214.7317, built from its source in a container: `rack can prepare --recipe` made version 0.1.0 of the crate from a commit of this work, 28 files with `LICENSE` from the repository's root, with every proof checked and its 28 tests passed, and `rack registry plan` took the entry and the recipe in a copy of the index.

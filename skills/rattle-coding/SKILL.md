@@ -204,6 +204,8 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   A scratch module with `bazel_dep(name = "keratine")` and `local_path_override` built `@keratine//keratine-core:keratine` proved, and ran; its root `.bazelrc` still had to point at Rattle with `--override_module`, since only the root module may.
   One that used `keratine-sqlite` also needed the `rules_rust` block in its own `MODULE.bazel`, `build --@rules_rust//rust/toolchain/channel=nightly`, and `cc_deps` and `axioms` on its binary.
   Its first build proved std again, in its own output base, and took 16 minutes on 8 cores.
+- **Two crates of one name can't be in a program, whatever modules they are from.**
+  A crate is known by its target's name alone, and a scratch module that took a copy of `kera_multipart` beside `keratine`, which uses the one here, failed analysis with ``… are both crates named `kera_multipart`, so rename one`` (#222).
 - **`MODULE.bazel` can name Rattle's path too, and refuse an empty one.**
   `local_path_override(module_name = "rattle", path = RATTLE)` in the root module does what `--override_module=rattle=` does (#185), and the flag wins if both are there.
   There is no `if` in the file, but `RATTLE or fail("RATTLE is empty: …")` as a line of its own stops the build with `Error in fail: RATTLE is empty: …`.

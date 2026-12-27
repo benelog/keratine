@@ -19,6 +19,7 @@ impl MultipartError {
         MultipartError { reason, part: Some(before.saturating_add(1)) }
     }
 
+    /// What was wrong, to compare; `Display` has it in words.
     pub fn reason(&self) -> Reason {
         self.reason
     }
