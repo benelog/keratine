@@ -1788,3 +1788,33 @@ tools/workers/measure.py '/wait?ms=100' 10 1000 0-3 4-7 LOAD 'WAITING 18203 {}' 
 tools/workers/measure.py /health 8 50 0-7 0-7 LOAD 'WAITING 18203 {}' 1024 256 128 32
 taskset -c 0-3 WAITING 18203 32 & taskset -c 4-7 tools/workers/shards.py 18203 1000 15 4
 ```
+
+## The TLS client as a state machine (#206)
+
+Measured on 27 December 2026 at about 22:00 on the 8-core laptop of #193, on mains power with its `balanced` profile and no build beside it, at `--config=release`: before, `47cd7f0`, and after, `0d3db93`, which made `kera-tls`'s client a `ClientConnection` under `TlsStream`.
+`//keratine-tls/bench:load`, whose client is the one that changed, was built at each, and the two took turns, the order turned round each round, against one `example-todo` of `98fe61d` with a P-256 certificate and its CA; the server ran on processors 0 to 3 and the client on 4 to 7.
+Each run was 1 s for each way, and no request failed.
+Cells are the median and the range, and the last column is the mean over the rounds with its standard error.
+
+| | | Before | After | After against before, by round |
+|---|---|---|---|---|
+| A handshake for each request, one connection at a time, 12 rounds | client's processor time | 642 µs (620 to 658) | 633 µs (614 to 640) | -1.4% ± 0.5% |
+| | p50 of the whole request | 0.94 ms (0.93 to 0.95) | 0.93 ms (0.92 to 0.94) | -0.6% ± 0.2% |
+| A handshake for each request, 50 at once, 8 rounds | client's processor time | 760 µs (581 to 812) | 725 µs (570 to 789) | -6.3% ± 2.3% |
+| | requests a second | 5,224 (4,886 to 6,870) | 5,500 (5,056 to 6,995) | +7.7% ± 3.1% |
+| Kept alive over TLS, one connection, 12 rounds | client's processor time | 12.7 µs (12.1 to 13.6) | 12.7 µs (12.2 to 13.6) | +0.4% ± 1.4% |
+| Kept alive over TLS, 50 connections, 8 rounds | client's processor time | 21.5 µs (16.2 to 22.8) | 20.9 µs (16.1 to 22.6) | -2.0% ± 0.9% |
+
+`//kera-tls:live_check` of each made 14 connections to each of two hosts, seven at a time in the order before, after, after, before; medians in ms, and the range:
+
+| Host | | Key exchange | Chain | CertificateVerify | Key schedule | Handshake, network included |
+|---|---|---|---|---|---|---|
+| `www.google.com` | before | 0.77 (0.56–1.05) | 4.20 (2.47–5.79) | 1.37 (0.91–1.97) | 0.45 | 63.6 (56.2–79.4) |
+| | after | 0.86 (0.58–1.13) | 4.44 (2.52–6.67) | 1.42 (0.89–1.97) | 0.48 | 64.0 (56.8–74.4) |
+| `github.com` | before | 0.60 (0.43–0.76) | 4.29 (2.02–5.17) | 1.08 (0.44–1.29) | 0.33 | 10.8 (6.4–12.0) |
+| | after | 0.52 (0.47–0.73) | 3.26 (2.82–4.63) | 0.96 (0.65–1.17) | 0.31 | 9.4 (8.2–11.3) |
+
+- **A handshake is no slower**, nor is what follows it.
+  With one connection at a time, where the noise is least, it takes about a hundredth less.
+- The gain with 50 at once is larger than its noise, but the ranges overlap over nearly their whole length, so no figure is claimed for it.
+- Against real hosts the two differ by less than either does from one connection to the next.

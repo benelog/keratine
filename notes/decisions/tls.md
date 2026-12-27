@@ -238,10 +238,9 @@ With the end of the stream taken in the handshake the test run failed with no te
 
 The proof says that all of this is memory safe, and nothing about the protocol: no contract was written.
 
-**Not measured yet.**
-Whether a handshake is as fast as before is open, since no timing was run (#206).
-What to compare, before and after on mains power, is `//kera-tls:live_check` with `--connections`, as `notes/load.md` ("A TLS client's handshake, by part") did, and data sent and read through a `TlsStream`.
-What could have changed it, by reading the code: the leaf certificate is parsed twice, once for the chain and once for CertificateVerify, the configuration is cloned for each connection, and records are copied into the connection's buffers on their way.
+**A handshake is no slower than before.**
+On mains power, two days after the change, the client took 1.4% less processor time for each handshake than before it, with a standard error of 0.5%, and as much as before for each request on a connection that is kept (`notes/load.md`, "The TLS client as a state machine (#206)").
+What could have made it slower, by reading the code, and doesn't show: the leaf certificate is parsed twice, once for the chain and once for CertificateVerify, the configuration is cloned for each connection, and records are copied into the connection's buffers on their way.
 
 Rejected:
 
