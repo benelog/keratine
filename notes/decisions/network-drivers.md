@@ -293,3 +293,37 @@ Against `sqld`, 1,000 rows of an INSERT that computes for about 20 ms, at a load
 In the live check, at a load average of up to 131, 2,500 plain rows took 55.5 s, 22 ms each, and passed too.
 
 **What is left:** one statement that takes more than 20 s still fails, by itself or as one row of a batch, and the disk was once seen to hold 20 rows up for 16.7 s.
+
+## An answer that doesn't come (#227)
+
+Every failure of an HTTP exchange that wasn't an answer said `cannot reach the libSQL server at …: …`, also `…: timed out waiting for the response's head` of a statement that the server had and may have run, which reads like leave to run it again.
+Now the error says that the server wasn't reached only where it had nothing to run, and otherwise what happened and what is known of the work; its kind is `Connection` either way, by which the pool closes the connection.
+
+**The two are told apart by the `ClientError`** (`is_unsent` in `keratine-libsql/src/session.rs`), and `execute_many`'s `none after them was run` goes by the same function.
+
+- *Not sent:* `Connect`, `TimedOut(Phase::Connect)` and `Tls`, since a request goes only over a connection whose handshake is over; a request that couldn't be made; and an HTTP/2 stream that the server refused, which by RFC 9113 (8.7) it didn't act on.
+- *Sent, or partly:* every other one.
+  A write that ran out of time over HTTP/1.1 never gave the server the whole of the request, but over HTTP/2 the client fails the connection for all of its requests, some of which had gone, and doesn't say which, so nothing is claimed of it.
+
+**What happened** names the server and the wait, as `read_timeout`'s message does for the other two ("The message says which limit ran out (#162)" above): `the libSQL server at http://db:8080 gave no answer within 20s`, `didn't finish its answer within …`, `took nothing more for …`, or, for a connection that ended or an answer that breaks HTTP or the client's limits, `gave no answer that could be read (the server closed the connection before it answered)`.
+
+**What is known of the work** depends on what was asked, so each exchange carries it (`Work`):
+
+| What was sent | What follows |
+|---|---|
+| A statement by itself | `, and may have run the statement or may still finish it` |
+| A script by itself | `, and may have run the script or a part of it, or may still finish it` |
+| Rows of `execute_many` outside a transaction | Nothing but #225's count of the rows, which says it already |
+| `BEGIN`, or the lock's | `, and has run nothing in the transaction that was to begin` |
+| A statement in a transaction | `, and rolls back the transaction that this was in` |
+| A script or a `COMMIT` of the caller's own in one | The same with `, unless this has ended it itself` |
+| The transaction's `COMMIT` | `, and may have committed the transaction or may still do so, or else rolls it back` |
+| Its `ROLLBACK` | `, and rolls the transaction back in any case` |
+
+In a transaction the lost answer had the stream's next baton, so nobody can name the stream again, and the server rolls back what it held once the stream has rested for ten seconds or another writer has waited for five.
+The statements refused after that said that the server *had rolled it back*, which was wrong after a `COMMIT` that the caller had sent itself, so they say now that it `rolls back what wasn't committed`.
+
+One sentence that fits every case was rejected: `may have run` in a transaction would have its reader look for rows that can't be there, and `is rolled back` after a lost `COMMIT` would have them written twice.
+
+**What the tests say**, over both halves: each of the ten kinds of work against a server that isn't there, one that closes the connection in place of an answer, one that is silent and one that stops in the middle of its answer, with a client that waits 2 s, and the whole message of each.
+Four bugs were planted, one at a time with the crate unproved, and a test refused each: a wait for an answer that is counted as not sent, a transaction that is forgotten, a `COMMIT` taken for a statement, and rows that are spoken of twice.

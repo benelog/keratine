@@ -39,6 +39,8 @@
 //! - **Only a SELECT is sent twice.** If a kept HTTP connection fails before anything of the response came, a
 //!   statement that starts with SELECT is sent once more over a new one; any other fails, since the server may have
 //!   run it. The client keeps an idle connection for 3 seconds only, since Turso closes one that has rested for 4 to 5.
+//! - **An answer that doesn't come** is a `Connection` error, which says that the server can't be reached only where it had
+//!   nothing to run, and otherwise what may have become of the statement, or of the transaction that is lost with it.
 //!
 //! - **Futures, for an `AsyncDatabase`.** `Drivers::open_async` and `LibsqlOptions::async_pool` give the same driver whose
 //!   exchanges wait on a reactor and hold no thread. A statement on its own closes its stream in the same exchange, and may

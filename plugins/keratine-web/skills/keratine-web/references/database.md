@@ -154,7 +154,14 @@ There is no `write_timeout` to set beside it.
 The error is of kind `Connection` as well, such as `the PostgreSQL server took nothing more for 30 s (read_timeout)`, and the server doesn't run that statement, since it never got the whole of it; earlier rows of an `execute_many` on MySQL, outside a transaction, stay.
 
 `MySqlOptions::read_timeout(Duration)` and `PostgresOptions::read_timeout(Duration)` set the same without a URL.
+
 libSQL's driver waits 20 seconds for an answer and has no option for it, so one statement that takes longer fails, and SQLite runs in the process.
+The error is of kind `Connection`, and says what is known of the work:
+
+- `the libSQL server at http://db:8080 gave no answer within 20s, and may have run the statement or may still finish it`: look before running it again.
+  The same follows a connection that ended before the answer came.
+- In a transaction it ends `and rolls back the transaction that this was in`, so run the transaction again; only after a lost COMMIT does it say `and may have committed the transaction or may still do so, or else rolls it back`.
+- `cannot reach the libSQL server at …` alone means that nothing of it was run.
 
 ## Statements
 

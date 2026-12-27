@@ -34,6 +34,17 @@ fn is_unanswered(error: &ClientError) -> bool {
     matches!(error, ClientError::Io(_) | ClientError::Connect(_))
 }
 
+/// A failure before the request could go: no connection was made, or a server refused an HTTP/2 stream before it acted on
+/// it. The server has run nothing. After any other failure it may have run all of the request, and may still be at it.
+pub fn is_unsent(error: &ClientError) -> bool {
+    match error {
+        ClientError::Connect(_) | ClientError::TimedOut(Phase::Connect) | ClientError::Tls(_) | ClientError::NoTrustAnchors => true,
+        ClientError::Url(_) | ClientError::Request(_) => true,
+        ClientError::Http2(error) => error.is_retryable(),
+        _ => false,
+    }
+}
+
 /// The start of a server's text, one line, for an error's message.
 fn shorten(text: &str) -> String {
     let mut short = String::new();
@@ -69,7 +80,44 @@ impl Ended {
             Ended::Refused => {
                 DbError::statement("the transaction had ended before this: the libSQL server refused a statement in it for want of a right, and rolled it back")
             }
-            Ended::StreamLost => DbError::connection("the transaction's stream on the libSQL server is lost, and the server rolled it back"),
+            Ended::StreamLost => DbError::connection("the transaction's stream on the libSQL server is lost, and the server rolls back what wasn't committed"),
+        }
+    }
+}
+
+/// What an exchange asks of the server, by which the error for an answer that is lost says what may have become of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Work {
+    Statement {
+        /// Whether it is a COMMIT, and so the end of the transaction that it is in.
+        ends_it: bool,
+    },
+    /// Several statements, any of which may end the transaction that they are in.
+    Script,
+    /// Rows of an `execute_many` outside a transaction, for which `Batch::ended_by` says it.
+    Rows,
+    Begin,
+    Commit,
+    Rollback,
+}
+
+impl Work {
+    fn of_statement(sql: &str) -> Work {
+        Work::Statement { ends_it: starts_with_keyword(sql, "COMMIT") || starts_with_keyword(sql, "END") }
+    }
+
+    /// What is known of it once it was sent and no answer came, to stand behind a sentence about the server. The stream of a
+    /// transaction is lost with the answer, which has its next baton, so the server rolls the transaction back.
+    fn once_unanswered(self, is_in_transaction: bool) -> &'static str {
+        match self {
+            Work::Rows => "",
+            Work::Begin => ", and has run nothing in the transaction that was to begin",
+            Work::Commit => ", and may have committed the transaction or may still do so, or else rolls it back",
+            Work::Rollback => ", and rolls the transaction back in any case",
+            Work::Statement { ends_it: false } if is_in_transaction => ", and rolls back the transaction that this was in",
+            Work::Statement { .. } | Work::Script if is_in_transaction => ", and rolls back the transaction that this was in, unless this has ended it itself",
+            Work::Statement { .. } => ", and may have run the statement or may still finish it",
+            Work::Script => ", and may have run the script or a part of it, or may still finish it",
         }
     }
 }
@@ -81,6 +129,7 @@ pub struct Exchange {
     /// How many results are the caller's; one more follows them.
     asked: usize,
     may_go_again: bool,
+    work: Work,
     /// Whether it belongs to a transaction, whose stream stays on the server if nobody reads the answer.
     pub is_in_transaction: bool,
 }
@@ -224,7 +273,7 @@ pub struct Session {
     baton: Option<String>,
     /// Where the open stream's next request goes, if the server named another base URL for it.
     stream_base: Option<String>,
-    /// Whether the last exchange failed before the server ran any of it: it wasn't reached, or let nobody in.
+    /// Whether the last exchange failed and the server ran none of it: it wasn't reached, or let nobody in.
     ran_nothing: bool,
 }
 
@@ -301,12 +350,29 @@ impl Session {
         DbError::connection(&format!("cannot reach the libSQL server at {}: {}", self.options.base, error))
     }
 
+    /// The error for `exchange`, which got no answer because of `error`: that the server wasn't reached, or, if it may have
+    /// been, for how long its answer was waited for or what came in its place, and what that leaves of the work.
+    fn unanswered(&self, exchange: &Exchange, error: &ClientError) -> DbError {
+        if is_unsent(error) {
+            return self.unreached(error);
+        }
+        let config = self.client().config();
+        let happened = match error {
+            ClientError::TimedOut(Phase::Write) => format!("took nothing more for {:?}", config.write_timeout),
+            ClientError::TimedOut(Phase::Body) => format!("didn't finish its answer within {:?}", config.body_timeout),
+            ClientError::TimedOut(_) => format!("gave no answer within {:?}", config.head_timeout),
+            error => format!("gave no answer that could be read ({})", error),
+        };
+        let left = exchange.work.once_unanswered(exchange.is_in_transaction);
+        DbError::connection(&format!("the libSQL server at {} {}{}", self.options.base, happened, left))
+    }
+
     /// The exchange that sends `requests` as one pipeline. After them it closes the stream, or, if a transaction is open,
-    /// asks in the same exchange whether it still is. `again` says that the requests may be sent a second time.
+    /// asks in the same exchange whether it still is. `work` is what they are, and `again` says that they may be sent a second time.
     ///
     /// The baton goes with it, and until `answered` the transaction counts as lost: an exchange that is dropped halfway
     /// leaves nothing that a later statement could run in, or run outside of.
-    fn ask(&mut self, mut requests: Vec<Json>, again: bool) -> Result<Exchange, DbError> {
+    fn ask(&mut self, mut requests: Vec<Json>, work: Work, again: bool) -> Result<Exchange, DbError> {
         if let (true, Some(ended)) = (self.in_transaction, self.ended) {
             return Err(ended.error());
         }
@@ -319,7 +385,7 @@ impl Session {
         }
         let body = wire::pipeline(baton.as_deref(), requests).to_compact();
         let request = self.request(&body).map_err(|error| self.unreached(&error))?;
-        Ok(Exchange { request, asked, may_go_again: again && baton.is_none(), is_in_transaction })
+        Ok(Exchange { request, asked, may_go_again: again && baton.is_none(), work, is_in_transaction })
     }
 
     /// The server's result for each request of `exchange`, from what came of sending it.
@@ -327,9 +393,9 @@ impl Session {
         let asked = exchange.asked;
         self.ran_nothing = match &answered {
             Ok(response) => response.status() == 401,
-            Err(error) => matches!(error, ClientError::Connect(_) | ClientError::TimedOut(Phase::Connect)),
+            Err(error) => is_unsent(error),
         };
-        let reply = match self.text_of(answered).and_then(|text| wire::reply(&text)) {
+        let reply = match self.text_of(exchange, answered).and_then(|text| wire::reply(&text)) {
             Ok(reply) => reply,
             Err(error) => {
                 // Every other failure of an exchange is a `Connection` error.
@@ -391,8 +457,8 @@ impl Session {
     /// The text of a 200. A 403 of the server's own is a `Statement` error: the token hasn't the right to what was sent,
     /// and the server ran none of it. Every other failure is a `Connection` error, since the connection isn't there to be
     /// used, or nothing says what was done.
-    fn text_of(&self, answered: Result<Response, ClientError>) -> Result<String, DbError> {
-        let response = answered.map_err(|error| self.unreached(&error))?;
+    fn text_of(&self, exchange: &Exchange, answered: Result<Response, ClientError>) -> Result<String, DbError> {
+        let response = answered.map_err(|error| self.unanswered(exchange, &error))?;
         let text = match response.text() {
             Ok(text) => text,
             Err(_) => return Err(DbError::connection("the libSQL server's reply is not UTF-8")),
@@ -411,12 +477,12 @@ impl Session {
     pub fn statement(&mut self, sql: &str, params: &[Value], want_rows: bool) -> Result<Exchange, DbError> {
         // A SELECT changes nothing, so it can be sent again over a new connection.
         let again = starts_with_keyword(sql, "SELECT");
-        self.ask(vec![wire::execute(sql, params, want_rows)?], again)
+        self.ask(vec![wire::execute(sql, params, want_rows)?], Work::of_statement(sql), again)
     }
 
     /// A script, whose answer `done` reads.
     pub fn script(&mut self, sql: &str) -> Result<Exchange, DbError> {
-        self.ask(vec![wire::sequence(sql)], false)
+        self.ask(vec![wire::sequence(sql)], Work::Script, false)
     }
 
     /// `sql` once for each of `rows`.
@@ -431,7 +497,8 @@ impl Session {
         if rest.is_empty() {
             return Ok(None);
         }
-        let made = wire::batch(batch.sql, rest.get(..batch.next).unwrap_or(rest)).and_then(|(request, count)| Ok((self.ask(vec![request], false)?, count)));
+        let work = if batch.is_in_transaction { Work::of_statement(batch.sql) } else { Work::Rows };
+        let made = wire::batch(batch.sql, rest.get(..batch.next).unwrap_or(rest)).and_then(|(request, count)| Ok((self.ask(vec![request], work, false)?, count)));
         let (exchange, count) = made.map_err(|error| batch.ended_by(error, Rest::NoneRan))?;
         batch.sent = count;
         batch.sent_at = Instant::now();
@@ -479,7 +546,7 @@ impl Session {
     fn begin_with(&mut self, sql: &str) -> Result<Exchange, DbError> {
         let request = wire::execute(sql, &[], false)?;
         self.in_transaction = true;
-        let exchange = self.ask(vec![request], false);
+        let exchange = self.ask(vec![request], Work::Begin, false);
         if exchange.is_err() {
             self.forget_stream();
         }
@@ -520,11 +587,12 @@ impl Session {
         if let Some(ended) = self.ended.or(if self.baton.is_none() { Some(Ended::StreamLost) } else { None }) {
             // The server rolled back what the transaction held, so there is nothing to end but its stream, if that is
             // still open.
-            let exchange = if self.baton.is_some() { self.ask(Vec::new(), false).ok() } else { None };
+            let exchange = if self.baton.is_some() { self.ask(Vec::new(), Work::Rollback, false).ok() } else { None };
             return Ok(Ending { exchange, known: Some(if commit { Err(ended.error()) } else { Ok(()) }) });
         }
-        let request = wire::execute(if commit { "COMMIT" } else { "ROLLBACK" }, &[], false)?;
-        Ok(Ending { exchange: Some(self.ask(vec![request], false)?), known: None })
+        let (sql, work) = if commit { ("COMMIT", Work::Commit) } else { ("ROLLBACK", Work::Rollback) };
+        let request = wire::execute(sql, &[], false)?;
+        Ok(Ending { exchange: Some(self.ask(vec![request], work, false)?), known: None })
     }
 
     /// What the end of the transaction came to, with the answer to `Ending::exchange` if there was one.

@@ -3,6 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test
 # A keratine_db driver for libSQL servers (Turso, sqld) that speaks Hrana over HTTP through keratine-client, with no C.
 rattle_library(
     name = "keratine_libsql",
+    test_deps = ["//kera-h2:kera_h2"],
     deps = [
         "//kera-async:kera_async",
         "//kera-json:kera_json",

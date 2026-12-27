@@ -1,13 +1,15 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kera_async::{block_on, Reactor};
 use kera_json::Json;
+use keratine_client::{Client, ClientConfig, ClientError, Phase};
 use keratine_db::{params, AsyncConnect, AsyncConnection, Connect, Connection, Database, DbError, Drivers, ErrorKind, Lock, PoolConfig, Row, TransactionOptions, Value};
 
-use crate::session::next_rows;
+use crate::session::{is_unsent, next_rows};
 use crate::{wire, LibsqlConnection, LibsqlDriver, LibsqlOptions};
 
 #[test]
@@ -842,6 +844,204 @@ fn only_a_select_goes_again_over_a_new_connection(connect: Connecting) {
     }
 }
 
+// ---- Answers that don't come
+
+/// What the server does with a connection's request, once it has the whole of it.
+enum Does {
+    Answers(&'static str),
+    /// Keeps the connection open and says nothing, until the client closes it.
+    IsSilent,
+    /// Sends the head and half of the body, and is silent then.
+    StopsHalfway,
+    /// Closes the connection in place of an answer.
+    Closes,
+}
+
+/// A server that does each of `todo` with one connection, and is gone after them.
+fn serve_and(todo: Vec<Does>) -> (u16, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        for does in todo {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(!read_body(&mut stream).is_empty());
+            let is_silent = match does {
+                Does::Answers(reply) => {
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.len(), reply);
+                    false
+                }
+                Does::StopsHalfway => {
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{{\"baton\"");
+                    true
+                }
+                Does::IsSilent => true,
+                Does::Closes => false,
+            };
+            if is_silent {
+                let _ = stream.set_read_timeout(None);
+                let _ = stream.read(&mut [0u8; 1]);
+            }
+        }
+    });
+    (port, server)
+}
+
+type Opening = fn(LibsqlOptions) -> Box<dyn Connection>;
+
+fn opened_blocking(options: LibsqlOptions) -> Box<dyn Connection> {
+    Box::new(options.open())
+}
+
+fn opened_awaited(options: LibsqlOptions) -> Box<dyn Connection> {
+    Awaiting::new(options).connect().unwrap()
+}
+
+/// Options whose client waits this long, which a loaded machine needs for the answers that do come.
+fn a_short_wait() -> Duration {
+    Duration::from_secs(2)
+}
+
+fn hasty(port: u16) -> LibsqlOptions {
+    let mut options = options(port);
+    let config = ClientConfig { head_timeout: a_short_wait(), body_timeout: a_short_wait(), ..ClientConfig::default() };
+    options.client = Arc::new(Client::new().with_config(config));
+    options
+}
+
+const SCRIPT: &str = "INSERT INTO t (a) VALUES (1); COMMIT";
+const INSERT: &str = "INSERT INTO t (a) VALUES (1)";
+
+type Call = fn(&mut dyn Connection) -> Result<(), DbError>;
+
+/// Each kind of work, whether it is in a transaction that began before it, and what is said of it once no answer came.
+fn works() -> Vec<(&'static str, bool, Call, &'static str)> {
+    vec![
+        ("a statement", false, |on| on.execute(INSERT, &[]).map(|_| ()), ", and may have run the statement or may still finish it"),
+        ("a script", false, |on| on.execute_batch(SCRIPT), ", and may have run the script or a part of it, or may still finish it"),
+        ("BEGIN", false, |on| on.begin(&TransactionOptions::new()), ", and has run nothing in the transaction that was to begin"),
+        ("the lock", false, |on| on.lock("nightly", Duration::ZERO).map(|_| ()), ", and has run nothing in the transaction that was to begin"),
+        ("a statement in it", true, |on| on.execute(INSERT, &[]).map(|_| ()), ", and rolls back the transaction that this was in"),
+        ("a batch in it", true, |on| on.execute_many(INSERT, &[vec![]]).map(|_| ()), ", and rolls back the transaction that this was in"),
+        ("a script in it", true, |on| on.execute_batch(SCRIPT), ", and rolls back the transaction that this was in, unless this has ended it itself"),
+        ("a COMMIT in it", true, |on| on.execute("commit", &[]).map(|_| ()), ", and rolls back the transaction that this was in, unless this has ended it itself"),
+        ("COMMIT", true, |on| on.commit(), ", and may have committed the transaction or may still do so, or else rolls it back"),
+        ("ROLLBACK", true, |on| on.rollback(), ", and rolls the transaction back in any case"),
+    ]
+}
+
+/// The error of `call` on a connection of its own, whose server does `last` with it, or is gone if that is `None`.
+fn lost(open: Opening, is_in_transaction: bool, call: Call, last: Option<Does>) -> (DbError, String) {
+    let is_gone = last.is_none();
+    let mut todo = if is_in_transaction { vec![Does::Answers(BEGUN)] } else { vec![] };
+    todo.extend(last);
+    let (port, server) = serve_and(todo);
+    let mut connection = open(hasty(port));
+    if is_in_transaction {
+        connection.begin(&TransactionOptions::new()).unwrap();
+    }
+    let mut server = Some(server);
+    if is_gone {
+        server.take().unwrap().join().unwrap();
+    }
+    let error = call(connection.as_mut()).unwrap_err();
+    drop(connection);
+    if let Some(server) = server {
+        server.join().unwrap();
+    }
+    (error, format!("the libSQL server at http://127.0.0.1:{} ", port))
+}
+
+fn a_server_that_is_not_there_is_said_to_be_out_of_reach(open: Opening) {
+    for (name, is_in_transaction, call, _) in works() {
+        let (error, server) = lost(open, is_in_transaction, call, None);
+        assert_eq!(error.kind(), ErrorKind::Connection, "{}", name);
+        let start = format!("cannot reach {}: cannot connect: ", server.trim_end());
+        // Nothing of it was run, so nothing is said of what may have been.
+        assert!(error.message().starts_with(&start) && !error.message().contains(" may "), "{}: {}", name, error);
+    }
+}
+
+fn a_connection_closed_in_place_of_an_answer_leaves_the_work_in_doubt(open: Opening) {
+    for (name, is_in_transaction, call, left) in works() {
+        let (error, server) = lost(open, is_in_transaction, call, Some(Does::Closes));
+        assert_eq!(error.kind(), ErrorKind::Connection, "{}", name);
+        let said = format!("{}gave no answer that could be read (the server closed the connection before it answered){}", server, left);
+        assert_eq!(error.message(), said, "{}", name);
+    }
+}
+
+fn an_answer_that_does_not_come_in_time_leaves_the_work_in_doubt(open: Opening) {
+    // All at once, since each takes the whole wait.
+    let mut waiting = Vec::new();
+    for (name, is_in_transaction, call, left) in works() {
+        for (does, happened) in [(Does::IsSilent, "gave no answer within 2s"), (Does::StopsHalfway, "didn't finish its answer within 2s")] {
+            waiting.push(thread::spawn(move || {
+                let started = Instant::now();
+                let (error, server) = lost(open, is_in_transaction, call, Some(does));
+                assert!(started.elapsed() >= a_short_wait(), "{}", name);
+                assert_eq!((error.kind(), error.message()), (ErrorKind::Connection, format!("{}{}{}", server, happened, left).as_str()), "{}", name);
+            }));
+        }
+    }
+    for one in waiting {
+        one.join().unwrap();
+    }
+}
+
+/// What is known of the rows stands behind it, and is all that is said of them.
+fn a_batch_whose_answer_does_not_come_says_it_of_its_rows_alone(open: Opening) {
+    let rows = [vec![Value::Int(1)], vec![Value::Int(2)]];
+    for (does, happened, known) in [
+        (Does::IsSilent, "gave no answer within 2s", "of the 2 after them the server may have run any number, and may go on"),
+        (
+            Does::Closes,
+            "gave no answer that could be read (the server closed the connection before it answered)",
+            "of the 2 after them the server may have run any number, and may go on",
+        ),
+    ] {
+        let (port, server) = serve_and(vec![does]);
+        let error = open(hasty(port)).execute_many("INSERT INTO t (a) VALUES (?)", &rows).unwrap_err();
+        server.join().unwrap();
+        let said = format!("the libSQL server at http://127.0.0.1:{} {} (0 of the 2 rows of this execute_many are done and kept; {})", port, happened, known);
+        assert_eq!((error.kind(), error.message()), (ErrorKind::Connection, said.as_str()));
+    }
+}
+
+/// A COMMIT that a closure sent itself may have been carried out, so what is refused after it doesn't say otherwise.
+fn what_follows_a_lost_commit_does_not_say_that_it_was_undone(open: Opening) {
+    let (port, server) = serve_and(vec![Does::Answers(BEGUN), Does::Closes]);
+    let mut connection = open(hasty(port));
+    connection.begin(&TransactionOptions::new()).unwrap();
+    connection.execute("COMMIT", &[]).unwrap_err();
+    let refused = connection.commit().unwrap_err();
+    server.join().unwrap();
+    assert_eq!(refused.message(), "the transaction's stream on the libSQL server is lost, and the server rolls back what wasn't committed");
+}
+
+/// The failures that a server of plain HTTP/1.1 doesn't bring about.
+#[test]
+fn the_failures_after_which_nothing_was_run_are_told_from_the_others() {
+    let code = kera_h2::ErrorCode::INTERNAL_ERROR;
+    for (error, is_so) in [
+        (ClientError::Connect(String::from("no address")), true),
+        (ClientError::TimedOut(Phase::Connect), true),
+        (ClientError::Tls(kera_tls::TlsError::Io(String::from("cut"))), true),
+        (ClientError::NoTrustAnchors, true),
+        (ClientError::Http2(kera_h2::H2Error::Refused), true),
+        (ClientError::Http2(kera_h2::H2Error::Reset(code)), false),
+        (ClientError::Http2(kera_h2::H2Error::GoAway { code, last_stream: 1 }), false),
+        (ClientError::TimedOut(Phase::Write), false),
+        (ClientError::TimedOut(Phase::Head), false),
+        (ClientError::TimedOut(Phase::Body), false),
+        (ClientError::Io(String::from("reset")), false),
+        (ClientError::BodyCut { received: 1, expected: None }, false),
+        (ClientError::BadResponse("malformed"), false),
+        (ClientError::TooLarge("body"), false),
+    ] {
+        assert_eq!(is_unsent(&error), is_so, "{}", error);
+    }
+}
+
 macro_rules! in_both_halves {
     ($module:ident, $blocking:ident, $awaited:ident, $($name:ident),+ $(,)?) => {
         mod $module {
@@ -890,4 +1090,15 @@ in_both_halves!(
     a_right_that_the_token_lacks_is_a_statement_error,
     a_pooled_transaction_whose_statement_was_refused_does_not_commit,
     any_other_status_is_a_connection_error,
+);
+
+in_both_halves!(
+    unanswered,
+    opened_blocking,
+    opened_awaited,
+    a_server_that_is_not_there_is_said_to_be_out_of_reach,
+    a_connection_closed_in_place_of_an_answer_leaves_the_work_in_doubt,
+    an_answer_that_does_not_come_in_time_leaves_the_work_in_doubt,
+    a_batch_whose_answer_does_not_come_says_it_of_its_rows_alone,
+    what_follows_a_lost_commit_does_not_say_that_it_was_undone,
 );
