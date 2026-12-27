@@ -2,11 +2,14 @@
 //! what goes into each request and what each answer means. It sends nothing itself: `connection.rs` does that with calls
 //! that block, and `async_connection.rs` with futures.
 
+use std::sync::Arc;
+
 use kera_json::Json;
 use keratine_client::{Client, ClientError, Request, Response};
 use keratine_db::{DbError, ErrorKind, Lock, Row, TransactionOptions, Value};
 use keratine_sqlite_sql::{may_update, refused_key, starts_with_keyword};
 
+use crate::endings::Endings;
 use crate::options::LibsqlOptions;
 use crate::wire;
 
@@ -65,6 +68,8 @@ pub struct Exchange {
     /// How many results are the caller's; one more follows them.
     asked: usize,
     may_go_again: bool,
+    /// Whether it belongs to a transaction, whose stream stays on the server if nobody reads the answer.
+    pub is_in_transaction: bool,
 }
 
 impl Exchange {
@@ -166,6 +171,27 @@ impl Session {
         &self.options.client
     }
 
+    pub fn shared_client(&self) -> Arc<Client> {
+        self.options.client.clone()
+    }
+
+    pub fn endings(&self) -> &Arc<Endings> {
+        &self.options.endings
+    }
+
+    /// Whether a stream is open that the next exchange could name.
+    pub fn has_stream(&self) -> bool {
+        self.baton.is_some()
+    }
+
+    /// The session as it is, for whoever ends its transaction. The one that stays here has lost it.
+    pub fn hand_over(&mut self) -> Session {
+        let mut left = Session::new(self.options.clone());
+        left.in_transaction = self.in_transaction;
+        left.lose_stream(Ended::StreamLost);
+        std::mem::replace(self, left)
+    }
+
     fn forget_stream(&mut self) {
         self.in_transaction = false;
         self.ended = None;
@@ -221,12 +247,13 @@ impl Session {
         let asked = requests.len();
         requests.push(if self.in_transaction { wire::get_autocommit() } else { wire::close() });
         let baton = self.baton.take();
+        let is_in_transaction = self.in_transaction || baton.is_some();
         if self.in_transaction {
             self.ended = Some(Ended::StreamLost);
         }
         let body = wire::pipeline(baton.as_deref(), requests).to_compact();
         let request = self.request(&body).map_err(|error| self.unreached(&error))?;
-        Ok(Exchange { request, asked, may_go_again: again && baton.is_none() })
+        Ok(Exchange { request, asked, may_go_again: again && baton.is_none(), is_in_transaction })
     }
 
     /// The server's result for each request of `exchange`, from what came of sending it.

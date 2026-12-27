@@ -2,18 +2,20 @@
 //! `sqld` does: each has a transaction of its own, a baton that is good for one request, and an end by its `close` alone.
 
 use std::future::Future;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kera_async::{block_on, Reactor};
 use kera_json::Json;
-use keratine_db::{params, AsyncConnect, AsyncDatabase, DbError, ErrorKind, PoolConfig, TransactionOptions, Value, Waiting};
+use keratine_db::{params, AsyncConnect, AsyncConnection, AsyncDatabase, DbError, ErrorKind, PoolConfig, TransactionOptions, Value, Waiting};
 
+use crate::endings::MOST;
 use crate::tests::{options, read_body};
+use crate::LibsqlOptions;
 
 /// One stream, as the server keeps it.
 #[derive(Clone, Debug, Default)]
@@ -34,6 +36,8 @@ struct Kept {
     written: Vec<String>,
     /// How many requests named a stream by a baton that was no longer good.
     refused: usize,
+    /// How many requests to run `HANG`, which is never answered, the client has given up.
+    given_up: usize,
 }
 
 type Shared = Arc<Mutex<Kept>>;
@@ -125,6 +129,20 @@ fn answer(mut socket: TcpStream, kept: Shared) {
         if body.is_empty() {
             return;
         }
+        if body.contains("HANG") {
+            let _ = socket.set_read_timeout(None);
+            assert_eq!(socket.read(&mut [0u8; 1]).unwrap_or(0), 0);
+            kept.lock().unwrap().given_up += 1;
+            return;
+        }
+        // As `sqld` does, it runs no request whose client is gone by then.
+        thread::sleep(Duration::from_millis(2));
+        let _ = socket.set_nonblocking(true);
+        let is_gone = matches!(socket.peek(&mut [0u8; 1]), Ok(0));
+        let _ = socket.set_nonblocking(false);
+        if is_gone {
+            return;
+        }
         let answered = reply(&mut kept.lock().unwrap(), &body);
         let (status, body) = match &answered {
             Some(body) => ("200 OK", body.as_str()),
@@ -142,8 +160,8 @@ fn answer(mut socket: TcpStream, kept: Shared) {
     }
 }
 
-/// A pool of one connection to a new server.
-fn made(reactor: &Reactor) -> (AsyncDatabase, Shared, u16) {
+/// A pool of one connection to a new server, and the options that it was made from.
+fn made(reactor: &Reactor) -> (AsyncDatabase, Shared, LibsqlOptions) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let kept: Shared = Arc::new(Mutex::new(Kept::default()));
@@ -154,7 +172,17 @@ fn made(reactor: &Reactor) -> (AsyncDatabase, Shared, u16) {
             thread::spawn(move || answer(socket, shared));
         }
     });
-    (options(port).async_pool(reactor, 1), kept, port)
+    let options = options(port);
+    (options.clone().async_pool(reactor, 1), kept, options)
+}
+
+/// Waits until `is_so`, for less than the 20 s after which the client itself gives an answer up.
+fn until<F: FnMut() -> bool>(what: &str, mut is_so: F) {
+    let started = Instant::now();
+    while !is_so() {
+        assert!(started.elapsed() < Duration::from_secs(10), "{} never came", what);
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// Wakes the thread that runs a test's future.
@@ -211,7 +239,7 @@ where
     let reactor = Reactor::start().unwrap();
     // Dropped at its wait number `waits`, on a new server; or how often it waited, if it got through before that.
     let drop_at = |waits: usize| {
-        let (db, kept, _) = made(&reactor);
+        let (db, kept, options) = made(&reactor);
         // The kept HTTP connection that a drop finds in the middle of a server's life.
         block_on(db.query("SELECT 1", params![])).unwrap();
         let (waited, output) = up_to(waits, work(&db, &reactor));
@@ -220,14 +248,14 @@ where
                 output.unwrap();
                 Err(waited)
             }
-            None => Ok((db, kept)),
+            None => Ok((db, kept, options)),
         }
     };
     // On a busy machine an answer may be there before it is asked for, which takes no wait, so the number differs.
     let most = (0..5).filter_map(|_| drop_at(usize::MAX).err()).max().unwrap();
     for waits in 1..=most {
         // The last few of them may be rare.
-        let Some((db, kept)) = (0..20).find_map(|_| drop_at(waits).ok()) else { continue };
+        let Some((db, kept, options)) = (0..20).find_map(|_| drop_at(waits).ok()) else { continue };
         let state = db.state();
         assert_eq!((state.used, state.waiting), (0, 0), "dropped at wait {}", waits);
         block_on(async {
@@ -235,9 +263,11 @@ where
             db.transaction(|tx| Box::pin(async move { tx.execute("LATER IN ITS OWN", params![]).await })).await
         })
         .unwrap();
-        // What the dropped request still does has been done, once the server has answered or given it up.
+        // The server ends no stream by itself here, so what was dropped has been ended by the driver.
+        until("the end of the dropped stream", || options.endings.waits() == (0, false));
         thread::sleep(Duration::from_millis(5));
         let kept = kept.lock().unwrap();
+        assert!(kept.streams.iter().all(|stream| stream.is_closed), "dropped at wait {}: {:?}", waits, kept.streams);
         for stream in &kept.streams {
             if stream.ran.iter().any(|sql| sql.starts_with("LATER")) {
                 assert!(stream.ran == ["LATER"] || stream.ran == ["BEGIN", "LATER IN ITS OWN", "COMMIT"], "dropped at wait {}: {:?}", waits, kept.streams);
@@ -336,8 +366,7 @@ fn a_lock_dropped_at_any_wait_commits_nothing_and_nothing_runs_under_it() {
 #[test]
 fn a_connection_whose_exchange_was_dropped_has_lost_its_transaction() {
     let reactor = Reactor::start().unwrap();
-    let (_, kept, port) = made(&reactor);
-    let options = options(port);
+    let (_, kept, options) = made(&reactor);
     let mut connection = block_on(options.connect_async(&reactor)).unwrap();
     block_on(connection.begin(&TransactionOptions::new())).unwrap();
     assert_eq!(connection.in_transaction(), Some(true));
@@ -350,13 +379,96 @@ fn a_connection_whose_exchange_was_dropped_has_lost_its_transaction() {
     assert!(kept.streams.iter().all(|stream| !stream.ran.iter().any(|sql| sql == "REFUSED")), "{:?}", kept.streams);
 }
 
+/// Opens a transaction of its own on each of `count` connections, which the caller drops as they are.
+fn opened(options: &LibsqlOptions, reactor: &Reactor, count: usize) -> Vec<Box<dyn AsyncConnection>> {
+    let open = |_| {
+        let mut connection = block_on(options.connect_async(reactor)).unwrap();
+        block_on(connection.begin(&TransactionOptions::new())).unwrap();
+        connection
+    };
+    (0..count).map(open).collect()
+}
+
+fn threads() -> usize {
+    std::fs::read_dir("/proc/self/task").unwrap().count()
+}
+
+/// Its request ends the stream as well, so a server that gave it up would keep the lock.
+#[test]
+fn a_commit_that_is_dropped_is_finished() {
+    let reactor = Reactor::start().unwrap();
+    let (_db, kept, options) = made(&reactor);
+    for _ in 0..5 {
+        let mut connection = opened(&options, &reactor, 1).remove(0);
+        block_on(connection.execute("INSERT A", &[])).unwrap();
+        assert!(up_to(1, connection.commit()).1.is_none());
+    }
+    until("the end of the last", || options.endings.waits() == (0, false));
+    let kept = kept.lock().unwrap();
+    assert!(kept.written.len() == 5 && kept.streams.iter().all(|stream| stream.is_closed), "{:?}", kept.streams);
+}
+
+/// The end of a program that dropped a transaction whose server says nothing more.
+#[test]
+fn what_ends_transactions_ends_by_itself_and_lets_the_reactor_go() {
+    let before = threads();
+    let reactor = Reactor::start().unwrap();
+    let (db, kept, options) = made(&reactor);
+    let with_server = threads();
+    assert_eq!(with_server, before + 2);
+    let mut connection = opened(&options, &reactor, 1).remove(0);
+    assert!(up_to(1, connection.execute("HANG", &[])).1.is_none());
+    assert_eq!(options.endings.waits(), (1, true));
+    drop((connection, db, options, reactor));
+    until("the end of the request", || kept.lock().unwrap().given_up == 1);
+    // The thread that accepts is all that is left: that of each socket, the reactor's and the one that ended it are gone.
+    until("the end of the threads", || threads() == before + 1);
+}
+
+/// The statement that hangs is dropped first, and holds none of the others up.
+#[test]
+fn transactions_are_ended_at_the_same_time_and_again_after_a_rest() {
+    let reactor = Reactor::start().unwrap();
+    let (_db, kept, options) = made(&reactor);
+    let open = || kept.lock().unwrap().streams.iter().filter(|stream| !stream.is_closed).count();
+    let mut hanging = opened(&options, &reactor, 1).remove(0);
+    let others = opened(&options, &reactor, 3);
+    assert!(up_to(1, hanging.execute("HANG", &[])).1.is_none());
+    for other in others {
+        // The thread sleeps by the time that the next one comes.
+        thread::sleep(Duration::from_millis(20));
+        drop(other);
+    }
+    until("the end of the others", || open() == 1);
+    assert_eq!(kept.lock().unwrap().given_up, 0);
+    until("the end of the first", || options.endings.waits() == (0, false));
+    until("the end of its request", || kept.lock().unwrap().given_up == 1);
+    drop(opened(&options, &reactor, 1));
+    until("the end of a later one", || open() == 1 && options.endings.waits() == (0, false));
+    assert_eq!(kept.lock().unwrap().refused, 0);
+}
+
+#[test]
+fn no_more_transactions_are_ended_at_once_than_a_hundred() {
+    let reactor = Reactor::start().unwrap();
+    let (_db, kept, options) = made(&reactor);
+    let mut connections = opened(&options, &reactor, MOST + 20);
+    for connection in &mut connections {
+        assert!(up_to(1, connection.execute("HANG", &[])).1.is_none());
+        assert!(options.endings.waits().0 <= MOST);
+    }
+    until("the end of all", || options.endings.waits() == (0, false));
+    // Some of those past the limit had no HTTP connection yet when they were dropped, and were never sent.
+    until("the end of their requests", || kept.lock().unwrap().given_up >= MOST);
+}
+
 #[test]
 fn a_batch_goes_a_thousand_rows_at_a_time() {
     let reactor = Reactor::start().unwrap();
     let rows: Vec<Vec<Value>> = (0..2001).map(|n| vec![Value::Int(n)]).collect();
     for is_awaited in [false, true] {
-        let (db, kept, port) = made(&reactor);
-        let changed = if is_awaited { block_on(db.execute_many("INSERT A", &rows)) } else { options(port).pool(1).execute_many("INSERT A", &rows) };
+        let (db, kept, options) = made(&reactor);
+        let changed = if is_awaited { block_on(db.execute_many("INSERT A", &rows)) } else { options.pool(1).execute_many("INSERT A", &rows) };
         assert_eq!(changed.unwrap(), 2001);
         let sent: Vec<usize> = kept.lock().unwrap().streams.iter().map(|stream| stream.ran.len()).collect();
         assert_eq!(sent, [1000, 1000, 1]);
@@ -366,7 +478,8 @@ fn a_batch_goes_a_thousand_rows_at_a_time() {
 #[test]
 fn a_url_opens_the_async_half() {
     let reactor = Reactor::start().unwrap();
-    let (_, kept, port) = made(&reactor);
+    let (_, kept, options) = made(&reactor);
+    let port = options.port.unwrap();
     let drivers = keratine_db::Drivers::new().with(crate::LibsqlDriver);
     let db = drivers.open_async(&format!("http://127.0.0.1:{}", port), &reactor, PoolConfig::default()).unwrap();
     assert_eq!((db.target().system.as_str(), db.target().port), ("sqlite", Some(port)));

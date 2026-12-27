@@ -13,6 +13,7 @@ use keratine_db::{AsyncConnect, AsyncConnection, AsyncDatabase, Connect, Connect
 
 use crate::async_connection::AsyncLibsqlConnection;
 use crate::connection::LibsqlConnection;
+use crate::endings::Endings;
 
 /// Where a libSQL server is, and the token it asks for. A clone shares the HTTP client, and with it the kept
 /// connections.
@@ -24,6 +25,8 @@ pub struct LibsqlOptions {
     pub(crate) port: Option<u16>,
     pub(crate) token: Option<String>,
     pub(crate) client: Arc<Client>,
+    /// The transactions that dropped futures left behind.
+    pub(crate) endings: Arc<Endings>,
 }
 
 // The token stays out of logs.
@@ -119,6 +122,7 @@ impl LibsqlOptions {
             port: parsed.port,
             token: None,
             client: Arc::new(client.with_config(client_config())),
+            endings: Arc::new(Endings::default()),
         };
         options.auth_token(parsed.option("authToken").unwrap_or(""))
     }

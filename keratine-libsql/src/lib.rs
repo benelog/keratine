@@ -39,11 +39,12 @@
 //!   run it. The client keeps an idle connection for 3 seconds only, since Turso closes one that has rested for 4 to 5.
 //!
 //! - **Futures, for an `AsyncDatabase`.** `Drivers::open_async` and `LibsqlOptions::async_pool` give the same driver whose
-//!   exchanges wait on a reactor and hold no thread. A future that is dropped halfway takes its stream's baton with it, so
-//!   nothing can reach that stream again. A statement on its own closes its stream in the same exchange, and may have run.
-//!   A transaction is rolled back by the server and never committed, but nothing tells the server so: it holds the write
-//!   lock until the server sees the dropped exchange's end, if that is still running, and otherwise until another writer
-//!   has waited for it, five seconds after the transaction took the lock at the latest, or its stream has rested for ten.
+//!   exchanges wait on a reactor and hold no thread. A statement on its own closes its stream in the same exchange, and may
+//!   have run if its future is dropped. A transaction that is dropped is handed to a thread, which is there only while there
+//!   is one: it waits up to 500 ms for the answer that was under way, and then rolls back, so that other writers have the
+//!   write lock. A COMMIT that was under way is finished. A program that ends before that leaves the transaction to the
+//!   server, which rolls it back once another writer has waited for it, five seconds after it took the lock at the latest,
+//!   or once its stream has rested for ten.
 //!
 //! Left out: read-only transactions, which the server takes but does not enforce, so `begin` refuses them with a
 //! `Usage` error; `query_each` as a stream or a cursor (it reads the whole result, as `/v3/pipeline` sends it, up to
@@ -53,6 +54,7 @@
 
 mod async_connection;
 mod connection;
+mod endings;
 mod options;
 mod session;
 mod wire;

@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use kera_async::{block_on, Reactor};
+use kera_async::{block_on, Limit, Reactor};
 use keratine_db::{named_params, params, AsyncDatabase, Database, DbError, Drivers, ErrorKind, Fetch, PoolConfig, TransactionOptions, Value};
 use keratine_libsql::{LibsqlDriver, LibsqlOptions};
 
@@ -430,8 +430,19 @@ fn drop_at(db: &AsyncDatabase, reactor: &Reactor, waits: usize) -> Result<Option
     )
 }
 
-/// The transaction dropped at its first wait, then at its second, and so on. Nothing tells the server of it, so a later
-/// writer may wait until the server gives it the lock.
+/// How long two writers over `db` wait for the lock and take, who come right after a transaction was dropped.
+fn next_writers(db: &AsyncDatabase) -> Result<Duration, DbError> {
+    let insert = "INSERT INTO keratine_check (name) VALUES (?)";
+    let started = Instant::now();
+    block_on(async {
+        db.execute(insert, params!["later"]).await?;
+        db.transaction(|tx| Box::pin(async move { tx.execute(insert, params!["later still"]).await })).await
+    })?;
+    Ok(started.elapsed())
+}
+
+/// The transaction dropped at its first wait, then at its second, and so on, and then with a statement that runs for
+/// seconds. The server itself would let each hold the lock for five seconds.
 fn dropped(db: &AsyncDatabase, reactor: &Reactor) -> Result<(), DbError> {
     // An answer that is there before it is asked for takes no wait, so the number differs from run to run.
     let mut waited = Vec::new();
@@ -440,7 +451,6 @@ fn dropped(db: &AsyncDatabase, reactor: &Reactor) -> Result<(), DbError> {
     }
     let most = waited.iter().copied().max().unwrap_or(0);
     println!("the transaction waits {} to {} times", waited.iter().copied().min().unwrap_or(0), most);
-    let insert = "INSERT INTO keratine_check (name) VALUES (?)";
     for waits in 1..=most {
         let mut tries = 0;
         while drop_at(db, reactor, waits)?.is_some() {
@@ -449,19 +459,27 @@ fn dropped(db: &AsyncDatabase, reactor: &Reactor) -> Result<(), DbError> {
                 return Err(DbError::statement(&format!("the transaction never came to wait {}", waits)));
             }
         }
-        let started = Instant::now();
-        block_on(async {
-            db.execute(insert, params!["later"]).await?;
-            db.transaction(|tx| Box::pin(async move { tx.execute(insert, params!["later still"]).await })).await
-        })?;
-        let took = started.elapsed();
+        let took = next_writers(db)?;
         let names = block_on(db.query_map("SELECT name FROM keratine_check ORDER BY name", params![], |row| row.get::<String>("name")))?;
         // Both rows of the dropped one are there if its COMMIT had gone out, and otherwise neither.
         let is_whole = names == ["later", "later still"] || names == ["dropped 1", "dropped 2", "later", "later still"];
         check(&format!("dropped at wait {}, a transaction leaves nothing half done, and the next writers took {} ms", waits, took.as_millis()), is_whole)?;
-        check("which is no longer than the server lets it hold the lock", took < Duration::from_secs(8))?;
+        check("which is less than a second", took < Duration::from_secs(1))?;
     }
-    Ok(())
+    let slow = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000000) INSERT INTO keratine_check (big) SELECT MAX(i) FROM n";
+    block_on(db.execute("DELETE FROM keratine_check", params![]))?;
+    let started = Instant::now();
+    let dropped = block_on(reactor.timeout(
+        Limit::new("the check", Duration::from_millis(100)),
+        db.transaction(|tx| {
+            Box::pin(async move {
+                tx.execute("INSERT INTO keratine_check (name) VALUES ('dropped')", params![]).await?;
+                tx.execute(slow, params![]).await
+            })
+        }),
+    ));
+    let took = next_writers(db)?;
+    check(&format!("after a transaction dropped in a slow statement, the next writers took {} ms", took.as_millis()), dropped.is_err() && started.elapsed() < Duration::from_millis(1100))
 }
 
 fn checks(db: &Database) -> Result<(), DbError> {

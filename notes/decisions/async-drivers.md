@@ -164,9 +164,8 @@ The tests of the driver's rules run over both, and the live check too: an adapte
 From the moment that a request is made, the connection has no baton, and its transaction counts as lost until the answer has been read.
 So after an exchange that was dropped, a statement can't run in the old transaction, nor in autocommit on a new stream, even if someone called the driver again; the pool doesn't.
 
-**No close is sent for a transaction that was dropped**, so its connection has no `Drop`.
-A statement outside a transaction needs none, since its own request closes the stream.
-For a transaction, a close would be a request of its own, and this is what `sqld` 0.24.33 did on 26 December 2026, with a transaction that held the write lock and another writer that asked for it right after:
+**A transaction that was dropped needs a request of its own to end it**, where a statement outside a transaction needs none, since its own request closes the stream.
+This is what `sqld` 0.24.33 did on 26 December 2026, with a transaction that held the write lock and another writer that asked for it right after:
 
 | What was given up | What was sent | How long the next writer waited |
 |---|---|---|
@@ -182,12 +181,8 @@ For a transaction, a close would be a request of its own, and this is what `sqld
 - **Between two statements the baton is there, but a drop can't wait.**
   A close that goes out and whose connection ends at once, as the client's dropped future does, is lost more often than not, since the server gives up a request whose client is gone.
   It would be a chance for the rarer case, where a handler waits for something else inside its write transaction, and nothing for the usual one.
-- **What works is to finish the exchange that is under way and then close or roll back**, by a task that outlives the handler's future, which nothing here has: `kera-async` has no `spawn`, and #207 left the pool without a thread of its own for the same reason.
-  *A future kept in the options and polled by the next caller* was rejected, since the next caller may be the writer that waits.
-
-So the server's limits end such a transaction: five seconds after it took the write lock if another writer waits, and otherwise once its stream has rested for about ten (it was there after 8 s and gone after 11 s).
-It is rolled back in every case, and none of its rows was ever seen.
-A client that leaves in the middle of a write transaction can thus hold up the other writers for five seconds, which `database.md` of `keratine-web` tells the application's author.
+- **What works is to finish the exchange that is under way and then roll back**, by something that outlives the handler's future.
+  #211 had nothing that does, and left the transaction to the server; "A dropped transaction is ended by a thread (#216)" below has what does now.
 
 **What the proof says**: the driver and its tests are memory safe, with no contract, no `unproved` and no `axioms`.
 That a dropped future leaves no stream behind is the tests' to say, over a server of their own that keeps streams, batons and transactions as `sqld` does: a statement, a transaction with a savepoint and a batch, and a lock are dropped at their first wait, at their second, and so on, and a statement and a transaction that follow over the same pool have streams of their own.
@@ -207,6 +202,86 @@ The futures' own tests and the one of what goes again ran 25 times each beside o
 Two of them passed at first, the one that sends everything again and the last, and a test was sharpened and one written for them.
 
 **Not measured:** what an `AsyncDatabase` over libSQL gains or costs beside a `Database` (#213).
+
+## A dropped transaction is ended by a thread (#216)
+
+A client that left in the middle of a write transaction on libSQL kept every other writer out for up to five seconds, as the table above shows.
+Now the driver ends the transaction itself, and another writer has the lock within milliseconds.
+
+**How it is built** (`endings.rs`).
+
+- **The exchange is handed over as it is.**
+  Each exchange of a transaction is a boxed future that owns its request and a clone of the client and of the reactor.
+  If the call that waits for it is dropped, the future goes on in another place, with the `Session` that knows what its answer means, and then a ROLLBACK goes out by the new baton, with the stream's `close` in the same request.
+- **Between two calls** the baton is there, so the connection's `Drop` hands over the session alone.
+- **One thread of the driver's polls all that was handed over**, at the same time, so none waits behind another.
+  It starts with the first and ends when none is left, as `kera-async`'s threads for names do, so a program that drops no transaction never has it.
+  The drop itself takes a lock and may start a thread, and waits for nothing.
+- **A COMMIT that is under way is finished too**, since its request ends the stream as well.
+  So a transaction that is dropped in its COMMIT is now nearly always committed, where it was one or the other before.
+  Every other exchange of a dropped transaction ends in a ROLLBACK, even one that hadn't been sent yet.
+- **The answer has 500 ms**, after which the exchange is given up with its HTTP request, as every dropped one was before.
+  A statement that is still running then ends with its stream, by the table's first row, so a slow one holds the lock for half a second longer than it did in place of for as long as it runs.
+- **The ROLLBACK has five seconds**, after which the server has ended the transaction for whoever waits.
+- **At most 100 are ended at once.**
+  The pool gives a dropped connection's place back at once, so clients that leave faster than a slow server answers would otherwise pile up sockets; those past it are left to the server's limits.
+
+**How it ends with the program.**
+What was handed over takes 5.5 s at most, and then the thread ends and lets go of the reactor, whose own thread then ends too if it was the last.
+Until then neither keeps the program from ending: `main`'s return ends every thread, and nothing waits for this one, neither `Server`'s stop nor a `Drop`.
+A server of `keratine-core` with a handler inside such a transaction and a `stop_timeout` of 300 ms exited 406 ms after SIGTERM.
+But the lock is then the server's to end, since the program was gone before the ROLLBACK was: the next writer waited for 3.6 s.
+That is what a killed process leaves with the plain half too, and it concerns only the handlers that `stop_timeout` cuts.
+
+**What `sqld` 0.24.33 did**, on 27 December 2026, on 8 processors at a load average of 30 to 50 from other builds:
+
+| What was dropped | How long the next writer waited |
+|---|---|
+| A write transaction at each of its five waits, in the live check | 6 to 56 ms, for two writers one after the other |
+| One in the middle of a statement that runs for seconds | 527 to 547 ms |
+| A handler's, by a client that left while it waited for something else | 227 ms |
+| About 7,000 small ones, after 0 to 15 ms each | A median of 5 to 22 ms in each of 28 runs, and over a second 19 times |
+
+The server stalled by itself in those minutes: with nothing dropped, single writes took up to 2.0 s, and one of the 19, of 3.6 s, followed a dropped BEGIN that held no lock.
+One was the driver's to answer for: the server had stalled, the exchange was given up at 500 ms, and the next writer waited for 5.5 s.
+Two more, of 4.0 and 4.2 s, weren't explained.
+So a server that answers a small statement in more than half a second can still keep a dropped transaction's lock.
+
+**What was rejected**, with what each would have cost:
+
+- *Leaving it to the server*: five seconds without a write for each client that leaves at the wrong moment, which one client can repeat.
+- *A public `spawn` in `kera-async`*: it is this thread, with an API that every program sees, and that has to say who polls, how many may run, what a stop waits for and what a task that never ends does.
+  One driver's need of about a hundred lines doesn't settle those; PostgreSQL's and MySQL's, to cancel a statement, may.
+- *The server's workers*: a driver would have to know `keratine-core`, or `keratine-db` a hook for it, and a program under `block_on` has no workers.
+- *The reactor's thread*, by a waker that polls: every other wait of the program is held up while it decrypts and parses an answer, which `kera-async` rules out for wakers.
+- *Plain calls on a thread*: they can't take over an answer that a future has half read, and one silent server would hold up those behind it.
+- *A thread for each dropped transaction* under `block_on`: less code, and as many as 100 threads for what one does.
+- *The next caller of the pool*: it may be the writer that waits.
+- *A `Drop` of the options that waits for the rest*, so that a stopping program leaves no lock: it could run on the reactor's thread, which the rest needs, and would hold a program's end up for a server that is silent.
+- *Keeping the pool's place until the transaction is ended*, in place of the limit of 100: a change to `keratine-db` for one driver.
+
+A script outside a transaction that opens one itself, `BEGIN; …; COMMIT` through `execute_batch`, is still given up with its request, as before.
+
+**What the proof says**: as above, that all of it is memory safe, with no contract, no `unproved` and no `axioms`.
+That a transaction is ended is the tests' to say.
+Their server ends no stream by itself, and runs no request whose client is gone by then, as `sqld` doesn't; after a drop at each wait, every stream has to be closed.
+Twelve bugs were planted, one at a time with the crate unproved, and a test failed for each:
+
+| Bug | Refused by |
+|---|---|
+| A dropped exchange isn't handed over | `a_transaction_dropped_at_any_wait_commits_nothing_and_nothing_runs_in_it`, `a_lock_dropped_at_any_wait_commits_nothing_and_nothing_runs_under_it` and three more |
+| A transaction dropped between two calls isn't | the same two and `transactions_are_ended_at_the_same_time_and_again_after_a_rest` |
+| Its COMMIT isn't | `a_commit_that_is_dropped_is_finished` |
+| The answer is read and nothing rolled back, or it is committed (two bugs) | the first three |
+| The connection keeps the transaction that it handed over | `a_connection_whose_exchange_was_dropped_has_lost_its_transaction` |
+| The thread isn't woken for one that comes later | `transactions_are_ended_at_the_same_time_and_again_after_a_rest` |
+| It ends one after the other | the same and `no_more_transactions_are_ended_at_once_than_a_hundred` |
+| Its end isn't noted, or what it has ended still counts (two bugs) | the first two |
+| The answer has no limit | `what_ends_transactions_ends_by_itself_and_lets_the_reactor_go` and two more |
+| There is no limit of 100 | `no_more_transactions_are_ended_at_once_than_a_hundred` |
+
+Two of them passed at first, the COMMIT and the answer's limit, and the made server was changed for them.
+Each of the futures' own tests ran 25 times beside other builds, at a load average of 18 to 30 on 8 processors, without a failure.
 
 ## SQLite's async half: only its locks are waited for (#212)
 

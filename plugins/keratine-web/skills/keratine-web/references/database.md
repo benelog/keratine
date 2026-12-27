@@ -511,8 +511,8 @@ fn build(url: &str) -> Result<App, Box<dyn Error>> {
 ```
 
 - The URL and its options are the plain half's, and `LibsqlOptions::async_pool(&reactor, 10)` is `pool` for futures. A `Database` over a clone of the same `LibsqlOptions` shares its HTTP connections.
-- **A handler's future is dropped if its client leaves.** A statement on its own may have run then. A transaction is never committed, unless its COMMIT had gone out already, and nothing later runs in it.
-- **A dropped transaction that had written may hold the server's write lock for up to five seconds** from its first write, if another writer waits for it, and for about ten if none does, since a libSQL server isn't told that it was given up. So keep a write transaction to its statements: call other services before or after it, not inside.
+- **A handler's future is dropped if its client leaves.** A statement on its own may have run then. A transaction is never committed, unless it was dropped in its COMMIT, which is then finished, and nothing later runs in it.
+- **A dropped transaction is rolled back at once**, on a thread that the driver starts for it and that ends by itself, so other writers have the write lock within milliseconds, or half a second if a slow statement was running. If the program ends right then, as when `stop_timeout` cuts a handler, or the server is slow to answer, the lock stays taken until the server's own limit, for up to five seconds. A write transaction keeps every other writer out while it is open, so call other services before or after it, not inside.
 
 ## A lock by name
 
