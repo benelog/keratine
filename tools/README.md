@@ -89,6 +89,13 @@ tools/far/run.sh bazel-bin/example-stream/stream 100 32 3
 tools/far/memory.sh bazel-bin/example-stream/stream default 100 64 100
 ```
 
+## Workers, and what they cost
+
+`tools/workers/measure.py` starts a server anew for each of several settings, such as its number of workers, loads it with `//keratine-core/bench:load`, and prints the rate beside the server's processor time and memory; its first lines say how it is called.
+`tools/workers/shards.py` counts the answers that each shard of a held `//keratine-core/bench:waiting` gives.
+Both need `python3` and `taskset`, and `notes/load.md` ("Workers for handlers that wait (#203)") has the commands and what they printed.
+Measure on mains power: on battery the same laptop answered half as much, and more workers seemed to cost more than they do.
+
 ## The starters
 
 `tools/starter.sh [web] [sqlite]` does with `starter/web` and `starter/sqlite` what `README.md` ("Using Keratine in your project") tells a user to do, against the working tree, and prints `all starters passed` or what failed.

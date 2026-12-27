@@ -71,6 +71,8 @@ A rattlesnake's rattle is made of keratin, one segment added at each shed.
 
 The server starts four workers for each processor, and counts a container's CPU quota as its processors.
 The extra ones are for plain handlers that wait, such as on a database.
+Where many wait at once, set `ServerConfig::workers` to the requests a second times the seconds that each waits, and add the default for the rest: 200 a second that wait half a second are 100, so 132 on 8 processors.
+[The web guide][web-workers] says what more workers cost.
 A handler that waits long for something else can be an [`async fn`][web-async], which gives its worker back meanwhile.
 
 ## Using Keratine in your project
@@ -475,6 +477,7 @@ The crates ported under `third_party/` keep the licenses they came with, each in
 [setup]: plugins/keratine-web/skills/keratine-web/references/setup.md
 [web]: plugins/keratine-web/skills/keratine-web/references/web.md
 [web-async]: plugins/keratine-web/skills/keratine-web/references/web.md#an-async-handler
+[web-workers]: plugins/keratine-web/skills/keratine-web/references/web.md#how-many-workers
 [web-request]: plugins/keratine-web/skills/keratine-web/references/web.md#request
 [web-upload]: plugins/keratine-web/skills/keratine-web/references/web.md#a-body-taken-as-it-comes
 [web-stream]: plugins/keratine-web/skills/keratine-web/references/web.md#a-body-made-as-it-is-sent

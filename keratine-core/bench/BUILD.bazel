@@ -17,3 +17,19 @@ rattle_binary(
         "@rattle//library/std",
     ],
 )
+
+# A server with a handler that waits and one that doesn't, for `load` to measure at a number of workers (#203):
+# `bazel run --config=release //keratine-core/bench:waiting -- PORT WORKERS`.
+rattle_binary(
+    name = "waiting",
+    o3 = select({
+        "//:release_build": True,
+        "//conditions:default": False,
+    }),
+    root = "waiting.rs",
+    srcs = ["waiting.rs"],
+    deps = [
+        "//keratine-core:keratine",
+        "@rattle//library/std",
+    ],
+)

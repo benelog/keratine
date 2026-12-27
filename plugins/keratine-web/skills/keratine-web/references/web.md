@@ -2,7 +2,7 @@
 
 Everything here is in the crate `keratine`, whose label is `@keratine//keratine-core:keratine`.
 
-Contents: [Routing](#routing), [Handlers and state](#handlers-and-state), [Request](#request), [A body taken as it comes](#a-body-taken-as-it-comes), [Response](#response), [A body made as it is sent](#a-body-made-as-it-is-sent), [Server-sent events](#server-sent-events), [Errors](#errors), [Filters](#filters), [CORS](#cors), [Cookies and a login](#cookies-and-a-login), [The server](#the-server), [Stopping](#stopping), [HTTPS](#https), [Observers](#observers), [Compression](#compression), [Static files](#static-files), [What core leaves out](#what-core-leaves-out).
+Contents: [Routing](#routing), [Handlers and state](#handlers-and-state), [Request](#request), [A body taken as it comes](#a-body-taken-as-it-comes), [Response](#response), [A body made as it is sent](#a-body-made-as-it-is-sent), [Server-sent events](#server-sent-events), [Errors](#errors), [Filters](#filters), [CORS](#cors), [Cookies and a login](#cookies-and-a-login), [The server](#the-server), [How many workers](#how-many-workers), [Stopping](#stopping), [HTTPS](#https), [Observers](#observers), [Compression](#compression), [Static files](#static-files), [What core leaves out](#what-core-leaves-out).
 
 ## Routing
 
@@ -163,7 +163,7 @@ fn main() {
   A guard that waits for nothing is `|app, req| Box::pin(std::future::ready(check(app, req)))`. One for many routes is a function: `fn signed_in<'a>(app: &'a State, req: &'a Request) -> Answering<'a, User>`.
 - **What it can wait for is `kera_async`'s**: timers, `timeout`, TCP sockets and names, which the keratine-foundation skill describes. The server polls futures and wakes none. Another thread may wake one by its `Waker`.
 - **A call to another service** is `keratine_client`'s `get_async`, `send_async`, `send_streaming_async` or `upload_async`, with a sample in [client.md](client.md#in-an-async-handler).
-- **A call that blocks holds the worker, as in a plain handler**: `keratine_client`'s `get` and `send`, a `Database` of any driver, `std::thread::sleep`, a file. A handler that only does those stays a plain one, with `workers` as many as wait at once. PostgreSQL, MySQL and libSQL have an `AsyncDatabase` whose queries hold no worker, and SQLite one that waits for another writer without holding it ([database.md](database.md#in-an-async-handler)).
+- **A call that blocks holds the worker, as in a plain handler**: `keratine_client`'s `get` and `send`, a `Database` of any driver, `std::thread::sleep`, a file. A handler that only does those stays a plain one, with [`workers`](#how-many-workers) as many as wait at once. PostgreSQL, MySQL and libSQL have an `AsyncDatabase` whose queries hold no worker, and SQLite one that waits for another writer without holding it ([database.md](database.md#in-an-async-handler)).
 - **Bytes that come faster than they are read hold no worker**: a large result or body is read with the worker given back once in 256 KiB. What the handler does with the bytes between two reads holds it, as any work does.
 - **Any `.await` may be the last.** The future is dropped where it waits when its client leaves, resets the stream, or `stop_timeout` runs out, so what has to happen after a wait belongs in a `Drop`, such as a counter taken down or a file removed, and not on the line after it. Over HTTP/1.1 a client that ends only its sending side counts as gone.
 - The future is `Send`, and each poll may be on another worker. A `MutexGuard` or a `Rc` held over an `.await` doesn't compile; let go of the guard first.
@@ -757,7 +757,7 @@ server.join();                            // waits for it; server.stop() ends it
 
 | Field | Default | What it bounds |
 |---|---|---|
-| `workers` | 4 a processor, 8 to 256 (32 on 8 cores; 8 under `docker run --cpus 1`, since a container's CPU quota counts as its processors, rounded up) | Requests being read, handled and answered at once. A connection that waits for bytes holds no worker. Workers past the processors cover handlers that wait, such as on a database, and cost the others little, since they wait in shards of their own |
+| `workers` | 4 a processor, 8 to 256 (32 on 8 cores; 8 under `docker run --cpus 1`, since a container's CPU quota counts as its processors, rounded up) | Requests being read, handled and answered at once. A connection that waits for bytes holds no worker. Workers past the processors cover handlers that wait, such as on a database, and cost the others little: see [How many workers](#how-many-workers) |
 | `max_head_bytes` | 16 KiB | The request line and header fields together; 431 beyond |
 | `max_body_bytes` | 10 MiB | The body; 413 beyond. A route of `app.upload` has its own limit instead |
 | `head_timeout` | 10 s | The whole head; 408 when it runs out. A client that has sent bytes which no worker has read by then isn't late, but waits for a worker: see below |
@@ -781,7 +781,7 @@ server.join();                            // waits for it; server.stop() ends it
 - `stop` stops the server within `stop_timeout`; see [Stopping](#stopping).
 - With `http2` on, a connection that opens with HTTP/2's preface (`curl --http2-prior-knowledge`) is served over HTTP/2, and others over HTTP/1.1 as before. Handlers, filters and observers see the same `Request`: `:authority` arrives as `Host`, split `cookie` fields as one. A malformed HTTP/2 head is reset with `PROTOCOL_ERROR`; what HTTP/1.1 answers with 400, 408, 413 or 501 is answered alike, and a client that waits with `Expect: 100-continue` gets the interim `100` over both, or, if its head is refused (400, 413, 501, 503) or no route takes it (404, 405, or a `before` filter's answer), that answer alone, before it sends its body; an HTTP/1.1 connection closes after it.
 - HTTPS comes from `keratine-tls` (`@keratine//keratine-tls:keratine_tls`), a crate beside core, with a P-256 certificate and its chain in PEM; see [HTTPS](#https).
-- A plain handler blocks its worker, so `workers` is also the most of them running at once, and one that waits on a slow service holds one for that long. An [async handler](#an-async-handler) holds one only while it runs, and not while it waits.
+- A plain handler blocks its worker, so `workers` is also the most of them running at once, and one that waits on a slow service holds one for that long ([How many workers](#how-many-workers)). An [async handler](#an-async-handler) holds one only while it runs, and not while it waits.
 - When every worker is held, what a client sends waits unread, and its response comes late, once a worker is free. If its time (`head_timeout`, `body_timeout`, or `idle_timeout` and `head_timeout` on a kept-alive connection) runs out meanwhile, it waits up to `body_timeout` more, 70 s in all for a new connection by default, and then gets 503 with `Retry-After: 1`, over HTTP/1.1 and HTTP/2, with no handler run; observers hear of that one as `Refused`. Only a client whose TLS handshake no worker got to is closed without a response. A client that sent nothing, or stopped halfway, is closed or answered 408 on time as ever. The log has a `WARN` with their counts to `keratine.server`, a line a second at most, as `keratine: no worker read what clients had sent before their time ran out: …`: raise `workers`, or bound what the handlers wait for. For a 503 sooner, lower `body_timeout`.
 - A 503 for `max_buffered_bytes`, `max_queued_requests` or a wait for a worker is refused before any filter or handler runs, and observers hear of it as `Refused`, as of a 413; over HTTP/1.1 the connection closes after it.
 - Over HTTP/1.1, a client that sends its whole body before it reads still sees a refusal (400, 408, 413, 431, 503): the server answers, ends its side, and drops what still comes until the client closes, sends nothing for a second, or `body_timeout` is up. Such a connection counts against `max_connections`, holds no worker and no `max_buffered_bytes`, and `stop` doesn't wait for it. Nor does an HTTP/2 connection that broke the protocol hold any, but for the bodies that handlers have in hand.
@@ -790,6 +790,24 @@ server.join();                            // waits for it; server.stop() ends it
 - `req.header("Host")` is the host that was asked for: with an absolute-form target it is the target's authority, over HTTP/1.1 and 1.0, and the `Host` that came is ignored, as RFC 9112 (3.2.2) has it. `None` only from an HTTP/1.0 request that names no host.
 - `start` and `serve` log what the server chose at `INFO` to `keratine.server`, as `keratine: 32 workers in 8 shards` (`keratine: 8 workers in 1 shard` under `docker run --cpus 1`), so the workers that the defaults gave show in every program's log, and then the bytes of request bodies that it holds at most, as `keratine: request bodies held to 67108864 bytes (64 MiB) at once` under `docker run --memory 256m`, the same of the responses that wait for slow clients, and last a line for each listener with the address it is bound to, as `keratine: listening on http://0.0.0.0:8080`, or `https://` over TLS, so a program needn't print it. Responses that were cut for `max_unsent_bytes` show as a `WARN` with their count, a line a second at most; an HTTP/2 connection that was closed with all of its responses counts as one.
 - `app.log_requests()` logs each request's method, decoded path, status and time at `INFO` to `keratine.requests`, with the path's control characters percent-encoded so that a request is one line, and `app.logger(logger)` says where Keratine's own messages go; see [observability-and-pages.md](observability-and-pages.md).
+
+## How many workers
+
+The default, four for each processor, is for handlers that compute or wait for a database for some milliseconds.
+A plain handler that waits holds its worker, so 32 workers whose handlers each wait 100 ms answer 320 requests a second, whatever the processors could do.
+
+**The rule:** the requests a second at the peak, times the seconds that each waits, and the default for the rest.
+200 requests a second that call a service of 500 ms are 100 waiting at once, so 132 workers on 8 processors:
+
+```rust
+app.config(ServerConfig { workers: 132, ..ServerConfig::default() });
+```
+
+- **What more cost:** about 72 KiB of memory for each worker that has served, so 256 take about 20 MiB and 1,024 about 75, and more if the handlers use more stack. On 8 processors a fast route took about a tenth more processor time a request with 256 workers than with 32, and a quarter more with 1,024.
+- **With too few,** requests queue, and those that wait past their time and `body_timeout` more get a 503 ("When every worker is held" above). A few clients may wait far longer than the rest, so look at the slowest answers and not at the middle one.
+- **`workers_per_connection` follows `workers`**, so one HTTP/2 connection, such as a proxy's, may have three quarters of them.
+- **A database's pool doesn't follow it.** Handlers that wait for one of its connections gain nothing past `PoolConfig::max_connections`, so raise both.
+- For more than about 1,000 requests that wait at once, or where the wait has no bound that is known, use an [async handler](#an-async-handler).
 
 ## Stopping
 

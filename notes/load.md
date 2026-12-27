@@ -1716,3 +1716,75 @@ Every answer was `sha256sum`'s hash of the file.
 
 The one server that took all eight stood at 11.3 MB at its highest.
 How fast they went wasn't looked at.
+
+## Workers for handlers that wait (#203)
+
+Measured on 27 December 2026 from 21:26 to 21:41 on the 8-core laptop of #193, on mains power with its `balanced` profile and no build beside it, at `--config=release`, over HTTP/1.1.
+Each run started a new `//keratine-core/bench:waiting`, which has no request log, and loaded it with `//keratine-core/bench:load`; the numbers of workers took turns, in another order each round.
+None of the 173 million requests failed, and everything else on the machine took under a tenth of a processor in most runs, and 0.8 of one at most.
+Cells are the median, and the lowest and highest.
+
+`/wait?ms=100`, a handler that sleeps for 100 ms, with 1,000 connections for 10 s, four runs each, the server on processors 0 to 3, so in 4 shards at every count, and the client on 4 to 7:
+
+| Workers | Workers / wait | Requests/s | p50 | p99 | Processor time a request |
+|---|---|---|---|---|---|
+| 32 | 320/s | 317 (317 to 317) | 1,104 ms | 13.0 s (12.9 to 13.1) | 95 µs (79 to 101) |
+| 128 | 1,280/s | 1,267 (1,267 to 1,267) | 300 ms | 10.6 s (10.5 to 10.6) | 59 µs (54 to 64) |
+| 256 | 2,560/s | 2,534 (2,534 to 2,534) | 200 ms | 3.7 s (3.7 to 4.3) | 48 µs (46 to 52) |
+| 1,024 | 10,000/s, by the connections | 9,900 (9,818 to 9,900) | 100 ms | 110 ms (107 to 123) | 69 µs (67 to 79) |
+| 32, on processor 0 alone, so in 1 shard, two runs | 320/s | 317 and 317 | 3,113 ms | 3.2 s | 67 µs |
+| 256, the same | 2,560/s | 2,534 and 2,534 | 400 ms | 0.40 s | 42 µs |
+
+`/health`, a handler that answers at once, for 8 s; the last column is the mean, over the rounds, of a run against the round's run with 32 workers, with its standard error:
+
+| | Workers | Requests/s | p99 | Processor time a request | Rate and processor time against 32 workers |
+|---|---|---|---|---|---|
+| 50 connections, 4 shards, the client on processors of its own, 6 runs | 32 | 321,438 (314,748 to 364,941) | 1.10 ms | 12.1 µs | |
+| | 128 | 313,315 (281,139 to 363,026) | 0.81 ms | 12.7 µs | -3% ± 4, +8% ± 5 |
+| | 256 | 317,054 (299,365 to 374,950) | 0.22 ms | 12.6 µs | 0% ± 5, +5% ± 6 |
+| | 1,024 | 299,770 (278,450 to 388,585) | 0.14 ms | 13.3 µs | -2% ± 8, +10% ± 10 |
+| 50 connections, 8 shards, server and client on all 8 processors, 6 runs | 32 | 423,762 (384,664 to 463,226) | 0.48 ms | 9.9 µs | |
+| | 128 | 452,990 (363,625 to 485,897) | 0.25 ms | 10.5 µs | +5% ± 3, +7% ± 2 |
+| | 256 | 420,984 (370,561 to 463,473) | 0.33 ms | 11.2 µs | 0% ± 2, +12% ± 1 |
+| | 1,024 | 368,354 (347,317 to 465,858) | 0.67 ms | 13.1 µs | -9% ± 5, +27% ± 6 |
+| 500 connections, 4 shards, the client on processors of its own, 4 runs | 32 | 208,092 (194,357 to 222,102) | 4.1 ms | 15.0 µs | |
+| | 128 | 210,816 (196,880 to 222,570) | 8.2 ms | 17.1 µs | +1% ± 0.3, +14% ± 2 |
+| | 256 | 215,298 (200,590 to 230,104) | 24.6 ms | 17.4 µs | +3% ± 0.1, +16% ± 2 |
+| | 1,024 | 284,719 (273,620 to 298,725) | 1.6 ms | 14.0 µs | +37% ± 3, -7% ± 2 |
+
+Resident memory, medians, with handlers that hold nothing, which was the peak too:
+
+| Workers | Before any request | After `/wait` | After `/health`, 50 connections, 4 shards |
+|---|---|---|---|
+| 32 | 1.2 MiB | 4.5 MiB | 3.4 MiB |
+| 128 | 2.0 MiB | 11.3 MiB | 9.8 MiB |
+| 256 | 3.0 MiB | 20.3 MiB | 18.3 MiB |
+| 1,024 | 9.3 MiB | 74.5 MiB | 69.5 MiB |
+
+- **A waiting handler's rate is workers / wait,** until the workers pass the connections.
+- **`/health` loses no rate that shows up to 256 workers,** and takes 5 to 16% more processor time a request.
+  With 1,024 it lost 9% where server and client share all processors, and 27% more processor time went to each request.
+- **With more connections than workers it gains.**
+  At 500 connections 1,024 workers answered 37% more than 32; that wasn't looked into.
+- **Each worker that has served holds about 72 KiB,** from 32 to 1,024 workers.
+- **On battery these were other numbers.**
+  The same program had about half the rates on `/health` two days before, and seemed to lose a fifth with 1,024 workers.
+
+**How the shards of a held server share.**
+`tools/workers/shards.py` counts the answers of each shard where all 32 workers are held, with 1,000 connections, 250 in each of 4 shards:
+
+| | Answers of each shard | Connections of each shard with no answer at all |
+|---|---|---|
+| 15 s, three runs | 3,531 to 3,532, 1,192 to 1,194, 24 and 24 | 0, 0, 226 and 226 |
+| 40 s | 9,443, 3,185, 56 and 56 | 0, 0, 194 and 194 |
+
+So the first shard gets 74% of the answers and the last two 1% together, which is where the long p99 at 4 shards comes from; `workers.md` ("How many workers for handlers that wait (#203)") says why.
+
+To repeat it, with `WAITING` and `LOAD` the paths of the two programs under `bazel-bin/keratine-core/bench`:
+
+```sh
+bazel build --config=release //keratine-core/bench:waiting //keratine-core/bench:load
+tools/workers/measure.py '/wait?ms=100' 10 1000 0-3 4-7 LOAD 'WAITING 18203 {}' 32 128 256 1024
+tools/workers/measure.py /health 8 50 0-7 0-7 LOAD 'WAITING 18203 {}' 1024 256 128 32
+taskset -c 0-3 WAITING 18203 32 & taskset -c 4-7 tools/workers/shards.py 18203 1000 15 4
+```

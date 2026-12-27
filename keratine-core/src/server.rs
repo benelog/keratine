@@ -99,6 +99,12 @@ pub struct ServerConfig {
     /// A connection holds one only while its request is handled; one that waits for bytes holds none.
     /// Four for each processor by default, at least 8 and at most 256, so that handlers that wait on a database leave
     /// the processors work to do; a control group's CPU quota, as a container's, counts as its processors, rounded up.
+    ///
+    /// A plain handler that waits holds its worker, so for many that wait, take the requests a second at the peak times the
+    /// seconds that each waits, and add the default for the rest: 200 a second that wait 500 ms are 100, so 132 on 8
+    /// processors. With too few, requests queue, and past their time and `body_timeout` more get a 503. Each worker that
+    /// has served takes about 72 KiB of memory, and more if its handlers use more stack. `workers_per_connection` follows
+    /// this, and a database's pool doesn't: handlers that wait for its connections gain nothing past its size.
     pub workers: usize,
     /// The request line and header fields together.
     pub max_head_bytes: usize,

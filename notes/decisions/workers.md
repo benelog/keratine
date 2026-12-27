@@ -71,7 +71,7 @@ With #91's lock-free wake as well, 40 runs on two processors at a load average o
 
 **The default: four workers for each processor.**
 `ServerConfig::workers` is four times `std::thread::available_parallelism()` by default, at least 8 and at most 256, which is 32 on the 8 cores that measured it, the default before.
-Workers past the processors are there for handlers that wait, such as on a database or another service, while the processors serve other requests; after the change, 64 and 128 workers answered `/health` as fast as 32, so the multiple costs little where handlers don't wait.
+Workers past the processors are there for handlers that wait, such as on a database or another service, while the processors serve other requests; after the change, 64 and 128 workers answered `/health` as fast as 32, so the multiple costs little where handlers don't wait; #203 measured up to 1,024 ("How many workers for handlers that wait (#203)" below).
 The processors are counted by `kera_cgroup::available_parallelism`, which since #67 reads a control group's CPU quota as well as the affinity mask, so a container limited to one processor gets 8 workers in one shard; "Processors and memory from the control group (#67)" below says how.
 Past about 32, `/api/todos` waits for the pool's connections instead, 10 by default: with the default pool, 64 workers answered up to a fifth fewer than 32, and with a pool of 64 connections as many, so a database's handlers want a pool about as large as the workers, which is `keratine-db`'s to say.
 
@@ -145,3 +145,25 @@ On Cloud Run, on 21 December 2026, [til](https://github.com/benelog/til) at Kera
 The memory is the revision's, a quarter of it as #80 takes; the two shards are startup CPU boost's, which Cloud Run turns on by default and which gives a revision of 1 vCPU 2 while its instance starts and for 10 seconds after, so the quota that the server reads at its start is 2, and its shards stay 2 for the time of one processor after.
 That costs little, since the workers are 8 either way, and a program that wants the shards of 1 deploys with `--no-cpu-boost`, which wasn't tried here.
 On the first generation the reading wasn't reached: til looks up its database by name before it starts the server, which fails there ("Names on Cloud Run's first generation (#49)" in `decisions/client.md`).
+
+## How many workers for handlers that wait (#203)
+
+A plain handler that waits holds its worker, and nothing that a user reads said how many to set, or what they cost.
+`README.md`, the web guide and `ServerConfig::workers` say it now: the requests a second at the peak times the seconds that each waits, and the default for the rest.
+`notes/load.md` ("Workers for handlers that wait (#203)") has the measurement.
+
+- **The rule holds as calculated.**
+  32, 128 and 256 workers whose handlers wait 100 ms answered 317, 1,267 and 2,534 requests a second, 99% of workers / wait.
+- **More workers cost a fast route little.**
+  Up to 256 no loss of rate showed, for 5 to 16% more processor time a request, and 1,024 cost about a tenth of the rate where server and client share the processors.
+  An idle worker of a shard sleeps on the shard's set, and more of them mean more sleeps and wakes: 0.3 voluntary context switches a request with 32 workers on 8 processors, and 1.35 with 128 and more.
+- **So the guide names no limit but memory,** 72 KiB a worker, and sends a program with more than about 1,000 waits at once to async handlers.
+- **The default stays at four for each processor.**
+  A larger one would serve handlers that wait for longer, and cost little here; but the pool's default follows it, and with it the connections that a database has to allow, so it is a decision of its own.
+
+**A held server's shards share unevenly.**
+With every worker in a handler that waits, all shards are marked stuck, and `help` goes through them from the first, up to `HELPS_PER_TURN`, 64, events before the worker looks at its own set.
+Each event is then a handler of 100 ms, so the workers of every shard serve the first one for as long as it has requests, and the last ones only by chance.
+With 1,000 connections in 4 shards the first had 74% of the answers, the second 25%, and the last two half a percent each; of the 500 connections in those, 388 had no answer in 40 seconds.
+Read from the code first, this was then shown by `tools/workers/shards.py`.
+A server with workers enough never comes to it, which is what the rule is for; a fix is left to an issue of its own, since how workers wait is no part of #203.

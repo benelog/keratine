@@ -142,6 +142,7 @@ Two runs of each, 15 s, and 12 s for the rows marked with a star, which came hal
 - An async handler that is ready at once took 17.9 to 18.0 µs of processor time where `/health` took 17.1 to 18.2.
 - More workers may cost it something: two runs of 4 s each had 161,748 and 176,012/s with 32 workers, 129,469 and 140,278 with 256, and 117,191 and 137,332 with 1,024, with a p99 of 2, 6 and 5 ms.
   The runs were short and the load rose from 7 to 28 during them, and #59 saw no difference up to 128 workers.
+  #203 measured it on a quiet machine and saw no such loss at 50 connections on these processors ("How many workers for handlers that wait (#203)" in `workers.md`).
 
 **What the machine did meanwhile.**
 No build and no other load of this work ran beside a measurement.
