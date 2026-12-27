@@ -57,6 +57,7 @@ So did MariaDB 11.8.10 over TLS, with `tls=required`, the host checked, a certif
 Every check passed again over both halves on 27 December 2026, after the blocking socket moved from `keratine-db` into `keratine-db-wire` (#219): against MySQL 8.4.11 in plain TCP and with `tls=required` over TLS 1.3, and against MariaDB 11.8.10 in plain TCP.
 Every check passed over both halves that day against the same two, in plain TCP, after a future's reads came to have a budget (#215).
 Every check passed once more over both halves that day, against MySQL 8.4.11 with `require_secure_transport=ON`, over TLS 1.3 with `tls=required` and `tls=preferred`, after the CA's file came to be read once and again when it changes (#218); another CA's file and the system bundle were refused as `UnknownIssuer`, and a file that doesn't exist with `cannot read the certificates to trust`.
+Every check passed again over both halves that day, after the message that names a limit came to be made in one place for both (#223): against MySQL 8.4.11 in plain TCP and with `tls=required` over TLS 1.3, and against MariaDB 11.8.10 in plain TCP.
 
 It also prints the session's `Ssl_version` and `Ssl_cipher`, which are empty on a plain connection, and checks on one connection, by the session's `Com_stmt_prepare`, that a statement used twice is prepared once, and twice with `statement_cache=0`.
 

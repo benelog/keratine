@@ -57,11 +57,16 @@ The message is now `the PostgreSQL server sent nothing for 30 s (read_timeout), 
   `connect_timeout` holds until the login is over, `read_timeout` from then on, and the pool's check of a resting connection sets its own for one round trip.
   The fourth is what was left of `acquire_timeout`, where the pool opens a connection in place of a dead one: naming `connect_timeout` there would give a length that nobody had set.
   `keratine_db::Limit` has the four, and a driver sets one where it used to set a bare duration.
-- **`Socket` in `keratine-db-wire` does it for both drivers,** since the rule was the same text in each, and a third driver would have to find it out again; it takes the server's name for its messages and knows no database.
-  It is private there, under a `Wire` that blocks, which is its one user since #208 and #209; it was a public type of `keratine-db` until #219, where a program with SQLite or libSQL alone had it and used it for nothing.
+- **`Wire` in `keratine-db-wire` does it for both drivers,** since the rule was the same text in each, and a third driver would have to find it out again; it takes the server's name for its messages and knows no database.
+  The blocking `Socket` under it is private; it was a public type of `keratine-db` until #219, where a program with SQLite or libSQL alone had it and used it for nothing.
   `Limit` stayed in `keratine-db`, since `Connect::connect_within` and `Connection::is_alive` are where two of the four come from, and the drivers name them all by it.
-- **It keeps the message beside giving it as the read's error,** because `kera-tls` puts an error of its own in the socket's place, `no whole TLS record has come yet`; the driver asks the socket after a failure, as `keratine-client` does.
-  In the TLS handshake the socket is gone with the failure, and there `kera-tls` quotes the socket's error, so the message comes through behind `the TLS handshake with the MySQL server failed`.
+- **The message is made where the `Wire` reads and writes, for both of its kinds** (#223).
+  The error of a socket's wait, on a thread or on a reactor, knows no server, and where it says that time ran out, `send` and `receive` put `Limit::took_nothing` or `Limit::sent_nothing` of the limit in force in its place.
+  TLS runs beside the socket, on the bytes that `receive` gives it, so no error of its own can take the message's place, and a handshake that runs out has it behind `the TLS handshake with the MySQL server failed: `.
+  Until #223 the blocking `Socket` made the message itself and kept a copy, from when TLS lay over it and gave `no whole TLS record has come yet` in its stead.
+- **What says that time ran out differs between the two kinds.**
+  On the blocking socket it is any error of the kind `WouldBlock` or `TimedOut` while a limit is in force, and the short write of #163, so the kernel's own `ETIMEDOUT`, for a peer that it has given up, is told as the limit too.
+  On a reactor it is `kera_async::ran_out`, which tells the two apart.
 - **That the server may still finish the statement is in the message,** and only in `read_timeout`'s, since it is what someone who reads the log has to know before running the statement again, and the documentation is a step further away.
 - **`cannot connect to …: connection timed out`** is left as it was: it comes from connecting, says what happened, and names no error number.
 

@@ -1,14 +1,14 @@
 //! One connection to a database server, over TCP or TLS, whose waits block or are futures.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::ToSocketAddrs;
 
-use kera_async::{ran_out, Reactor, TcpStream};
+use kera_async::{Reactor, TcpStream};
 use kera_tls::{ClientConnection, TlsConfig, TlsError};
 use keratine_db::{DbError, Limit};
 
 use crate::now;
-use crate::socket::Socket;
+use crate::socket::{self, Socket};
 
 /// How much is sealed into TLS records at a time, and sent before the next.
 const PIECE: usize = 65536;
@@ -22,6 +22,16 @@ enum Stream {
     Blocking(Socket),
     /// Waits on a reactor.
     Waiting(TcpStream),
+}
+
+impl Stream {
+    /// Whether `error`, from a wait that was held to a limit, says that the limit ran out.
+    fn ran_out(&self, error: &io::Error) -> bool {
+        match self {
+            Stream::Blocking(_) => socket::ran_out(error),
+            Stream::Waiting(_) => kera_async::ran_out(error),
+        }
+    }
 }
 
 /// A connection to a database server, for the driver that speaks to it.
@@ -70,7 +80,7 @@ impl Wire {
                 },
                 None => std::net::TcpStream::connect_timeout(&address, limit.length()).map(|stream| {
                     let _ = stream.set_nodelay(true);
-                    Stream::Blocking(Socket::new(stream, server))
+                    Stream::Blocking(Socket::new(stream))
                 }),
             };
             match connected {
@@ -89,7 +99,7 @@ impl Wire {
     pub fn set_limit(&mut self, limit: Option<Limit>) {
         self.limit = limit;
         if let Stream::Blocking(socket) = &mut self.stream {
-            socket.set_limit(limit);
+            socket.set_limit(limit.map(|limit| limit.length()));
         }
     }
 
@@ -207,12 +217,13 @@ impl Wire {
         self.check()?;
         self.is_writing = true;
         let sent = match &mut self.stream {
-            Stream::Blocking(socket) => socket.write_all(bytes).and_then(|()| socket.flush()).map_err(|error| socket.failure(&error)),
-            Stream::Waiting(stream) => match (stream.write_all(bytes, waiting(self.limit)).await, self.limit) {
-                (Err(error), Some(limit)) if ran_out(&error) => Err(DbError::connection(&limit.took_nothing(self.server))),
-                (sent, _) => sent.map_err(|error| lost(self.server, &error)),
-            },
+            Stream::Blocking(socket) => socket.write_all(bytes).and_then(|()| socket.flush()),
+            Stream::Waiting(stream) => stream.write_all(bytes, waiting(self.limit)).await,
         };
+        let sent = sent.map_err(|error| match self.limit {
+            Some(limit) if self.stream.ran_out(&error) => DbError::connection(&limit.took_nothing(self.server)),
+            _ => lost(self.server, &error),
+        });
         self.is_writing = false;
         if let Err(error) = &sent {
             self.failed = Some(error.clone());
@@ -274,16 +285,17 @@ fn lost<E: std::fmt::Display>(server: &str, error: &E) -> DbError {
 
 /// Reads from the socket as it is, waiting for the first byte; 0 at its end.
 async fn receive(stream: &mut Stream, server: &'static str, limit: Option<Limit>, buffer: &mut [u8]) -> Result<usize, DbError> {
-    match stream {
+    let read = match stream {
         Stream::Blocking(socket) => loop {
             match socket.read(buffer) {
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                read => return read.map_err(|error| socket.failure(&error)),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                read => break read,
             }
         },
-        Stream::Waiting(stream) => match (stream.read(buffer, waiting(limit)).await, limit) {
-            (Err(error), Some(limit)) if ran_out(&error) => Err(DbError::connection(&limit.sent_nothing(server))),
-            (read, _) => read.map_err(|error| lost(server, &error)),
-        },
-    }
+        Stream::Waiting(stream) => stream.read(buffer, waiting(limit)).await,
+    };
+    read.map_err(|error| match limit {
+        Some(limit) if stream.ran_out(&error) => DbError::connection(&limit.sent_nothing(server)),
+        _ => lost(server, &error),
+    })
 }

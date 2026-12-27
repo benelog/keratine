@@ -146,6 +146,24 @@ fn a_wait_that_runs_out_names_its_limit_and_the_server() {
     });
 }
 
+#[test]
+fn a_handshake_that_runs_out_names_its_limit_too() {
+    over_both(|reactor| {
+        let (told, ends) = std::sync::mpsc::channel::<()>();
+        let (port, served) = server(move |stream| {
+            let _ = ends.recv();
+            drop(stream);
+        });
+        let mut wire = run(reactor, connect(reactor, port, false)).unwrap();
+        wire.set_limit(Some(Limit::ConnectTimeout(Duration::from_millis(300))));
+        let silent = run(reactor, wire.start_tls(&tls_config())).unwrap_err();
+        let expected = "the TLS handshake with the Test server failed: the Test server sent nothing for 300 ms (connect_timeout)";
+        assert_eq!((silent.kind(), silent.message()), (ErrorKind::Connection, expected));
+        drop(told);
+        served.join().unwrap();
+    });
+}
+
 /// Every byte that comes until the client's end.
 fn all_of(mut stream: impl Read) -> Vec<u8> {
     let mut bytes = Vec::new();

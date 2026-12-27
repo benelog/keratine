@@ -55,6 +55,7 @@ It passed again that day against the same four servers, and against `sqld` with 
 It passed once more that day against the same four, with MySQL over TLS 1.3, and against PostgreSQL 17.12 over TLS 1.3 with `sslmode=verify-full` too, after `kera-tls`'s client became a state machine (#206).
 It passed again on 27 December 2026 against MySQL 8.4.11, MariaDB 11.8.10 and PostgreSQL 17.12 in plain TCP, after the blocking socket moved from `keratine-db` into `keratine-db-wire` (#219).
 It passed once more that day against MySQL 8.4.11 and PostgreSQL 17.12, over TLS 1.3 with their CAs' files, after such a file came to be read once and again when it changes (#218).
+It passed against MySQL 8.4.11, MariaDB 11.8.10 and PostgreSQL 17.12 in plain TCP again that day, after the message that names a limit came to be made in one place for both halves of the drivers (#223).
 
 `example-todo` started that day over a `todo` table that the version before had made, with a row in it, on SQLite, MySQL and PostgreSQL: it wrote its first migration down, kept the row, and at the second start ran nothing.
 

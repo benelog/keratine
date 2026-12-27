@@ -1,11 +1,8 @@
-//! The TCP socket of a `Wire` that blocks: it holds each wait for the server to a limit, to read and to write, and says
-//! which limit it was when one runs out.
+//! The TCP socket of a `Wire` that blocks, which holds each wait for the server to a limit, to read and to write.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
-
-use keratine_db::{DbError, Limit};
 
 /// The most bytes that one write hands to Linux while a limit is in force.
 const PART: usize = 65536;
@@ -15,79 +12,54 @@ const PART: usize = 65536;
 /// A write waits when the server, or the network, takes no more bytes and the socket's buffers are full. A longer one
 /// goes in parts of 64 KiB, each held to the limit by itself, so a large statement may take longer than the limit in all.
 ///
-/// Linux reports a socket's timeout as `Resource temporarily unavailable (os error 11)`, which names neither the limit
-/// nor its length. So a wait that runs out of time gives an error that says both, and `failure` gives it again: what
-/// lies over the socket may put an error of its own in its place, as TLS does.
+/// A wait that runs out of time gives the bare error, which `ran_out` tells from others. Linux's says `Resource
+/// temporarily unavailable (os error 11)`, so the `Wire` puts a message in its place that names the limit and the server.
 pub(crate) struct Socket {
     stream: TcpStream,
-    /// The server as messages call it, such as `PostgreSQL`.
-    server: &'static str,
-    limit: Option<Limit>,
-    /// What the last read or write says if it ran out of time.
-    ran_out: Option<String>,
+    /// How long each wait may last.
+    limit: Option<Duration>,
 }
 
 impl Socket {
-    /// `stream` with no limit; `server` is what messages call the server, such as `PostgreSQL`.
-    pub(crate) fn new(stream: TcpStream, server: &'static str) -> Socket {
-        Socket { stream, server, limit: None, ran_out: None }
+    /// `stream` with no limit.
+    pub(crate) fn new(stream: TcpStream) -> Socket {
+        Socket { stream, limit: None }
     }
 
     /// Holds each read and each write from now on to `limit`, or to none.
-    pub(crate) fn set_limit(&mut self, limit: Option<Limit>) {
+    pub(crate) fn set_limit(&mut self, limit: Option<Duration>) {
         self.limit = limit;
-        let length = limit.map(|limit| limit.length());
-        let _ = self.stream.set_read_timeout(length);
-        let _ = self.stream.set_write_timeout(length);
-    }
-
-    /// The error of kind `Connection` for a read or a write that failed with `error`, here or in what lies over the
-    /// socket: the limit that ran out, if one did, and `error` otherwise.
-    pub(crate) fn failure(&self, error: &io::Error) -> DbError {
-        match &self.ran_out {
-            Some(message) => DbError::connection(message),
-            None => DbError::connection(&format!("lost the {} connection: {}", self.server, error)),
-        }
+        let _ = self.stream.set_read_timeout(limit);
+        let _ = self.stream.set_write_timeout(limit);
     }
 }
 
-fn is_timeout(error: &io::Error) -> bool {
+/// Whether `error`, from a `Socket` with a limit, says that a wait ran out of time. The kernel's `ETIMEDOUT`, for a server
+/// that it has given up by itself, is of the same kind and counts too.
+pub(crate) fn ran_out(error: &io::Error) -> bool {
     matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
 }
 
 impl Read for Socket {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.ran_out = None;
-        match (self.stream.read(buffer), self.limit) {
-            (Err(error), Some(limit)) if is_timeout(&error) => {
-                let message = limit.sent_nothing(self.server);
-                self.ran_out = Some(message.clone());
-                Err(io::Error::new(error.kind(), message))
-            }
-            (read, _) => read,
-        }
+        self.stream.read(buffer)
     }
 }
 
 impl Write for Socket {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.ran_out = None;
         let limit = match self.limit {
             Some(limit) => limit,
             None => return self.stream.write(bytes),
         };
         let part = &bytes[..bytes.len().min(PART)];
         let started = Instant::now();
-        let kind = match self.stream.write(part) {
+        match self.stream.write(part) {
             // A write that ran out of time after the buffers had room for some of it is a short one to Linux, and the
             // next would wait as long again. Linux counts in ticks of up to 10 ms, so it may wake a little early.
-            Ok(count) if count < part.len() && started.elapsed() + Duration::from_millis(20) >= limit.length() => io::ErrorKind::TimedOut,
-            Err(error) if is_timeout(&error) => error.kind(),
-            written => return written,
-        };
-        let message = limit.took_nothing(self.server);
-        self.ran_out = Some(message.clone());
-        Err(io::Error::new(kind, message))
+            Ok(count) if count < part.len() && started.elapsed() + Duration::from_millis(20) >= limit => Err(io::Error::from(io::ErrorKind::TimedOut)),
+            written => written,
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
