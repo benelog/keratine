@@ -4,14 +4,15 @@
 //! the server read it, and a server that closed at once would reset it.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use keratine::{App, Listen, Request, Response, Server, ServerConfig};
 
 use crate::tests::{server, tls, tls_port};
-use crate::tests_key_update::{connect, read_record, Keys};
+use crate::tests_key_update::{connect, listener, read_record, set_buffers, Keys, SMALL, SMALL_WINDOW};
 
 pub(crate) const ALERT: u8 = 21;
 pub(crate) const APPLICATION_DATA: u8 = 23;
@@ -52,6 +53,28 @@ fn send_and_wait_until_read(stream: &mut TcpStream, sealing: &mut Keys, opening:
         let (kind, content) = opening.open(&header, &body);
         assert_eq!(kind, APPLICATION_DATA);
         data.extend_from_slice(&content);
+    }
+}
+
+/// Reads to the record that has the first of a response on stream 1, and gives how many of the application's bytes came.
+/// What comes before it says nothing of the request: SETTINGS, their acknowledgement and WINDOW_UPDATE (#217).
+fn read_to_response(stream: &mut TcpStream, opening: &mut Keys) -> usize {
+    let mut data = Vec::new();
+    loop {
+        let (header, body) = read_record(stream);
+        let (kind, content) = opening.open(&header, &body);
+        assert_eq!(kind, APPLICATION_DATA);
+        data.extend_from_slice(&content);
+        // Each frame is a length of three bytes, a type, flags, a stream and that many bytes (RFC 9113, 4.1).
+        let mut rest = data.as_slice();
+        while let Some((head, after)) = rest.split_at_checked(9) {
+            if head[5..] == [0, 0, 0, 1] {
+                return data.len();
+            }
+            let length = (head[0] as usize) << 16 | (head[1] as usize) << 8 | head[2] as usize;
+            let Some((_, next)) = after.split_at_checked(length) else { break };
+            rest = next;
+        }
     }
 }
 
@@ -173,19 +196,52 @@ fn a_connection_that_tls_ended_gives_its_bodies_room_back_before_it_lingers() {
     }
 }
 
+/// Waits until the server has read all that `client` sent, by what both ends of the connection still hold of it in
+/// `/proc/net/tcp` (proc(5)): nothing that the server's end hasn't acknowledged, and then nothing that waits there.
+fn wait_until_taken(client: &TcpStream) {
+    let port = |address: SocketAddr| format!(":{:04X}", address.port());
+    let (ours, theirs) = (port(client.local_addr().unwrap()), port(client.peer_addr().unwrap()));
+    // The fifth field has the bytes sent and not acknowledged, and those received and not read, in hexadecimal.
+    let queues = |local: &str, remote: &str| {
+        let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+        let line = table.lines().map(|line| line.split_whitespace().collect::<Vec<&str>>());
+        let fields = line.into_iter().find(|fields| fields[1].ends_with(local) && fields[2].ends_with(remote)).unwrap();
+        fields[4].split_once(':').map(|(sent, received)| (String::from(sent), String::from(received))).unwrap()
+    };
+    let started = Instant::now();
+    while queues(&ours, &theirs).0 != "00000000" || queues(&theirs, &ours).1 != "00000000" {
+        assert!(started.elapsed() < Duration::from_secs(30), "the server reads no more");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn an_alert_over_http2_goes_behind_the_bytes_that_waited() {
+    // More than the small buffers of the two sockets hold, so that some of it waits in the server, and no more than the
+    // 256 KiB past which the server wouldn't read the record behind it until the client had read most of it (#217).
+    const LENGTH: usize = 256 * 1024;
     let mut app = App::new();
-    app.get("/large", |_: &Request| Ok(Response::bytes("application/octet-stream", vec![b'x'; MORE])));
+    app.get("/large", |_: &Request| Ok(Response::bytes("application/octet-stream", vec![b'x'; LENGTH])));
     app.config(ServerConfig { workers: 2, ..ServerConfig::default() });
     let server = app.serve(vec![Listen::tls("127.0.0.1:0", tls())]).unwrap();
-    let (mut stream, mut sealing, mut opening) = connect(server.port(), true);
-    stream.write_all(&sealing.seal(APPLICATION_DATA, &[OPENING, GET_LARGE].concat())).unwrap();
-    // The response fills the socket, and the server reads no more until most of it has gone.
-    thread::sleep(Duration::from_millis(200));
-    stream.write_all(&broken(&mut sealing)).unwrap();
-    let data = read_to_alert(&mut stream, &mut opening);
-    assert!(data.len() > MORE, "{} bytes", data.len());
+    set_buffers(listener(server.port()), SMALL, SMALL);
+    // The worker that answered may have written what the sockets took and not yet put the rest back among the bytes that
+    // wait, which is the next test's case. It gets a moment for that, and a round in which it needs longer passes without
+    // having met this test's case, so there are ten.
+    for _ in 0..10 {
+        let (mut stream, mut sealing, mut opening) = connect(server.port(), true);
+        set_buffers(stream.as_raw_fd() as u32, SMALL, SMALL_WINDOW);
+        stream.write_all(&sealing.seal(APPLICATION_DATA, &[OPENING, GET_LARGE].concat())).unwrap();
+        // The server seals the whole response before it sends any of it, so once some has come, all of it is numbered
+        // before the alert, however late the worker was that answered.
+        let begun = read_to_response(&mut stream, &mut opening);
+        thread::sleep(Duration::from_millis(5));
+        stream.write_all(&broken(&mut sealing)).unwrap();
+        // Nothing more is read until the server has met the record, so that the alert finds bytes that wait.
+        wait_until_taken(&stream);
+        let data = read_to_alert(&mut stream, &mut opening);
+        assert!(begun + data.len() > LENGTH, "{} and {} bytes", begun, data.len());
+    }
     server.stop();
 }
 

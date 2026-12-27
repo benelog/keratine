@@ -857,6 +857,7 @@ fn a_statement_or_a_transaction_dropped_at_any_wait_leaves_no_connection_behind(
             drop_at(work, wait)
         }),
     ];
+    let mut next = 1000;
     for over_tls in [false, true] {
         let (options, seen) = slow_server(over_tls, Duration::ZERO);
         let reactor = Reactor::start().unwrap();
@@ -870,10 +871,12 @@ fn a_statement_or_a_transaction_dropped_at_any_wait_leaves_no_connection_behind(
                 assert_eq!((state.used, state.idle), (0, done.is_some() as usize), "{} dropped at wait {}", label, wait);
                 assert_eq!((reactor.waits().sockets, reactor.waits().timers), (0, 0), "{} dropped at wait {}", label, wait);
                 // The next caller gets the answer to its own question, and is in nobody's transaction.
-                let next = 1000 + wait as i64;
+                next += 1;
                 let rows = block_on(db.query(&format!("SELECT {}", next), params![])).unwrap();
                 assert_eq!(rows[0].get::<i64>("n").unwrap(), next);
-                assert_eq!(seen.lock().unwrap().rounds.last().unwrap(), &format!("I SELECT {}", next), "{} dropped at wait {}", label, wait);
+                // Not the last that the server saw, which may be the other connection's goodbye (#217).
+                let expected = format!("I SELECT {}", next);
+                assert!(seen.lock().unwrap().rounds.contains(&expected), "{} dropped at wait {}", label, wait);
                 await_sessions(&seen, 1);
                 match done {
                     None => dropped += 1,

@@ -18,10 +18,10 @@ use crate::tests::{server, tls_port};
 
 /// What the floods set the sockets' buffers to, which Linux doubles; with its own sizes it takes about 200,000 requests
 /// from each client to fill them, and new keys on both sides for each (#142).
-const SMALL: u32 = 16 * 1024;
+pub(crate) const SMALL: u32 = 16 * 1024;
 /// The same for a flooding client's receive buffer. Doubled, it is the 64 KiB window that the client has offered by then;
 /// with half of it the client took longer to read the answers at the end, though no more of them had been sent.
-const SMALL_WINDOW: u32 = 32 * 1024;
+pub(crate) const SMALL_WINDOW: u32 = 32 * 1024;
 
 const HANDSHAKE: u8 = 22;
 const APPLICATION_DATA: u8 = 23;

@@ -57,6 +57,7 @@ The pool closes a connection whose call was dropped ("A future dropped halfway c
 What the driver adds is that its last words don't go into the middle of a message, and that a login dropped halfway closes its socket, which the `Wire` in the future does by itself.
 
 `a_statement_or_a_transaction_dropped_at_any_wait_leaves_no_connection_behind` drops a query, a script and a transaction at their first wait, the next at the second, and so on until one gets through, against a server that gives each answer in five pieces, in cleartext and over TLS.
+It looks for the next caller's statement among all that the server saw, with a number that no other round has, and not at the last of it, which may be the goodbye of the connection dropped before, on a session of its own: with that noted 100 ms late, the test as it was failed 2 runs of 10 (#217).
 After each, the pool holds no connection, the next statement gets its own row, and the server saw it come outside any transaction.
 A login and a parameter of 40 MiB that the server doesn't take are dropped in the same way, and `live_check` does it with PostgreSQL 17.
 

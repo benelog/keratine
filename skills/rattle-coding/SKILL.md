@@ -311,6 +311,12 @@ The first builds refused nothing in the dialect code: every lesson about the pro
 - **A test that needs a little room in a full socket is tried against the bug first, many times.**
   To have the server write 24 bytes into a socket that Linux doesn't call writable yet (#145), the client reads a part of what waits, and with buffers near the loopback's segments of 64 KiB that made room in 4 runs of 12, while 512 KiB to send, 128 KiB to receive and a read of 128 KiB made it in every run.
   One read of 1 KiB before the response had filled the sockets took the catch from 10 runs of 10 to none, and `keratine-core`'s `sweep` fills the room again within 250 ms, so the write under test has to follow the read at once.
+- **A sleep in a test may make it miss its bug, never fail without one.**
+  A test that slept 200 ms for the server to have begun its answer failed 40 runs of 96 with 24 harnesses at once and ten busy loops on one processor, where 60 runs with 8 and three had all passed (#217), so raise the load before calling a failure not reproducible.
+  Wait for the thing itself: the response's first bytes, or for what the peer has read, `/proc/net/tcp`, whose fifth field has the bytes sent and not acknowledged and those received and not read.
+  A failure that has gone is half of it: the same test, repaired, passed 20 runs of 20 with its bug planted, since what it tests for was seldom there to meet.
+- **Several planted bugs take one proved build, chosen by an environment variable.**
+  `std::env::var("PLANT")` in the code under test, in a build that is thrown away, ran two bugs and none over the same harness (#217), where a build for each takes minutes when the bug is in a crate far below the test.
 - **`FIONREAD` tells whether a socket holds unread bytes, without reading them.**
   `std::os::linux::ioctl_fionread(fd, 0x541b, &mut count)` with a `[u8; 4]` proved in `keratine-core` with no answer (#201); it gives 0 for the end of what the peer sends, which a peek can't tell from bytes when some wait before it either.
 - **A test that several workers are held is run on one processor beside others too.**
