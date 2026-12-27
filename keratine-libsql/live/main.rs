@@ -1,4 +1,5 @@
-//! Runs the libSQL driver against a live server: `live_check URL [TOKEN]`.
+//! Runs the libSQL driver against a live server: `live_check URL [TOKEN]`, whose URL may have the driver's options, such as
+//! `?read_timeout=60`.
 //!
 //! It runs its checks over the calls that block, and again over the futures, each awaited at once; then it drops futures
 //! at each of their waits. It creates tables of its own, such as `keratine_check`, and drops them, so give it a scratch database, such as `sqld` in a
@@ -302,6 +303,30 @@ fn concurrency(db: &Database) -> Result<(), DbError> {
     Ok(())
 }
 
+/// Statements that take the server longer than `hasty`'s `read_timeout` of a second, and less than that of `db`.
+fn read_timeouts(db: &Database, hasty: &Database) -> Result<(), DbError> {
+    let slow = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000000) INSERT INTO keratine_check (name, big) SELECT ?, MAX(i) FROM n";
+    let named = |name: &str| db.query("SELECT id FROM keratine_check WHERE name = ?", params![name]).map(|rows| rows.len());
+    let started = Instant::now();
+    let late = hasty.execute(slow, params!["given up"]);
+    let took = started.elapsed();
+    println!("read_timeout=1: {:?} after {} ms", late, took.as_millis());
+    let says = |late: &Result<u64, DbError>, what: &str| kind_of(late) == Some(ErrorKind::Connection) && late.as_ref().is_err_and(|error| error.message().ends_with(what));
+    check(
+        "a slow statement is given up after read_timeout, and may have run",
+        says(&late, "gave no answer within 1 s (read_timeout), and may have run the statement or may still finish it") && took < Duration::from_secs(5),
+    )?;
+    let late = hasty.transaction(|tx| {
+        tx.execute("INSERT INTO keratine_check (name) VALUES (?)", params!["rolled back"])?;
+        tx.execute(slow, params!["rolled back too"])
+    });
+    check("and in a transaction, which is rolled back", says(&late, "gave no answer within 1 s (read_timeout), and rolls back the transaction that this was in"))?;
+    let started = Instant::now();
+    let changed = db.execute(slow, params!["waited for"])?;
+    check(&format!("the same statement passes with a longer wait, after {} ms", started.elapsed().as_millis()), changed == 1 && named("waited for")? == 1)?;
+    check("nothing of the transaction is there", named("rolled back")? + named("rolled back too")? == 0)
+}
+
 fn large(db: &Database) -> Result<(), DbError> {
     db.execute_batch("DELETE FROM keratine_check")?;
     let rows: Vec<Vec<Value>> = (0..2500i64).map(|n| vec![Value::Text(format!("row {}", n)), Value::Int(n)]).collect();
@@ -492,13 +517,15 @@ fn dropped(db: &AsyncDatabase, reactor: &Reactor) -> Result<(), DbError> {
     check(&format!("after a transaction dropped in a slow statement, the next writers took {} ms", took.as_millis()), dropped.is_err() && started.elapsed() < Duration::from_millis(1100))
 }
 
-fn checks(db: &Database) -> Result<(), DbError> {
+/// `hasty` is a pool over the same server with a `read_timeout` of a second.
+fn checks(db: &Database, hasty: &Database) -> Result<(), DbError> {
     values(db)?;
     inserts(db)?;
     inserts_without_rowid(db)?;
     transactions(db)?;
     transactions_rolled_back(db)?;
     concurrency(db)?;
+    read_timeouts(db, hasty)?;
     large(db)
 }
 
@@ -516,9 +543,10 @@ fn run(url: &str, token: &str) -> Result<(), DbError> {
     };
     println!("target {:?}", db.target());
     println!("---- calls that block");
-    checks(&db)?;
+    let hasty = options.clone().read_timeout(Duration::from_secs(1));
+    checks(&db, &hasty.clone().pool(1))?;
     println!("---- futures, each awaited at once");
-    checks(&Database::new(Awaiting::new(options, &reactor), config))?;
+    checks(&Database::new(Awaiting::new(options, &reactor), config.clone()), &Database::new(Awaiting::new(hasty, &reactor), config))?;
     println!("---- futures");
     futures(&async_db)?;
     dropped(&async_db, &reactor)?;

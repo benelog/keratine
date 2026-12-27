@@ -109,6 +109,7 @@ The driver speaks Hrana over HTTP through `keratine_client`, with no C, and its 
 |---|---|
 | `authToken=TOKEN` | The token, sent as `Authorization: Bearer`; `LibsqlOptions::auth_token(&token)` sets it without a URL. It goes only over TLS, or over `http://` to this machine |
 | `tls_ca=PATH` | A PEM file of the certificates to trust; the system's bundle by default. Needs `https://` or `libsql://` |
+| `read_timeout=SECONDS` | How long a statement waits for the server; 20 by default, and for ever with 0. A statement that takes longer fails, as [below](#a-server-that-goes-silent) |
 
 What differs from SQLite's driver:
 
@@ -119,6 +120,7 @@ What differs from SQLite's driver:
 - `query_each` reads the whole result first, up to 16 MiB, and `Fetch` changes nothing.
 - `execute_many` sends a thousand rows for each exchange in a transaction.
   Outside one each row commits by itself, so a large batch is much slower there; an exchange then has a hundred rows at first and later as many as take the server about two seconds, so that a slow disk doesn't outlast the driver's wait.
+  A `read_timeout` below 20 makes that a tenth of it, but not the first hundred, so keep it longer than a hundred rows take.
   An error says how many rows are kept, as in `(150 of the 300 rows of this execute_many are done and kept; the one after them failed, and no other was run)`; if the answer was lost, it says of how many more that isn't known, and the server may still be running them, so look before running those again.
 - A NaN binds as NULL, as it does on SQLite, and an infinite float is refused.
 
@@ -155,10 +157,15 @@ The error is of kind `Connection` as well, such as `the PostgreSQL server took n
 
 `MySqlOptions::read_timeout(Duration)` and `PostgresOptions::read_timeout(Duration)` set the same without a URL.
 
-libSQL's driver waits 20 seconds for an answer and has no option for it, so one statement that takes longer fails, and SQLite runs in the process.
-The error is of kind `Connection`, and says what is known of the work:
+**libSQL's driver has a `read_timeout` of 20 seconds by default**, so one statement or script that takes longer, such as an index on a large table, needs a longer one, as `https://db.example.com?read_timeout=600`, or `LibsqlOptions::read_timeout(Duration)`.
+It bounds the wait for the answer to begin, which the server sends once the statement is done, then the time until the whole of it is there, and each wait for the server to take more of a large request.
+Give a report or a job a pool of its own with a long one, and keep it short for the web application's.
+It doesn't make a transaction last: one that has held the write lock for five seconds is ended by the server once another writer waits, however long the driver would.
+SQLite runs in the process and has none.
 
-- `the libSQL server at http://db:8080 gave no answer within 20s, and may have run the statement or may still finish it`: look before running it again.
+libSQL's error is of kind `Connection`, and says what is known of the work:
+
+- `the libSQL server at http://db:8080 gave no answer within 20 s (read_timeout), and may have run the statement or may still finish it`: look before running it again.
   The same follows a connection that ended before the answer came.
 - In a transaction it ends `and rolls back the transaction that this was in`, so run the transaction again; only after a lost COMMIT does it say `and may have committed the transaction or may still do so, or else rolls it back`.
 - `cannot reach the libSQL server at …` alone means that nothing of it was run.
@@ -690,6 +697,7 @@ fn serve() -> Result<(), Box<dyn Error>> {
 - While the command is running, `pending` still names the script, or says `Unfinished` where the script has committed on the way, as on MySQL; the program exits then too, and a later start passes.
 
 - `read_timeout` in the URL holds a script too, which the server may go on running after the caller has given up: give long scripts a URL without it.
-- On libSQL run them from one place: a script of more than five seconds is undone if another instance waits.
+- On libSQL it is 20 seconds unless the URL says otherwise, so a script that takes longer needs `?read_timeout=600`, or 0; without it the script fails and nothing of it is kept.
+  Run such a script from one place: one of more than five seconds is undone if another instance waits.
 - On SQLite `PRAGMA foreign_keys` does nothing inside a migration. A script that makes a table anew and drops the old one deletes the rows that refer to it with `ON DELETE CASCADE`, so run it on a pool of `SqliteOptions::file(path).setup("PRAGMA foreign_keys = OFF")`.
 - In a test, `migrations().run(&SqliteOptions::memory().pool(1))` makes the schema.

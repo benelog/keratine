@@ -79,7 +79,7 @@ A password or a token that isn't escaped is cut where it has a character that me
 - **`DbUrl::parse` quotes nothing of the URL,** the port included.
 - **A driver names the first option that is wrong, in the URL's order.**
   In `?password=a&b` that is `password`, and not `b`, which is a piece of its value.
-- **What follows `authToken` isn't named** by the libSQL driver, since it may be the rest of a token with an `&`; the message says what the one other option is, and to write `%26`.
+- **What follows `authToken` isn't named** by the libSQL driver, since it may be the rest of a token with an `&`; the message says what the two other options are, and to write `%26`.
 - **`DbUrl`'s `Debug` has the number of its options and neither names nor values,** since a name can be such a piece too.
 
 Tests in `keratine-db` and in each of the three drivers put over a hundred secrets with such characters into a URL, unescaped, and look for each of their pieces in the errors and in `Debug`.

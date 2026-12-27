@@ -29,8 +29,8 @@
 //! - **Batches:** `execute_many` is Hrana's `batch`, up to a thousand rows for each exchange, whose every step runs
 //!   only if the one before it succeeded, so it stops at the first error and keeps the rows before it, as SQLite's
 //!   batch does outside a transaction. There the server commits each row by itself, so an exchange has only as many rows
-//!   as take it about two of the 20 seconds that the driver waits for an answer, from a hundred in the first. The error
-//!   says how many rows are kept, and if an answer was lost, how many more may be.
+//!   as take it about two seconds, or a tenth of a shorter `read_timeout`, from a hundred in the first. The error says how
+//!   many rows are kept, and if an answer was lost, how many more may be.
 //! - **`insert`** returns the `last_insert_rowid` that the server reports with the INSERT, as the SQLite driver does, and the
 //!   key that `RETURNING` gives for an INSERT that may update a row, `ON CONFLICT … DO UPDATE`,
 //!   or whose table is `WITHOUT ROWID`; the second is known by the server's refusal to return its rowid.
@@ -39,6 +39,8 @@
 //! - **Only a SELECT is sent twice.** If a kept HTTP connection fails before anything of the response came, a
 //!   statement that starts with SELECT is sent once more over a new one; any other fails, since the server may have
 //!   run it. The client keeps an idle connection for 3 seconds only, since Turso closes one that has rested for 4 to 5.
+//! - **The wait for the server** is 20 seconds, or `read_timeout`, by the URL or `LibsqlOptions::read_timeout`, with 0 for
+//!   ever: a statement that takes the server longer fails.
 //! - **An answer that doesn't come** is a `Connection` error, which says that the server can't be reached only where it had
 //!   nothing to run, and otherwise what may have become of the statement, or of the transaction that is lost with it.
 //!

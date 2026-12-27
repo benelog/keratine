@@ -18,7 +18,7 @@ rattle_library(
 
 rattle_test(
     name = "keratine_libsql_test",
-    size = "small",
+    size = "medium",
     crate = ":keratine_libsql",
 )
 

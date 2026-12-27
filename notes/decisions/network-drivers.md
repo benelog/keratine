@@ -292,7 +292,7 @@ Seven bugs were planted, one at a time with the crate unproved, and a test refus
 Against `sqld`, 1,000 rows of an INSERT that computes for about 20 ms, at a load average of over 70 on 8 processors, failed after 20.5 s with 382 kept when all went in one request, and passed in 48.7 s with the requests sized.
 In the live check, at a load average of up to 131, 2,500 plain rows took 55.5 s, 22 ms each, and passed too.
 
-**What is left:** one statement that takes more than 20 s still fails, by itself or as one row of a batch, and the disk was once seen to hold 20 rows up for 16.7 s.
+**What was left:** one statement that takes more than 20 s, by itself or as one row of a batch; "A `read_timeout` for libSQL (#228)" below is for that.
 
 ## An answer that doesn't come (#227)
 
@@ -305,7 +305,7 @@ Now the error says that the server wasn't reached only where it had nothing to r
 - *Sent, or partly:* every other one.
   A write that ran out of time over HTTP/1.1 never gave the server the whole of the request, but over HTTP/2 the client fails the connection for all of its requests, some of which had gone, and doesn't say which, so nothing is claimed of it.
 
-**What happened** names the server and the wait, as `read_timeout`'s message does for the other two ("The message says which limit ran out (#162)" above): `the libSQL server at http://db:8080 gave no answer within 20s`, `didn't finish its answer within …`, `took nothing more for …`, or, for a connection that ended or an answer that breaks HTTP or the client's limits, `gave no answer that could be read (the server closed the connection before it answered)`.
+**What happened** names the server and the wait, as `read_timeout`'s message does for the other two ("The message says which limit ran out (#162)" above): `the libSQL server at http://db:8080 gave no answer within 20 s (read_timeout)`, `didn't finish its answer within …`, `took nothing more for …`, or, for a connection that ended or an answer that breaks HTTP or the client's limits, `gave no answer that could be read (the server closed the connection before it answered)`.
 
 **What is known of the work** depends on what was asked, so each exchange carries it (`Work`):
 
@@ -327,3 +327,49 @@ One sentence that fits every case was rejected: `may have run` in a transaction 
 
 **What the tests say**, over both halves: each of the ten kinds of work against a server that isn't there, one that closes the connection in place of an answer, one that is silent and one that stops in the middle of its answer, with a client that waits 2 s, and the whole message of each.
 Four bugs were planted, one at a time with the crate unproved, and a test refused each: a wait for an answer that is counted as not sent, a transaction that is forgotten, a `COMMIT` taken for a statement, and rows that are spoken of twice.
+
+## A `read_timeout` for libSQL (#228)
+
+The driver waited 20 s for an answer and nothing could change that, so an index on a large table, a long migration or a report failed though the server went on with it, and an application that would rather give up sooner couldn't say so.
+Now `read_timeout=SECONDS` in the URL and `LibsqlOptions::read_timeout` set the wait.
+
+- **It has the name of the other two drivers' option, and means nearly the same.**
+  It bounds the wait for the answer to begin, the time until the whole of it is there, and each wait for the server to take more of a large request, which is what `read_timeout` came to bound there too (#163), so `ClientConfig`'s `head_timeout`, `body_timeout` and `write_timeout` are one number.
+  What differs is the body: `keratine-client` gives the whole of it one limit, where the others hold each read to theirs, so a result that keeps coming can fail here.
+  Such a result has 16 MiB at most, and whoever has one that takes longer sets a longer wait.
+  `connect_timeout` stays at 5 s, with no option, as before.
+- **The default stays 20 s,** where the other two have none.
+  Somebody who relies on it has a server that goes silent give its workers back, and taking it away would be found out by the first failover.
+  A write was held to the client's own 30 s until now, which no document said, and has the same 20 s.
+- **0 waits for ever, as it does there.**
+  The client has no such setting, so it is 4,294,967,295 seconds, 136 years, the most that the URL takes; a longer `Duration` is cut to that, since adding it to the clock would panic.
+- **It is read before and behind `authToken`.**
+  A `&` ends the token, as it did for `tls_ca`; only an option that the driver doesn't have is refused behind it without its name, since it may be the rest of a token (#160).
+- **A wrong value is refused as the others refuse one:** `read_timeout in a libSQL URL is a number of seconds`, which doesn't quote it.
+- **The options make a new HTTP client when it is set,** since clones share one and its configuration can't change under those that use it.
+  A clone from before keeps its wait and its connections, so a program can have a pool with a long wait for its reports beside the one for its requests.
+- **A longer wait makes the requests of `execute_many` no larger** (`rows_time`).
+  A tenth of 600 s would be a minute's rows in one request, which saves nothing but round trips that are lost in two seconds of work, and leaves a minute's rows in doubt if the answer is lost.
+  A shorter wait makes them smaller, a tenth of it, but the first request has its hundred rows still: a wait shorter than those take fails a batch that would pass with the default.
+- **A transaction gets no longer by it.**
+  The server ends one that has held the write lock for five seconds once another writer waits, whatever the client would wait for.
+  While nobody waits it lets it be.
+- **A long migration needs it,** since `keratine-migrate` runs each script in the lock's write transaction by one request.
+
+On `sqld` 0.24.33 on 27 December 2026, with an INSERT that computes for half a minute and nobody else writing:
+
+| | By default | With `read_timeout=600` |
+|---|---|---|
+| The INSERT by itself | Failed after 20.5 s, and its row didn't come later | Passed after 34.4 s |
+| A script under the lock: a table, the INSERT and an index | Failed after 20.5 s, with nothing of it kept | Passed after 31.6 s, with all of it kept |
+
+What was rejected:
+
+- *No limit by default*, as the others have it, for the reason above.
+- *An option for a statement*, since `keratine_db`'s calls have no place for one, and two pools do it.
+- *`statement_timeout` or another name*, since the server isn't told and may go on.
+
+**What the tests say**, over both halves: a statement that the server answers after 3 s fails after 2 with `read_timeout=2` in the URL, and passes with 60 and with 0; a request of 40 MiB is given up by a server that reads none of it; and a batch with a wait of 600 s has requests of two seconds.
+Five bugs were planted, one at a time with the crate unproved, and a test refused each: rows by a tenth of any wait, the trusted certificates left out of the new client, a write that keeps the client's limit, a head that keeps its 20 s, and a zero that is no time at all.
+
+**What is left:** by calls that block, a request that the server takes no more of is given up only after about three times the limit, 6.3 s for 2 s in that test, since `keratine-client` takes a short write that ran out of time for progress, which #163 mended in `keratine-db-wire`; a future gives up on time.

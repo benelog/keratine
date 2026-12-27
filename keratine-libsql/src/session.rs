@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kera_async::Limit;
 use kera_json::Json;
 use keratine_client::{Client, ClientError, Phase, Request, Response};
 use keratine_db::{DbError, ErrorKind, Lock, Row, TransactionOptions, Value};
@@ -20,6 +21,13 @@ pub const BATCH_ROWS: usize = 1000;
 /// How many go in the first exchange outside a transaction, where the server commits each row by itself and nothing says
 /// yet how long it takes for one.
 pub const FIRST_ROWS: usize = 100;
+
+/// How long the server should take for the next rows, whose answer is waited for that long at most: a tenth of the wait,
+/// and two seconds at most, since more rows in a request only save a round trip, and leave more in doubt if its answer is
+/// lost.
+pub fn rows_time(wait: Duration) -> Duration {
+    (wait / 10).min(Duration::from_secs(2))
+}
 
 /// How many rows to send next, once `sent` of them `took` that long: as many as take the server `aim` at that speed, but
 /// no more than ten times as many as before, since a few rows say little about many.
@@ -152,8 +160,8 @@ pub struct Ending {
 /// `Session::part_answered` takes what came of it.
 ///
 /// The server answers once it has done all the rows of a request, and the client waits for that for its `head_timeout`.
-/// So outside a transaction, where each row takes a commit of its own, a request has as many rows as take a tenth of that
-/// time at the speed of the request before.
+/// So outside a transaction, where each row takes a commit of its own, a request has as many rows as take `rows_time` at the
+/// speed of the request before.
 pub struct Batch<'a> {
     sql: &'a str,
     rows: &'a [Vec<Value>],
@@ -357,10 +365,11 @@ impl Session {
             return self.unreached(error);
         }
         let config = self.client().config();
+        let limit = |length: Duration| Limit::new("read_timeout", length);
         let happened = match error {
-            ClientError::TimedOut(Phase::Write) => format!("took nothing more for {:?}", config.write_timeout),
-            ClientError::TimedOut(Phase::Body) => format!("didn't finish its answer within {:?}", config.body_timeout),
-            ClientError::TimedOut(_) => format!("gave no answer within {:?}", config.head_timeout),
+            ClientError::TimedOut(Phase::Write) => format!("took nothing more for {}", limit(config.write_timeout)),
+            ClientError::TimedOut(Phase::Body) => format!("didn't finish its answer within {}", limit(config.body_timeout)),
+            ClientError::TimedOut(_) => format!("gave no answer within {}", limit(config.head_timeout)),
             error => format!("gave no answer that could be read ({})", error),
         };
         let left = exchange.work.once_unanswered(exchange.is_in_transaction);
@@ -522,7 +531,7 @@ impl Session {
             return Err(batch.ended_by(error, Rest::OneFailed));
         }
         if !batch.is_in_transaction {
-            batch.next = next_rows(batch.sent, batch.sent_at.elapsed(), self.client().config().head_timeout / 10);
+            batch.next = next_rows(batch.sent, batch.sent_at.elapsed(), rows_time(self.client().config().head_timeout));
         }
         Ok(())
     }

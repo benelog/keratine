@@ -24,6 +24,8 @@ pub struct LibsqlOptions {
     pub(crate) host: String,
     pub(crate) port: Option<u16>,
     pub(crate) token: Option<String>,
+    /// What a server's chain has to lead to, over `https://`; kept for the client that `read_timeout` makes.
+    pub(crate) anchors: Option<Arc<TrustAnchors>>,
     pub(crate) client: Arc<Client>,
     /// The transactions that dropped futures left behind.
     pub(crate) endings: Arc<Endings>,
@@ -36,17 +38,40 @@ impl fmt::Debug for LibsqlOptions {
     }
 }
 
-fn client_config() -> ClientConfig {
+/// How long the server is waited for unless `read_timeout` says otherwise, in seconds.
+const READ_TIMEOUT_SECONDS: u64 = 20;
+
+/// The longest wait there is, in seconds, and what no limit comes to: 136 years, which a clock can still add to now.
+const NO_LIMIT_SECONDS: u64 = u32::MAX as u64;
+
+fn client(anchors: Option<Arc<TrustAnchors>>, read_timeout: Duration) -> Arc<Client> {
+    let client = match anchors {
+        Some(anchors) => Client::with_anchors(anchors),
+        None => Client::new(),
+    };
+    Arc::new(client.with_config(client_config(read_timeout)))
+}
+
+fn client_config(read_timeout: Duration) -> ClientConfig {
     ClientConfig {
         connect_timeout: Duration::from_secs(5),
-        head_timeout: Duration::from_secs(20),
-        body_timeout: Duration::from_secs(20),
+        write_timeout: read_timeout,
+        head_timeout: read_timeout,
+        body_timeout: read_timeout,
         user_agent: String::from("keratine-libsql"),
         // Turso closes a connection that has rested for between four and five seconds (measured in December 2026).
         // A kept connection is used again only well inside that, so that one taken from the pool is not one that the
         // server is closing: a write that meets a closed connection fails, since it can't be sent twice.
         idle_timeout: Duration::from_secs(3),
         ..ClientConfig::default()
+    }
+}
+
+/// A number of seconds up to `u32::MAX`, as the other drivers take one.
+fn seconds(key: &str, value: &str) -> Result<Duration, DbError> {
+    match value.parse::<u32>() {
+        Ok(seconds) => Ok(Duration::from_secs(seconds as u64)),
+        Err(_) => Err(DbError::usage(&format!("{} in a libSQL URL is a number of seconds", key))),
     }
 }
 
@@ -66,9 +91,12 @@ impl LibsqlOptions {
     ///
     /// `?authToken=…` gives the token, as libSQL's own clients read it, and `auth_token` sets it without putting it in a
     /// URL. A token goes as `Authorization: Bearer`, and only over TLS or to this machine, since it is a password.
+    /// `?read_timeout=SECONDS` says how long a statement may wait for the server, 20 by default, and with 0 for ever; see
+    /// `read_timeout` for what becomes of the statement.
+    ///
     /// User information and a path are refused, since nothing would read them, and so is any other option, by its name
-    /// unless it follows the token, and one with no `=`: a misspelt `tls_ca` that was ignored would check the server against other certificates. A
-    /// URL copied from elsewhere drops what isn't one of the two.
+    /// unless it follows the token, and one with no `=`: a misspelt `tls_ca` that was ignored would check the server against
+    /// other certificates. A URL copied from elsewhere drops what isn't one of the three.
     pub fn from_url(url: &str) -> Result<LibsqlOptions, DbError> {
         let parsed = DbUrl::parse(url)?;
         let is_https = match parsed.scheme.to_ascii_lowercase().as_str() {
@@ -83,18 +111,22 @@ impl LibsqlOptions {
             return Err(DbError::usage("a libSQL URL has no path; the server's host names its database"));
         }
         let mut has_token = false;
+        let mut read_timeout = None;
         for (key, value) in &parsed.options {
             // Its value stays out of the message, since it may be the token, and so does its name behind the token, since
             // it may be the rest of one that has an `&` (#160).
-            if key != "authToken" && key != "tls_ca" {
+            if key != "authToken" && key != "tls_ca" && key != "read_timeout" {
                 return Err(DbError::usage(&if has_token {
-                    String::from("what follows authToken in a libSQL URL is no option that it has, which is tls_ca alone; an & in a token is written %26")
+                    String::from("what follows authToken in a libSQL URL is no option that it has, which are tls_ca and read_timeout; an & in a token is written %26")
                 } else {
-                    format!("a libSQL URL has no option {}; it has authToken and tls_ca", key)
+                    format!("a libSQL URL has no option {}; it has authToken, tls_ca and read_timeout", key)
                 }));
             }
             if value.is_empty() && parsed.valueless_option() == Some(key.as_str()) {
                 return Err(DbError::usage(&format!("{} in a libSQL URL has no value; an option is written name=value", key)));
+            }
+            if key == "read_timeout" {
+                read_timeout = Some(seconds(key, value)?);
             }
             has_token = has_token || key == "authToken";
         }
@@ -106,23 +138,28 @@ impl LibsqlOptions {
             Some(port) => format!("{}:{}", host, port),
             None => host,
         };
-        let client = if is_https {
+        let anchors = if is_https {
             let anchors = match parsed.option("tls_ca") {
                 Some(path) => TrustAnchors::from_pem_file(path),
                 None => TrustAnchors::system(),
             };
             let anchors = anchors.map_err(|error| DbError::usage(&format!("cannot read the certificates to trust: {}", error)))?;
-            Client::with_anchors(Arc::new(anchors))
+            Some(Arc::new(anchors))
         } else {
-            Client::new()
+            None
         };
         let options = LibsqlOptions {
             base: format!("{}://{}", if is_https { "https" } else { "http" }, authority),
             host: parsed.host.clone(),
             port: parsed.port,
             token: None,
-            client: Arc::new(client.with_config(client_config())),
+            client: client(anchors.clone(), Duration::from_secs(READ_TIMEOUT_SECONDS)),
+            anchors,
             endings: Arc::new(Endings::default()),
+        };
+        let options = match read_timeout {
+            Some(timeout) => options.read_timeout(timeout),
+            None => options,
         };
         options.auth_token(parsed.option("authToken").unwrap_or(""))
     }
@@ -142,6 +179,23 @@ impl LibsqlOptions {
         }
         self.token = Some(String::from(token));
         Ok(self)
+    }
+
+    /// How long a statement may wait for the server, 20 seconds by default: for its answer to begin, then for the whole of
+    /// it, and each time that the server takes no more of a large request. Zero waits for ever.
+    ///
+    /// The server answers once a statement, a script or a request of `execute_many` is done, so it has to be longer than
+    /// the slowest takes. When it runs out, the caller gets `ErrorKind::Connection`, but the server may not notice: it may
+    /// still finish the statement, and outside a transaction keep what it changed, while an open transaction is rolled
+    /// back. Whatever it is, the server ends a transaction that has held the write lock for about five seconds once
+    /// another writer waits for it.
+    ///
+    /// The options that this returns, and their clones, have an HTTP client of their own, so they share no kept connection
+    /// with a clone that was made before.
+    pub fn read_timeout(mut self, timeout: Duration) -> LibsqlOptions {
+        let longest = Duration::from_secs(NO_LIMIT_SECONDS);
+        self.client = client(self.anchors.clone(), if timeout.is_zero() { longest } else { timeout.min(longest) });
+        self
     }
 
     /// A connection, which holds no socket until a statement needs one.

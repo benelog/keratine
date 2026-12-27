@@ -82,9 +82,9 @@ impl Connection for LibsqlConnection {
     /// Outside a transaction each step commits by itself, so the rows before an error stay, as they do on SQLite, and
     /// the error says how many those are, or which of them it isn't known of.
     ///
-    /// The server answers a request once all its rows are done, for which this waits 20 seconds. In a transaction, a
+    /// The server answers a request once all its rows are done, for which this waits `read_timeout`. In a transaction, a
     /// request has a thousand rows. Outside one the first has a hundred, and each after it as many as take the server two
-    /// seconds at the speed of the one before, up to a thousand (#225).
+    /// seconds, or a tenth of a `read_timeout` below 20, at the speed of the one before, up to a thousand (#225, #228).
     fn execute_many(&mut self, sql: &str, batch: &[Vec<Value>]) -> Result<u64, DbError> {
         let mut batch = self.session.batch(sql, batch);
         while let Some(exchange) = self.session.next_part(&mut batch)? {

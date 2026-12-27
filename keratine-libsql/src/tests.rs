@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 
 use kera_async::{block_on, Reactor};
 use kera_json::Json;
-use keratine_client::{Client, ClientConfig, ClientError, Phase};
+use keratine_client::{ClientError, Phase};
 use keratine_db::{params, AsyncConnect, AsyncConnection, Connect, Connection, Database, DbError, Drivers, ErrorKind, Lock, PoolConfig, Row, TransactionOptions, Value};
 
-use crate::session::{is_unsent, next_rows};
+use crate::session::{is_unsent, next_rows, rows_time};
 use crate::{wire, LibsqlConnection, LibsqlDriver, LibsqlOptions};
 
 #[test]
@@ -98,6 +98,10 @@ fn a_request_has_the_rows_that_the_one_before_says_fit() {
         assert_eq!(next_rows(sent, Duration::from_millis(millis), aim), next, "{} rows in {} ms", sent, millis);
     }
     assert_eq!(next_rows(1000, Duration::MAX, aim), 1);
+    // The wait for them is in seconds, and what they should take in milliseconds.
+    for (wait, millis) in [(20, 2000), (5, 500), (600, 2000), (u32::MAX as u64, 2000)] {
+        assert_eq!(rows_time(Duration::from_secs(wait)), Duration::from_millis(millis));
+    }
     assert_eq!(next_rows(1000, Duration::ZERO, Duration::MAX), 1000);
 }
 
@@ -224,6 +228,9 @@ fn an_unknown_option_is_refused_by_its_name() {
         ("tls_ca", "tls_ca"),
         ("tls_ca=s3cret&unknown", "unknown"),
         ("authToken=s3cret&tls_ca", "tls_ca"),
+        ("read_timeout", "read_timeout"),
+        ("authToken=s3cret&read_timeout", "read_timeout"),
+        ("read_timeout=30&readTimeout=s3cret", "readTimeout"),
     ] {
         // Over https the certificates are read after the options, so the refusal says nothing of them.
         for base in ["http://127.0.0.1:8099", "https://db.local"] {
@@ -244,6 +251,59 @@ fn an_unknown_option_is_refused_by_its_name() {
     for query in ["?", "?&", "?authToken=abc&", "?&&authToken="] {
         assert!(LibsqlOptions::from_url(&format!("http://127.0.0.1:8099{}", query)).is_ok(), "{}", query);
     }
+}
+
+fn wait_of(options: &LibsqlOptions) -> Duration {
+    let config = options.client.config();
+    assert!(config.write_timeout == config.head_timeout && config.body_timeout == config.head_timeout, "{:?}", config);
+    config.head_timeout
+}
+
+#[test]
+fn the_url_sets_the_wait_for_the_server() {
+    let read = |query: &str| LibsqlOptions::from_url(&format!("http://127.0.0.1:8099{}", query));
+    let for_ever = Duration::from_secs(u32::MAX as u64);
+    for (query, wait) in [
+        ("", Duration::from_secs(20)),
+        ("?read_timeout=600", Duration::from_secs(600)),
+        ("?read_timeout=0", for_ever),
+        ("?read_timeout=4294967295", for_ever),
+        // On either side of the token, which stays as it is.
+        ("?read_timeout=1&authToken=abc", Duration::from_secs(1)),
+        ("?authToken=abc&read_timeout=1", Duration::from_secs(1)),
+    ] {
+        let options = read(query).unwrap();
+        assert_eq!((wait_of(&options), options.token.as_deref()), (wait, if query.contains("abc") { Some("abc") } else { None }), "{}", query);
+    }
+    for wrong in ["", "-1", "1.5", "30s", "s3cret", "4294967296"] {
+        for query in [format!("?read_timeout={}", wrong), format!("?authToken=abc&read_timeout={}", wrong), format!("?read_timeout={}&authToken=abc", wrong)] {
+            let refused = Drivers::new().with(LibsqlDriver).open(&format!("http://127.0.0.1:8099{}", query), PoolConfig::default()).err().unwrap();
+            assert_eq!((refused.kind(), refused.message()), (ErrorKind::Usage, "read_timeout in a libSQL URL is a number of seconds"), "{}", query);
+        }
+    }
+    let unlimited = read("?read_timeout=1").unwrap().read_timeout(Duration::ZERO);
+    assert_eq!((wait_of(&unlimited), wait_of(&unlimited.read_timeout(Duration::MAX))), (for_ever, for_ever));
+}
+
+#[test]
+fn a_clone_shares_the_client_until_its_wait_is_set() {
+    let options = options(8099);
+    let longer = options.clone().read_timeout(Duration::from_secs(600));
+    assert!(Arc::ptr_eq(&options.client, &options.clone().client) && Arc::ptr_eq(&longer.client, &longer.clone().client));
+    assert!(!Arc::ptr_eq(&options.client, &longer.client));
+    assert_eq!((wait_of(&options), wait_of(&longer)), (Duration::from_secs(20), Duration::from_secs(600)));
+}
+
+/// A client with no trust anchors would refuse an `https` request before it connects.
+#[test]
+fn a_client_with_another_wait_trusts_the_same_certificates() {
+    let (port, server) = serve(vec![]);
+    server.join().unwrap();
+    let mut over_tls = options(port);
+    over_tls.base = format!("https://127.0.0.1:{}", port);
+    over_tls.anchors = Some(Arc::new(kera_tls::TrustAnchors::new()));
+    let refused = over_tls.read_timeout(Duration::from_secs(1)).open().execute(INSERT, &[]).unwrap_err();
+    assert!(refused.message().contains(": cannot connect: "), "{}", refused);
 }
 
 /// Secrets with what means something in a URL left unescaped, as in `keratine-db`'s tests; `leaks` knows every piece.
@@ -896,16 +956,13 @@ fn opened_awaited(options: LibsqlOptions) -> Box<dyn Connection> {
     Awaiting::new(options).connect().unwrap()
 }
 
-/// Options whose client waits this long, which a loaded machine needs for the answers that do come.
+/// How long an answer is waited for where none comes, which a loaded machine needs for the answers that do come.
 fn a_short_wait() -> Duration {
     Duration::from_secs(2)
 }
 
 fn hasty(port: u16) -> LibsqlOptions {
-    let mut options = options(port);
-    let config = ClientConfig { head_timeout: a_short_wait(), body_timeout: a_short_wait(), ..ClientConfig::default() };
-    options.client = Arc::new(Client::new().with_config(config));
-    options
+    options(port).read_timeout(a_short_wait())
 }
 
 const SCRIPT: &str = "INSERT INTO t (a) VALUES (1); COMMIT";
@@ -974,7 +1031,7 @@ fn an_answer_that_does_not_come_in_time_leaves_the_work_in_doubt(open: Opening) 
     // All at once, since each takes the whole wait.
     let mut waiting = Vec::new();
     for (name, is_in_transaction, call, left) in works() {
-        for (does, happened) in [(Does::IsSilent, "gave no answer within 2s"), (Does::StopsHalfway, "didn't finish its answer within 2s")] {
+        for (does, happened) in [(Does::IsSilent, "gave no answer within 2 s (read_timeout)"), (Does::StopsHalfway, "didn't finish its answer within 2 s (read_timeout)")] {
             waiting.push(thread::spawn(move || {
                 let started = Instant::now();
                 let (error, server) = lost(open, is_in_transaction, call, Some(does));
@@ -988,11 +1045,47 @@ fn an_answer_that_does_not_come_in_time_leaves_the_work_in_doubt(open: Opening) 
     }
 }
 
+/// The server takes longer than one wait and less than the others.
+fn a_slow_statement_passes_with_a_longer_wait_alone(open: Opening) {
+    let runs = [("?read_timeout=2", false), ("?read_timeout=60", true), ("?read_timeout=0", true)].map(|(query, passes)| {
+        thread::spawn(move || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_body(&mut stream);
+                // Until the client gives up, or for longer than the short wait.
+                let _ = stream.set_read_timeout(Some(if passes { Duration::from_secs(3) } else { Duration::from_secs(20) }));
+                let has_given_up = matches!(stream.read(&mut [0u8; 1]), Ok(0));
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", INSERTED.len(), INSERTED);
+                has_given_up
+            });
+            let ran = open(LibsqlOptions::from_url(&format!("http://127.0.0.1:{}{}", port, query)).unwrap()).execute(INSERT, &[]);
+            assert_eq!(server.join().unwrap(), !passes, "{}", query);
+            assert_eq!(ran.map_err(|error| error.kind()), if passes { Ok(1) } else { Err(ErrorKind::Connection) }, "{}", query);
+        })
+    });
+    for run in runs {
+        run.join().unwrap();
+    }
+}
+
+/// A request larger than the sockets hold, to a server that reads none of it.
+fn a_server_that_takes_no_more_of_a_request_is_given_up_too(open: Opening) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let large = Value::Text("x".repeat(40 << 20));
+    let error = open(hasty(port)).execute("INSERT INTO t (a) VALUES (?)", &[large]).unwrap_err();
+    drop(listener);
+    let said = format!("the libSQL server at http://127.0.0.1:{} took nothing more for 2 s (read_timeout), and may have run the statement or may still finish it", port);
+    assert_eq!((error.kind(), error.message()), (ErrorKind::Connection, said.as_str()));
+}
+
 /// What is known of the rows stands behind it, and is all that is said of them.
 fn a_batch_whose_answer_does_not_come_says_it_of_its_rows_alone(open: Opening) {
     let rows = [vec![Value::Int(1)], vec![Value::Int(2)]];
     for (does, happened, known) in [
-        (Does::IsSilent, "gave no answer within 2s", "of the 2 after them the server may have run any number, and may go on"),
+        (Does::IsSilent, "gave no answer within 2 s (read_timeout)", "of the 2 after them the server may have run any number, and may go on"),
         (
             Does::Closes,
             "gave no answer that could be read (the server closed the connection before it answered)",
@@ -1099,6 +1192,8 @@ in_both_halves!(
     a_server_that_is_not_there_is_said_to_be_out_of_reach,
     a_connection_closed_in_place_of_an_answer_leaves_the_work_in_doubt,
     an_answer_that_does_not_come_in_time_leaves_the_work_in_doubt,
+    a_slow_statement_passes_with_a_longer_wait_alone,
+    a_server_that_takes_no_more_of_a_request_is_given_up_too,
     a_batch_whose_answer_does_not_come_says_it_of_its_rows_alone,
     what_follows_a_lost_commit_does_not_say_that_it_was_undone,
 );

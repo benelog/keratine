@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use kera_async::{block_on, Reactor};
 use kera_json::Json;
-use keratine_client::{Client, ClientConfig};
 use keratine_db::{params, AsyncConnect, AsyncConnection, AsyncDatabase, DbError, ErrorKind, PoolConfig, TransactionOptions, Value, Waiting};
 
 use crate::endings::MOST;
@@ -496,17 +495,17 @@ fn no_more_transactions_are_ended_at_once_than_a_hundred() {
 }
 
 /// `execute_many` of a row for each of `keys` over a pool of either half, and how many rows each request ran.
-fn batch(is_awaited: bool, reactor: &Reactor, keys: std::ops::Range<i64>, head_timeout: u64, set: fn(&mut Kept)) -> (Result<u64, DbError>, Vec<usize>) {
+fn batch(is_awaited: bool, reactor: &Reactor, keys: std::ops::Range<i64>, read_timeout: u64, set: fn(&mut Kept)) -> (Result<u64, DbError>, Vec<usize>) {
     let rows: Vec<Vec<Value>> = keys.map(|n| vec![Value::Int(n)]).collect();
-    let (_, kept, mut options) = made(reactor);
-    options.client = Arc::new(Client::new().with_config(ClientConfig { head_timeout: Duration::from_secs(head_timeout), ..ClientConfig::default() }));
+    let (_, kept, options) = made(reactor);
+    let options = options.read_timeout(Duration::from_secs(read_timeout));
     set(&mut kept.lock().unwrap());
     let changed = if is_awaited { block_on(options.async_pool(reactor, 1).execute_many("INSERT A", &rows)) } else { options.pool(1).execute_many("INSERT A", &rows) };
     let ran = kept.lock().unwrap().streams.iter().map(|stream| stream.ran.len()).collect();
     (changed, ran)
 }
 
-/// As long as the driver's own client waits for an answer, in seconds.
+/// As long as the driver waits for an answer by itself, in seconds.
 const TIMEOUT: u64 = 20;
 
 #[test]
@@ -546,6 +545,15 @@ fn a_batch_passes_that_takes_longer_than_an_answer_may_by_calls_that_block() {
 #[test]
 fn a_batch_passes_that_takes_longer_than_an_answer_may_by_futures() {
     a_batch_passes_that_takes_longer_than_an_answer_may(true);
+}
+
+/// Ten milliseconds a row are two hundred in the two seconds that a request should take, however long it may.
+#[test]
+fn a_long_wait_makes_the_requests_of_a_batch_no_larger() {
+    let reactor = Reactor::start().unwrap();
+    let (changed, sent) = batch(false, &reactor, 0..320, 600, |kept| kept.a_row_takes = Duration::from_millis(10));
+    assert_eq!(changed.unwrap(), 320);
+    assert!(sent[0] == 100 && sent.iter().all(|rows| *rows <= 200), "{:?}", sent);
 }
 
 #[test]
