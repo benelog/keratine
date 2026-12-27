@@ -1550,6 +1550,68 @@ fn a_head_that_the_caller_refuses_is_given_out_at_once() {
     assert_eq!(*check.asked.lock().unwrap(), 5);
 }
 
+/// A `HeadCheck` that wants the body of `/up` alone, and notes the paths that it was asked of.
+struct Wanted {
+    asked: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+impl HeadCheck for Wanted {
+    fn refusal(&self, _: &RequestHead) -> Option<u16> {
+        None
+    }
+
+    fn wants_body(&self, head: &RequestHead) -> bool {
+        self.asked.lock().unwrap().push(head.path.clone());
+        head.path == b"/up"
+    }
+}
+
+#[test]
+fn a_body_that_the_caller_does_not_want_is_not_asked_for() {
+    let (mut server, mut client, now) = start(ServerConfig { max_body_bytes: 100, ..ServerConfig::default() });
+    let room = std::sync::Arc::new(FixedRoom { held: std::sync::Mutex::new(0), limit: 50 });
+    server.set_room(room.clone());
+    let check = std::sync::Arc::new(Wanted { asked: std::sync::Mutex::new(Vec::new()) });
+    server.set_head_check(check.clone());
+    let head = |client: &mut Client, stream: u32, path: &str, more: &[(&str, &str)], ends: bool| {
+        let fields = [&[(":method", "POST"), (":scheme", "http"), (":path", path)], more].concat();
+        client.headers(stream, &fields, ends)
+    };
+    let waits = ("expect", "100-continue");
+    // Before the body's room (60 of 50) and before its length is held to the limit (101 of 100), or with no length.
+    for (stream, length) in [(1, Some("5")), (3, Some("60")), (5, Some("101")), (7, None)] {
+        let more: Vec<(&str, &str)> = length.map(|length| ("content-length", length)).into_iter().chain([waits]).collect();
+        server.receive(&head(&mut client, stream, "/down", &more, false), now).unwrap();
+        let events = server.take_events();
+        let [Event::Head { stream: given, head }] = events.as_slice() else { panic!("no head") };
+        assert_eq!((*given, head.path.as_slice()), (stream, b"/down".as_slice()));
+        assert!(!server.has_output());
+        // There is no body to take, and what comes of it is dropped.
+        assert!(server.accept_body(stream, now).is_err() && server.take_body(stream, now).is_err());
+        server.receive(&data(stream, b"on it", false), now).unwrap();
+        assert_eq!((held(&room), server.in_hand()), (0, 1));
+        server.respond(stream, 404, &[], Vec::new(), now).unwrap();
+        let out = server.take_output();
+        assert_eq!(rst_code(&out, stream), Some(ErrorCode::NO_ERROR.0));
+        assert_eq!(client.heads(&out).len(), 1);
+        server.receive(&data(stream, b"late", true), now).unwrap();
+        assert!(server.take_events().is_empty());
+    }
+    assert_eq!(server.open_streams(), 0);
+    assert_eq!(check.asked.lock().unwrap().len(), 4);
+    // It isn't asked of one that doesn't wait, or that has no body.
+    server.receive(&head(&mut client, 9, "/down", &[("content-length", "5")], false), now).unwrap();
+    server.receive(&data(9, b"hello", true), now).unwrap();
+    server.receive(&head(&mut client, 11, "/down", &[waits], true), now).unwrap();
+    assert_eq!(requests(&mut server).iter().map(|request| request.2.len()).collect::<Vec<usize>>(), [5, 0]);
+    assert_eq!(check.asked.lock().unwrap().len(), 4);
+    // One that it wants gets its 100 and comes whole.
+    server.receive(&head(&mut client, 13, "/up", &[("content-length", "5"), waits], false), now).unwrap();
+    assert_eq!(statuses(&mut server, &mut client), [seen(13, "100", false)]);
+    server.receive(&data(13, b"hello", true), now).unwrap();
+    assert_eq!(requests(&mut server).len(), 1);
+}
+
 #[test]
 fn interim_answers_are_bounded_as_the_streams_are() {
     // A client that asks and resets at once, over and over, without ever reading.

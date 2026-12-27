@@ -12,8 +12,11 @@ rattle_library(
         "//keratine-core:keratine",
         "@rattle//library/std",
     ],
-    # The tests' HTTP/2 server encodes and decodes its own field blocks.
-    test_deps = ["//kera-hpack:kera_hpack"],
+    # The tests' HTTP/2 server encodes and decodes its own field blocks, and Keratine's answers a preflight.
+    test_deps = [
+        "//kera-hpack:kera_hpack",
+        "//keratine-cors:keratine_cors",
+    ],
 )
 
 rattle_test(

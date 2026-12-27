@@ -276,6 +276,10 @@ impl App {
     /// A filter that runs before routing, for every request, and before those of any group. A response that it returns
     /// is sent in place of the handler's, as a login check's redirect is, and an error is answered, logged and observed
     /// as a handler's is. One for some paths alone goes in a group: `app.path("/admin", |admin| { admin.before(..); })`.
+    ///
+    /// It finds the request's body whole, but for two kinds of request, whose `body()` is empty: one for a route of
+    /// `App::upload`, whose body comes later, and one with `Expect: 100-continue` that no route takes, whose client waits
+    /// to be told whether to send the body, and gets the answer without sending it.
     pub fn before<F>(&mut self, filter: F) -> &mut App
     where
         F: Fn(&Request) -> BeforeResult + Send + Sync + 'static,
@@ -381,6 +385,12 @@ impl App {
     /// it is dropped.
     pub(crate) fn unfinished(&self) -> usize {
         self.unfinished.load(Ordering::SeqCst)
+    }
+
+    /// Whether a route takes such a request. Without one the router's answer is a 404, a 405 or an OPTIONS' 204, which no
+    /// body changes, so the server asks no client that waits for a 100 to send it, and runs `begin` on the head (#232).
+    pub(crate) fn has_route(&self, method: Method, raw_path: &str) -> bool {
+        self.routes.has_route(method, raw_path)
     }
 
     /// Whether any route takes its body in pieces.

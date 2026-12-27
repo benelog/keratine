@@ -433,7 +433,7 @@ The last of them passed at first, since the test's server took no note of what c
 `continue_tests.rs` and `upload_tests.rs` ran six times with 24 tests at once on two processors beside eight busy loops, without a failure.
 
 Over Keratine's own server, a handler's 403 and a route's 413 leave the source unasked.
-Its 404 doesn't: the server says 100 for a path that has no route, and answers once the body has come.
+So do its 404 for a path that no route has and its 405, whatever the body's length, since #232 (`requests.md`, "A body that no route takes"); until then the server said 100 there and answered once the body had come, or with a 413 for one past `max_body_bytes`, as in the table below.
 
 **Against real servers**, on 27 December 2026, `//keratine-client:upload` with `--expect` sent a form with a file of 64 MiB, by a thread and by a future:
 

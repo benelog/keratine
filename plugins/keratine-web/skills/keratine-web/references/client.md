@@ -194,7 +194,7 @@ let response = client.upload(&request, RequestBody::reader(Some(length), file))?
 - A 417 has the request go again without the field, once and whatever its method. A redirect is a refusal as any other, whose `Location` the caller can send the same request to with a new body.
 - `send` and its like take the field too, and then hold back and end a body in memory as `upload` does. Over HTTP/1.1 they keep a second copy of it meanwhile.
 - A request with no body goes without the field.
-- Keratine's server says 100 once the request's head is accepted, over both protocols, and refuses without one where an `App::upload` handler or its limit does.
+- Keratine's server says 100 once the request's head is accepted, over both protocols, and answers without one where an `App::upload` handler or its limit refuses, and where no route takes the request: with the 404, the 405, or what a `before` filter answers. For any other route, a `before` filter's refusal comes once the body has.
 
 JSON goes out as text and comes back through `Json::parse`:
 

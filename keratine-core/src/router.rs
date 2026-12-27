@@ -265,6 +265,11 @@ impl Router {
         }
     }
 
+    /// Whether a route takes such a request, its body with it.
+    pub(crate) fn has_route(&self, method: Method, raw_path: &str) -> bool {
+        matches!(self.find(method, raw_path), Lookup::Found(..))
+    }
+
     /// The most specific route for the path and method. HEAD falls back to GET, and among equals, which `add` leaves
     /// only to a HEAD and a GET route, its own comes first.
     pub(crate) fn find(&self, method: Method, raw_path: &str) -> Lookup<'_> {

@@ -1442,17 +1442,29 @@ fn asked(head: &RequestHead) -> (Option<Method>, Option<String>) {
 /// What the HTTP/1.1 path refuses in a head that HTTP/2 allows, which `kera_h2` asks as the head comes, so that the
 /// refusal goes before the client is told to send the body and before the body takes its room (#140): a method that no
 /// route can name (501), a target that is no path, text that isn't UTF-8, no host, two `host` fields, and one that
-/// differs from `:authority` (400). It also says which bodies a route takes in pieces.
+/// differs from `:authority` (400). It also says which bodies a route takes in pieces, and which no route takes (#232).
 struct HeadRules {
     /// For its routes, which say whose bodies go in pieces.
     shared: Weak<Shared>,
 }
 
+/// The method and the path, still encoded, that a head's route is found by.
+fn route_of(head: &RequestHead) -> Option<(Method, &str)> {
+    let method = Method::parse(std::str::from_utf8(&head.method).ok()?)?;
+    let raw_path = std::str::from_utf8(&head.path).ok()?.split('?').next()?;
+    Some((method, raw_path))
+}
+
 impl HeadCheck for HeadRules {
     fn takes_pieces(&self, head: &RequestHead) -> Option<u64> {
-        let method = Method::parse(std::str::from_utf8(&head.method).ok()?)?;
-        let raw_path = std::str::from_utf8(&head.path).ok()?.split('?').next()?;
+        let (method, raw_path) = route_of(head)?;
         self.shared.upgrade()?.app.pieces_limit(method, raw_path)
+    }
+
+    fn wants_body(&self, head: &RequestHead) -> bool {
+        // `refusal` has let the head through, so it has both, and a server that has gone answers nothing.
+        let (Some((method, raw_path)), Some(shared)) = (route_of(head), self.shared.upgrade()) else { return true };
+        shared.app.has_route(method, raw_path)
     }
 
     fn refusal(&self, head: &RequestHead) -> Option<u16> {

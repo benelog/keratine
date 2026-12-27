@@ -19,7 +19,8 @@
 //! one connection holds about what one HTTP/1.1 connection may, and the oldest body always finishes. The window of that
 //! oldest one, if its head says how long it is, grows with what has come (`grant_windows`). A client that holds its body
 //! back with `expect: 100-continue` is told to send it by an interim 100, once the head is accepted, by the caller's
-//! `HeadCheck` too if it set one, and the body has its room.
+//! `HeadCheck` too if it set one, and the body has its room; or it isn't, where the `HeadCheck` says that the answer
+//! needs no body (`wants_body`).
 //!
 //! A body needn't fit in memory: a request whose head the caller's `HeadCheck` says to give in pieces is given out as
 //! `Event::Head` before its body, and the caller takes that with `take_body` as it comes. What it hasn't taken is held to
@@ -117,6 +118,9 @@ pub enum Event {
     /// A request whose head has come and whose body the `HeadCheck` said to give in pieces: the caller says that it wants
     /// the body with `accept_body` and takes it with `take_body`, or answers without it. One that has no body comes as
     /// `Request`.
+    ///
+    /// Or one whose client waits for a 100 and whose body the `HeadCheck` said that nobody wants: the caller answers it
+    /// without the body, as `accept_body` and `take_body` find none, and what comes of it is dropped.
     Head { stream: u32, head: RequestHead },
     /// A request whose body is longer than `max_body_bytes`, or whose `content-length` says it will be; the rest of
     /// it is dropped, and once the response has ended the stream is reset with `NO_ERROR` (8.1).
@@ -159,6 +163,14 @@ pub trait HeadCheck: Send + Sync {
     /// and that `max_body_bytes` bounds. Asked of each head that isn't refused.
     fn takes_pieces(&self, _head: &RequestHead) -> Option<u64> {
         None
+    }
+
+    /// Whether the answer to a request whose client waits for a 100 needs the body (RFC 9110, 10.1.1). Asked of each such
+    /// head that isn't refused and doesn't end its stream, before its length is held to a limit and before its body takes
+    /// any `Room`. If not, the client gets no 100, and the request is given out at once, as `Event::Head`, for an answer by
+    /// its head alone.
+    fn wants_body(&self, _head: &RequestHead) -> bool {
+        true
     }
 }
 
@@ -228,6 +240,8 @@ enum Early {
     TimedOut,
     Busy,
     Refused(u16),
+    /// Its client waits for a 100, and the answer needs no body.
+    Unwanted,
 }
 
 /// One of the client's streams.
@@ -1548,9 +1562,9 @@ impl ServerConnection {
         let content_length = head.content_length;
         let is_awaited = expects_continue(&head.fields);
         let refusal = self.head_check.as_ref().and_then(|check| check.refusal(&head));
-        let in_pieces = match (&self.head_check, &refusal) {
-            (Some(check), None) if !block.end_stream => check.takes_pieces(&head),
-            _ => None,
+        let (is_wanted, in_pieces) = match (&self.head_check, &refusal) {
+            (Some(check), None) if !block.end_stream => (!is_awaited || check.wants_body(&head), check.takes_pieces(&head)),
+            _ => (true, None),
         };
         let max_body = in_pieces.unwrap_or(self.config.max_body_bytes as u64);
         // What is held of a body in pieces is no more than the stream's window lets the client send.
@@ -1586,6 +1600,8 @@ impl ServerConnection {
         let at = self.streams.len() - 1;
         if let Some(status) = refusal {
             self.give_out_early(at, Early::Refused(status));
+        } else if !is_wanted {
+            self.give_out_early(at, Early::Unwanted);
         } else if content_length.is_some_and(|length| length > max_body) {
             self.give_out_early(at, Early::TooLarge);
         } else if block.end_stream {
@@ -1782,6 +1798,7 @@ impl ServerConnection {
             Early::TimedOut => Event::TimedOut { stream: id, head },
             Early::Busy => Event::Busy { stream: id, head },
             Early::Refused(status) => Event::Refused { stream: id, head, status },
+            Early::Unwanted => Event::Head { stream: id, head },
         });
     }
 

@@ -7,7 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::Arc;
 use std::thread;
@@ -369,12 +369,58 @@ fn keratines_server_refuses_by_the_head_before_the_source_is_asked() {
             assert_eq!(way.upload(&client, &at(path), body).unwrap().status(), status, "{:?}: {}", way, path);
             assert_eq!(telling.asked.load(Ordering::SeqCst), 0, "{:?}: {}", way, path);
         }
+        // By a path that no route has, and by one that has another method, whatever the body's length (#232).
+        for (path, status, allow) in [("/nothing", 404, None), ("/made", 405, Some("GET, HEAD"))] {
+            for length in [Some(5), Some(1 << 30), None] {
+                let (telling, body) = Told::body(length);
+                telling.tell(Some(b"hello".to_vec()));
+                let response = way.upload(&client, &at(path), body).unwrap();
+                assert_eq!((response.status(), response.header("Allow")), (status, allow), "{:?}: {} {:?}", way, path, length);
+                assert_eq!(telling.asked.load(Ordering::SeqCst), 0, "{:?}: {} {:?}", way, path, length);
+            }
+        }
         for length in [Some(300_000), None] {
             let chunks = whole.chunks(65_536).map(|chunk| chunk.to_vec()).collect();
             assert!(way.upload(&client, &at("/mirror"), pieces(length, chunks)).unwrap().body() == whole.as_slice());
         }
         assert!(send(way, &client, &at("/mirror").body(whole.clone())).unwrap().body() == whole.as_slice());
         assert!(is_brief(started), "{:?}: {:?}", way, started.elapsed());
+    }
+    server.stop();
+}
+
+#[test]
+fn the_filters_answer_a_request_that_waits_where_no_route_takes_it() {
+    let page = "https://app.example.com";
+    let mut app = keratine::App::new();
+    let bytes = Arc::new(AtomicUsize::new(0));
+    let found = bytes.clone();
+    app.before(move |req: &keratine::Request| {
+        found.fetch_add(req.body().len(), Ordering::SeqCst);
+        Ok(None)
+    });
+    keratine_cors::Cors::origins(&[page]).methods(&[keratine::Method::Put]).add_to(&mut app);
+    // It refuses all that the preflight's answer doesn't come before.
+    app.before(|_: &keratine::Request| Err::<Option<keratine::Response>, _>(keratine::HttpError::unauthorized("log in first")));
+    app.get("/made", |_: &keratine::Request| Ok(keratine::Response::text("made")));
+    app.config(keratine::ServerConfig { http2: true, workers: 4, ..keratine::ServerConfig::default() });
+    let server = app.start_at("127.0.0.1:0").unwrap();
+    for way in WAYS {
+        let client = client(way, Duration::from_secs(LONG));
+        for path in ["/nothing", "/made"] {
+            for (method, status) in [("OPTIONS", 204), ("PUT", 401)] {
+                let request = asking(method, &url(server.port(), path)).header("Origin", page).header("Access-Control-Request-Method", "PUT");
+                let (telling, body) = Told::body(Some(5));
+                telling.tell(Some(b"hello".to_vec()));
+                telling.tell(None);
+                let response = way.upload(&client, &request, body).unwrap();
+                assert_eq!((response.status(), response.header("Access-Control-Allow-Origin")), (status, Some(page)), "{:?}: {} {}", way, method, path);
+                assert_eq!(response.header("Access-Control-Allow-Methods").is_some(), method == "OPTIONS");
+                // After a 2xx the client may send its body all the same, which the server drops: no filter has seen it.
+                assert!(status == 204 || telling.asked.load(Ordering::SeqCst) == 0, "{:?}: {} {}", way, method, path);
+                assert_eq!(bytes.load(Ordering::SeqCst), 0, "{:?}: {} {}", way, method, path);
+            }
+        }
     }
     server.stop();
 }

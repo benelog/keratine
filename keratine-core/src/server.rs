@@ -2707,7 +2707,8 @@ fn help(shared: &Shared, config: &ServerConfig, own: usize, tokens: &mut Vec<u64
 enum Due {
     /// A whole request.
     Request(Conn, Head, Vec<u8>),
-    /// A request whose handler takes the body as it comes, up to so many bytes, once its head has come.
+    /// A request whose handler takes the body as it comes, up to so many bytes, once its head has come; or one that no
+    /// route takes, which is answered without its body.
     Upload(Conn, Head, u64),
 }
 
@@ -2734,7 +2735,8 @@ fn request_of(conn: &Conn, head: &Head, body: Vec<u8>) -> Request {
     request
 }
 
-/// Runs the handler of a request whose body goes to a sink, and gives the sink what has come of the body already.
+/// Runs the filters and the handler of a request whose body goes to a sink, and gives the sink what has come of the body
+/// already; or the filters alone of one that no route takes, whose answer has no sink.
 fn begin_upload(shared: &Shared, mut conn: Conn, head: Head, limit: u64) -> Option<Due> {
     // Past the first request, the preface is an HTTP/1.1 request like any other.
     conn.opening = None;
@@ -3065,7 +3067,8 @@ enum Failure {
 enum Step {
     /// A whole request.
     Ready(Head, Vec<u8>),
-    /// The head of a request whose handler takes the body as it comes, and the most bytes that it may have.
+    /// The head of a request whose handler takes the body as it comes, and the most bytes that it may have; none for one that
+    /// no route takes and whose client waits to be told to send its body.
     Upload(Head, u64),
     /// More bytes are needed.
     Wait,
@@ -3139,6 +3142,12 @@ fn advance(conn: &mut Conn, app: &App) -> Step {
         };
         let has_body = head.is_chunked || head.content_length.unwrap_or(0) > 0;
         let raw_path = head.target.split('?').next().unwrap_or_default();
+        let is_waiting = has_body && head.expects_continue && conn.inbox.len() == 0;
+        // No route takes its body, so its client isn't told to send it (RFC 9110, 10.1.1), and nothing of it is held or held
+        // to a limit: the filters run on the head, and the router's answer follows (#232).
+        if is_waiting && !app.has_route(head.method, raw_path) {
+            return Step::Upload(head, 0);
+        }
         if let Some(limit) = if has_body { app.pieces_limit(head.method, raw_path) } else { None } {
             let length = if head.is_chunked { usize::MAX } else { head.content_length.unwrap_or(0) };
             if !head.is_chunked && length as u64 > limit {
@@ -3158,7 +3167,7 @@ fn advance(conn: &mut Conn, app: &App) -> Step {
         if !head.is_chunked && !conn.held.grow_to(head.content_length.unwrap_or(0)) {
             return Step::Refuse(Failure::Answer(Status::SERVICE_UNAVAILABLE), Some(Asked::of(&head)));
         }
-        if has_body && head.expects_continue && conn.inbox.len() == 0 && !send_continue(&mut conn.link) {
+        if is_waiting && !send_continue(&mut conn.link) {
             return Step::Refuse(Failure::Closed, None);
         }
         conn.phase = Phase::Body(head, Vec::new());

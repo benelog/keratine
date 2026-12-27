@@ -171,7 +171,7 @@ impl Routes {
 
     /// A filter that runs before routing, for every path under the group's prefix and the prefix itself, whether or not
     /// a route is there and wherever it was registered. An outer group's run before an inner one's, and those of one
-    /// prefix in the order they were added.
+    /// prefix in the order they were added. `App::before` says when it finds the request's body empty.
     pub fn before<F>(&mut self, filter: F) -> &mut Routes
     where
         F: Fn(&Request) -> BeforeResult + Send + Sync + 'static,
@@ -240,6 +240,10 @@ impl Routes {
 
     pub(crate) fn find(&self, method: Method, raw_path: &str) -> Lookup<'_> {
         self.router.find(method, raw_path)
+    }
+
+    pub(crate) fn has_route(&self, method: Method, raw_path: &str) -> bool {
+        self.router.has_route(method, raw_path)
     }
 
     /// Whether any route takes its body in pieces.

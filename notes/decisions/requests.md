@@ -204,7 +204,7 @@ Every other route is as it was, with its body in memory whole within `max_body_b
 The 413 for a `Content-Length` past the route's limit and the 503 for want of room come first, as for any body, before a filter runs.
 Then `before` filters, `guarded` and the handler run, with an empty `body()`, so a client with no right to upload is refused before it has sent anything.
 `100 Continue` goes out only once the handler has given a sink, over both protocols, so a client that waits for it never sends a body that nobody takes.
-For a body in memory the 100 comes before the filters, since they run once it has come; that is unchanged.
+For a body in memory the 100 comes before the filters, since they run once it has come, unless no route takes the body ("A body that no route takes (#232)" below).
 A request with no body goes the way of every other, and its sink gets `finish` with no piece before it.
 
 **A handler that answers before the body has come**, or fails, or a body that passes the limit midway, leaves bytes on their way.
@@ -347,3 +347,68 @@ With the growth not counted it failed with `4128705 left, 65535 counted`, and wi
 `kera-h2/src/server_tests.rs` has the protocol's side, `keratine-tls` a body of 12 MB over TLS and in cleartext, and `keratine-otel` the statements of two uploads that share workers, each in its own request's span.
 
 **Measured** with `example-stream`'s `/sha256`, which hashes what `curl -T` sends, on 25 December 2026: 1 GiB arrived whole, by its `sha256sum`, over HTTP/1.1 with a length and in chunks and over HTTP/2, in a server whose resident memory never passed 6.1 MB, and a hundred slow uploads at once left its 32 workers free to answer `/` in half a millisecond ("A 1 GiB upload, taken as it comes (#188)" in `load.md`).
+
+## A body that no route takes (#232)
+
+A request with `Expect: 100-continue` that no route takes, for its path or for its method, is answered by its head: the filters run on it with an empty body, the router's 404, 405 or `OPTIONS`' 204 follows, and no 100 goes out.
+Until #232 it got its 100 and sent its whole body before the filters ran, and only then the 404, so a client that had mistyped the path of an upload sent all of it for nothing, and one that made the body as it went could not send it again.
+RFC 9110 (10.1.1) has a server answer at once with a final status if the method, the target and the header section are enough to tell it, as they are here: no body changes what the router says.
+
+**It goes the way of an upload that its handler refuses.**
+`Router::has_route` is asked at the head, only for a request that waits, and `App::begin` then runs all that a request passes, in the order that it always has: observers, `before` filters from the outside in, the router, `on_error`, `after` filters, the log and the observers again.
+So a filter's 401 still comes in place of the 404 that would tell a client what exists, a CORS preflight is answered, and a filter that answers such a path itself does so.
+The server decides only when `begin` runs and with what body, and never writes a 404 of its own.
+
+**What a `before` filter finds of the body.**
+It is empty for such a request, where it was whole, and so it is for an `after` filter, an error page and an observer.
+A filter that answers such a path from the body, or checks a signature over it before the router looks, finds nothing there if the client waits; such a path wants a route, for which the body comes as before.
+Nothing else tells the filter, but it can read the field and see that `body()` is empty.
+
+Only a request that waits is answered so:
+
+- **Without the field** the body is on its way, and the request is handled as before, its body read whole and the filters given it.
+  Answering it at the head would save its room in `max_buffered_bytes` and cost an HTTP/1.1 connection that is kept now, and every filter would have to do without the body of every such request, where now only those do whose client asked.
+- **With the field, but with some of its body behind its head already**, over HTTP/1.1: the client doesn't wait, so it got no 100 before and is handled as one without the field, its connection kept.
+  Over HTTP/2 the head is judged alone, in its own frame, as the 100 was sent there without a look at what followed, so such a request is answered by its head as well; what came of the body is dropped, and the connection goes on in any case.
+- **HTTP/1.0** has no 100, and its field is ignored (#135).
+
+**Its length and its room are no matter.**
+Such a request got a 413 for a `Content-Length` past `max_body_bytes`, or a 503 when `max_buffered_bytes` had no room, before any filter ran.
+Now it gets the filters' answer or the router's, since nothing of its body is held.
+An upload is mostly longer than `max_body_bytes`, so the 413 had whoever mistyped its path look for a limit, where the path was what was wrong.
+
+**After the answer** an HTTP/1.1 connection closes, as after an upload that is refused before its body came, since the head announced a body and the server can't tell what follows from it; HTTP/2 stops the stream with `NO_ERROR` and goes on.
+
+Over HTTP/2 the way there is a method of `kera_h2::HeadCheck`, `wants_body`, which `open` asks of a head that waits, before the length and the room, and whose default is yes.
+What it doesn't want is given out as `Event::Head`, and the stream drops its DATA as after a refusal.
+
+Rejected:
+
+- *A 404 from the head, before the filters*: the 401, the preflight, the `after` filters, `on_error` and the observers would all be passed over.
+- *The same for every request with a body*, waiting or not: above.
+- *A filter that says that it wants the body*, as `before_whole` beside `before`: every request that waits would have to look for such a filter on its path, and it would bring back the whole body for a 404, for a filter that nobody has asked for; it can be added beside this if someone does.
+- *`takes_pieces` giving such a head a limit without end*, with nothing new in `kera-h2`: a body in pieces takes room for its window, so the 404 would be a 503 when there is none, and always for a body longer than the whole of `max_buffered_bytes`, where that is less than a window.
+
+**A route that takes its body whole, and whose `before` filter answers 401, isn't served by this.**
+The filters would have to run before the 100 and the handler after the body, and a filter that checks a signature over the body, as a webhook's does, would find it empty on a path that has a route, where this leaves it whole.
+So it needs what was rejected above, a filter that says whether it needs the body, and `begin` in two halves, with an observer's `set_aside` between them; a route that has to refuse before the body comes can be an `App::upload` meanwhile.
+
+**Tests.**
+`keratine-core/src/unrouted_tests.rs` asks over both protocols with a client that sends its head and reads.
+It reads the 404, the 405 and the 204 with their `Allow` and no 100, of a short body, a long one and one of no known length, while another request's body holds all the room; compares all that such a request passes, note by note, with what the same one passes once its body has come; and has each of the requests that are handled as before.
+`kera-h2`'s `a_body_that_the_caller_does_not_want_is_not_asked_for` has the protocol's side.
+`keratine-client/src/continue_tests.rs` has the client leave its source unasked, and `keratine-cors`' own filter answer a preflight, by a thread and by a future over both protocols.
+Bugs were planted, one at a time with the crates unproved:
+
+| Bug | What failed |
+|---|---|
+| The client is asked for the body (one bug for each protocol) | `a_client_that_waits_is_answered_by_its_head_where_no_route_takes_the_body`, `it_passes_what_it_passed_once_its_body_had_come` and the client's two, and over HTTP/2 also `a_stream_answered_by_its_head_is_stopped_with_no_error` and `kera-h2`'s |
+| The server answers 404 itself, with no filter (one for each) | the same, but for the stream that is stopped, which it is |
+| Only a path without a route counts, or only a method without one | the first two, and the client's two |
+| The answer comes after the length is looked at, over HTTP/1.1, or the length and the room, over HTTP/2 | the first and one of the client's, by a 413 and a 503 |
+| A request without the field is answered so too (one for each), or one whose body came with its head | `one_that_waits_for_nothing_is_answered_once_its_body_has_come` |
+| The `before` filters, the `after` filters, `on_error` or the observers are passed over (four bugs) | `it_passes_what_it_passed_once_its_body_had_come` |
+
+The tests here and the client's two ran ten times with 24 of each at once on two processors beside eight busy loops, 1,680 runs without a failure.
+Against `example-stream` on 27 December 2026, `curl` 8.18.0 with `Expect: 100-continue` and a file of 64 MiB read the 404 of a path with no route and the 405 of `/export`, with its `Allow`, with no 100 before either, over HTTP/1.1 and with `--http2-prior-knowledge`; `/sha256` still gave its 100, took the file and gave its hash.
+`//keratine-client:upload --expect` got the same 404 and 405 over HTTP/1.1 with 0 bytes read of the file.
