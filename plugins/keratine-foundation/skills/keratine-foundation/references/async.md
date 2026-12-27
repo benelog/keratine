@@ -73,6 +73,7 @@ Start it after `std::signal::Signals::new` or Keratine's `Shutdown::subscribe`, 
 | `stream.write_all(bytes, limit).await` | Writes all |
 | `stream.try_read(&mut buffer)`, `stream.try_write(bytes)` | The same without waiting: `ErrorKind::WouldBlock` |
 | `stream.wait(Interest::Read, limit).await` | Waits until a try is worth it; also `Interest::Write` and `Interest::Either` |
+| `Stall::new(limit)`, `stall.took()`, `stall.is_over(tried)`, `stall.next_try()`, `Stall::slice(limit)` | For a loop over `try_write` under a limit: `took` after a write that went, `is_over` of the `Instant` before one that found no room, and else `wait` until `next_try` at most; `slice` is the write timeout for a socket that blocks |
 | `Budget::new()`, `budget.pause().await`, `budget.spend(bytes)`, `budget.renew()` | For a loop over `try_read`: `pause` before each try, `spend` what it found, `renew` after a `wait` |
 | `stream.get_ref()` | The `std::net::TcpStream`, for `set_nodelay`, `peer_addr` and `shutdown`; leave it non-blocking |
 
@@ -80,6 +81,8 @@ Start it after `std::signal::Signals::new` or Keratine's `Shutdown::subscribe`, 
 - **TLS, or any layer that takes and gives bytes,** goes on top by `read` and `write`, or by `try_read`, `try_write` and `wait`; `kera_tls::ClientConnection` is TLS in that shape ([tls.md](tls.md#clientconnection)), where `kera_tls::connect` needs a stream that blocks.
 - **A `Limit` is a name and a length**, `Limit::new("read_timeout", Duration::from_secs(30))`, or `None` to wait as long as the kernel does.
   It holds one wait for the peer, and begins again when a byte gets through; `timeout` holds the whole of a future.
+- **`write` and `write_all` give up a peer that takes nothing for the limit**, up to a fifth later and 2 s at most, or some 0.4 s under a limit of a second or two, and never one that takes a little at a time.
+  `wait(Interest::Write, limit)` does: Linux says that there is room only once a third of the socket's buffer is free, so a loop over `try_write` keeps a `Stall`.
 - **`ran_out(&error)`** says that it was a `Limit`, and not the kernel's `ETIMEDOUT`, whose kind is `TimedOut` too.
 
 ## What to know

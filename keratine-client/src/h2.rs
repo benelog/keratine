@@ -29,7 +29,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use kera_async::{Budget, Interest, Reactor, Sleep, Wait};
+use kera_async::{Budget, Interest, Reactor, Sleep, Stall, Wait};
 use kera_h2::{Field, H2Error};
 
 use crate::body::{thread_waker, wait_for_source, woken_or, BodyLength, RequestBody};
@@ -74,8 +74,8 @@ struct Shared {
     mid_record_since: Option<Instant>,
     /// How long the server may take nothing of the outbox.
     write_timeout: Duration,
-    /// Since when it has taken nothing, if something waits there.
-    stuck_since: Option<Instant>,
+    /// How long it has taken nothing, if something waits there.
+    stuck: Option<Stall>,
     /// The futures that wait.
     sleepers: Vec<Sleeper>,
     /// The last sleeper's number.
@@ -131,9 +131,9 @@ impl Shared {
         match sent {
             Ok(count) => {
                 if self.connection.unsent() == 0 {
-                    self.stuck_since = None;
-                } else if count > 0 || self.stuck_since.is_none() {
-                    self.stuck_since = Some(Instant::now());
+                    self.stuck = None;
+                } else if count > 0 || self.stuck.is_none() {
+                    self.stuck = Some(Stall::new(self.write_timeout));
                 }
                 Ok(())
             }
@@ -234,30 +234,36 @@ impl Shared {
         }
     }
 
-    /// When the connection fails unless something comes or goes: part of a TLS record waits for the rest for no longer
-    /// than `read_timeout`, and the outbox for the server for no longer than `write_timeout`. A thread that writes the
-    /// outbox has its own timeout.
-    fn stalls_at(&self) -> Option<Instant> {
+    /// How long the server has taken nothing of the outbox. A thread that writes it counts that by itself.
+    fn stalled(&self) -> Option<Stall> {
+        self.stuck.filter(|_| !self.connection.is_lent())
+    }
+
+    /// When a future that waits looks again though nothing has come: to try whether the server has taken some of the outbox,
+    /// which Linux doesn't tell at once, and at the end of `read_timeout` for the rest of a TLS record.
+    fn looks_again_at(&self) -> Option<Instant> {
         let read = self.mid_record_since.and_then(|since| since.checked_add(self.read_timeout));
-        let written = self.stuck_since.filter(|_| !self.connection.is_lent()).and_then(|since| since.checked_add(self.write_timeout));
-        match (read, written) {
-            (Some(read), Some(written)) => Some(read.min(written)),
-            (read, written) => read.or(written),
+        let write = self.stalled().map(|stall| stall.next_try());
+        match (read, write) {
+            (Some(read), Some(write)) => Some(read.min(write)),
+            (read, write) => read.or(write),
         }
     }
 
-    /// Fails the connection if it has stalled.
+    /// Fails the connection if it has stalled: part of a TLS record has waited for the rest for `read_timeout`, or the
+    /// outbox for the server for `write_timeout`, and there is no room for any of it now either.
     fn check_stall(&mut self) {
-        let now = Instant::now();
-        if self.failure.is_some() || self.stalls_at().is_none_or(|at| now < at) {
+        if self.failure.is_some() {
             return;
         }
-        let is_mid_record = self.mid_record_since.is_some_and(|since| now.saturating_duration_since(since) >= self.read_timeout);
-        self.fail(if is_mid_record {
-            ClientError::Io(String::from("a TLS record of the HTTP/2 connection stopped halfway"))
-        } else {
-            ClientError::TimedOut(Phase::Write)
-        });
+        if self.mid_record_since.is_some_and(|since| since.elapsed() >= self.read_timeout) {
+            self.fail(ClientError::Io(String::from("a TLS record of the HTTP/2 connection stopped halfway")));
+            return;
+        }
+        let tried = Instant::now();
+        if self.stalled().is_some_and(|stall| stall.is_over(tried)) && self.flush().is_ok() && self.stuck.is_some_and(|stall| stall.is_over(tried)) {
+            self.fail(ClientError::TimedOut(Phase::Write));
+        }
     }
 
     /// Whether no caller holds a stream of the connection. A stream is held from `open_stream` until it is released,
@@ -367,7 +373,7 @@ impl H2Connection {
             read_timeout: config.head_timeout,
             mid_record_since: None,
             write_timeout: config.write_timeout,
-            stuck_since: None,
+            stuck: None,
             sleepers: Vec::new(),
             last: 0,
             waiting_threads: 0,
@@ -442,7 +448,7 @@ impl H2Connection {
             let written = self.tcp.write_waiting(&lent, &mut 0);
             shared = self.lock()?;
             shared.connection.take_back();
-            shared.stuck_since = None;
+            shared.stuck = None;
             shared.has_news = true;
             match written {
                 // What others have put there meanwhile.
@@ -793,9 +799,9 @@ impl Changes<'_> {
                 (None, deadline) => {
                     let interest = shared.interest();
                     self.key = Some(shared.add_sleeper(self.waits_for, interest, waker));
-                    let until = match (deadline, shared.stalls_at()) {
-                        (Some(deadline), Some(stalls_at)) => Some(deadline.min(stalls_at)),
-                        (deadline, stalls_at) => deadline.or(stalls_at),
+                    let until = match (deadline, shared.looks_again_at()) {
+                        (Some(deadline), Some(again)) => Some(deadline.min(again)),
+                        (deadline, again) => deadline.or(again),
                     };
                     Look::Sleeps { interest, until }
                 }

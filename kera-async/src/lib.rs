@@ -27,6 +27,8 @@
 //!   its bytes are read holds no server's worker; see `Budget`.
 //! - **A time limit has a name,** such as the setting that it came from, and the error says it: `nothing came for 30 s
 //!   (read_timeout)`.
+//! - **A peer that takes a little at a time is not one that takes nothing,** though Linux tells a writer only of the room
+//!   of a third of its buffer, so a write under a limit tries for itself meanwhile; see `Stall`.
 //!
 //! The proof says that all of this is memory safe. It doesn't say that a future that waits is woken: tests look for that.
 //! `notes/decisions/async.md` ("What a future waits for: `kera-async` (#204)") in Keratine's repository says why it is
@@ -39,6 +41,7 @@ mod budget;
 mod limit;
 mod names;
 mod reactor;
+mod stall;
 mod system;
 mod tcp;
 mod timer;
@@ -50,5 +53,6 @@ pub use block_on::block_on;
 pub use budget::Budget;
 pub use limit::{ran_out, Elapsed, Limit};
 pub use reactor::{Reactor, ReactorConfig, Waits};
+pub use stall::Stall;
 pub use tcp::{Interest, TcpStream, Wait};
 pub use timer::Sleep;

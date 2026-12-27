@@ -1,6 +1,6 @@
 //! One connection to a database server, over TCP or TLS, whose waits block or are futures.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::net::ToSocketAddrs;
 
 use kera_async::{Reactor, TcpStream};
@@ -217,7 +217,7 @@ impl Wire {
         self.check()?;
         self.is_writing = true;
         let sent = match &mut self.stream {
-            Stream::Blocking(socket) => socket.write_all(bytes).and_then(|()| socket.flush()),
+            Stream::Blocking(socket) => socket.write_all(bytes),
             Stream::Waiting(stream) => stream.write_all(bytes, waiting(self.limit)).await,
         };
         let sent = sent.map_err(|error| match self.limit {

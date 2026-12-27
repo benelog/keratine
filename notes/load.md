@@ -1971,3 +1971,17 @@ HANDLERS check URL
 taskset -c 4-7 HANDLERS service 18214 &
 WARM=3 tools/workers/measure.py '/async/call?ms=100' 6 1000 0-3 4-7 LOAD 'HANDLERS serve 18203 {} URL http://127.0.0.1:18214' '32 4' '1024 4'
 ```
+
+## Writes that are stuck (#233)
+
+Measured on 27 December 2026 from 23:03 to 23:08 on the 8-core laptop of #193, while the load average fell from 50 to 1 as other sessions' tests ended.
+A program built at O3 with no proof, not kept, had one future for each of N connections on the loopback, each in the middle of `kera_async::TcpStream::write_all` to a peer that reads nothing, with buffers of 4 KiB on both ends, and polled each on one thread when its waker said so.
+The processor time is that of all threads of the program, from `/proc/self/task/*/schedstat`, over 10 s that began 2 s after the writes, and each cell has six runs, or three without a limit.
+
+| Stuck | Limit | Tries a second | Processor time a second | A try |
+|---|---|---|---|---|
+| 1,000 | None | 0 | 0.03 ms | |
+| 1,000 | 30 s | 1,000 | 19 to 36 ms | 19 to 36 µs |
+| 10,000 | 30 s | 10,000 | 93 to 108 ms | 9 to 11 µs |
+
+A try is a timer that ends, a wake of the reactor's thread and one of the polling thread, a `sendto` that finds no room, and two `epoll_ctl`; with ten times as many the wakes are shared.

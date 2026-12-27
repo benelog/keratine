@@ -45,6 +45,7 @@ It passed once more over both halves that day, against PostgreSQL 17.12 with `ho
 The check of a deadlock came to have each transaction wait until the other holds its row, since over TLS one was done before the other had logged in.
 It passed again over both halves that day, against PostgreSQL 17.12 in plain TCP, after the message that names a limit came to be made in one place for both (#223).
 It passed once more over both halves that day, against PostgreSQL 17.12 in plain TCP, and over TLS 1.3 with `hostssl` alone and `sslmode=verify-full`, after the CA's file moved to `kera_tls::CaFile` (#229); another CA's file, the system bundle, a file that doesn't exist and plain TCP were refused as before.
+It passed once more over both halves on 27 December 2026, against PostgreSQL 17.12 in plain TCP, after a server that takes a statement a little at a time came not to be given up (#233).
 
 | Path | URL's query | Result |
 |---|---|---|

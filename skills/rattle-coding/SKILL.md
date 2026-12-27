@@ -309,10 +309,15 @@ The first builds refused nothing in the dialect code: every lesson about the pro
   The sixth field of the socket's line is `02:` and the hundredths of a second, in hexadecimal, until the next probe, which a test in the server's process reads.
 - **A `write_all` under `set_write_timeout` can take several times the limit.**
   Linux gives a write that ran out of time as a short one, `Ok` with a smaller count, if a part of it went into the buffers first, and `write_all` then writes the rest with the whole limit again: 40 MiB to a server that read nothing, in writes of 64 KiB, took 6.3 s under a limit of 2 s (#163).
-  `Socket` in `keratine-db-wire` takes a short write after the limit's length for the timeout that it is.
-  A client that took a short write for the timeout gave up a server that takes little, since Linux wakes a writer only once a third of its buffer is free; `Tcp::write_waiting` in `keratine-client` waits in slices of the limit instead, and asks whether any of them got something (#230).
+  To take a short write after the limit's length for the timeout, as `keratine-db-wire` did until #233, gives up a server that takes a little at a time, since Linux wakes a writer only once a third of its full buffer is free.
+  The remedy is slices: `set_write_timeout(Some(Stall::slice(limit)))`, and `kera_async::Stall` to say when a try that got nothing is the end; a future that waits with `Interest::Write` needs the same, and `kera_async::TcpStream::write` does it (#233).
 - **A full socket has room for a little more a fifth of a second later, though nobody reads.**
   Linux probes the window then and sends what still fits, 47,164 bytes on the loopback, so a write that finds room at the end of a limit doesn't show that the server took anything in it (#230).
+- **A server that reads slowly isn't seen to until its window opens, a good part of its buffer at a time.**
+  One with `SO_RCVBUF` at 65,536 that read 32 KiB each 2.4 s let nothing go for over 4 s, and one at 16,384 that read 4 KiB each third of a second let some go in time, so a test of a slow reader makes the buffer small beside its steps, and raises it again for the rest, which would take minutes (#233).
+- **A test of a time limit on a full socket counts from when the socket was full.**
+  `/proc/net/tcp`'s fifth field tells how much Linux holds; counted from the call, sealing 14 MiB for TLS in a dev build came on top, and at a load of 300 took longer than the limit under test (#233).
+  Look at every line with the peer's address and port, since the first may be a connection of a minute ago that had the same port, in `TIME_WAIT` and holding nothing.
 - **A test that needs a little room in a full socket is tried against the bug first, many times.**
   To have the server write 24 bytes into a socket that Linux doesn't call writable yet (#145), the client reads a part of what waits, and with buffers near the loopback's segments of 64 KiB that made room in 4 runs of 12, while 512 KiB to send, 128 KiB to receive and a read of 128 KiB made it in every run.
   One read of 1 KiB before the response had filled the sockets took the catch from 10 runs of 10 to none, and `keratine-core`'s `sweep` fills the room again within 250 ms, so the write under test has to follow the read at once.

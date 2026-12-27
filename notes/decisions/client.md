@@ -67,42 +67,35 @@ Once `kera-ecc` had P-384, it fetched `https://github.com/` and `https://example
 `write_timeout` is for a server that takes no more of a request, and calls that block held to it only in part: a request of 40 MiB to a server that read nothing was given up after 6.3 s with a limit of 2 s, where a future gave it up after 2.2.
 Linux gives a write that ran out of time after a part of it had gone into the socket's buffer as a short one and no error, the client took that for progress, and the next write waited as long again.
 
-**A thread waits in slices**, `Tcp::write_waiting` in `connection.rs`, for a request over HTTP/1.1, for the outbox of an HTTP/2 connection and for what TLS sends by itself.
-The socket's own timeout is a tenth of `write_timeout`, a second at most, and the client keeps the time since the server last took anything.
+**It waits in slices of the limit, and tries again after each**, by `kera_async::Stall`: `stalls.md` ("A write under a limit: `Stall` (#233)") has the rule, what it costs and what was rejected.
+#230 found it for the calls that block, and #233 took it to the futures, which waited for Linux's wake alone.
 
-- *A short write is progress, at its end.*
-  What it took may have gone at the start of its slice, so the time that is counted is off by a slice at most, and not by the whole limit.
-- *A write that gets nothing is a wait, and no failure yet.*
-  The request is given up when a write that began after the limit was over got nothing: a new write takes any room that there is, so the server has taken nothing all the while.
-  A call that blocks may so be given up two slices late, at 2.4 s for a limit of 2, or 32 for 30.
-- *A server that takes a little at a time is not given up.*
-  Linux wakes a writer only once a third of the full buffer is free, which is over 800 KiB of the 2.5 MiB that a socket on the loopback begins with, and a slow server may not get so far within the limit; the next slice's write finds what room it made.
+- *A thread* waits in `Tcp::write_waiting` in `connection.rs`, for a request over HTTP/1.1, for the outbox of an HTTP/2 connection and for what TLS sends by itself.
+  The socket's own timeout is a tenth of `write_timeout`, a second at most.
+- *A future over HTTP/1.1* waits in `send_waking` for a body in memory, and in `Upload::send_async` for one that is made.
+- *A future over HTTP/2* looks at its connection after each slice while the outbox waits for the server, and tries for all who share it.
+- *Each gives up late by a slice or two*, at 2.4 s for a limit of 2, or 32 for 30.
+- *A server that takes a little at a time is not given up*, however long its request takes.
 - *A write that comes back at once needs no rule of its own.*
   A future that begins to watch a connection's socket has it not block for a moment, in which a thread's write gets nothing at once; it is one more write that got nothing before the time was over.
 
-What was rejected:
+*A deadline for the whole request* was rejected, which would cut a large body on a slow network.
 
-- *The remedy of `keratine-db-wire` (#163)*: parts of 64 KiB, each with the whole limit, and a short write that took as long is the timeout.
-  It gave up the server that takes a little at a time, at the end of the first limit, since a part whose rest waits for a third of the buffer is short however much the server took.
-- *The same with a last try, without waiting, before the request is given up.*
-  It passed that server, and held a server that takes nothing for twice the limit again.
-  A server's kernel takes a little more after the client's buffer is full, though nobody reads: on the loopback a full socket had room for 47,164 bytes more at 0.04 s and at 0.25 s, the second when Linux probed the window, and for none after that.
-- *A deadline for the whole request*, which would cut a large body on a slow network.
+A body that is made as it is sent (#221) over HTTP/1.1 has a thread wait in slices of 50 ms, and did from the start, since it listens for an answer meanwhile.
 
-A body that is made as it is sent (#221) over HTTP/1.1 has waited in slices of 50 ms from the start, since its thread listens for an answer meanwhile, and gave up on time already.
-
-**What the tests say** (`stall_tests.rs`), each by a thread, over HTTP/1.1 and HTTP/2, in cleartext and over TLS, with a limit of 4 s and a server whose receive buffer is small and fixed: one that takes nothing is given up with `TimedOut(Phase::Write)` before 7 s, for a body in memory and for one made as it is sent; one that takes 32 KiB each 400 ms for 6.8 s, and one that takes 2 MiB each 2.4 s, then get the rest of 14 MiB, byte for byte.
-Bugs were planted, one at a time with the crate unproved, and refused:
+**What the tests say** (`stall_tests.rs`), each by a thread and by a future, over HTTP/1.1 and HTTP/2, in cleartext and over TLS, with a limit of 4 s and a server whose receive buffer is small and fixed.
+One that takes nothing is given up with `TimedOut(Phase::Write)` within 7 s of the socket's being full, for a body in memory and for one made as it is sent.
+Three slow ones get all of 14 MiB, byte for byte, once they take the rest as it comes: one takes 32 KiB each 400 ms for 6.8 s, for both kinds of body, one 2 MiB each 2.4 s, and one 4 KiB each 333 ms for 10 s.
+#230 planted these bugs, one at a time with the crate unproved, and `stalls.md` has those of #233:
 
 | Bug | Refused by |
 |---|---|
-| A write waits for the whole limit, as before | The server that takes nothing: over all four, for a body in memory; over HTTP/2, for one that is made |
-| The remedy of `keratine-db-wire` | The server that takes a little, over HTTP/1.1, and the one that takes nothing, over HTTP/2 |
+| A thread's write waits for the whole limit, as before | The server that takes nothing: over all four, for a body in memory; over HTTP/2, for one that is made |
+| Parts of 64 KiB, of which a short one that took the limit is the timeout, as the drivers had it (#163) | The server that takes a little, over HTTP/1.1, and the one that takes nothing, over HTTP/2 |
 | The limit is for a whole write of the outbox | Both slow servers, over HTTP/2, where the outbox has all of the body |
 | The first slice that gets nothing is the end | All of them, and `a_write_that_came_back_at_once_goes_on` |
 
-On 27 December 2026 `bazel run //keratine-client:live_check` and that of `keratine-libsql` against `sqld` 0.24.33 passed with it.
-A future still waits for Linux's wake alone, so one gives up a server that takes less than a third of the buffer within the limit.
+On 27 December 2026 `bazel run //keratine-client:live_check` and that of `keratine-libsql` against `sqld` 0.24.33 passed with it, first with the threads' part and then with the futures'.
 
 ### `ClientError` as a `std::error::Error` (#170)
 

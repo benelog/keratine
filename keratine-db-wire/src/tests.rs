@@ -1,6 +1,8 @@
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::task::Context;
 use std::thread::JoinHandle;
@@ -125,9 +127,10 @@ fn the_servers_end_is_told_from_a_cut() {
 fn a_wait_that_runs_out_names_its_limit_and_the_server() {
     over_both(|reactor| {
         for over_tls in [false, true] {
+            let (told, ends) = channel::<()>();
             let (port, served) = server(move |stream| {
                 let _kept = if over_tls { Err(secured(stream)) } else { Ok(stream) };
-                std::thread::sleep(Duration::from_millis(2500));
+                let _ = ends.recv();
             });
             let mut wire = run(reactor, connect(reactor, port, over_tls)).unwrap();
             wire.set_limit(Some(Limit::ReadTimeout(Duration::from_millis(300))));
@@ -140,8 +143,133 @@ fn a_wait_that_runs_out_names_its_limit_and_the_server() {
             let refused = run(reactor, wire.write_all(b"more")).unwrap_err();
             assert_eq!(refused.message(), stuck.message());
             drop(wire);
-            assert!(started.elapsed() < Duration::from_millis(2000), "{:?}", started.elapsed());
+            // `a_server_that_takes_nothing_is_given_up_after_one_limit` holds the write to its time, which this leaves to a busy
+            // machine's sealing.
+            assert!(started.elapsed() < Duration::from_millis(3000), "{:?}", started.elapsed());
+            drop(told);
             served.join().unwrap();
+        }
+    });
+}
+
+/// The limit of the tests of a server that takes little or nothing, long enough that a busy scheduler doesn't make it up.
+const LONG_MS: u64 = 4000;
+
+/// More than the client's socket holds, up to 4 MiB, with the server's little and what the server takes slowly.
+const MUCH: usize = 14 << 20;
+
+/// `server`, with a small buffer for what comes, which Linux leaves at that size, so that the client's fills and stays full.
+fn narrow_server<T: Send + 'static>(serve: impl FnOnce(TcpStream) -> T + Send + 'static) -> (u16, JoinHandle<T>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bytes = 65536u32.to_le_bytes();
+    assert_eq!(std::os::linux::setsockopt_rcvbuf(listener.as_raw_fd() as u32, 1, 8, Some(&bytes), 4), 0);
+    let port = listener.local_addr().unwrap().port();
+    (port, std::thread::spawn(move || serve(listener.accept().unwrap().0)))
+}
+
+/// Runs `test` over each kind of connection, with TLS and without, all at once, since they do little but wait. It says what
+/// it found, if that was wrong, so that one which fails doesn't hide the others.
+fn over_all_at_once(test: fn(Option<&Reactor>, bool) -> Result<(), String>) {
+    let mut running = Vec::new();
+    for waits in [false, true] {
+        for over_tls in [false, true] {
+            running.push(std::thread::spawn(move || {
+                let reactor = if waits { Some(Reactor::start().unwrap()) } else { None };
+                test(reactor.as_ref(), over_tls).map_err(|wrong| format!("on a reactor: {}, over TLS: {}, {}", waits, over_tls, wrong))
+            }));
+        }
+    }
+    let wrong: Vec<String> = running.into_iter().filter_map(|one| one.join().unwrap().err()).collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Reads `count` bytes, or what there is if the client gives up: 32 KiB each 400 ms for one and a half times the limit, and
+/// then the rest as fast as it comes. Linux wakes a writer only once a third of its full buffer is free, which this doesn't
+/// reach within the limit.
+fn take_slowly(mut stream: impl Read, count: usize) -> Vec<u8> {
+    let mut came = Vec::new();
+    let mut buffer = vec![0u8; 32768];
+    for turn in 1..=15 {
+        std::thread::sleep(Duration::from_millis(LONG_MS / 10));
+        while came.len() < turn * buffer.len() {
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => return came,
+                Ok(read) => came.extend_from_slice(&buffer[..read]),
+            }
+        }
+    }
+    while came.len() < count {
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => came.extend_from_slice(&buffer[..read]),
+        }
+    }
+    came
+}
+
+#[test]
+fn a_server_that_takes_a_little_at_a_time_gets_all_of_it() {
+    over_all_at_once(|reactor, over_tls| {
+        let (port, served) = narrow_server(move |stream| if over_tls { take_slowly(secured(stream), MUCH) } else { take_slowly(stream, MUCH) });
+        let mut wire = run(reactor, connect(reactor, port, over_tls)).unwrap();
+        wire.set_limit(Some(Limit::ReadTimeout(Duration::from_millis(LONG_MS))));
+        let sent: Vec<u8> = (0..MUCH).map(|n| (n % 251) as u8).collect();
+        let started = Instant::now();
+        let written = run(reactor, wire.write_all(&sent));
+        let took = started.elapsed();
+        drop(wire);
+        let came = served.join().unwrap();
+        match written {
+            Ok(()) if took > Duration::from_millis(LONG_MS * 5 / 4) && came == sent => Ok(()),
+            written => Err(format!("took {:?}: {:?}, with {} bytes come", took, written.map_err(|error| String::from(error.message())), came.len())),
+        }
+    });
+}
+
+/// Watches how much Linux holds of what the client sends to `port`, until `ends` is dropped, and gives when that had come to
+/// nine tenths of the most that it was. So a test needn't count the time in which a busy machine seals what is sent.
+fn filled_at(port: u16, ends: Receiver<()>) -> Instant {
+    let peer = format!("0100007F:{:04X}", port);
+    let mut held: Vec<(Instant, u64)> = Vec::new();
+    while let Err(RecvTimeoutError::Timeout) = ends.recv_timeout(Duration::from_millis(50)) {
+        let sockets = std::fs::read_to_string("/proc/net/tcp").unwrap();
+        // Of all that have this peer, since one that was closed a minute ago may have had the port before.
+        let unsent = sockets.lines().filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (unsent, _) = fields.get(4).filter(|_| fields.get(2) == Some(&peer.as_str()))?.split_once(':')?;
+            u64::from_str_radix(unsent, 16).ok()
+        });
+        held.push((Instant::now(), unsent.max().unwrap_or(0)));
+    }
+    let most = held.iter().map(|(_, unsent)| *unsent).max().unwrap_or(0);
+    assert!(most > 1 << 20, "the socket held {} bytes at most", most);
+    held.iter().find(|(_, unsent)| *unsent >= most / 10 * 9).unwrap().0
+}
+
+#[test]
+fn a_server_that_takes_nothing_is_given_up_after_one_limit() {
+    over_all_at_once(|reactor, over_tls| {
+        let (told, ends) = channel::<()>();
+        let (port, served) = narrow_server(move |stream| {
+            let _kept = if over_tls { Err(secured(stream)) } else { Ok(stream) };
+            let _ = ends.recv();
+        });
+        let mut wire = run(reactor, connect(reactor, port, over_tls)).unwrap();
+        wire.set_limit(Some(Limit::ReadTimeout(Duration::from_millis(LONG_MS))));
+        let (watching, stops) = channel::<()>();
+        let watcher = std::thread::spawn(move || filled_at(port, stops));
+        let started = Instant::now();
+        let written = run(reactor, wire.write_all(&vec![7u8; MUCH])).map_err(|error| String::from(error.message()));
+        let gave_up = Instant::now();
+        drop(watching);
+        let took = gave_up.saturating_duration_since(watcher.join().unwrap());
+        drop(told);
+        served.join().unwrap();
+        // A second wait would end after twice the limit.
+        let is_in_time = gave_up - started >= Duration::from_millis(LONG_MS) && took < Duration::from_millis(LONG_MS * 7 / 4);
+        match written {
+            Err(why) if is_in_time && why == "the Test server took nothing more for 4 s (read_timeout)" => Ok(()),
+            written => Err(format!("took {:?} once the socket was full: {:?}", took, written)),
         }
     });
 }

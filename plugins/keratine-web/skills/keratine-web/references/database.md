@@ -154,7 +154,7 @@ When it runs out:
 - A transaction that was open is rolled back, once the server sees that the connection is gone, and it holds its locks until then; only when the lost statement was the `COMMIT` itself may it have been committed.
 - The limit is for each read, so a large result that keeps coming may take longer than it.
 
-`read_timeout` bounds a write too, which waits once the server takes no more bytes, as in the middle of a BLOB or a batch: each 64 KiB has to go within the limit, so a large statement on a slow network may take longer in all.
+`read_timeout` bounds a write too, which waits once the server takes no more bytes, as in the middle of a BLOB or a batch: it runs out once the server has taken nothing for that long, and begins again whenever it takes some, so a large statement on a slow network may take longer in all. It may run out up to a fifth later, 2 s at most, or some 0.4 s later under one of a second or two.
 There is no `write_timeout` to set beside it.
 The error is of kind `Connection` as well, such as `the PostgreSQL server took nothing more for 30 s (read_timeout)`, and the server doesn't run that statement, since it never got the whole of it; earlier rows of an `execute_many` on MySQL, outside a transaction, stay.
 

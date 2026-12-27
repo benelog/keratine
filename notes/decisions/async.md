@@ -259,6 +259,8 @@ A `write_all` may have written a part, so what holds the stream has to give it u
 It holds one wait for the peer and begins again with the next; `Reactor::timeout` holds several together, such as a connection's addresses, its TLS handshake and its login.
 An `io::Error` from Rattle's std gives no access to what it was made from, so `ran_out` tells a limit from the kernel's own `ETIMEDOUT` by the error number that only the kernel's has.
 
+**A write under a limit tries again meanwhile**, and doesn't wait for Linux's word alone, which comes only once a third of the buffer is free (#233): `stalls.md` ("A write under a limit: `Stall` (#233)").
+
 **Names are looked up on threads**, 4 at most by default (`ReactorConfig::lookup_threads`), since std's resolver blocks.
 A question starts a thread while there are fewer, and a thread ends when it finds no question, so a program that looks up nothing has none.
 A thread can't be stopped in the middle of a question, so names that no server answers can hold all of them for as long as the resolver tries, and the questions behind them wait or run out of time.

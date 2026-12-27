@@ -7,10 +7,12 @@ use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Instant;
 
 use crate::budget::Budget;
 use crate::limit::{ran_out, Limit};
 use crate::reactor::{Ends, Reactor};
+use crate::stall::Stall;
 use crate::system::begin_to_connect;
 use crate::timer::Sleep;
 
@@ -101,13 +103,30 @@ impl TcpStream {
 
     /// Writes what there is room for, waiting for the first byte's, and gives the number of bytes.
     /// Dropped while it waits, it has written nothing.
+    ///
+    /// Under a limit it tries again after each tenth of that, a second at most, since Linux says that there is room only
+    /// once a third of the buffer is free; so a peer that takes a little at a time isn't given up. See `Stall`.
     pub async fn write(&self, bytes: &[u8], limit: Option<Limit>) -> io::Result<usize> {
+        let mut stall: Option<Stall> = None;
         loop {
+            let tried = stall.map(|_| Instant::now());
             match self.try_write(bytes) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 written => return written,
             }
-            self.wait(Interest::Write, limit).await?;
+            let Some(limit) = limit else {
+                self.wait(Interest::Write, None).await?;
+                continue;
+            };
+            let now = *stall.get_or_insert_with(|| Stall::new(limit.length()));
+            if tried.is_some_and(|tried| now.is_over(tried)) {
+                return Err(gave_up(Interest::Write, limit));
+            }
+            let slice = Limit::new(limit.name(), now.next_try().saturating_duration_since(Instant::now()));
+            match self.wait(Interest::Write, Some(slice)).await {
+                Err(error) if ran_out(&error) => {}
+                waited => waited?,
+            }
         }
     }
 
@@ -147,6 +166,9 @@ impl TcpStream {
 
     /// Waits until the socket can probably be read or written. Another future may be first, so it is only a reason to try
     /// again. Several may wait at once, each for itself.
+    ///
+    /// For `Interest::Write` that is once a third of the socket's full buffer is free, though a try takes any room that
+    /// there is. So a limit that runs out here says nothing of a peer that takes a little at a time: see `Stall`.
     pub fn wait(&self, interest: Interest, limit: Option<Limit>) -> Wait<'_> {
         Wait { stream: self, interest, limit, key: None, sleep: None }
     }
@@ -207,13 +229,18 @@ impl Future for Wait<'_> {
         };
         let Some(limit) = self.limit.filter(|_| has_passed) else { return Poll::Pending };
         self.leave();
-        let message = match self.interest {
-            Interest::Read => format!("nothing came for {}", limit),
-            Interest::Write => format!("the peer took nothing more for {}", limit),
-            Interest::Either => format!("the peer neither sent nor took anything for {}", limit),
-        };
-        Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, message)))
+        Poll::Ready(Err(gave_up(self.interest, limit)))
     }
+}
+
+/// The error of a wait that lasted as long as `limit`.
+fn gave_up(interest: Interest, limit: Limit) -> io::Error {
+    let message = match interest {
+        Interest::Read => format!("nothing came for {}", limit),
+        Interest::Write => format!("the peer took nothing more for {}", limit),
+        Interest::Either => format!("the peer neither sent nor took anything for {}", limit),
+    };
+    io::Error::new(io::ErrorKind::TimedOut, message)
 }
 
 impl Drop for Wait<'_> {

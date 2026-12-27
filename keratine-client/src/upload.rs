@@ -7,7 +7,7 @@ use std::future::{pending, poll_fn};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use kera_async::{Budget, Interest, Reactor};
+use kera_async::{Budget, Interest, Reactor, Stall};
 use keratine::wire::Inbox;
 
 use crate::body::{thread_waker, wait_for_source, woken_or, Made, RequestBody};
@@ -75,8 +75,8 @@ pub(crate) struct Upload<'a> {
     is_whole: bool,
     /// The answer's head, if it came before the request had gone.
     early: Option<MessageHead>,
-    /// How much had gone when the socket took no more, and when that was.
-    stuck: Option<(u64, Instant)>,
+    /// How much had gone when the socket took no more, and how long it has taken nothing since.
+    stuck: Option<(u64, Stall)>,
     /// What was made without a wait, since a server may take the body as fast as it is made.
     budget: Budget,
 }
@@ -87,8 +87,8 @@ enum Turn {
     Over,
     /// Nothing, but others may want the thread.
     Pause,
-    /// The server, to take more or to answer.
-    Server,
+    /// The server, to take more or to answer, and the time of the next try.
+    Server(Instant),
     /// The server, to say that it wants the body or to answer, until then.
     Continue(Instant),
     /// The source, or the server's answer.
@@ -116,11 +116,8 @@ impl<'a> Upload<'a> {
             match self.turn(connection, inbox, &mut head, &mut context)? {
                 Turn::Over => return Ok(()),
                 Turn::Pause => self.budget.renew(),
-                Turn::Server => {
-                    let left = self.stuck_until(connection).saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Err(ClientError::TimedOut(Phase::Write));
-                    }
+                Turn::Server(next_try) => {
+                    let left = next_try.saturating_duration_since(Instant::now());
                     connection.send_within(left.min(Duration::from_millis(SLICE_MS)))?;
                 }
                 Turn::Continue(until) => {
@@ -143,12 +140,9 @@ impl<'a> Upload<'a> {
             match turn {
                 Turn::Over => return Ok(()),
                 Turn::Pause => continue,
-                Turn::Server => {
+                Turn::Server(next_try) => {
                     let interest = if is_answered { Interest::Write } else { Interest::Either };
-                    let until = self.stuck_until(connection);
-                    if !tcp.wait_until(reactor, interest, Some(until)).await.map_err(|error| cannot_wait(&error))? {
-                        return Err(ClientError::TimedOut(Phase::Write));
-                    }
+                    tcp.wait_until(reactor, interest, Some(next_try)).await.map_err(|error| cannot_wait(&error))?;
                 }
                 Turn::Continue(until) => {
                     // The next turn finds that the time is over, if it is.
@@ -175,9 +169,14 @@ impl<'a> Upload<'a> {
             if self.is_refused(connection, inbox)? {
                 return Ok(Turn::Over);
             }
+            let tried = Instant::now();
             connection.send_ready()?;
             if connection.unsent() > 0 {
-                return Ok(Turn::Server);
+                let stall = self.stalled(connection);
+                if stall.is_over(tried) {
+                    return Err(ClientError::TimedOut(Phase::Write));
+                }
+                return Ok(Turn::Server(stall.next_try()));
             }
             if self.is_whole {
                 return Ok(Turn::Over);
@@ -265,15 +264,15 @@ impl<'a> Upload<'a> {
         }
     }
 
-    /// When the server will have taken nothing for `write_timeout`.
-    fn stuck_until(&mut self, connection: &Connection) -> Instant {
+    /// How long the server has taken nothing, for which it has `write_timeout`.
+    fn stalled(&mut self, connection: &Connection) -> Stall {
         let gone = connection.gone_in_all();
-        let since = match self.stuck {
-            Some((was_gone, since)) if was_gone == gone => since,
-            _ => Instant::now(),
+        let stall = match self.stuck {
+            Some((was_gone, stall)) if was_gone == gone => stall,
+            _ => Stall::new(self.config.write_timeout),
         };
-        self.stuck = Some((gone, since));
-        since + self.config.write_timeout
+        self.stuck = Some((gone, stall));
+        stall
     }
 }
 

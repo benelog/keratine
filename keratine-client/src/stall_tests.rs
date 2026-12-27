@@ -1,16 +1,17 @@
-//! What a thread does with a request that the server stops taking, or takes slowly (#230), over HTTP/1.1 and HTTP/2, in
-//! cleartext and over TLS.
+//! What becomes of a request that the server stops taking, or takes slowly, by a thread (#230) and by a future (#233), over
+//! HTTP/1.1 and HTTP/2, in cleartext and over TLS.
 //!
 //! The times are long, so that a busy scheduler doesn't make them up, and the servers of a test run at once.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use kera_async::{block_on, Reactor, Waits};
 use kera_h2::{frame, write};
 
 use crate::connection::Tcp;
@@ -69,29 +70,41 @@ enum Takes {
     Slowly { times: usize, pause: Duration, bytes: usize },
 }
 
-/// A server of one connection, which gives back the body that came.
+/// A server of one connection, which gives back the body that came, or what there was of it when the client gave up.
 fn serve(over: Over, takes: Takes) -> (u16, Sender<()>, JoinHandle<Vec<u8>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     // The connection takes its buffer over, which Linux then leaves at that size, so that the client's fills and stays full.
-    let bytes = 65536u32.to_le_bytes();
-    assert_eq!(std::os::linux::setsockopt_rcvbuf(listener.as_raw_fd() as u32, 1, 8, Some(&bytes), 4), 0);
+    let is_drip = matches!(takes, Takes::Slowly { bytes, .. } if bytes < 32768);
+    set_buffer(&listener, if is_drip { 16384 } else { 65536 });
     let port = listener.local_addr().unwrap().port();
     let (over_sender, is_over) = channel::<()>();
     let handle = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let socket = stream.try_clone().unwrap();
+        let is_over = move || {
+            let _ = is_over.recv_timeout(Duration::from_secs(60));
+        };
+        // Or the rest would take minutes.
+        let hurries = move || set_buffer(&socket, 1 << 20);
         if over.is_secure {
             let protocol: &[u8] = if over.is_h2 { kera_h2::ALPN } else { b"http/1.1" };
             let config = kera_tls::ServerConfig::from_pem(LEAF_PEM.as_bytes(), LEAF_KEY_PEM.as_bytes()).unwrap().alpn_protocols(&[protocol]).unwrap();
-            take(kera_tls::accept(stream, &Arc::new(config)).unwrap(), over.is_h2, takes, is_over)
+            take(kera_tls::accept(stream, &Arc::new(config)).unwrap(), over.is_h2, takes, is_over, hurries)
         } else {
-            take(stream, over.is_h2, takes, is_over)
+            take(stream, over.is_h2, takes, is_over, hurries)
         }
     });
     (port, over_sender, handle)
 }
 
-fn take<S: Read + Write>(mut stream: S, is_h2: bool, takes: Takes, is_over: Receiver<()>) -> Vec<u8> {
+/// How many bytes Linux keeps of what comes and hasn't been read, twice over.
+fn set_buffer<S: AsRawFd>(socket: &S, bytes: u32) {
+    assert_eq!(std::os::linux::setsockopt_rcvbuf(socket.as_raw_fd() as u32, 1, 8, Some(&bytes.to_le_bytes()), 4), 0);
+}
+
+/// `is_over` waits until the client has given up, and `hurries` has the socket take more at a time from then on.
+fn take<S: Read + Write>(mut stream: S, is_h2: bool, takes: Takes, is_over: impl Fn(), hurries: impl Fn()) -> Vec<u8> {
     if is_h2 {
         // The windows let all of the body go at once.
         let mut out = Vec::new();
@@ -102,27 +115,35 @@ fn take<S: Read + Write>(mut stream: S, is_h2: bool, takes: Takes, is_over: Rece
     let mut came = Vec::new();
     match takes {
         Takes::Nothing => {
-            let _ = is_over.recv_timeout(Duration::from_secs(60));
+            is_over();
             return came;
         }
         Takes::Slowly { times, pause, bytes } => {
             for turn in 1..=times {
                 thread::sleep(pause);
                 while came.len() < turn * bytes {
-                    assert!(read_some(&mut stream, &mut came), "the client gave up after {} bytes", came.len());
+                    // No more than its turn's, or it would then take nothing for several.
+                    let left = turn * bytes - came.len();
+                    if !read_some(&mut stream, &mut came, left) {
+                        return came;
+                    }
                 }
             }
+            hurries();
         }
     }
     let body = if is_h2 { h2_body(&mut stream, &mut came) } else { http1_body(&mut stream, &mut came) };
     // Until the client closes, so that it reads the answer.
-    while read_some(&mut stream, &mut came) {}
+    while read_some(&mut stream, &mut came, READ) {}
     body
 }
 
-fn read_some<S: Read>(stream: &mut S, came: &mut Vec<u8>) -> bool {
-    let mut buffer = [0u8; 65536];
-    match stream.read(&mut buffer) {
+/// How much is read at a time where it doesn't matter.
+const READ: usize = 65536;
+
+fn read_some<S: Read>(stream: &mut S, came: &mut Vec<u8>, most: usize) -> bool {
+    let mut buffer = [0u8; READ];
+    match stream.read(&mut buffer[..most.min(READ)]) {
         Ok(0) | Err(_) => false,
         Ok(count) => {
             came.extend_from_slice(&buffer[..count]);
@@ -134,7 +155,9 @@ fn read_some<S: Read>(stream: &mut S, came: &mut Vec<u8>) -> bool {
 fn http1_body<S: Read + Write>(stream: &mut S, came: &mut Vec<u8>) -> Vec<u8> {
     let start = came.windows(4).position(|four| four == b"\r\n\r\n").unwrap() + 4;
     while came.len() < start + BODY {
-        assert!(read_some(stream, came), "the client gave up after {} bytes", came.len());
+        if !read_some(stream, came, READ) {
+            return came[start..].to_vec();
+        }
     }
     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
     came[start..].to_vec()
@@ -160,78 +183,164 @@ fn h2_body<S: Read + Write>(stream: &mut S, came: &mut Vec<u8>) -> Vec<u8> {
                 return body;
             }
         }
-        assert!(read_some(stream, came), "the client gave up after {} bytes", came.len());
+        if !read_some(stream, came, READ) {
+            return body;
+        }
     }
 }
 
-/// Runs both checks for each protocol, all at once, since they do little but wait.
-fn over_each(checks: [fn(Over); 2]) {
+/// Who sends the request.
+#[derive(Clone, Copy, Debug)]
+enum By {
+    Thread,
+    Future,
+}
+
+/// Sends `request` with a body that is in memory, or with the one that `made` makes as it is sent.
+fn send(client: &Client, by: By, request: Request, body: Vec<u8>, made: Option<RequestBody>) -> Result<Response, ClientError> {
+    match (by, made) {
+        (By::Thread, None) => client.send(&request.body(body)),
+        (By::Thread, Some(made)) => client.upload(&request, made),
+        (By::Future, made) => {
+            let reactor = Reactor::start().unwrap();
+            let answered = match made {
+                None => block_on(client.send_async(&reactor, &request.body(body))),
+                Some(made) => block_on(client.upload_async(&reactor, &request, made)),
+            };
+            assert_eq!(reactor.waits(), Waits { sockets: 0, timers: 0, names: 0 });
+            answered
+        }
+    }
+}
+
+/// What a check says that it found, if that was wrong, so that one which fails doesn't hide the others.
+type Found = Result<(), String>;
+
+/// Runs the checks for each protocol, all at once, since they do little but wait.
+fn over_each(by: By, checks: &[fn(Over, By) -> Found]) {
     let mut running = Vec::new();
-    for check in checks {
-        running.extend(ALL.map(|over| thread::spawn(move || check(over))));
+    for &check in checks {
+        running.extend(ALL.map(|over| thread::spawn(move || check(over, by).map_err(|wrong| format!("{:?} {:?}, {}", by, over, wrong)))));
     }
-    for one in running {
-        one.join().unwrap();
-    }
+    let wrong: Vec<String> = running.into_iter().filter_map(|one| one.join().unwrap().err()).collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-fn is_given_up_in_time(over: Over, is_made: bool) {
+/// Watches how much Linux holds of what the client sends to `port`, until `ends` is dropped, and gives when that had come to
+/// nine tenths of the most that it was. So a test needn't count the time in which a busy machine seals what is sent.
+fn filled_at(port: u16, ends: Receiver<()>) -> Instant {
+    let peer = format!("0100007F:{:04X}", port);
+    let mut held: Vec<(Instant, u64)> = Vec::new();
+    while let Err(RecvTimeoutError::Timeout) = ends.recv_timeout(Duration::from_millis(50)) {
+        let sockets = std::fs::read_to_string("/proc/net/tcp").unwrap();
+        // Of all that have this peer, since one that was closed a minute ago may have had the port before.
+        let unsent = sockets.lines().filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (unsent, _) = fields.get(4).filter(|_| fields.get(2) == Some(&peer.as_str()))?.split_once(':')?;
+            u64::from_str_radix(unsent, 16).ok()
+        });
+        held.push((Instant::now(), unsent.max().unwrap_or(0)));
+    }
+    let most = held.iter().map(|(_, unsent)| *unsent).max().unwrap_or(0);
+    assert!(most > 1 << 20, "the socket held {} bytes at most", most);
+    held.iter().find(|(_, unsent)| *unsent >= most / 10 * 9).unwrap().0
+}
+
+fn is_given_up_in_time(over: Over, by: By, is_made: bool) -> Found {
     let (port, sender, server) = serve(over, Takes::Nothing);
     let client = over.client();
     let request = Request::put(&over.url(port)).unwrap();
-    let body = vec![b'x'; BODY];
+    let (body, made) = if is_made { (Vec::new(), Some(RequestBody::stream(None, || Ok(Some(vec![b'x'; 65536]))))) } else { (vec![b'x'; BODY], None) };
+    let (watching, ends) = channel::<()>();
+    let watcher = thread::spawn(move || filled_at(port, ends));
     let started = Instant::now();
-    let failed = if is_made {
-        client.upload(&request, RequestBody::stream(None, || Ok(Some(vec![b'x'; 65536]))))
-    } else {
-        client.send(&request.body(body))
-    };
-    let took = started.elapsed();
-    assert_eq!(failed.unwrap_err(), ClientError::TimedOut(Phase::Write), "{:?}, made as it is sent: {}", over, is_made);
-    // A second wait would end after twice the limit.
-    assert!(took + Duration::from_millis(100) >= limit() && took < limit() * 7 / 4, "{:?}, made as it is sent: {}, took {:?}", over, is_made, took);
+    let failed = send(&client, by, request, body, made);
+    let gave_up = Instant::now();
+    drop(watching);
+    let took = gave_up.saturating_duration_since(watcher.join().unwrap());
     drop((client, sender));
     server.join().unwrap();
+    // A second wait would end after twice the limit.
+    let is_in_time = gave_up - started >= limit() && took < limit() * 7 / 4;
+    match failed {
+        Err(ClientError::TimedOut(Phase::Write)) if is_in_time => Ok(()),
+        failed => Err(format!("made as it is sent: {}, took {:?} once the socket was full: {:?}", is_made, took, failed.map(|response| response.status()))),
+    }
 }
 
-fn in_memory(over: Over) {
-    is_given_up_in_time(over, false);
+fn in_memory(over: Over, by: By) -> Found {
+    is_given_up_in_time(over, by, false)
 }
 
-fn made_as_it_is_sent(over: Over) {
-    is_given_up_in_time(over, true);
+fn made_as_it_is_sent(over: Over, by: By) -> Found {
+    is_given_up_in_time(over, by, true)
 }
 
 #[test]
 fn a_request_that_the_server_takes_none_of_is_given_up_after_one_limit() {
-    over_each([in_memory, made_as_it_is_sent]);
+    over_each(By::Thread, &[in_memory, made_as_it_is_sent]);
 }
 
-fn passes(over: Over, takes: Takes) {
+#[test]
+fn a_future_gives_such_a_request_up_after_one_limit_too() {
+    over_each(By::Future, &[in_memory, made_as_it_is_sent]);
+}
+
+fn passes(over: Over, by: By, takes: Takes, is_made: bool) -> Found {
     let (port, sender, server) = serve(over, takes);
     let client = over.client();
     let body = pattern(BODY);
+    let made = is_made.then(|| {
+        let (body, mut at) = (body.clone(), 0);
+        RequestBody::stream(Some(BODY as u64), move || {
+            let piece = body[at..].chunks(65536).next().map(|piece| piece.to_vec());
+            at += piece.as_ref().map_or(0, |piece| piece.len());
+            Ok(piece)
+        })
+    });
     let started = Instant::now();
-    let answered = client.send(&Request::put(&over.url(port)).unwrap().body(body.clone()));
-    assert_eq!(answered.map(|response| response.status()), Ok(200), "{:?} {:?} after {:?}", over, takes, started.elapsed());
-    assert!(started.elapsed() > limit() * 3 / 2, "{:?}", started.elapsed());
+    let answered = send(&client, by, Request::put(&over.url(port)).unwrap(), body.clone(), made);
+    let took = started.elapsed();
     drop((client, sender));
-    assert!(server.join().unwrap() == body, "{:?}: another body came", over);
+    let came = server.join().unwrap();
+    match answered.map(|response| response.status()) {
+        Ok(200) if took > limit() * 3 / 2 && came == body => Ok(()),
+        answered => Err(format!("{:?}, made as it is sent: {}, took {:?}: {:?}, with {} bytes come", takes, is_made, took, answered, came.len())),
+    }
 }
 
 /// Linux wakes a writer only once a third of its full buffer is free, which this server doesn't reach within the limit.
-fn a_little_at_a_time(over: Over) {
-    passes(over, Takes::Slowly { times: 17, pause: Duration::from_millis(LIMIT_MS / 10), bytes: 32768 });
+fn a_little() -> Takes {
+    Takes::Slowly { times: 17, pause: Duration::from_millis(LIMIT_MS / 10), bytes: 32768 }
+}
+
+fn a_little_at_a_time(over: Over, by: By) -> Found {
+    passes(over, by, a_little(), false)
+}
+
+fn a_little_of_what_is_made(over: Over, by: By) -> Found {
+    passes(over, by, a_little(), true)
 }
 
 /// The client's buffer is full again long before the limit's end, and nothing more goes until after that.
-fn much_and_then_nothing(over: Over) {
-    passes(over, Takes::Slowly { times: 3, pause: Duration::from_millis(LIMIT_MS * 6 / 10), bytes: 2 << 20 });
+fn much_and_then_nothing(over: Over, by: By) -> Found {
+    passes(over, by, Takes::Slowly { times: 3, pause: Duration::from_millis(LIMIT_MS * 6 / 10), bytes: 2 << 20 }, false)
+}
+
+/// So slowly that 64 KiB take longer than the limit, which over HTTP/1.1 go before the next are sealed. Its window opens in
+/// steps of a part of its buffer, so that is small here, for the client to see that it takes something within the limit.
+fn drop_by_drop(over: Over, by: By) -> Found {
+    passes(over, by, Takes::Slowly { times: 30, pause: Duration::from_millis(LIMIT_MS / 12), bytes: 4096 }, false)
 }
 
 #[test]
 fn a_server_that_takes_a_request_slowly_for_longer_than_the_limit_gets_all_of_it() {
-    over_each([a_little_at_a_time, much_and_then_nothing]);
+    over_each(By::Thread, &[a_little_at_a_time, a_little_of_what_is_made, much_and_then_nothing, drop_by_drop]);
+}
+
+#[test]
+fn such_a_server_gets_all_of_a_futures_request_too() {
+    over_each(By::Future, &[a_little_at_a_time, a_little_of_what_is_made, much_and_then_nothing, drop_by_drop]);
 }
 
 /// The socket stops blocking for a moment as a future begins to watch it, in which a thread's write comes back at once.

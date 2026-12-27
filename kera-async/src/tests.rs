@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use crate::names::Names;
 use crate::reactor::Core;
 use crate::system::{Event, EPOLLERR, EPOLLHUP, EPOLLIN};
-use crate::{block_on, ran_out, Interest, Limit, Reactor, ReactorConfig, Sleep, TcpStream, Waits};
+use crate::{block_on, ran_out, Interest, Limit, Reactor, ReactorConfig, Sleep, Stall, TcpStream, Waits};
 
 const NOTHING: Waits = Waits { sockets: 0, timers: 0, names: 0 };
 
@@ -788,6 +788,69 @@ fn an_error_names_the_limit_that_ran_out() {
         assert_eq!(reactor.waits(), NOTHING);
         // The kernel's own `ETIMEDOUT` is no limit of ours.
         assert!(!ran_out(&io::Error::from_raw_os_error(110)));
+    });
+}
+
+#[test]
+fn a_stall_is_over_at_the_first_try_after_its_limit() {
+    for (limit, slice) in [(30_000, 1000), (10_500, 1000), (2000, 200), (300, 30), (5, 1), (0, 1)] {
+        assert_eq!(Stall::slice(millis(limit)), millis(slice));
+    }
+    assert_eq!(Stall::slice(Duration::MAX), millis(1000));
+    let now = Instant::now();
+    let mut stall = Stall::since(hour(), now - hour());
+    assert!(stall.is_over(now) && !stall.is_over(now - millis(1)));
+    stall.took();
+    assert!(!stall.is_over(now) && !stall.is_over(Instant::now()));
+    // Two who ask within one slice get the same time, the end of that slice or of the limit.
+    for (limit, passed, next) in [(3_000_000, 2_000_300, 2_001_000), (1_000_700, 1_000_300, 1_000_700), (1_000_000, 1_500_300, 1_501_000)] {
+        let since = Instant::now() - millis(passed);
+        let stall = Stall::since(millis(limit), since);
+        let (first, second) = (stall.next_try(), stall.next_try());
+        // Unless the thread rested for long before it asked.
+        if since.elapsed() < millis(next.min(passed + 400)) {
+            assert_eq!((first - since, second), (millis(next), first));
+        }
+    }
+    assert!(Stall::new(Duration::MAX).next_try() > now);
+}
+
+/// The limit is longer than what a busy scheduler makes up.
+#[test]
+fn a_write_goes_on_for_a_peer_that_takes_a_little_at_a_time() {
+    patiently(|| {
+        let reactor = Reactor::start().unwrap();
+        let (listener, address) = listener();
+        // The connection takes this over and Linux leaves it so, for the writer's buffer to fill and stay full.
+        assert_eq!(std::os::linux::setsockopt_rcvbuf(listener.as_raw_fd() as u32, 1, 8, Some(&65536u32.to_le_bytes()), 4), 0);
+        let limit = Some(Limit::new("write_timeout", millis(3000)));
+        let stream = block_on(TcpStream::connect(&reactor, address, limit)).unwrap();
+        let mut peer = listener.accept().unwrap().0;
+        let size = 14 << 20;
+        let (told, ends) = channel::<()>();
+        let taking = thread::spawn(move || {
+            let mut came = vec![0u8; size];
+            // Far less than a third of the writer's buffer, for longer than the limit.
+            for slice in came[..15 * 32768].chunks_mut(32768) {
+                thread::sleep(millis(300));
+                peer.read_exact(slice)?;
+            }
+            peer.read_exact(&mut came[15 * 32768..])?;
+            let _ = ends.recv();
+            Ok::<_, io::Error>(came)
+        });
+        let sent: Vec<u8> = (0..size).map(|at| (at % 251) as u8).collect();
+        let started = Instant::now();
+        assert_eq!(block_on(stream.write_all(&sent, limit)).map_err(|error| error.to_string()), Ok(()));
+        assert!(started.elapsed() > millis(4000), "{:?}", started.elapsed());
+        // Now it takes nothing, and the room that Linux finds a little later puts the end off by no more than a slice.
+        let started = Instant::now();
+        let gave_up = block_on(stream.write_all(&sent, limit)).unwrap_err();
+        assert_eq!(gave_up.to_string(), "the peer took nothing more for 3 s (write_timeout)");
+        assert!(started.elapsed() < millis(5250), "{:?}", started.elapsed());
+        assert_eq!(reactor.waits(), NOTHING);
+        drop(told);
+        assert!(taking.join().unwrap().unwrap() == sent);
     });
 }
 

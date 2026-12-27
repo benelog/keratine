@@ -17,7 +17,7 @@ use std::os::linux;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use kera_async::{ran_out, Budget, Interest, Limit, Reactor};
+use kera_async::{ran_out, Budget, Interest, Limit, Reactor, Stall};
 use kera_tls::{ClientConnection, TlsConfig, TlsError, TrustAnchors};
 use keratine::wire::Inbox;
 
@@ -75,10 +75,6 @@ fn answer(answer: isize) -> io::Result<usize> {
     Ok(answer as usize)
 }
 
-/// How many slices a thread's wait of `write_timeout` has at least, and how many milliseconds one of them has at most.
-const WRITE_SLICES: u32 = 10;
-const WRITE_SLICE_MS: u64 = 1000;
-
 /// Whether a call that must not wait found nothing to do, or one that may waited for as long as its timeout.
 fn is_not_yet(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock || error.kind() == io::ErrorKind::TimedOut
@@ -97,9 +93,8 @@ impl Tcp {
 
     /// Has the socket's own timeout for a write be a slice of `write_timeout`.
     fn wait_in_slices(&self) -> io::Result<()> {
-        let slice = (self.write_timeout / WRITE_SLICES).min(Duration::from_millis(WRITE_SLICE_MS));
         // No time at all is refused, as it is for the whole.
-        let slice = if self.write_timeout.is_zero() { slice } else { slice.max(Duration::from_millis(1)) };
+        let slice = if self.write_timeout.is_zero() { Duration::ZERO } else { Stall::slice(self.write_timeout) };
         self.stream.set_write_timeout(Some(slice))
     }
 
@@ -173,23 +168,22 @@ impl Tcp {
     /// `write_timeout`, give or take two slices. `gone` counts what has gone, also when the rest hasn't.
     ///
     /// Linux ends a write that ran out of time as a short one, with no error, if any of it had gone into the socket's
-    /// buffer, however long ago in that write. A slice keeps that time short, so what a write took counts from its end. And
-    /// Linux wakes a writer only once a third of the buffer is free, while a new write takes any room there is, so one that
-    /// began after the time was over and got nothing says that the server has taken nothing.
+    /// buffer, however long ago in that write. A slice keeps that time short, so what a write took counts from its end.
+    /// `Stall` has the rest of the reasons.
     pub(crate) fn write_waiting(&self, bytes: &[u8], gone: &mut usize) -> io::Result<()> {
-        let mut since = Instant::now();
+        let mut stall = Stall::new(self.write_timeout);
         while *gone < bytes.len() {
-            let began = Instant::now();
+            let tried = Instant::now();
             match (&self.stream).write(&bytes[*gone..]) {
                 Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "the socket took no byte")),
                 Ok(count) => {
                     *gone += count.min(bytes.len() - *gone);
-                    since = Instant::now();
+                    stall.took();
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 // At once, too, in the moment for which `watch` has the socket not block.
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if began.saturating_duration_since(since) >= self.write_timeout {
+                    if stall.is_over(tried) {
                         return Err(io::Error::new(io::ErrorKind::TimedOut, "the server took no more"));
                     }
                 }
@@ -449,18 +443,24 @@ impl Connection {
         })
     }
 
-    /// Sends the outbox, waiting up to `timeout` whenever the server takes no more. Dropped, it leaves the rest there.
+    /// Sends the outbox, waiting whenever the server takes no more, until it has taken nothing for `timeout`. Dropped, it
+    /// leaves the rest there.
     async fn send_waking(&mut self, reactor: &Reactor, timeout: Duration) -> io::Result<()> {
+        let mut stall = Stall::new(timeout);
         loop {
-            self.try_send()?;
+            let tried = Instant::now();
+            if self.try_send()? > 0 {
+                stall.took();
+            }
             if self.unsent() == 0 {
                 return Ok(());
             }
-            let tcp = self.socket.tcp.clone();
-            if !tcp.wait_until(reactor, Interest::Write, Instant::now().checked_add(timeout)).await? {
+            if stall.is_over(tried) {
                 self.socket.timed_out = true;
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "the server took no more"));
             }
+            let tcp = self.socket.tcp.clone();
+            tcp.wait_until(reactor, Interest::Write, Some(stall.next_try())).await?;
         }
     }
 

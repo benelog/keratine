@@ -34,10 +34,12 @@ The limit in force now holds for both directions, `connect_timeout` while a conn
   The price is a name that says half of it, which the message makes up for: `the PostgreSQL server took nothing more for 30 s (read_timeout)`.
 - **Renaming it `socket_timeout` was rejected:** `read_timeout` is in the URLs of #150 already, and an unknown option is an error.
 - **`keratine-client` keeps its own `write_timeout`,** whose default of 30 seconds suits a request to any host; a statement has no such default, as #150 says.
-- **A write goes in parts of 64 KiB while a limit is in force, each with the whole limit,** so a large statement over a slow network may take longer than the limit in all, and fails only if 64 KiB don't go within it.
-  Without parts, a short write couldn't be told from one that had been making progress until just before.
-- **A short write after the limit's length is the timeout.**
-  Linux gives a write that ran out of time after a part had gone into the buffers as a short one and no error, and the next waits as long again: taken as progress, it made the tests' login and their statement wait three times the limit.
+- **The limit is for how long the server takes nothing,** and begins again whenever it takes some, so a large statement over a slow network may take longer in all.
+  Both halves wait in slices of a tenth of the limit, a second at most, and try again after each, so a server that takes nothing is given up a slice or two late: `stalls.md` ("A write under a limit: `Stall` (#233)") says why.
+  The blocking half does so in `Socket::write_all`, and the one on a reactor by `kera_async::TcpStream::write`.
+- **Until #233 a server that took a little at a time was given up too.**
+  The blocking half sent parts of 64 KiB, each with the whole limit, and took a short one after the limit's length for the timeout, since Linux gives a write that ran out of time after a part had gone as a short one and no error, and the next waits as long again.
+  But a part whose rest waits for Linux's wake, which comes only once a third of the buffer is free, is short however much the server took, and the half on a reactor waited for that wake alone.
 - **After a failed write the driver writes nothing more,** and each later statement gets the first one's error at once.
   With that check taken out, a second statement went out into the middle of the first one's parameter, as the kernel had found room for it by then, and was waited for as a silent server's; what the driver sends as it closes, COM_STMT_CLOSE and COM_QUIT or Terminate, would do the same.
   The pool refuses such a statement too (#107), so this is for the close, and for a connection without a pool.
@@ -47,6 +49,7 @@ The limit in force now holds for both directions, `connect_timeout` while a conn
 - **Without `read_timeout` nothing changed:** a write waits for as long as the kernel does.
 
 The tests send a parameter of 40 MiB, past the 4 MiB and 32 MiB that Linux lets the two sockets hold, to a server that reads nothing, in plain TCP and over TLS, and a login of that size.
+Those of `keratine-db-wire` have a server that takes a little at a time for longer than the limit, which gets all of 14 MiB over both halves (#233).
 
 ### The message says which limit ran out (#162)
 
@@ -65,7 +68,7 @@ The message is now `the PostgreSQL server sent nothing for 30 s (read_timeout), 
   TLS runs beside the socket, on the bytes that `receive` gives it, so no error of its own can take the message's place, and a handshake that runs out has it behind `the TLS handshake with the MySQL server failed: `.
   Until #223 the blocking `Socket` made the message itself and kept a copy, from when TLS lay over it and gave `no whole TLS record has come yet` in its stead.
 - **What says that time ran out differs between the two kinds.**
-  On the blocking socket it is any error of the kind `WouldBlock` or `TimedOut` while a limit is in force, and the short write of #163, so the kernel's own `ETIMEDOUT`, for a peer that it has given up, is told as the limit too.
+  On the blocking socket it is any error of the kind `WouldBlock` or `TimedOut` while a limit is in force, so the kernel's own `ETIMEDOUT`, for a peer that it has given up, is told as the limit too.
   On a reactor it is `kera_async::ran_out`, which tells the two apart.
 - **That the server may still finish the statement is in the message,** and only in `read_timeout`'s, since it is what someone who reads the log has to know before running the statement again, and the documentation is a step further away.
 - **`cannot connect to …: connection timed out`** is left as it was: it comes from connecting, says what happened, and names no error number.
