@@ -295,14 +295,14 @@ fn a_body_of_half_boundaries_takes_linear_time() {
 }
 
 /// A part as it was told: its name, file name, content type and content.
-type Told = (String, Option<String>, Option<String>, Vec<u8>);
+pub(crate) type Told = (String, Option<String>, Option<String>, Vec<u8>);
 
 fn told_of(part: &Part) -> Told {
     let filename = part.filename().map(|filename| filename.into_owned());
     (part.name().into_owned(), filename, part.content_type().map(|kind| String::from(kind)), part.content().to_vec())
 }
 
-fn whole(content_type: &str, body: &[u8]) -> Result<Vec<Told>, MultipartError> {
+pub(crate) fn whole(content_type: &str, body: &[u8]) -> Result<Vec<Told>, MultipartError> {
     let mut parts = Vec::new();
     for part in &parse(content_type, body)? {
         parts.push(told_of(part));
@@ -311,7 +311,7 @@ fn whole(content_type: &str, body: &[u8]) -> Result<Vec<Told>, MultipartError> {
 }
 
 /// Reads `pieces` as they would come, with an `End` for each `File` and nothing out of place.
-fn in_pieces<'a>(content_type: &str, limits: &Limits, pieces: impl Iterator<Item = &'a [u8]>) -> Result<Vec<Told>, MultipartError> {
+pub(crate) fn in_pieces<'a>(content_type: &str, limits: &Limits, pieces: impl Iterator<Item = &'a [u8]>) -> Result<Vec<Told>, MultipartError> {
     let mut form = FormReader::within(content_type, limits)?;
     let mut parts: Vec<Told> = Vec::new();
     let mut is_open = false;

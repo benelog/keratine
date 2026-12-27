@@ -342,7 +342,7 @@ What these claims assume, and what they leave out:
 - `Within` doesn't say that the name is the value of the parameter called `name`: a reader that gave another piece of the head, or an empty one, would meet it, and the tests show that it is the right one.
   Nor do the contracts say which heads are refused, that a boundary is the one the content type names, or that a well-formed body is accepted; the tests check these, with what curl and Chrome sent, that body cut at every byte, and seven other bytes at every place of it.
   A twin of the parameters' grammar was left out for its length: it would say again what `next_param` does.
-- `part.rs`, which checks that the names are UTF-8, undoes `%22`, `%0D` and `%0A` and makes the errors, and `form.rs`, which writes a form, are dialect code with tests.
+- `part.rs`, which checks that the names are UTF-8, undoes `%22`, `%0D` and `%0A` and makes the errors, and `form.rs` and `writer.rs`, which write a form, are dialect code with tests.
 - Rattle's own trust base applies, as for HTTP.
 
 Twenty bugs were planted, one at a time, and the build refused each: among them a search that steps by two or that skips the needle's last byte, content that starts a byte early, a rest that starts too early, a part too many, no limit on the fields, `x` taken for a space after a boundary, anything taken for the form's end, a delimiter without its dashes, a boundary of 71 bytes or with a `;`, a parameter's value, a file name and a content type from elsewhere than the head, a parameter read past the text's end, and a loop that doesn't move on.

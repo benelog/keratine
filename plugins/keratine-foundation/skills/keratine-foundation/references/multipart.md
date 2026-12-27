@@ -2,6 +2,7 @@
 
 `kera-multipart` reads and writes `multipart/form-data` (RFC 7578), what a browser sends for a form with a file and `curl -F` for any, over Rattle's std alone.
 `parse` takes a body that is in memory whole, and its parts are slices of it; `FormReader` takes one in pieces, for files that may not fit in memory.
+`Form` writes a body whole, and `FormOutline` with its `FormWriter` one in pieces.
 In a Keratine application, `req.multipart()?` calls the first and `Upload::form` the second, and the keratine-web skill covers them.
 
 ```rust
@@ -71,5 +72,40 @@ let (content_type, body): (String, Vec<u8>) = form.encode();
 ```
 
 Its boundary is one that no part has, so `encode` needs no randomness and can't fail, and the same form gives the same bytes.
+It holds the files, and `encode` copies them, so a large file goes by a `FormOutline`.
+
+A form whose files are passed on as they are read, and never held:
+
+```rust
+use kera_multipart::{FormOutline, FormStep, FormWriteError, FormWriter};
+
+let mut photo = File::open("cat.png")?;
+let form = FormOutline::new()?                                                  // io::Error if /dev/urandom can't be read
+    .with_text("title", "a cat")
+    .with_file("photo", "cat.png", "image/png", Some(photo.metadata()?.len())); // the content's size, or None
+let content_type: String = form.content_type();
+let length: Option<u64> = form.length();                                        // the whole body's; None if a size is
+
+let mut writer: FormWriter = form.into_writer();
+let mut buffer = [0; 65536];
+while let Some(step) = writer.next()? {                                         // None once the body is whole
+    match step {
+        FormStep::Bytes(bytes) => out.write_all(bytes)?,                        // to send as they are
+        FormStep::File(_) => match photo.read(&mut buffer)? {                   // the number of the file, from 0
+            0 => writer.end_file()?,                                            // its content has ended
+            count => {
+                writer.content(count)?;                                         // before those bytes are sent
+                out.write_all(&buffer[..count])?;
+            }
+        },
+    }
+}
+```
+
+- `FormStep::File(i)` names the file that the `i`th `with_file` added, and comes again until `end_file`.
+- A content longer than its size is a `FormWriteError::Longer` from `content`, before a byte too many is sent, and a shorter one a `Shorter` from `end_file`. Read a file that may grow with `photo.take(size)`.
+- An error is final, and the body then lacks its end. So does one whose caller stopped because a file couldn't be read: don't send either as a whole body.
+- The boundary is random, so one outline is for one form; clone it to send the same form again.
+- The writer does no I/O, so an `async fn` can use it too.
 
 The parser is proved to be total, so no body can panic it, and the parts to be the body between its boundaries with nothing left out, wherever the body was cut into pieces.

@@ -1,10 +1,11 @@
 use crate::split::find;
 
-/// What a boundary starts with; ten digits follow, chosen so that no part has the whole.
-const PREFIX: &str = "kera-multipart-";
+/// What a boundary starts with. In a `Form`'s, ten digits follow, chosen so that no part has the whole.
+pub(crate) const PREFIX: &str = "kera-multipart-";
 const DIGITS: usize = 10;
 
-/// A form to send as `multipart/form-data`: from a client, or a test.
+/// A form to send as `multipart/form-data`: from a client, or a test. It holds its files, and `encode` copies them into the
+/// body; `FormOutline` is for files that don't fit in memory.
 ///
 /// ```ignore
 /// let form = Form::new().with_text("title", "a cat").with_file("photo", "cat.png", "image/png", bytes);
@@ -28,21 +29,13 @@ impl Form {
 
     /// Adds a text field. A name can be added more than once.
     pub fn with_text(mut self, name: &str, value: &str) -> Form {
-        self.parts.push(Written { head: disposition(name), content: value.as_bytes().to_vec() });
+        self.parts.push(Written { head: text_head(name), content: value.as_bytes().to_vec() });
         self
     }
 
     /// Adds a file. A content type with a control character, which would end its line, is left out.
     pub fn with_file<B: Into<Vec<u8>>>(mut self, name: &str, filename: &str, content_type: &str, content: B) -> Form {
-        let mut head = disposition(name);
-        head.push_str("; filename=\"");
-        push_escaped(&mut head, filename);
-        head.push('"');
-        if !content_type.is_empty() && !content_type.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
-            head.push_str("\r\nContent-Type: ");
-            head.push_str(content_type);
-        }
-        self.parts.push(Written { head, content: content.into() });
+        self.parts.push(Written { head: file_head(name, filename, content_type), content: content.into() });
         self
     }
 
@@ -51,18 +44,12 @@ impl Form {
         let boundary = self.boundary();
         let mut body: Vec<u8> = Vec::new();
         for part in &self.parts {
-            body.extend_from_slice(b"--");
-            body.extend_from_slice(boundary.as_bytes());
-            body.extend_from_slice(b"\r\n");
-            body.extend_from_slice(part.head.as_bytes());
-            body.extend_from_slice(b"\r\n\r\n");
+            push_opening(&mut body, &boundary, &part.head);
             body.extend_from_slice(&part.content);
-            body.extend_from_slice(b"\r\n");
+            body.extend_from_slice(CONTENT_END);
         }
-        body.extend_from_slice(b"--");
-        body.extend_from_slice(boundary.as_bytes());
-        body.extend_from_slice(b"--\r\n");
-        (format!("multipart/form-data; boundary={}", boundary), body)
+        push_closing(&mut body, &boundary);
+        (content_type_of(&boundary), body)
     }
 
     /// The first boundary that is nowhere in the parts. They are read once, whatever numbers they hold.
@@ -94,10 +81,48 @@ fn find_numbers(bytes: &[u8], taken: &mut Vec<u64>) {
     }
 }
 
-fn disposition(name: &str) -> String {
+/// What follows a part's content, whatever comes next.
+pub(crate) const CONTENT_END: &[u8] = b"\r\n";
+
+/// Adds what comes before a part's content: the boundary's line, the head and an empty line.
+pub(crate) fn push_opening(out: &mut Vec<u8>, boundary: &str, head: &str) {
+    out.extend_from_slice(b"--");
+    out.extend_from_slice(boundary.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(head.as_bytes());
+    out.extend_from_slice(b"\r\n\r\n");
+}
+
+/// Adds the line that ends a form.
+pub(crate) fn push_closing(out: &mut Vec<u8>, boundary: &str) {
+    out.extend_from_slice(b"--");
+    out.extend_from_slice(boundary.as_bytes());
+    out.extend_from_slice(b"--\r\n");
+}
+
+/// The `Content-Type` of a form with this boundary, which needs no quotes.
+pub(crate) fn content_type_of(boundary: &str) -> String {
+    format!("multipart/form-data; boundary={}", boundary)
+}
+
+/// A text's header field.
+pub(crate) fn text_head(name: &str) -> String {
     let mut head = String::from("Content-Disposition: form-data; name=\"");
     push_escaped(&mut head, name);
     head.push('"');
+    head
+}
+
+/// A file's header fields, without a content type that has a control character, which would end its line.
+pub(crate) fn file_head(name: &str, filename: &str, content_type: &str) -> String {
+    let mut head = text_head(name);
+    head.push_str("; filename=\"");
+    push_escaped(&mut head, filename);
+    head.push('"');
+    if !content_type.is_empty() && !content_type.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        head.push_str("\r\nContent-Type: ");
+        head.push_str(content_type);
+    }
     head
 }
 

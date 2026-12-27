@@ -121,6 +121,7 @@ use kera_multipart::{parse, Form, Part};
 let parts: Vec<Part> = parse(content_type, &body)?;    // Result<_, MultipartError>; the Content-Type has the boundary
 // part.name(), part.filename() is Some for a file, part.content() is &[u8], part.text() is Option<&str>
 let (content_type, body) = Form::new().with_text("title", "a cat").with_file("photo", "cat.png", "image/png", bytes).encode();
+// A form with a file that doesn't fit in memory: FormReader reads it in pieces, and FormOutline and FormWriter write it
 
 // kera_log: a logger is a value, and the first argument of every macro.
 use kera_log::{info, Async, Console, Logger, RollingFile};

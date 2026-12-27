@@ -64,6 +64,7 @@ They aren't in `ServerConfig`, since a handler that needs others calls `kera_mul
 
 `Form` writes one, for `TestClient::post_multipart`, `Request::with_multipart`, or a client that posts what `encode` gives.
 Its boundary is `kera-multipart-` and the first number of ten digits that no part has after those words, found in one pass over the parts, so it needs no randomness and a part can't end early, whatever it holds.
+It holds its files and copies them into the body; the section on `FormOutline` below is the way without either.
 
 ## A form read as it comes: `FormReader` (#192)
 
@@ -115,6 +116,52 @@ Rejected:
 **Checked with a browser** on 25 December 2026: Chrome 159 sent a form of a text and four files picked in one `<input type=file multiple>`, of 9,000,000 random bytes, 30 bytes with line ends and dashes, none, and 19, under names with Korean, spaces and quotes, to a handler that hashed each part, and its SHA-256s were `sha256sum`'s for the four files.
 curl 8.18's `-F` with the large one gave the same.
 What both sent for a smaller form is kept in `kera-multipart/src/fixtures.rs`.
+
+## A form written as it is sent: `FormOutline` and `FormWriter` (#220)
+
+`Form` holds each file and copies it into the body, so a form with a file of 1 GiB took more than 2 GiB.
+`FormOutline` says what is in a form but for its files' contents, and becomes the `FormWriter` that makes the body: `next()` gives bytes to send as they are, or says that the content of a file goes here, which the caller passes on as it reads it.
+`Form` stays, for what fits in memory: it needs no randomness, can't fail, and gives the same bytes for the same form.
+The two write names, heads and boundary lines by the same functions in `form.rs`, and a test has them give the same bytes under the same boundary.
+
+**The caller passes on a file's content, and the writer never sees it.**
+It is told only how many bytes go, by `content(count)`, and that they have ended, by `end_file()`, so nothing is copied, and it serves a caller that blocks, a future, and a body that is pulled a piece at a time.
+
+- **Taking an `io::Read` for each file was rejected**, for the reason that `FormReader` takes none: a read blocks its thread, which a plain client may do and a future may not (#221), so the crate would have needed a second trait for those.
+  With a reader at hand the loop is a dozen lines, which `FormOutline`'s documentation has.
+- **`next` says `FormStep::File` until `end_file`**, so whoever is asked for the next piece keeps no place of its own in the form.
+- **The end is a call of its own, and not a `content(0)`**, as `read` would say it: a source that has nothing for the moment would end its file early, and with no size said nobody would notice.
+
+**What is in the form is said first, and then written: two types.**
+The length has to be known before the first byte goes, and so do all the parts that it counts.
+With one type, a part could be added after the end was written, which could only be ignored or be an error.
+A writer with a method for each part, `text(name, value)` and `file(…)` that return the bytes before a content, was the other shape: it takes parts that are found on the way, which nobody has asked for, and leaves adding up the length, and holding the contents to it, to each caller.
+The outline holds its texts and its files' heads, which are in memory already where they are made, and what is between two contents comes as one run of bytes.
+
+**A random boundary, of 128 bits.**
+`Form` reads all the contents for a boundary that is in none of them, and here they haven't been read.
+So it is `kera-multipart-` and 32 hexadecimal digits from `/dev/urandom`, 47 of the 70 characters that RFC 2046 (5.1.1) allows and none that needs quotes: in 1 TiB of content, 2⁴⁰ places, one stands by chance with a probability of 2⁻⁸⁸, and whoever made a file can't have put it there.
+
+- `FormOutline::new` is an error where `/dev/urandom` can't be read, and has no other source as `kera-otlp`'s ids do, since a guessed boundary lets a file end its part and add others.
+- The caller can't choose the boundary, for the same reason.
+- It guards against a content that was made before the form.
+  One that is made by someone who has seen the boundary, such as the server that the form is being sent to, could hold it, so an outline is for one form, and its clone for sending that form again.
+- Searching each run of a content for the boundary was rejected: the writer would have to see the contents, at the cost of reading them, against a chance that never comes.
+
+**The length, and a content that isn't as long as was said.**
+`length()` is the whole body's if each `with_file` gave the size of its content, and `None` otherwise, or for a sum past a `u64`; the sizes are `u64`, as a file's metadata gives them.
+The writer holds a content to its size.
+One that is longer is an error at the `content` that would pass it, before its bytes are sent, and one that is shorter is an error at `end_file`.
+The error stays: `next` never gives the rest, so the body lacks the line that ends a form, its reader refuses it as unfinished, and it has never more bytes than `length()` said, so none of them can be taken for the next request on the connection.
+Cutting a longer content at its size was rejected, since the file would arrive as another than it is with nobody told; a file that grows while it is read, such as a log, is read with `Read::take` at its size.
+Filling up a shorter one was rejected for the same reason.
+A `content` or an `end_file` where no file's content goes is a bug of the caller's, and is an error that stays too, not a panic.
+
+**Checked** on 27 December 2026: the loop of the documentation, in a scratch program, wrote a form with a text and a file of 1 GiB to a disk with 472 KB resident at its highest, and the body had the length that was said.
+Python 3's `email` parser, which is no code of ours, read such a form with a file of 9,000,000 random bytes and gave the file's `sha256sum`.
+The body of 1 GiB, posted from that disk by curl to `example-stream`'s `/form-sha256` over HTTP/1.1 and HTTP/2, gave the file's `sha256sum` too.
+Nothing sends such a body as it is made yet: `keratine-client` takes a request's body whole (#221).
+`keratine` doesn't pass these types on as it does `Form` and `FormReader`, since an application reads forms and its tests write small ones.
 
 ## A request's body as it comes (#188)
 

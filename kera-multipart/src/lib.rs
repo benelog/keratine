@@ -14,6 +14,8 @@
 //! }
 //! ```
 //!
+//! `Form` writes a form whole, and `FormOutline` one whose files the caller passes on as it reads them.
+//!
 //! `split.rt` finds the parts, `pieces.rt` finds them in pieces, and `head.rt` reads a part's head, with contracts that the
 //! build proves.
 
@@ -27,14 +29,18 @@ mod pieces;
 mod reader;
 mod reason;
 mod split;
+mod writer;
 
 pub use error::MultipartError;
 pub use form::Form;
 pub use part::{is_form_data, parse, parse_within, Limits, Part};
 pub use reader::{FileHead, FormPiece, FormReader};
 pub use reason::Reason;
+pub use writer::{FormOutline, FormStep, FormWriteError, FormWriter};
 
 #[cfg(test)]
 mod fixtures;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod writer_tests;

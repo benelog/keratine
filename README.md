@@ -360,7 +360,7 @@ These need nothing of the framework.
 | Module | Crate | What it is |
 |---|---|---|
 | `kera-json` | `kera_json` | JSON values, a parser and a writer |
-| `kera-multipart` | `kera_multipart` | Forms with files (`multipart/form-data`), whole or in pieces |
+| `kera-multipart` | `kera_multipart` | Forms with files (`multipart/form-data`), read and written whole or in pieces |
 | `kera-time` | `kera_time` | Instants, dates, fixed-offset zones and RFC 3339 |
 | `kera-gzip` | `kera_gzip` | gzip compression; it doesn't decompress |
 | `kera-log` | `kera_log` | Levels, named loggers, rolling files and patterns |
